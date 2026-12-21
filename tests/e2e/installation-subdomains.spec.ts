@@ -401,7 +401,7 @@ async function runInstallationSubdomainJourney(
       try {
         await deletingTab.goto(`${hostedOrigin}/chats/${deleted.slug}`)
         await deletingTab.getByRole('button', { name: 'Conversation panel', exact: true }).click()
-        await deletingTab.getByTestId('conversation-panel').locator('summary').click()
+        await deletingTab.getByTestId('conversation-panel').getByRole('button', { name: 'Actions', exact: true }).click()
         await deletingTab.getByRole('button', { name: 'Delete conversation', exact: true }).click()
         await deletingTab.getByRole('button', { name: 'Delete now', exact: true }).click()
         await expect(deletingTab).toHaveURL(`${hostedOrigin}/chats`)

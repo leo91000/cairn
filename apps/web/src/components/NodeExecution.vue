@@ -85,7 +85,8 @@ const moving = ref(false)
 const chip = ref<HTMLButtonElement>()
 // Where focus returns when the panel was opened from elsewhere, such as the conversation menu.
 const opener = ref<HTMLElement>()
-const panel = ref<HTMLDialogElement>()
+const panel = ref<HTMLElement>()
+const host = ref<HTMLElement>()
 const position = ref<Record<string, string>>({ left: '16px', top: '80px', maxHeight: 'calc(100dvh - 96px)' })
 const sheet = ref(false)
 // With only the master runner there is nothing to choose, so stay out of the way unless something happens.
@@ -125,7 +126,7 @@ const attention = computed(() => {
 // A chip whose panel is open stays until it closes, so focus can return to it.
 // The first placement answered, or failed: either way the node's state is known for now.
 const settled = computed(() => loaded.value || !!error.value)
-const showChip = computed(() => props.variant === 'chip' || (props.variant === 'attention' && attention.value) || (open.value && !opener.value))
+const showChip = computed(() => props.variant === 'chip' || (props.variant === 'attention' && attention.value) || (open.value && !opener.value && !host.value))
 // A focused chip that goes away hands focus on instead of dropping it to the page.
 watch(showChip, async (shown) => {
   if (shown || !chip.value || document.activeElement !== chip.value)
@@ -215,6 +216,10 @@ async function request(operation: () => Promise<void>) {
 }
 
 function savePreference() {
+  // Saving disables the whole fieldset. Keep Escape inside the embedded panel.
+  if (host.value)
+    panel.value?.focus({ preventScroll: true })
+
   const desired = { mode: mode.value, selection: selection.value }
   return request(async () => {
     await configureConversationPlacement(api, { chatId: props.run.chatId, selection: { pinnedNodeId: mode.value === 'fixed' ? selection.value : null, preferredNodeId: mode.value === 'preferred' ? selection.value : null } })
@@ -237,7 +242,8 @@ function move() {
 }
 
 function close(returnFocus = false) {
-  panel.value?.close()
+  if (panel.value instanceof HTMLDialogElement)
+    panel.value.close()
   open.value = false
   if (returnFocus) {
     // A window crossing a breakpoint can hide the opener or the chip: focus the first one still shown.
@@ -286,8 +292,22 @@ async function show(anchor?: HTMLElement) {
     position.value = { maxHeight: `${window.innerHeight - top - 16}px`, left: `${Math.max(16, Math.min(left, window.innerWidth - 416))}px`, top: `${top}px` }
   }
 
-  panel.value?.showModal()
+  if (panel.value instanceof HTMLDialogElement)
+    panel.value.showModal()
   panel.value?.focus()
+  await refreshPlacement()
+}
+
+function embed(target?: HTMLElement) {
+  host.value = target
+  open.value = !!target
+  if (target)
+    void refreshPlacement()
+  else
+    moving.value = false
+}
+
+async function refreshPlacement() {
   if (!changed.value && !busy.value) {
     const chatId = props.run.chatId
     loaded.value = false
@@ -306,12 +326,13 @@ async function show(anchor?: HTMLElement) {
 }
 
 function resized() {
-  if (open.value && !moving.value)
+  if (open.value && !moving.value && !host.value)
     close(true)
 }
 
 window.addEventListener('resize', resized)
 defineExpose({
+  embed,
   show,
   relevant,
   nodeName,
@@ -363,17 +384,18 @@ onUnmounted(() => {
         <span :role="variant === 'chip' ? 'status' : undefined" :class="variant === 'chip' ? 'whitespace-nowrap' : 'truncate'">{{ status.label }}</span>
       </template>
     </button>
-    <Teleport to="body">
-      <dialog
+    <Teleport :to="host ?? 'body'">
+      <component
+        :is="host ? 'section' : 'dialog'"
         v-if="open"
         ref="panel"
-        :style="position"
+        :style="host ? undefined : position"
         aria-label="Execution node"
         tabindex="-1"
-        class="fixed m-0 max-h-[calc(100dvh-160px)] w-[min(400px,calc(100vw-32px))] overflow-auto border border-control bg-raised p-4 text-xs text-muted shadow-lift outline-none"
-        :class="sheet ? 'rounded-t-card border-b-0 pb-[max(16px,env(safe-area-inset-bottom))]' : 'rounded-card'"
+        class="text-xs text-muted outline-none"
+        :class="host ? 'wrap-anywhere' : ['fixed m-0 max-h-[calc(100dvh-160px)] w-[min(400px,calc(100vw-32px))] overflow-auto border border-control bg-raised p-4 shadow-lift', sheet ? 'rounded-t-card border-b-0 pb-[max(16px,env(safe-area-inset-bottom))]' : 'rounded-card']"
         @cancel.prevent="close(true)"
-        @click="($event.target === panel) && close(true)"
+        @click="!host && ($event.target === panel) && close(true)"
       >
         <section class="flex items-start justify-between gap-3">
           <div class="min-w-0">
@@ -404,6 +426,7 @@ onUnmounted(() => {
             >
               Move…
             </UiButton><button
+              v-if="!host"
               type="button"
               class="rounded-lg p-2 hover:bg-hover"
               aria-label="Close execution details"
@@ -449,7 +472,31 @@ onUnmounted(() => {
           <legend class="float-left mb-2 w-full text-xs font-semibold text-ink">
             Next start runs on
           </legend>
+          <div
+            v-if="host"
+            role="group"
+            aria-label="Placement"
+            class="clear-both space-y-1"
+          >
+            <button
+              v-for="option in modes"
+              :key="option.value"
+              type="button"
+              :aria-label="option.label"
+              :aria-pressed="mode === option.value"
+              class="flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left hover:bg-hover"
+              :class="mode === option.value && 'bg-soft'"
+              @click="mode = option.value"
+            >
+              <span class="size-4 shrink-0 rounded-full" :class="mode === option.value ? 'border-5 border-accent' : 'border border-control'" />
+              <span>
+                <span class="block text-sm font-medium text-ink">{{ option.label }}</span>
+                {{ modeHelp[option.value] }}
+              </span>
+            </button>
+          </div>
           <UiSegments
+            v-else
             v-model="mode"
             label="Placement"
             :options="modes"
@@ -468,7 +515,9 @@ onUnmounted(() => {
             class="mt-2 w-full!"
           />
           <p class="m-0! mt-2!">
-            {{ modeHelp[mode] }} This does not move the conversation now.
+            <template v-if="!host">
+              {{ modeHelp[mode] }}
+            </template>This does not move the conversation now.
           </p>
           <div class="mt-3 flex justify-end">
             <UiButton
@@ -488,7 +537,7 @@ onUnmounted(() => {
         <p v-if="error" role="alert" class="m-0! mt-3! text-coral">
           {{ error }}
         </p>
-      </dialog>
+      </component>
     </Teleport>
     <Modal v-if="moving && destinations.length" title="Move to another node" @close="moving = false">
       <form class="p-6 grid gap-4" @submit.prevent="move">

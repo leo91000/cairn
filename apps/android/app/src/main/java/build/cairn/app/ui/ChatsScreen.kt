@@ -259,7 +259,6 @@ internal fun ChatPage(
         panelOpen = true
     }
     var gallery by rememberSaveable(id) { mutableStateOf(false) }
-    var fullscreen by rememberSaveable(id) { mutableStateOf(false) }
     var queueExpanded by rememberSaveable(id) { mutableStateOf(false) }
     var compacting by remember(id) { mutableStateOf(false) }
     var sharing by remember(id) { mutableStateOf(false) }
@@ -267,8 +266,8 @@ internal fun ChatPage(
     var forking by remember(id) { mutableStateOf(false) }
     var renaming by remember(id) { mutableStateOf(false) }
     var unconfirmedExpanded by rememberSaveable(id) { mutableStateOf(false) }
-    BackHandler(fullscreen) { fullscreen = false }
     var choosing by rememberSaveable(id) { mutableStateOf(false) }
+    var navigationPull by remember(id) { mutableStateOf<NavigationPull?>(null) }
     fun openNavigation() {
         Analytics.track("conversation_drawer_opened")
         choosing = true
@@ -1130,7 +1129,7 @@ internal fun ChatPage(
             !showSkills
     val compact = canFoldComposer && !writing
     val bottomInset = LocalChatBottomInset.current
-    val floating = chat != null && !fullscreen && !readOnly && !noAgent
+    val floating = chat != null && !readOnly && !noAgent
     var footerHeight by remember(id) { mutableIntStateOf(0) }
     val overlap =
         if (floating) with(LocalDensity.current) { footerHeight.toDp() } + bottomInset else 0.dp
@@ -1190,21 +1189,20 @@ internal fun ChatPage(
             var headerHeight by remember { mutableIntStateOf(0) }
             var historyTop by remember { mutableIntStateOf(0) }
             var historyHeight by remember { mutableIntStateOf(0) }
-            val edges =
-                if (!fullscreen)
-                    Modifier.conversationEdges(::openNavigation, ::openPanel) {
-                        val top = historyTop - headerTop
-                        top until (top + historyHeight)
-                    }
-                else Modifier
+            val navigationGesture =
+                Modifier.conversationNavigation({ navigationPull = it }, ::openNavigation) {
+                    val top = historyTop - headerTop
+                    top until (top + historyHeight)
+                }
             Column(
                 Modifier.fillMaxSize()
                     .padding(bottom = bottomInset)
                     .testTag("conversation-surface")
-                    .then(edges)
+                    .then(navigationGesture)
             ) {
-                val headerProject =
-                    chat?.projectName ?: state.projects.find { it.id == project }?.name
+                val panelProjectId = if (id == null) project else chat?.projectId
+                val panelProject = state.projects.find { it.id == panelProjectId }
+                val headerProject = chat?.projectName ?: panelProject?.name
                 val conversationTitle =
                     chat?.title
                         ?: conversations.state?.chats?.find { it.id == id }?.title
@@ -1224,56 +1222,39 @@ internal fun ChatPage(
                     persistDraft()
                     openChat(parent)
                 }
-                if (!fullscreen) {
-                    ConversationHeader(
-                        title = conversationTitle,
-                        diskWait = diskWait,
-                        project = headerProject,
-                        status =
-                            if (scheduledWakeup(chat) != null) statusLabel("waiting")
-                            else notableStatus,
-                        harness = chat?.provider,
-                        requester = chat?.requester,
-                        openRequester = ::openParent,
-                        headerBounds = { top, height ->
-                            headerTop = top
-                            headerHeight = height
-                        },
-                        choose = ::openNavigation,
-                    ) {
-                        Box(Modifier.focusRequester(sideFocusFallback)) {
-                            RoundAction(
-                                "Panneau de la conversation",
-                                CairnIcons.PanelRight,
-                                onClick = ::openPanel,
-                            )
-                        }
+                ConversationHeader(
+                    title = conversationTitle,
+                    diskWait = diskWait,
+                    project = headerProject,
+                    status =
+                        if (scheduledWakeup(chat) != null) statusLabel("waiting")
+                        else notableStatus,
+                    harness = chat?.provider,
+                    requester = chat?.requester,
+                    openRequester = ::openParent,
+                    headerBounds = { top, height ->
+                        headerTop = top
+                        headerHeight = height
+                    },
+                    choose = ::openNavigation,
+                ) {
+                    Box(Modifier.focusRequester(sideFocusFallback)) {
+                        RoundAction(
+                            "Panneau de la conversation",
+                            CairnIcons.PanelRight,
+                            onClick = ::openPanel,
+                        )
                     }
                 }
-                if (fullscreen)
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "Conversation",
-                            Modifier.weight(1f).padding(start = 16.dp),
-                            style = MaterialTheme.typography.titleSmall,
-                        )
-                        if (id != null)
-                            ActionIcon(
-                                "Panneau de la conversation",
-                                CairnIcons.PanelRight,
-                                onClick = ::openPanel,
-                            )
-                        Box(Modifier.focusRequester(sideFocusFallback)) {
-                            ActionIcon("Quitter le plein écran", Icons.Default.Close) {
-                                fullscreen = false
-                            }
-                        }
-                    }
-                if (choosing) {
+                if (choosing || navigationPull != null) {
                     ChatDrawer(
                         left = true,
                         title = "Conversations",
-                        close = { choosing = false },
+                        close = {
+                            choosing = false
+                            navigationPull = null
+                        },
+                        pull = navigationPull,
                     ) { dismiss ->
                         ConversationList(
                             conversations.state?.chats.orEmpty(),
@@ -1433,7 +1414,7 @@ internal fun ChatPage(
                         ActionIcon("Masquer l’erreur", CairnIcons.Close) { errorDismissed = true }
                     }
                 // A recovery the conversation opens with is already there.
-                if (quota == null && (diskWait == null || fullscreen))
+                if (quota == null && diskWait == null)
                     ChatRunWaitingNotice(
                         chat?.execution,
                         openConnections,
@@ -1490,7 +1471,7 @@ internal fun ChatPage(
                                     installation = state.installation?.name,
                                     context =
                                         if (chat?.execution != null)
-                                            contextSummary(chat.contextUsage).short
+                                            contextSummary(chat.contextUsage)
                                         else null,
                                 )
                             }
@@ -1503,11 +1484,6 @@ internal fun ChatPage(
                                     PanelShortcut("Partager", Icons.Default.Share) {
                                         panelOpen = false
                                         sharing = true
-                                    }
-                                if (!fullscreen)
-                                    PanelShortcut("Plein écran", CairnIcons.Expand) {
-                                        panelOpen = false
-                                        fullscreen = true
                                     }
                             }
                         },
@@ -1669,7 +1645,7 @@ internal fun ChatPage(
                                 }
                             }
                         },
-                        origin = state.projects.find { it.id == chat?.projectId }?.origin,
+                        origin = panelProject?.origin,
                         node = {
                             if (state.isOwner)
                                 chat?.execution?.let {
@@ -1695,6 +1671,7 @@ internal fun ChatPage(
                         load = loadOlder,
                         close = { panelOpen = false },
                         openFiles = { gallery = true },
+                        latest = { follow = true },
                         jump = { key ->
                             Analytics.track("conversation_prompt_selected")
                             followGesture.syncFollow(false)
@@ -1954,7 +1931,7 @@ internal fun ChatPage(
                                     readableTopInRoot = historyTop,
                                     // Notices above the list must stay unobscured.
                                     header =
-                                        if (!fullscreen && historyTop == headerTop + headerHeight)
+                                        if (historyTop == headerTop + headerHeight)
                                             with(LocalDensity.current) { headerHeight.toDp() }
                                         else 0.dp,
                                     // The working indicator already contributes its own spacing.
@@ -2333,7 +2310,7 @@ internal fun ChatPage(
                             }
                             SideQuestionAnnouncement(sideStatus)
                         }
-                        if (!fullscreen) requestPlan?.let { PlanBar(it) }
+                        requestPlan?.let { PlanBar(it) }
                         openedSubagent?.let { selected ->
                             SubagentSheet(
                                 subagentTeams,
@@ -2348,7 +2325,7 @@ internal fun ChatPage(
                         QuestionBanner(questions, readOnly, isLive()) {
                             asking = it
                         }
-                        if (!fullscreen && noAgent)
+                        if (noAgent)
                             Notice(
                                 "Vous pouvez lire toutes les conversations de l’installation. Pour en démarrer une, demandez l’accès à un agent au propriétaire de l’installation.",
                                 Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
@@ -2357,7 +2334,7 @@ internal fun ChatPage(
                                 icon = CairnIcons.Shield,
                                 maxLines = 4,
                             )
-                        if (!fullscreen && readOnly)
+                        if (readOnly)
                             Notice(
                                 chat?.let { readOnlyNotice(it, chats.orEmpty()) }.orEmpty(),
                                 Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
@@ -2366,453 +2343,441 @@ internal fun ChatPage(
                                 icon = CairnIcons.Shield,
                                 maxLines = 4,
                             )
-                        if (!fullscreen)
-                            Surface(
-                                Modifier.align(Alignment.CenterHorizontally)
-                                    .widthIn(max = if (compact) 668.dp else 804.dp)
-                                    .padding(
-                                        horizontal = if (compact) 24.dp else 12.dp,
-                                        vertical = 8.dp,
-                                    )
-                                    .testTag("conversation-composer")
-                                    .onGloballyPositioned {
-                                        sendFlights.composerTop = it.positionInRoot().y
-                                    }
-                                    // Text selection and editing own horizontal gestures in the
-                                    // composer.
-                                    .pointerInput(Unit) {
-                                        detectHorizontalDragGestures { _, _ -> }
-                                    },
-                                shape = RoundedCornerShape(if (compact) 30.dp else 24.dp),
-                                shadowElevation = 6.dp,
-                                border =
-                                    androidx.compose.foundation.BorderStroke(
-                                        1.dp,
-                                        MaterialTheme.colorScheme.primary.copy(
-                                            alpha = if (writing) 0.48f else 0.24f
-                                        ),
+                        Surface(
+                            Modifier.align(Alignment.CenterHorizontally)
+                                .widthIn(max = if (compact) 668.dp else 804.dp)
+                                .padding(
+                                    horizontal = if (compact) 24.dp else 12.dp,
+                                    vertical = 8.dp,
+                                )
+                                .testTag("conversation-composer")
+                                .onGloballyPositioned {
+                                    sendFlights.composerTop = it.positionInRoot().y
+                                }
+                                // Text selection and editing own horizontal gestures in the
+                                // composer.
+                                .pointerInput(Unit) {
+                                    detectHorizontalDragGestures { _, _ -> }
+                                },
+                            shape = RoundedCornerShape(if (compact) 30.dp else 24.dp),
+                            shadowElevation = 6.dp,
+                            border =
+                                androidx.compose.foundation.BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.primary.copy(
+                                        alpha = if (writing) 0.48f else 0.24f
                                     ),
-                                // Keep the draft legible over the unfiltered history.
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            ) {
-                                Column(Modifier.padding(4.dp)) {
-                                    // Queued follow-ups open the composer itself, sharing its
-                                    // border and corners.
-                                    if (pending.isNotEmpty()) {
-                                        QueueStrip(
-                                            pending,
-                                            chat
-                                                ?.questions
-                                                .orEmpty()
-                                                .filter { q -> q.fields.any { it.secret } }
-                                                .map { it.id }
-                                                .toSet(),
-                                            queueExpanded,
-                                            { queueExpanded = !queueExpanded },
-                                            busy = state.busy,
-                                            canSteer = active,
-                                            paused = chat?.paused == true,
-                                            edit = ::edit,
-                                            steer = ::steerQueued,
-                                            remove = { removing = it },
-                                            togglePause = { chat?.let(::togglePause) },
-                                            readOnly = readOnly,
-                                            models = state.modelCatalog("codex").models,
-                                            attachments = {
-                                                MessageAttachments(
-                                                    vm,
-                                                    it,
-                                                    Modifier.padding(top = 8.dp),
-                                                    alignment = Alignment.Start,
-                                                )
-                                            },
-                                        )
-                                        HorizontalDivider(
-                                            Modifier.padding(horizontal = 12.dp),
-                                            color = MaterialTheme.colorScheme.outlineVariant,
-                                        )
-                                    }
-                                    if (planBlocked)
+                                ),
+                            // Keep the draft legible over the unfiltered history.
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ) {
+                            Column(Modifier.padding(4.dp)) {
+                                // Queued follow-ups open the composer itself, sharing its
+                                // border and corners.
+                                if (pending.isNotEmpty()) {
+                                    QueueStrip(
+                                        pending,
+                                        chat
+                                            ?.questions
+                                            .orEmpty()
+                                            .filter { q -> q.fields.any { it.secret } }
+                                            .map { it.id }
+                                            .toSet(),
+                                        queueExpanded,
+                                        { queueExpanded = !queueExpanded },
+                                        busy = state.busy,
+                                        canSteer = active,
+                                        paused = chat?.paused == true,
+                                        edit = ::edit,
+                                        steer = ::steerQueued,
+                                        remove = { removing = it },
+                                        togglePause = { chat?.let(::togglePause) },
+                                        readOnly = readOnly,
+                                        models = state.modelCatalog("codex").models,
+                                        attachments = {
+                                            MessageAttachments(
+                                                vm,
+                                                it,
+                                                Modifier.padding(top = 8.dp),
+                                                alignment = Alignment.Start,
+                                            )
+                                        },
+                                    )
+                                    HorizontalDivider(
+                                        Modifier.padding(horizontal = 12.dp),
+                                        color = MaterialTheme.colorScheme.outlineVariant,
+                                    )
+                                }
+                                if (planBlocked)
+                                    Text(
+                                        if (planAllowed)
+                                            "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Choisissez un assistant compatible ou désactivez Plan pour une demande ordinaire."
+                                        else
+                                            "Plan est désactivé pour cette installation. Activez-le dans les paramètres ou désactivez Plan pour une demande ordinaire.",
+                                        Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                            .testTag("plan-unavailable"),
+                                        color = MaterialTheme.colorScheme.error,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                if (attachments.isNotEmpty() || rejected.isNotEmpty())
+                                    ComposerAttachments(
+                                        vm,
+                                        attachments,
+                                        rejected,
+                                        uploadProgress,
+                                        uploadErrors,
+                                        remove = ::removeAttachment,
+                                        dismiss = { key ->
+                                            rejected = rejected.filter { it.id != key }
+                                        },
+                                    )
+                                if (editing != null)
+                                    Row {
                                         Text(
-                                            if (planAllowed)
-                                                "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Choisissez un assistant compatible ou désactivez Plan pour une demande ordinaire."
+                                            "Modifier le message en attente",
+                                            Modifier.weight(1f),
+                                        )
+                                        TextButton(onClick = ::clearDraft) { Text("Annuler") }
+                                    }
+                                if (showSkills)
+                                    SkillSuggestions(
+                                        suggestions,
+                                        mention!!.query,
+                                        skillOptions.isNotEmpty(),
+                                        { scope ->
+                                            if (scope == "global") "Global"
                                             else
-                                                "Plan est désactivé pour cette installation. Activez-le dans les paramètres ou désactivez Plan pour une demande ordinaire.",
-                                            Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                                .testTag("plan-unavailable"),
-                                            color = MaterialTheme.colorScheme.error,
-                                            style = MaterialTheme.typography.bodySmall,
-                                        )
-                                    if (attachments.isNotEmpty() || rejected.isNotEmpty())
-                                        ComposerAttachments(
-                                            vm,
-                                            attachments,
-                                            rejected,
-                                            uploadProgress,
-                                            uploadErrors,
-                                            remove = ::removeAttachment,
-                                            dismiss = { key ->
-                                                rejected = rejected.filter { it.id != key }
-                                            },
-                                        )
-                                    if (editing != null)
-                                        Row {
-                                            Text(
-                                                "Modifier le message en attente",
-                                                Modifier.weight(1f),
+                                                state.projects.find { it.id == scope }?.name
+                                                    ?: "Projet"
+                                        },
+                                    ) { skill ->
+                                        val inserted =
+                                            insertSkill(
+                                                TextFieldValue(draft, composer.selection),
+                                                mention,
+                                                skill.name,
                                             )
-                                            TextButton(onClick = ::clearDraft) { Text("Annuler") }
-                                        }
-                                    if (showSkills)
-                                        SkillSuggestions(
-                                            suggestions,
-                                            mention!!.query,
-                                            skillOptions.isNotEmpty(),
-                                            { scope ->
-                                                if (scope == "global") "Global"
-                                                else
-                                                    state.projects.find { it.id == scope }?.name
-                                                        ?: "Projet"
-                                            },
-                                        ) { skill ->
-                                            val inserted =
-                                                insertSkill(
-                                                    TextFieldValue(draft, composer.selection),
-                                                    mention,
-                                                    skill.name,
-                                                )
-                                            composer.edit {
-                                                replace(0, length, inserted.text)
-                                                selection = inserted.selection
-                                            }
-                                        }
-                                    val lifecycle = LocalLifecycleOwner.current.lifecycle
-                                    LaunchedEffect(
-                                        lifecycle,
-                                        composerEnabled,
-                                        composerFocusRequest,
-                                    ) {
-                                        val focusNew =
-                                            id == null &&
-                                                focusedComposerRequest != composerFocusRequest
-                                        if (composerEnabled && focusNew) {
-                                            lifecycle.withResumed {
-                                                if (composerFocus.requestFocus()) {
-                                                    focusedComposerRequest = composerFocusRequest
-                                                }
-                                            }
+                                        composer.edit {
+                                            replace(0, length, inserted.text)
+                                            selection = inserted.selection
                                         }
                                     }
-                                    val spacing by
-                                        androidx.compose.animation.core.animateDpAsState(
-                                            if (compact) (-48).dp else 0.dp,
-                                            animationSpec = settle(motionAllowed() && isLive()),
-                                            label = "composer disclosure",
-                                        )
-                                    Column(verticalArrangement = Arrangement.spacedBy(spacing)) {
-                                        BasicTextField(
-                                            composer,
-                                            Modifier.fillMaxWidth()
-                                                .padding(horizontal = if (compact) 48.dp else 0.dp)
-                                                .focusRequester(composerFocus)
-                                                .onFocusChanged { if (it.isFocused) beginWriting() }
-                                                // Images pasted or inserted from the keyboard join
-                                                // the
-                                                // attachments.
-                                                .contentReceiver { content ->
-                                                    val images = pastedImages(content)
-                                                    attach(images.uris, images.mediaType)
-                                                    images.rest
-                                                }
-                                                .heightIn(min = 48.dp)
-                                                .padding(
-                                                    top = 12.dp,
-                                                    bottom = if (compact) 12.dp else 4.dp,
-                                                    start = if (compact) 0.dp else 12.dp,
-                                                    end = if (compact) 0.dp else 12.dp,
-                                                ),
-                                            textStyle =
-                                                MaterialTheme.typography.bodyLarge.copy(
-                                                    color = MaterialTheme.colorScheme.onSurface,
-                                                    textAlign =
-                                                        if (compact) TextAlign.Center
-                                                        else TextAlign.Start,
-                                                ),
-                                            cursorBrush =
-                                                androidx.compose.ui.graphics.SolidColor(
-                                                    MaterialTheme.colorScheme.primary
-                                                ),
-                                            inputTransformation =
-                                                InputTransformation.maxLength(50000),
-                                            keyboardOptions = InputKeyboards.Sentences,
-                                            outputTransformation =
-                                                SkillMentionHighlight(
-                                                    skillNames,
-                                                    skillMentionStyle(),
-                                                ),
-                                            lineLimits =
-                                                TextFieldLineLimits.MultiLine(
-                                                    maxHeightInLines = if (compact) 1 else 4
-                                                ),
-                                            enabled = composerEnabled,
-                                            decorator = { inner ->
-                                                Box {
-                                                    if (draft.isEmpty())
-                                                        Text(
-                                                            // Any message cancels a pending wait,
-                                                            // paused or not.
-                                                            if (compact) "Écrire à $agentName…"
-                                                            else if (readOnly || noAgent)
-                                                                "Réservé aux personnes ayant accès à cet agent"
-                                                            else if (planRequested)
-                                                                "Que faut-il planifier ? Rien ne sera modifié"
-                                                            else if (held)
-                                                                if (liveWakeup(chat) != null)
-                                                                    "Ajouter à la file — annule l’attente"
-                                                                else "Ajouter à la file…"
-                                                            else if (liveWakeup(chat) != null)
-                                                                "Répondre maintenant annule l’attente"
-                                                            else if (diskWait != null)
-                                                                "Ajouter un message…"
-                                                            else if (steers)
-                                                                "Écrire à l’agent pendant qu’il travaille…"
-                                                            else if (active) "Ajouter un message…"
-                                                            else if (skillOptions.isNotEmpty())
-                                                                "Votre message… $ pour les skills"
-                                                            else "Votre message…",
-                                                            modifier = Modifier.fillMaxWidth(),
-                                                            maxLines =
-                                                                if (compact) 1 else Int.MAX_VALUE,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                            textAlign =
-                                                                if (compact) TextAlign.Center
-                                                                else TextAlign.Start,
-                                                            color =
-                                                                MaterialTheme.colorScheme
-                                                                    .onSurfaceVariant,
-                                                        )
-                                                    inner()
-                                                }
-                                            },
-                                        )
-                                        // Message first, then one toolbar: attach,
-                                        // agent/model/effort,
-                                        // send.
-                                        Row(
-                                            Modifier.fillMaxWidth(),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            // Files and the assistant only go with a message, which
-                                            // needs access to the agent.
-                                            ActionIcon(
-                                                "Joindre",
-                                                CairnIcons.Plus,
-                                                !state.busy &&
-                                                    !readOnly &&
-                                                    !noAgent &&
-                                                    attachments.size < 8,
-                                            ) {
-                                                attaching = true
+                                val lifecycle = LocalLifecycleOwner.current.lifecycle
+                                LaunchedEffect(
+                                    lifecycle,
+                                    composerEnabled,
+                                    composerFocusRequest,
+                                ) {
+                                    val focusNew =
+                                        id == null && focusedComposerRequest != composerFocusRequest
+                                    if (composerEnabled && focusNew) {
+                                        lifecycle.withResumed {
+                                            if (composerFocus.requestFocus()) {
+                                                focusedComposerRequest = composerFocusRequest
                                             }
-                                            if (attaching)
-                                                AttachSheet(
-                                                    remaining = 8 - attachments.size,
-                                                    attach = { uris, staged ->
-                                                        attach(uris, staged = staged)
-                                                    },
-                                                ) {
-                                                    attaching = false
-                                                }
-                                            if (compact) Spacer(Modifier.weight(1f))
-                                            else
-                                                Box(Modifier.weight(1f).padding(end = 4.dp)) {
-                                                    ModelPicker(
-                                                        state.modelCatalog(chosenProvider),
-                                                        model,
-                                                        reasoning,
-                                                        defaultModel,
-                                                        defaultReasoning,
-                                                        inherit = inheritedAssistant != null,
-                                                        conversationDefault = inheritConversation,
-                                                        enabled =
-                                                            !state.busy && !readOnly && !noAgent,
-                                                        refresh = {
-                                                            vm.refreshModels(chosenProvider)
-                                                        },
-                                                        provider = chosenProvider,
-                                                        changeProvider = ::chooseProvider,
-                                                        onOpen = { writing = true },
-                                                        switching = switchingProvider,
-                                                        speed = speed,
-                                                        defaultSpeed = defaultSpeed,
-                                                        changeSpeed = { speed = it },
-                                                        onReasoningIntent =
-                                                            ::setResumeReasoningIntent,
-                                                        catalogs = state.modelCatalogs,
-                                                        searchCatalog = { vm.refreshModels(it) },
-                                                        savedProvider =
-                                                            editedProvider ?: currentProvider,
-                                                        refreshCatalog = {
-                                                            vm.refreshModels(
-                                                                it,
-                                                                availabilityOnly = true,
-                                                            )
-                                                        },
-                                                        openConnections =
-                                                            openConnections.takeIf {
-                                                                state.isOwner
-                                                            },
-                                                    ) { m, r ->
-                                                        model = m
-                                                        reasoning = r
-                                                    }
-                                                }
-                                            if (!compact && (planAllowed || planRequested))
-                                                FilterChip(
-                                                    planRequested,
-                                                    { planning = !planning },
-                                                    label = { Text("Plan") },
-                                                    modifier =
-                                                        Modifier.padding(end = 4.dp)
-                                                            .testTag("plan-toggle"),
-                                                    enabled =
-                                                        !state.busy && (planAvailable || planning),
-                                                    leadingIcon = {
-                                                        Icon(
-                                                            CairnIcons.Tasks,
-                                                            null,
-                                                            Modifier.size(16.dp),
-                                                        )
-                                                    },
-                                                )
-                                            val canSend =
-                                                !planBlocked &&
-                                                    !state.busy &&
-                                                    !readOnly &&
-                                                    !noAgent &&
-                                                    rejected.isEmpty() &&
-                                                    uploadProgress.isEmpty() &&
-                                                    (draft.isNotBlank() ||
-                                                        attachments.isNotEmpty()) &&
-                                                    (id == null || chat != null) &&
-                                                    live.error == null
-                                            // Without access a leftover draft cannot be sent, so
-                                            // stopping stays offered.
-                                            val hasDraft =
-                                                draft.isNotBlank() || attachments.isNotEmpty()
-                                            // During a reply, sending joins the agent's turn; the
-                                            // clock queues the message for the next one.
-                                            if (steers && editing == null && hasDraft && !readOnly)
-                                                RoundAction(
-                                                    "Envoyer après ce tour",
-                                                    CairnIcons.Clock,
-                                                    container =
-                                                        MaterialTheme.colorScheme.primaryContainer,
-                                                    content =
-                                                        MaterialTheme.colorScheme
-                                                            .onPrimaryContainer,
-                                                    outlined = false,
-                                                    size = 40.dp,
-                                                    enabled = canSend,
-                                                ) {
-                                                    send("queue")
-                                                }
-                                            if (
-                                                (chat?.execution?.stoppable == true ||
-                                                    chat?.wakeup != null) && (!hasDraft || readOnly)
-                                            )
-                                                RoundAction(
-                                                    "Arrêter",
-                                                    CairnIcons.StopSolid,
-                                                    content = signal.attention,
-                                                    size = 40.dp,
-                                                    enabled = !state.busy,
-                                                ) {
-                                                    stopping = true
-                                                }
-                                            else if (canFoldComposer && (compact || !hasDraft))
-                                                IconButton(
-                                                    onClick = {
-                                                        if (compact) {
-                                                            beginWriting()
-                                                            composerFocus.requestFocus()
-                                                        } else closeComposer()
-                                                    },
-                                                    modifier =
-                                                        Modifier.testTag("composer-disclosure"),
-                                                ) {
-                                                    Icon(
-                                                        CairnIcons.Down,
-                                                        if (compact) "Développer la saisie"
-                                                        else "Réduire la saisie",
-                                                        Modifier.size(20.dp)
-                                                            .rotate(if (compact) 180f else 0f),
-                                                    )
-                                                }
-                                            else
-                                                IconButton(
-                                                    onClick = {
-                                                        send(
-                                                            if (editing != null) editedMode
-                                                            else if (steers) "steer" else "queue"
-                                                        )
-                                                    },
-                                                    enabled = canSend,
-                                                    modifier =
-                                                        Modifier.size(48.dp)
-                                                            .testTag("conversation-send"),
-                                                ) {
-                                                    // Keep the native touch target generous while
-                                                    // the
-                                                    // visible
-                                                    // button stays discreet alongside the message
-                                                    // field.
-                                                    Surface(
-                                                        Modifier.size(40.dp)
-                                                            .testTag("conversation-send-face"),
-                                                        shape =
-                                                            androidx.compose.foundation.shape
-                                                                .CircleShape,
-                                                        color =
-                                                            if (canSend)
-                                                                MaterialTheme.colorScheme.primary
-                                                            else
-                                                                MaterialTheme.colorScheme.onSurface
-                                                                    .copy(alpha = 0.10f),
-                                                        contentColor =
-                                                            if (canSend)
-                                                                MaterialTheme.colorScheme.onPrimary
-                                                            else
-                                                                MaterialTheme.colorScheme.onSurface
-                                                                    .copy(alpha = 0.38f),
-                                                    ) {
-                                                        Box(
-                                                            Modifier.fillMaxSize(),
-                                                            contentAlignment = Alignment.Center,
-                                                        ) {
-                                                            Icon(
-                                                                if (editing != null)
-                                                                    Icons.Default.Check
-                                                                else if (
-                                                                    !steers && (active || held)
-                                                                )
-                                                                    Icons.Default.Add
-                                                                else CairnIcons.Up,
-                                                                if (editing != null) "Modifier"
-                                                                else if (steers)
-                                                                    "Envoyer maintenant"
-                                                                else if (active || held)
-                                                                    "Ajouter à la file"
-                                                                else "Envoyer",
-                                                                Modifier.size(18.dp),
-                                                            )
-                                                        }
-                                                    }
-                                                }
                                         }
                                     }
                                 }
+                                val spacing by
+                                    androidx.compose.animation.core.animateDpAsState(
+                                        if (compact) (-48).dp else 0.dp,
+                                        animationSpec = settle(motionAllowed() && isLive()),
+                                        label = "composer disclosure",
+                                    )
+                                Column(verticalArrangement = Arrangement.spacedBy(spacing)) {
+                                    BasicTextField(
+                                        composer,
+                                        Modifier.fillMaxWidth()
+                                            .padding(horizontal = if (compact) 48.dp else 0.dp)
+                                            .focusRequester(composerFocus)
+                                            .onFocusChanged { if (it.isFocused) beginWriting() }
+                                            // Images pasted or inserted from the keyboard join
+                                            // the
+                                            // attachments.
+                                            .contentReceiver { content ->
+                                                val images = pastedImages(content)
+                                                attach(images.uris, images.mediaType)
+                                                images.rest
+                                            }
+                                            .heightIn(min = 48.dp)
+                                            .padding(
+                                                top = 12.dp,
+                                                bottom = if (compact) 12.dp else 4.dp,
+                                                start = if (compact) 0.dp else 12.dp,
+                                                end = if (compact) 0.dp else 12.dp,
+                                            ),
+                                        textStyle =
+                                            MaterialTheme.typography.bodyLarge.copy(
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                textAlign =
+                                                    if (compact) TextAlign.Center
+                                                    else TextAlign.Start,
+                                            ),
+                                        cursorBrush =
+                                            androidx.compose.ui.graphics.SolidColor(
+                                                MaterialTheme.colorScheme.primary
+                                            ),
+                                        inputTransformation = InputTransformation.maxLength(50000),
+                                        keyboardOptions = InputKeyboards.Sentences,
+                                        outputTransformation =
+                                            SkillMentionHighlight(
+                                                skillNames,
+                                                skillMentionStyle(),
+                                            ),
+                                        lineLimits =
+                                            TextFieldLineLimits.MultiLine(
+                                                maxHeightInLines = if (compact) 1 else 4
+                                            ),
+                                        enabled = composerEnabled,
+                                        decorator = { inner ->
+                                            Box {
+                                                if (draft.isEmpty())
+                                                    Text(
+                                                        // Any message cancels a pending wait,
+                                                        // paused or not.
+                                                        if (compact) "Écrire à $agentName…"
+                                                        else if (readOnly || noAgent)
+                                                            "Réservé aux personnes ayant accès à cet agent"
+                                                        else if (planRequested)
+                                                            "Que faut-il planifier ? Rien ne sera modifié"
+                                                        else if (held)
+                                                            if (liveWakeup(chat) != null)
+                                                                "Ajouter à la file — annule l’attente"
+                                                            else "Ajouter à la file…"
+                                                        else if (liveWakeup(chat) != null)
+                                                            "Répondre maintenant annule l’attente"
+                                                        else if (diskWait != null)
+                                                            "Ajouter un message…"
+                                                        else if (steers)
+                                                            "Écrire à l’agent pendant qu’il travaille…"
+                                                        else if (active) "Ajouter un message…"
+                                                        else if (skillOptions.isNotEmpty())
+                                                            "Votre message… $ pour les skills"
+                                                        else "Votre message…",
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        maxLines =
+                                                            if (compact) 1 else Int.MAX_VALUE,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        textAlign =
+                                                            if (compact) TextAlign.Center
+                                                            else TextAlign.Start,
+                                                        color =
+                                                            MaterialTheme.colorScheme
+                                                                .onSurfaceVariant,
+                                                    )
+                                                inner()
+                                            }
+                                        },
+                                    )
+                                    // Message first, then one toolbar: attach,
+                                    // agent/model/effort,
+                                    // send.
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        // Files and the assistant only go with a message, which
+                                        // needs access to the agent.
+                                        ActionIcon(
+                                            "Joindre",
+                                            CairnIcons.Plus,
+                                            !state.busy &&
+                                                !readOnly &&
+                                                !noAgent &&
+                                                attachments.size < 8,
+                                        ) {
+                                            attaching = true
+                                        }
+                                        if (attaching)
+                                            AttachSheet(
+                                                remaining = 8 - attachments.size,
+                                                attach = { uris, staged ->
+                                                    attach(uris, staged = staged)
+                                                },
+                                            ) {
+                                                attaching = false
+                                            }
+                                        if (compact) Spacer(Modifier.weight(1f))
+                                        else
+                                            Box(Modifier.weight(1f).padding(end = 4.dp)) {
+                                                ModelPicker(
+                                                    state.modelCatalog(chosenProvider),
+                                                    model,
+                                                    reasoning,
+                                                    defaultModel,
+                                                    defaultReasoning,
+                                                    inherit = inheritedAssistant != null,
+                                                    conversationDefault = inheritConversation,
+                                                    enabled = !state.busy && !readOnly && !noAgent,
+                                                    refresh = {
+                                                        vm.refreshModels(chosenProvider)
+                                                    },
+                                                    provider = chosenProvider,
+                                                    changeProvider = ::chooseProvider,
+                                                    onOpen = { writing = true },
+                                                    switching = switchingProvider,
+                                                    speed = speed,
+                                                    defaultSpeed = defaultSpeed,
+                                                    changeSpeed = { speed = it },
+                                                    onReasoningIntent = ::setResumeReasoningIntent,
+                                                    catalogs = state.modelCatalogs,
+                                                    searchCatalog = { vm.refreshModels(it) },
+                                                    savedProvider =
+                                                        editedProvider ?: currentProvider,
+                                                    refreshCatalog = {
+                                                        vm.refreshModels(
+                                                            it,
+                                                            availabilityOnly = true,
+                                                        )
+                                                    },
+                                                    openConnections =
+                                                        openConnections.takeIf {
+                                                            state.isOwner
+                                                        },
+                                                ) { m, r ->
+                                                    model = m
+                                                    reasoning = r
+                                                }
+                                            }
+                                        if (!compact && (planAllowed || planRequested))
+                                            FilterChip(
+                                                planRequested,
+                                                { planning = !planning },
+                                                label = { Text("Plan") },
+                                                modifier =
+                                                    Modifier.padding(end = 4.dp)
+                                                        .testTag("plan-toggle"),
+                                                enabled =
+                                                    !state.busy && (planAvailable || planning),
+                                                leadingIcon = {
+                                                    Icon(
+                                                        CairnIcons.Tasks,
+                                                        null,
+                                                        Modifier.size(16.dp),
+                                                    )
+                                                },
+                                            )
+                                        val canSend =
+                                            !planBlocked &&
+                                                !state.busy &&
+                                                !readOnly &&
+                                                !noAgent &&
+                                                rejected.isEmpty() &&
+                                                uploadProgress.isEmpty() &&
+                                                (draft.isNotBlank() || attachments.isNotEmpty()) &&
+                                                (id == null || chat != null) &&
+                                                live.error == null
+                                        // Without access a leftover draft cannot be sent, so
+                                        // stopping stays offered.
+                                        val hasDraft =
+                                            draft.isNotBlank() || attachments.isNotEmpty()
+                                        // During a reply, sending joins the agent's turn; the
+                                        // clock queues the message for the next one.
+                                        if (steers && editing == null && hasDraft && !readOnly)
+                                            RoundAction(
+                                                "Envoyer après ce tour",
+                                                CairnIcons.Clock,
+                                                container =
+                                                    MaterialTheme.colorScheme.primaryContainer,
+                                                content =
+                                                    MaterialTheme.colorScheme.onPrimaryContainer,
+                                                outlined = false,
+                                                size = 40.dp,
+                                                enabled = canSend,
+                                            ) {
+                                                send("queue")
+                                            }
+                                        if (
+                                            (chat?.execution?.stoppable == true ||
+                                                chat?.wakeup != null) && (!hasDraft || readOnly)
+                                        )
+                                            RoundAction(
+                                                "Arrêter",
+                                                CairnIcons.StopSolid,
+                                                content = signal.attention,
+                                                size = 40.dp,
+                                                enabled = !state.busy,
+                                            ) {
+                                                stopping = true
+                                            }
+                                        else if (canFoldComposer && (compact || !hasDraft))
+                                            IconButton(
+                                                onClick = {
+                                                    if (compact) {
+                                                        beginWriting()
+                                                        composerFocus.requestFocus()
+                                                    } else closeComposer()
+                                                },
+                                                modifier = Modifier.testTag("composer-disclosure"),
+                                            ) {
+                                                Icon(
+                                                    CairnIcons.Down,
+                                                    if (compact) "Développer la saisie"
+                                                    else "Réduire la saisie",
+                                                    Modifier.size(20.dp)
+                                                        .rotate(if (compact) 180f else 0f),
+                                                )
+                                            }
+                                        else
+                                            IconButton(
+                                                onClick = {
+                                                    send(
+                                                        if (editing != null) editedMode
+                                                        else if (steers) "steer" else "queue"
+                                                    )
+                                                },
+                                                enabled = canSend,
+                                                modifier =
+                                                    Modifier.size(48.dp)
+                                                        .testTag("conversation-send"),
+                                            ) {
+                                                // Keep the native touch target generous while
+                                                // the
+                                                // visible
+                                                // button stays discreet alongside the message
+                                                // field.
+                                                Surface(
+                                                    Modifier.size(40.dp)
+                                                        .testTag("conversation-send-face"),
+                                                    shape =
+                                                        androidx.compose.foundation.shape
+                                                            .CircleShape,
+                                                    color =
+                                                        if (canSend)
+                                                            MaterialTheme.colorScheme.primary
+                                                        else
+                                                            MaterialTheme.colorScheme.onSurface
+                                                                .copy(alpha = 0.10f),
+                                                    contentColor =
+                                                        if (canSend)
+                                                            MaterialTheme.colorScheme.onPrimary
+                                                        else
+                                                            MaterialTheme.colorScheme.onSurface
+                                                                .copy(alpha = 0.38f),
+                                                ) {
+                                                    Box(
+                                                        Modifier.fillMaxSize(),
+                                                        contentAlignment = Alignment.Center,
+                                                    ) {
+                                                        Icon(
+                                                            if (editing != null) Icons.Default.Check
+                                                            else if (!steers && (active || held))
+                                                                Icons.Default.Add
+                                                            else CairnIcons.Up,
+                                                            if (editing != null) "Modifier"
+                                                            else if (steers) "Envoyer maintenant"
+                                                            else if (active || held)
+                                                                "Ajouter à la file"
+                                                            else "Envoyer",
+                                                            Modifier.size(18.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                    }
+                                }
                             }
+                        }
                     }
             }
             asking?.let { selected ->

@@ -453,17 +453,12 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                     .onNode(hasSetTextAction() and hasText("Un brouillon sur téléphone"))
                     .assertIsDisplayed()
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-                compose.onNodeWithText("Plein écran").performClick()
-                compose.waitUntil(10000) {
-                    compose
-                        .onAllNodesWithContentDescription("Quitter le plein écran")
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
-                compose.onNode(hasSetTextAction()).assertDoesNotExist()
-                capture("chat-fullscreen-light")
-                InstrumentationRegistry.getInstrumentation()
-                    .sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+                compose.onNodeWithText("Plein écran").assertDoesNotExist()
+                compose.onNodeWithText("Aller à un message").performClick()
+                compose.onNodeWithContentDescription("Retour au panneau").assertIsDisplayed()
+                capture("chat-prompts-light")
+                compose.onNodeWithContentDescription("Retour au panneau").performClick()
+                compose.onNodeWithContentDescription("Fermer le panneau").performClick()
                 compose.waitUntil(15000) {
                     compose
                         .onAllNodes(hasSetTextAction() and hasText("Un brouillon sur téléphone"))

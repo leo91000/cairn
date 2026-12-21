@@ -416,15 +416,13 @@ test('retained questions without a reply stay accessible after reopening', async
   await (await openOverview(page)).click()
   await expect(panel.getByText('General question', { exact: true })).toBeVisible()
   await panel.getByRole('button', { name: 'Close dialog' }).click()
+  await page.setViewportSize({ width: 390, height: 844 })
   await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
-  await page.getByRole('button', { name: 'Open activity fullscreen', exact: true }).click()
-  const fullscreen = page.getByRole('dialog', { name: 'Fullscreen activity' })
-  await expect(fullscreen.getByRole('status').and(page.getByTestId('side-question-status'))).toHaveCount(1)
-  await fullscreen.getByRole('button', { name: 'Conversation panel' }).click()
+  await page.getByRole('button', { name: /Go to prompt/ }).click()
+  await page.getByRole('button', { name: 'Conversation', exact: true }).click()
   await page.getByRole('dialog', { name: 'Conversation panel', exact: true }).getByTestId('side-question-button').click()
   await expect(panel.getByText('General question', { exact: true })).toBeVisible()
   await panel.getByRole('button', { name: 'Close dialog' }).click()
-  await fullscreen.getByRole('button', { name: 'Exit fullscreen', exact: true }).click()
 })
 
 test('a saved general answer can be read by keyboard without a reply link', async ({ page, workspace }) => {

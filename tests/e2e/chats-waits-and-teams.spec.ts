@@ -1,6 +1,7 @@
 import type { Page } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
+import { sendMessageAndWaitForSuccess } from './chat-turn-setup'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -297,8 +298,7 @@ test('a durable condition wait follows a dependency across restart and queue pau
   const agent = workspace.service.store.get('agents', '00000000-0000-4000-8000-000000000001')!
   workspace.service.store.put('agents', { ...agent, access: { ...agent.access, delegation: true } })
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Finish after the dependency' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Finish after the dependency')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   workspace.service.store.set('deployment-lease', 'condition-wait-fixture', Date.now() + 120000)
   try {
@@ -685,8 +685,15 @@ test('working subagents open from the conversation panel on desktop and phones',
     await overview.click()
     await expect(bar).toContainText('2 running')
     // The bar replaces the working indicator while the agent only waits for its subagent.
-    await expect(page.locator('.agent-working')).toHaveCount(0)
+    const waiting = page.getByRole('status', { name: /^Waiting for 2 background tasks/ })
+    await expect(waiting).toHaveCount(0)
     await expect(page.getByText('Waiting for the worker…')).toHaveCount(0)
+    await page.getByTestId('conversation-panel').getByRole('button', { name: /Go to prompt/ }).click()
+    await expect(bar).toBeHidden()
+    await expect(waiting).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(bar).toBeVisible()
+    await expect(waiting).toHaveCount(0)
     const chip = bar.getByTestId('subagent-chip').filter({ hasText: 'Review the keyboard handling' })
     await page.screenshot({ path: test.info().outputPath('conversation-subagents.png'), animations: 'disabled' })
     await chip.press('Enter')

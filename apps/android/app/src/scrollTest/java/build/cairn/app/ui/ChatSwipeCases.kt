@@ -105,14 +105,14 @@ abstract class ChatSwipeCases {
         }
 
     @Test
-    fun savedSideAnswersStayAccessibleInFullscreen() =
+    fun savedSideAnswersStayAccessibleAfterBrowsingPrompts() =
         withChats(single = true, sideAnswer = true) {
             open("Chat récent")
             compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-            compose.onNodeWithText("Plein écran").performClick()
-            compose.onNodeWithContentDescription("Quitter le plein écran").assertExists()
+            compose.onNodeWithText("Plein écran").assertDoesNotExist()
+            compose.onNodeWithText("Aller à un message").performClick()
             compose.onNodeWithTag("side-question-button").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+            compose.onNodeWithContentDescription("Retour au panneau").performClick()
             compose.onNodeWithTag("side-question-button").performClick()
             compose.onNodeWithContentDescription("Revenir au message d’origine").assertExists()
             compose.onNodeWithContentDescription("Retour au panneau").performClick()
@@ -201,6 +201,37 @@ abstract class ChatSwipeCases {
     }
 
     @Test
+    fun wideTableScrollsBackInsideTheWiderDrawerStartArea() {
+        // Keep the table wider than the reader even on a tablet.
+        val row = (1..14).joinToString("|", prefix = "|", postfix = "|") { "C$it" }
+        val separator = "|" + "---|".repeat(14)
+        val tableText = "$row\n$separator\n" + "$row\n".repeat(5)
+
+        withChats(single = true, lastReply = tableText) {
+            open("Chat récent")
+            val table = compose.onNodeWithTag("markdown-table")
+            fun scroll() =
+                table
+                    .fetchSemanticsNode()
+                    .config[SemanticsProperties.HorizontalScrollAxisRange]
+                    .value()
+
+            table.performTouchInput { swipeLeft() }
+            val before = scroll()
+            Assert.assertTrue(before > 0f)
+            val bounds = table.fetchSemanticsNode().boundsInRoot
+            val start = with(compose.density) { 72.dp.toPx() }
+            val distance = with(compose.density) { 80.dp.toPx() }
+            table.performTouchInput {
+                val x = (start - bounds.left).coerceAtLeast(2f)
+                swipeRight(startX = x, endX = x + distance)
+            }
+            compose.onNodeWithTag("conversation-list-drawer").assertDoesNotExist()
+            Assert.assertTrue(scroll() < before)
+        }
+    }
+
+    @Test
     fun tableHeadingsStayBelowTheFloatingHeader() {
         val rows = (1..48).joinToString("\n") { "| T$it | 10:00 |" }
         withChats(single = true, lastReply = "| Train | Départ |\n| --- | --- |\n$rows") {
@@ -220,7 +251,7 @@ abstract class ChatSwipeCases {
     }
 
     @Test
-    fun edgeSwipesOpenOppositeDrawersWithoutMovingTheConversation() = withChats {
+    fun onlyTheLeftEdgeOpensADrawerWithoutMovingTheConversation() = withChats {
         open("Chat récent")
         val screenWidth = compose.onRoot().getUnclippedBoundsInRoot().right
         val surface = compose.onNodeWithTag("conversation-surface")
@@ -230,7 +261,7 @@ abstract class ChatSwipeCases {
         compose.onNodeWithTag("conversation-tools-drawer").assertDoesNotExist()
         if (
             history.getUnclippedBoundsInRoot().left >
-                surface.getUnclippedBoundsInRoot().left + 32.dp
+                surface.getUnclippedBoundsInRoot().left + 96.dp
         ) {
             history.performTouchInput { swipeRight(startX = 2f, endX = centerX) }
             compose.onNodeWithTag("conversation-list-drawer").assertDoesNotExist()
@@ -240,6 +271,8 @@ abstract class ChatSwipeCases {
         Assert.assertTrue(drawer.getUnclippedBoundsInRoot().right < screenWidth)
         compose.onNodeWithContentDescription("Fermer les conversations").performClick()
         surface.performTouchInput { swipeLeft(startX = right - 2f, endX = centerX) }
+        compose.onNodeWithTag("conversation-tools-drawer").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
         val panel = compose.onNodeWithTag("conversation-tools-drawer").assertIsDisplayed()
         Assert.assertTrue(panel.getUnclippedBoundsInRoot().left.value > 0)
         panel.performTouchInput { swipeRight() }
@@ -253,6 +286,38 @@ abstract class ChatSwipeCases {
                 .value(),
             1f,
         )
+    }
+
+    @Test
+    fun navigationFollowsTheFingerAndSettlesFromTheReleasePosition() = withChats {
+        open("Chat récent")
+        val surface = compose.onNodeWithTag("conversation-surface")
+        val drawer = compose.onNodeWithTag("conversation-list-drawer")
+        val start = with(compose.density) { 72.dp.toPx() }
+        val step = with(compose.density) { 40.dp.toPx() }
+
+        surface.performTouchInput {
+            down(Offset(start, centerY))
+            moveBy(Offset(step, 0f))
+        }
+        fun visibleWidth() = drawer.fetchSemanticsNode().boundsInRoot.right
+        Assert.assertEquals(step, visibleWidth(), 2f)
+        surface.performTouchInput { moveBy(Offset(step, 0f)) }
+        Assert.assertEquals(2 * step, visibleWidth(), 2f)
+        surface.performTouchInput { moveBy(Offset(-step, 0f)) }
+        Assert.assertEquals(step, visibleWidth(), 2f)
+        surface.performTouchInput { up() }
+        drawer.assertDoesNotExist()
+
+        surface.performTouchInput {
+            down(Offset(start, centerY))
+            moveBy(Offset(2 * step, 0f))
+            cancel()
+        }
+        drawer.assertDoesNotExist()
+        surface.performTouchInput { swipeRight(startX = start, endX = start + 2 * step) }
+        drawer.assertIsDisplayed()
+        Assert.assertTrue(visibleWidth() > 2 * step)
     }
 
     private fun screenshot(name: String, target: SemanticsNodeInteraction = compose.onRoot()) {
@@ -329,14 +394,14 @@ abstract class ChatSwipeCases {
             open("Chat récent")
             history.performTouchInput {
                 swipeLeft(startX = width * .75f, endX = width * .25f)
-                swipeRight(startX = width * .25f, endX = width * .75f)
+                swipeRight(startX = width * .4f, endX = width * .75f)
             }
             title("Chat récent").assertExists()
             returnToFil()
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
             history.performTouchInput {
                 swipeLeft(startX = width * .75f, endX = width * .25f)
-                swipeRight(startX = width * .25f, endX = width * .75f)
+                swipeRight(startX = width * .4f, endX = width * .75f)
             }
             title("Nouvelle conversation").assertExists()
             // The new page has no saved history path. Exercise both directions
