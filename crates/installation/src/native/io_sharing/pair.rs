@@ -121,20 +121,10 @@ impl Capacity {
             (SLICE / 2, BULK_MAX)
         };
         let mut share = initial;
-        if let Some(loans) = current.filter(|loans| steady(busy, loans)) {
-            let prior = busy
-                .iter()
-                .map(|attempt| {
-                    let rates = loans[&attempt.path];
-                    (0..2)
-                        .filter(|&i| attempt.sustained[i])
-                        .map(|i| rates[i])
-                        .sum::<u64>()
-                })
-                .max()
-                .unwrap_or_default()
-                .clamp(initial, maximum);
-
+        if let Some(loans) = current
+            && let Some(prior) = previous_share(busy, loans)
+            && (initial..=maximum).contains(&prior)
+        {
             // Require usage from each borrower and matching progress on
             // disk. Only refresh a direction still using its proven capacity.
             let mut used = true;
@@ -195,14 +185,33 @@ impl Capacity {
     }
 }
 
-fn steady(busy: &[ActiveAttempt], current: &Loans) -> bool {
-    current.len() == 2
-        && busy.iter().all(|attempt| {
-            current.get(&attempt.path).is_some_and(|rates| {
-                (rates == &[ATTEMPT; 2] && attempt.sustained == [true; 2])
-                    || (0..2).all(|i| (rates[i] > ATTEMPT) == attempt.sustained[i])
-            })
-        })
+// The ordinary split grants bandwidth per direction. A copy can thus
+// have twice a reader's total. Resume a ramp only from equal service shares.
+fn previous_share(busy: &[ActiveAttempt], current: &Loans) -> Option<u64> {
+    if current.len() != 2 {
+        return None;
+    }
+    let mut previous = None;
+    for attempt in busy {
+        let rates = current.get(&attempt.path)?;
+        // A copy starts at 128 MiB/s split across two 64 MiB/s limits.
+        let initial_copy = rates == &[ATTEMPT; 2] && attempt.sustained == [true; 2];
+        if !initial_copy && (0..2).any(|i| (rates[i] > ATTEMPT) != attempt.sustained[i]) {
+            return None;
+        }
+        let total = (0..2)
+            .filter(|&i| attempt.sustained[i])
+            .map(|i| rates[i])
+            .sum::<u64>();
+        if total == 0 {
+            continue;
+        }
+        if previous.is_some_and(|share| share != total) {
+            return None;
+        }
+        previous = Some(total);
+    }
+    previous
 }
 
 // Combine active shares per direction. A light peer retains its full
@@ -330,6 +339,39 @@ mod tests {
                 );
             }
             assert_eq!(loans, expected.then_some(full));
+        }
+    }
+
+    #[test]
+    fn ordinary_copy_and_reader_restart_at_equal_shares_before_growing() {
+        let now = Instant::now();
+        let mut speed = Capacity {
+            qualified: [Some(now); 2],
+            ..Default::default()
+        };
+        let mut copy = reader("copy", 12 * MIB);
+        copy.sustained = [true; 2];
+        copy.delta = [12 * MIB; 2];
+        let busy = [copy, reader("reader", 12 * MIB)];
+        let ordinary = Loans::from([
+            ("copy".into(), [SLICE / 2; 2]),
+            ("reader".into(), [SLICE / 2, ATTEMPT]),
+        ]);
+        let progress = [24 * MIB, 12 * MIB];
+
+        for calm in [false, true] {
+            let reset = speed
+                .share(&busy, Some(&ordinary), progress, SAMPLE, now, calm)
+                .unwrap();
+            assert_eq!(reset[&busy[0].path], [ATTEMPT; 2]);
+            assert_eq!(reset[&busy[1].path], [SLICE / 2, ATTEMPT]);
+            assert_eq!(parent(&reset), [SLICE; 2]);
+
+            let next = speed
+                .share(&busy, Some(&reset), progress, SAMPLE, now + SAMPLE, true)
+                .unwrap();
+            assert_eq!(next[&busy[0].path], [SLICE / 2; 2]);
+            assert_eq!(next[&busy[1].path], [SLICE, ATTEMPT]);
         }
     }
 
