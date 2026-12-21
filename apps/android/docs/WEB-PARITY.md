@@ -96,13 +96,18 @@ Le fil défile derrière les trois contrôles flottants de l’en-tête transpar
 Le titre ouvre son aperçu complet avec le projet et le lien vers la conversation
 qui a délégué la tâche. Une flèche signale les tâches déléguées.
 
-Sur Android et sur le Web mobile, le bouton gauche ou un balayage depuis le
-bord gauche ouvre la recherche et la liste des conversations. Le tiroir donne
-aussi accès au Fil, aux règles et aux réglages. Le bouton droit ou un balayage
-depuis le bord droit ouvre le panneau de conversation. Un geste horizontal au
-centre du fil ne change plus de conversation. Le choix explicite d’une ligne
-ouvre le fil correspondant. Android réserve le milieu des bords au geste du tiroir
-pour laisser le reste à la navigation système.
+Sur Android et sur le Web mobile, le bouton gauche ouvre la recherche et la liste
+des conversations. Le tiroir donne aussi accès au Fil, aux règles et aux réglages.
+Le bouton droit ouvre le panneau de conversation. Sur le Web mobile, un balayage
+depuis le bord correspondant ouvre aussi chacun de ces tiroirs.
+
+Sur Android, le bord droit reste entièrement disponible pour le geste Retour.
+Dans le fil, un balayage vers la droite peut commencer dans les 96 premiers dp
+à gauche. Le tiroir suit le doigt et reste ouvert si le doigt se trouve au moins
+58 dp à droite du point de départ au relâchement. Seul le milieu du bord
+gauche est réservé à ce geste.
+Un geste horizontal au centre du fil ne change pas de conversation. Le choix
+explicite d’une ligne ouvre le fil correspondant.
 
 Le panneau rassemble le projet, le titre, l’état, les raccourcis et les outils
 de lecture. Les questions annexes conservent leur vue plein écran sur mobile.

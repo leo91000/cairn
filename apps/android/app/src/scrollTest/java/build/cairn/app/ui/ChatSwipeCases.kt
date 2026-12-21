@@ -220,7 +220,7 @@ abstract class ChatSwipeCases {
     }
 
     @Test
-    fun edgeSwipesOpenOppositeDrawersWithoutMovingTheConversation() = withChats {
+    fun onlyTheLeftEdgeOpensADrawerWithoutMovingTheConversation() = withChats {
         open("Chat récent")
         val screenWidth = compose.onRoot().getUnclippedBoundsInRoot().right
         val surface = compose.onNodeWithTag("conversation-surface")
@@ -230,7 +230,7 @@ abstract class ChatSwipeCases {
         compose.onNodeWithTag("conversation-tools-drawer").assertDoesNotExist()
         if (
             history.getUnclippedBoundsInRoot().left >
-                surface.getUnclippedBoundsInRoot().left + 32.dp
+                surface.getUnclippedBoundsInRoot().left + 96.dp
         ) {
             history.performTouchInput { swipeRight(startX = 2f, endX = centerX) }
             compose.onNodeWithTag("conversation-list-drawer").assertDoesNotExist()
@@ -240,6 +240,8 @@ abstract class ChatSwipeCases {
         Assert.assertTrue(drawer.getUnclippedBoundsInRoot().right < screenWidth)
         compose.onNodeWithContentDescription("Fermer les conversations").performClick()
         surface.performTouchInput { swipeLeft(startX = right - 2f, endX = centerX) }
+        compose.onNodeWithTag("conversation-tools-drawer").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
         val panel = compose.onNodeWithTag("conversation-tools-drawer").assertIsDisplayed()
         Assert.assertTrue(panel.getUnclippedBoundsInRoot().left.value > 0)
         panel.performTouchInput { swipeRight() }
@@ -253,6 +255,38 @@ abstract class ChatSwipeCases {
                 .value(),
             1f,
         )
+    }
+
+    @Test
+    fun navigationFollowsTheFingerAndSettlesFromTheReleasePosition() = withChats {
+        open("Chat récent")
+        val surface = compose.onNodeWithTag("conversation-surface")
+        val drawer = compose.onNodeWithTag("conversation-list-drawer")
+        val start = with(compose.density) { 72.dp.toPx() }
+        val step = with(compose.density) { 40.dp.toPx() }
+
+        surface.performTouchInput {
+            down(Offset(start, centerY))
+            moveBy(Offset(step, 0f))
+        }
+        fun visibleWidth() = drawer.fetchSemanticsNode().boundsInRoot.right
+        Assert.assertEquals(step, visibleWidth(), 2f)
+        surface.performTouchInput { moveBy(Offset(step, 0f)) }
+        Assert.assertEquals(2 * step, visibleWidth(), 2f)
+        surface.performTouchInput { moveBy(Offset(-step, 0f)) }
+        Assert.assertEquals(step, visibleWidth(), 2f)
+        surface.performTouchInput { up() }
+        drawer.assertDoesNotExist()
+
+        surface.performTouchInput {
+            down(Offset(start, centerY))
+            moveBy(Offset(2 * step, 0f))
+            cancel()
+        }
+        drawer.assertDoesNotExist()
+        surface.performTouchInput { swipeRight(startX = start, endX = start + 2 * step) }
+        drawer.assertIsDisplayed()
+        Assert.assertTrue(visibleWidth() > 2 * step)
     }
 
     private fun screenshot(name: String, target: SemanticsNodeInteraction = compose.onRoot()) {
