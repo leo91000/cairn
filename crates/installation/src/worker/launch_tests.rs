@@ -53,9 +53,10 @@ async fn disk_wait_survives_remeasurement_and_preparation_until_controller_start
     let measuring = "No authorized node can take this work while Titan measures disk space in inactive environments.";
     let full = "No authorized node has a free execution slot and enough shared headroom. Titan needs 2.15 GB more disk space (staging reserve). The existing environment is preserved.";
 
+    let node = crate::config::id();
     for (reason, checking) in [(measuring, true), (full, false), (measuring, false)] {
         let state = service.store.run_state(&id).await.unwrap();
-        report_capacity_wait(&service, &state, reason, Vec::new())
+        report_capacity_wait(&service, &state, reason, vec![node.clone()])
             .await
             .unwrap();
         let wait = &service.store.run(&id).await.unwrap()["diskWait"];
@@ -88,11 +89,16 @@ async fn disk_wait_survives_remeasurement_and_preparation_until_controller_start
         .await
         .unwrap();
     let directory = service.config.data_dir.join("runs").join(&id);
-    let checkpoint = Checkpoint::new(
-        service.store.clone(),
-        id.clone(),
-        RunCheckpoint::fresh(None),
-    );
+    let mut previous = RunCheckpoint::fresh(None);
+    previous.node_id = Some(Some(node.clone()));
+    previous.start_rejected = Some(true);
+    previous.native_preparation_refused_at = Some(now() - 31_000);
+    previous.capacity_retry_at = Some(now() - 1_000);
+    previous.native_resume = Some(NativeResume::Preparing {
+        deadline: now() + 60_000,
+    });
+    previous.last_error = Some(Some("No authorized node can accept this execution right now. The native execution slot is occupied.".into()));
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), previous);
     let cancel = CancellationToken::new();
     let sensitive = History::default();
     let mut execution = Execution {
@@ -122,17 +128,64 @@ async fn disk_wait_survives_remeasurement_and_preparation_until_controller_start
 
     service
         .store
-        .change_run(&id, crate::runs::RunChanges::status(RunStatus::Queued))
+        .transaction(super::super::restore_after_restart)
         .await
         .unwrap();
     let state = service.store.run_state(&id).await.unwrap();
-    report_capacity_wait(&service, &state, measuring, Vec::new())
+    assert_eq!(state.status, RunStatus::Queued);
+    assert_eq!(
+        service
+            .store
+            .run_record(&id)
+            .await
+            .unwrap()
+            .capacity_nodes(),
+        std::slice::from_ref(&node)
+    );
+    let restarted = id.clone();
+    service
+        .store
+        .transaction(move |db| {
+            let saved = RunCheckpoint::load_in(db, &restarted)?.unwrap();
+            assert!(!super::super::schedule::finish_recovery(
+                db,
+                &restarted,
+                Some(&saved)
+            )?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let state = service.store.run_state(&id).await.unwrap();
+    assert!(!state.recovery_pending);
+    assert_eq!(
+        service.store.run(&id).await.unwrap()["diskWait"]["shortfallGb"],
+        "2.15"
+    );
+    report_capacity_wait(&service, &state, measuring, vec![node])
         .await
         .unwrap();
     assert_eq!(
         service.store.run(&id).await.unwrap()["diskWait"]["shortfallGb"],
         "2.15"
     );
+    execution.mark_running().await.unwrap();
+
+    let mut interrupted = (*service).clone();
+    interrupted.shutdown = CancellationToken::new();
+    interrupted.shutdown.cancel();
+    super::super::execution::record_failure_fixture(
+        &interrupted,
+        &checkpoint,
+        &cancel,
+        &Error::unavailable("Worker stopped."),
+        &[],
+    )
+    .await
+    .unwrap();
+    let queued = service.store.run(&id).await.unwrap();
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(queued["diskWait"]["shortfallGb"], "2.15");
     execution.mark_running().await.unwrap();
 
     let admitted = output::Output {

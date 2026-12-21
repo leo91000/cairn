@@ -1441,6 +1441,7 @@ impl Execution<'_> {
                 c.recovery_deadline_ms = None;
                 c.codex_close_lease_until = None;
                 c.start_rejected = Some(false);
+                c.capacity_retry_at = None;
                 c.native_preparation_refused_at = None;
                 c.output_interrupted = None;
                 c.provider_failure_attempt = None;

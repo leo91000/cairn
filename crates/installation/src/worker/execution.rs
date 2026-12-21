@@ -687,6 +687,11 @@ async fn record_failure_for_revision(
                 };
                 patch.account_wait_reason = Some(Some(reason.into()));
             }
+            if status == RunStatus::Queued && shutdown.is_cancelled()
+                && !paused && !native_uncertain && super::disk_wait::pending_admission(&run.state)
+            {
+                patch.account_wait_reason = None;
+            }
             let kind = if shutdown.is_cancelled() || paused || retrying {
                 EventKind::Status
             } else {

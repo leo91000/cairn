@@ -626,7 +626,12 @@ impl Execution<'_> {
             .update_and_publish(
                 |state| {
                     state.paused_native_turn = None;
-                    state.capacity_retry_at = None;
+                    // Until a replacement binds, the checkpoint can still
+                    // describe a settled controller refusal. Preserve its
+                    // reporting marker through a restart during preparation.
+                    if !state.native_recovery_capacity_refused() {
+                        state.capacity_retry_at = None;
+                    }
                     state.provider_failed = None;
                 },
                 move |db| {

@@ -480,7 +480,9 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             recovery_pending: Some(true),
             finished_at: Some(None),
             capacity_wait_until: Some(None),
-            account_wait_reason: Some(Some("Recovering after worker restart.".into())),
+            // The controller clears a pending disk wait only after startup.
+            account_wait_reason: (!disk_wait::pending_admission(&run))
+                .then(|| Some("Recovering after worker restart.".into())),
             ..Default::default()
         };
         db.change_run(id, patch)?;

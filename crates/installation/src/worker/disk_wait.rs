@@ -201,6 +201,17 @@ pub(super) fn disk_candidates(reason: &str, ids: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+pub(super) fn pending_admission(state: &cairn_contracts::ExecutionState) -> bool {
+    state.status == crate::run_status::RunStatus::Running
+        && state.cancel_requested_at.is_none()
+        && state.account_required.is_none()
+        && state
+            .account_wait_reason
+            .as_deref()
+            .and_then(disk_wait)
+            .is_some()
+}
+
 pub(crate) fn disk_wait(reason: &str) -> Option<DiskWait> {
     disk_wait_detail(reason.strip_prefix(CAPACITY_WAIT_REASON)?.trim_start())
 }
