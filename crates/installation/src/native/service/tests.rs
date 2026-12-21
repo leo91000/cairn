@@ -2726,6 +2726,7 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
         .unwrap();
     let recovery = controller.recovery.worker(&attempt);
     recovery.register(ticket.clone());
+    recovery.confirm_fence();
     std::fs::remove_file(marker).unwrap();
     let heartbeat = tokio::time::timeout(Duration::from_secs(3), body.next())
         .await
@@ -2736,17 +2737,25 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
 
     // The ticket still owns quarantine. A delayed cleanup can only report
     // failure after the observation budget and proof of a workload fence.
+    let unfenced =
+        cleanup::RecoveryTickets::new(&HashMap::from([(run, attempt.clone())]), Vec::new());
+    unfenced.worker(&attempt).register(ticket.clone());
     tokio::time::pause();
     tokio::time::advance(super::super::cleanup::WAIT).await;
     tokio::time::resume();
     let interrupted = json!({ "StatusCode": crate::runner::CONTROLLER_INTERRUPTED });
-    assert!(
-        controller
-            .recovery
-            .wait_result(&attempt, interrupted.clone())
-            .is_none()
-    );
-    recovery.confirm_fence();
+    assert!(unfenced.wait_result(&attempt, interrupted).is_none());
+    for record in [
+        exit_record(0, false, None),
+        exit_record(75, false, None),
+        exit_record(70, true, None),
+    ] {
+        let value: Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(
+            controller.recovery.wait_result(&attempt, value.clone()),
+            Some(value)
+        );
+    }
     let stalled = controller.wait(&attempt, true);
     let bytes = tokio::time::timeout(
         Duration::from_secs(3),

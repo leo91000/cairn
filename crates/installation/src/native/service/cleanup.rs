@@ -318,10 +318,20 @@ impl RecoveryTickets {
         let Some(recovery) = self.0.get(id) else {
             return Some(result);
         };
-        if crate::runner::native_cleanup_failure(&result, id).is_some() {
+        // Only preserve_interrupted_exit publishes an unfinalized interruption.
+        // A crash between a final write and unlink must not hide that verdict.
+        if result["StatusCode"] != crate::runner::CONTROLLER_INTERRUPTED
+            || result["PhysicalFinalized"] == true
+            || result["FinalizationFailed"] == true
+            || !result["NativeCleanup"].is_null()
+        {
             return Some(result);
         }
+
         let (ticket, started) = recovery.registered.get()?;
+        // A failure requires a pending observation *after* the deadline and fence.
+        let can_report = started.elapsed() >= super::super::cleanup::WAIT
+            && recovery.fenced.load(std::sync::atomic::Ordering::Acquire);
         let super::super::cleanup::Outcome::Pending(message) = ticket.current() else {
             return Some(result);
         };
@@ -329,9 +339,7 @@ impl RecoveryTickets {
         // Retirement can stall after the ordinary exit is committed, even
         // while clearing quarantine. Preserve that exit on disk and report a
         // bounded failure without taking the worker's completion lock.
-        if started.elapsed() < super::super::cleanup::WAIT
-            || !recovery.fenced.load(std::sync::atomic::Ordering::Acquire)
-        {
+        if !can_report {
             return None;
         }
         let reason = serde_json::from_value(result["TerminalReason"].clone()).ok();
