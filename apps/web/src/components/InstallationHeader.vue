@@ -38,14 +38,11 @@ function select(next: string) {
     role="group"
     aria-label="Installation"
   >
-    <img
-      src="/brand/cairn-app-dark.svg"
-      alt=""
-      width="36"
-      height="36"
-      class="shrink-0"
+    <span
+      class="cairn-app-tile shrink-0"
+      aria-hidden="true"
       :class="sidebar ? 'size-8 rounded-[9px]' : 'size-9 rounded-[10px]'"
-    >
+    />
     <div v-if="switcher" class="flex min-w-0 flex-1 flex-col">
       <VirtualSelect
         :model-value="current.id"

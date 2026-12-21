@@ -1,3 +1,5 @@
+import type { ConversationExecution } from '../../../packages/contracts/generated/typescript/ConversationExecution'
+import type { TimelineEntry } from '../../../packages/contracts/live'
 import {
   describe,
   expect,
@@ -485,5 +487,189 @@ describe('analytics', () => {
     runtimeLoaded.resetIfIdentified()
     expect(sdkLoaded.reset).toHaveBeenCalledTimes(1)
     expect(sdkLoaded.has_opted_out_capturing()).toBe(true)
+  })
+})
+
+describe('observed conversation turns', () => {
+  function setup() {
+    const sdk = fakePostHog()
+    const runtime = createAnalyticsRuntime({
+      initialConfig: { apiKey: 'fixture' },
+      readPreference: () => true,
+      writePreference() {},
+      loadSdk: async () => sdk as any,
+    })
+    runtime.identify('account', '')
+    return { sdk, runtime }
+  }
+
+  const run = {
+    chatId: 'private-chat',
+    chatExecution: { messageId: 'private-message' },
+    provider: 'claude',
+    status: 'running',
+  } as ConversationExecution
+
+  function card(position: number, createdAt: number, content: TimelineEntry['content']): TimelineEntry {
+    return {
+      id: String(position),
+      chatId: run.chatId,
+      position,
+      revision: position,
+      source: position,
+      turn: 1,
+      attempt: 0,
+      createdAt,
+      updatedAt: createdAt,
+      content,
+    }
+  }
+
+  const cards = [
+    card(10, 1500, {
+      kind: 'userMessage',
+      messageId: 'private-message',
+      sentAt: 1000,
+      text: 'private request',
+      attachments: [],
+    }),
+    card(11, 1600, {
+      kind: 'agentMessage',
+      itemId: 'error',
+      state: 'done',
+      echo: true,
+      text: 'error',
+    }),
+    card(12, 2000, {
+      kind: 'agentMessage',
+      itemId: 'item',
+      state: 'running',
+      text: 'private response',
+    }),
+  ]
+
+  it('times the first observed nonblank revision, ignoring empty starts and later deltas', async () => {
+    const { sdk, runtime } = setup()
+    const frame = (updatedAt: number, text: string): TimelineEntry[] => [
+      cards[0]!,
+      {
+        ...cards[2]!,
+        updatedAt,
+        content: {
+          kind: 'agentMessage',
+          itemId: 'item',
+          state: 'running',
+          text,
+        },
+      },
+    ]
+    runtime.turnSent(run.chatId, 'private-message')
+    runtime.observeTurn(run, frame(2000, ''))
+    runtime.observeTurn(run, frame(5000, 'first'))
+    runtime.observeTurn({ ...run, status: 'succeeded' }, frame(7000, 'first reply'))
+    await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalledWith('conversation_first_response_received', expect.objectContaining({ latency_ms: 4000 })))
+  })
+
+  it.each([true, false])('keeps the first real reply through retry and reconnect (recent window %s)', async (recent) => {
+    const { sdk, runtime } = setup()
+    const error = card(11, 1600, {
+      kind: 'agentMessage',
+      itemId: 'error',
+      state: 'done',
+      text: 'error',
+    })
+    runtime.turnSent(run.chatId, 'private-message')
+    runtime.observeTurn(run, [cards[0]!, error])
+    runtime.observeTurn({ ...run, status: 'queued' }, cards.slice(0, 2))
+    runtime.observeTurn(run, cards)
+    const completed = [...cards.slice(0, 2), { ...cards[2]!, updatedAt: 30000 }]
+    runtime.observeTurn({ ...run, status: 'succeeded' }, recent ? completed.slice(2) : completed)
+    await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalledWith('conversation_first_response_received', expect.objectContaining({ latency_ms: 1000 })))
+  })
+
+  it('uses server timestamps and emits only once for a locally submitted turn across replay', async () => {
+    const { sdk, runtime } = setup()
+    const done = { ...run, status: 'succeeded' as const }
+    runtime.observeTurn(done, cards)
+    runtime.turnSent(run.chatId, 'private-message')
+    runtime.observeTurn({ ...done, chatId: 'different' }, cards)
+    runtime.observeTurn(run, cards.slice(0, 2))
+    expect(sdk.capture).not.toHaveBeenCalled()
+    runtime.observeTurn(run, cards)
+    runtime.observeTurn(done, cards)
+    runtime.turnSent(run.chatId, 'private-message')
+    runtime.observeTurn(done, cards)
+    await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalledTimes(2))
+    expect(sdk.capture).toHaveBeenNthCalledWith(1, 'conversation_first_response_received', expect.objectContaining({ coding_agent: 'claude', latency_ms: 1000 }))
+    expect(sdk.capture).toHaveBeenNthCalledWith(2, 'conversation_run_finished', expect.objectContaining({ coding_agent: 'claude', status: 'succeeded' }))
+    expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain('private')
+  })
+
+  it.each([
+    { withText: false, planAt: 2200, latency: 1200 },
+    { withText: true, planAt: 1800, latency: 800 },
+    { withText: true, planAt: 2200, latency: 1000 },
+  ])('includes completed plans for this request only ($withText, $planAt)', async ({ withText, planAt, latency }) => {
+    const { sdk, runtime } = setup()
+    const plan = (id: number, createdAt: number, changes = {}) => ({
+      id,
+      createdAt,
+      chatId: run.chatId,
+      type: 'item.completed',
+      text: '',
+      payload: {
+        item: {
+          type: 'proposed_plan',
+          request_id: 'private-message',
+          text: 'private plan',
+          ...changes,
+        },
+      },
+    })
+    const events = [
+      plan(9, 1550),
+      plan(11, 1600, { parent_id: 'child' }),
+      plan(12, 1650, { request_id: 'another' }),
+      plan(13, 1700, { text: '' }),
+      plan(14, planAt),
+    ]
+    runtime.turnSent(run.chatId, 'private-message')
+    runtime.observeTurn({ ...run, status: 'succeeded' }, withText ? cards : cards.slice(0, 1), events)
+    await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalledWith('conversation_run_finished', expect.objectContaining({ responded: true })))
+    expect(sdk.capture).toHaveBeenCalledWith('conversation_first_response_received', expect.objectContaining({ latency_ms: latency }))
+    expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain('private')
+  })
+
+  it.each(['live', 'replay'])('excludes a reply later marked as a failure echo during %s', async (mode) => {
+    const { sdk, runtime } = setup()
+    const failed = { ...run, status: 'failed' as const }
+    const revised = cards.map(card => card.content.kind === 'agentMessage'
+      ? { ...card, content: { ...card.content, echo: true } }
+      : card)
+    runtime.turnSent(run.chatId, 'private-message')
+    if (mode === 'live')
+      runtime.observeTurn(run, cards)
+    runtime.observeTurn(failed, revised)
+    await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalledWith('conversation_run_finished', expect.objectContaining({ responded: false, status: 'failed' })))
+    expect(sdk.capture).toHaveBeenCalledTimes(1)
+  })
+
+  it('forgets pending turns on opt-out, reset or account change', async () => {
+    const { sdk, runtime } = setup()
+    await vi.waitFor(() => expect(sdk.identify).toHaveBeenCalled())
+    const done = { ...run, status: 'succeeded' as const }
+    runtime.turnSent(run.chatId, 'private-message')
+    runtime.setEnabled(false)
+    runtime.setEnabled(true)
+    runtime.observeTurn(done, cards)
+    runtime.turnSent(run.chatId, 'private-message')
+    runtime.reset()
+    runtime.observeTurn(done, cards)
+    runtime.identify('account', '')
+    runtime.turnSent(run.chatId, 'private-message')
+    runtime.identify('other', '')
+    runtime.observeTurn(done, cards)
+    expect(sdk.capture.mock.calls.flat()).not.toContain('conversation_first_response_received')
+    expect(sdk.capture.mock.calls.flat()).not.toContain('conversation_run_finished')
   })
 })

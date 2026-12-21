@@ -167,6 +167,8 @@ dependencies {
 }
 
 tasks.withType<Test>().configureEach {
+    // A Robolectric activity can create the same default clients as the shipped APK.
+    systemProperty("cairn.unitTest", "true")
     maxHeapSize = "512m"
     maxParallelForks = 1
     // Recycle the worker before Robolectric's SDKs and UI fixtures fill the heap.

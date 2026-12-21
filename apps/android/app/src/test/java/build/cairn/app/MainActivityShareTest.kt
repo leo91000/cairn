@@ -4,10 +4,12 @@ import android.app.Application
 import android.content.Intent
 import android.os.Bundle
 import androidx.compose.runtime.MutableState
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
+import build.cairn.app.data.CairnViewModel
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Before
@@ -41,6 +43,10 @@ class MainActivityShareTest {
         // The system restores the original launch intent after process death.
         val launch = share("https://cairn.example/authorize?client_id=first")
         val first = Robolectric.buildActivity(MainActivity::class.java, launch).setup()
+        // Even when the APK is configured for production, the default view model
+        // in a JVM test must never start a real Beacon session.
+        val vm = ViewModelProvider(first.get())[CairnViewModel::class.java]
+        assertEquals("", vm.state.value.origin)
         assertEquals("https://cairn.example/authorize?client_id=first", first.get().pendingShare())
         first.newIntent(share("https://cairn.example/authorize?client_id=second"))
         val saved = Bundle()

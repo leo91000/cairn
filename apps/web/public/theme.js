@@ -18,6 +18,7 @@
     root.dataset.themePreference = preference
     root.style.colorScheme = resolved
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', resolved === 'dark' ? '#0f0f14' : '#f4f2ec')
+    document.querySelector('link[rel="icon"]')?.setAttribute('href', resolved === 'dark' ? '/brand/cairn-app-dark.svg' : '/favicon.svg')
     for (const subscriber of subscribers)
       subscriber(preference)
   }
