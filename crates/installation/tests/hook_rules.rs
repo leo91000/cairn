@@ -944,7 +944,8 @@ async fn both_tools_show_guarded_launches_without_disclosing_the_chat_to_handler
     f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
     let public = common::relay_fixture::grant(&f.s, &["read", "manage", "run"]).await;
     let hour = (cairn_installation::config::now() / 3_600_000 + 6) % 24;
-    let created = f.mcp("/mcp", &public, "create_hook_rule", json!({
+    let creation = json!({
+        "creationId": cairn_installation::config::id(),
         "definition": {
             "name": "Daily review",
             "trigger": { "type": "clock", "cron": format!("0 {hour} * * *"), "timezone": "UTC" },
@@ -954,7 +955,10 @@ async fn both_tools_show_guarded_launches_without_disclosing_the_chat_to_handler
             "handler": { "tools": [] },
             "code": "const r = await cairn.startAgent({prompt: 'Review', unlessRuleWorking: true}); if (r.skipped && r.conversationId) throw new Error('unexpected chat')"
         }
-    })).await;
+    });
+    let created = f
+        .mcp("/mcp", &public, "create_hook_rule", creation.clone())
+        .await;
     assert!(!refused(&created), "{created}");
     let rule = text(mcp_result(&created), "id");
     let input = json!({ "ruleId": rule });
@@ -1009,6 +1013,25 @@ async fn both_tools_show_guarded_launches_without_disclosing_the_chat_to_handler
         assert_eq!(mcp_result(&detail)["repeatedOverlap"], overlap);
         assert_eq!(mcp_result(&detail)["blocks"], json!([]));
     }
+
+    // A write-only grant gets neither the overlap nor its conversation ID
+    // when a mutation returns an existing rule.
+    let manager = common::relay_fixture::grant(&f.s, &["manage"]).await;
+    for (operation, args) in [
+        ("create_hook_rule", creation),
+        (
+            "set_hook_rule_enabled",
+            json!({ "ruleId": rule, "enabled": true }),
+        ),
+    ] {
+        let response = f.mcp("/mcp", &manager, operation, args).await;
+        assert!(!refused(&response), "{response}");
+        let saved = mcp_result(&response);
+        assert_eq!(saved["id"], rule);
+        assert!(saved.get("repeatedOverlap").is_none());
+    }
+    let readable = f.mcp("/mcp", &public, "get_hook_rule", input.clone()).await;
+    assert_eq!(mcp_result(&readable)["repeatedOverlap"], overlap);
 
     // Holding the queue releases the slot without deleting the pending input.
     f.s.chat_pause(text(chat, "id"), true).await.unwrap();

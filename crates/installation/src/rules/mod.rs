@@ -612,19 +612,26 @@ fn next_run(db: &Db<'_>, row: &RuleRow, blocks: &[HookRuleBlock]) -> Result<Opti
         .and_then(|schedule| schedule.next_run))
 }
 
-pub(crate) fn view(db: &Db<'_>, id: &str, viewer: &Viewer) -> Result<HookRule> {
+fn view(db: &Db<'_>, id: &str, viewer: &Viewer, actor: &Actor) -> Result<HookRule> {
     let (row, version) = current(db, id)?;
     let definition = version.definition.clone();
     let blocks = blocks(db, &row, &definition)?;
     let allowed = allowed(db, &row, &definition, &blocks, viewer)?;
     let next_run = next_run(db, &row, &blocks)?;
+    // A public write can return an existing rule, including on an idempotent
+    // retry. Acting for its creator does not confer the grant's read scope.
+    let repeated_overlap = if actor.require_scope("read").is_ok() {
+        engine::repeated_overlap(db, &row, allowed.view_details)?
+    } else {
+        None
+    };
     Ok(HookRule {
         id: HookRuleId(uuid(&row.id)?),
         creator_account_id: row.creator_account_id.clone(),
         revision: row.revision.clone(),
         version: row.version,
         blocks,
-        repeated_overlap: engine::repeated_overlap(db, &row, allowed.view_details)?,
+        repeated_overlap,
         allowed,
         warnings: validation::warnings(db, &definition, &row.creator_account_id)?,
         native_authority: version.native_authority(),
@@ -761,7 +768,7 @@ pub(crate) async fn create(
                         "This creation identity belongs to another rule.",
                     ));
                 }
-                return view(db, &rule, &viewer);
+                return view(db, &rule, &viewer, &actor);
             }
             let instances = prepared?;
             author.unblocked(db, &writer)?;
@@ -773,7 +780,7 @@ pub(crate) async fn create(
                 &json!({ "ruleId": row.id, "creator": row.creator_account_id }),
             )?;
             warn_open(db, &author, &writer, &rule, &input.definition)?;
-            view(db, &rule, &viewer)
+            view(db, &rule, &viewer, &actor)
         })
         .await
 }
@@ -819,7 +826,7 @@ pub(crate) async fn replace(
                 &json!({ "ruleId": row.id, "version": row.version }),
             )?;
             warn_open(db, &author, &writer, &rule, &input.definition)?;
-            view(db, &rule, &viewer)
+            view(db, &rule, &viewer, &actor)
         })
         .await
 }
@@ -899,7 +906,7 @@ where
                 engine::clock::sync_schedule(db, &row, &version.definition, false)?;
             }
             db.audit(action, &json!({ "ruleId": row.id }))?;
-            view(db, &rule, &viewer)
+            view(db, &rule, &viewer, &actor)
         })
         .await
 }
@@ -1082,7 +1089,7 @@ pub(crate) async fn duplicate(
                         "This creation identity belongs to another rule.",
                     ));
                 }
-                return view(db, &copy, &viewer);
+                return view(db, &copy, &viewer, &actor);
             }
             author.unblocked(db, &writer)?;
             fresh_identity(db, &copy)?;
@@ -1115,7 +1122,7 @@ pub(crate) async fn duplicate(
                 &json!({ "ruleId": row.id, "sourceId": source }),
             )?;
             warn_open(db, &author, &writer, &copy, &version.definition)?;
-            view(db, &copy, &viewer)
+            view(db, &copy, &viewer, &actor)
         })
         .await
 }
@@ -1170,7 +1177,7 @@ pub(crate) async fn get(s: &Service, input: HookRuleInput, actor: Actor) -> Resu
     s.store
         .read(move |db| {
             actor.authorize(db)?;
-            view(db, &input.rule_id.to_string(), &viewer)
+            view(db, &input.rule_id.to_string(), &viewer, &actor)
         })
         .await
 }
@@ -1502,6 +1509,7 @@ fn template_creation(
     db: &Db<'_>,
     key: &str,
     viewer: &Viewer,
+    actor: &Actor,
 ) -> Result<Option<InstallHookRuleTemplateOutput>> {
     let Some(creation) = db.kv_as::<TemplateCreation>(key)? else {
         return Ok(None);
@@ -1521,7 +1529,7 @@ fn template_creation(
                 "This creation identity belongs to another account.",
             ));
         }
-        rules.push(view(db, &id, viewer)?);
+        rules.push(view(db, &id, viewer, actor)?);
     }
     Ok(Some(InstallHookRuleTemplateOutput { rules }))
 }
@@ -1552,7 +1560,7 @@ pub(crate) async fn install_template(
                 retry_actor.authorize(db)?;
                 let writer = author.writer(db)?;
                 let viewer = writer.viewer();
-                template_creation(db, &retry_key, &viewer)
+                template_creation(db, &retry_key, &viewer, &retry_actor)
             })
             .await?;
         if let Some(existing) = existing {
@@ -1599,7 +1607,7 @@ pub(crate) async fn install_template(
                 writer.source = HookRuleSource::Template;
             }
             let viewer = writer.viewer();
-            if let Some(existing) = template_creation(db, &creation_key, &viewer)? {
+            if let Some(existing) = template_creation(db, &creation_key, &viewer, &actor)? {
                 return Ok(existing);
             }
             author.unblocked(db, &writer)?;
@@ -1634,7 +1642,7 @@ pub(crate) async fn install_template(
             )?;
             let rules = ids
                 .iter()
-                .map(|id| view(db, id, &viewer))
+                .map(|id| view(db, id, &viewer, &actor))
                 .collect::<Result<_>>()?;
             Ok(InstallHookRuleTemplateOutput { rules })
         })
