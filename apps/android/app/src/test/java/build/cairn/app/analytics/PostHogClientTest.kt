@@ -75,6 +75,11 @@ class PostHogClientTest {
             client.observeTurn(run, cards)
             client.turnSent(run.chatId, "private-message")
             client.observeTurn(run.copy(chatId = "other"), cards)
+            val response = cards[1].content as TimelineContent.B
+            val blank = cards[1].copy(updatedAt = 2000, content = response.copy(text = ""))
+            client.observeTurn(run, listOf(cards[0], blank))
+            val first = cards[1].copy(updatedAt = 2500, content = response.copy(text = "p"))
+            client.observeTurn(run, listOf(cards[0], first))
             repeat(2) { client.observeTurn(run, cards) }
             repeat(2) { client.observeTurn(run.copy(status = "succeeded"), cards) }
             client.turnSent(run.chatId, "private-message")
@@ -149,7 +154,7 @@ class PostHogClientTest {
                 batch[0].jsonObject["event"]!!.jsonPrimitive.content,
             )
             assertEquals(
-                "1000",
+                "1500",
                 batch[0]
                     .jsonObject["properties"]!!
                     .jsonObject["latency_ms"]!!

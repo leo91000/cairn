@@ -509,27 +509,66 @@ describe('observed conversation turns', () => {
     provider: 'claude',
     status: 'running',
   } as ConversationExecution
+
+  function card(position: number, createdAt: number, content: TimelineEntry['content']): TimelineEntry {
+    return {
+      id: String(position),
+      chatId: run.chatId,
+      position,
+      revision: position,
+      source: position,
+      turn: 1,
+      attempt: 0,
+      createdAt,
+      updatedAt: createdAt,
+      content,
+    }
+  }
+
   const cards = [
-    {
-      chatId: run.chatId,
-      source: 10,
-      position: 10,
-      createdAt: 1500,
-      content: { kind: 'userMessage', messageId: 'private-message', sentAt: 1000 },
-    },
-    {
-      chatId: run.chatId,
-      position: 11,
-      createdAt: 1600,
-      content: { kind: 'agentMessage', echo: true, text: 'error' },
-    },
-    {
-      chatId: run.chatId,
-      position: 12,
-      createdAt: 2000,
-      content: { kind: 'agentMessage', text: 'private response' },
-    },
-  ] as TimelineEntry[]
+    card(10, 1500, {
+      kind: 'userMessage',
+      messageId: 'private-message',
+      sentAt: 1000,
+      text: 'private request',
+      attachments: [],
+    }),
+    card(11, 1600, {
+      kind: 'agentMessage',
+      itemId: 'error',
+      state: 'done',
+      echo: true,
+      text: 'error',
+    }),
+    card(12, 2000, {
+      kind: 'agentMessage',
+      itemId: 'item',
+      state: 'running',
+      text: 'private response',
+    }),
+  ]
+
+  it('times the first observed nonblank revision, ignoring empty starts and later deltas', async () => {
+    const { sdk, runtime } = setup()
+    const frame = (updatedAt: number, text: string): TimelineEntry[] => [
+      cards[0]!,
+      {
+        ...cards[2]!,
+        updatedAt,
+        content: {
+          kind: 'agentMessage',
+          itemId: 'item',
+          state: 'running',
+          text,
+        },
+      },
+    ]
+    runtime.turnSent(run.chatId, 'private-message')
+    runtime.observeTurn(run, frame(2000, ''))
+    runtime.observeTurn(run, frame(5000, 'first'))
+    runtime.observeTurn({ ...run, status: 'succeeded' }, frame(7000, 'first reply'))
+    await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalledWith('conversation_first_response_received', expect.objectContaining({ latency_ms: 4000 })))
+  })
 
   it('uses server timestamps and emits only once for a locally submitted turn across replay', async () => {
     const { sdk, runtime } = setup()

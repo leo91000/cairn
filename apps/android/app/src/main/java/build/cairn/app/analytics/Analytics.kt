@@ -85,7 +85,13 @@ class PostHogClient(
     private val deviceProperties: () -> Map<String, Any> = ::defaultDeviceProperties,
     private val nowIso: () -> String = { Instant.now().toString() },
 ) {
-    private data class Turn(val chatId: String, var finished: Boolean = false)
+    private data class FirstText(val position: Long, val at: Long)
+
+    private data class Turn(
+        val chatId: String,
+        var finished: Boolean = false,
+        var firstText: FirstText? = null,
+    )
 
     private val lock = Any()
     private val turns = linkedMapOf<String, Turn>()
@@ -271,16 +277,16 @@ class PostHogClient(
         events: List<ChatEvent> = emptyList(),
     ) {
         val messageId = run.chatExecution?.messageId ?: return
-        if (run.status !in listOf("succeeded", "failed", "cancelled", "interrupted")) return
         synchronized(lock) {
             val turn = turns[messageId] ?: return
             if (turn.finished || turn.chatId != run.chatId) return
 
-            // A failure can retroactively mark a reply as an echo. Keep the settled
-            // message ID so another acknowledgement cannot double-count this turn.
-            turn.finished = true
+            // Retain finished IDs in case the same send is acknowledged twice.
+            turn.finished = run.status in listOf("succeeded", "failed", "cancelled", "interrupted")
+            val latency = observeReply(turn, messageId, cards, events)
+            if (!turn.finished) return
+
             val provider = run.provider ?: run.snapshot?.agent?.provider ?: "unknown"
-            val latency = firstResponseLatency(cards, events, run.chatId, messageId)
             if (latency != null) {
                 track(
                     "conversation_first_response_received",
@@ -298,14 +304,18 @@ class PostHogClient(
         }
     }
 
-    private fun firstResponseLatency(
+    private fun observeReply(
+        turn: Turn,
+        messageId: String,
         cards: List<TimelineEntry>,
         events: List<ChatEvent>,
-        chatId: String,
-        messageId: String,
     ): Long? {
+        // A streaming card may start empty. Remember its first nonblank revision,
+        // then check the settled card for failure echoes before counting it.
+        if (!turn.finished && turn.firstText != null) return null
+        val chatId = turn.chatId
         val request =
-            cards.firstOrNull {
+            cards.lastOrNull {
                 it.chatId == chatId && (it.content as? TimelineContent.A)?.messageId == messageId
             } ?: return null
         val sentAt = (request.content as TimelineContent.A).sentAt
@@ -316,15 +326,19 @@ class PostHogClient(
             if (
                 card.chatId != chatId ||
                     card.position <= request.position ||
-                    card.createdAt < sentAt
+                    card.updatedAt < sentAt
             )
                 continue
             val content = card.content
             if (content is TimelineContent.B && content.echo != true && content.text.isNotBlank()) {
-                first = card.createdAt
+                if (turn.firstText?.position != card.position)
+                    turn.firstText = FirstText(card.position, card.updatedAt)
+                first = turn.firstText?.at
                 break
             }
         }
+
+        if (!turn.finished) return null
 
         // A plan can be the entire response. It lives in activity events.
         for (event in events) {

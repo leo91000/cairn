@@ -393,21 +393,37 @@ export interface AnalyticsRuntimeOptions {
   buildId?: string
 }
 
-function firstResponseLatency(cards: readonly TimelineEntry[], events: readonly ChatEvent[], chatId: string, messageId: string) {
-  const request = cards.find(card => card.chatId === chatId && card.content.kind === 'userMessage' && card.content.messageId === messageId)
+interface ObservedTurn {
+  chatId: string
+  finished: boolean
+  firstText?: { position: number, at: number }
+}
+
+function observeReply(turn: ObservedTurn, messageId: string, cards: readonly TimelineEntry[], events: readonly ChatEvent[]) {
+  // A streaming card may start empty. Keep the time of its first nonblank
+  // revision and recheck the card for failure echoes at the end of the turn.
+  if (!turn.finished && turn.firstText)
+    return
+  const chatId = turn.chatId
+  const request = cards.findLast(card => card.chatId === chatId && card.content.kind === 'userMessage' && card.content.messageId === messageId)
   if (request?.content.kind !== 'userMessage' || request.content.sentAt <= 0)
-    return undefined
+    return
   const sentAt = request.content.sentAt
   let first: number | undefined
   for (const card of cards) {
-    if (card.chatId !== chatId || card.position <= request.position || card.createdAt < sentAt)
+    if (card.chatId !== chatId || card.position <= request.position || card.updatedAt < sentAt)
       continue
     const content = card.content
     if (content.kind === 'agentMessage' && !content.echo && content.text.trim()) {
-      first = card.createdAt
+      if (turn.firstText?.position !== card.position)
+        turn.firstText = { position: card.position, at: card.updatedAt }
+      first = turn.firstText.at
       break
     }
   }
+
+  if (!turn.finished)
+    return
 
   // A plan can be the entire response. It lives in activity events, not reply cards.
   for (const event of events) {
@@ -441,7 +457,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
   let pendingReset = false
   let pendingResetIfIdentified = false
   // Only correlate turns submitted on this client. Never persist or send these IDs.
-  const turns = new Map<string, { chatId: string, finished: boolean }>()
+  const turns = new Map<string, ObservedTurn>()
   let lastScreen: AnalyticsScreen | '' = ''
   let currentContext: AnalyticsContext = { installationRole: 'none', transportRoute: 'none' }
   const pending: PendingOperation[] = []
@@ -696,15 +712,14 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     const turn = turns.get(messageId)
     if (!turn || turn.finished || turn.chatId !== run.chatId)
       return
-    if (!['succeeded', 'failed', 'cancelled', 'interrupted'].includes(run.status))
+    // Retain finished IDs in case the same send is acknowledged twice.
+    turn.finished = ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(run.status)
+    const latency = observeReply(turn, messageId, cards, events)
+    if (!turn.finished)
       return
 
-    // A later failure can mark a previously visible reply as an echo. Use the
-    // settled timeline, retaining the ID in case the same send is acknowledged twice.
-    turn.finished = true
     const provider = run.provider ?? run.snapshot?.agent?.provider
     const codingAgent = provider && ['claude', 'codex', 'opencode', 'antigravity'].includes(provider) ? provider : 'unknown'
-    const latency = firstResponseLatency(cards, events, run.chatId, messageId)
     if (latency !== undefined)
       track('conversation_first_response_received', { coding_agent: codingAgent, latency_ms: latency })
     track('conversation_run_finished', { coding_agent: codingAgent, status: run.status, responded: latency !== undefined })
