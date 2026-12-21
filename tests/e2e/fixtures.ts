@@ -466,35 +466,30 @@ export async function expectFollowing(page: Page) {
   await page.setViewportSize(viewport)
 }
 
-// The conversation menu: a dropdown on desktop, a bottom sheet on phones.
 export async function openChatDetails(page: Page) {
-  const mobile = (page.viewportSize()?.width ?? 1280) <= 640
-  await page.getByRole('button', { name: 'Chat details', exact: true }).click()
-  // On desktop the summary heads the dropdown beside its role="menu".
-  const menu = page.getByRole(mobile ? 'dialog' : 'menu', { name: 'Chat details', exact: true })
-  await expect(menu).toBeVisible()
-  const details = mobile ? menu : menu.locator('..')
-  return {
-    details,
-    action: (name: string) => details.getByRole(mobile ? 'button' : 'menuitem', { name, exact: true }),
-  }
+  await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+  const details = page.getByTestId('conversation-panel')
+  await details.locator('summary').click()
+  return { details, action: (name: string) => details.getByRole('button', { name, exact: true }) }
 }
 
 export async function closeChatDetails(page: Page) {
-  const mobile = (page.viewportSize()?.width ?? 1280) <= 640
-  if (mobile)
-    await page.getByRole('dialog', { name: 'Chat details', exact: true }).getByRole('button', { name: 'Close dialog', exact: true }).click()
-  else
-    await page.keyboard.press('Escape')
-  await expect(page.getByRole(mobile ? 'dialog' : 'menu', { name: 'Chat details', exact: true })).toBeHidden()
+  const panel = page.getByTestId('conversation-panel')
+  await panel.getByRole('button', { name: 'Close conversation panel' }).click()
+  await expect(panel).toBeHidden()
 }
 
-// The status the conversation header names when it needs a look: beside the title, or under it on phones.
-export function headerStatus(page: Page, text: string | RegExp) {
-  return page.locator('.chat-header [data-header-status]').filter({ hasText: text }).filter({ visible: true })
+export async function expectPanelStatus(page: Page, text: string | RegExp) {
+  const { details } = await openChatDetails(page)
+  await expect(details.getByText(text, { exact: true })).toBeVisible()
+  await closeChatDetails(page)
 }
 
-// The header stays quiet while the agent works or waits: its status lives in the conversation menu.
+export async function openPhoneConversations(page: Page) {
+  await page.locator('.chat-header h1 button').click()
+  await page.getByRole('dialog', { name: 'Conversation title' }).getByRole('button', { name: 'Conversations' }).click()
+}
+
 export async function expectChatReady(page: Page) {
   const { details } = await openChatDetails(page)
   await expect(details.getByText('Ready', { exact: true })).toBeVisible()

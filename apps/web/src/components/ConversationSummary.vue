@@ -4,7 +4,7 @@ import type { ContextSummary } from '../context-usage'
 import { providers } from '../../../../packages/contracts/accounts'
 import AgentAvatar from './AgentAvatar.vue'
 
-// The top of the conversation menu: who works here and how full its context is, which the
+// The top of the conversation panel: who works here and how full its context is, which the
 // header leaves out until something needs a look.
 defineProps<{
   /** The full title, which the header may truncate. */
@@ -25,7 +25,7 @@ defineProps<{
 
 <template>
   <div>
-    <p v-if="title && !loading" class="m-0! px-2.5 pt-1 pb-1 text-sm font-semibold leading-snug wrap-anywhere">
+    <p v-if="title && !loading" class="m-0! px-2.5 pt-1 pb-1 font-heading text-lg font-bold leading-snug wrap-anywhere">
       {{ title }}
     </p>
     <div v-if="!loading" class="flex items-center gap-2.5 px-2.5 pt-2 pb-3">
@@ -34,15 +34,16 @@ defineProps<{
         :identity="agentId"
         :size="28"
         :harness="provider"
+        :working="working"
       />
       <div class="min-w-0 text-xs leading-snug">
         <!-- A long agent name truncates before the status does. -->
-        <p class="m-0! flex min-w-0 font-semibold text-ink">
+        <p class="m-0! flex min-w-0 flex-wrap font-semibold text-ink">
           <span class="truncate">{{ agentName }}</span><template v-if="status">
-            <span aria-hidden="true" class="shrink-0 whitespace-pre text-muted"> · </span><span class="shrink-0" :class="failed ? 'text-coral' : working ? 'font-normal text-accent' : 'font-normal text-muted'">{{ status }}</span>
+            <span aria-hidden="true" class="shrink-0 whitespace-pre text-muted"> · </span><span class="min-w-0 wrap-anywhere" :class="failed ? 'text-danger' : working ? 'font-normal text-accent' : 'font-normal text-muted'">{{ status }}</span>
           </template>
         </p>
-        <p class="m-0! truncate text-muted">
+        <p class="m-0! wrap-anywhere text-muted">
           {{ [provider && providers[provider].label, projectName ? `Project ${projectName}` : 'No project'].filter(Boolean).join(' · ') }}
         </p>
       </div>

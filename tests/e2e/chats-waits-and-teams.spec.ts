@@ -5,7 +5,7 @@ import {
   signIn as authenticateWorkspace,
   expect,
   expectChatReady,
-  headerStatus,
+  expectPanelStatus,
   isolatedWorkspaceTest,
   test,
   useRelayForHttpMocks,
@@ -46,7 +46,7 @@ isolatedWorkspaceTest('a durable scheduled wait stays out of Unread and resumes 
   const card = page.locator('.chat-wait')
   await expect(card).toHaveCount(1)
   await expect(card).toContainText(/Resumes at .+Wait for CI.*in \d+ min/)
-  await expect(headerStatus(page, /^Resumes in \d+ min$/)).toBeVisible()
+  await expectPanelStatus(page, /^Resumes in \d+ min$/)
   await expect(page.getByRole('button', { name: 'Cancel scheduled wait', exact: true })).toBeVisible()
   await expect(page.getByRole('textbox', { name: 'Message' })).toHaveAttribute('placeholder', 'Reply now — this cancels the wait')
   // The Fil lists it apart, until it resumes.
@@ -168,7 +168,7 @@ test('a turn that never ends after its wait shows it blocks the resume and resum
   await authenticateWorkspace(page)
   const card = page.locator('.chat-wait')
   await expect(card).toContainText(/The previous turn is blocking the resume.*Wait for the test suite/)
-  await expect(headerStatus(page, 'Wait blocked')).toBeVisible()
+  await expectPanelStatus(page, 'Wait blocked')
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 844 })
     await expect(card).toBeVisible()
@@ -332,23 +332,15 @@ test('a durable condition wait follows a dependency across restart and queue pau
     await page.goto(workspacePath(`/chats/${chat.id}`))
     await authenticateWorkspace(page)
     await expect(page.locator('.chat-wait')).toContainText(/Waiting for a delegated task to finish.*Join dependency.*up to \d+ min/)
-    await expect(headerStatus(page, /^Awaiting result · up to \d+ min$/)).toBeVisible()
+    await expectPanelStatus(page, /^Awaiting result · up to \d+ min$/)
     // A countdown stays out of the live region, which would otherwise repeat it every minute.
     await expect(page.locator('.chat-header .sr-only[role="status"]')).toHaveText('')
-    // The title gives way before the pills, which never cover the header's actions.
     for (const width of [1440, 1000, 901, 700]) {
       await page.setViewportSize({ width, height: 800 })
-      const actions = (await page.locator('.chat-header > div').last().boundingBox())!
-      for (const pill of [headerStatus(page, /^Awaiting result/), page.getByTestId('context-indicator')]) {
-        const box = (await pill.boundingBox())!
-        expect(box.x + box.width).toBeLessThanOrEqual(actions.x)
-        if (width >= 1000)
-          expect(await pill.locator('.truncate').evaluate(label => label.scrollWidth <= label.clientWidth)).toBe(true)
-      }
-
-      // The title gives way but stays readable.
-      if (width >= 1000)
-        expect((await page.locator('.chat-header h1:not(.sr-only)').boundingBox())!.width).toBeGreaterThan(60)
+      const title = (await page.locator('.chat-header h1').boundingBox())!
+      const actions = (await page.getByRole('button', { name: 'Conversation panel', exact: true }).boundingBox())!
+      expect(title.x + title.width).toBeLessThan(actions.x)
+      expect(title.width).toBeGreaterThan(60)
     }
 
     await page.setViewportSize({ width: 1280, height: 720 })
