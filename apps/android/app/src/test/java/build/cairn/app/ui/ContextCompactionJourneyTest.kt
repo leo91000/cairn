@@ -335,14 +335,18 @@ class ContextCompactionJourneyTest {
                 screenshot("context-compaction")
 
                 // The menu holds this conversation's options only, starting with its context.
-                compose.onNodeWithContentDescription("Options de la conversation").performClick()
+                compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
                 compose
                     .onNodeWithTag("menu-context")
                     .assertTextEquals("Contexte · 150 k / 200 k · 75 %")
                 compose.onNodeWithText("Avancé").assert(isHeading())
                 compose.onNodeWithText("Connexion").assertExists()
                 compose.onNodeWithText("Nouvelle conversation").assertDoesNotExist()
-                compose.onNodeWithText("Détails de la conversation").performClick()
+                compose
+                    .onNodeWithText("Détails de la conversation")
+                    .performScrollTo()
+                    .performClick()
                 waitText("Contexte : 150 000 sur 200 000 jetons (75 %)")
                 compose.onNodeWithText("120 000 jetons lus depuis le cache").assertExists()
                 compose.onNodeWithText("Mesuré sur la dernière requête du modèle").assertExists()
@@ -357,8 +361,13 @@ class ContextCompactionJourneyTest {
                         .isEmpty()
                 }
                 // Compaction starts from the conversation's options directly.
-                compose.onNodeWithContentDescription("Options de la conversation").performClick()
-                compose.onNodeWithText("Compacter le contexte").assertIsEnabled().performClick()
+                compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
+                compose
+                    .onNodeWithText("Compacter le contexte")
+                    .performScrollTo()
+                    .assertIsEnabled()
+                    .performClick()
                 waitText("Compacter le contexte de l’agent ?")
                 screenshot("context-compaction-confirm", dialog = true)
                 assertTrue(calls.none { it.second.endsWith("/compact") })
@@ -372,7 +381,7 @@ class ContextCompactionJourneyTest {
                 assertTrue(calls.none { it.second.endsWith("/messages") })
 
                 // Renaming sends the trimmed title with the revision it was read at.
-                compose.onNodeWithContentDescription("Options de la conversation").performClick()
+                compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 compose.onNodeWithText("Renommer").performClick()
                 waitText("Renommer la conversation")
                 // The compact request may still be finishing after the server saw the POST.
@@ -420,7 +429,7 @@ class ContextCompactionJourneyTest {
                         .content,
                 )
                 serverTitle.set(null)
-                compose.onNodeWithContentDescription("Options de la conversation").performClick()
+                compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 compose.onNodeWithText("Renommer").performClick()
                 waitText("Renommer la conversation")
                 // A rename refused again after reading the conversation once more is reported, and
@@ -430,7 +439,7 @@ class ContextCompactionJourneyTest {
                 waitText("This conversation changed. Reload before renaming.")
                 assertEquals(3, renames.size)
                 compose.onNodeWithText("Annuler").performClick()
-                compose.onNodeWithContentDescription("Options de la conversation").performClick()
+                compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 compose.onNodeWithText("Renommer").performClick()
                 waitText("Renommer la conversation")
                 compose
@@ -452,8 +461,13 @@ class ContextCompactionJourneyTest {
                 assertEquals(chatId, rename["chatId"]!!.jsonPrimitive.content)
 
                 // Revoking access retires an open directing confirmation without sending it.
-                compose.onNodeWithContentDescription("Options de la conversation").performClick()
-                compose.onNodeWithText("Compacter le contexte").assertIsEnabled().performClick()
+                compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
+                compose
+                    .onNodeWithText("Compacter le contexte")
+                    .performScrollTo()
+                    .assertIsEnabled()
+                    .performClick()
                 waitText("Compacter le contexte de l’agent ?")
                 compose.runOnIdle { accessRevoked = true }
                 compose.waitUntil(10000) {
@@ -465,7 +479,8 @@ class ContextCompactionJourneyTest {
                 assertEquals(1, calls.count { it.second.endsWith("/compact") })
 
                 // Read-only members can still rename, but the menu cannot start compaction.
-                compose.onNodeWithContentDescription("Options de la conversation").performClick()
+                compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
                 compose.onNodeWithText("Compacter le contexte").assertDoesNotExist()
                 compose.onNodeWithText("Renommer").assertIsEnabled().performClick()
                 waitText("Renommer la conversation")

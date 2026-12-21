@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -18,7 +19,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import build.cairn.app.analytics.Analytics
@@ -57,7 +60,11 @@ internal fun ConversationPanel(
     openFiles: () -> Unit,
     jump: (String) -> Unit,
     executionInfo: @Composable () -> Unit = {},
+    delegated: Boolean = false,
+    summary: @Composable () -> Unit = {},
+    management: @Composable (() -> Unit)? = null,
 ) {
+    var managing by rememberSaveable { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(false) }
     val prompts =
         remember(timeline) {
@@ -100,26 +107,27 @@ internal fun ConversationPanel(
     ModalBottomSheet(
         onDismissRequest = close,
         sheetState = sheet,
-        modifier =
-            Modifier.padding(horizontal = 12.dp).navigationBarsPadding().padding(bottom = 12.dp),
-        shape = RoundedCornerShape(24.dp),
+        modifier = Modifier.fillMaxSize().navigationBarsPadding(),
+        dragHandle = null,
+        shape = androidx.compose.ui.graphics.RectangleShape,
     ) {
         Row(
             Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("Conversation", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+            Text(
+                if (delegated) "Tâche déléguée" else "Conversation",
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.titleMedium,
+            )
             ActionIcon("Fermer le panneau", Icons.Default.Close) { dismiss() }
         }
         LazyColumn(
-            Modifier.fillMaxWidth().heightIn(max = 540.dp),
+            Modifier.fillMaxWidth().weight(1f).testTag("conversation-panel"),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         ) {
-            if (!project.isNullOrBlank())
-                item {
-                    PanelProject(project, origin?.let(::projectEditorUrl))
-                }
-            item { executionInfo() }
+            item { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { summary() } }
+            item { Column { executionInfo() } }
             item {
                 Row(
                     Modifier.fillMaxWidth()
@@ -225,6 +233,34 @@ internal fun ConversationPanel(
                         }
                     }
             }
+            if (!project.isNullOrBlank())
+                item { PanelProject(project, origin?.let(::projectEditorUrl)) }
+            if (management != null)
+                item {
+                    Column {
+                        HorizontalDivider()
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { managing = !managing }
+                                .heightIn(min = 48.dp)
+                                .padding(horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Default.Settings, null, Modifier.size(18.dp))
+                            Text(
+                                "Gérer la conversation",
+                                Modifier.weight(1f).padding(start = 12.dp),
+                            )
+                            Icon(
+                                Icons.Default.KeyboardArrowRight,
+                                null,
+                                Modifier.rotate(if (managing) 90f else 0f),
+                            )
+                        }
+                        if (managing) management()
+                    }
+                }
             if (files.isNotEmpty()) {
                 item {
                     HorizontalDivider()
@@ -291,8 +327,6 @@ private fun PanelProject(name: String, editor: String?) {
         Text(
             name,
             Modifier.weight(1f).padding(start = 12.dp),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
         )
         if (editor != null)
             TextButton(
@@ -305,4 +339,23 @@ private fun PanelProject(name: String, editor: String?) {
             }
     }
     if (failed) Text("Impossible d’ouvrir VS Code Web.", color = MaterialTheme.colorScheme.error)
+}
+
+@Composable
+internal fun RowScope.PanelShortcut(label: String, icon: ImageVector, action: () -> Unit) {
+    Surface(
+        onClick = action,
+        modifier = Modifier.weight(1f),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+    ) {
+        Column(
+            Modifier.heightIn(min = 64.dp).padding(6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically),
+        ) {
+            Icon(icon, null, Modifier.size(18.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium)
+        }
+    }
 }

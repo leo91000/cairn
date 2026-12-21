@@ -3,7 +3,6 @@
 package build.cairn.app.ui
 
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -13,7 +12,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -21,6 +19,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import kotlinx.serialization.json.*
 
@@ -342,127 +341,134 @@ internal fun AttentionOutcome(
     }
 }
 
-/**
- * One compact bar: back, the conversation and its project, then the few actions that matter. It
- * names a status only when it needs a look; the avatar's ring shows work. Secondary information
- * belongs in the menu and the details sheet.
- */
 @Composable
 internal fun ConversationHeader(
     title: String,
-    agent: String,
-    agentKey: String,
-    status: String,
-    working: Boolean,
-    /** The coding agent of the latest turn, marked on the avatar. */
+    project: String?,
+    status: String?,
     harness: String? = null,
-    failed: Boolean = false,
-    route: ConnectionRoute,
-    /** Names the installation the connection dot describes. */
-    installation: String? = null,
-    /**
-     * The subtitle is a status rather than the project or agent, so it reads as the button's state.
-     */
-    notable: Boolean = true,
     back: () -> Unit,
     choose: () -> Unit,
-    /** A scheduled wait: its status counts down here, without recomposing the whole page. */
-    wakeup: ChatWakeup? = null,
-    /** The conversation that delegated this one, opened from the header. */
     requester: ChatRequester? = null,
     openRequester: (String) -> Unit = {},
     actions: @Composable RowScope.() -> Unit,
 ) {
-    val status = wakeup?.let { waitStatus(it, rememberNow(it.id)) } ?: status
-    Surface(Modifier.testTag("conversation-header"), color = MaterialTheme.colorScheme.background) {
-        Column {
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 2.dp, end = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+    var preview by remember { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxWidth()
+            .testTag("conversation-header")
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        RoundAction("Retour", CairnIcons.PanelRight, Modifier.rotate(180f), onClick = back)
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            Surface(
+                onClick = {
+                    preview = true
+                    Analytics.track("conversation_title_opened")
+                },
+                modifier =
+                    Modifier.widthIn(max = 540.dp).semantics {
+                        contentDescription =
+                            listOfNotNull(
+                                    "Titre de la conversation : $title",
+                                    harness?.let { "Dernier harness : ${providerLabel(it)}" },
+                                )
+                                .joinToString(" · ")
+                        if (!status.isNullOrBlank()) stateDescription = status
+                    },
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(24.dp),
+                shadowElevation = 2.dp,
+                border =
+                    androidx.compose.foundation.BorderStroke(
+                        1.dp,
+                        MaterialTheme.colorScheme.outlineVariant,
+                    ),
             ) {
-                ActionIcon("Retour", CairnIcons.Back, onClick = back)
-                Surface(
-                    onClick = choose,
-                    modifier =
-                        Modifier.weight(1f).semantics {
-                            contentDescription =
-                                listOfNotNull(
-                                        "Changer de conversation : $title",
-                                        harness?.let { "Dernier harness : ${providerLabel(it)}" },
-                                    )
-                                    .joinToString(" · ")
-                            // The subtitle's status is read with the button, not only on sight; a
-                            // countdown would be re-read every minute, so it reads as a scheduled
-                            // wait.
-                            if (status.isNotBlank() && (notable || wakeup != null))
-                                stateDescription =
-                                    if (wakeup != null) statusLabel("waiting") else status
-                        },
-                    color = MaterialTheme.colorScheme.background,
-                    shape = RoundedCornerShape(12.dp),
+                Row(
+                    Modifier.heightIn(min = 44.dp).padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(
-                        Modifier.padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        // The comet ring turns while the agent is running this conversation.
-                        if (working) WorkingAvatar(agent, agentKey, 36.dp, harness)
-                        else AgentAvatar(agent, agentKey, 36.dp, harness = harness)
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    title,
-                                    Modifier.weight(1f, fill = false),
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Icon(
-                                    CairnIcons.Down,
-                                    null,
-                                    Modifier.padding(start = 2.dp).size(16.dp),
-                                )
-                            }
-                            if (status.isNotBlank())
-                                Row(
-                                    Modifier.padding(top = 2.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    ConnectionDot(
-                                        route,
-                                        description =
-                                            "Connexion : ${listOfNotNull(installation, route.label).joinToString(" · ")}",
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        status,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color =
-                                            if (failed) MaterialTheme.colorScheme.error
-                                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                        }
-                    }
+                    if (requester != null)
+                        Text(
+                            "↳",
+                            color = MaterialTheme.colorScheme.tertiary,
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    else if (!project.isNullOrBlank())
+                        Icon(
+                            CairnIcons.Folder,
+                            "Projet : $project",
+                            Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    Text(
+                        title,
+                        Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                actions()
             }
-            if (requester != null)
-                Text(
-                    "↳ Délégué par ${requester.title.ifBlank { "Nouvelle conversation" }}",
-                    Modifier.padding(start = 56.dp, end = 16.dp, bottom = 6.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { openRequester(requester.chatId) }
-                        .testTag("chat-requester"),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+            DropdownMenu(
+                expanded = preview,
+                onDismissRequest = { preview = false },
+                modifier = Modifier.widthIn(max = 360.dp),
+            ) {
+                Column(
+                    Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        if (requester != null) "Tâche déléguée" else "Conversation",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(title, style = MaterialTheme.typography.titleMedium)
+                    if (requester != null)
+                        RequesterLink(requester) {
+                            preview = false
+                            openRequester(it)
+                        }
+                    if (!project.isNullOrBlank())
+                        Text("Projet · $project", style = MaterialTheme.typography.bodyMedium)
+                }
+                DropdownMenuItem(
+                    text = { Text("Changer de conversation") },
+                    leadingIcon = { Icon(Icons.Default.List, null) },
+                    onClick = {
+                        preview = false
+                        choose()
+                    },
                 )
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
+        }
+        actions()
+    }
+}
+
+@Composable
+internal fun RequesterLink(requester: ChatRequester, open: (String) -> Unit) {
+    Surface(
+        onClick = { open(requester.chatId) },
+        modifier = Modifier.fillMaxWidth().testTag("chat-requester"),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Text(
+                "↳ Délégué par",
+                color = MaterialTheme.colorScheme.tertiary,
+                style = MaterialTheme.typography.labelMedium,
+            )
+            Text(
+                requester.title.ifBlank { "Nouvelle conversation" },
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
     }
 }

@@ -8,9 +8,9 @@ import { renderedOutlineContrast } from '../fixtures/text-contrast'
 import {
   signIn as authenticateWorkspace,
   expect,
+  expectPanelStatus,
   expectSingleScroll,
   expectUncovered,
-  headerStatus,
   isolatedWorkspaceTest,
   test,
   useRelayForHttpMocks,
@@ -1722,7 +1722,7 @@ test('exclusive suspension stays live and suppresses working indicators until re
     await expect(page.getByRole('region', { name: 'Activity output' }).getByText('Suspended for exclusive work.')).toBeVisible()
     await expect(page.locator('.agent-working')).toHaveCount(0)
     // The header names the suspension and stops the avatar's ring.
-    await expect(headerStatus(page, 'Suspended for exclusive work')).toBeVisible()
+    await expectPanelStatus(page, 'Suspended for exclusive work')
     await expect(page.locator('.chat-header .avatar-orbit').filter({ visible: true })).toHaveCount(0)
     workspace.service.store.updateRun(chat.id, { suspendedByExclusive: null })
     expect(workspace.service.store.run(chat.id)?.suspendedByExclusive ?? null).toBeNull()

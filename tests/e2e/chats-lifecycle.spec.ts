@@ -8,11 +8,12 @@ import {
   closeChatDetails,
   expect,
   expectChatReady,
+  expectPanelStatus,
   expectSingleScroll,
-  headerStatus,
   initializeRepository,
   isolatedWorkspaceTest,
   openChatDetails,
+  openPhoneConversations,
   test,
   useRelayForHttpMocks,
   workspacePath,
@@ -37,7 +38,7 @@ test('conversation navigation uses desktop search and the phone switcher without
     await page.emulateMedia({ colorScheme })
     for (const width of [1440, 800]) {
       await page.setViewportSize({ width, height: 900 })
-      await expect(trigger).toBeHidden()
+      await expect(trigger).toBeVisible()
       await expect(page.getByRole('heading', { name: 'Simplify the chat navigation', exact: true })).toBeVisible()
       const shortcut = width === 1440 ? 'Control+k' : 'Meta+k'
       const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
@@ -59,7 +60,7 @@ test('conversation navigation uses desktop search and the phone switcher without
 
     for (const width of [390, 320]) {
       await page.setViewportSize({ width, height: width === 320 ? 600 : 900 })
-      await trigger.click()
+      await openPhoneConversations(page)
       await expect(dialog).toBeVisible()
       await expect(page.getByRole('searchbox', { name: 'Search conversations' })).toBeFocused()
       const box = await dialog.boundingBox()
@@ -73,7 +74,7 @@ test('conversation navigation uses desktop search and the phone switcher without
       expect(await page.evaluate(() => !!document.activeElement?.closest('dialog'))).toBe(true)
       await page.keyboard.press('Escape')
       await expect(dialog).toHaveCount(0)
-      await expect(trigger).toBeFocused()
+      await expect(page.locator('.chat-header h1 button')).toBeFocused()
       await expect(message).toHaveValue('Keep this unsent draft')
       await expectSingleScroll(page)
       await expect(message).toBeInViewport()
@@ -82,15 +83,15 @@ test('conversation navigation uses desktop search and the phone switcher without
 
   // Resizing an open phone list restores focus to a visible desktop control.
   await page.setViewportSize({ width: 390, height: 844 })
-  await trigger.click()
+  await openPhoneConversations(page)
   await expect(dialog).toBeVisible()
   await page.setViewportSize({ width: 800, height: 900 })
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Chat details', exact: true })).toBeFocused()
+  await expect(trigger).toBeFocused()
 
   await page.setViewportSize({ width: 320, height: 600 })
-  await trigger.click()
+  await openPhoneConversations(page)
   const search = page.getByRole('searchbox', { name: 'Search conversations' })
   await search.fill('nothing-matches-this')
   await expect(dialog.getByRole('status')).toHaveText('No conversations match your search.')
@@ -100,10 +101,10 @@ test('conversation navigation uses desktop search and the phone switcher without
   await expect(page).toHaveURL(workspacePath(`/chats/${second.slug}`))
   await expect(dialog).toHaveCount(0)
   await expect(message).toHaveValue('')
-  await trigger.click()
+  await openPhoneConversations(page)
   await dialog.getByRole('link', { name: /Simplify the chat navigation/ }).click()
   await expect(message).toHaveValue('Keep this unsent draft')
-  await trigger.click()
+  await openPhoneConversations(page)
   await dialog.getByRole('button', { name: 'New conversation', exact: true }).click()
   await expect(page).toHaveURL(workspacePath('/chats'))
   await expect(dialog).toHaveCount(0)
@@ -284,126 +285,65 @@ test('compact mobile toolbar keeps details and workspace controls accessible', a
   await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
-  const details = page.getByRole('button', { name: 'Chat details', exact: true })
-  const panel = page.getByRole('dialog', { name: 'Chat details', exact: true })
+  const trigger = page.getByRole('button', { name: 'Conversation panel', exact: true })
+  const title = page.locator('.chat-header h1 button')
+  const panel = page.getByTestId('conversation-panel')
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
   await message.fill('Keep my draft while browsing details')
-  for (const colorScheme of ['dark', 'light'] as const) {
-    await page.emulateMedia({ colorScheme })
-    for (const viewport of [{ width: 390, height: 844 }, { width: 320, height: 600 }, { width: 600, height: 390 }]) {
-      await page.setViewportSize(viewport)
-      await expect(page.locator('.topbar')).not.toBeVisible()
-      await expect(page.locator('.activity-toolbar')).not.toBeVisible()
-      await expect(page.getByRole('button', { name: 'Conversations', exact: true })).toBeInViewport()
-      await expect(message).toBeInViewport()
-      const header = await page.locator('.chat-header').boundingBox()
-      // Layout can report sub-pixel heights such as 60.0000007.
-      expect(Math.round(header!.height)).toBeLessThanOrEqual(60)
-      const workspaceTop = (await page.locator('.shell').boundingBox())!.y
-      expect(Math.abs(header!.y - workspaceTop)).toBeLessThanOrEqual(1)
-      await expectSingleScroll(page)
-      await page.screenshot({ path: test.info().outputPath(`compact-chat-${colorScheme}-${viewport.width}.png`), animations: 'disabled' })
-      await details.click()
-      await expect(panel).toBeVisible()
-      await expect(panel.getByText('Ready', { exact: true })).toBeVisible()
-      expect(Math.round((await panel.boundingBox())!.y + (await panel.boundingBox())!.height)).toBe(viewport.height)
-      await page.screenshot({ path: test.info().outputPath(`compact-details-${colorScheme}-${viewport.width}.png`), animations: 'disabled' })
-      await page.keyboard.press('Escape')
-      await expect(panel).toHaveCount(0)
-      await expect(details).toBeFocused()
-      await expect(message).toHaveValue('Keep my draft while browsing details')
-    }
+  for (const viewport of [{ width: 390, height: 844 }, { width: 320, height: 600 }, { width: 600, height: 390 }, { width: 1440, height: 900 }]) {
+    await page.setViewportSize(viewport)
+    const header = page.locator('.chat-header')
+    await expect(header.getByRole('button', { name: 'Chat details' })).toHaveCount(0)
+    await expect(trigger).toBeInViewport()
+    await expect(message).toBeInViewport()
+    await expectSingleScroll(page)
+    const bounds = (await header.boundingBox())!
+    const name = (await title.boundingBox())!
+    expect(Math.abs(name.x + name.width / 2 - bounds.x - bounds.width / 2)).toBeLessThan(1)
+    expect(name.height).toBeLessThanOrEqual(54)
+    expect(name.x + name.width).toBeLessThan((await trigger.boundingBox())!.x)
+    await title.click()
+    const preview = page.getByRole('dialog', { name: 'Conversation title' })
+    await expect(preview).toContainText((await title.getAttribute('aria-label'))!)
+    await page.keyboard.press('Escape')
+    await expect(preview).toBeHidden()
+    await trigger.click()
+    await expect(panel.getByRole('button', { name: 'Share conversation' })).toBeVisible()
+    await expect(panel.locator('details')).not.toHaveAttribute('open')
+    await panel.locator('summary').press('Enter')
+    const remove = panel.getByRole('button', { name: 'Delete conversation' })
+    await remove.focus()
+    await expect(remove).toBeInViewport()
+    await page.keyboard.press('Escape')
+    await expect(panel).toBeHidden()
+    await expect(trigger).toBeFocused()
   }
 
-  await page.setViewportSize({ width: 390, height: 844 })
-  await details.click()
-  // The ⋯ menu acts on this conversation only: workspace search, navigation and appearance live elsewhere.
-  for (const elsewhere of ['New chat', 'Search conversations', 'Search workspace', 'Workspace navigation', 'Follow latest output'])
-    await expect(panel.getByRole('button', { name: elsewhere, exact: true })).toHaveCount(0)
-  await expect(panel.getByRole('button', { name: /Appearance:/ })).toHaveCount(0)
-  await panel.getByRole('button', { name: 'Open activity fullscreen', exact: true }).click()
-  await expect(page.getByRole('dialog', { name: 'Fullscreen activity' })).toBeVisible()
-  await page.getByRole('button', { name: 'Exit fullscreen', exact: true }).click()
-  await expect(details).toBeFocused()
-  await expect(message).toHaveValue('Keep my draft while browsing details')
-  await page.setViewportSize({ width: 1440, height: 1000 })
-  await expect(page.getByRole('navigation', { name: 'Workspace navigation' })).toBeVisible()
-  // Desktop keeps one quiet header row; fullscreen moves into the ⋯ dropdown.
-  await expect(page.locator('.activity-toolbar')).not.toBeVisible()
-  await expect(page.locator('.chat-header').getByRole('button', { name: 'Open activity fullscreen' })).toHaveCount(0)
-  await details.click()
-  const menu = page.getByRole('menu', { name: 'Chat details', exact: true })
-  await expect(menu.locator('..').getByText('Ready', { exact: true })).toBeVisible()
-  // The dropdown shows the full title the header may truncate.
-  const shownTitle = (await page.locator('.chat-header h1:not(.sr-only)').textContent())!.trim()
-  await expect(menu.locator('..').locator('p').first()).toHaveText(shownTitle)
-  // Screen readers hear the agent, its status and context with the menu, not only its actions.
-  await expect(menu).toHaveAccessibleDescription(/Main agent.*Ready.*Context/)
-  await expect(menu.getByRole('group', { name: 'Advanced', exact: true }).getByRole('menuitem', { name: 'Connection', exact: true })).toBeVisible()
-  await expect(menu.getByRole('menuitem').first()).toBeFocused()
-  await expect(menu.getByRole('menuitem', { name: 'Open activity fullscreen', exact: true })).toBeVisible()
-  await page.keyboard.press('End')
-  await expect(menu.getByRole('menuitem', { name: 'Delete conversation', exact: true })).toBeFocused()
-  // Clicking the summary keeps the menu's keys working, from either end.
-  await menu.locator('..').getByText('Ready', { exact: true }).click()
-  await page.keyboard.press('ArrowDown')
-  await expect(menu.getByRole('menuitem').first()).toBeFocused()
-  await menu.locator('..').getByText('Ready', { exact: true }).click()
-  await page.keyboard.press('ArrowUp')
-  await expect(menu.getByRole('menuitem', { name: 'Delete conversation', exact: true })).toBeFocused()
-  await page.keyboard.press('Escape')
-  await expect(menu).toBeHidden()
-  await expect(details).toBeFocused()
-  await details.click()
-  await menu.getByRole('menuitem', { name: 'Open activity fullscreen', exact: true }).click()
+  await (await openChatDetails(page)).action('Open activity fullscreen').click()
   const fullscreen = page.getByRole('dialog', { name: 'Fullscreen activity' })
   const overview = fullscreen.getByRole('button', { name: 'Conversation panel', exact: true })
   await overview.click()
-  const sheet = page.getByRole('dialog', { name: 'Conversation panel' })
-  await expect(sheet).toBeVisible()
+  await expect(page.getByRole('dialog', { name: 'Conversation panel' })).toBeVisible()
   await page.keyboard.press('Escape')
-  await expect(sheet).toBeHidden()
+  await expect(panel).toBeHidden()
   await expect(fullscreen).toBeVisible()
   await expect(overview).toBeFocused()
   await page.getByRole('button', { name: 'Exit fullscreen', exact: true }).click()
-  await expect(details).toBeFocused()
-  // Closing after the window narrowed to a phone returns focus to the ⋯ control shown there.
-  await details.click()
-  await menu.getByRole('menuitem', { name: 'Connection', exact: true }).click()
+  await expect(trigger).toBeFocused()
+  await (await openChatDetails(page)).action('Connection').click()
   const connectionSheet = page.getByRole('dialog', { name: 'Connection', exact: true })
   await expect(connectionSheet).toBeVisible()
   await page.setViewportSize({ width: 390, height: 844 })
   await connectionSheet.getByRole('button', { name: 'Close dialog', exact: true }).click()
-  await expect(connectionSheet).toHaveCount(0)
-  await expect(details).toBeFocused()
-  await expect(details).toBeInViewport()
-  await page.setViewportSize({ width: 1440, height: 1000 })
-  // A short window scrolls the dropdown, so its last actions stay reachable.
-  await page.setViewportSize({ width: 844, height: 390 })
-  await details.click()
-  await page.keyboard.press('End')
-  await expect(menu.getByRole('menuitem', { name: 'Delete conversation', exact: true })).toBeFocused()
-  await expect(menu.getByRole('menuitem', { name: 'Delete conversation', exact: true })).toBeInViewport({ ratio: 1 })
-  await page.keyboard.press('Escape')
-  // Opening with ArrowUp focuses the last action and scrolls it into view.
-  await page.keyboard.press('ArrowUp')
-  await expect(menu.getByRole('menuitem', { name: 'Delete conversation', exact: true })).toBeFocused()
-  await expect(menu.getByRole('menuitem', { name: 'Delete conversation', exact: true })).toBeInViewport({ ratio: 1 })
-  await page.keyboard.press('Escape')
-  await page.setViewportSize({ width: 1440, height: 1000 })
+  await expect(trigger).toBeFocused()
   await expect(message).toHaveValue('Keep my draft while browsing details')
-  await page.setViewportSize({ width: 390, height: 844 })
-  // New conversations start from the conversation list.
-  await expect(page.getByRole('link', { name: 'New chat', exact: true })).toBeHidden()
-  await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+  await openPhoneConversations(page)
   await page.getByRole('button', { name: 'New conversation', exact: true }).click()
   await expect(page).toHaveURL(workspacePath('/chats'))
-  await details.click()
-  await expect(panel.getByRole('button', { name: 'Connection', exact: true })).toBeVisible()
-  await expect(panel.getByRole('button', { name: 'Open activity fullscreen' })).toHaveCount(0)
-  await page.keyboard.press('Escape')
-  await expectSingleScroll(page)
-  // This standalone journey must not consume later chats' request budget.
+  const { action } = await openChatDetails(page)
+  await expect(action('Connection')).toBeVisible()
+  await expect(action('Open activity fullscreen')).toHaveCount(0)
+  await closeChatDetails(page)
   await workspace.restart()
 })
 
@@ -433,17 +373,15 @@ test('phone headers carry the installation, its route and the conversation conne
   await connection.getByRole('button', { name: 'Installation settings', exact: true }).click()
   await expect(page).toHaveURL(workspacePath('/settings/installation'))
 
-  // A conversation keeps one row: agent, title and its route, the panel and the ⋯ menu. The installation names the route.
+  // The title carries connection information for assistive technology.
   await page.goto(workspacePath(`/chats/${chat.id}`))
   const header = page.locator('.chat-header')
-  await expect(header.getByRole('button', { name: 'Conversations', exact: true }).getByTitle(/^Browser workspace · /)).toBeVisible()
-  await expect(header.getByRole('button', { name: 'Conversations', exact: true })).toHaveAccessibleDescription(/^Main agent · Latest harness: Codex · Browser workspace · Online · (Direct|Relais)$/)
-  expect(Math.round((await header.boundingBox())!.height)).toBeLessThanOrEqual(60)
+  await expect(header.locator('h1 button')).toHaveAccessibleDescription(/^Main agent · Latest harness: Codex · Browser workspace · Online · (Direct|Relais)$/)
+  expect(Math.round((await header.boundingBox())!.height)).toBeLessThanOrEqual(70)
   await expect(header.getByRole('button', { name: 'Conversation panel', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'New chat', exact: true })).toBeHidden()
   await expectSingleScroll(page)
-  await page.getByRole('button', { name: 'Chat details', exact: true }).click()
-  await page.getByRole('dialog', { name: 'Chat details', exact: true }).getByRole('button', { name: 'Connection', exact: true }).click()
+  await (await openChatDetails(page)).action('Connection').click()
   await expect(connection.getByText('Agent · project', { exact: true })).toBeVisible()
   await connection.getByRole('button', { name: 'Close dialog', exact: true }).click()
   await expect(connection).toHaveCount(0)
@@ -451,7 +389,7 @@ test('phone headers carry the installation, its route and the conversation conne
   // Desktop puts the installation in the sidebar instead of a separate topbar.
   await page.setViewportSize({ width: 1280, height: 800 })
   await expect(header.getByRole('heading', { name: 'Check the phone header.', exact: true })).toBeVisible()
-  await expect(header.getByRole('img', { name: 'Latest harness: Codex', exact: true })).toBeVisible()
+  await expect(header.getByRole('img', { name: 'Latest harness: Codex', exact: true })).toHaveCount(0)
   await expect(page.getByRole('link', { name: 'New chat', exact: true })).toHaveCount(0)
   await expect(header.getByRole('button', { name: 'Conversation panel', exact: true })).toBeVisible()
   await page.goto(workspacePath('/'))
@@ -680,15 +618,15 @@ test('failed replies show the current error instead of an old answer and can be 
   await page.goto(workspacePath(`/chats/${chat.id}`))
   // The failure card gives the reason once; the banner above the composer does not repeat it.
   await expect(page.getByRole('note').filter({ hasText: 'Codex' })).toHaveCount(1)
-  // The header names the failure in the error tone: under the title on phones, beside it on desktop.
-  await expect(headerStatus(page, /^Failed$/)).toBeVisible()
+  await expectPanelStatus(page, /^Failed$/)
   await page.setViewportSize({ width: 1280, height: 800 })
-  const badge = headerStatus(page, /^Failed$/)
+  const badge = (await openChatDetails(page)).details.getByText('Failed', { exact: true })
   for (const colorScheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme })
     await expect.poll(() => renderedTextContrast(badge), { message: `Failed badge contrast in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
   }
 
+  await closeChatDetails(page)
   // Opening a failed conversation is not news: the live region waits for a change.
   await page.waitForTimeout(1500)
   await expect(page.locator('.chat-header .sr-only[role="status"]')).toHaveText('')
@@ -716,13 +654,14 @@ test('the keyboard-focused composer border contrasts with both adjacent surfaces
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto(workspacePath(`/chats/${chat.slug}`))
   await authenticateWorkspace(page)
-  const badge = headerStatus(page, /^Paused$/)
+  const badge = (await openChatDetails(page)).details.getByText('Paused', { exact: true })
   await expect(badge).toBeVisible()
   for (const colorScheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme })
     await expect.poll(() => renderedTextContrast(badge), { message: `Paused badge contrast in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
   }
 
+  await closeChatDetails(page)
   const newConversation = sidebar(page).getByRole('link', { name: 'New conversation', exact: true })
   await newConversation.press('Enter')
 
@@ -822,9 +761,8 @@ test('installation push registration is removed in favor of the beacon account',
   await page.goto(workspacePath('/chats'))
   await authenticateWorkspace(page)
   // Notifications belong to the account, not to a conversation: its menu no longer links them.
-  await page.getByRole('button', { name: 'Chat details', exact: true }).click()
-  // A conversation not created yet only offers its connection.
-  await expect(page.getByRole('menu', { name: 'Chat details', exact: true }).getByRole('menuitem')).toHaveText(['Connection'])
+  const { details } = await openChatDetails(page)
+  await expect(details.locator('details button')).toHaveText(['Connection'])
   await page.keyboard.press('Escape')
   await page.goto(workspacePath('/settings/account'))
   await expect(page.getByText('Know when your agent needs your input, across all your installations, even with the app closed. Question content stays private.')).toBeVisible()
@@ -872,7 +810,7 @@ test('long words and URLs wrap inside messages without widening the conversation
   await page.setViewportSize({ width: 390, height: 844 })
   await user.scrollIntoViewIfNeeded()
   await page.screenshot({ path: test.info().outputPath('long-message-mobile.png'), animations: 'disabled' })
-  await page.getByRole('button', { name: 'Chat details', exact: true }).click()
+  await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
   await page.getByRole('button', { name: 'Open activity fullscreen', exact: true }).click()
   await expect(page.getByRole('dialog', { name: 'Fullscreen activity' })).toBeVisible()
   await fits()
@@ -923,7 +861,7 @@ test('a renamed conversation keeps its title and Cairn stops naming it', async (
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
-  const details = page.getByRole('button', { name: 'Chat details', exact: true })
+  const details = page.getByRole('button', { name: 'Conversation panel', exact: true })
   const dialog = page.getByRole('dialog', { name: 'Rename conversation', exact: true })
   const title = dialog.getByRole('textbox', { name: 'Title', exact: true })
 
@@ -1067,13 +1005,13 @@ test('a renamed conversation keeps its title and Cairn stops naming it', async (
   // Phones rename from the sheet, which shows the full title, and focus returns to its ⋯ button.
   await page.setViewportSize({ width: 390, height: 844 })
   ;({ action } = await openChatDetails(page))
-  await expect(page.getByRole('dialog', { name: 'Chat details', exact: true })).toContainText('Final title!')
+  await expect(page.getByRole('dialog', { name: 'Conversation panel', exact: true })).toContainText('Final title!')
   await action('Rename conversation').click()
   await title.fill('Release notes 0.53')
   await title.press('Enter')
   await expect(dialog).toHaveCount(0)
   await expect(details).toBeFocused()
-  await expect(page.getByRole('button', { name: 'Conversations', exact: true })).toContainText('Release notes 0.53')
+  await expect(page.locator('.chat-header h1')).toContainText('Release notes 0.53')
 })
 
 test('conversation deletion is visible, confirmed and permanent on desktop and mobile', async ({ page, workspace }, testInfo) => {
@@ -1084,18 +1022,17 @@ test('conversation deletion is visible, confirmed and permanent on desktop and m
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('An unsent draft to remove')
-  const openConversations = () => page.getByRole('button', { name: 'Conversations', exact: true }).click()
+  const openConversations = () => openPhoneConversations(page)
 
   const dialog = page.getByRole('dialog', { name: /Conversations/ })
   const confirmation = page.getByRole('dialog', { name: 'Delete conversation?', exact: true })
-  await page.getByRole('button', { name: 'Chat details', exact: true }).click()
-  const details = page.getByRole('menu', { name: 'Chat details', exact: true })
-  await expect(details.getByRole('menuitem', { name: 'Delete conversation', exact: true })).toBeVisible()
+  const { details } = await openChatDetails(page)
+  await expect(details.getByRole('button', { name: 'Delete conversation', exact: true })).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('delete-chat-details-1280.png'), animations: 'disabled' })
-  await details.getByRole('menuitem', { name: 'Delete conversation', exact: true }).click()
+  await details.getByRole('button', { name: 'Delete conversation', exact: true }).click()
   await expect(confirmation).toBeVisible()
   await confirmation.getByRole('button', { name: 'Keep conversation' }).click()
-  await expect(page.getByRole('button', { name: 'Chat details', exact: true })).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Conversation panel', exact: true })).toBeFocused()
   for (const [width, colorScheme] of [[390, 'light'], [320, 'dark']] as const) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 })
     await page.emulateMedia({ colorScheme })
@@ -1148,8 +1085,7 @@ test('permanently deleting a chat removes its quota-limited unsent draft from br
   expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(false)
   await expect.poll(backups).toHaveLength(1)
 
-  await page.getByRole('button', { name: 'Chat details', exact: true }).click()
-  await page.getByRole('menuitem', { name: 'Delete conversation', exact: true }).click()
+  await (await openChatDetails(page)).action('Delete conversation').click()
   await page.getByRole('button', { name: 'Delete now', exact: true }).click()
   await expect(page).toHaveURL(new RegExp(`${workspacePath('/chats')}$`))
   await expect(composer).toHaveValue('')
@@ -1363,10 +1299,9 @@ test('context usage shows the latest request and an explicit compaction keeps th
   } as any)
   await page.setViewportSize({ width: 1280, height: 844 })
   await page.reload()
-  const indicator = page.getByTestId('context-indicator')
-  await expect(indicator).toHaveText('Context 88%')
-  await expect(indicator).toHaveAttribute('title', /227,400 of 258,400 tokens \(88%\)/)
-  // An estimate says so in the pill too.
+  const indicator = page.getByTestId('context-usage')
+  await openChatDetails(page)
+  await expect(indicator).toContainText('227,400 of 258,400 tokens (88%)')
   workspace.service.store.updateRun(chat.id, {
     contextUsage: {
       contextTokens: 227400,
@@ -1376,35 +1311,28 @@ test('context usage shows the latest request and an explicit compaction keeps th
     },
   } as any)
   await page.reload()
-  await expect(indicator).toHaveText('Context ≈ 88%')
-  await page.screenshot({ path: testInfo.outputPath('context-header-full.png'), animations: 'disabled' })
-  await indicator.click()
+  await openChatDetails(page)
+  await expect(indicator).toContainText('Estimated by the coding agent')
+  await action('Compact context').click()
   const confirmCompaction = page.getByRole('dialog', { name: 'Compact the agent context?', exact: true })
   await expect(confirmCompaction).toBeVisible()
-  // Cancelling returns to the pill; once compaction frees the window, the pill leaves and focus goes to ⋯.
+  // Cancelling returns to the floating panel button.
   await page.keyboard.press('Escape')
   await expect(confirmCompaction).toHaveCount(0)
-  await expect(indicator).toBeFocused()
-  await expect(indicator).toHaveAccessibleDescription('Opens compaction')
-  await page.keyboard.press('Enter')
+  await expect(page.getByRole('button', { name: 'Conversation panel', exact: true })).toBeFocused()
+  await (await openChatDetails(page)).action('Compact context').click()
   await confirmCompaction.getByRole('button', { name: 'Compact context', exact: true }).click()
   await expect(confirmCompaction).toHaveCount(0)
   await expect(indicator).toHaveCount(0, { timeout: 15000 })
-  await expect(page.getByRole('button', { name: 'Chat details', exact: true })).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Conversation panel', exact: true })).toBeFocused()
 
-  // A focused action that becomes unavailable while the menu is open hands focus to the next one.
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).compaction?.available, { timeout: 15000 }).toBe(true)
   ;({ action } = await openChatDetails(page))
-  await expect(action('Share conversation')).toBeFocused()
-  await page.keyboard.press('ArrowDown')
-  await expect(action('Rename conversation')).toBeFocused()
-  await page.keyboard.press('ArrowDown')
-  await expect(action('Fork conversation')).toBeFocused()
-  await page.keyboard.press('ArrowDown')
+  await action('Compact context').focus()
   await expect(action('Compact context')).toBeFocused()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:chat-hang' })
-  await expect(action('Compact context')).toBeDisabled({ timeout: 15000 })
-  await expect(action('Open activity fullscreen')).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Close conversation panel' })).toBeFocused({ timeout: 15000 })
+  await expect(action('Compact context')).toBeDisabled()
   await page.keyboard.press('Escape')
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
 })
@@ -1419,8 +1347,6 @@ test('compaction is unavailable while a turn runs and explains why', async ({ pa
   await expect(action('Compact context')).toBeDisabled()
   await expect(action('Compact context')).toHaveAccessibleDescription('Wait for the current turn to finish before compacting.')
   await expect(details).toContainText('Wait for the current turn to finish before compacting.')
-  // The disabled action cannot take focus: the menu announces why compaction waits.
-  await expect(page.getByRole('menu', { name: 'Chat details', exact: true })).toHaveAccessibleDescription(/Wait for the current turn to finish before compacting\.$/)
   await expect(workspace.api(`/api/chats/${chat.id}/compact`, 'POST', {})).rejects.toThrow(/Wait for the current turn to finish/)
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
 })
@@ -1476,11 +1402,11 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
     const tab = await page.context().newPage()
     try {
       await tab.goto(new URL(conversation, workspace.url).href)
-      await tab.getByRole('button', { name: 'Chat details', exact: true }).click()
+      await openChatDetails(tab)
       if (quota)
         await fillBrowserStorage(tab, 'localStorage')
 
-      await tab.getByRole('menuitem', { name: 'Delete conversation', exact: true }).click()
+      await tab.getByRole('button', { name: 'Delete conversation', exact: true }).click()
       await tab.getByRole('button', { name: 'Delete now', exact: true }).click()
       await expect(tab).toHaveURL(new RegExp(`${workspacePath('/chats')}$`))
       if (quota) {
@@ -1613,6 +1539,10 @@ isolatedWorkspaceTest('conversation panel navigates prompts beside the chat and 
   await expect(page.locator('.user-bubble')).toHaveCount(prompts.length)
   await expect(page.getByRole('button', { name: 'Jump to question' })).toHaveCount(0)
   const header = page.locator('.chat-header')
+  await header.locator('h1 button').click()
+  const preview = page.getByRole('dialog', { name: 'Conversation title' })
+  await expect(preview).toContainText(project.name)
+  await page.keyboard.press('Escape')
   const headerWidth = (await header.boundingBox())!.width
   await trigger.click()
   const panel = page.getByRole('complementary', { name: 'Conversation panel' })
@@ -1655,7 +1585,8 @@ isolatedWorkspaceTest('conversation panel navigates prompts beside the chat and 
   await expect(sheet).toBeVisible()
   await expect(sheet).toBeInViewport({ ratio: 0.99 })
   const bounds = (await sheet.boundingBox())!
-  expect(bounds.height).toBeLessThan(400)
+  expect(bounds.height).toBeCloseTo(844, 0)
+  expect(bounds.width).toBeCloseTo(390, 0)
   expect(bounds.y + bounds.height / 2).toBeCloseTo(844 / 2, 0)
   await page.screenshot({ animations: 'disabled', path: isolatedWorkspaceTest.info().outputPath('conversation-sheet.png') })
   await sheet.getByRole('button', { name: /Go to prompt/ }).click()

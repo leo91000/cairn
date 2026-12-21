@@ -1,5 +1,6 @@
 import {
   expect,
+  openPhoneConversations,
   signIn,
   test,
   workspacePath,
@@ -31,14 +32,13 @@ test('readable URLs preserve legacy deep links, UUID drafts and conversation ide
   await expect(message).toHaveValue('A draft saved from the old UUID link')
 
   await page.setViewportSize({ width: 390, height: 844 })
-  const switcher = page.getByRole('button', { name: 'Conversations', exact: true })
   const conversations = page.getByRole('dialog', { name: /Conversations/ })
 
-  await switcher.click()
+  await openPhoneConversations(page)
   await conversations.locator(`a[href="${workspacePath(`/chats/${other.slug}`)}"]`).click()
   await expect(page).toHaveURL(`${workspace.url}${workspacePath(`/chats/${other.slug}`)}`)
   await message.fill('A separate draft')
-  await switcher.click()
+  await openPhoneConversations(page)
   await conversations.locator(`a[href="${workspacePath(`/chats/${chat.slug}`)}"]`).click()
   await expect(page).toHaveURL(`${workspace.url}${workspacePath(`/chats/${chat.slug}`)}`)
   await expect(message).toHaveValue('A draft saved from the old UUID link')

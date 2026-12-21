@@ -233,6 +233,37 @@ abstract class UnifiedHeaderCases {
     }
 
     @Test
+    fun longDelegatedTitleRevealsItsProjectAndOpensItsParent() {
+        val title =
+            "Vérifier le pic d’inscriptions sur iOS et Android après la newsletter du 10 décembre"
+        val project = "Nova Analytics · Acquisition mobile et fidélisation"
+        var opened = ""
+        compose.setContent {
+            CairnTheme {
+                ConversationHeader(
+                    title,
+                    project,
+                    null,
+                    back = {},
+                    choose = {},
+                    requester = ChatRequester("parent", "Bilan de la semaine"),
+                    openRequester = { opened = it },
+                ) {
+                    RoundAction("Panneau de la conversation", CairnIcons.PanelRight) {}
+                }
+            }
+        }
+        compose.onNodeWithTag("chat-requester").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Titre de la conversation : $title").performClick()
+        compose.onNodeWithText("Projet · $project").assertIsDisplayed()
+        compose
+            .onNodeWithTag("chat-requester")
+            .assertTextContains("Bilan de la semaine")
+            .performClick()
+        compose.runOnIdle { assertTrue(opened == "parent") }
+    }
+
+    @Test
     fun filAndConversationShowOneHeaderAndTheConnectionSheet() {
         MockWebServer().use { server ->
             val vm = fixture(server)
@@ -278,49 +309,39 @@ abstract class UnifiedHeaderCases {
                 // Conversation: a single row right under the status bar.
                 compose.onNodeWithText(chat.title).performClick()
                 waitDescription("Panneau de la conversation")
-                // The panel is available as soon as the conversation opens. The file count
-                // arrives with the live snapshot.
-                compose.waitUntil(30000) {
-                    compose
-                        .onAllNodes(
-                            hasText("4") and hasAnyAncestor(hasTestTag("conversation-header")),
-                            useUnmergedTree = true,
-                        )
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
+                val title =
+                    "Titre de la conversation : ${chat.title} · Dernier harness : Claude Code"
+                waitDescription(title)
                 compose
-                    .onNodeWithContentDescription(
-                        "Changer de conversation : ${chat.title} · Dernier harness : Claude Code"
-                    )
-                    .assertExists()
+                    .onNodeWithContentDescription("Options de la conversation")
+                    .assertDoesNotExist()
                 capture("6cc6efab-10af-54c7-a91b-dcff664166a1")
                 val header = compose.onNodeWithTag("conversation-header")
                 assertTopsUnderSystemInsets(header)
                 val height = header.fetchSemanticsNode().boundsInRoot.height / density
                 assertTrue("Conversation chrome is $height dp", height <= 60f)
-                // The subtitle names the project; the connection dot names the installation and
-                // route.
+                compose.onNodeWithContentDescription(title).performClick()
+                compose.onNodeWithText("Projet · Cairn").assertIsDisplayed()
+                compose.onNodeWithText("Changer de conversation").assertIsDisplayed()
+                compose.onNodeWithText("Changer de conversation").performClick()
+                waitDescription("Nouvelle conversation")
+                compose.onNode(hasText(chat.title) and hasAnyAncestor(isDialog())).performClick()
+                waitDescription(title)
+                // A project is not a state: only a status worth a look is read as one.
                 compose
-                    .onNode(
-                        hasText("Cairn") and hasAnyAncestor(hasTestTag("conversation-header")),
-                        useUnmergedTree = true,
+                    .onNodeWithContentDescription(
+                        "Titre de la conversation : ${chat.title} · Dernier harness : Claude Code"
                     )
-                    .assertExists()
+                    .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
+                compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
                 compose
                     .onNodeWithContentDescription(
                         "Connexion : Maison · Relais",
                         useUnmergedTree = true,
                     )
                     .assertExists()
-                // A project is not a state: only a status worth a look is read as one.
-                compose
-                    .onNodeWithContentDescription(
-                        "Changer de conversation : ${chat.title} · Dernier harness : Claude Code"
-                    )
-                    .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
-                compose.onNodeWithContentDescription("Options de la conversation").performClick()
-                compose.onNodeWithText("Connexion").performClick()
+                compose.onNodeWithText("Connexion").performScrollTo().performClick()
                 waitText("Agent · projet")
                 compose.onNodeWithText("Agent principal · Cairn").assertExists()
                 compose.onNodeWithText("Relais").assertExists()

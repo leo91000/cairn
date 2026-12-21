@@ -1,30 +1,57 @@
 <script setup lang="ts">
 import type { Deliverable } from '../../../../packages/contracts/artifacts'
+import type { Chat } from '../../../../packages/contracts/chats'
 import type { ActivityArtifact } from '../activity'
+import type { IconName } from '../icons'
 import type { SideQuestionIndicator } from '../side-questions'
 import type NodeExecution from './NodeExecution.vue'
-import { computed, onMounted, ref } from 'vue'
+import {
+  computed,
+  onBeforeUpdate,
+  onMounted,
+  ref,
+} from 'vue'
 import { fileSize } from '../../../../packages/contracts/artifacts'
 import { analytics } from '../analytics'
 import { artifactIcon } from '../deliverables'
 import {
   ArrowUpRight,
   ChevronRight,
+  CornerDownRight,
   Files,
   FolderGit2,
   ListFilter,
   PanelRight,
   Search,
   Server,
+  Settings2,
   X,
 } from '../icons'
 import { projectEditorUrl } from '../project-editor'
 import { iconButton } from '../ui'
+import { chatPath } from '../workspace-links'
+import ConversationSummary from './ConversationSummary.vue'
 import Icon from './Icon.vue'
 import SideQuestionButton from './SideQuestionButton.vue'
 import SubagentBar from './SubagentBar.vue'
 
+export interface ConversationAction {
+  id: string
+  label: string
+  /** A second, muted line: why an action is unavailable, or the current state. */
+  hint?: string
+  icon: IconName
+  disabled?: boolean
+  danger?: boolean
+  /** Opens a dialog, which the phone sheet's buttons announce. */
+  dialog?: boolean
+  run: (anchor?: HTMLElement) => void
+}
+
 const props = defineProps<{
+  actions: ConversationAction[]
+  summary: InstanceType<typeof ConversationSummary>['$props']
+  requester?: Chat['requester']
   docked: boolean
   prompts: { key: string, label: string, time: number }[]
   files: Deliverable[]
@@ -41,6 +68,7 @@ const props = defineProps<{
   error?: string
 }>()
 const emit = defineEmits<{
+  action: [item: ConversationAction]
   askSide: []
   openAgent: [id: string, opener: HTMLElement]
   close: []
@@ -57,6 +85,9 @@ function focusSideQuestions() {
 }
 
 defineExpose({ focusSideQuestions })
+const shortcuts: Record<string, string> = { share: 'Share', rename: 'Rename', fullscreen: 'Fullscreen' }
+const quick = computed(() => props.actions.filter(item => shortcuts[item.id]))
+const management = computed(() => props.actions.filter(item => !shortcuts[item.id]))
 const expanded = ref(false)
 const query = ref('')
 const chosen = ref('')
@@ -69,6 +100,16 @@ const groups = computed(() => {
   return Map.groupBy(matches.reverse(), prompt => day.format(prompt.time))
 })
 
+// An incoming turn can disable the focused action while the panel stays open.
+onBeforeUpdate(() => {
+  const active = document.activeElement
+  if (!(active instanceof HTMLButtonElement) || !active.dataset.conversationAction || !active.closest('[data-testid="conversation-panel"]'))
+    return
+  const next = props.actions.find(item => item.id === active.dataset.conversationAction)
+  if (!next || next.disabled)
+    closeButton.value?.focus()
+})
+
 onMounted(() => {
   if (props.docked)
     closeButton.value?.focus({ preventScroll: true })
@@ -76,10 +117,10 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="flex min-h-0 flex-col text-ink" @keydown.esc.stop.prevent="emit('close')">
+  <div class="flex min-h-0 flex-col text-ink" data-testid="conversation-panel" @keydown.esc.stop.prevent="emit('close')">
     <div class="flex h-15 shrink-0 items-center justify-between pl-5 pr-2">
       <strong class="flex items-center gap-2.5 text-base font-semibold">
-        <Icon :name="PanelRight" class="text-muted" :size="17" />Conversation
+        <Icon :name="requester ? CornerDownRight : PanelRight" :class="requester ? 'text-answer' : 'text-muted'" :size="17" />{{ requester ? 'Delegated task' : 'Conversation' }}
       </strong>
       <button
         ref="closeButton"
@@ -91,35 +132,24 @@ onMounted(() => {
       </button>
     </div>
     <div class="flex min-h-0 flex-col overflow-y-auto overscroll-contain px-3 pb-3">
-      <div v-if="project" class="flex shrink-0 items-center gap-2.5 rounded-xl bg-inset px-2.5 py-2 text-sm font-medium">
-        <Icon :name="FolderGit2" :size="16" class="shrink-0 text-muted" />
-        <span class="truncate" :title="project">{{ project }}</span>
-        <a
-          v-if="editor"
-          :href="editor"
-          target="_blank"
-          rel="noopener noreferrer"
-          title="Open GitHub repository in VS Code for the Web"
-          class="ml-auto flex shrink-0 items-center gap-1 rounded-lg border border-line bg-raised px-2 py-1.5 text-xs font-medium hover:text-accent"
-          @click="analytics.track('project_editor_opened')"
-        >VS Code Web <Icon :name="ArrowUpRight" :size="13" /></a>
+      <ConversationSummary class="shrink-0" v-bind="summary" />
+      <RouterLink v-if="requester" :to="chatPath({ id: requester.chatId })" class="my-1 flex shrink-0 items-center gap-3 rounded-xl bg-inset p-3 text-sm wrap-anywhere hover:bg-hover">
+        <Icon :name="CornerDownRight" class="shrink-0 text-answer" :size="17" />
+        <span><span class="block text-xs text-answer">Delegated by</span>{{ requester.title || 'New conversation' }}</span>
+      </RouterLink>
+      <div v-if="quick.length" class="my-2 flex shrink-0 gap-1.5">
+        <button
+          v-for="item in quick"
+          :key="item.id"
+          :aria-label="item.label"
+          :data-conversation-action="item.id"
+          :aria-haspopup="item.dialog ? 'dialog' : undefined"
+          class="flex min-h-15 min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-xl border border-line bg-inset text-xs font-medium hover:bg-hover"
+          @click="emit('action', item)"
+        >
+          <Icon :name="item.icon" :size="17" />{{ shortcuts[item.id] }}
+        </button>
       </div>
-      <button
-        v-if="node"
-        class="flex min-h-11 shrink-0 items-center gap-2.5 rounded-xl px-2 text-sm hover:bg-hover"
-        :disabled="!node.relevant"
-        :aria-haspopup="node.relevant ? 'dialog' : undefined"
-        @click="node.show($event.currentTarget as HTMLElement)"
-      >
-        <Icon :name="Server" class="shrink-0 text-muted" :size="16" />Node
-        <span class="ml-auto truncate text-xs text-muted" :title="node.nodeName">{{ node.nodeName }}</span>
-        <Icon
-          v-if="node.relevant"
-          :name="ChevronRight"
-          class="shrink-0 text-muted"
-          :size="14"
-        />
-      </button>
       <SideQuestionButton
         v-if="sideQuestions"
         ref="sideButton"
@@ -219,6 +249,58 @@ onMounted(() => {
           <span class="shrink-0 text-[11px] text-muted">{{ fileSize(file.size) }}</span>
         </button>
       </section>
+      <div v-if="project" class="flex shrink-0 items-center gap-2.5 rounded-xl bg-inset px-2.5 py-2 text-sm font-medium">
+        <Icon :name="FolderGit2" :size="16" class="shrink-0 text-muted" />
+        <span class="min-w-0 wrap-anywhere" :title="project">{{ project }}</span>
+        <a
+          v-if="editor"
+          :href="editor"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Open GitHub repository in VS Code for the Web"
+          class="ml-auto flex shrink-0 items-center gap-1 rounded-lg border border-line bg-raised px-2 py-1.5 text-xs font-medium hover:text-accent"
+          @click="analytics.track('project_editor_opened')"
+        >VS Code Web <Icon :name="ArrowUpRight" :size="13" /></a>
+      </div>
+      <button
+        v-if="node"
+        class="flex min-h-11 shrink-0 items-center gap-2.5 rounded-xl px-2 text-sm hover:bg-hover"
+        aria-label="Execution node"
+        :aria-description="[node.nodeName, node.status.label].filter(Boolean).join(' · ')"
+        :disabled="!node.relevant"
+        :aria-haspopup="node.relevant ? 'dialog' : undefined"
+        @click="node.show($event.currentTarget as HTMLElement)"
+      >
+        <Icon :name="Server" class="shrink-0 text-muted" :size="16" />Node
+        <span class="ml-auto truncate text-xs text-muted" :title="node.nodeName">{{ node.nodeName }}{{ node.relevant ? ` · ${node.status.label}` : '' }}</span>
+        <Icon
+          v-if="node.relevant"
+          :name="ChevronRight"
+          class="shrink-0 text-muted"
+          :size="14"
+        />
+      </button>
+      <details class="group mt-2 shrink-0 border-t border-line pt-1">
+        <summary class="flex min-h-11 cursor-pointer list-none items-center gap-2.5 rounded-xl px-2 text-sm font-medium hover:bg-hover">
+          <Icon :name="Settings2" :size="16" class="text-muted" />Manage conversation
+          <Icon :name="ChevronRight" class="ml-auto text-muted group-open:rotate-90" :size="14" />
+        </summary>
+        <button
+          v-for="item in management"
+          :key="item.id"
+          :aria-label="item.label"
+          :data-conversation-action="item.id"
+          :aria-description="item.hint"
+          :aria-haspopup="item.dialog ? 'dialog' : undefined"
+          :class="{ 'text-danger': item.danger }"
+          :disabled="item.disabled"
+          class="flex min-h-11 w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left text-sm hover:bg-hover disabled:opacity-60"
+          @click="emit('action', item)"
+        >
+          <Icon :name="item.icon" :size="16" />
+          <span>{{ item.label }}<span v-if="item.hint" class="block text-xs text-muted">{{ item.hint }}</span></span>
+        </button>
+      </details>
     </div>
   </div>
 </template>

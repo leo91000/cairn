@@ -272,7 +272,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     await screenshot(`${viewport.width}-structured-files`)
     await page.keyboard.press('Escape')
     await expect(viewer).not.toBeVisible()
-    await expect(page.getByRole('button', { name: 'Chat details', exact: true })).toBeFocused()
+    await expect(page.getByRole('button', { name: 'Conversation panel', exact: true })).toBeFocused()
     await expect(page.getByTestId('agent-step').first()).toBeVisible()
     const { action } = await openChatDetails(page)
     await action('Technical details').click()

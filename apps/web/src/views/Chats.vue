@@ -7,8 +7,8 @@ import type {
 } from '../../../../packages/contracts/chats'
 import type { ResumeExecutionSelection } from '../../../../packages/contracts/generated/typescript/ResumeExecutionSelection'
 import type { LiveWait } from '../chat-wait'
+import type { ConversationAction } from '../components/ConversationPanel.vue'
 import type { CachedHistory } from '../history-cache'
-import type { IconName } from '../icons'
 import type { ResumeReasoningIntent } from '../speeds'
 import {
   computed,
@@ -90,11 +90,10 @@ import ConversationDeletion from '../components/ConversationDeletion.vue'
 import ConversationPanel from '../components/ConversationPanel.vue'
 import ConversationRename from '../components/ConversationRename.vue'
 import ConversationSharing from '../components/ConversationSharing.vue'
-import ConversationSummary from '../components/ConversationSummary.vue'
 import ConversationTechnicalDetails from '../components/ConversationTechnicalDetails.vue'
+import ConversationTitle from '../components/ConversationTitle.vue'
 import Icon from '../components/Icon.vue'
 import LiveSessions from '../components/LiveSessions.vue'
-import MenuButton from '../components/MenuButton.vue'
 import MessageAttachments from '../components/MessageAttachments.vue'
 import Modal from '../components/Modal.vue'
 import MotionCollapse from '../components/MotionCollapse.vue'
@@ -118,11 +117,8 @@ import {
   ArrowUpRight,
   Check,
   ChevronDown,
-  ChevronLeft,
   ChevronUp,
   Clock,
-  CornerDownRight,
-  FolderGit2,
   GitFork,
   Hourglass,
   Info,
@@ -133,20 +129,18 @@ import {
   Lock,
   Maximize2,
   Minimize2,
-  MoreHorizontal,
   NotebookPen,
+  PanelLeft,
   PanelRight,
   Paperclip,
   Pencil,
   Plug,
   Plus,
-  Server,
   Shield,
   Trash2,
-  TriangleAlert,
   X,
 } from '../icons'
-import { connectionTone, installationKey, routeLabel } from '../installation-context'
+import { installationKey, routeLabel } from '../installation-context'
 import { provideLiveMoments } from '../live-moments'
 import { findCatalogModel } from '../model-selection'
 import { modelCatalogs } from '../models'
@@ -358,7 +352,7 @@ async function createFork() {
 
 const renaming = ref(false)
 const renameOpener = ref<HTMLElement>()
-const detailsOpen = ref(false)
+const titleControl = ref<InstanceType<typeof ConversationTitle>>()
 const detailsButton = ref<HTMLButtonElement>()
 const activity = ref<InstanceType<typeof ActivityFeed>>()
 const sideQuestions = ref<InstanceType<typeof ChatSideQuestions>>()
@@ -388,7 +382,6 @@ const technicalDetailsOpen = ref(false)
 const technicalDetailsOpener = ref<HTMLElement>()
 const nodeExecution = ref<InstanceType<typeof NodeExecution>>()
 const files = computed(() => latestArtifacts(deliverables.value).sort((a, b) => b.createdAt - a.createdAt))
-const fileCount = computed(() => files.value.length)
 
 // A subagent's full activity opens beside the conversation on wide screens, in a drawer otherwise.
 // The overview and subagent activity share the same space beside the transcript.
@@ -439,7 +432,7 @@ function closePanel() {
   panelTrigger?.focus({ preventScroll: true })
 }
 
-watch([chatId, () => activity.value?.fullscreen], () => {
+watch([chatId, () => !!activity.value?.fullscreen], () => {
   panelOpen.value = false
   panelTrigger = null
 })
@@ -522,20 +515,21 @@ const runActive = computed(() => detail.value?.execution?.status === 'running')
 const subagentTeam = computed(() => activity.value?.teams.find(team => team.some(agent => agent.id === openedSubagent.value)))
 const subagentBar = computed(() => currentSubagents.value.some(agent => subagentState(agent, runActive.value, delegatedChats.value) === 'running'))
 
-async function detailAction(action: () => void) {
-  detailsOpen.value = false
-  // Restore focus to the toolbar before opening another modal or navigation.
+async function detailAction(item: ConversationAction) {
+  const trigger = panelTrigger ?? detailsButton.value
+  closePanel()
   await nextTick()
-  action()
+  trigger?.focus({ preventScroll: true })
+  item.run(trigger)
 }
 
 const historyButton = ref<HTMLButtonElement>()
 
-// Phones open the conversation list from the title; desktop uses workspace search.
+// The title opens the switcher on phones. Desktop has a dedicated button.
 function switcherAnchor() {
   if (historyButton.value?.getClientRects().length)
     return historyButton.value
-  return visibleMenuTrigger()
+  return titleControl.value?.button
 }
 
 // A member without access to the conversation's agent reads it but cannot direct it.
@@ -685,32 +679,9 @@ const headerProject = computed(() => {
     return heading.value.projectName
   return route.params.id ? undefined : state.projects.find(project => project.id === projectId.value)?.name
 })
-const panelProps = computed(() => ({
-  docked: docked.value,
-  project: headerProject.value,
-  origin: state.projects.find(project => project.id === detail.value?.projectId)?.origin,
-  prompts: activity.value?.prompts ?? [],
-  files: files.value,
-  node: detail.value?.execution?.nodeId || nodeExecution.value?.relevant ? nodeExecution.value : undefined,
-  sideQuestions: sideQuestionIndicator.value,
-  onAskSide: () => sideQuestions.value?.openDefault(),
-  agents: subagentBar.value ? currentSubagents.value : [],
-  groupable: canGroupSubagents(currentSubagents.value, activity.value?.teams ?? []),
-  active: runActive.value,
-  selected: openedSubagent.value,
-  onOpenAgent: openSubagent,
-  more: live.hasOlder.value,
-  loading: live.loadingOlder.value || catchingUp.value,
-  error: live.olderError.value,
-  onClose: closePanel,
-  onFiles: openPanelFiles,
-  onLoad: () => activity.value?.loadOlder(),
-  onJump: selectPrompt,
-}))
-
-// The avatar's ring is the header's only sign of work, on every width.
+// The panel shows work on the agent avatar.
 const working = computed(() => detail.value?.execution?.status === 'running' && !detail.value.paused && !suspended.value && !quota.value)
-// Phones name the installation and its route with the connection dot, not in words.
+// Keep the route available in the accessible title description.
 const connectionDescription = computed(() => currentInstallation.value
   ? `${currentInstallation.value.name} · ${currentInstallation.value.status} · ${routeLabel(state.transportRoute)}`
   : '')
@@ -749,7 +720,7 @@ const selectedAgent = computed(() => state.agents.find(agent => agent.id === (de
 const readOnlyText = computed(() => detail.value ? readOnlyNotice({ ...detail.value, agentName: detail.value.agentName || selectedAgent.value?.name || '' }, accessList.value) : '')
 // A conversation still loading names no agent yet; a new one names the agent it will start with.
 const headerAgent = computed(() => route.params.id && !heading.value ? '' : heading.value?.agentName || selectedAgent.value?.name || 'Main agent')
-// The phone title button's description carries what its subtitle shows, then the harness and route.
+// A single accessible description keeps the visible title short.
 const phoneDescription = computed(() => [
   headerState.value?.label || headerProject.value || headerAgent.value,
   heading.value?.provider ? `Latest harness: ${providers[heading.value.provider].label}` : '',
@@ -1072,7 +1043,6 @@ async function focusNewComposer(withContext = false) {
   }
 
   history.value = false
-  detailsOpen.value = false
   connectionOpen.value = false
   assistantPicker.value?.close()
   await nextTick()
@@ -1101,7 +1071,6 @@ function newConversation(text = '', { focus = true } = {}) {
   draftKey = ''
   outgoing.value = null
   history.value = false
-  detailsOpen.value = false
   draft.value = ''
   clearAttachments()
   provider.value = ''
@@ -1295,14 +1264,11 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
 }
 
 const compacting = ref(false)
-// Where focus returns after the compaction dialog: the header pill may be gone by then.
+// Return focus to the panel trigger after the confirmation closes.
 const compactionOpener = ref<HTMLElement>()
 
 const context = computed(() => contextSummary(detail.value?.contextUsage))
 const contextAlert = computed(() => contextNeedsAttention(context.value))
-const canCompact = computed(() => !!detail.value?.compaction?.supported && !inactive.value && !readOnly.value)
-const menuButton = ref<InstanceType<typeof MenuButton>>()
-const contextPill = ref<HTMLElement>()
 // One region stays mounted so screen readers hear a new status, the conversation's or its node's;
 // a scheduled wait is named once rather than by its countdown, which would repeat every minute. A
 // status must hold for a second, so the brief queue every message passes through is not read out
@@ -1339,18 +1305,10 @@ watch(liveStatus, (text) => {
 onBeforeUnmount(() => clearTimeout(openingEnd))
 onBeforeUnmount(() => clearTimeout(announcement))
 
-function openCompactionFromHeader() {
-  compactionOpener.value = contextPill.value
-  compacting.value = true
-}
-
-// The ⋯ control shown at this width: a dropdown trigger on wider screens, the sheet's button on phones.
 function visibleMenuTrigger() {
-  return [menuButton.value?.trigger, detailsButton.value].find(button => button?.getClientRects().length)
+  return detailsButton.value
 }
 
-// Focus goes back to what opened a dialog while it is still shown (the header pill may have left, or
-// the window crossed a breakpoint meanwhile), else to the visible ⋯ control.
 async function refocus(opener: HTMLElement | undefined) {
   await nextTick()
   const target = opener?.isConnected && opener.getClientRects().length ? opener : visibleMenuTrigger()
@@ -1365,11 +1323,6 @@ function closeCompaction() {
 function closeConnection() {
   connectionOpen.value = false
   void refocus(connectionOpener.value)
-}
-
-function closeDetails() {
-  detailsOpen.value = false
-  void refocus(detailsButton.value)
 }
 
 function closeDeletion() {
@@ -1390,29 +1343,7 @@ function renamed(chat: ChatDetail) {
   closeRename()
 }
 
-// The pill leaves once compaction frees the window: focus on it moves to the ⋯ menu.
-watch(contextAlert, async (alert) => {
-  if (alert || !contextPill.value || document.activeElement !== contextPill.value)
-    return
-  await nextTick()
-  menuButton.value?.trigger?.focus()
-})
-
-interface ConversationAction {
-  id: string
-  label: string
-  /** A second, muted line: why an action is unavailable, or the current state. */
-  hint?: string
-  icon: IconName
-  disabled?: boolean
-  danger?: boolean
-  advanced?: boolean
-  /** Opens a dialog, which the phone sheet's buttons announce. */
-  dialog?: boolean
-  run: (anchor?: HTMLElement) => void
-}
-
-// The ⋯ menu holds only what acts on this conversation: the workspace has its own navigation.
+// Construct only actions allowed for this conversation and account.
 const conversationActions = computed(() => {
   const chat = detail.value
   const actions: ConversationAction[] = []
@@ -1484,25 +1415,11 @@ const conversationActions = computed(() => {
     })
   }
 
-  const node = nodeExecution.value
-  if (node?.relevant) {
-    actions.push({
-      id: 'node',
-      label: 'Execution node',
-      hint: [node.nodeName, node.status.label].filter(Boolean).join(' · '),
-      icon: Server,
-      advanced: true,
-      dialog: true,
-      run: anchor => void node.show(anchor),
-    })
-  }
-
   if (chat?.execution && !inactive.value) {
     actions.push({
       id: 'technical-details',
       label: 'Technical details',
       icon: Info,
-      advanced: true,
       dialog: true,
       run: (anchor) => {
         technicalDetailsOpener.value = anchor
@@ -1515,7 +1432,6 @@ const conversationActions = computed(() => {
     id: 'connection',
     label: 'Connection',
     icon: Plug,
-    advanced: true,
     dialog: true,
     run: (anchor) => {
       connectionOpener.value = anchor
@@ -1538,15 +1454,44 @@ const conversationActions = computed(() => {
 
   return actions
 })
-// A disabled action cannot take focus: the menu itself announces why compaction waits.
-const compactionHint = computed(() => conversationActions.value.some(action => action.id === 'compact' && action.disabled && action.hint)
-  ? 'conversation-action-compact'
-  : '')
-const actionGroups = computed(() => [
-  { id: 'conversation', label: '', actions: conversationActions.value.filter(action => !action.advanced && !action.danger) },
-  { id: 'advanced', label: 'Advanced', actions: conversationActions.value.filter(action => action.advanced) },
-  { id: 'danger', label: '', actions: conversationActions.value.filter(action => action.danger) },
-].filter(group => group.actions.length))
+
+const panelProps = computed(() => ({
+  docked: docked.value,
+  summary: {
+    projectName: headerProject.value,
+    title: heading.value?.title || 'New conversation',
+    agentName: headerAgent.value,
+    agentId: heading.value?.agentId || selectedAgent.value?.id,
+    provider: heading.value?.provider,
+    loading: !!route.params.id && !heading.value,
+    status: detail.value ? chatStatus.value : undefined,
+    failed: headerState.value?.failed,
+    working: working.value,
+    context: detail.value?.execution ? context.value : undefined,
+  },
+  requester: heading.value?.requester,
+  actions: conversationActions.value.filter(item => item.id !== 'fullscreen' || !activity.value?.fullscreen),
+  onAction: detailAction,
+  project: headerProject.value,
+  origin: state.projects.find(project => project.id === detail.value?.projectId)?.origin,
+  prompts: activity.value?.prompts ?? [],
+  files: files.value,
+  node: detail.value?.execution?.nodeId || nodeExecution.value?.relevant ? nodeExecution.value : undefined,
+  sideQuestions: sideQuestionIndicator.value,
+  onAskSide: () => sideQuestions.value?.openDefault(),
+  agents: subagentBar.value ? currentSubagents.value : [],
+  groupable: canGroupSubagents(currentSubagents.value, activity.value?.teams ?? []),
+  active: runActive.value,
+  selected: openedSubagent.value,
+  onOpenAgent: openSubagent,
+  more: live.hasOlder.value,
+  loading: live.loadingOlder.value || catchingUp.value,
+  error: live.olderError.value,
+  onClose: closePanel,
+  onFiles: openPanelFiles,
+  onLoad: () => activity.value?.loadOlder(),
+  onJump: selectPrompt,
+}))
 
 async function action(name: 'pause' | 'stop' | 'compact', body?: { paused?: boolean }) {
   if (!detail.value || busy.value)
@@ -1820,9 +1765,6 @@ function loadConversation(id: string | undefined, previousId: string | undefined
   openedId = undefined
   clearTimeout(announcement)
   announcedStatus.value = ''
-  detailsOpen.value = false
-  // Focus inside the dropdown returns to its trigger rather than to the page.
-  menuButton.value?.hide()
   connectionOpen.value = false
   technicalDetailsOpen.value = false
   editing.value = null
@@ -1881,62 +1823,6 @@ function key(event: KeyboardEvent) {
       <UiButton :disabled="busy || readOnly || !detail?.compaction?.available" @click="action('compact').then((succeeded) => { if (succeeded) closeCompaction() })">
         Compact context
       </UiButton>
-    </div>
-  </Modal>
-  <Modal
-    v-if="detailsOpen"
-    title="Chat details"
-    sheet
-    :return-focus="detailsButton"
-    @close="closeDetails"
-  >
-    <div class="px-3 pb-4">
-      <ConversationSummary
-        :title="heading?.title || 'New conversation'"
-        :agent-name="heading?.agentName || selectedAgent?.name || 'Main agent'"
-        :agent-id="heading?.agentId || selectedAgent?.id"
-        :provider="heading?.provider"
-        :project-name="headerProject"
-        :loading="!!route.params.id && !heading"
-        :status="detail ? chatStatus : undefined"
-        :failed="headerState?.failed"
-        :working="working"
-        :context="detail?.execution ? context : undefined"
-      />
-      <RouterLink
-        v-if="detail?.requester"
-        :to="chatPath({ id: detail.requester.chatId })"
-        class="chat-detail-action font-semibold text-accent!"
-        @click="detailsOpen = false"
-      >
-        <Icon :name="CornerDownRight" :size="18" />Delegated by {{ detail.requester.title || 'New conversation' }}
-      </RouterLink>
-      <div
-        v-for="group in actionGroups"
-        :key="group.id"
-        :role="group.label ? 'group' : undefined"
-        :aria-label="group.label || undefined"
-      >
-        <div v-if="group.id === 'danger'" class="my-1 border-t border-line" />
-        <p v-if="group.label" aria-hidden="true" class="m-0! px-2.5 pt-3 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-muted">
-          {{ group.label }}
-        </p>
-        <button
-          v-for="item in group.actions"
-          :key="item.id"
-          class="chat-detail-action"
-          :class="{ 'text-danger!': item.danger }"
-          :disabled="item.disabled"
-          :aria-label="item.label"
-          :aria-describedby="item.hint ? `conversation-action-${item.id}` : undefined"
-          :aria-haspopup="item.dialog ? 'dialog' : undefined"
-          @click="detailAction(() => item.run(detailsButton))"
-        >
-          <Icon :name="item.icon" :size="18" /><span class="min-w-0 text-left">
-            <span class="block">{{ item.label }}</span><span v-if="item.hint" :id="`conversation-action-${item.id}`" class="block text-2xs leading-snug text-muted">{{ item.hint }}</span>
-          </span>
-        </button>
-      </div>
     </div>
   </Modal>
   <ConversationDeletion
@@ -2012,200 +1898,58 @@ function key(event: KeyboardEvent) {
         @create="workspaceActions ? workspaceActions.followNewConversation($event) : newConversation()"
         @deleted="id => { if (id === selectedChatId) newConversation('', { focus: false }) }"
       />
-      <!-- One row, as on Android: who and what on the left, the panel and the ⋯ menu on the right. -->
-      <header class="chat-header flex min-h-15 shrink-0 items-center gap-3 border-b border-line/70 pb-3 phone:h-15 phone:gap-2 phone:pb-0">
+      <header class="chat-header">
         <span role="status" class="sr-only">{{ announcedStatus }}</span>
-        <h1 class="sr-only hidden phone:block">
-          {{ heading?.title || 'New conversation' }}
-        </h1>
-        <RouterLink
-          v-slot="{ href, navigate }"
-          to="/"
-          custom
-        >
+        <RouterLink v-slot="{ href, navigate }" to="/" custom>
           <a
             :href="href"
-            class="hidden size-11 shrink-0 place-items-center rounded-full text-ink hover:bg-hover phone:grid"
+            class="chat-float hidden size-11 place-items-center phone:grid"
             aria-label="Back to the Fil"
             data-responsive-nav="fil-conversation-back"
             @click="workspaceActions ? workspaceActions.returnToPhoneFil($event, navigate) : navigate($event)"
           >
-            <Icon :name="ChevronLeft" :size="22" />
+            <Icon :name="PanelLeft" :size="20" />
           </a>
         </RouterLink>
-        <!-- On phones the trigger is the conversation itself: agent, title and where it runs. -->
         <button
           ref="historyButton"
-          class="hidden min-w-0 flex-1 items-center justify-start px-0.5 py-1 phone:flex"
+          class="chat-float grid size-11 place-items-center phone:hidden"
           aria-label="Conversations"
-          :aria-description="phoneDescription || undefined"
           aria-haspopup="dialog"
           :aria-expanded="history"
-          @click="openConversations()"
+          @click="openConversations"
         >
-          <span class="flex min-w-0 items-center gap-2.5">
-            <AgentAvatar
-              :name="heading?.agentName || selectedAgent?.name || 'Main agent'"
-              :identity="heading?.agentId || selectedAgent?.id"
-              :size="34"
-              :harness="heading?.provider"
-              :working="working"
-            />
-            <span class="min-w-0 text-left">
-              <span class="flex min-w-0 items-center gap-1 text-[14px] font-semibold leading-tight text-ink">
-                <span class="truncate">{{ heading?.title || 'New conversation' }}</span><Icon :name="ChevronDown" :size="14" class="shrink-0 text-muted" />
-              </span>
-              <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] font-normal leading-tight" :class="headerState?.failed ? 'text-danger' : 'text-muted'" :title="connectionDescription || undefined">
-                <span class="size-1.5 shrink-0 rounded-full" :class="connectionTone(currentInstallation, state.transportRoute)" />
-                <span class="truncate" :data-header-status="headerState ? '' : undefined">{{ headerState?.label || headerProject || headerAgent }}</span>
-              </span>
-            </span>
-          </span>
+          <Icon :name="PanelLeft" :size="20" />
         </button>
-        <div class="flex min-w-0 flex-1 items-center gap-3 phone:hidden">
-          <AgentAvatar
-            v-if="heading"
-            :name="heading.agentName"
-            :identity="heading.agentId"
-            :size="36"
-            :harness="heading.provider"
-            :working="working"
-          />
-          <div class="flex min-w-0 flex-1 items-center gap-2.5 overflow-x-clip text-xs text-muted [overflow-clip-margin:4px]">
-            <!-- When the row runs out of room the title (it has a tooltip), project and requester give
-                 way; the status and context keep their width up to a share of the row, and the node
-                 chip shrinks with the title once both are crowded. -->
-            <span v-if="headerProject" class="flex min-w-0 items-center gap-1.5"><Icon :name="FolderGit2" :size="13" class="shrink-0" /><span class="truncate max-w-48">{{ headerProject }}</span><span aria-hidden="true" class="text-muted/60">/</span></span>
-            <h1 class="min-w-0 truncate text-base! font-semibold! leading-snug! tracking-tight! text-ink" :title="heading?.title || undefined">
-              {{ heading?.title || 'New conversation' }}
-            </h1>
-            <RouterLink
-              v-if="heading?.requester"
-              :to="chatPath({ id: heading.requester.chatId })"
-              class="flex min-w-0 items-center gap-1.5 font-semibold text-accent hover:underline"
-              data-testid="chat-requester"
-            >
-              <Icon :name="CornerDownRight" :size="13" class="shrink-0" /><span class="truncate max-w-56">Delegated by {{ heading.requester.title || 'New conversation' }}</span>
-            </RouterLink>
-            <span
-              v-if="headerState"
-              data-header-status
-              class="flex max-w-[45%] shrink-0 items-center gap-1.5 rounded-full px-2.5 leading-6 font-medium"
-              :class="headerState.failed ? 'bg-danger-surface text-danger' : 'bg-hover text-muted'"
-              :title="headerState.label"
-            ><Icon
-              v-if="headerState.failed"
-              :name="TriangleAlert"
-              :size="12"
-              class="shrink-0"
-            /><span class="truncate">{{ headerState.label }}</span></span>
-            <component
-              :is="canCompact ? 'button' : 'span'"
-              v-if="contextAlert"
-              ref="contextPill"
-              :aria-description="canCompact ? 'Opens compaction' : undefined"
-              class="flex max-w-[25%] shrink-0 items-center gap-1.5 rounded-full px-2.5 leading-6 font-medium tabular-nums"
-              :class="(context.percent ?? 0) >= 85 ? 'bg-danger-surface text-danger' : 'bg-warning-surface text-warning'"
-              :title="[context.label, ...context.details].join('\n')"
-              :aria-haspopup="canCompact ? 'dialog' : undefined"
-              data-testid="context-indicator"
-              @click="canCompact && openCompactionFromHeader()"
-            >
-              <span class="truncate">Context {{ detail?.contextUsage?.estimated ? '≈ ' : '' }}{{ context.percent }}%</span>
-            </component>
-            <NodeExecution
-              v-if="detail?.execution && state.installationRole === 'owner'"
-              ref="nodeExecution"
-              :key="detail.execution.chatId"
-              variant="attention"
-              :run="detail.execution"
-              :fallback-focus="visibleMenuTrigger"
-            />
-          </div>
-        </div>
-        <div class="flex shrink-0 items-center gap-1">
-          <button
-            v-if="activity"
-            :class="[iconButton, { 'bg-hover text-accent!': panelOpen || sideOpen }]"
-            class="relative pointer-coarse:size-10!"
-            aria-label="Conversation panel"
-            :aria-expanded="panelOpen || sideOpen"
-            :title="fileCount ? `Prompts and files (${fileCount})` : 'Conversation panel'"
-            @click="togglePanel($event.currentTarget as HTMLElement)"
-          >
-            <Icon :name="PanelRight" :size="19" />
-            <span v-if="fileCount" aria-hidden="true" class="absolute right-0 top-0 grid h-4 min-w-4 place-items-center rounded-full bg-accent px-1 text-[10px] font-bold text-on-brand">{{ fileCount }}</span>
-          </button>
-          <MenuButton
-            ref="menuButton"
-            label="Chat details"
-            :width="300"
-            :trigger-class="[iconButton, 'phone:hidden! pointer-coarse:size-10!']"
-            :describedby="['conversation-summary', compactionHint].filter(Boolean).join(' ')"
-          >
-            <template #trigger>
-              <Icon :name="MoreHorizontal" :size="20" />
-            </template>
-            <template #header>
-              <ConversationSummary
-                id="conversation-summary"
-                :title="heading?.title || 'New conversation'"
-                :agent-name="heading?.agentName || selectedAgent?.name || 'Main agent'"
-                :agent-id="heading?.agentId || selectedAgent?.id"
-                :provider="heading?.provider"
-                :project-name="headerProject"
-                :loading="!!route.params.id && !heading"
-                :status="detail ? chatStatus : undefined"
-                :failed="headerState?.failed"
-                :working="working"
-                :context="detail?.execution ? context : undefined"
-              />
-            </template>
-            <template #default="{ select }">
-              <div
-                v-for="group in actionGroups"
-                :key="group.id"
-                :role="group.label ? 'group' : undefined"
-                :aria-label="group.label || undefined"
-              >
-                <div v-if="group.id === 'danger'" role="separator" class="my-1 h-px bg-line" />
-                <p v-if="group.label" aria-hidden="true" class="m-0! px-2.5 pt-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-muted">
-                  {{ group.label }}
-                </p>
-                <button
-                  v-for="item in group.actions"
-                  :key="item.id"
-                  type="button"
-                  role="menuitem"
-                  tabindex="-1"
-                  class="menu-item"
-                  :class="{ 'text-danger!': item.danger }"
-                  :disabled="item.disabled"
-                  :aria-label="item.label"
-                  :aria-describedby="item.hint ? `conversation-action-${item.id}` : undefined"
-                  :aria-haspopup="item.dialog ? 'dialog' : undefined"
-                  @click="select(() => item.run(menuButton?.trigger))"
-                >
-                  <Icon :name="item.icon" :size="16" :class="item.danger ? '' : 'text-muted'" /><span class="min-w-0">
-                    <span class="block">{{ item.label }}</span><span v-if="item.hint" :id="`conversation-action-${item.id}`" class="block text-2xs leading-snug text-muted">{{ item.hint }}</span>
-                  </span>
-                </button>
-              </div>
-            </template>
-          </MenuButton>
-          <button
-            ref="detailsButton"
-            :class="iconButton"
-            class="hidden! phone:inline-flex!"
-            aria-label="Chat details"
-            aria-haspopup="dialog"
-            :aria-expanded="detailsOpen"
-            @click="detailsOpen = true"
-          >
-            <Icon :name="MoreHorizontal" :size="20" />
-          </button>
-        </div>
+        <ConversationTitle
+          :key="chatId"
+          ref="titleControl"
+          :title="heading?.title || 'New conversation'"
+          :project="headerProject"
+          :requester="heading?.requester"
+          :description="phoneDescription"
+          @switch="openConversations"
+        />
+        <button
+          ref="detailsButton"
+          class="chat-float relative grid size-11 place-items-center"
+          aria-label="Conversation panel"
+          :aria-expanded="panelOpen || sideOpen"
+          :aria-description="[liveStatus, files.length ? `Files: ${files.length}` : ''].filter(Boolean).join(' · ') || undefined"
+          @click="togglePanel($event.currentTarget as HTMLElement)"
+        >
+          <Icon :name="PanelRight" :size="20" />
+          <span v-if="headerState?.failed || nodeExecution?.attention || contextAlert" aria-hidden="true" class="absolute top-0 right-0 size-2.5 rounded-full bg-coral ring-2 ring-surface" />
+        </button>
       </header>
+      <NodeExecution
+        v-if="detail?.execution && state.installationRole === 'owner'"
+        ref="nodeExecution"
+        :key="detail.execution.chatId"
+        variant="panel"
+        :run="detail.execution"
+        :fallback-focus="visibleMenuTrigger"
+      />
       <ChatSideQuestions
         v-if="detail"
         ref="sideQuestions"
@@ -2223,9 +1967,9 @@ function key(event: KeyboardEvent) {
       <!-- Retire the desktop transition with its layout, even mid-exit, before the drawer takes over. -->
       <Transition v-if="docked" name="conversation-panel">
         <aside
-          v-if="panelOpen && activity"
+          v-if="panelOpen"
           v-show="!subagentTeam"
-          class="absolute right-6 top-1/2 z-10 flex max-h-[calc(100%-168px)] w-80 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-line/80 bg-raised shadow-[0_3px_8px_#10182806,0_14px_38px_#1018280d]"
+          class="absolute right-6 top-1/2 z-10 flex max-h-[calc(100%-168px)] w-88 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-line/80 bg-raised shadow-[0_3px_8px_#10182806,0_14px_38px_#1018280d]"
           aria-label="Conversation panel"
         >
           <ConversationPanel ref="overview" v-bind="panelProps" />
@@ -2246,7 +1990,7 @@ function key(event: KeyboardEvent) {
           @close="closeSubagent"
         />
       </aside>
-      <div ref="chatBody" class="flex min-h-0 flex-1 flex-col motion-safe:transition-[margin] motion-safe:duration-260 motion-safe:ease-[var(--ease-signal)]" :class="docked && (subagentTeam || sideOpen ? 'mr-104' : panelOpen && 'mr-84')">
+      <div ref="chatBody" class="flex min-h-0 flex-1 flex-col motion-safe:transition-[margin] motion-safe:duration-260 motion-safe:ease-[var(--ease-signal)]" :class="docked && (subagentTeam || sideOpen ? 'mr-104' : panelOpen && 'mr-92')">
         <section
           class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
           :style="{ '--dock-overlap': `${dockOverlap}px` }"
@@ -2787,8 +2531,9 @@ function key(event: KeyboardEvent) {
       </div>
     </div>
     <Modal
-      v-if="panelOpen && activity && !docked"
+      v-if="panelOpen && !docked"
       title="Conversation panel"
+      mobile-fullscreen
       floating
       drawer
       headless
@@ -2829,18 +2574,29 @@ function key(event: KeyboardEvent) {
     pointer-events: none;
   }
 }
-.chat-detail-action {
-  display: flex;
+.chat-header {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 44px;
   align-items: center;
-  gap: 12px;
-  min-height: 48px;
-  width: 100%;
-  padding: 8px 10px;
-  text-align: left;
-  font-size: 12px;
+  gap: 10px;
+  flex: none;
+  padding-block: 6px;
 }
-.chat-detail-action:hover { color: var(--color-accent); }
-.chat-detail-action:disabled { opacity: .5; cursor: default; }
+.chat-header :deep(.chat-float) {
+  min-width: 0;
+  border: 1px solid var(--color-line);
+  border-radius: 26px;
+  background: color-mix(in srgb, var(--color-raised) 92%, transparent);
+  color: var(--color-ink);
+  box-shadow: 0 2px 3px #302b2210, 0 6px 24px -8px #16151d21;
+  backdrop-filter: blur(16px);
+  transition: background .16s, color .16s;
+}
+.chat-header :deep(.chat-float:hover) { background: var(--color-hover); }
+.chat-header > button[aria-expanded=true].chat-float { background: var(--color-accent); color: var(--color-on-brand); }
+@media (max-width: 640px) {
+ .chat-header { gap: 7px; padding-block: 8px; }
+}
 .round-action {
   display: grid;
   width: 40px;

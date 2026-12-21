@@ -429,7 +429,7 @@ class SignalJourneyTest {
         // Answering a question opens its conversation.
         waitText("Répondre")
         compose.onNodeWithText("Répondre").performClick()
-        waitDescription("Changer de conversation : Choisir la pagination")
+        waitDescription("Titre de la conversation : Choisir la pagination")
     }
 
     private fun waitPage(tag: String) =
@@ -492,7 +492,7 @@ class SignalJourneyTest {
             // The header names the wait instead of the agent working; the timeline times it.
             compose
                 .onNode(
-                    hasText("Tâche en arrière-plan") and
+                    hasStateDescription("Tâche en arrière-plan") and
                         hasAnyAncestor(hasTestTag("conversation-header")),
                     useUnmergedTree = true,
                 )
