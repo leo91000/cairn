@@ -3057,7 +3057,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
     let budget_path = state.join(crate::microvm::budget::FILE);
     let checked = load_budget(&budget_path).await?;
     let budget = serde_json::to_value(&checked)?;
-    systemd::apply_budget(&checked).await?;
+    systemd::apply_startup_budget(&checked, &pool).await?;
     let slice =
         Path::new("/sys/fs/cgroup").join(systemd::workload_cgroup()?.trim_start_matches('/'));
     let _sharing = writeback.as_ref().and_then(|bound| {

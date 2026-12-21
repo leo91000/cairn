@@ -70,3 +70,20 @@ l’arrêt habituel de son exécution sans attendre la prochaine vérification d
 superviseur Python. Le démarrage suivant réapplique le budget collectif avant
 toute admission. Les quotas, la réservation d’espace et les VM conservent
 leurs contrats.
+
+### Changement de support du pool
+
+Systemd enregistre les limites par chemin. Le noyau les applique par numéro
+de périphérique. Après un changement de montage, réappliquer le budget au
+même chemin peut laisser une seconde limite sur le disque hébergeant le
+loop. Le contrôleur interprétait alors l’attente dans le loop comme une
+saturation et suspendait les prêts.
+
+Au démarrage sous le verrou du contrôleur, Cairn vérifie que la slice commune
+vide déclare uniquement ses deux plafonds sur le chemin du pool. Il capture
+les paires historiques de 256 MiB/s sans limite d’IOPS. Après réapplication
+et vérification du budget actuel, il retire seulement les paires inchangées
+sur le support de l’image identifié par le noyau ou sur un loop détaché.
+Une déclaration systemd supplémentaire empêche cette opération. Le nettoyage
+ne touche ni aux files des périphériques ni aux autres cgroups et ne nécessite
+pas de détruire la slice. Un échec laisse la protection conservatrice en place.

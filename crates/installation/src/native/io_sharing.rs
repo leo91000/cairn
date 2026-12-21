@@ -13,6 +13,7 @@ use std::{
 };
 
 mod mixed;
+pub(super) mod stale;
 
 const MIB: u64 = 1 << 20;
 pub(super) const ATTEMPT: u64 = 64 * MIB;

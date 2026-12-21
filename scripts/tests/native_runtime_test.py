@@ -1437,8 +1437,25 @@ fi
             fixture.unmount()
             repaired = subprocess.run(['e2fsck', '-f', '-y', str(root / 'native-data.ext4')], capture_output=True, text=True, timeout=120)
             assert repaired.returncode in (0, 1), 'Owned pool filesystem repair failed.'
+            # Reproduce a surviving slice after a path changes devices. While
+            # unmounted, the pool path resolves to the image's backing disk.
+            workload = attempt_slices[readonly_attempt].parent.parent
+            assert 'populated 0' in (workload / 'cgroup.events').read_text().splitlines()
+            outer = readonly_mount.stat().st_dev
+            block = (Path('/sys/dev/block') / f'{os.major(outer)}:{os.minor(outer)}').resolve(strict=True)
+            if (block / 'partition').exists():
+                block = block.parent
+            backing_device = os.makedev(*map(int, (block / 'dev').read_text().split(':')))
+            command('systemctl', 'set-property', '--runtime', workload.name,
+                    f'IOReadBandwidthMax={readonly_mount} {256 * 1024**2}',
+                    f'IOWriteBandwidthMax={readonly_mount} {256 * 1024**2}')
+            assert default_io_caps(workload, backing_device, 256)
             fixture.mount(root / 'native-data.ext4')
+            assert default_io_caps(workload, backing_device, 256)
             start_controller()
+            assert default_io_caps(workload, readonly_mount.stat().st_dev, 256)
+            assert default_io_caps(workload, backing_device, None), 'Old pool bandwidth limit survived remount.'
+            metrics['staleBackingLimitCleared'] = True
             # Opening retained files can return EIO while the journal is
             # aborted. Inspect the recovered contents before another turn.
             completed_local_disk(api, manager, readonly_run)
