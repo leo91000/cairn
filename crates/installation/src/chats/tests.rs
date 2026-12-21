@@ -1572,6 +1572,7 @@ async fn stopped_native_wake_keeps_the_steering_omitted_from_its_inbox() {
             }),
         )
     };
+    let observer = crate::chat_inbox::Observer::register(&directory).unwrap();
     assert!(
         publish(candidates[..1].to_vec()).await.is_err(),
         "rename over a directory must fail"
@@ -1589,7 +1590,15 @@ async fn stopped_native_wake_keeps_the_steering_omitted_from_its_inbox() {
         .read(move |db| steering_candidates(db, "chat", false, &claim_run))
         .await
         .unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), observer.changed())
+            .await
+            .is_err()
+    );
     publish(candidates[..1].to_vec()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), observer.changed())
+        .await
+        .unwrap();
     store
         .transaction(|db| {
             assert_eq!(

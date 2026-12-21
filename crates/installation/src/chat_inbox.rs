@@ -1,6 +1,11 @@
 //! Atomic publication and bounded reads of the chat inbox.
 use crate::error::{Error, Result};
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
+};
+use tokio::sync::Notify;
 
 pub(crate) const ADAPTER_LIMIT: usize = 2_000_000;
 // Transport reads allow headroom above the adapters’ 2 MB validation limit.
@@ -41,6 +46,53 @@ pub(crate) async fn stage(run: &Path, bytes: Vec<u8>) -> Result<tempfile::NamedT
     .map_err(Error::internal)?
 }
 
+// One long poll per live inbox. Keep no history for idle or retired runs.
+static OBSERVERS: LazyLock<Mutex<HashMap<PathBuf, Arc<Notify>>>> = LazyLock::new(Mutex::default);
+
+pub(crate) struct Observer {
+    target: PathBuf,
+    signal: Arc<Notify>,
+}
+
+impl Observer {
+    pub(crate) fn register(directory: &Path) -> Option<Self> {
+        let target = directory.join("messages.json");
+        let mut observers = OBSERVERS.lock().unwrap();
+        if observers.len() >= 1024 || observers.contains_key(&target) {
+            return None;
+        }
+        let signal = Arc::new(Notify::new());
+        observers.insert(target.clone(), signal.clone());
+        Some(Self { target, signal })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered(directory: &Path) -> bool {
+        OBSERVERS
+            .lock()
+            .unwrap()
+            .contains_key(&directory.join("messages.json"))
+    }
+
+    pub(crate) async fn changed(&self) {
+        self.signal.notified().await;
+    }
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        OBSERVERS.lock().unwrap().remove(&self.target);
+    }
+}
+
+pub(crate) fn published(target: &Path) {
+    let signal = OBSERVERS.lock().unwrap().get(target).cloned();
+    if let Some(signal) = signal {
+        // Retain a permit even if publication races the initial read.
+        signal.notify_one();
+    }
+}
+
 pub(crate) async fn publish(run: &Path, target: &Path, bytes: Vec<u8>) -> Result<()> {
     // Cancellation while staging must not publish the file later.
     let staged = stage(run, bytes).await?;
@@ -49,6 +101,7 @@ pub(crate) async fn publish(run: &Path, target: &Path, bytes: Vec<u8>) -> Result
         staged
             .persist(&target)
             .map_err(|error| Error::io_at("publish chat input", &target)(error.error))?;
+        published(&target);
         Ok(())
     })
     .await
@@ -98,6 +151,18 @@ async fn read_at_attempt(
     attempt: Option<&str>,
 ) -> Result<Option<Vec<u8>>> {
     let original = messages(directory, limit).await?;
+    Ok(with_notices(directory, limit, attempt, original.as_deref())
+        .await?
+        .or(original))
+}
+
+/// Return the augmented input only when there are notices to include.
+pub(crate) async fn with_notices(
+    directory: &Path,
+    limit: usize,
+    attempt: Option<&str>,
+    original: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>> {
     let current_notice = notice_json(&directory.join("disk-notice.json"))
         .await
         .filter(valid_notice);
@@ -108,12 +173,12 @@ async fn read_at_attempt(
         recovery.extend(reports.into_iter().filter(valid_notice));
     }
     if current_notice.is_none() && recovery.is_empty() {
-        return Ok(original);
+        return Ok(None);
     }
-    let mut inbox: Vec<serde_json::Value> = match original.as_deref() {
+    let mut inbox: Vec<serde_json::Value> = match original {
         Some(bytes) => match serde_json::from_slice(bytes) {
             Ok(messages) => messages,
-            Err(_) => return Ok(original),
+            Err(_) => return Ok(None),
         },
         None => Vec::new(),
     };
@@ -128,7 +193,7 @@ async fn read_at_attempt(
         }
     }
     if admitted.is_empty() {
-        return Ok(original);
+        return Ok(None);
     }
     inbox.extend(admitted.into_iter().rev());
     Ok(Some(serde_json::to_vec(&inbox)?))

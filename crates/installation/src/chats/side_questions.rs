@@ -861,6 +861,7 @@ pub(super) async fn publish_inbox(
                 tx.commit()?;
                 return Err(Error::io_at("publish steering inbox", &target)(error.error));
             }
+            crate::chat_inbox::published(&target);
             Ok(())
         })
         .await

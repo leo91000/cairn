@@ -765,27 +765,61 @@ async fn grant_lease(session: &Session, data: &Path, stop: &CancellationToken) -
 
 /// Copies new chat input into the staged workspace until the attempt stops.
 async fn refresh_inbox(session: Session, root: PathBuf, stop: CancellationToken) {
+    let target = root.join("chat-input");
     let mut previous = Value::Null;
     loop {
         let operation = async {
-            let value = session.json("inbox", &json!({})).await?;
+            let request = json!({ "observeInbox": true, "after": previous["inboxRevision"] });
+            let value = session.json("inbox", &request).await?;
+            if value["inboxTimeout"] == true {
+                return Ok(true);
+            }
+
+            // Old managers ignore the request fields and return an immediate
+            // messages/oversized response. Keep their original polling cadence.
+            let observing = value["inboxRevision"].is_object();
             if value != previous {
-                session
-                    .seed(json!({ "kind": "inbox" }), &root.join("chat-input"))
-                    .await?;
+                previous = Value::Null;
+                session.seed(json!({ "kind": "inbox" }), &target).await?;
+                if observing {
+                    verify_seed(&target, &value["inboxRevision"]["file"]).await?;
+                }
                 previous = value;
             }
-            Ok::<_, Error>(())
+            Ok::<_, Error>(observing)
         };
         tokio::select! {
             () = stop.cancelled() => break,
-            _ = tokio::time::timeout(Duration::from_secs(10), operation) => {}
+            result = tokio::time::timeout(Duration::from_secs(10), operation) => {
+                if matches!(result, Ok(Ok(true))) {
+                    continue;
+                }
+            }
         }
         tokio::select! {
             () = stop.cancelled() => break,
             () = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
     }
+}
+
+// The seed opens its own snapshot. Don't acknowledge A if the file changed
+// to B during transfer and then back to A before the next observation.
+async fn verify_seed(target: &Path, expected: &Value) -> Result<()> {
+    use crate::chat_inbox::{TRANSPORT_LIMIT, messages};
+    if expected == "missing" && crate::native::enabled() {
+        // A missing file leaves a native mounted inbox untouched.
+        return Ok(());
+    }
+    let actual = match messages(target, TRANSPORT_LIMIT).await {
+        Ok(bytes) => super::workspace::message_revision(bytes.as_deref()),
+        Err(error) if error.status == 400 => "oversized".into(),
+        Err(error) => return Err(error),
+    };
+    if *expected != actual {
+        return Err(Error::conflict("Inbox changed during seed."));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1418,3 +1452,6 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+mod inbox_tests;
