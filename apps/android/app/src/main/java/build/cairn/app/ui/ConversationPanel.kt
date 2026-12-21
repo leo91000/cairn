@@ -3,7 +3,6 @@ package build.cairn.app.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -136,10 +135,38 @@ internal fun ConversationPanel(
             }
             ActionIcon("Fermer le panneau", Icons.Default.Close) { dismiss {} }
         }
-        LazyColumn(
-            Modifier.fillMaxWidth().weight(1f).testTag("conversation-panel"),
+        DrawerList(
+            tag = "conversation-panel",
+            modifier = Modifier.padding(horizontal = 16.dp),
+            footer = {
+                Column(
+                    Modifier.fillMaxWidth()
+                        .heightIn(max = 170.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    HorizontalDivider()
+                    node()
+                    if (management != null)
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { managing = true }
+                                .heightIn(min = 52.dp)
+                                .padding(horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Default.Settings, null, Modifier.size(18.dp))
+                            Text(
+                                "Gérer la conversation",
+                                Modifier.weight(1f).padding(start = 12.dp),
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            Icon(Icons.Default.KeyboardArrowRight, null)
+                        }
+                }
+            },
             state = list,
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            contentPadding = PaddingValues(vertical = 8.dp),
         ) {
             item { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { summary() } }
             item { HorizontalDivider(Modifier.padding(vertical = 12.dp)) }
@@ -301,32 +328,6 @@ internal fun ConversationPanel(
                     }
                 }
             }
-        }
-        Column(
-            Modifier.fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .heightIn(max = 170.dp)
-                .verticalScroll(rememberScrollState())
-        ) {
-            HorizontalDivider()
-            node()
-            if (management != null)
-                Row(
-                    Modifier.fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { managing = true }
-                        .heightIn(min = 52.dp)
-                        .padding(horizontal = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Default.Settings, null, Modifier.size(18.dp))
-                    Text(
-                        "Gérer la conversation",
-                        Modifier.weight(1f).padding(start = 12.dp),
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                    Icon(Icons.Default.KeyboardArrowRight, null)
-                }
         }
     }
 }

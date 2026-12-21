@@ -795,7 +795,10 @@ async function retainReadingPosition(change: 'pause' | 'prepend') {
     offset: number
   } | undefined
   if (el && !follow.value) {
-    const element = firstVisibleChild(conversation.value, el.getBoundingClientRect().top)
+    // A deferred row behind the floating header can shrink as soon as we pause.
+    // Anchor to the first row in the readable part of the scrollport.
+    const inset = Number.parseFloat(getComputedStyle(el).scrollPaddingTop) || 0
+    const element = firstVisibleChild(conversation.value, el.getBoundingClientRect().top + inset)
     anchor = {
       height: el.scrollHeight,
       top: el.scrollTop,

@@ -1272,45 +1272,49 @@ internal fun ChatPage(
                         title = "Conversations",
                         close = { choosing = false },
                     ) { dismiss ->
-                        Box(Modifier.weight(1f)) {
-                            ConversationList(
-                                conversations.state?.chats.orEmpty(),
-                                id,
-                                conversations.state == null,
-                                conversations.error,
-                                { target ->
-                                    dismiss {
-                                        if (target != id) {
+                        ConversationList(
+                            conversations.state?.chats.orEmpty(),
+                            id,
+                            conversations.state == null,
+                            conversations.error,
+                            { target ->
+                                dismiss {
+                                    if (target != id) {
+                                        persistDraft()
+                                        openChat(target)
+                                    }
+                                }
+                            },
+                            {
+                                dismiss {
+                                    persistDraft()
+                                    create()
+                                }
+                            },
+                            vm,
+                            close = { dismiss {} },
+                            destinations = {
+                                Column {
+                                    HorizontalDivider()
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceEvenly,
+                                    ) {
+                                        fun leave(go: () -> Unit) = dismiss {
                                             persistDraft()
-                                            openChat(target)
+                                            go()
+                                        }
+                                        DrawerDestination("Fil", CairnIcons.Layers) { leave(back) }
+                                        DrawerDestination("Règles", CairnIcons.Bolt) {
+                                            leave(openRules)
+                                        }
+                                        DrawerDestination("Réglages", Icons.Default.Settings) {
+                                            leave(openSettings)
                                         }
                                     }
-                                },
-                                {
-                                    dismiss {
-                                        persistDraft()
-                                        create()
-                                    }
-                                },
-                                vm,
-                                close = { dismiss {} },
-                            )
-                        }
-                        HorizontalDivider()
-                        Row(
-                            Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceEvenly,
-                        ) {
-                            fun leave(go: () -> Unit) = dismiss {
-                                persistDraft()
-                                go()
-                            }
-                            DrawerDestination("Fil", CairnIcons.Layers) { leave(back) }
-                            DrawerDestination("Règles", CairnIcons.Bolt) { leave(openRules) }
-                            DrawerDestination("Réglages", Icons.Default.Settings) {
-                                leave(openSettings)
-                            }
-                        }
+                                }
+                            },
+                        )
                     }
                 }
                 if (connection)

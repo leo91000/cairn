@@ -2,12 +2,16 @@ package build.cairn.app.ui
 
 import android.app.Application
 import android.view.View
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
@@ -15,6 +19,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.util.concurrent.CountDownLatch
@@ -233,6 +238,36 @@ abstract class UnifiedHeaderCases {
         assertTrue("The top system inset is $topInset px", topInset > 0f)
         val top = node.fetchSemanticsNode().boundsInRoot.top
         assertTrue("Top $top should follow the $topInset px system inset", abs(top - topInset) < 2f)
+    }
+
+    @Test
+    fun conversationSearchFitsAboveALandscapeKeyboard() {
+        MockWebServer().use { server ->
+            val vm = fixture(server)
+            compose.setContent {
+                CairnTheme {
+                    Box(Modifier.height(220.dp)) {
+                        ConversationList(
+                            listOf(chat, chat.copy(id = "other", title = "Autre sujet")),
+                            null,
+                            false,
+                            null,
+                            {},
+                            {},
+                            vm,
+                            close = {},
+                            destinations = { Spacer(Modifier.height(72.dp)) },
+                        )
+                    }
+                }
+            }
+            val list = compose.onNodeWithTag("conversation-list")
+            list.performScrollToNode(hasSetTextAction())
+            compose.onNode(hasSetTextAction()).performTextInput("release")
+            list.performScrollToNode(hasText(chat.title))
+            compose.onNodeWithText(chat.title).assertIsDisplayed()
+            compose.onNodeWithText("Autre sujet").assertDoesNotExist()
+        }
     }
 
     @Test

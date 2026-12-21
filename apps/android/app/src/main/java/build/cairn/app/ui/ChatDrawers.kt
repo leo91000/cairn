@@ -8,6 +8,10 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.Icon
@@ -205,6 +209,35 @@ internal fun RowScope.DrawerDestination(label: String, icon: ImageVector, action
         ) {
             Icon(icon, null, Modifier.size(20.dp))
             Text(label, style = MaterialTheme.typography.labelMedium)
+        }
+    }
+}
+
+// Keep destinations handy on a tall screen. With a landscape keyboard, the footer
+// scrolls with the results so it can never take the whole space below the header.
+@Composable
+internal fun DrawerList(
+    tag: String,
+    footer: (@Composable () -> Unit)?,
+    modifier: Modifier = Modifier,
+    state: LazyListState = rememberLazyListState(),
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+    verticalArrangement: Arrangement.Vertical = Arrangement.Top,
+    content: LazyListScope.() -> Unit,
+) {
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val compact = maxHeight < 320.dp
+        Column {
+            LazyColumn(
+                Modifier.fillMaxWidth().weight(1f).testTag(tag),
+                state = state,
+                contentPadding = contentPadding,
+                verticalArrangement = verticalArrangement,
+            ) {
+                content()
+                if (compact && footer != null) item { footer() }
+            }
+            if (!compact) footer?.invoke()
         }
     }
 }

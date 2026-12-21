@@ -1089,10 +1089,14 @@ for (const withOutcome of [false, true]) {
     await expect.poll(gap).toBeLessThan(2)
     await scroller.evaluate((el, withOutcome) => {
       const first = el.querySelector('.markdown p')!
-      if (withOutcome)
+      if (withOutcome) {
         el.scrollTop -= 120
-      else
-        el.scrollTop += first.getBoundingClientRect().top - el.getBoundingClientRect().top + 20
+      }
+      else {
+        // Put the first paragraph 20px above the readable edge, under the floating controls.
+        const readableTop = el.getBoundingClientRect().top + Number.parseFloat(getComputedStyle(el).scrollPaddingTop)
+        el.scrollTop += first.getBoundingClientRect().top - readableTop + 20
+      }
     }, withOutcome)
     await expect(latest).toHaveCSS('opacity', '1')
     await scroller.evaluate((el) => {

@@ -1,6 +1,8 @@
 package build.cairn.app.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
@@ -71,30 +73,63 @@ class ConversationPanelTest {
             )) assertNull(projectEditorUrl(origin))
     }
 
+    private fun prompts() =
+        listOf("Première demande", "Dernier message").mapIndexed { i, text ->
+            val card =
+                TimelineCard(
+                    id = "message:$i",
+                    chatId = "chat",
+                    position = i + 1L,
+                    revision = 1,
+                    source = 1,
+                    turn = 1,
+                    attempt = 0,
+                    createdAt = 86401000,
+                    updatedAt = 86401000,
+                    content =
+                        TimelineContent.A(
+                            attachments = emptyList(),
+                            sentAt = 1000,
+                            text = text,
+                        ),
+                )
+            TimelineEntry(card.id, emptyList(), message = true, card = card)
+        }
+
+    @Test
+    @Config(qualifiers = "w640dp-h220dp-land-mdpi")
+    fun filteredPromptRemainsReachableAboveALandscapeKeyboard() {
+        compose.setContent {
+            MaterialTheme {
+                ConversationPanel(
+                    "Projet",
+                    null,
+                    emptyList(),
+                    prompts(),
+                    more = true,
+                    loading = false,
+                    failed = false,
+                    load = {},
+                    close = {},
+                    openFiles = {},
+                    jump = {},
+                    node = { Spacer(Modifier.height(118.dp)) },
+                    management = {},
+                )
+            }
+        }
+        val list = compose.onNodeWithTag("conversation-panel")
+        compose.onNodeWithText("Aller à un message").performClick()
+        list.performScrollToNode(hasSetTextAction())
+        compose.onNode(hasSetTextAction()).performTextInput("DEMANDE")
+        list.performScrollToNode(hasText("Première demande"))
+        compose.onNodeWithText("Première demande").assertIsDisplayed()
+        list.performScrollToNode(hasText("Gérer la conversation"))
+        compose.onNodeWithText("Gérer la conversation").assertIsDisplayed()
+    }
+
     @Test
     fun filterAndJumpAfterSheetCloses() {
-        val prompts =
-            listOf("Première demande", "Dernier message").mapIndexed { i, text ->
-                val card =
-                    TimelineCard(
-                        id = "message:$i",
-                        chatId = "chat",
-                        position = i + 1L,
-                        revision = 1,
-                        source = 1,
-                        turn = 1,
-                        attempt = 0,
-                        createdAt = 86401000,
-                        updatedAt = 86401000,
-                        content =
-                            TimelineContent.A(
-                                attachments = emptyList(),
-                                sentAt = 1000,
-                                text = text,
-                            ),
-                    )
-                TimelineEntry(card.id, emptyList(), message = true, card = card)
-            }
         val events = mutableListOf<String>()
         compose.setContent {
             MaterialTheme {
@@ -102,7 +137,7 @@ class ConversationPanelTest {
                     "Projet",
                     "github.com:team/tool",
                     emptyList(),
-                    prompts,
+                    prompts(),
                     more = true,
                     loading = false,
                     failed = false,
