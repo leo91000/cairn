@@ -9,6 +9,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectClearScrollEdge } from './navigation'
 
 // The fixture's first reply of a turn, which side questions refer to.
 const reply = 'I’ll trace the component boundaries and keyboard handling'
@@ -128,6 +129,8 @@ test('asks side questions about a running reply without steering, queuing or rec
   const message = page.locator('.activity-message').filter({ hasText: reply })
   await expect(message).toBeVisible()
 
+  const scrollEdge = () => page.locator('.activity-scroll').evaluate(el => el.getBoundingClientRect().right)
+  const initialEdge = await scrollEdge()
   // A reply carries no ask action of its own: the conversation panel and
   // a selected passage are the ways in.
   await expect(message.getByRole('button', { name: /^Ask/ })).toHaveCount(0)
@@ -145,6 +148,8 @@ test('asks side questions about a running reply without steering, queuing or rec
   await expect(panel.getByText('trace the component boundaries', { exact: true })).toBeVisible()
   await panel.getByRole('textbox', { name: 'Your question about this passage' }).fill('Which boundaries?')
   await page.screenshot({ path: test.info().outputPath('side-question-desktop-light.png'), animations: 'disabled' })
+  expect(await scrollEdge()).toBe(initialEdge)
+  await expectClearScrollEdge(page.locator('.activity-scroll'))
   await panel.getByRole('button', { name: 'Ask', exact: true }).click()
   // The agent received the passage with the question (the fixture echoes it).
   await expect(panel.getByText(/Side answer: About this passage of your reply:/)).toBeVisible()
@@ -183,9 +188,9 @@ test('asks side questions about a running reply without steering, queuing or rec
     expect(events).not.toContain(side)
 
   // Steering still reaches the turn, which then finishes; side questions wait for the next reply.
-  // Measure only after the side panel has released the space reserved for its thread.
+  // Wait for the text to finish recentering after closing the thread.
   await page.getByRole('region', { name: 'Chat workspace' }).evaluate(async (workspace) => {
-    await Promise.all(workspace.parentElement!.getAnimations().map(animation => animation.finished))
+    await Promise.all(workspace.getAnimations().map(animation => animation.finished))
   })
   const header = message.locator('p').first()
   const running = (await header.boundingBox())!.height

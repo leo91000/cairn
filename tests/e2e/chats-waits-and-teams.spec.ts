@@ -11,7 +11,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { filList } from './navigation'
+import { expectClearScrollEdge, filList } from './navigation'
 
 isolatedWorkspaceTest('a durable scheduled wait stays out of Unread and resumes after restart', async ({ page, workspace }) => {
   isolatedWorkspaceTest.setTimeout(90000)
@@ -693,6 +693,7 @@ test('working subagents open from the conversation panel on desktop and phones',
     await expect(chip).toHaveAttribute('aria-pressed', 'true')
     const panel = page.getByRole('complementary', { name: 'Subagent activity' }).getByTestId('subagent-panel')
     await expect(panel).toContainText('Running')
+    await expectClearScrollEdge(page.locator('.activity-scroll'))
     await expect(panel.getByTestId('subagent-steps')).toContainText('rg -n shortcut src')
     const firstTab = panel.getByRole('tab', { name: 'Review the keyboard handling' })
     const secondTab = panel.getByRole('tab', { name: 'Check the panel accessibility' })

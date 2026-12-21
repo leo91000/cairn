@@ -107,7 +107,10 @@ pour laisser le reste à la navigation système.
 Le panneau rassemble le projet, le titre, l’état, les raccourcis et les outils
 de lecture. Les questions annexes conservent leur vue plein écran sur mobile.
 Sur grand écran Web, le panneau reste à côté du fil à partir de 520 px de haut
-et au-delà de 1 200 px de large. Android utilise des tiroirs modaux. « Gérer la
+et au-delà de 1 200 px de large. Il flotte dans la marge droite sans déplacer
+la barre de défilement. Les messages et la saisie restent centrés tant que la
+place le permet. Sur le Web au-delà de 640 px, le bouton gauche masque ou
+réaffiche la barre de navigation du Fil. Android utilise des tiroirs modaux. « Gérer la
 conversation » ouvre une vue dédiée sur Android et une liste repliable sur le Web.
 Les autorisations restent celles de chaque action.
 
