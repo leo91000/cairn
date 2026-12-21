@@ -59,12 +59,14 @@ it.each(['light', 'dark'] as const)('keeps status and timestamp colors readable 
     expect(textContrast(color(`color-${label}`, scheme), color(`color-${surface}`, scheme)), `${label} on ${surface}`).toBeGreaterThanOrEqual(4.5)
 })
 
-it.each(['light', 'dark'] as const)('keeps failed and ordinary conversation status badges above 4.5:1 in %s mode', (scheme) => {
-  const badge = /headerState\.failed \? 'bg-([\w-]+) text-([\w-]+)' : 'bg-([\w-]+) text-([\w-]+)'/.exec(chats)
-  expect(badge).not.toBeNull()
-  const [, failedFill, failedLabel, neutralFill, neutralLabel] = badge!
-  for (const [label, fill] of [[failedLabel, failedFill], [neutralLabel, neutralFill]])
-    expect(textContrast(color(`color-${label}`, scheme), color(`color-${fill}`, scheme)), label).toBeGreaterThanOrEqual(4.5)
+it.each(['light', 'dark'] as const)('keeps conversation panel statuses above 4.5:1 in %s mode', (scheme) => {
+  const summary = readFileSync(new URL('../src/components/ConversationSummary.vue', import.meta.url), 'utf8')
+  const status = /failed \? 'text-([\w-]+)' : working \? 'font-normal text-([\w-]+)' : 'font-normal text-([\w-]+)'/.exec(summary)
+  expect(status).not.toBeNull()
+  for (const label of status!.slice(1)) {
+    for (const surface of ['raised', 'surface'])
+      expect(textContrast(color(`color-${label}`, scheme), color(`color-${surface}`, scheme)), `${label} on ${surface}`).toBeGreaterThanOrEqual(4.5)
+  }
 })
 
 it.each(['light', 'dark'] as const)('keeps the conversation composer focus border above 3.5:1 in %s mode', (scheme) => {

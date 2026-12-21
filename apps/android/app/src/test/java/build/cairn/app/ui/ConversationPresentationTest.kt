@@ -916,11 +916,11 @@ class ConversationPresentationTest {
         val chat =
             Chat(id = "chat", agentName = "Cairn", projectName = "Site", execution = execution)
         assertEquals(
-            ConversationState("Site", working = true),
+            ConversationState("Site", working = true, isPlace = true),
             conversationState(chat, "Cairn", null, "Site"),
         )
         assertEquals(
-            ConversationState("Cairn", working = true),
+            ConversationState("Cairn", working = true, isPlace = true),
             conversationState(chat, "Cairn", null, null),
         )
         assertEquals(
@@ -952,9 +952,9 @@ class ConversationPresentationTest {
             ConversationState("En pause", working = false),
             conversationState(chat.copy(paused = true), "Cairn", null, "Site"),
         )
-        // A turn waiting to start names nothing: its indicator explains a lasting wait.
+        assertFalse(conversationState(chat.copy(paused = true), "Cairn", null, "En pause").isPlace)
         assertEquals(
-            ConversationState("Site", working = false),
+            ConversationState("En attente", working = false),
             conversationState(
                 chat.copy(execution = execution.copy(status = "queued")),
                 "Cairn",
@@ -963,7 +963,7 @@ class ConversationPresentationTest {
             ),
         )
         assertEquals(
-            ConversationState("Site", working = false),
+            ConversationState("Site", working = false, isPlace = true),
             conversationState(
                 chat.copy(execution = execution.copy(status = "succeeded")),
                 "Cairn",
@@ -973,15 +973,15 @@ class ConversationPresentationTest {
         )
         // A loading conversation stays quiet; a new one already names its project or agent.
         assertEquals(
-            ConversationState("", working = false),
+            ConversationState("", working = false, isPlace = true),
             conversationState(null, "Cairn", null, "Site"),
         )
         assertEquals(
-            ConversationState("Site", working = false),
+            ConversationState("Site", working = false, isPlace = true),
             conversationState(null, "Cairn", null, "Site", newChat = true),
         )
         assertEquals(
-            ConversationState("Cairn", working = false),
+            ConversationState("Cairn", working = false, isPlace = true),
             conversationState(null, "Cairn", null, null, newChat = true),
         )
     }
