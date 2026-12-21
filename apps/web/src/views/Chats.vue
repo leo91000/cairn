@@ -2041,7 +2041,7 @@ function key(event: KeyboardEvent) {
           @click.capture="returnToReading"
         >
           <!-- A floating pill, as on Android: connection status never moves the conversation. -->
-          <p v-if="connectionNotice" role="status" class="pointer-events-none absolute top-[calc(var(--chat-head,0px)+12px)] left-1/2 z-10 m-0! -translate-x-1/2 rounded-full border border-line bg-surface/95 px-3 py-1.5 text-xs whitespace-nowrap text-muted shadow-[0_4px_16px_#0000000f] backdrop-blur-sm">
+          <p v-if="connectionNotice" role="status" class="pointer-events-none absolute top-[calc(var(--chat-head,0px)+12px)] left-[calc((100%-var(--scroll-extension))/2)] z-10 m-0! -translate-x-1/2 rounded-full border border-line bg-surface/95 px-3 py-1.5 text-xs whitespace-nowrap text-muted shadow-[0_4px_16px_#0000000f] backdrop-blur-sm">
             {{ connectionNotice }}
           </p>
           <!-- As on Android, a conversation never read before opens on the outline of a
@@ -2065,7 +2065,7 @@ function key(event: KeyboardEvent) {
               {{ error || detail?.lifecycleError }}
             </UiAlert>
           </div>
-          <div v-else-if="!detail?.execution && !timeline.length && !delivery.sending.length" class="flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">
+          <div v-else-if="!detail?.execution && !timeline.length && !delivery.sending.length" class="chat-chooser flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">
             <div class="m-auto flex w-full max-w-170 shrink-0 flex-col items-center">
               <AgentAvatar
                 v-if="selectedAgent"

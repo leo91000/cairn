@@ -1,6 +1,14 @@
 import type { Locator, Page } from '@playwright/test'
 import { expect } from '@playwright/test'
 
+// A stationary scrollbar is only useful if the floating panel leaves it reachable.
+export async function expectClearScrollEdge(scroller: Locator) {
+  await expect.poll(() => scroller.evaluate((el) => {
+    const rect = el.getBoundingClientRect()
+    return el.contains(document.elementFromPoint(rect.right - 4, rect.top + rect.height / 2))
+  })).toBe(true)
+}
+
 export async function expectNewConversationFocusHandoff(page: Page, field: Locator) {
   const editor = page.url()
   await expect(field).toBeFocused()

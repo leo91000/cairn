@@ -18,7 +18,12 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { filList, showWholeFil, sidebar } from './navigation'
+import {
+  expectClearScrollEdge,
+  filList,
+  showWholeFil,
+  sidebar,
+} from './navigation'
 
 test('conversation navigation uses desktop search and the phone switcher without losing drafts', async ({ page, workspace }) => {
   test.setTimeout(60000)
@@ -171,7 +176,7 @@ test('desktop sidebar toggles in place and the floating panel keeps the scrollba
   await expect(feed.locator('.activity-conversation:not(.defer-layout)')).toBeAttached()
   for (const width of [1920, 1640, 1280]) {
     await page.setViewportSize({ width, height: 900 })
-    await expect.poll(async () => (await geometry()).scrollbar).toBe(width - 24)
+    await expect.poll(async () => (await geometry()).scrollbar).toBe(width - 4)
     const before = await geometry()
     await right.click()
     await expect(panel).toBeVisible()
@@ -179,6 +184,7 @@ test('desktop sidebar toggles in place and the floating panel keeps the scrollba
     await panel.evaluate(el => Promise.allSettled(el.getAnimations().map(a => a.finished)))
     const after = await geometry()
     expect(after.scrollbar).toBe(before.scrollbar)
+    await expectClearScrollEdge(feed)
     expect(after.composer).toBeLessThan((await panel.boundingBox())!.x)
     if (width === 1920)
       expect(after).toEqual(before)
@@ -200,6 +206,22 @@ test('desktop sidebar toggles in place and the floating panel keeps the scrollba
   await expect(page.getByRole('button', { name: 'Conversations', exact: true })).toBeFocused()
   await page.setViewportSize({ width: 1280, height: 900 })
   await expect(sidebar).toBeInViewport({ ratio: 1 })
+})
+
+test('the new conversation chooser keeps its scrollbar clear of the panel', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 520 })
+  await page.goto(workspacePath('/chats'))
+  await authenticateWorkspace(page)
+  const chooser = page.locator('.chat-chooser')
+  await expect(chooser.getByRole('group', { name: 'Agent', exact: true })).toBeVisible()
+  await expect.poll(() => chooser.evaluate(el => el.scrollHeight - el.clientHeight)).toBeGreaterThan(0)
+  const edge = () => chooser.evaluate(el => el.getBoundingClientRect().right)
+  const before = await edge()
+  await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+  await expect(page.getByRole('complementary', { name: 'Conversation panel' })).toBeVisible()
+  await page.locator('.chat-workspace').evaluate(el => Promise.allSettled(el.getAnimations().map(a => a.finished)))
+  expect(await edge()).toBe(before)
+  await expectClearScrollEdge(chooser)
 })
 
 test('phone edge gestures open drawers without moving the current conversation', async ({ page, workspace }) => {

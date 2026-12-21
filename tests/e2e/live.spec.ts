@@ -494,13 +494,22 @@ test('two independent clients follow deltas, recover offline, refresh mid-answer
     await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: `fixture:stream\nfixture:stream-limit:${streamLimit}` })
     await expect(message(page)).toContainText('005')
     await expect(message(other)).toContainText('005')
+    await other.setViewportSize({ width: 1201, height: 800 })
+    await other.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+    await expect(other.getByRole('complementary', { name: 'Conversation panel' })).toBeVisible()
     // The beacon transport permits one finite read before its first live batch.
     // Once connected, deltas must arrive without recurring history/metadata reads.
     requests.length = 0
     await second.setOffline(true)
     await releaseThrough(20)
     await expect(message(page)).toContainText('020')
-    await expect(other.getByRole('region', { name: 'Chat workspace', exact: true }).getByRole('status').filter({ hasText: /Offline|Reconnecting/ })).toBeVisible()
+    const notice = other.getByRole('region', { name: 'Chat workspace', exact: true }).getByRole('status').filter({ hasText: /Offline|Reconnecting/ })
+    await expect(notice).toBeVisible()
+    await expect.poll(() => notice.evaluate((el) => {
+      const pill = el.getBoundingClientRect()
+      const column = document.querySelector('.chat-dock')!.getBoundingClientRect()
+      return Math.abs(pill.left + pill.width / 2 - column.left - column.width / 2)
+    })).toBeLessThan(1)
     await second.setOffline(false)
     await releaseThrough(25)
     await expect(message(other)).toContainText('025')

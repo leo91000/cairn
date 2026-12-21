@@ -9,6 +9,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectClearScrollEdge } from './navigation'
 
 // The fixture's first reply of a turn, which side questions refer to.
 const reply = 'I’ll trace the component boundaries and keyboard handling'
@@ -148,6 +149,7 @@ test('asks side questions about a running reply without steering, queuing or rec
   await panel.getByRole('textbox', { name: 'Your question about this passage' }).fill('Which boundaries?')
   await page.screenshot({ path: test.info().outputPath('side-question-desktop-light.png'), animations: 'disabled' })
   expect(await scrollEdge()).toBe(initialEdge)
+  await expectClearScrollEdge(page.locator('.activity-scroll'))
   await panel.getByRole('button', { name: 'Ask', exact: true }).click()
   // The agent received the passage with the question (the fixture echoes it).
   await expect(panel.getByText(/Side answer: About this passage of your reply:/)).toBeVisible()

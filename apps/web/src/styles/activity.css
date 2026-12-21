@@ -771,7 +771,19 @@
 .chat-workspace.with-thread { --tool-width: 400px; }
 .chat-workspace {
   --chat-inset: clamp(0px, 820px + 2 * var(--tool-width, 0px) - 100cqi, var(--tool-width, 0px));
-  padding-right: var(--chat-inset);
+  --scroll-edge: 0px;
+  --scroll-extension: calc(var(--chat-inset) + var(--scroll-edge));
+  margin-right: calc(-1 * var(--scroll-edge));
+  padding-right: var(--scroll-extension);
+}
+@media (width > 640px) {
+  /* Put the scrollbar in the outer 24px gutter so it stays draggable
+     beside the panel, even with non-overlay desktop scrollbars. */
+  .chat-workspace { --scroll-edge: 20px; }
+  .chat-workspace .chat-chooser {
+    margin-right: calc(-1 * var(--scroll-extension));
+    padding-right: calc(24px + var(--scroll-extension));
+  }
 }
 @media (width > 1200px) and (height >= 520px) and (prefers-reduced-motion: no-preference) {
   .chat-workspace { transition: --chat-inset 260ms var(--ease-signal); }
@@ -781,8 +793,8 @@
    outer edge in every state, keeping the rows aligned with the composer. */
 .chat-workspace .activity-feed { overflow: visible; }
 .chat-page .activity-scroll {
-  margin-right: calc(-1 * var(--chat-inset));
-  padding-right: var(--chat-inset);
+  margin-right: calc(-1 * var(--scroll-extension));
+  padding-right: var(--scroll-extension);
   mask-image: linear-gradient(to bottom, black calc(100% - 78px), #000b calc(100% - 36px), transparent);
 }
 
