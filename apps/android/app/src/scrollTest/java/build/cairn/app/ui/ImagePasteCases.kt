@@ -3,10 +3,14 @@ package build.cairn.app.ui
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
@@ -20,7 +24,7 @@ import org.junit.*
 import org.junit.Assert.*
 
 abstract class ImagePasteCases {
-    @get:Rule val compose = createComposeRule()
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
     @Test fun pastedImageJoinsTheAttachmentsAndIsSentWithTheMessage() = conversation(false)
 
@@ -184,6 +188,14 @@ abstract class ImagePasteCases {
                 }
             server.start()
             val vm = CairnViewModel(app, PasteVault(), beaconOrigin = "")
+            // Match MainActivity and the workspace Scaffold. Otherwise the test activity can
+            // pan the notice off screen when the keyboard opens over the draft.
+            compose.runOnUiThread {
+                @Suppress("DEPRECATION")
+                compose.activity.window.setSoftInputMode(
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                )
+            }
             compose.setContent {
                 val state by vm.state.collectAsStateWithLifecycle()
                 LaunchedEffect(Unit) {
@@ -193,12 +205,14 @@ abstract class ImagePasteCases {
                 }
                 CairnTheme {
                     if (state.session.authenticated)
-                        ChatScreen(
-                            vm,
-                            state,
-                            "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                            openChat = {},
-                        )
+                        Box(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
+                            ChatScreen(
+                                vm,
+                                state,
+                                "6cc6efab-10af-54c7-a91b-dcff664166a1",
+                                openChat = {},
+                            )
+                        }
                 }
             }
             compose.waitUntil(20000) {
@@ -210,9 +224,12 @@ abstract class ImagePasteCases {
                 field.performTextInput("Brouillon")
 
                 // The composer can be ready before the stream delivers the cancelled message.
-                val notice = compose.onNodeWithText("Livraison non confirmée (1)")
+                val notice =
+                    compose.onNode(
+                        hasText("Livraison non confirmée (1)") and hasClickAction() and isEnabled()
+                    )
                 compose.waitUntil(10000) { notice.isDisplayed() }
-                notice.performClick()
+                notice.performTouchInput { click() }
                 compose.onNodeWithText("Renvoyer").performScrollTo().performClick()
                 // Read semantics to advance Robolectric's UI loop while the
                 // request completes, just as the normal-send case does below.
