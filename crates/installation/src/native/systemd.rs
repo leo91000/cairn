@@ -170,6 +170,48 @@ fn slice_cgroup(slice: &str) -> String {
     path
 }
 
+// A surviving slice may still throttle the old block device even when
+// systemd lists only the pool path. Live budget updates must never sweep it.
+pub(super) async fn apply_startup_budget(
+    budget: &crate::microvm::budget::Budget,
+    pool: &std::fs::File,
+) -> Result<()> {
+    use super::io_sharing::stale;
+    let group = Path::new("/sys/fs/cgroup").join(workload_cgroup()?.trim_start_matches('/'));
+    let path = super::workspace::data_root(&super::state_dir());
+    let slice = workload_slice()?;
+    let managed = || async {
+        output(
+            "/usr/bin/systemctl",
+            &[
+                "show",
+                &slice,
+                "--property=IOReadBandwidthMax,IOWriteBandwidthMax",
+            ],
+        )
+        .await
+        .is_ok_and(|out| {
+            out.status.success() && stale::pool_only(&String::from_utf8_lossy(&out.stdout), &path)
+        })
+    };
+    let previous = match stale::snapshot(&group, pool) {
+        Ok(Some(previous)) if managed().await => Some(previous),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(%error, "Cannot inspect previous native IO limits");
+            None
+        }
+    };
+    apply_budget(budget).await?;
+    if let Some(previous) = previous
+        && managed().await
+        && let Err(error) = previous.reconcile(&group, pool)
+    {
+        tracing::warn!(%error, "Keeping unverified native IO limits");
+    }
+    Ok(())
+}
+
 /// All attempts share one host ceiling. Per-attempt limits alone multiply the
 /// owner's CPU/RAM budget when several conversations execute concurrently.
 pub(super) async fn apply_budget(budget: &crate::microvm::budget::Budget) -> Result<()> {

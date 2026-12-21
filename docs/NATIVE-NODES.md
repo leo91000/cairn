@@ -455,6 +455,19 @@ Ce mécanisme réactif peut occasionner des pointes transitoires de latence.
 Sur les autres topologies, les plafonds systemd restent fixes. Aucun réglage
 manuel ni test de débit au démarrage n’est nécessaire.
 
+Après une migration ou une mise à jour, la slice commune peut encore porter
+les plafonds d’un ancien support, même si systemd affiche uniquement le chemin
+du pool. Au démarrage, avant toute admission, Cairn compare les limites de
+`io.max` avant et après application du budget. Si la slice est vide et que
+systemd ne déclare que le budget du pool, Cairn retire les anciennes paires
+de 256 MiB/s sans limite d’IOPS sur le disque qui héberge l’image ou sur
+un loop détaché. Il conserve les autres valeurs et les limites des autres
+disques. Une limite brute identique à cette paire est indiscernable de
+l’ancien budget. Déclarez une telle règle d’administration dans systemd avec
+son propre chemin de périphérique. Si la slice est occupée ou si le contrôle
+échoue, les limites résiduelles peuvent subsister jusqu’au prochain démarrage
+à vide. Une modification du budget en cours d’exécution ne fait aucun nettoyage.
+
 Au démarrage, le contrôleur borne aussi strictement les
 pages sales du périphérique du pool à 256 MiB (`max_bytes` puis `strict_limit`
 dans `/sys/dev/block/<majeur:mineur>/bdi`, Linux 6.2+). Un `syncfs` du pool attend
