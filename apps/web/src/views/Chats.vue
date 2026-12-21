@@ -1110,13 +1110,12 @@ function openConversations() {
 }
 
 const edgeSwipe = drawerSwipe((direction) => {
-  if (docked.value || history.value || panelOpen.value || sideOpen.value || openedSubagent.value || document.querySelector('dialog[open], :popover-open'))
-    return
   if (direction === 'right')
     openConversations()
   else if (detailsButton.value)
     togglePanel(detailsButton.value)
-}, true)
+}, () => !docked.value && !history.value && !panelOpen.value && !sideOpen.value
+  && !openedSubagent.value && !document.querySelector('dialog[open], :popover-open'))
 
 defineExpose({
   newConversation,

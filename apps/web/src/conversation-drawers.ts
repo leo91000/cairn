@@ -5,7 +5,7 @@ import { watchEffect } from 'vue'
  * Only claim a horizontal, single-finger gesture. Keep text selection,
  * native scrolling and the composer independent of the two drawers.
  */
-export function drawerSwipe(onSwipe: (direction: 'left' | 'right') => void, edgeOnly = false) {
+export function drawerSwipe(onSwipe: (direction: 'left' | 'right') => void, canOpenFromEdge?: () => boolean) {
   let start: {
     x: number
     y: number
@@ -27,8 +27,8 @@ export function drawerSwipe(onSwipe: (direction: 'left' | 'right') => void, edge
 
       const { clientX: x, clientY: y, identifier: id } = event.touches[0]!
       let inward: 'left' | 'right' | undefined
-      if (edgeOnly) {
-        if (!(event.currentTarget instanceof Element))
+      if (canOpenFromEdge) {
+        if (!canOpenFromEdge() || !(event.currentTarget instanceof Element))
           return
         // Landscape can leave the Fil alongside the conversation.
         const { left, right } = event.currentTarget.getBoundingClientRect()
@@ -51,7 +51,16 @@ export function drawerSwipe(onSwipe: (direction: 'left' | 'right') => void, edge
       const dx = touch.clientX - start.x
       const dy = touch.clientY - start.y
       if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx))
-        cancel()
+        return cancel()
+
+      // Own an inward drag before a table or file rail can scroll underneath
+      // the drawer. If the browser already started scrolling, leave it alone.
+      if (start.inward && Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+        const direction = dx > 0 ? 'right' : 'left'
+        if (direction !== start.inward || !event.cancelable || event.defaultPrevented || !window.getSelection()?.isCollapsed)
+          return cancel()
+        event.preventDefault()
+      }
     },
     touchcancel: cancel,
     touchend(event: TouchEvent) {
@@ -62,7 +71,7 @@ export function drawerSwipe(onSwipe: (direction: 'left' | 'right') => void, edge
         return
       const dx = touch.clientX - origin.x
       const direction = dx > 0 ? 'right' : 'left'
-      if (origin.inward && edgeOnly && direction !== origin.inward)
+      if (origin.inward && (direction !== origin.inward || !canOpenFromEdge?.()))
         return
       if (Math.abs(dx) >= 58 && Math.abs(dx) > Math.abs(touch.clientY - origin.y) * 1.3)
         onSwipe(direction)

@@ -146,7 +146,7 @@ test('phone edge gestures open drawers without moving the current conversation',
       const rect = target.getBoundingClientRect()
       const y = rect.top + rect.height / 2
       for (const [type, x] of [['touchstart', from], ['touchmove', to], ['touchend', to]] as const) {
-        const event = new Event(type, { bubbles: true })
+        const event = new Event(type, { bubbles: true, cancelable: true })
         const touches = [{ identifier: 1, clientX: x, clientY: y }]
         Object.assign(event, { touches: type === 'touchend' ? [] : touches, changedTouches: touches })
         target.dispatchEvent(event)
