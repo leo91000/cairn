@@ -85,12 +85,14 @@ class PostHogClient(
     private val deviceProperties: () -> Map<String, Any> = ::defaultDeviceProperties,
     private val nowIso: () -> String = { Instant.now().toString() },
 ) {
-    private data class FirstText(val position: Long, val at: Long)
+    private data class RequestTime(val position: Long, val source: Long, val sentAt: Long)
 
     private data class Turn(
         val chatId: String,
         var finished: Boolean = false,
-        var firstText: FirstText? = null,
+        var request: RequestTime? = null,
+        val textTimes: MutableMap<Long, Long> = mutableMapOf(),
+        var planAt: Long? = null,
     )
 
     private val lock = Any()
@@ -310,35 +312,35 @@ class PostHogClient(
         cards: List<TimelineEntry>,
         events: List<ChatEvent>,
     ): Long? {
-        // A streaming card may start empty. Remember its first nonblank revision,
-        // then check the settled card for failure echoes before counting it.
-        if (!turn.finished && turn.firstText != null) return null
+        // A reconnect can replace the timeline with a window that omits the request.
         val chatId = turn.chatId
         val request =
-            cards.lastOrNull {
-                it.chatId == chatId && (it.content as? TimelineContent.A)?.messageId == messageId
-            } ?: return null
-        val sentAt = (request.content as TimelineContent.A).sentAt
-        if (sentAt <= 0) return null
+            turn.request
+                ?: run {
+                    val card =
+                        cards.lastOrNull {
+                            it.chatId == chatId &&
+                                (it.content as? TimelineContent.A)?.messageId == messageId
+                        } ?: return null
+                    val sentAt = (card.content as TimelineContent.A).sentAt
+                    if (sentAt <= 0) return null
+                    RequestTime(card.position, card.source, sentAt).also { turn.request = it }
+                }
 
-        var first: Long? = null
+        // Retain first text timestamps across revisions, excluding any reply
+        // reclassified as a failure echo while a retry streams a new one.
         for (card in cards) {
             if (
                 card.chatId != chatId ||
                     card.position <= request.position ||
-                    card.updatedAt < sentAt
+                    card.updatedAt < request.sentAt
             )
                 continue
-            val content = card.content
-            if (content is TimelineContent.B && content.echo != true && content.text.isNotBlank()) {
-                if (turn.firstText?.position != card.position)
-                    turn.firstText = FirstText(card.position, card.updatedAt)
-                first = turn.firstText?.at
-                break
-            }
+            val content = card.content as? TimelineContent.B ?: continue
+            if (content.echo == true || content.text.isBlank()) turn.textTimes.remove(card.position)
+            else if (turn.textTimes.size < 128)
+                turn.textTimes.putIfAbsent(card.position, card.updatedAt)
         }
-
-        if (!turn.finished) return null
 
         // A plan can be the entire response. It lives in activity events.
         for (event in events) {
@@ -346,7 +348,7 @@ class PostHogClient(
                 event.chatId != chatId ||
                     event.id <= request.source ||
                     event.type != "item.completed" ||
-                    event.createdAt < sentAt
+                    event.createdAt < request.sentAt
             )
                 continue
             val item = event.payload?.get("item") as? JsonObject ?: continue
@@ -357,9 +359,13 @@ class PostHogClient(
                     field("request_id") == messageId &&
                     !field("text").isNullOrBlank()
             )
-                first = minOf(first ?: event.createdAt, event.createdAt)
+                turn.planAt = minOf(turn.planAt ?: event.createdAt, event.createdAt)
         }
-        return first?.minus(sentAt)
+
+        if (!turn.finished) return null
+        val first = listOfNotNull(turn.planAt, turn.textTimes.values.minOrNull()).minOrNull()
+        turn.textTimes.clear()
+        return first?.minus(request.sentAt)
     }
 
     fun trackScreen(route: String?, properties: Map<String, Any?> = emptyMap()) {

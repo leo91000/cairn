@@ -143,12 +143,48 @@ class PostHogClientTest {
                 )
             client.turnSent(run.chatId, "plan")
             client.observeTurn(plan, listOf(planRequest), proposals)
+
+            for (recent in listOf(false, true)) {
+                val id = "retry-$recent"
+                val retry = run.copy(chatExecution = ChatExecution(messageId = id))
+                val original =
+                    card(
+                        1,
+                        TimelineContent.A(
+                            emptyList(),
+                            messageId = id,
+                            sentAt = 1000,
+                            text = "private request",
+                        ),
+                    )
+                client.turnSent(run.chatId, id)
+                client.observeTurn(retry, listOf(original, card(2, error)))
+                val prefix = listOf(original, card(2, error.copy(echo = true)))
+                client.observeTurn(retry.copy(status = "queued"), prefix)
+                val reply = card(3, response).copy(updatedAt = 5000)
+                client.observeTurn(retry, prefix + reply)
+                val history = if (recent) emptyList() else prefix
+                client.observeTurn(
+                    retry.copy(status = "succeeded"),
+                    history + reply.copy(updatedAt = 30000),
+                )
+            }
             client.flushNow()
 
             val payload = server.takeRequest().body.readUtf8()
             assertFalse(payload.contains("private"))
             val batch = Json.parseToJsonElement(payload).jsonObject["batch"]!!.jsonArray
-            assertEquals(5, batch.size)
+            assertEquals(9, batch.size)
+            for (index in listOf(5, 7)) {
+                assertEquals(
+                    "4000",
+                    batch[index]
+                        .jsonObject["properties"]!!
+                        .jsonObject["latency_ms"]!!
+                        .jsonPrimitive
+                        .content,
+                )
+            }
             assertEquals(
                 "conversation_first_response_received",
                 batch[0].jsonObject["event"]!!.jsonPrimitive.content,

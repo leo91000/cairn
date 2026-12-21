@@ -570,6 +570,23 @@ describe('observed conversation turns', () => {
     await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalledWith('conversation_first_response_received', expect.objectContaining({ latency_ms: 4000 })))
   })
 
+  it.each([true, false])('keeps the first real reply through retry and reconnect (recent window %s)', async (recent) => {
+    const { sdk, runtime } = setup()
+    const error = card(11, 1600, {
+      kind: 'agentMessage',
+      itemId: 'error',
+      state: 'done',
+      text: 'error',
+    })
+    runtime.turnSent(run.chatId, 'private-message')
+    runtime.observeTurn(run, [cards[0]!, error])
+    runtime.observeTurn({ ...run, status: 'queued' }, cards.slice(0, 2))
+    runtime.observeTurn(run, cards)
+    const completed = [...cards.slice(0, 2), { ...cards[2]!, updatedAt: 30000 }]
+    runtime.observeTurn({ ...run, status: 'succeeded' }, recent ? completed.slice(2) : completed)
+    await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalledWith('conversation_first_response_received', expect.objectContaining({ latency_ms: 1000 })))
+  })
+
   it('uses server timestamps and emits only once for a locally submitted turn across replay', async () => {
     const { sdk, runtime } = setup()
     const done = { ...run, status: 'succeeded' as const }
