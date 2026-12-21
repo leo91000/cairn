@@ -395,7 +395,7 @@ internal fun ConversationHeader(
                     if (requester != null)
                         Text(
                             "↳",
-                            color = MaterialTheme.colorScheme.tertiary,
+                            color = signal.answer,
                             style = MaterialTheme.typography.titleMedium,
                         )
                     else if (!project.isNullOrBlank())
@@ -462,7 +462,7 @@ internal fun RequesterLink(requester: ChatRequester, open: (String) -> Unit) {
         Column(Modifier.padding(12.dp)) {
             Text(
                 "↳ Délégué par",
-                color = MaterialTheme.colorScheme.tertiary,
+                color = signal.answer,
                 style = MaterialTheme.typography.labelMedium,
             )
             Text(

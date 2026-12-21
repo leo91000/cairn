@@ -1433,33 +1433,18 @@ internal fun ChatPage(
                                         conversation.working -> "Au travail"
                                         else -> "Prêt"
                                     }
-                                val route =
-                                    connectionRoute(state.installation, state.transportRoute)
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    ConnectionDot(
-                                        route,
-                                        description =
-                                            "Connexion : ${listOfNotNull(state.installation?.name, route.label).joinToString(" · ")}",
-                                    )
-                                    Text(
-                                        "$agentName · $status",
-                                        Modifier.weight(1f),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color =
-                                            if (conversation.failed) MaterialTheme.colorScheme.error
-                                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    if (chat?.execution != null)
-                                        Text(
-                                            "Contexte · ${contextSummary(chat.contextUsage).short}",
-                                            Modifier.testTag("menu-context"),
-                                            style = MaterialTheme.typography.labelSmall,
-                                        )
-                                }
+                                PanelStatus(
+                                    agent = agentName,
+                                    status = status,
+                                    failed = conversation.failed,
+                                    route =
+                                        connectionRoute(state.installation, state.transportRoute),
+                                    installation = state.installation?.name,
+                                    context =
+                                        if (chat?.execution != null)
+                                            contextSummary(chat.contextUsage).short
+                                        else null,
+                                )
                             }
                             chat?.requester?.let { RequesterLink(it, ::openParent) }
                             Row(

@@ -342,6 +342,44 @@ private fun PanelProject(name: String, editor: String?) {
 }
 
 @Composable
+internal fun PanelStatus(
+    agent: String,
+    status: String,
+    failed: Boolean,
+    route: ConnectionRoute,
+    installation: String?,
+    context: String?,
+) {
+    // At large font sizes a token count can fill a whole line on its own.
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ConnectionDot(
+                route,
+                description =
+                    "Connexion : ${listOfNotNull(installation, route.label).joinToString(" · ")}",
+            )
+            Text(
+                "$agent · $status",
+                style = MaterialTheme.typography.labelMedium,
+                color =
+                    if (failed) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (context != null)
+            Text(
+                "Contexte · $context",
+                Modifier.testTag("menu-context"),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+    }
+}
+
+@Composable
 internal fun RowScope.PanelShortcut(label: String, icon: ImageVector, action: () -> Unit) {
     Surface(
         onClick = action,
