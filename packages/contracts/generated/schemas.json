@@ -9578,7 +9578,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A conversation started by this rule has a turn queued, running or waiting for a wakeup.\nAn unanswered question alone does not count.",
+          "description": "A conversation started by this rule has runnable input, a queued or active\nexecution, a wakeup or a pending continuation. Held input, an unanswered\nquestion and standalone context compaction alone do not count.",
           "properties": {
             "type": {
               "const": "ruleConversationWorking",
@@ -20436,7 +20436,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A conversation started by this rule has a turn queued, running or waiting for a wakeup.\nAn unanswered question alone does not count.",
+          "description": "A conversation started by this rule has runnable input, a queued or active\nexecution, a wakeup or a pending continuation. Held input, an unanswered\nquestion and standalone context compaction alone do not count.",
           "properties": {
             "type": {
               "const": "ruleConversationWorking",

@@ -252,8 +252,9 @@ pub enum RuleCondition {
         #[schemars(range(min = 1, max = 10080))]
         window_minutes: u32,
     },
-    /// A conversation started by this rule has a turn queued, running or waiting for a wakeup.
-    /// An unanswered question alone does not count.
+    /// A conversation started by this rule has runnable input, a queued or active
+    /// execution, a wakeup or a pending continuation. Held input, an unanswered
+    /// question and standalone context compaction alone do not count.
     RuleConversationWorking {},
 }
 

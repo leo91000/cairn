@@ -859,7 +859,7 @@ internal fun RuleHistoryPanel(
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (quiet > 0)
             Text(
-                "$quiet événements sans action ces dernières 24 h. Ils ne consomment pas le budget.",
+                "$quiet événements sans action ni chevauchement enregistré ces dernières 24 h. Ils ne consomment pas le budget.",
                 style = MaterialTheme.typography.bodySmall,
             )
         if (refused > 0)

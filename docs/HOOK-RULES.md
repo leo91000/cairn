@@ -76,7 +76,8 @@ key is already bound, and the tree chooses to steer instead. With a key, `ifBoun
 delivers each of its values to that conversation at most once
 ([one conversation per key](#start-or-steer-once)). With `unlessRuleWorking: true`,
 the launch transaction starts or steers nothing while any conversation started by the
-rule is queued, working or waiting for a wakeup, even for a deduplicated or held key:
+rule has runnable input, a queued or active execution, a wakeup or a pending
+continuation, even for a deduplicated or held key. In that case,
 the action completes with `{started: false, skipped: true}`, uses neither hourly cap
 and the next steps run. Later steps that read the action's `conversationId` fail. `steerConversation`,
 `cancelConversation` and `answerQuestion` reach a conversation only by its key (see
