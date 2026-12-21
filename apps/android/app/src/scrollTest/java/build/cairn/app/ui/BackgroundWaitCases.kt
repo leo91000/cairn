@@ -854,7 +854,6 @@ abstract class BackgroundWaitCases {
                     title = "Conversation de test",
                     project = null,
                     status = "Tâche en arrière-plan",
-                    back = {},
                     choose = {},
                     actions = {},
                 )

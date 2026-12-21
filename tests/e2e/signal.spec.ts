@@ -154,8 +154,9 @@ isolatedWorkspaceTest('a focused desktop Fil row hands off to the conversation a
   const conversationUrl = page.url()
 
   await page.setViewportSize({ width: 640, height: 844 })
-  await expect(page.getByRole('link', { name: 'Back to the Fil' })).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Conversations' })).toBeFocused()
   await page.keyboard.press('Enter')
+  await page.getByRole('link', { name: 'Back to the Fil' }).press('Enter')
   await expect(page).toHaveURL(workspacePath('/'))
   const phoneRow = page.getByRole('complementary', { name: 'Fil', exact: true })
     .getByRole('button', { name, exact: true })
@@ -166,13 +167,27 @@ isolatedWorkspaceTest('a focused desktop Fil row hands off to the conversation a
   await row.press('Enter')
   await expect(page).toHaveURL(conversationUrl)
   await page.setViewportSize({ width: 640, height: 844 })
-  await expect(page.getByRole('link', { name: 'Back to the Fil' })).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Conversations' })).toBeFocused()
   await page.goBack()
   await expect(phoneRow).toBeFocused()
 
   await page.goto(conversationUrl)
+  await page.getByRole('button', { name: 'Conversations' }).press('Enter')
   await page.getByRole('link', { name: 'Back to the Fil' }).press('Enter')
   await expect(phoneRow).toBeFocused()
+})
+
+test('phone drawer hands keyboard focus to Rules and Settings', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await signIn(page)
+
+  for (const name of ['Rules', 'Settings']) {
+    await page.goto(workspacePath(`/chats/${chat.slug}`))
+    await page.getByRole('button', { name: 'Conversations', exact: true }).press('Enter')
+    await page.getByRole('dialog').getByRole('link', { name, exact: true }).press('Enter')
+    await expect(page.getByRole('heading', { name, exact: true, level: 1 })).toBeFocused()
+  }
 })
 
 isolatedWorkspaceTest('phone Fil hands keyboard focus to a running conversation and restores it on return', async ({ page, workspace }) => {
@@ -184,10 +199,11 @@ isolatedWorkspaceTest('phone Fil hands keyboard focus to a running conversation 
 
   const running = filList(page).getByRole('region', { name: 'Running', exact: true })
   const row = running.getByRole('button', { name: `Open “${title}”`, exact: true })
-  const back = page.getByRole('link', { name: 'Back to the Fil', exact: true })
+  const back = page.getByRole('button', { name: 'Conversations', exact: true })
   await row.press('Enter')
   await expect(back).toBeFocused()
   await page.keyboard.press('Enter')
+  await page.getByRole('link', { name: 'Back to the Fil' }).press('Enter')
   await expect(page).toHaveURL(workspacePath('/'))
   await expect(row).toBeFocused()
   await expect(row).toBeInViewport({ ratio: 1 })
@@ -210,13 +226,14 @@ isolatedWorkspaceTest('phone Fil returns keyboard focus to the collapsed section
   const running = filList(page).getByRole('region', { name: 'Running', exact: true })
   await expect(running.getByRole('button', { name: 'Running 1', exact: true })).toBeVisible()
   await running.getByRole('button', { name: `Open “${title}”`, exact: true }).press('Enter')
-  const back = page.getByRole('link', { name: 'Back to the Fil', exact: true })
+  const back = page.getByRole('button', { name: 'Conversations', exact: true })
   await expect(back).toBeFocused()
 
   const stop = page.getByRole('button', { name: 'Stop response', exact: true })
   await stop.press('Enter')
   await expect(stop).toBeHidden()
   await back.press('Enter')
+  await page.getByRole('link', { name: 'Back to the Fil' }).press('Enter')
 
   await expect(page).toHaveURL(workspacePath('/'))
   await expect(running).toBeHidden()
@@ -231,7 +248,7 @@ test('Back to the Fil hands focus to the open desktop row when widening from 640
   await signIn(page)
   const row = filList(page).getByRole('button', { name: 'Open “fixture:hang”', exact: true })
   await row.click()
-  const back = page.getByRole('link', { name: 'Back to the Fil', exact: true })
+  const back = page.getByRole('button', { name: 'Conversations', exact: true })
   await back.focus()
   await expect(back).toBeFocused()
 
@@ -1875,6 +1892,7 @@ test('phones use the floating dock and read conversations full screen', async ({
   await expect(dock).toHaveCount(0)
   await expect(page.locator('.agent-working')).toBeVisible()
   await capture(page, testInfo, 'signal-conversation-mobile')
+  await page.getByRole('button', { name: 'Conversations', exact: true }).click()
   await page.getByRole('link', { name: 'Back to the Fil' }).click()
   await expect(page).toHaveURL(workspacePath('/'))
   await expect(dock).toBeVisible()
@@ -1887,6 +1905,7 @@ test('phones use the floating dock and read conversations full screen', async ({
   await expect(page.getByRole('heading', { name: 'Nightly security audit' })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Fil', exact: true })).toBeHidden()
   await capture(page, testInfo, 'signal-fil-mission-mobile')
+  await page.getByRole('button', { name: 'Conversations', exact: true }).click()
   await page.getByRole('link', { name: 'Back to the Fil' }).click()
   await expect(page).toHaveURL(workspacePath('/'))
   await expect(dock).toBeVisible()

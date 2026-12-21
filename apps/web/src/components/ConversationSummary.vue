@@ -25,10 +25,13 @@ defineProps<{
 
 <template>
   <div>
-    <p v-if="title && !loading" class="m-0! px-2.5 pt-1 pb-1 font-heading text-lg font-bold leading-snug wrap-anywhere">
-      {{ title }}
-    </p>
-    <div v-if="!loading" class="flex items-center gap-2.5 px-2.5 pt-2 pb-3">
+    <div class="flex items-start gap-2 pl-1">
+      <p v-if="title && !loading" class="m-0! min-w-0 flex-1 font-heading text-[21px] font-bold leading-snug tracking-tight wrap-anywhere">
+        {{ title }}
+      </p>
+      <slot />
+    </div>
+    <div v-if="!loading" class="flex items-center gap-2.5 px-1 pt-3 pb-2">
       <AgentAvatar
         :name="agentName"
         :identity="agentId"
@@ -48,7 +51,7 @@ defineProps<{
         </p>
       </div>
     </div>
-    <div v-if="context" class="mx-2.5 mb-1 border-y border-line py-3 text-xs" data-testid="context-usage">
+    <div v-if="context" class="mx-1 mb-3 pt-1 text-xs" data-testid="context-usage">
       <div class="flex items-baseline justify-between gap-3">
         <span>Context</span><span class="tabular-nums text-muted">{{ context.short }}</span>
       </div>

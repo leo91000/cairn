@@ -19,7 +19,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** A mission opened from the Fil reads beside its conversations, and real swipes follow the Fil. */
+/** Real swipes over the middle of the reader keep the current conversation selected. */
 @RunWith(AndroidJUnit4::class)
 class FilPagerDeviceTest {
     @get:Rule val compose = createComposeRule()
@@ -109,7 +109,7 @@ class FilPagerDeviceTest {
         }
 
     @Test
-    fun failedConversationOpensBesideOtherConversationsInFilOrder() {
+    fun drawerSwitchesConversationsOnlyOnExplicitSelection() {
         MockWebServer().use { server ->
             server.dispatcher =
                 object : Dispatcher() {
@@ -184,14 +184,14 @@ class FilPagerDeviceTest {
                 waitPage("chat-page:a05f5991-ec1e-57a2-a8e5-ec314581a110")
                 compose.runOnIdle { assertEquals(PerfScreen.CHAT, Performance.screen) }
                 swipe(left = false)
-                waitPage("chat-page:765886cd-efa2-5d30-bdce-99340ee87a3d")
-                compose.runOnIdle { assertEquals(PerfScreen.CHAT, Performance.screen) }
                 swipe(left = true)
                 waitPage("chat-page:a05f5991-ec1e-57a2-a8e5-ec314581a110")
-                swipe(left = true)
-                waitPage("chat-page:451f26a2-b83b-5559-b07e-9a031e6de7cb")
+                compose.onNodeWithContentDescription("Conversations").performClick()
+                compose.onNodeWithText("Choisir la pagination").performClick()
+                waitPage("chat-page:765886cd-efa2-5d30-bdce-99340ee87a3d")
                 compose.runOnIdle { assertEquals(PerfScreen.CHAT, Performance.screen) }
-                compose.onNodeWithContentDescription("Retour").performClick()
+                compose.onNodeWithContentDescription("Conversations").performClick()
+                compose.onNodeWithText("Fil").performClick()
                 compose.waitUntil(10000) {
                     compose.onAllNodesWithTag("fil").fetchSemanticsNodes().isNotEmpty()
                 }

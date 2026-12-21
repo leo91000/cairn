@@ -284,7 +284,7 @@ internal fun SideQuestionButton(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(CairnIcons.SideQuestion, null, Modifier.size(18.dp))
+        DrawerMark(CairnIcons.SideQuestion, signal.answer)
         Text("Questions à côté", Modifier.weight(1f))
         if (isPending) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
         if (hasUnreadAnswer || hasUnreadFailure) {

@@ -263,6 +263,63 @@ test('switching conversations never shows the previous one and reopens saved one
   }
 })
 
+test('inline table headings stay below the floating conversation controls', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 390, height: 740 })
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  workspace.service.chatRun(chat.id, 'Train timetable')
+  const rows = Array.from({ length: 48 }, (_, index) => `| T${index} | 10:00 |`)
+  const text = ['| Train | Departure |', '| --- | --- |', ...rows].join('\n')
+  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'trains', type: 'agent_message', text } })
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+
+  const feed = page.getByRole('region', { name: 'Activity output' })
+  const corner = feed.getByRole('columnheader', { name: 'Train' })
+  await expect(corner).toBeVisible()
+  await feed.evaluate(el => el.scrollTop = 320)
+  const controls = await page.locator('.chat-header').boundingBox()
+  await expect.poll(async () => (await corner.boundingBox())!.y).toBeGreaterThanOrEqual(controls!.y + controls!.height - 1)
+  await expect.poll(async () => (await corner.boundingBox())!.y).toBeLessThan(controls!.y + controls!.height + 30)
+})
+
+test('an edge swipe over a wide table only opens the drawer', async ({
+  page,
+  context,
+  workspace,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'Native touch input requires Chromium CDP')
+  await page.setViewportSize({ width: 390, height: 740 })
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  workspace.service.chatRun(chat.id, 'Train timetable')
+  const rows = Array.from({ length: 48 }, (_, index) => `| T${index} | 10:00 | 12:00 | Paris | 36 | 21 € |`)
+  const text = ['| Train | Departure | Arrival | Via | Seats | Price |', '|---|---|---|---|---|---|', ...rows].join('\n')
+  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'trains', type: 'agent_message', text } })
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+  const table = page.locator('.markdown-table')
+  await expect(table).toBeVisible()
+  const input = await context.newCDPSession(page)
+  const swipe = async (x: number) => {
+    const y = 360
+    expect(await table.evaluate((el, point) => el.contains(document.elementFromPoint(point.x, point.y)), { x, y })).toBe(true)
+    await input.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+    for (let distance = 20; distance <= 160; distance += 20)
+      await input.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x - distance, y }] })
+    await input.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  }
+
+  const drawer = page.getByRole('dialog', { name: 'Conversation panel' })
+  await swipe(365)
+  await expect(drawer).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(drawer).toHaveCount(0)
+  await expect(table).toHaveJSProperty('scrollLeft', 0)
+  await swipe(250)
+  await expect.poll(() => table.evaluate(el => el.scrollLeft)).toBeGreaterThan(0)
+  await expect(drawer).toHaveCount(0)
+})
+
 test('a slow conversation opens on a loader, then returns to the previous reading position at once', async ({ page, workspace }) => {
   test.setTimeout(60000)
   await useRelayForHttpMocks(page)
@@ -1089,10 +1146,14 @@ for (const withOutcome of [false, true]) {
     await expect.poll(gap).toBeLessThan(2)
     await scroller.evaluate((el, withOutcome) => {
       const first = el.querySelector('.markdown p')!
-      if (withOutcome)
+      if (withOutcome) {
         el.scrollTop -= 120
-      else
-        el.scrollTop += first.getBoundingClientRect().top - el.getBoundingClientRect().top + 20
+      }
+      else {
+        // Put the first paragraph 20px above the readable edge, under the floating controls.
+        const readableTop = el.getBoundingClientRect().top + Number.parseFloat(getComputedStyle(el).scrollPaddingTop)
+        el.scrollTop += first.getBoundingClientRect().top - readableTop + 20
+      }
     }, withOutcome)
     await expect(latest).toHaveCSS('opacity', '1')
     await scroller.evaluate((el) => {

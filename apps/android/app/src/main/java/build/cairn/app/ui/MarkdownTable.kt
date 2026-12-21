@@ -37,6 +37,10 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import io.noties.markwon.core.spans.LinkSpan
 
+// The conversation history extends behind the header. Other Markdown surfaces
+// use their own clipping bounds, including the expanded table dialog.
+internal val LocalHistoryTopInRoot = compositionLocalOf { 0 }
+
 private val plainNumber = Regex("""^[-+]?\d+(?:[.,]\d+)*%?$""")
 
 // Signed numbers and a lone dash placeholder cannot call a function; keep them numeric.
@@ -154,6 +158,7 @@ internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink:
                 val base =
                     if (full) MaterialTheme.colorScheme.surface
                     else MaterialTheme.colorScheme.background
+                val readableTop = if (full) 0 else LocalHistoryTopInRoot.current
                 var shift by remember { mutableFloatStateOf(0f) }
                 var headerHeight by remember { mutableIntStateOf(0) }
                 val view = if (full) Modifier.verticalScroll(rememberScrollState()) else Modifier
@@ -193,11 +198,16 @@ internal fun ReplyTable(rows: List<List<Spanned>>, streaming: Boolean, openLink:
                             .then(view)
                             .onGloballyPositioned {
                                 val clipped = it.boundsInWindow().top - it.positionInWindow().y
+                                val obscured =
+                                    if (readableTop > 0) readableTop - it.positionInRoot().y else 0f
                                 shift =
-                                    clipped.coerceIn(
-                                        0f,
-                                        (it.size.height - headerHeight).coerceAtLeast(0).toFloat(),
-                                    )
+                                    maxOf(clipped, obscured)
+                                        .coerceIn(
+                                            0f,
+                                            (it.size.height - headerHeight)
+                                                .coerceAtLeast(0)
+                                                .toFloat(),
+                                        )
                             }
                     ) {
                         rows.forEachIndexed { index, row ->

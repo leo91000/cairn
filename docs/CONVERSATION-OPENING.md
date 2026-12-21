@@ -182,7 +182,7 @@ web latency matrix at 100, 1,000 and 10,000 conversations for opening or renderi
   so opening paints at once and the stream resumes from that cursor. A saved copy, even an
   outdated one, is kept: it resumes from its own cursor with its loaded pages and position.
   One read runs at a time; none runs offline. Opening the conversation stops its read ahead;
-  on Android, pressing or swiping to a conversation waits only for a read ahead under way.
+  on Android, selecting a conversation waits only for a read ahead under way.
 - While following new output and until a scroll gesture ends, entries between
   the first and last eight use `content-visibility: auto` to skip layout and paint
   for off-screen rows. Pausing
@@ -210,10 +210,10 @@ web latency matrix at 100, 1,000 and 10,000 conversations for opening or renderi
 
 The selected conversation shows its saved copy at once, with the same rule as the web: an
 outdated copy says « Actualisation… » at once, a current one only after a second. Pressing a
-conversation row, and the pager's neighbours, read a conversation without a saved copy ahead
-through `opening`, as hovering a Fil row does on the web. Pager
-previews recheck their freshness whenever selected, including pages retained after a
-previous visit. A conversation never saved opens on the same outline as the web.
+conversation row in the Fil or drawer starts a read ahead through `opening` if the
+conversation has no saved copy, as hovering a Fil row does on the web. Opening
+a drawer leaves the current conversation in place. A conversation never saved
+opens on the same outline as the web.
 See [web parity](../apps/android/docs/WEB-PARITY.md).
 
 ## Current client contract

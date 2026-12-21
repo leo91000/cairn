@@ -1,0 +1,47 @@
+package build.cairn.app.ui
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import build.cairn.app.data.*
+
+@Composable
+fun ChatScreen(
+    vm: CairnViewModel,
+    state: Workspace,
+    id: String?,
+    initialAgent: String = MAIN_AGENT_ID,
+    initialProject: String = "",
+    composerFocusRequest: Int = 0,
+    openChat: (String) -> Unit,
+    back: () -> Unit = {},
+    create: () -> Unit = back,
+    openConnections: () -> Unit = {},
+    openSettings: () -> Unit = {},
+    openRules: () -> Unit = {},
+) {
+    val conversations = rememberFilConversations(vm, state)
+    key(id) {
+        Box(Modifier.fillMaxSize().testTag("chat-page:$id").semantics { selected = true }) {
+            ChatPage(
+                vm,
+                state,
+                id,
+                conversations,
+                initialAgent = initialAgent,
+                initialProject = initialProject,
+                composerFocusRequest = composerFocusRequest,
+                openChat = openChat,
+                back = back,
+                create = create,
+                openConnections = openConnections,
+                openSettings = openSettings,
+                openRules = openRules,
+            )
+        }
+    }
+}
