@@ -52,6 +52,7 @@ class FloatingComposerTest {
                     gesture,
                     overlap = 120.dp,
                     bottomSpacing = 4.dp,
+                    header = 60.dp,
                 ) {
                     items((0..30).toList(), key = { it }) { index ->
                         val focus = if (index == 4) Modifier.focusRequester(target) else Modifier

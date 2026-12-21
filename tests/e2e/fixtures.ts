@@ -486,8 +486,7 @@ export async function expectPanelStatus(page: Page, text: string | RegExp) {
 }
 
 export async function openPhoneConversations(page: Page) {
-  await page.locator('.chat-header h1 button').click()
-  await page.getByRole('dialog', { name: 'Conversation title' }).getByRole('button', { name: 'Conversations' }).click()
+  await page.getByRole('button', { name: 'Conversations', exact: true }).click()
 }
 
 export async function expectChatReady(page: Page) {

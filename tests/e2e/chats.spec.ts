@@ -316,7 +316,7 @@ test('a previous send cannot release a newer conversation submission', async ({ 
     releaseNew()
     const destination = workspace.service.chats.detail(targets[1]!)
     await expect(page).toHaveURL(workspacePath(`/chats/${destination.slug}`))
-    await expect(page.locator('.activity-message').getByText('The new request owns this conversation', { exact: true })).toBeVisible()
+    await expect(page.locator('article[data-prompt]').getByText('The new request owns this conversation', { exact: true })).toBeVisible()
   }
   finally {
     releaseOld()
