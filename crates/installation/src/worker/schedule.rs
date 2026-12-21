@@ -526,25 +526,38 @@ fn eligible_run(db: &Db<'_>, id: &str) -> Result<bool> {
             return Ok(false);
         }
         let wait_started = deadline - super::execution::CONTROLLER_CAPACITY_RETRY_MS;
-        let Some(refused) = saved.native_preparation_refused_at else {
-            return Ok(false);
-        };
-        let Some(node) = saved.node_id.as_ref().and_then(Option::as_deref) else {
-            return Ok(false);
-        };
-        if record
+        let Some(reason) = record
             .state
             .account_wait_reason
             .as_deref()
-            .and_then(super::disk_wait)
-            .is_none()
-            || !db
-                .node(node)?
-                .and_then(|node| node.disk_capacity)
-                .is_some_and(|sample| {
-                    sample.captured_at > refused.max(wait_started) && sample.captured_at <= at
-                })
-        {
+            .filter(|s| super::disk_wait(s).is_some())
+        else {
+            return Ok(false);
+        };
+        let observed_after = saved
+            .native_preparation_refused_at
+            .unwrap_or(wait_started)
+            .max(wait_started);
+        let mut nodes = record.capacity_nodes();
+        if nodes.is_empty() && saved.native_preparation_refused_at.is_some() {
+            nodes.extend(saved.node_id.clone().flatten());
+        }
+        let mut refreshed = false;
+        for id in super::disk_wait::measured_candidates(reason, nodes) {
+            if let Some(node) = db.node(&id)? {
+                let captured_at =
+                    if node.capabilities.backend == cairn_contracts::NodeBackend::Native {
+                        node.disk_capacity.map(|sample| sample.captured_at)
+                    } else {
+                        node.last_seen
+                    };
+                if captured_at.is_some_and(|sample| sample > observed_after && sample <= at) {
+                    refreshed = true;
+                    break;
+                }
+            }
+        }
+        if !refreshed {
             return Ok(false);
         }
     }

@@ -7,6 +7,7 @@ use crate::nodes::{
 };
 use cairn_contracts::DiskWait;
 
+const UNKNOWN_DEFICIT: &str = " needs more disk space";
 const FRESH_SAMPLE: &str = " is awaiting a fresh capacity measurement after refusing preparation";
 
 /// IDs travel with the corresponding entries in the persisted reason. They
@@ -56,11 +57,12 @@ pub(super) fn capacity_update(
     {
         let identity = key(old_nodes, 0, name);
         displayed = Some(identity.clone());
-        if let Some(gb) = &wait.shortfall_gb {
-            measured.insert(
-                identity,
-                format!(" needs {gb} GB more disk space (last measurement)"),
+        if !wait.checking {
+            let suffix = wait.shortfall_gb.as_ref().map_or_else(
+                || UNKNOWN_DEFICIT.to_owned(),
+                |gb| format!(" needs {gb} GB more disk space (last measurement)"),
             );
+            measured.insert(identity, suffix);
         }
     }
 
@@ -143,6 +145,9 @@ fn placement_reason(reports: &[String]) -> String {
 }
 
 fn measured_node(report: &str) -> Option<&str> {
+    if let Some(name) = report.strip_suffix(UNKNOWN_DEFICIT) {
+        return Some(name);
+    }
     let (name, deficit) = report.rsplit_once(" needs ")?;
     shortfall_gb(deficit)?;
     Some(name)
@@ -176,6 +181,22 @@ fn candidates(nodes: &str) -> impl Iterator<Item = &str> {
         .split(separator)
 }
 
+/// Only reports from candidates that actually lack space can shorten a
+/// preparation delay. A busy sibling's heartbeat is irrelevant.
+pub(super) fn measured_candidates(reason: &str, ids: Vec<String>) -> Vec<String> {
+    let Some(nodes) = reason
+        .strip_prefix(CAPACITY_WAIT_REASON)
+        .and_then(|s| s.trim_start().strip_prefix(NO_CAPACITY))
+        .and_then(|s| s.strip_prefix(CAPACITY_DETAILS))
+    else {
+        return ids;
+    };
+    ids.into_iter()
+        .zip(candidates(nodes))
+        .filter_map(|(id, report)| measured_node(report).map(|_| id))
+        .collect()
+}
+
 pub(crate) fn disk_wait(reason: &str) -> Option<DiskWait> {
     disk_wait_detail(reason.strip_prefix(CAPACITY_WAIT_REASON)?.trim_start())
 }
@@ -190,11 +211,11 @@ pub(crate) fn disk_wait_detail(detail: &str) -> Option<DiskWait> {
     if let Some(nodes) = detail.strip_prefix(CAPACITY_DETAILS) {
         let mut checking = None;
         for node in candidates(nodes) {
-            if let Some((name, deficit)) = node.rsplit_once(" needs ")
-                && let Some(shortfall) = shortfall_gb(deficit)
-            {
+            if let Some(name) = measured_node(node) {
                 wait.node_name = Some(name.to_owned());
-                wait.shortfall_gb = Some(shortfall);
+                wait.shortfall_gb = node[name.len()..]
+                    .strip_prefix(" needs ")
+                    .and_then(shortfall_gb);
                 wait.checking = false;
                 return Some(wait);
             }

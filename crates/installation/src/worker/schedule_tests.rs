@@ -185,6 +185,37 @@ async fn disk_wait_keeps_a_measurement_through_candidate_checks_and_native_recov
 }
 
 #[test]
+fn disk_wait_preserves_an_unquantified_shortage_until_a_new_measurement() {
+    use super::super::disk_wait::{capacity_update, disk_wait};
+    use crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM;
+
+    let ids = vec![crate::config::id()];
+    let prefix = "No authorized node has a free execution slot and enough shared headroom.";
+    let mut previous = format!(
+        "{CAPACITY_WAIT_REASON} No authorized node can accept this execution right now. {NATIVE_PREPARATION_HEADROOM} Selected node: Titan."
+    );
+    for stage in [
+        "is awaiting a fresh capacity measurement after refusing preparation",
+        "is measuring disk capacity",
+    ] {
+        let detail = format!("{prefix}\nTitan {stage}. The existing environment is preserved.");
+        let (reason, _) = capacity_update(Some(&previous), &ids, &detail, ids.clone());
+        let wait = disk_wait(&reason).unwrap();
+        assert!(!wait.checking);
+        assert!(wait.shortfall_gb.is_none());
+        previous = reason;
+    }
+    let measured = format!(
+        "{prefix}\nTitan needs 2.15 GB more disk space (pool quota). The existing environment is preserved."
+    );
+    let (reason, _) = capacity_update(Some(&previous), &ids, &measured, ids.clone());
+    assert_eq!(
+        disk_wait(&reason).unwrap().shortfall_gb.as_deref(),
+        Some("2.15")
+    );
+}
+
+#[test]
 fn disk_wait_retains_the_same_nodes_shortfall_after_an_unquantified_507() {
     use super::super::disk_wait::{capacity_update, disk_wait};
     use crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM;
@@ -443,6 +474,17 @@ async fn disk_wait_rechecks_on_a_new_report_only_after_a_disk_refusal() {
             }))?;
             assert_eq!(eligible_run(db, &id)?, captured > refused);
         }
+
+        // The first measured seed can be rejected before any runner binds.
+        saved.node_id = None;
+        saved.native_preparation_refused_at = None;
+        saved.store_in(db, &id)?;
+        let busy = crate::config::id();
+        let report = "No authorized node has a free execution slot and enough shared headroom.\nOther has 0 free slots;\nTitan needs 2.15 GB more disk space (pool quota). The existing environment is preserved.";
+        report_capacity_wait_in(db, &id, report, vec![node.clone(), busy.clone()])?;
+        assert!(!eligible_run(db, &id)?);
+        report_capacity_wait_in(db, &id, report, vec![busy, node.clone()])?;
+        assert!(eligible_run(db, &id)?);
 
         let first = saved.capacity_retry_at;
         for delay in [super::super::execution::CONTROLLER_CAPACITY_RETRY_MS, super::super::execution::MEASUREMENT_RETRY_MS] {
