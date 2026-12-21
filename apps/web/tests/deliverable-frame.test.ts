@@ -35,13 +35,16 @@ describe('deliverable frame', () => {
       frame,
       announce,
     } = fixture()
-    feedDeliverableFrame(frame, '<h1>Page</h1>', { host })
+    const onReady = vi.fn()
+    feedDeliverableFrame(frame, '<h1>Page</h1>', { host, onReady })
+    expect(onReady).not.toHaveBeenCalled()
     expect(sent).toEqual([])
 
     announce(target)
     expect(sent).toEqual([{ message: { type: 'cairn:deliverable-render', html: '<h1>Page</h1>' }, origin: '*' }])
     announce(target)
     expect(sent).toHaveLength(2)
+    expect(onReady).toHaveBeenCalledOnce()
   })
 
   it('ignores other windows, non-opaque origins and unrelated messages', () => {

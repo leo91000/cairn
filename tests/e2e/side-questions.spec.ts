@@ -382,6 +382,7 @@ test('links reused native item IDs to the selected reply', async ({ page, worksp
 })
 
 test('retained questions without a reply stay accessible after reopening', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1280, height: 520 })
   const chat = await workspace.api('/api/chats', 'POST', {})
   const messageId = randomUUID()
   const text = 'Review. fixture:chat-hang'
@@ -405,16 +406,17 @@ test('retained questions without a reply stay accessible after reopening', async
   await page.keyboard.press('Escape')
   await expect(panel).toBeHidden()
   await expect(trigger).toBeFocused()
+  await expect(trigger).toBeInViewport({ ratio: 0.99 })
   await page.reload()
   await (await openOverview(page)).click()
   await expect(panel.getByText('General question', { exact: true })).toBeVisible()
   await panel.getByRole('button', { name: 'Close dialog' }).click()
-  await page.getByRole('button', { name: 'Chat details', exact: true }).click()
-  await page.getByRole('menuitem', { name: 'Open activity fullscreen', exact: true }).click()
+  await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+  await page.getByRole('button', { name: 'Open activity fullscreen', exact: true }).click()
   const fullscreen = page.getByRole('dialog', { name: 'Fullscreen activity' })
   await expect(fullscreen.getByRole('status').and(page.getByTestId('side-question-status'))).toHaveCount(1)
   await fullscreen.getByRole('button', { name: 'Conversation panel' }).click()
-  await page.getByTestId('side-question-button').click()
+  await page.getByRole('dialog', { name: 'Conversation panel', exact: true }).getByTestId('side-question-button').click()
   await expect(panel.getByText('General question', { exact: true })).toBeVisible()
   await panel.getByRole('button', { name: 'Close dialog' }).click()
   await fullscreen.getByRole('button', { name: 'Exit fullscreen', exact: true }).click()
