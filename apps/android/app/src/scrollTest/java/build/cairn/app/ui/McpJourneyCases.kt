@@ -2802,7 +2802,14 @@ abstract class McpJourneyCases {
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput("GITHUB_TOKEN=x npx github-mcp")
             waitForText("Valeur de GITHUB_TOKEN")
-            click("Ajouter une variable")
+
+            // The keyboard can resize the sheet after the first scroll. Only repeat the scroll.
+            val addVariable = compose.onNodeWithText("Ajouter une variable")
+            compose.waitUntil("Ajouter une variable is displayed", 15000) {
+                addVariable.performScrollTo().isDisplayed()
+            }
+            addVariable.assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+
             waitForText("Nom de la variable 2")
             compose
                 .onNodeWithText("Nom de la variable 2")
