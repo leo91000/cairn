@@ -125,7 +125,15 @@ impl super::super::cleanup::Work for CloseWork {
     }
 }
 
-async fn record_pending(state: &Path, id: &str, message: &str) -> Result<()> {
+fn interrupted_exit(result: &Value) -> bool {
+    result["StatusCode"] == crate::runner::CONTROLLER_INTERRUPTED
+        && result["PhysicalFinalized"] != true
+        && result["FinalizationFailed"] != true
+        && result["NativeCleanup"].is_null()
+        && result["NativeStartupRefusal"].is_null()
+}
+
+fn pending_result(id: &str, message: &str, reason: Option<crate::runner::TerminalReason>) -> Value {
     let diagnostic: String = message
         .chars()
         .filter(|c| !c.is_control())
@@ -134,11 +142,15 @@ async fn record_pending(state: &Path, id: &str, message: &str) -> Result<()> {
     let mut result = json!({
         "NativeCleanup": { "attemptId": id, "workloadFenced": true, "message": diagnostic },
     });
-    if let Some(reason @ crate::runner::TerminalReason::UnstoppedProcess(_)) =
-        Controller::read_terminal_reason(&state.join(format!("{id}.terminal"))).await
-    {
+    if let Some(reason @ crate::runner::TerminalReason::UnstoppedProcess(_)) = reason {
         result["TerminalReason"] = json!(reason);
     }
+    result
+}
+
+async fn record_pending(state: &Path, id: &str, message: &str) -> Result<()> {
+    let reason = Controller::read_terminal_reason(&state.join(format!("{id}.terminal"))).await;
+    let result = pending_result(id, message, reason);
     let path = state.join(format!("{id}.exit"));
     let bytes = serde_json::to_vec(&result).unwrap();
     tokio::time::timeout(Duration::from_secs(2), atomic_write(&path, &bytes))
@@ -184,6 +196,20 @@ impl Controller {
         let Ok(result) = serde_json::from_slice::<Value>(&bytes) else {
             return json!({});
         };
+        // DELETE can be the manager's only observation of a settled turn.
+        // Preserve the saved result unless recovery now has a fenced failure.
+        if result == crate::runner::CONTROLLER_INTERRUPTED || interrupted_exit(&result) {
+            let code = if result.is_number() {
+                json!({ "StatusCode": result })
+            } else {
+                result.clone()
+            };
+            if let Ok(Some(observed)) = self.recovery.wait_result(&self.state, id, code).await
+                && crate::runner::native_cleanup_failure(&observed, id).is_some()
+            {
+                return observed;
+            }
+        }
         if let Some(cleanup) = crate::runner::native_cleanup_failure(&result, id)
             && self.cleanup_receipt_superseded(id, None).await
         {
@@ -203,12 +229,23 @@ impl Controller {
     }
 
     pub(super) async fn reconcile_wait_result(&self, id: &str, mut result: Value) -> Value {
-        if crate::runner::native_cleanup_failure(&result, id).is_some() {
+        let interrupted = interrupted_exit(&result);
+        if interrupted || crate::runner::native_cleanup_failure(&result, id).is_some() {
             let retired = tokio::time::timeout(WAIT_RETIREMENT_PROBE, async {
                 self.cleanup_flushed(id).await && self.cleanup_reusable(id, Some(id)).await
             })
             .await
             .unwrap_or(false);
+            // A post-exit timeout leaves 75 on disk. A follow-up retirement
+            // query can still prove closure from the durable flush and owner
+            // receipts, even across a second restart. Ordinary waits keep 75.
+            if interrupted {
+                if !retired {
+                    return result;
+                }
+                let reason = serde_json::from_value(result["TerminalReason"].clone()).ok();
+                result = pending_result(id, "Native disk cleanup completed.", reason);
+            }
             let cleanup = result["NativeCleanup"].as_object_mut().unwrap();
             cleanup.remove("retired");
             if retired {
@@ -251,6 +288,8 @@ impl Controller {
     }
 
     async fn cleanup_reusable(&self, id: &str, attempt: Option<&str>) -> bool {
+        // Several interrupted attempts can share a startup worker. Its
+        // quarantine owner can differ from this attempt without being newer.
         let Ok(Some(owner)) = read_attempt_evidence(&self.file(id, "run"), 36, false).await else {
             return false;
         };
@@ -260,6 +299,7 @@ impl Controller {
         // The completion file is written before final suspension accounting
         // and quarantine retirement. Require both durable markers to be gone.
         uuid(run).is_ok()
+            && self.recovery.retired(&self.state, id).await
             && matches!(
                 tokio::fs::symlink_metadata(self.file(id, "active")).await,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -268,7 +308,131 @@ impl Controller {
     }
 }
 
+// A restarted controller has no in-memory Attempt. Index its startup inventory
+// before serving waits, including the interval before the worker gets a ticket.
+#[derive(Default)]
+pub(super) struct RecoveryTicket {
+    registered: std::sync::OnceLock<(super::super::cleanup::Ticket, tokio::time::Instant)>,
+    fenced: std::sync::atomic::AtomicBool,
+}
+
+impl RecoveryTicket {
+    pub fn register(&self, ticket: super::super::cleanup::Ticket) {
+        self.registered
+            .get_or_init(|| (ticket, tokio::time::Instant::now()));
+    }
+
+    pub fn confirm_fence(&self) {
+        self.fenced
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct RecoveryTickets {
+    attempts: Arc<HashMap<String, Arc<RecoveryTicket>>>,
+}
+
+impl RecoveryTickets {
+    pub fn new(pending: &HashMap<String, String>, interrupted: Vec<(String, String)>) -> Self {
+        let mut tickets: HashMap<String, Arc<RecoveryTicket>> = pending
+            .values()
+            .map(|attempt| (attempt.clone(), Arc::default()))
+            .collect();
+
+        // One worker retires every interrupted attempt for the same run.
+        for (attempt, run) in interrupted {
+            let ticket = tickets[&pending[&run]].clone();
+            tickets.insert(attempt, ticket);
+        }
+        Self {
+            attempts: Arc::new(tickets),
+        }
+    }
+
+    pub fn worker(&self, attempt: &str) -> Arc<RecoveryTicket> {
+        self.attempts[attempt].clone()
+    }
+
+    async fn lookup(&self, state: &Path, id: &str) -> std::io::Result<Option<&RecoveryTicket>> {
+        if self.attempts.is_empty() || self.attempts.contains_key(id) {
+            return Ok(self.attempts.get(id).map(Arc::as_ref));
+        }
+
+        // After another crash only the quarantine owner may still be in the
+        // startup inventory. A later recovery of the same run is unrelated.
+        let path = state.join(format!("{id}.recovery-owner"));
+        let Some(owner) = tokio::time::timeout(
+            WAIT_RETIREMENT_PROBE,
+            read_attempt_evidence(&path, 36, false),
+        )
+        .await
+        .map_err(std::io::Error::other)??
+        else {
+            return Ok(None);
+        };
+        let owner = std::str::from_utf8(&owner).map_err(std::io::Error::other)?;
+        if uuid(owner).is_err() {
+            return Err(std::io::Error::other("Invalid native recovery owner."));
+        }
+        Ok(self.attempts.get(owner).map(Arc::as_ref))
+    }
+
+    async fn retired(&self, state: &Path, id: &str) -> bool {
+        match self.lookup(state, id).await {
+            Ok(None) => true,
+            Ok(Some(recovery)) => recovery.registered.get().is_some_and(|(ticket, _)| {
+                matches!(ticket.current(), super::super::cleanup::Outcome::Complete)
+            }),
+            Err(_) => false,
+        }
+    }
+
+    pub async fn wait_result(
+        &self,
+        state: &Path,
+        id: &str,
+        result: Value,
+    ) -> std::io::Result<Option<Value>> {
+        // A crash between a final write and unlink must not hide that verdict.
+        if !interrupted_exit(&result) {
+            return Ok(Some(result));
+        }
+        let Some(recovery) = self.lookup(state, id).await? else {
+            return Ok(Some(result));
+        };
+        let Some((ticket, started)) = recovery.registered.get() else {
+            return Ok(None);
+        };
+        // A failure requires a pending observation *after* the deadline and fence.
+        let can_report = started.elapsed() >= super::super::cleanup::WAIT
+            && recovery.fenced.load(std::sync::atomic::Ordering::Acquire);
+        let super::super::cleanup::Outcome::Pending(message) = ticket.current() else {
+            return Ok(Some(result));
+        };
+
+        // Retirement can stall after the ordinary exit is committed, even
+        // while clearing quarantine. Preserve that exit on disk and report a
+        // bounded failure without taking the worker's completion lock.
+        if !can_report {
+            return Ok(None);
+        }
+        let reason = serde_json::from_value(result["TerminalReason"].clone()).ok();
+        Ok(Some(pending_result(id, &message, reason)))
+    }
+}
+
+pub(super) async fn record_recovery_owner(path: &Path, attempt: &str, owner: &str) -> Result<()> {
+    // The association must survive removal of this sibling's active marker.
+    // It only selects an existing wait ticket, never a workload to stop.
+    if attempt != owner {
+        atomic_write(&path.with_extension("recovery-owner"), owner.as_bytes()).await?;
+    }
+    Ok(())
+}
+
 pub(super) struct RecoveryWork {
+    pub recovery: Arc<RecoveryTicket>,
     pub state: PathBuf,
     pub run: String,
     pub attempt: String,
@@ -384,7 +548,14 @@ impl super::super::cleanup::Work for RecoveryWork {
         }
         // The independent observer publishes a failure only once this recovery
         // exceeds its observation budget and the workload fence is confirmed.
+        self.recovery.confirm_fence();
         self.progress.lock().await.attempts = self.fenced.clone();
+
+        // Leave the fence observable if an owner write stalls before any
+        // exit exists. No active marker is removed until every write settles.
+        for (attempt, path) in self.fenced.as_ref().unwrap() {
+            record_recovery_owner(path, attempt, &self.attempt).await?;
+        }
         directory::recover_completed(&self.state, &self.run, &self.attempt).await?;
         super::super::suspension::recover(&self.state, &self.attempt).await?;
         match tokio::fs::remove_file(self.state.join("native-preparations").join(&self.attempt))
@@ -482,6 +653,7 @@ mod tests {
         std::fs::write(&marker, b"run").unwrap();
         let progress = Arc::new(Mutex::new(RecoveryProgress::default()));
         let mut work = RecoveryWork {
+            recovery: Arc::default(),
             state: root.path().into(),
             run: crate::config::id(),
             attempt: attempt.clone(),
@@ -504,6 +676,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let attempt = crate::config::id();
         let mut work = RecoveryWork {
+            recovery: Arc::default(),
             state: root.path().into(),
             run: crate::config::id(),
             attempt: attempt.clone(),
@@ -677,6 +850,11 @@ mod tests {
 
         let later_attempt = crate::config::id();
         super::super::super::cleanup::quarantine(&controller.state, &run, &later_attempt).unwrap();
+        let mut controller = controller;
+        controller.recovery = RecoveryTickets::new(
+            &HashMap::from([(run.clone(), later_attempt.clone())]),
+            Vec::new(),
+        );
         let historical_result =
             axum::body::to_bytes(controller.wait(&attempt, true).into_body(), 4096)
                 .await
@@ -687,6 +865,58 @@ mod tests {
         );
         // Stop still fences the whole conversation.
         assert_eq!(controller.stopped_result(&attempt).await, value);
+    }
+
+    #[test]
+    fn stalled_sibling_owner_write_leaves_fence_observable_before_exit() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_root, controller) = super::super::tests::fixture().await;
+            let owner = crate::config::id();
+            let sibling = crate::config::id();
+            let marker = controller.file(&sibling, "active");
+            let run = crate::config::id();
+            std::fs::write(&marker, &run).unwrap();
+            let progress = Arc::new(Mutex::new(RecoveryProgress::default()));
+            let mut work = RecoveryWork {
+                recovery: Arc::default(),
+                state: controller.state.clone(),
+                run,
+                attempt: owner.clone(),
+                fenced: Some(vec![(sibling.clone(), marker.clone())]),
+                progress: progress.clone(),
+            };
+
+            // Hold the only blocking thread at the first metadata operation.
+            let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = blocked.blocking_recv();
+            });
+            let mut recovery = std::pin::pin!(work.run());
+            assert!(futures_util::poll!(&mut recovery).is_pending());
+            let current = progress.try_lock().expect("observer must see the fence");
+            assert!(!controller.file(&sibling, "exit").exists());
+            assert!(!marker.with_extension("recovery-owner").exists());
+
+            // Keep the worker suspended while the deadline observer publishes.
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            record_recovery_pending(
+                &controller.state,
+                &owner,
+                current.attempts.as_ref().unwrap(),
+                "stalled",
+            )
+            .await
+            .unwrap();
+            let result = controller.stopped_result(&sibling).await;
+            assert!(crate::runner::native_cleanup_failure(&result, &sibling).is_some());
+            assert!(marker.exists());
+        });
     }
 
     #[test]
