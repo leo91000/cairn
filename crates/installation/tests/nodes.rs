@@ -3244,6 +3244,322 @@ async fn node_alerts_reach_the_conversation_and_clients_without_repeating() {
     );
 }
 
+fn old_volume(run: &str, node: &str) -> Value {
+    json!({
+        "id": format!("{run}:{node}"),
+        "runId": run,
+        "nodeId": node,
+        "materialized": true,
+        "diskMiB": 1024,
+    })
+}
+
+#[tokio::test]
+async fn stale_disk_sweep_waits_for_online_node_and_protects_active_and_uncertain_owners() {
+    let owner = Owner::new().await;
+    let (node, other, moved, active, unknown, current, pending) =
+        (id(), id(), id(), id(), id(), id(), id());
+    let mut record = schedulable_node(&node, &limits(4, 8192, 65536));
+    record["lastSeen"] = 0.into();
+    owner.put_node_fixture(record.clone()).await;
+    for run in [&moved, &active, &unknown, &current, &pending] {
+        let mut execution = run_record(run, RunStatus::Succeeded);
+        if run == &current {
+            execution["nodeId"] = node.clone().into();
+        }
+        owner.add_run_fixture(&execution).await;
+        if run != &unknown {
+            owner.set_checkpoint(run, json!({ "nodeId": other })).await;
+        }
+        let mut volume = old_volume(run, &node);
+        if run != &moved {
+            // Every protected disk ranks ahead of the only valid candidate.
+            volume["diskMiB"] = 2048.into();
+        }
+        owner.put("node-volumes", volume).await;
+    }
+    owner
+        .put(
+            "node-attempts",
+            json!({
+                "id": id(), "runId": active, "nodeId": node,
+                "released": false, "leaseExpiresAt": 1,
+            }),
+        )
+        .await;
+    owner
+        .put("environment-expirations", json!({ "id": pending }))
+        .await;
+    let s = &owner.service;
+    s.store
+        .transaction(|db| {
+            db.save_conversation_retention(&cairn_contracts::ConversationRetention {
+                inactivity_days: 0,
+                native_start_reserve: Some(0),
+            })
+        })
+        .await
+        .unwrap();
+    s.cleanup_conversations().await.unwrap();
+    assert!(
+        s.store
+            .list("environment-retirements")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    record["lastSeen"] = now().into();
+    owner.put_node_fixture(record).await;
+    s.cleanup_conversations().await.unwrap();
+    s.cleanup_conversations().await.unwrap();
+    let queued = s.store.list("environment-retirements").await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0]["runId"], moved);
+    assert_eq!(queued[0]["nodes"], json!([node]));
+    assert_eq!(queued[0]["background"], true);
+    assert_eq!(s.store.list("node-volumes").await.unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn stale_disk_backoff_does_not_starve_another_detached_disk() {
+    let locked = id();
+    let refused = format!("/disks/{locked}/delete");
+    let runner = Router::new().fallback(move |uri: axum::http::Uri, Json(body): Json<Value>| {
+        let deleted = uri.path() != refused;
+        async move { Json(json!({ "deleted": deleted, "retirementId": body["retirementId"] })) }
+    });
+    let (url, _runner) = common::serve_locally(runner).await;
+    let owner = Owner::with_runner(common::HOST.into(), url).await;
+    owner
+        .put_node_fixture(json!({ "id": LOCAL_NODE_ID, "local": true }))
+        .await;
+    // Explicitly requested offline disks must not hold up the local node.
+    let remote = id();
+    owner
+        .put_node_fixture(json!({
+            "id": remote, "lastSeen": 1, "capabilities": { "backend": "native" },
+        }))
+        .await;
+    owner.put("node-volumes", old_volume(&id(), &remote)).await;
+    let operation = id();
+    let (status, batch) = owner
+        .send(
+            "POST",
+            &format!("/api/nodes/{remote}/stale-disks/delete"),
+            json!({ "operationId": operation, "confirm": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(batch["pending"], 1);
+
+    let mut large = old_volume(&locked, LOCAL_NODE_ID);
+    large["diskMiB"] = 2048.into();
+    owner.put("node-volumes", large).await;
+    owner
+        .put("node-volumes", old_volume(&id(), LOCAL_NODE_ID))
+        .await;
+
+    let s = &owner.service;
+    s.cleanup_conversations().await.unwrap();
+    s.retire_environments().await.unwrap();
+    let (_, progress) = owner
+        .get(&format!("/api/nodes/{remote}/stale-disks/{operation}"))
+        .await;
+    assert_eq!(progress["pending"], 0);
+    assert_eq!(progress["retrying"], 1);
+    assert_eq!(s.store.list("node-volumes").await.unwrap().len(), 3);
+    s.cleanup_conversations().await.unwrap();
+    s.retire_environments().await.unwrap();
+    let retained = s.store.list("node-volumes").await.unwrap();
+    assert_eq!(retained.len(), 2);
+    assert!(retained.iter().any(|v| v["runId"] == locked));
+    let pending = s.store.list("environment-retirements").await.unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().any(|entry| {
+        entry["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("reconnects"))
+    }));
+}
+
+#[tokio::test]
+async fn stale_disks_on_revoked_nodes_only_release_references() {
+    let owner = Owner::new().await;
+    let node = id();
+    owner
+        .put_node_fixture(json!({ "id": node, "revoked": true }))
+        .await;
+    owner.put("node-volumes", old_volume(&id(), &node)).await;
+    owner.service.cleanup_conversations().await.unwrap();
+    owner.service.retire_environments().await.unwrap();
+    assert!(
+        owner
+            .service
+            .store
+            .list("node-volumes")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    owner.put("node-volumes", old_volume(&id(), &node)).await;
+    let (status, released) = owner
+        .send(
+            "POST",
+            &format!("/api/nodes/{node}/stale-disks/delete"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(released, json!({ "freedMiB": 0, "failed": 1 }));
+    assert!(
+        owner
+            .service
+            .store
+            .list("node-volumes")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn stale_disk_reclamation_unblocks_placement_only_after_receipt_and_fresh_capacity() {
+    let ack = Arc::new(AtomicBool::new(false));
+    let accept = ack.clone();
+    let runner = Router::new().fallback(move |request: Request<Body>| {
+        let accept = accept.clone();
+        async move {
+            if request.uri().path() == "/health" {
+                return Json(json!({ "runtimeId": "development" }));
+            }
+            let bytes = to_bytes(request.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            Json(json!({
+                "deleted": accept.load(Ordering::SeqCst),
+                "retirementId": body["retirementId"],
+            }))
+        }
+    });
+    let (url, _runner) = common::serve_locally(runner).await;
+    let owner = Owner::with_runner(common::HOST.into(), url).await;
+    let mut node = schedulable_node(LOCAL_NODE_ID, &limits(4, 8192, 65536));
+    node["local"] = true.into();
+    node["usage"] = json!({ "diskMiB": 65536, "memoryMiB": 0 });
+    owner.put_node_fixture(node.clone()).await;
+    let (old, run, agent) = (id(), id(), id());
+    owner
+        .put("node-volumes", old_volume(&old, LOCAL_NODE_ID))
+        .await;
+    owner.grant_nodes(&agent, json!([LOCAL_NODE_ID])).await;
+    let mut queued = run_record(&run, RunStatus::Queued);
+    queued["snapshot"] = agent_run(&run, &agent)["snapshot"].clone();
+    owner.add_run_fixture(&queued).await;
+    let s = &owner.service;
+    let waiting = placement::check(s, &queued).await.unwrap_err();
+    assert!(waiting.message.contains("pool quota"), "{waiting}");
+    let mut receipt = s
+        .store
+        .list("environment-retirements")
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(receipt["runId"], old);
+    s.retire_environments().await.unwrap();
+    assert_eq!(s.store.list("node-volumes").await.unwrap().len(), 1);
+    assert!(placement::check(s, &queued).await.is_err());
+    let retry = s.store.list("environment-retirements").await.unwrap();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0]["id"], receipt["id"]);
+    assert!(retry[0]["retryAfter"].is_number());
+
+    ack.store(true, Ordering::SeqCst);
+    receipt["retryAfter"] = 0.into();
+    owner.put("environment-retirements", receipt).await;
+    s.retire_environments().await.unwrap();
+    assert!(s.store.list("node-volumes").await.unwrap().is_empty());
+    assert!(placement::check(s, &queued).await.is_err());
+    node["usage"]["diskMiB"] = 64512.into();
+    owner.put_node_fixture(node).await;
+    placement::check(s, &queued).await.unwrap();
+    // No push heartbeat refreshes an idle bundled runner.
+    let another = id();
+    node = s.store.node_boundary(LOCAL_NODE_ID).await.unwrap().unwrap();
+    node["lastSeen"] = 0.into();
+    owner.put_node_fixture(node).await;
+    owner
+        .put("node-volumes", old_volume(&another, LOCAL_NODE_ID))
+        .await;
+    s.cleanup_conversations().await.unwrap();
+    s.retire_environments().await.unwrap();
+    assert!(s.store.list("node-volumes").await.unwrap().is_empty());
+
+    let audit: String = s
+        .store
+        .read(|db| {
+            Ok(db.0.query_row(
+                "SELECT detail FROM audit WHERE action='node.stale-disk.reclaimed'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&audit).unwrap()["diskMiB"],
+        1024
+    );
+}
+
+#[tokio::test]
+async fn stale_disk_batch_survives_the_call_deadline_and_audits_late_receipts() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let blocked = gate.clone();
+    let runner = Router::new().fallback(move |Json(body): Json<Value>| {
+        let blocked = blocked.clone();
+        async move {
+            let _permit = blocked.acquire().await.unwrap();
+            Json(json!({ "deleted": true, "retirementId": body["retirementId"] }))
+        }
+    });
+    let (url, _runner) = common::serve_locally(runner).await;
+    let owner = Owner::with_runner(common::HOST.into(), url).await;
+    owner
+        .put_node_fixture(json!({ "id": LOCAL_NODE_ID, "local": true }))
+        .await;
+    for _ in 0..2 {
+        owner
+            .put("node-volumes", old_volume(&id(), LOCAL_NODE_ID))
+            .await;
+    }
+    let (status, result) = owner
+        .send(
+            "POST",
+            &format!("/api/nodes/{LOCAL_NODE_ID}/stale-disks/delete"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result, json!({ "freedMiB": 0, "failed": 2 }));
+    let s = &owner.service;
+    assert_eq!(
+        s.store.list("environment-retirements").await.unwrap().len(),
+        2
+    );
+
+    gate.add_permits(1);
+    s.retire_environments().await.unwrap();
+    assert!(s.store.list("node-volumes").await.unwrap().is_empty());
+    let released: i64 = s.store.read(|db| {
+        Ok(db.0.query_row(
+            "SELECT SUM(json_extract(detail, '$.diskMiB')) FROM audit WHERE action='node.stale-disk.reclaimed'",
+            [], |row| row.get(0),
+        )?)
+    }).await.unwrap();
+    assert_eq!(released, 2048);
+}
+
 #[tokio::test]
 async fn stale_node_disks_are_reported_and_freed_on_request() {
     let calls = Arc::new(Mutex::new(Vec::<String>::new()));

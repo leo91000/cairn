@@ -1,10 +1,16 @@
 package build.cairn.app.data
 
+import build.cairn.contracts.DeleteStaleDisksInput
+import build.cairn.contracts.StaleDiskCleanup
+import build.cairn.contracts.contractJson
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
 typealias NodeAgent = build.cairn.contracts.NodeAgent
@@ -89,8 +95,31 @@ fun exclusiveReservationState(state: String): String =
         else -> state
     }
 
-/** Disk kept on a node that no conversation needs there any more. */
-@Serializable data class StaleDiskCleanup(val freedMiB: Long = 0, val failed: Int = 0)
+/** Older installations have already deleted the disks when they return the summary. */
+@Serializable internal data class LegacyCleanup(val freedMiB: Long, val failed: Long)
+
+internal fun decodeDiskCleanup(
+    response: String,
+    onLegacy: (LegacyCleanup) -> Unit,
+): StaleDiskCleanup? {
+    val body = wireJson.parseToJsonElement(response).jsonObject
+    if ("operationId" in body) return wireJson.decodeFromJsonElement<StaleDiskCleanup>(body)
+    onLegacy(wireJson.decodeFromJsonElement<LegacyCleanup>(body))
+    return null
+}
+
+internal suspend fun CairnApi.startDiskCleanup(
+    input: DeleteStaleDisksInput,
+    onLegacy: (LegacyCleanup) -> Unit,
+): StaleDiskCleanup? {
+    val response =
+        request(
+            "POST",
+            "/nodes/${segment(input.nodeId)}/stale-disks/delete",
+            contractJson.encodeToJsonElement(input),
+        )
+    return decodeDiskCleanup(response, onLegacy)
+}
 
 @Serializable
 data class NodeAlert(

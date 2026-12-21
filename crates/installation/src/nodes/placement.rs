@@ -1885,6 +1885,22 @@ impl Snapshot {
                 continue;
             }
             if prefix_end.is_some() {
+                if ready.is_none() {
+                    for other in &self.nodes {
+                        let destination = text(other, "id");
+                        if destination != id
+                            && request.available(other, configured)
+                            && !self.retiring.iter().any(|retiring| retiring == destination)
+                            && fleet.free_slots(other) > 0
+                            && crate::environment_expiration::awaiting_detached_capacity(
+                                db,
+                                destination,
+                            )?
+                        {
+                            return Ok(Some(Pressure::Waiting(text(other, "name").to_owned())));
+                        }
+                    }
+                }
                 return Ok(Some(Pressure::Reclaim {
                     node: id.to_owned(),
                     name: text(node, "name").to_owned(),
@@ -1944,6 +1960,22 @@ fn check_in(
                     .is_ok()
         }) && !crate::environment_expiration::admission_blocked(db, text(run, "chatId"))?
         {
+            // Register old disks before considering early expiration. When a
+            // fallback fits, only the preferred destination can justify it.
+            let preferred = snapshot.preferred_destination(&request, configured);
+            let destinations = snapshot.nodes.iter().filter(|node| {
+                let needs_space = match &selection {
+                    Err(_) => true,
+                    Ok(ready) => {
+                        ready.node["id"] != node["id"]
+                            && preferred.is_some_and(|target| target["id"] == node["id"])
+                    }
+                };
+                needs_space
+                    && (configured || node["id"] != LOCAL_NODE_ID)
+                    && request.available(node, configured)
+            });
+            super::queue_stale_disks(db, destinations, &snapshot.volumes, &snapshot.attempts)?;
             snapshot
                 .pressure(db, &request, configured, selection.as_ref().ok(), excluded)?
                 .or_else(|| {
@@ -3315,6 +3347,23 @@ mod tests {
             let error = ready.unwrap_err();
             assert!(error.message.contains("pool quota including active allocations"), "{error}");
             assert_eq!(pressure, Some(Pressure::InspectPreparation));
+
+            // The same native pool shortfall must drain detached disks before
+            // it can claim a still-recoverable idle conversation.
+            db.0.execute_batch("SAVEPOINT old_disk")?;
+            let old = id();
+            db.put("node-volumes", &json!({
+                "id": format!("{old}:{node}"), "runId": old, "nodeId": node,
+                "materialized": true, "diskMiB": 32 * 1024,
+            }))?;
+            let (_, pressure) = check_in(db, &incoming, false, &HashSet::new(), PreparationProof::PrepareLocally)?;
+            assert_eq!(pressure, Some(Pressure::Waiting(node.clone())));
+            assert_eq!(
+                crate::environment_expiration::retiring_nodes(db, &old)?,
+                std::slice::from_ref(&node),
+            );
+            assert!(crate::environment_expiration::retiring_nodes(db, &victim)?.is_empty());
+            db.0.execute_batch("ROLLBACK TO old_disk; RELEASE old_disk")?;
             Ok((node, victim, incoming))
         }).await.unwrap();
 
@@ -3752,6 +3801,76 @@ mod tests {
                 let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
                 let ready = snapshot.select(db, &request, true)?;
                 assert_eq!(ready.node["id"], fallback);
+                // Neither node fits. Give the preferred node's detached disk
+                // time to drain before expiring an idle workspace elsewhere.
+                db.0.execute_batch("SAVEPOINT detached_fallback")?;
+                let backup = snapshot.nodes[1].clone();
+                snapshot.nodes[1] = node(&fallback, 1024, json!({}));
+                snapshot.priorities.reverse();
+                assert!(snapshot.select(db, &request, true).is_err());
+                let old = id();
+                db.put("node-volumes", &json!({
+                    "id": format!("{old}:{fallback}"), "runId": old, "nodeId": fallback,
+                    "materialized": true, "diskMiB": 64 * 1024,
+                }))?;
+                let retirement = crate::environment_expiration::queue_stale_disk(db, &old, &fallback)?.unwrap();
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(fallback.clone())),
+                );
+                let refused = json!({
+                    "nativePreparationRefusedNode": fallback,
+                    "nativePreparationRefusedAt": stamp + 1,
+                });
+                // A refused start loses its prior 40 GiB grant. Measure the
+                // replacement seed and make even its 4 GiB start too large.
+                let mut retry = Request::new(&run, &snapshot.access, &refused);
+                retry.preparation = PreparationProof::Measured(
+                    super::super::workspace::empty_preparation_bound(),
+                );
+                let original_limit = snapshot.nodes[0]["limits"]["diskMiB"].clone();
+                // 88 GiB is already used, leaving a 2 GiB shortfall.
+                snapshot.nodes[0]["limits"]["diskMiB"] = (90 * 1024).into();
+                assert!(snapshot.select(db, &retry, true).is_err());
+                assert!(retry.waits_for_fresh_sample(&snapshot.nodes[1]));
+                assert_eq!(
+                    snapshot.pressure(db, &retry, true, None, &HashSet::new())?,
+                    Some(Pressure::Waiting(fallback.clone())),
+                );
+                let mut deferred = db.get("environment-retirements", &retirement)?.unwrap();
+                deferred["error"] = "offline".into();
+                deferred["retryAfter"] = (now() + 60_000).into();
+                db.put("environment-retirements", &deferred)?;
+                assert!(matches!(
+                    snapshot.pressure(db, &retry, true, None, &HashSet::new())?,
+                    Some(Pressure::Reclaim { .. }),
+                ));
+                snapshot.nodes[0]["limits"]["diskMiB"] = original_limit;
+                assert!(matches!(
+                    snapshot.pressure(db, &request, true, None, &HashSet::new())?,
+                    Some(Pressure::Reclaim { .. }),
+                ));
+                // A VM deletion has no pool stamp. Its stale heartbeat
+                // cannot justify a destructive native fallback.
+                deferred["error"] = Value::Null;
+                deferred["retryAfter"] = Value::Null;
+                db.put("environment-retirements", &deferred)?;
+                assert!(crate::environment_expiration::awaiting_detached_capacity(db, &fallback)?);
+                let mut vm = backup.clone();
+                vm["capabilities"]["backend"] = "firecracker".into();
+                db.put_node_fixture(&vm)?;
+                crate::environment_expiration::finish_disk_deletion(db, &old, &fallback, Some(&retirement), None)?;
+                db.remove("environment-retirements", &retirement)?;
+                assert!(crate::environment_expiration::awaiting_detached_capacity(db, &fallback)?);
+                vm["lastSeen"] = (now() + 1).into();
+                db.put_node_fixture(&vm)?;
+                assert!(crate::environment_expiration::awaiting_detached_capacity(db, &fallback)?);
+                db.set(&format!("vm-disk-release:{fallback}"), &json!(stamp), Some(now() - 1))?;
+                assert!(!crate::environment_expiration::awaiting_detached_capacity(db, &fallback)?);
+                snapshot.priorities.reverse();
+                snapshot.nodes[1] = backup;
+                db.0.execute_batch("ROLLBACK TO detached_fallback; RELEASE detached_fallback")?;
+
                 db.0.execute_batch("SAVEPOINT prioritized_measurement")?;
                 let original_capacity = snapshot.nodes[0]["diskCapacity"].clone();
                 let mut partial = measured.clone();

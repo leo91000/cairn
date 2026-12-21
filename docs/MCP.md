@@ -695,6 +695,21 @@ the environment, with no disk reuse, transfer or conversion. History, attachment
 and artifacts remain. An explicit owner may adopt the conversation into their
 native grant; installation agents retain their bounded parent grant.
 
+On public MCP and `cairn_installation`, inspect `staleDisks` in `list_nodes`.
+Use `delete_stale_disks` with `nodeId`, `confirm: true` and a fresh UUID as
+`operationId` to permanently remove detached disks on that node. Omitting
+the ID asks the server to allocate it. Supplying it allows a caller to recover
+even if the first response is lost. For seven days, submitting the same ID
+on the same node returns the original batch without adding new disks.
+
+Poll `get_stale_disk_cleanup` with `nodeId` and `operationId` while `pending`
+is positive. Both operations require public `manage` scope or a live installation
+grant. Each of the `total` disks is either confirmed (`freed`), refused or
+unconfirmed (`failed`), waiting for a background retry (`retrying`) or still
+in progress (`pending`). `freedMiB` sums confirmed inventory allocations.
+The node measures physical space separately. The worker continues independently
+of the client and retries even after the status lookup expires.
+
 `move_to_node` on HTTP, public MCP, `cairn_installation` and the agent workspace
 uses the same expiration and requires `discardWorkingFiles: true` while files
 remain. The workspace contract omits `runId`. A refusal includes the warning and
