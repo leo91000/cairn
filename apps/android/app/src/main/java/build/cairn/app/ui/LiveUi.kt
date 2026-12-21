@@ -695,7 +695,7 @@ private fun MessageCaption(
             Icon(
                 CairnIcons.Clock,
                 null,
-                Modifier.size(16.dp).graphicsLayer { rotationZ = rotation?.value ?: 0f },
+                Modifier.size(15.dp).graphicsLayer { rotationZ = rotation?.value ?: 0f },
                 tint = MaterialTheme.colorScheme.primary,
             )
             Text(
@@ -717,7 +717,7 @@ private fun MessageCaption(
             Icon(
                 CairnIcons.CheckCheck,
                 "Message remis",
-                Modifier.size(16.dp).graphicsLayer { alpha = progress },
+                Modifier.size(15.dp).graphicsLayer { alpha = progress },
                 tint = MaterialTheme.colorScheme.primary,
             )
     }
