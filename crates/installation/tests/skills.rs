@@ -965,6 +965,151 @@ async fn archives_round_trip_and_imports_let_the_user_choose_a_folder() {
 }
 
 #[tokio::test]
+async fn scoped_snapshots_leave_unrelated_skill_roots_alone() {
+    let api = Api::new().await;
+    let service = &api.service;
+    let selected = api._root.path().join("selected");
+    let other = api._root.path().join("other");
+    std::fs::create_dir(&selected).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let first = service
+        .project_fixture(json!({ "name": "Selected", "path": selected }), None)
+        .await
+        .unwrap();
+    let second = service
+        .project_fixture(json!({ "name": "Other", "path": other }), None)
+        .await
+        .unwrap();
+    let mut task = json!({
+        "id": cairn_installation::config::id(),
+        "name": "Review",
+        "agentId": MAIN_AGENT_ID,
+        "projectId": first["id"],
+        "prompt": "Review",
+    });
+
+    let run = service.snapshot(task.clone()).await.unwrap();
+    assert_eq!(run["snapshot"]["projects"], json!([first]));
+    assert_eq!(
+        run["snapshot"]["availableProjects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(selected.join(".agents/skills").is_dir());
+    assert!(!other.join(".agents").exists());
+
+    // A broken root only prevents snapshots that need to list that project.
+    std::fs::write(other.join(".agents"), "not a directory").unwrap();
+    service.snapshot(task.clone()).await.unwrap();
+    for selection in [second["id"].clone(), Value::Null] {
+        task["projectId"] = selection;
+        let error = service.snapshot(task.clone()).await.unwrap_err();
+        assert!(error.message.contains("real directories"));
+    }
+}
+
+#[tokio::test]
+async fn snapshots_apply_project_and_skill_grants_before_freezing_in_order() {
+    use common::AgentFixture;
+
+    let api = Api::new().await;
+    let service = &api.service;
+    let project = api._root.path().join("project");
+    let other = api._root.path().join("other");
+    for (root, names) in [
+        (&service.config.home, &["review", "private"][..]),
+        (&project, &["test", "review", "private"][..]),
+        (&other, &["other"][..]),
+    ] {
+        for name in names {
+            let directory = root.join(".agents/skills").join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("SKILL.md"), SKILL.replace("review", name)).unwrap();
+        }
+    }
+    let local = service
+        .project_fixture(json!({ "name": "Local", "path": project }), None)
+        .await
+        .unwrap();
+    let remote = service
+        .project_fixture(json!({ "name": "Other", "path": other }), None)
+        .await
+        .unwrap();
+    let id = text(&local, "id");
+    let agent = service
+        .agent_fixture(
+            json!({
+                "name": "Reviewer",
+                "access": {
+                    "projects": [id],
+                    "skills": [
+                        format!("{id}/test"),
+                        format!("{}/other", text(&remote, "id")),
+                        "global/review",
+                        format!("{id}/review"),
+                    ],
+                },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut task = json!({
+        "id": cairn_installation::config::id(),
+        "name": "Review",
+        "agentId": agent["id"],
+        "prompt": "Review",
+    });
+    for selection in [Value::Null, local["id"].clone()] {
+        task["projectId"] = selection;
+        let run = service.snapshot(task.clone()).await.unwrap();
+        assert_eq!(run["projectId"], id);
+        assert_eq!(run["snapshot"]["project"], local);
+        assert_eq!(run["snapshot"]["availableProjects"], json!([local]));
+        let skills = run["snapshot"]["skills"].as_array().unwrap();
+        assert_eq!(skills.len(), 3);
+        assert_eq!(
+            skills[0]["path"],
+            json!(api.skill_dir("review").join("SKILL.md"))
+        );
+        assert_eq!(
+            skills[1]["path"],
+            json!(project.join(".agents/skills/review/SKILL.md"))
+        );
+        assert_eq!(skills[2]["name"], "test");
+    }
+
+    for selection in [remote["id"].clone(), json!("invalid"), json!(42)] {
+        task["projectId"] = selection;
+        let error = service.snapshot(task.clone()).await.unwrap_err();
+        assert_eq!(
+            error.message,
+            "This project is unavailable to the selected agent."
+        );
+    }
+
+    task["agentId"] = MAIN_AGENT_ID.into();
+    task["projectId"] = local["id"].clone();
+    let scoped = service.snapshot(task.clone()).await.unwrap();
+    let skills = scoped["snapshot"]["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 5);
+    assert!(skills.iter().all(|s| s["name"] != "other"));
+
+    task["projectId"] = Value::Null;
+    let all = service.snapshot(task).await.unwrap();
+    assert!(all["projectId"].is_null());
+    assert_eq!(
+        all["snapshot"]["projects"],
+        scoped["snapshot"]["availableProjects"]
+    );
+    let skills = all["snapshot"]["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 6);
+    assert!(skills.iter().any(|s| s["name"] == "other"));
+}
+
+#[tokio::test]
 async fn snapshots_keep_selected_skills_in_order_across_cold_and_warm_batches() {
     use common::AgentFixture;
 
@@ -1215,9 +1360,50 @@ async fn runs_install_the_files_frozen_when_they_were_created() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_snapshots_list_the_current_project_path_after_global_discovery() {
+    let api = Api::new().await;
+    let original = api._root.path().join("original");
+    let moved = api._root.path().join("moved");
+    let directory = moved.join(".agents/skills/review");
+    std::fs::create_dir(&original).unwrap();
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("SKILL.md"), SKILL).unwrap();
+    let project = api
+        .service
+        .project_fixture(json!({ "name": "Local", "path": original }), None)
+        .await
+        .unwrap();
+    let task = json!({
+        "id": cairn_installation::config::id(),
+        "name": "Review",
+        "agentId": MAIN_AGENT_ID,
+        "projectId": project["id"],
+        "prompt": "Review",
+    });
+
+    // Project selection has finished, but skill discovery is still listing globals.
+    let gate = api.skill_dir("listing-gate").join("SKILL.md");
+    let (snapshot, listing) = pause_snapshot_listing(&api.service, task, &gate).await;
+    api.service
+        .project_fixture(
+            json!({ "name": "Local", "path": moved }),
+            Some(text(&project, "id")),
+        )
+        .await
+        .unwrap();
+    drop(listing);
+
+    let run = snapshot.await.unwrap();
+    assert_eq!(
+        run["snapshot"]["skills"][0]["path"],
+        json!(directory.join("SKILL.md"))
+    );
+    assert!(!original.join(".agents").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshots_describe_the_manifest_version_that_was_frozen() {
     use cairn_installation::skills::bundle::{self, Base, Change};
-    use std::os::unix::fs::OpenOptionsExt;
 
     let api = Api::new().await;
     let saved = api
@@ -1239,44 +1425,12 @@ async fn snapshots_describe_the_manifest_version_that_was_frozen() {
     });
     let project = api._root.path().join("project");
     let gate = project.join(".agents/skills/listing-gate/SKILL.md");
-    std::fs::create_dir_all(gate.parent().unwrap()).unwrap();
-    let gate_path = std::ffi::CString::new(gate.as_os_str().as_encoded_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(gate_path.as_ptr(), 0o600) }, 0);
+    std::fs::create_dir(&project).unwrap();
     api.service
         .project_fixture(json!({ "name": "Listing trigger", "path": project }), None)
         .await
         .unwrap();
-    let service = api.service.clone();
-    let mut snapshot = tokio::spawn(async move { service.snapshot(task).await.unwrap() });
-    // Hold the project listing inside its read lock after the global listing.
-    // A nonblocking writer succeeds once the listing has opened the FIFO.
-    let opened = async {
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&gate)
-            {
-                Ok(writer) => break writer,
-                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                Err(error) => panic!("Unable to open listing gate: {error}"),
-            }
-        }
-    };
-    tokio::pin!(opened);
-    let listing = tokio::select! {
-        opened = &mut opened => opened,
-        finished = &mut snapshot => {
-            close_failed_gate(&gate, &snapshot);
-            panic!("The snapshot finished before listing the project: {finished:?}");
-        }
-        () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
-            close_failed_gate(&gate, &snapshot);
-            panic!("The snapshot never reached the project listing");
-        }
-    };
+    let (snapshot, listing) = pause_snapshot_listing(&api.service, task, &gate).await;
     let content = SKILL.replace(
         "Review the current changes",
         "Use the latest branch conventions",
@@ -1308,6 +1462,49 @@ async fn snapshots_describe_the_manifest_version_that_was_frozen() {
         "writer must commit between listing and freezing"
     );
     assert_eq!(selected["description"], "Use the latest branch conventions");
+}
+
+async fn pause_snapshot_listing(
+    service: &Arc<Service>,
+    task: Value,
+    gate: &Path,
+) -> (tokio::task::JoinHandle<Value>, std::fs::File) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::create_dir_all(gate.parent().unwrap()).unwrap();
+    let gate_path = std::ffi::CString::new(gate.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(gate_path.as_ptr(), 0o600) }, 0);
+    let service = service.clone();
+    let mut snapshot = tokio::spawn(async move { service.snapshot(task).await.unwrap() });
+    // A nonblocking writer succeeds once the listing has opened the FIFO.
+    let opened = async {
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(gate)
+            {
+                Ok(writer) => break writer,
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("Unable to open listing gate: {error}"),
+            }
+        }
+    };
+    tokio::pin!(opened);
+    let listing = tokio::select! {
+        opened = &mut opened => opened,
+        finished = &mut snapshot => {
+            close_failed_gate(gate, &snapshot);
+            panic!("The snapshot finished before reaching the listing gate: {finished:?}");
+        }
+        () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+            close_failed_gate(gate, &snapshot);
+            panic!("The snapshot never reached the listing gate");
+        }
+    };
+    (snapshot, listing)
 }
 
 /// Release an in-flight FIFO read and prevent a queued open from blocking later.
