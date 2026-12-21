@@ -339,6 +339,12 @@ abstract class ChatSwipeCases {
                 swipeRight(startX = width * .25f, endX = width * .75f)
             }
             title("Nouvelle conversation").assertExists()
+            // The new page has no saved history path. Exercise both directions
+            // through the drawer after composing the saved chat.
+            switchTo("Chat récent")
+            compose.onNodeWithContentDescription("Conversations").performClick()
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            title("Nouvelle conversation").assertExists()
         }
 
     private fun title(name: String) =

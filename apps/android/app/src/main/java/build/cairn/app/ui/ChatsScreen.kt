@@ -150,13 +150,16 @@ internal fun ChatPage(
     openSettings: () -> Unit = {},
     openRules: () -> Unit = {},
 ) {
+    // A new conversation uses the Fil stream until it receives an id. Keep the
+    // stream, reading position and activity reader on the same path for this page.
+    val savedPath = remember(id) { id?.let(::savedChatPath) }
     val live =
-        if (id == null) conversations
+        if (savedPath == null) conversations
         else
             rememberLive(
                 vm,
                 state,
-                savedChatPath(id),
+                savedPath,
                 streaming = true,
                 current = { savedIsCurrent(it, conversations.state?.chats) },
             )
@@ -423,7 +426,7 @@ internal fun ChatPage(
         rememberHistoryPosition(
             vm,
             state,
-            if (id == null) "/chats/stream" else savedChatPath(id),
+            savedPath ?: "/chats/stream",
             live,
             listState,
             !gallery,
@@ -1162,7 +1165,7 @@ internal fun ChatPage(
                 }
             }
         }
-    val activityReader = rememberActivityReader(vm, state, id?.let(::savedChatPath), live)
+    val activityReader = rememberActivityReader(vm, state, savedPath, live)
     val publishedFiles =
         remember(live.state?.artifacts) {
             latestArtifacts(live.state?.artifacts.orEmpty()).asReversed()
