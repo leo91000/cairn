@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 /// `plugins/<id>/`: manifest and Luau files, embedded by `build.rs`.
@@ -88,23 +89,30 @@ fn package(format: &str, manifest: &str, source: Sources, builtin: bool) -> Resu
     })
 }
 
-pub fn builtin(id: &str) -> Option<Package> {
-    BUILTIN
-        .iter()
-        .find(|(name, _, _, _)| *name == id)
-        .map(|(_, format, manifest, files)| {
-            let mut source = Sources::default();
-            for (path, text) in *files {
-                if *path == "main.luau" {
-                    source.main = (*text).to_owned();
-                } else {
-                    source
-                        .modules
-                        .insert((*path).to_owned(), (*text).to_owned());
-                }
+// One slot per binary-embedded package, in build.rs order. Installed packages
+// must still be read from disk and checked against their current approval.
+type BuiltinCache = [OnceLock<Package>; BUILTIN.len()];
+
+fn cached_builtin<'a>(cache: &'a BuiltinCache, id: &str) -> Option<&'a Package> {
+    let index = BUILTIN.iter().position(|(name, _, _, _)| *name == id)?;
+    Some(cache[index].get_or_init(|| {
+        let (_, format, manifest, files) = BUILTIN[index];
+        let mut source = Sources::default();
+        for &(path, text) in files {
+            if path == "main.luau" {
+                source.main = text.to_owned();
+            } else {
+                source.modules.insert(path.to_owned(), text.to_owned());
             }
-            package(format, manifest, source, true).expect("bundled plugin")
-        })
+        }
+        package(format, manifest, source, true).expect("bundled plugin")
+    }))
+}
+
+pub fn builtin(id: &str) -> Option<Package> {
+    static CACHE: BuiltinCache = [const { OnceLock::new() }; BUILTIN.len()];
+
+    cached_builtin(&CACHE, id).cloned()
 }
 
 /// Fresh installations register the four embedded identities for instance FKs.
@@ -708,4 +716,63 @@ pub(crate) async fn uninstall_authorized(
     s.plugins.program_caches.forget_plugin(id);
     s.plugins.changed.notify_one();
     Ok(json!({ "deleted": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_first_lookups_share_only_the_requested_package() {
+        let cache: BuiltinCache = std::array::from_fn(|_| OnceLock::new());
+        assert!(cached_builtin(&cache, "missing").is_none());
+        assert!(cache.iter().all(|slot| slot.get().is_none()));
+
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let callers = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        cached_builtin(&cache, "github").unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+
+            for caller in callers {
+                let package = caller.join().unwrap();
+                assert_eq!(package.manifest.id, "github");
+                assert!(std::ptr::eq(
+                    package,
+                    cached_builtin(&cache, "github").unwrap()
+                ));
+            }
+        });
+        assert_eq!(cache.iter().filter(|slot| slot.get().is_some()).count(), 1);
+    }
+
+    #[test]
+    fn builtin_lookups_return_independent_copies_of_each_package() {
+        assert!(builtin("GitHub").is_none());
+        for &(id, _, _, _) in BUILTIN {
+            let expected = builtin(id).unwrap();
+            assert!(expected.builtin);
+            assert_eq!(expected.manifest.id, id);
+            assert_eq!(
+                expected.digest,
+                expected.source.digest(&expected.manifest).unwrap()
+            );
+
+            let mut local = builtin(id).unwrap();
+            local.manifest.id.clear();
+            local.source.main.clear();
+            local.source.modules.clear();
+            local.digest.clear();
+
+            let fresh = builtin(id).unwrap();
+            assert_eq!(fresh.manifest, expected.manifest);
+            assert_eq!(fresh.source, expected.source);
+            assert_eq!(fresh.digest, expected.digest);
+        }
+    }
 }
