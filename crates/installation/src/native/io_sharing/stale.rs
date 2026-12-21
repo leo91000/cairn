@@ -45,11 +45,15 @@ fn idle(group: &Path) -> Result<bool> {
 }
 
 pub(in crate::native) fn snapshot(group: &Path, pool: &fs::File) -> Result<Option<Previous>> {
+    snapshot_in(group, pool.metadata()?.dev())
+}
+
+fn snapshot_in(group: &Path, dev: u64) -> Result<Option<Previous>> {
     if !group.try_exists()? || !idle(group)? {
         return Ok(None);
     }
     let inode = group.metadata()?.ino();
-    let current = device(pool.metadata()?.dev());
+    let current = device(dev);
     let devices: Vec<_> = fs::read_to_string(group.join("io.max"))?
         .lines()
         .filter_map(defaults)
@@ -74,7 +78,7 @@ pub(in crate::native) fn pool_only(properties: &str, pool: &Path) -> bool {
         ]
 }
 
-fn backing_disk(sys: &Path, dev: u64) -> Result<String> {
+fn whole_device(sys: &Path, dev: u64) -> Result<String> {
     let mut block = sys.join(device(dev)).canonicalize()?;
     if block.join("partition").try_exists()? {
         block.pop();
@@ -101,25 +105,27 @@ impl Previous {
         let sys = Path::new("/sys/dev/block");
         let dev = pool.metadata()?.dev();
         let backing = if libc::major(dev) == 7 {
-            Some(backing_disk(sys, loop_backing(dev)?)?)
+            Some(whole_device(sys, loop_backing(dev)?)?)
         } else {
             None
         };
-        self.reconcile_in(group, sys, &device(dev), backing.as_deref())
+        self.reconcile_in(group, sys, dev, backing.as_deref())
     }
 
     fn reconcile_in(
         &self,
         group: &Path,
         sys: &Path,
-        current: &str,
+        pool: u64,
         backing: Option<&str>,
     ) -> Result<()> {
+        // systemd applies limits for a mounted partition to its parent disk.
+        let current = whole_device(sys, pool)?;
         // An unavailable retired loop must not prevent the independent
         // repair of the backing disk limit.
         let mut result = Ok(());
         for id in &self.devices {
-            if id == current || !stale_device(sys, id, backing) {
+            if id == &current || !stale_device(sys, id, backing) {
                 continue;
             }
             if group.metadata()?.ino() != self.inode || !idle(group)? {
@@ -130,7 +136,7 @@ impl Previous {
             let limits = fs::read_to_string(group.join("io.max"))?;
             let configured =
                 |device: &str| limits.lines().any(|line| defaults(line) == Some(device));
-            if !configured(current) {
+            if !configured(&current) {
                 return Err(Error::other("current native pool budget is not confirmed"));
             }
             if configured(id) {
@@ -178,7 +184,7 @@ mod tests {
         fs::write(part.join("partition"), "2\n").unwrap();
         std::os::unix::fs::symlink(&part, sys.path().join("254:2")).unwrap();
         assert_eq!(
-            backing_disk(sys.path(), libc::makedev(254, 2)).unwrap(),
+            whole_device(sys.path(), libc::makedev(254, 2)).unwrap(),
             "254:0"
         );
 
@@ -187,6 +193,23 @@ mod tests {
         assert!(!stale_device(sys.path(), "7:0", None));
         fs::write(block.join("size"), "0\n").unwrap();
         assert!(stale_device(sys.path(), "7:0", None));
+        let group = tempfile::tempdir().unwrap();
+        let previous = Previous {
+            inode: group.path().metadata().unwrap().ino(),
+            devices: vec!["7:0".into()],
+        };
+        fs::write(group.path().join("cgroup.events"), "populated 0\n").unwrap();
+        let limits = group.path().join("io.max");
+        fs::write(&limits, rule("254:0") + &rule("7:0")).unwrap();
+        previous
+            .reconcile_in(group.path(), sys.path(), libc::makedev(254, 2), None)
+            .unwrap();
+        assert!(
+            fs::read_to_string(&limits)
+                .unwrap()
+                .starts_with("7:0 rbps=max wbps=max")
+        );
+
         fs::create_dir(block.join("loop")).unwrap();
         assert!(!stale_device(sys.path(), "7:0", None));
         fs::write(block.join("size"), "4096\n").unwrap();
@@ -199,16 +222,18 @@ mod tests {
         let group = root.path();
         let events = group.join("cgroup.events");
         let limits = group.join("io.max");
-        let mount = fs::File::open(group).unwrap();
-        let current = device(mount.metadata().unwrap().dev());
+        let dev = libc::makedev(7, 1);
+        let current = device(dev);
+        fs::create_dir(group.join(&current)).unwrap();
+        fs::write(group.join(&current).join("dev"), &current).unwrap();
         let disk = "254:0";
         let initial = rule(disk);
         fs::write(&limits, &initial).unwrap();
         fs::write(&events, "populated 1\n").unwrap();
-        assert!(snapshot(group, &mount).unwrap().is_none());
+        assert!(snapshot_in(group, dev).unwrap().is_none());
         fs::write(&events, "populated 0\n").unwrap();
-        let previous = snapshot(group, &mount).unwrap().unwrap();
-        let repair = || previous.reconcile_in(group, group, &current, Some(disk));
+        let previous = snapshot_in(group, dev).unwrap().unwrap();
+        let repair = || previous.reconcile_in(group, group, dev, Some(disk));
         assert!(repair().is_err());
         assert_eq!(fs::read_to_string(&limits).unwrap(), initial);
 
@@ -223,11 +248,11 @@ mod tests {
         };
         assert!(
             replaced
-                .reconcile_in(group, group, &current, Some(disk))
+                .reconcile_in(group, group, dev, Some(disk))
                 .is_err()
         );
         previous
-            .reconcile_in(group, group, &current, Some("254:1"))
+            .reconcile_in(group, group, dev, Some("254:1"))
             .unwrap();
         assert_eq!(fs::read_to_string(&limits).unwrap(), after);
 

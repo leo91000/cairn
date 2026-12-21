@@ -1439,7 +1439,8 @@ fi
             assert repaired.returncode in (0, 1), 'Owned pool filesystem repair failed.'
             # Reproduce a surviving slice after a path changes devices. While
             # unmounted, the pool path resolves to the image's backing disk.
-            workload = attempt_slices[readonly_attempt].parent.parent
+            workload = attempt_slices[readonly_attempt].parent
+            assert workload.name == supervisor.removesuffix('.service') + '-workloads.slice'
             assert 'populated 0' in (workload / 'cgroup.events').read_text().splitlines()
             outer = readonly_mount.stat().st_dev
             block = (Path('/sys/dev/block') / f'{os.major(outer)}:{os.minor(outer)}').resolve(strict=True)
