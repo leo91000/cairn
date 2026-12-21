@@ -47,9 +47,14 @@ import {
   NotebookPen,
   PanelRight,
 } from '../icons'
-import { deliverableIdentity, useLiveMoments, useRestoringMotion } from '../live-moments'
+import {
+  deliverableIdentity,
+  reducedMotion,
+  useLiveMoments,
+  useRestoringMotion,
+} from '../live-moments'
 import { messageTimeContext } from '../message-times'
-import { ARRIVAL } from '../motion'
+import { ARRIVAL, revealMessages } from '../motion'
 import { questionAnswerText } from '../question-answer'
 import { exclusiveSuspensionLabel } from '../run-status'
 import {
@@ -100,6 +105,7 @@ const props = defineProps<{
   sending?: SendingMessage[]
   cacheKey?: string
   position?: ReadingPosition
+  synced?: boolean
   loadingOlder?: boolean
   olderError?: string
   skills?: string[]
@@ -542,8 +548,46 @@ watch([scroller, conversation], ([element, content]) => {
     observeArrivals(content)
 })
 
-// What the feed opens with appears at once; what arrives at its end afterwards rises into place. Older
-// pages and replaced rows never move, and reduced motion keeps every row still.
+// Keep the cached rows readable until the server confirms the whole backlog.
+// Vue preserves keyed messages, including a pending send becoming its delivered copy.
+watch(() => props.synced, async (synced) => {
+  const content = conversation.value
+  const area = scroller.value
+  if (!synced || !content || !area || !follow.value || reducedMotion())
+    return
+
+  updateFollowing(area)
+  if (!follow.value)
+    return
+
+  const cached = new Set(content.querySelectorAll(':scope > .chat-message'))
+  await nextTick()
+  if (conversation.value !== content || !follow.value || document.hidden)
+    return
+
+  // Pin before measuring. A recent window may have replaced every cached row.
+  stick()
+  if (!follow.value)
+    return
+
+  const viewport = area.getBoundingClientRect()
+  const messages: Element[] = []
+  for (let row = content.lastElementChild; row; row = row.previousElementSibling) {
+    if (!row.classList.contains('chat-message'))
+      continue
+    if (cached.has(row))
+      break
+    const box = row.getBoundingClientRect()
+    if (box.bottom <= viewport.top)
+      break
+    if (box.top < viewport.bottom)
+      messages.push(row)
+  }
+
+  revealMessages(messages)
+})
+
+// Live arrivals stay separate from the one-time catch-up above.
 const liveMoments = useLiveMoments()
 const restoringMotion = useRestoringMotion()
 let arrivalsFrom = 0

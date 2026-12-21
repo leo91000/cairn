@@ -1916,6 +1916,16 @@ internal fun ChatPage(
 
                                 // Recorded before the list composes its rows for this frame.
                                 SideEffect {
+                                    if (!arrivals.confirmed && live.synced && !live.catchingUp) {
+                                        arrivals.confirm(
+                                            shown && follow && positionReady && !handedOff,
+                                            timeline
+                                                .asReversed()
+                                                .asSequence()
+                                                .filter { it.message }
+                                                .map(::messageKey),
+                                        )
+                                    }
                                     arrivals.update(
                                         rowKeys,
                                         still = id == null || !isLive(),

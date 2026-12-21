@@ -24,6 +24,8 @@ import androidx.compose.ui.unit.dp
  * arrives settles quickly, then glides to rest without overshooting.
  */
 internal const val ARRIVAL_MS = 420
+private const val RESUME_MS = 200
+private val ResumeEasing = CubicBezierEasing(0.22f, 0.7f, 0.25f, 1f)
 internal val ArrivalEasing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
 
 /**
@@ -74,6 +76,35 @@ internal class RowArrivals(
     private var recorded: List<Any>? = null
 
     fun now() = clock()
+
+    var confirmed = false
+        private set
+
+    private val resumed = HashMap<Any, Pair<Long, Int>>()
+
+    /**
+     * Called before recording the confirmed rows. A recent window can replace the whole preview.
+     */
+    fun confirm(following: Boolean, newestMessages: Sequence<Any>) {
+        if (confirmed) return
+        confirmed = true
+        if (!following || recorded == null) return
+
+        val now = clock()
+        newestMessages
+            .takeWhile { it !in known }
+            .forEachIndexed { index, key ->
+                resumed[key] = now to (minOf(index, 3) * 30)
+            }
+    }
+
+    /** The lazy list may first compose an older message long after the cascade finished. */
+    fun resumeStart(key: Any, scale: Float): Long? {
+        if (scale <= 0f) return null
+        val (at, delay) = resumed[key] ?: return null
+        val start = at + (delay * scale).toLong()
+        return start.takeIf { clock() - it < (RESUME_MS * scale).toLong() }
+    }
 
     /**
      * Records the rows in display order. Only the last one can arrive, and only once the
@@ -131,14 +162,16 @@ internal class RowArrivals(
 @Composable
 internal fun Modifier.arrival(key: Any, arrivals: RowArrivals): Modifier {
     val resolver = LocalContext.current.contentResolver
-    val duration =
+    val scale =
         remember(resolver) {
-            val scale =
-                Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
-            (ARRIVAL_MS * scale).toLong()
+            Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
         }
+    val resume = remember(key, scale, arrivals) { arrivals.resumeStart(key, scale) }
+    val duration = ((if (resume != null) RESUME_MS else ARRIVAL_MS) * scale).toLong()
     val start =
-        remember(key, duration, arrivals) { arrivals.startedAt(key, duration) } ?: return this
+        resume
+            ?: remember(key, duration, arrivals) { arrivals.startedAt(key, duration) }
+            ?: return this
 
     var progress by remember(key) { mutableFloatStateOf(arrivals.progress(start, duration)) }
     val resting by remember(key) { derivedStateOf { progress >= 1f } }
@@ -147,15 +180,17 @@ internal fun Modifier.arrival(key: Any, arrivals: RowArrivals): Modifier {
     }
     if (resting) return this
 
-    val rise = with(LocalDensity.current) { 10.dp.toPx() }
+    val rise = with(LocalDensity.current) { (if (resume != null) 6.dp else 10.dp).toPx() }
+    val easing = if (resume != null) ResumeEasing else ArrivalEasing
     return graphicsLayer {
-        val settled = ArrivalEasing.transform(progress)
+        val settled = easing.transform(progress)
         val remaining = 1f - settled
-        val scale = 1f - 0.015f * remaining
-        alpha = settled
+        val zoom = if (resume != null) 1f else 1f - 0.015f * remaining
+        // Keep some ink on screen even when the preview is entirely replaced.
+        alpha = if (resume != null) 0.2f + 0.8f * settled else settled
         translationY = rise * remaining
-        scaleX = scale
-        scaleY = scale
+        scaleX = zoom
+        scaleY = zoom
         transformOrigin = TransformOrigin(0.5f, 1f)
     }
 }
