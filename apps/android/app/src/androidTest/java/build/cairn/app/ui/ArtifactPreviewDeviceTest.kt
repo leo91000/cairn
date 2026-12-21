@@ -356,6 +356,7 @@ class ArtifactPreviewDeviceTest {
     @Test
     fun inlineHtmlStartsInertAndReturnsToStaticContentOnStop() {
         var paused = false
+        var opened = false
         val selected = mutableStateOf(true)
         compose.setContent {
             InlineHtmlPreview(
@@ -364,20 +365,40 @@ class ArtifactPreviewDeviceTest {
                 false,
                 selected = selected.value,
                 pauseFollow = { paused = true },
-            ) {}
+            ) {
+                opened = true
+            }
         }
-        compose.waitUntil(15000) { screenContains(Color.GREEN) }
-        compose.onNodeWithText("Exécuter le HTML").performClick()
+        compose.waitUntil(15000) { previewIsGreen() }
+        compose.onNodeWithContentDescription("Ouvrir demo.html").performClick()
+        compose.runOnIdle {
+            assertTrue(opened)
+            assertFalse(paused)
+        }
+        compose.onNodeWithContentDescription("Lire l’aperçu HTML").performClick()
         compose.runOnIdle { assertTrue(paused) }
         compose.waitUntil(15000) { screenContains(Color.RED) }
         compose.runOnIdle { selected.value = false }
-        compose.onNodeWithText("Arrêter").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Arrêter").assertDoesNotExist()
         compose.runOnIdle { selected.value = true }
-        compose.waitUntil(15000) { screenContains(Color.GREEN) }
-        compose.onNodeWithText("Exécuter le HTML").performClick()
+        compose.waitUntil(15000) { previewIsGreen() }
+        compose.onNodeWithContentDescription("Lire l’aperçu HTML").performClick()
         compose.waitUntil(15000) { screenContains(Color.RED) }
-        compose.onNodeWithText("Arrêter").performClick()
-        compose.waitUntil(15000) { screenContains(Color.GREEN) }
+        compose.onNodeWithContentDescription("Arrêter").performClick()
+        compose.waitUntil(15000) { previewIsGreen() }
+    }
+
+    // The inert preview is dimmed. Check its hue away from the glass control.
+    private fun previewIsGreen(): Boolean {
+        val bitmap =
+            InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+                ?: return false
+        try {
+            val sample = bitmap.getPixel(bitmap.width / 4, bitmap.height / 5)
+            return Color.green(sample) > 140 && Color.red(sample) < 70 && Color.blue(sample) < 70
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     @Test

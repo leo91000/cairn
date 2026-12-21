@@ -245,8 +245,11 @@ Le web lit aussi les vidéos sur place et remplace les images externes en
 lecteur natif au toucher. Pour limiter les téléchargements, Android affiche
 un bouton si une image sans vignette dépasse 10 Mio ou utilise le format SVG.
 Les pages HTML publiées de 512 Kio ou moins apparaissent dans le message avec
-un aperçu sans script ni réseau. Le lecteur peut les exécuter sur place puis
-arrêter les scripts, selon les mêmes règles que dans le lecteur de fichiers.
+un aperçu sans script ni réseau. Le bouton de lecture sur le fond flouté
+lance la page. Une onde révèle le contenu depuis le centre, sauf si les
+animations sont désactivées. Avant Android 12, un voile atténue le fond.
+Le bouton d’arrêt restaure l’aperçu. Le lecteur de fichiers reste accessible
+pendant la lecture et au repos.
 Sur le web, cette commande dépend du domaine de contenu configuré. Un lien
 ouvre le fichier complet, y compris au-delà de cette limite.
 Les images externes restent des liens sur Android. Dans un tableau, Android

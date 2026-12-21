@@ -4,6 +4,8 @@ export const usercontentOrigin = root?.getAttribute?.('data-usercontent-origin')
 
 export interface DeliverableFrameOptions {
   host?: Window
+  /** Called after the isolated loader accepts its first page. */
+  onReady?: () => void
   /**
    * Called when the loader has not announced itself: `loadGraceMs` after the frame
    * finished loading something else (DNS, TLS or HTTP error, blocked frame), or
@@ -45,6 +47,8 @@ export function feedDeliverableFrame(frame: HTMLIFrameElement, html: string, opt
     const token = new URL(frame.src).searchParams.get('frame')
     if (!token || event.data.frame !== token)
       return
+    if (!announced)
+      options.onReady?.()
     announced = true
     clearTimeout(timer)
     target.postMessage({ type: 'cairn:deliverable-render', html }, '*')
