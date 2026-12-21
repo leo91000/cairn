@@ -66,17 +66,23 @@ internal fun Modifier.conversationNavigation(
     return this.systemGestureExclusion {
             Rect(0f, it.size.height / 2f - half, edge, it.size.height / 2f + half)
         }
-        .pointerInput(Unit) {
+        .pointerInput(edge) {
             awaitEachGesture {
                 val start =
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                 if (start.position.y.toInt() !in bounds() || start.position.x > 96.dp.toPx())
                     return@awaitEachGesture
 
+                // Outside the original edge, let horizontal children such as tables claim
+                // the drag first. Once claimed, the drawer owns the rest of the gesture.
+                val atEdge = start.position.x <= edge
                 var pull: NavigationPull? = null
                 try {
                     while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val initial = awaitPointerEvent(PointerEventPass.Initial)
+                        val event =
+                            if (atEdge || pull != null) initial
+                            else awaitPointerEvent(PointerEventPass.Main)
                         val move = event.changes.singleOrNull() ?: break
                         if (move.id != start.id || move.isConsumed) break
 
@@ -85,6 +91,7 @@ internal fun Modifier.conversationNavigation(
                             if (!move.pressed) break
                             if (delta.getDistance() <= viewConfiguration.touchSlop) continue
                             if (delta.x <= abs(delta.y) * 1.3f) break
+                            if (delta.x <= viewConfiguration.touchSlop) continue
                             pull = NavigationPull().also(startPull)
                         }
 

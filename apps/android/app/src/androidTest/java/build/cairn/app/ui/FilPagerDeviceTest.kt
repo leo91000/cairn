@@ -86,15 +86,14 @@ class FilPagerDeviceTest {
             .throttleBody(frame.toByteArray().size.toLong(), 1, TimeUnit.SECONDS)
     }
 
-    /** A horizontal finger swipe across the middle of the screen, as a user makes it. */
-    private fun swipe(left: Boolean) {
-        val metrics =
-            InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics
-        val y = metrics.heightPixels / 2
-        val (from, to) = (metrics.widthPixels * 85 / 100) to (metrics.widthPixels * 15 / 100)
-        val gesture = thread {
-            shell("input swipe ${if (left) from else to} $y ${if (left) to else from} $y 300")
-        }
+    private fun swipe(from: Int, to: Int) {
+        val y =
+            InstrumentationRegistry.getInstrumentation()
+                .targetContext
+                .resources
+                .displayMetrics
+                .heightPixels / 2
+        val gesture = thread { shell("input swipe $from $y $to $y 300") }
         compose.waitUntil(10000) { !gesture.isAlive }
     }
 
@@ -183,10 +182,23 @@ class FilPagerDeviceTest {
                 compose.onNodeWithText("Revue quotidienne").performClick()
                 waitPage("chat-page:a05f5991-ec1e-57a2-a8e5-ec314581a110")
                 compose.runOnIdle { assertEquals(PerfScreen.CHAT, Performance.screen) }
-                swipe(left = false)
-                swipe(left = true)
+                val metrics =
+                    InstrumentationRegistry.getInstrumentation()
+                        .targetContext
+                        .resources
+                        .displayMetrics
+                val left = metrics.widthPixels * 35 / 100
+                val right = metrics.widthPixels * 65 / 100
+                swipe(left, right)
+                compose.onNodeWithTag("conversation-list-drawer").assertDoesNotExist()
+                swipe(right, left)
+                compose.onNodeWithTag("conversation-tools-drawer").assertDoesNotExist()
                 waitPage("chat-page:a05f5991-ec1e-57a2-a8e5-ec314581a110")
-                compose.onNodeWithContentDescription("Conversations").performClick()
+
+                swipe((72 * metrics.density).toInt(), right)
+                waitText("Choisir la pagination")
+                compose.onNodeWithTag("conversation-list-drawer").assertIsDisplayed()
+                waitPage("chat-page:a05f5991-ec1e-57a2-a8e5-ec314581a110")
                 compose.onNodeWithText("Choisir la pagination").performClick()
                 waitPage("chat-page:765886cd-efa2-5d30-bdce-99340ee87a3d")
                 compose.runOnIdle { assertEquals(PerfScreen.CHAT, Performance.screen) }

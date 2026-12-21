@@ -105,7 +105,8 @@ Sur Android, le bord droit reste entièrement disponible pour le geste Retour.
 Dans le fil, un balayage vers la droite peut commencer dans les 96 premiers dp
 à gauche. Le tiroir suit le doigt et reste ouvert si le doigt se trouve au moins
 58 dp à droite du point de départ au relâchement. Seul le milieu du bord
-gauche est réservé à ce geste.
+gauche est réservé à ce geste. Au-delà des 32 premiers dp, les tableaux et
+les autres éléments qui défilent horizontalement ont la priorité.
 Un geste horizontal au centre du fil ne change pas de conversation. Le choix
 explicite d’une ligne ouvre le fil correspondant.
 

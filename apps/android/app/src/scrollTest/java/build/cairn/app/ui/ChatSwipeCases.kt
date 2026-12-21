@@ -201,6 +201,37 @@ abstract class ChatSwipeCases {
     }
 
     @Test
+    fun wideTableScrollsBackInsideTheWiderDrawerStartArea() {
+        // Keep the table wider than the reader even on a tablet.
+        val row = (1..14).joinToString("|", prefix = "|", postfix = "|") { "C$it" }
+        val separator = "|" + "---|".repeat(14)
+        val tableText = "$row\n$separator\n" + "$row\n".repeat(5)
+
+        withChats(single = true, lastReply = tableText) {
+            open("Chat récent")
+            val table = compose.onNodeWithTag("markdown-table")
+            fun scroll() =
+                table
+                    .fetchSemanticsNode()
+                    .config[SemanticsProperties.HorizontalScrollAxisRange]
+                    .value()
+
+            table.performTouchInput { swipeLeft() }
+            val before = scroll()
+            Assert.assertTrue(before > 0f)
+            val bounds = table.fetchSemanticsNode().boundsInRoot
+            val start = with(compose.density) { 72.dp.toPx() }
+            val distance = with(compose.density) { 80.dp.toPx() }
+            table.performTouchInput {
+                val x = (start - bounds.left).coerceAtLeast(2f)
+                swipeRight(startX = x, endX = x + distance)
+            }
+            compose.onNodeWithTag("conversation-list-drawer").assertDoesNotExist()
+            Assert.assertTrue(scroll() < before)
+        }
+    }
+
+    @Test
     fun tableHeadingsStayBelowTheFloatingHeader() {
         val rows = (1..48).joinToString("\n") { "| T$it | 10:00 |" }
         withChats(single = true, lastReply = "| Train | Départ |\n| --- | --- |\n$rows") {
@@ -363,14 +394,14 @@ abstract class ChatSwipeCases {
             open("Chat récent")
             history.performTouchInput {
                 swipeLeft(startX = width * .75f, endX = width * .25f)
-                swipeRight(startX = width * .25f, endX = width * .75f)
+                swipeRight(startX = width * .4f, endX = width * .75f)
             }
             title("Chat récent").assertExists()
             returnToFil()
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
             history.performTouchInput {
                 swipeLeft(startX = width * .75f, endX = width * .25f)
-                swipeRight(startX = width * .25f, endX = width * .75f)
+                swipeRight(startX = width * .4f, endX = width * .75f)
             }
             title("Nouvelle conversation").assertExists()
             // The new page has no saved history path. Exercise both directions
