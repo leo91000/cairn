@@ -172,6 +172,35 @@ async fn disk_wait_keeps_a_measurement_through_candidate_checks_and_native_recov
 }
 
 #[test]
+fn disk_wait_keeps_the_same_candidate_across_heartbeat_reordering() {
+    use super::super::disk_wait::{capacity_reason, disk_wait};
+    let report = |first: &str, second: &str| {
+        format!(
+            "No authorized node has a free execution slot and enough shared headroom.\n{first};\n{second}. The existing environment is preserved."
+        )
+    };
+    let a = "Titan needs 2.15 GB more disk space (staging reserve)";
+    let b = "Vega needs 1.50 GB more disk space (pool quota)";
+    let initial = capacity_reason(None, &report(a, b));
+    let reordered = capacity_reason(Some(&initial), &report(b, a));
+    assert_eq!(initial, reordered);
+    let checking = report("Titan is measuring disk capacity", "Vega has 0 free slots");
+    assert_eq!(capacity_reason(Some(&reordered), &checking), initial);
+
+    let updated = report(b, "Titan needs 1.25 GB more disk space (staging reserve)");
+    let reason = capacity_reason(Some(&initial), &updated);
+    let current = disk_wait(&reason).unwrap();
+    assert_eq!(current.node_name.as_deref(), Some("Titan"));
+    assert_eq!(current.shortfall_gb.as_deref(), Some("1.25"));
+
+    let replaced = capacity_reason(Some(&reason), &report(b, "Titan has 0 free slots"));
+    assert_eq!(
+        disk_wait(&replaced).unwrap().node_name.as_deref(),
+        Some("Vega")
+    );
+}
+
+#[test]
 fn disk_wait_keeps_the_refusing_node_while_other_candidates_are_busy() {
     use super::super::disk_wait::capacity_reason;
     use crate::nodes::disk_capacity::{

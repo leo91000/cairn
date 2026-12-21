@@ -32,9 +32,41 @@ pub(super) fn capacity_reason(previous: Option<&str>, detail: &str) -> String {
         return previous.to_owned();
     }
 
-    if let Some(previous) = previous
-        && let Some(last) = disk_wait(previous)
-        && let Some(next) = disk_wait_for(&reason, last.node_name.as_deref())
+    let Some(previous) = previous else {
+        return reason;
+    };
+    let Some(last) = disk_wait(previous) else {
+        return reason;
+    };
+
+    // The inventory is ordered by heartbeat. Keep the displayed measurement
+    // first while the same node is still eligible, using the new figures.
+    // This only orders the explanation, never the placement candidates.
+    if let Some(name) = last.node_name.as_deref()
+        && let Some(nodes) = detail
+            .strip_prefix(NO_CAPACITY)
+            .and_then(|s| s.strip_prefix(CAPACITY_DETAILS))
+    {
+        let mut reports: Vec<_> = candidates(nodes).collect();
+        if let Some(index) = reports.iter().position(|report| {
+            report
+                .strip_prefix(name)
+                .and_then(|suffix| suffix.strip_prefix(" needs "))
+                .and_then(shortfall_gb)
+                .is_some()
+        }) {
+            if index == 0 {
+                return reason;
+            }
+            reports[..=index].rotate_right(1);
+            return format!(
+                "{CAPACITY_WAIT_REASON} {NO_CAPACITY}{CAPACITY_DETAILS}\n{}. The existing environment is preserved.",
+                reports.join(";\n")
+            );
+        }
+    }
+
+    if let Some(next) = disk_wait_for(&reason, last.node_name.as_deref())
         && next.checking
         && (next.node_name.is_none() || next.node_name == last.node_name)
     {
