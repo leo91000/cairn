@@ -161,6 +161,7 @@ export type ActivityEntry
   }
   /** The coding agent compacted its context; the history above stays as it was. */
   | CompactionEntry
+  | { kind: 'expiration', id: string, time: number | null }
 
 /** A durable wait the agent scheduled with `sleep` or `wait_for`, then how it ended. */
 export interface ActivityWait {
@@ -597,6 +598,8 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
 
   // By run and item: a compaction's start and end update one divider.
   const compactions = new Map<string, CompactionEntry>()
+  // A live interruption and the subsequent cleanup report the same expiration.
+  const expirations = new Set<number>()
   for (const [eventIndex, stored] of events.entries()) {
     const event = stored
     placeCards(event.id)
@@ -613,6 +616,16 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
         if (compaction.state === 'running' && key.startsWith(`${event.chatId}:`))
           compaction.state = end
       }
+    }
+
+    const expiredAt = event.payload?.environmentExpiredAt
+    if (chat && event.type === 'status' && typeof expiredAt === 'number') {
+      if (!expirations.has(expiredAt)) {
+        expirations.add(expiredAt)
+        entries.push({ kind: 'expiration', id: `expiration:${expiredAt}`, time: expiredAt })
+      }
+
+      continue
     }
 
     // Context usage is a measurement the conversation header shows, not an activity.

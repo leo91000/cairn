@@ -126,39 +126,42 @@ test('expired environments retain the conversation and explain fresh resumption 
   workspace.service.store.put('chats', expiredChat)
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
-  const notice = page.getByRole('status').filter({ hasText: 'Environment expired.' })
+  const divider = page.locator('.activity-conversation').getByTestId('environment-expiration')
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
-  await expect(notice).toContainText('Send a message to restart with history.')
-  await expect(notice).toContainText('Unpushed changes are lost.')
-  const form = page.locator('.chat-composer')
-  const cardRadius = await form.evaluate(el => getComputedStyle(el).borderRadius)
-  await expect(notice).toHaveCSS('border-radius', cardRadius)
+  await expect(divider).toContainText('Environment expired')
+  await expect(divider).toContainText('Next message starts fresh with history.')
+  await expect(divider).toContainText('Unpushed changes are lost.')
+  await expect(page.locator('.chat-dock')).not.toContainText('Environment expired')
 
   await page.emulateMedia({ reducedMotion: 'reduce' })
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 844 })
-    await expect(page.getByRole('button', { name: 'Expand composer' })).toBeVisible()
-    const compact = await form.boundingBox()
-    expect(await notice.boundingBox()).toMatchObject({ x: compact!.x, width: compact!.width })
-    if (width === 1440)
-      expect((await notice.boundingBox())!.height).toBe(compact!.height)
+    await expect(divider).toBeInViewport()
     await composer.focus()
     await expect(page.getByRole('button', { name: 'Collapse composer' })).toBeVisible()
-    const expanded = await form.boundingBox()
-    expect(expanded!.width).toBeGreaterThan(compact!.width)
-    expect(await notice.boundingBox()).toMatchObject({ x: expanded!.x, width: expanded!.width })
+    await expect(divider).toBeInViewport()
     await composer.press('Escape')
   }
 
+  // The interruption and cleanup share a timestamp. They replace the fallback with one row.
+  const payload = { environmentExpiredAt: expiredChat.environmentExpiredAt, environmentExpirationCause: 'inactivity' }
+  workspace.service.store.event(chat.id, 'status', 'Environment expired', payload)
+  workspace.service.store.event(chat.id, 'status', 'Environment removed', payload)
   workspace.service.store.put('chats', {
     ...expiredChat,
     environmentRetryAfter: Date.now() + 3600_000,
     environmentError: 'Node unavailable',
   })
   await page.reload()
-  await expect(notice).toContainText('Cleanup will retry: Node unavailable')
-  await expect(notice).toContainText('Send a message to restart with history.')
+  await expect(page.getByRole('status').filter({ hasText: 'Cleanup will retry: Node unavailable' })).toBeVisible()
+  await expect(divider).toContainText('Next message starts fresh with history.')
   await expect(composer).toBeEditable()
+
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Continue the review.')
+  await page.reload()
+  await expect(divider).toHaveText('Environment expired')
+  await expect(page.locator('.activity-conversation').locator('.user-bubble > p:first-child, [data-testid="environment-expiration"]'))
+    .toHaveText(['Review the layout.', 'Environment expired', 'Continue the review.'])
 })
 
 test('a lost message acknowledgement retries the same submission without duplicating it', async ({ page, workspace }) => {

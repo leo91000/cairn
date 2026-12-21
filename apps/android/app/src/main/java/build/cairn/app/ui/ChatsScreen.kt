@@ -344,6 +344,8 @@ internal fun ChatPage(
             live.state?.artifacts,
             pendingWakeup?.id,
             pendingWakeup?.observation,
+            chat?.environmentExpired,
+            chat?.environmentExpiredAt,
         ) {
             deliveryTimeline(
                 timelineKeys.stabilize(
@@ -353,6 +355,8 @@ internal fun ChatPage(
                         chat = true,
                         pendingWakeup = pendingWakeup,
                         cards = live.entries,
+                        environmentExpired = chat?.environmentExpired == true,
+                        environmentExpiredAt = chat?.environmentExpiredAt,
                     ),
                 ),
                 live.state?.artifacts.orEmpty(),
@@ -1766,9 +1770,8 @@ internal fun ChatPage(
                             .align(Alignment.CenterHorizontally)
                     ) {
                         // Labels align with the error banner above.
-                        if (chat != null && chat.environmentExpired) {
-                            EnvironmentExpirationNotice(chat.environmentError)
-                        }
+                        if (chat?.environmentExpired == true && chat.environmentError != null)
+                            EnvironmentCleanupError(chat.environmentError)
                         val unconfirmed =
                             chat?.messages.orEmpty().filter {
                                 it.status == "cancelled" && it.returnedTo == null

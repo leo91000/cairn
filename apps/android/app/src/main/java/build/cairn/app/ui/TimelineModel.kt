@@ -87,6 +87,11 @@ internal fun proposedPlanApproval(
     return "${proposal.chatId}:${proposal.id}"
 }
 
+internal enum class EnvironmentExpiration {
+    CURRENT,
+    PAST,
+}
+
 internal data class TimelineEntry(
     val key: String,
     val events: List<ChatEvent>,
@@ -117,6 +122,7 @@ internal data class TimelineEntry(
     val planUpdate: PlanUpdate? = null,
     /** The coding agent compacted its context; the history above stays as it was. */
     val compaction: ContextCompaction? = null,
+    val expiration: EnvironmentExpiration? = null,
 )
 
 /**
@@ -129,6 +135,8 @@ internal fun timelineEntries(
     chat: Boolean = false,
     pendingWakeup: ChatWakeup? = null,
     cards: List<TimelineCard> = emptyList(),
+    environmentExpired: Boolean = false,
+    environmentExpiredAt: Long? = null,
 ): List<TimelineEntry> =
     Performance.measure(PerfOperation.TIMELINE) {
         val folded = mutableListOf<ChatEvent>()
@@ -290,6 +298,22 @@ internal fun timelineEntries(
         var planIndex: Int? = null
         // By run and item: a compaction's start and end update one divider.
         val compactions = mutableMapOf<String, Int>()
+        // A live interruption and the subsequent cleanup report the same expiration.
+        val expirations = mutableSetOf<Long>()
+        fun placeExpiration(at: Long?) {
+            flushActivity()
+            val current = environmentExpired && at == environmentExpiredAt
+            result.add(
+                TimelineEntry(
+                    "expiration:$at",
+                    emptyList(),
+                    false,
+                    expiration =
+                        if (current) EnvironmentExpiration.CURRENT else EnvironmentExpiration.PAST,
+                )
+            )
+        }
+
         // The wait still pending, by its wakeup ID, so that its result and resumption complete it.
         val waits = mutableMapOf<String, Int>()
         var openWait: Int? = null
@@ -309,6 +333,13 @@ internal fun timelineEntries(
         }
         for ((eventIndex, event) in folded.withIndex()) {
             placeCards(event.id)
+            if (chat && event.type == "status") {
+                val at = (event.payload?.get("environmentExpiredAt") as? JsonPrimitive)?.longOrNull
+                if (at != null) {
+                    if (expirations.add(at)) placeExpiration(at)
+                    continue
+                }
+            }
             // A compaction still running when its turn or run ends did not complete.
             compactionEnd(event.type, event.text)?.let { end ->
                 for ((key, index) in compactions) {
@@ -650,6 +681,14 @@ internal fun timelineEntries(
                 )
             )
         }
+        // An idle conversation may expire without a run to record a status event.
+        if (
+            chat &&
+                environmentExpired &&
+                environmentExpiredAt !in expirations &&
+                (environmentExpiredAt != null || expirations.isEmpty())
+        )
+            placeExpiration(environmentExpiredAt)
         val placed =
             if (moves.isEmpty()) result
             else {

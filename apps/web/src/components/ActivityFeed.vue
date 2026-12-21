@@ -75,7 +75,7 @@ import ChatNotice from './ChatNotice.vue'
 import ChatOutcome from './ChatOutcome.vue'
 import ChatQuotaRecovery from './ChatQuotaRecovery.vue'
 import ChatWaitCard from './ChatWaitCard.vue'
-import ContextCompaction from './ContextCompaction.vue'
+import ConversationDivider from './ConversationDivider.vue'
 import Icon from './Icon.vue'
 import MessageActions from './MessageActions.vue'
 import MessageAttachments from './MessageAttachments.vue'
@@ -100,6 +100,8 @@ const props = defineProps<{
   compactToolbar?: boolean
   panelOpen?: boolean
   chat?: boolean
+  environmentExpired?: boolean
+  environmentExpiredAt?: number | null
   outcome?: TaskOutcome | null
   deliverables?: Deliverable[]
   sending?: SendingMessage[]
@@ -170,7 +172,16 @@ const pendingWakeup = computed<ChatWakeup | null>((previous) => {
   return previous && next?.id === previous.id && JSON.stringify(next.observation) === JSON.stringify(previous.observation) ? previous : next
 })
 // Pending sends and file updates leave the interpreted timeline intact.
-const historyEntries = computed(() => activityEntries(props.events, props.chat, activityGroups.value, pendingWakeup.value, props.timeline))
+const historyEntries = computed(() => {
+  const history = activityEntries(props.events, props.chat, activityGroups.value, pendingWakeup.value, props.timeline)
+  // An idle conversation may expire without a run to record a status event.
+  if (props.environmentExpired && !history.some(entry => entry.kind === 'expiration' && (props.environmentExpiredAt == null || entry.time === props.environmentExpiredAt))) {
+    const time = props.environmentExpiredAt ?? null
+    history.push({ kind: 'expiration', id: `expiration:${time}`, time })
+  }
+
+  return history
+})
 const entries = computed(() => {
   if (!props.sending?.length && !props.deliverables?.length)
     return historyEntries.value
@@ -1515,7 +1526,11 @@ defineExpose({
                   <SubagentTeam v-else-if="entry.kind === 'team'" :agents="entry.agents" :active="active" />
                   <PlanCard v-else-if="entry.kind === 'plan'" :plan="entry.plan" :live="entry.id === livePlan && !!plan" />
                   <PlanUpdate v-else-if="entry.kind === 'plan-update'" :change="entry.change" :progress="entry.progress" />
-                  <ContextCompaction v-else-if="entry.kind === 'compaction'" :entry="entry" />
+                  <ConversationDivider v-else-if="entry.kind === 'compaction'" :compaction="entry" />
+                  <ConversationDivider
+                    v-else-if="entry.kind === 'expiration'"
+                    :current-expiration="environmentExpired && entry.time === (environmentExpiredAt ?? null)"
+                  />
                   <ChatWaitCard
                     v-else-if="entry.kind === 'wait'"
                     :wait="entry.wait"

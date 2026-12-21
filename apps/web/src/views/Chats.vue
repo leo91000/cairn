@@ -713,7 +713,7 @@ const delivery = computed(() => chatDelivery(detail.value, timeline.value, outgo
 const dock = ref<HTMLElement>()
 const dockHeight = ref(0)
 const feedShown = computed(() => !(route.params.id && !detail.value) && !inactive.value
-  && !!(detail.value?.execution || timeline.value.length || delivery.value.sending.length))
+  && !!(detail.value?.execution || detail.value?.environmentExpired || timeline.value.length || delivery.value.sending.length))
 const dockOverlap = computed(() => feedShown.value ? dockHeight.value : 0)
 const dockResize = new ResizeObserver(() => {
   dockHeight.value = dock.value?.offsetHeight ?? 0
@@ -2065,7 +2065,7 @@ function key(event: KeyboardEvent) {
               {{ error || detail?.lifecycleError }}
             </UiAlert>
           </div>
-          <div v-else-if="!detail?.execution && !timeline.length && !delivery.sending.length" class="chat-chooser flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">
+          <div v-else-if="!detail?.execution && !detail?.environmentExpired && !timeline.length && !delivery.sending.length" class="chat-chooser flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">
             <div class="m-auto flex w-full max-w-170 shrink-0 flex-col items-center">
               <AgentAvatar
                 v-if="selectedAgent"
@@ -2169,6 +2169,8 @@ function key(event: KeyboardEvent) {
             :sending="delivery.sending"
             :events="events"
             :timeline="timeline"
+            :environment-expired="detail?.environmentExpired"
+            :environment-expired-at="detail?.environmentExpiredAt"
             :read-only="readOnly"
             :quota="quota"
             :chat-id="detail?.id"
@@ -2222,18 +2224,12 @@ function key(event: KeyboardEvent) {
             class="mx-auto w-full max-w-205 shrink-0 px-5 pb-1 pt-3 phone:px-0 phone:pt-2"
           >
             <UiNotice
-              v-if="detail?.environmentExpired"
+              v-if="detail?.environmentExpired && detail.environmentError"
               role="status"
               class="mb-3"
               tone="info"
             >
-              <p>
-                <strong class="font-semibold">Environment expired.</strong>
-                Send a message to restart with history. Unpushed changes are lost.
-              </p>
-              <p v-if="detail.environmentError">
-                Cleanup will retry: {{ detail.environmentError }}
-              </p>
+              Cleanup will retry: {{ detail.environmentError }}
             </UiNotice>
             <ChatQuestions
               v-if="detail"
