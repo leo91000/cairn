@@ -190,6 +190,25 @@ fn state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionState> {
     })
 }
 
+/// Keep the shape consumed by uses_vm and run_projects without materializing
+/// frozen prompts, skill sources or the catalogue of available projects.
+fn scheduling_run(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Value> {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Selection {
+        agent: Value,
+        project: Value,
+        projects: Value,
+    }
+
+    let selection: Selection = columns::optional_json(row, index)?.unwrap_or_default();
+    let mut run = Value::Null;
+    run["snapshot"]["agent"] = selection.agent;
+    run["snapshot"]["project"] = selection.project;
+    run["snapshot"]["projects"] = selection.projects;
+    Ok(run)
+}
+
 fn record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     let boundary: String = row.get(28)?;
     Ok(RunRecord {
@@ -387,28 +406,32 @@ impl Db<'_> {
             .optional()?)
     }
 
-    pub(crate) fn queued_run_records(&self) -> Result<Vec<RunRecord>> {
-        self.run_records(RunStatus::Queued)
+    /// Initial scheduler scan only. Admission reloads the full record under the
+    /// preparation lock, including the wakeup, placement and execution boundary.
+    pub(crate) fn queued_run_candidates(&self) -> Result<Vec<(ExecutionState, Value)>> {
+        let mut query = self.0.prepare_cached(&format!(
+            "SELECT {STATE_COLUMNS},s.snapshot
+             FROM conversation_executions e
+             LEFT JOIN conversation_snapshots s ON s.chat_id=e.chat_id
+             WHERE e.status='queued' ORDER BY e.created_at"
+        ))?;
+        Ok(query
+            .query_map([], |row| Ok((state_row(row)?, scheduling_run(row, 27)?)))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
-    fn run_records(&self, status: RunStatus) -> Result<Vec<RunRecord>> {
-        self.read_consistent(|db| {
-            let mut records =
-                db.0.prepare_cached(&format!(
-                    "SELECT {STATE_COLUMNS},s.snapshot,e.boundary,{}
-                     FROM conversation_executions e
-                     LEFT JOIN conversation_snapshots s ON s.chat_id=e.chat_id
-                     WHERE e.status=? ORDER BY e.created_at",
-                    placement_columns_aliased()
-                ))?
-                .query_map([status.as_str()], record_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut wakeups = db.wakeups(None)?;
-            for record in &mut records {
-                record.wakeup = wakeups.remove(&record.state.chat_id);
-            }
-            Ok(records)
-        })
+    pub(crate) fn active_scheduling_run(&self, id: &str) -> Result<Value> {
+        let mut query = self.0.prepare_cached(
+            "SELECT s.snapshot FROM conversation_executions e
+             LEFT JOIN conversation_snapshots s ON s.chat_id=e.chat_id
+             WHERE e.chat_id=?",
+        )?;
+        required(
+            query
+                .query_row([id], |row| scheduling_run(row, 0))
+                .optional()?,
+            "Run not found",
+        )
     }
 
     pub fn run_snapshot(&self, chat_id: &str) -> Result<Option<ConversationSnapshot>> {
