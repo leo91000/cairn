@@ -416,7 +416,7 @@ test('retained questions without a reply stay accessible after reopening', async
   const fullscreen = page.getByRole('dialog', { name: 'Fullscreen activity' })
   await expect(fullscreen.getByRole('status').and(page.getByTestId('side-question-status'))).toHaveCount(1)
   await fullscreen.getByRole('button', { name: 'Conversation panel' }).click()
-  await page.getByTestId('side-question-button').click()
+  await page.getByRole('dialog', { name: 'Conversation panel', exact: true }).getByTestId('side-question-button').click()
   await expect(panel.getByText('General question', { exact: true })).toBeVisible()
   await panel.getByRole('button', { name: 'Close dialog' }).click()
   await fullscreen.getByRole('button', { name: 'Exit fullscreen', exact: true }).click()
