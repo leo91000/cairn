@@ -87,10 +87,7 @@ internal fun proposedPlanApproval(
     return "${proposal.chatId}:${proposal.id}"
 }
 
-internal enum class EnvironmentExpiration {
-    CURRENT,
-    PAST,
-}
+internal data class EnvironmentExpiration(val at: Long?, val current: Boolean)
 
 internal data class TimelineEntry(
     val key: String,
@@ -137,6 +134,7 @@ internal fun timelineEntries(
     cards: List<TimelineCard> = emptyList(),
     environmentExpired: Boolean = false,
     environmentExpiredAt: Long? = null,
+    hasOlder: Boolean = false,
 ): List<TimelineEntry> =
     Performance.measure(PerfOperation.TIMELINE) {
         val folded = mutableListOf<ChatEvent>()
@@ -300,19 +298,14 @@ internal fun timelineEntries(
         val compactions = mutableMapOf<String, Int>()
         // A live interruption and the subsequent cleanup report the same expiration.
         val expirations = mutableSetOf<Long>()
-        fun placeExpiration(at: Long?) {
-            flushActivity()
-            val current = environmentExpired && at == environmentExpiredAt
-            result.add(
-                TimelineEntry(
-                    "expiration:$at",
-                    emptyList(),
-                    false,
-                    expiration =
-                        if (current) EnvironmentExpiration.CURRENT else EnvironmentExpiration.PAST,
-                )
+        fun expirationEntry(at: Long?) =
+            TimelineEntry(
+                "expiration:$at",
+                emptyList(),
+                false,
+                expiration =
+                    EnvironmentExpiration(at, environmentExpired && at == environmentExpiredAt),
             )
-        }
 
         // The wait still pending, by its wakeup ID, so that its result and resumption complete it.
         val waits = mutableMapOf<String, Int>()
@@ -336,7 +329,10 @@ internal fun timelineEntries(
             if (chat && event.type == "status") {
                 val at = (event.payload?.get("environmentExpiredAt") as? JsonPrimitive)?.longOrNull
                 if (at != null) {
-                    if (expirations.add(at)) placeExpiration(at)
+                    if (expirations.add(at)) {
+                        flushActivity()
+                        result.add(expirationEntry(at))
+                    }
                     continue
                 }
             }
@@ -681,28 +677,45 @@ internal fun timelineEntries(
                 )
             )
         }
-        // An idle conversation may expire without a run to record a status event.
-        if (
-            chat &&
-                environmentExpired &&
-                environmentExpiredAt !in expirations &&
-                (environmentExpiredAt != null || expirations.isEmpty())
-        )
-            placeExpiration(environmentExpiredAt)
         val placed =
             if (moves.isEmpty()) result
             else {
                 // Each moved card goes before the entry at its target, in one pass.
                 val arriving = moves.entries.groupBy({ it.value }, { it.key })
-                buildList(result.size) {
+                ArrayList<TimelineEntry>(result.size).apply {
                     for (index in 0..result.size) {
                         arriving[index]?.sorted()?.forEach { add(result[it]) }
                         if (index < result.size && index !in moves) add(result[index])
                     }
                 }
             }
+        if (chat && environmentExpiredAt !in expirations) {
+            if (environmentExpired && (environmentExpiredAt != null || expirations.isEmpty()))
+                placed.add(expirationEntry(environmentExpiredAt))
+            else if (environmentExpiredAt != null)
+                placed.expirationIndex(environmentExpiredAt, hasOlder)?.let { index ->
+                    placed.add(index, expirationEntry(environmentExpiredAt))
+                }
+        }
         placed
     }
+
+private fun TimelineEntry.messageTime(): Long? {
+    if (!message || card == null) return null
+    return (card.content as? TimelineContent.A)?.sentAt ?: card.createdAt
+}
+
+// A fork may expire before its first run, leaving only the chat timestamp.
+// Restore the divider after resumption once its part of the history is loaded.
+private fun List<TimelineEntry>.expirationIndex(at: Long, hasOlder: Boolean): Int? {
+    var inWindow = !hasOlder
+    for ((index, entry) in withIndex()) {
+        val time = entry.messageTime() ?: continue
+        if (time > at) return index.takeIf { inWindow }
+        inWindow = true
+    }
+    return null
+}
 
 // Where a scheduled wait's card is placed: its turn ended, or a message or another wait event came.
 private val WAIT_BOUNDARIES =
@@ -748,11 +761,14 @@ internal fun deliveryTimeline(
     for (file in latest) {
         var position = entries.lastIndex
         for ((index, entry) in entries.withIndex()) {
-            val card = entry.card?.takeIf { entry.message } ?: continue
-            val sent = card.content as? TimelineContent.A
-            val time = sent?.sentAt ?: card.createdAt
+            val expiredAt = entry.expiration?.at
+            if (expiredAt != null && expiredAt >= file.createdAt) {
+                position = index - 1
+                break
+            }
+            val time = entry.messageTime() ?: continue
             if (time < file.createdAt) continue
-            position = if (sent != null) index - 1 else index
+            position = if (entry.card?.content is TimelineContent.A) index - 1 else index
             break
         }
         groups.getOrPut(position) { mutableListOf() }.add(file)

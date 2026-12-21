@@ -82,6 +82,29 @@ describe('published deliverables', () => {
     expect(after[0]).not.toBe(before[1])
   })
 
+  it('keeps a publication before expiration when the agent stopped without replying', () => {
+    const entries: ActivityEntry[] = [
+      {
+        kind: 'message',
+        role: 'user',
+        id: 'a',
+        time: 1,
+        text: 'Create',
+      },
+      { kind: 'expiration', id: 'expiration:3', time: 3 },
+      {
+        kind: 'message',
+        role: 'user',
+        id: 'b',
+        time: 4,
+        text: 'Continue',
+      },
+    ]
+    const files = [image('file', 1, 2), image('new', 2, 5, 'turn2')]
+    expect(deliveryEntries(entries, files).map(entry => entry.id))
+      .toEqual(['a', 'deliverables:after:a', 'expiration:3', 'b', 'deliverables:after:b'])
+  })
+
   it('shows published files before an unfinished answer and never crosses a later user message', () => {
     const entries: ActivityEntry[] = [{
       kind: 'message',

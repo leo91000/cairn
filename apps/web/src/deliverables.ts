@@ -54,6 +54,11 @@ export function deliveryEntries(entries: ActivityEntry[], files: Deliverable[]) 
     let position = entries.length - 1
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index]
+      if (entry.kind === 'expiration' && entry.time != null && entry.time >= file.createdAt) {
+        position = index - 1
+        break
+      }
+
       if (entry.kind !== 'message' || entry.time < file.createdAt)
         continue
       position = entry.role === 'user' ? index - 1 : index

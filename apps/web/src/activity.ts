@@ -163,6 +163,32 @@ export type ActivityEntry
   | CompactionEntry
   | { kind: 'expiration', id: string, time: number | null }
 
+/**
+ * A fork can expire before its first run, leaving only the chat timestamp.
+ * Keep that boundary after resumption, once its part of the history is loaded.
+ */
+export function withChatExpiration(entries: ActivityEntry[], expired: boolean, at: number | null, more: boolean): ActivityEntry[] {
+  if (!expired && at == null)
+    return entries
+  if (entries.some(entry => entry.kind === 'expiration' && (at == null || entry.time === at)))
+    return entries
+
+  const divider: ActivityEntry = { kind: 'expiration', id: `expiration:${at}`, time: at }
+  if (expired || at == null)
+    return [...entries, divider]
+
+  let inWindow = !more
+  for (const [index, entry] of entries.entries()) {
+    if (entry.kind !== 'message')
+      continue
+    if (entry.time > at)
+      return inWindow ? entries.toSpliced(index, 0, divider) : entries
+    inWindow = true
+  }
+
+  return entries
+}
+
 /** A durable wait the agent scheduled with `sleep` or `wait_for`, then how it ended. */
 export interface ActivityWait {
   /** Absent when the condition had already completed and the agent never waited. */

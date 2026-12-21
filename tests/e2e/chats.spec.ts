@@ -164,6 +164,27 @@ test('expired environments retain the conversation and explain fresh resumption 
     .toHaveText(['Review the layout.', 'Environment expired', 'Continue the review.'])
 })
 
+test('a fork that expired before its first run retains the divider on resumption', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Original request')
+  const fork = await workspace.api(`/api/chats/${chat.id}/fork`, 'POST', { chatId: chat.id, requestId: randomUUID() })
+  workspace.service.store.put('chats', {
+    ...workspace.service.store.get('chats', fork.id)!,
+    environmentExpired: true,
+    environmentExpiredAt: Date.now(),
+  })
+
+  await page.goto(workspacePath(`/chats/${fork.id}`))
+  await authenticateWorkspace(page)
+  const divider = page.getByTestId('environment-expiration')
+  await expect(divider).toContainText('Next message starts fresh with history.')
+
+  await sendMessageAndWaitForSuccess(workspace, fork.id, 'Resume the fork')
+  await page.reload()
+  await expect(page.locator('.activity-conversation').locator('.user-bubble > p:first-child, [data-testid="environment-expiration"]'))
+    .toHaveText(['Original request', 'Environment expired', 'Resume the fork'])
+})
+
 test('a lost message acknowledgement retries the same submission without duplicating it', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const attempts: { id: string, chatId: string }[] = []

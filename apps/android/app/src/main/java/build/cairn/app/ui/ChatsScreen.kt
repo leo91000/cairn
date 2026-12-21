@@ -346,6 +346,7 @@ internal fun ChatPage(
             pendingWakeup?.observation,
             chat?.environmentExpired,
             chat?.environmentExpiredAt,
+            live.hasOlder,
         ) {
             deliveryTimeline(
                 timelineKeys.stabilize(
@@ -357,6 +358,7 @@ internal fun ChatPage(
                         cards = live.entries,
                         environmentExpired = chat?.environmentExpired == true,
                         environmentExpiredAt = chat?.environmentExpiredAt,
+                        hasOlder = live.hasOlder,
                     ),
                 ),
                 live.state?.artifacts.orEmpty(),

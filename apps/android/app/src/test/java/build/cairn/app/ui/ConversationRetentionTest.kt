@@ -34,15 +34,18 @@ class ConversationRetentionTest : ConversationRetentionCases() {
             )
         assertEquals(listOf("expiration:1", "expiration:3"), current.map { it.key })
         assertEquals(
-            listOf(EnvironmentExpiration.PAST, EnvironmentExpiration.CURRENT),
+            listOf(EnvironmentExpiration(1, false), EnvironmentExpiration(3, true)),
             current.map { it.expiration },
         )
 
         val resumed = timelineEntries(events, chat = true, environmentExpiredAt = 3)
         assertEquals(current.map { it.key }, resumed.map { it.key })
-        assertEquals(List(2) { EnvironmentExpiration.PAST }, resumed.map { it.expiration })
+        assertEquals(
+            listOf(EnvironmentExpiration(1, false), EnvironmentExpiration(3, false)),
+            resumed.map { it.expiration },
+        )
 
         val withoutRun = timelineEntries(emptyList(), chat = true, environmentExpired = true)
-        assertEquals(EnvironmentExpiration.CURRENT, withoutRun.single().expiration)
+        assertEquals(EnvironmentExpiration(null, true), withoutRun.single().expiration)
     }
 }

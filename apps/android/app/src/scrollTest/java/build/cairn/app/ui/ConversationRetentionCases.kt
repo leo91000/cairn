@@ -18,7 +18,8 @@ abstract class ConversationRetentionCases {
 
     @Test
     fun expiredEnvironmentExplainsWhatSurvivesOnlyUntilResumption() {
-        val expiration = androidx.compose.runtime.mutableStateOf(EnvironmentExpiration.CURRENT)
+        val expiration =
+            androidx.compose.runtime.mutableStateOf(EnvironmentExpiration(1, current = true))
         compose.setContent {
             MaterialTheme { EnvironmentExpirationRow(expiration.value) }
         }
@@ -27,7 +28,7 @@ abstract class ConversationRetentionCases {
             "Environnement expiré. Reprise au prochain message avec l’historique. Modifications non poussées perdues."
         )
 
-        compose.runOnIdle { expiration.value = EnvironmentExpiration.PAST }
+        compose.runOnIdle { expiration.value = EnvironmentExpiration(1, current = false) }
         divider.assertContentDescriptionEquals("Environnement expiré")
     }
 

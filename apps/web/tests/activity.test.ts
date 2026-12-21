@@ -1,5 +1,6 @@
 import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
+import type { ActivityEntry } from '../src/activity'
 import { describe, expect, it } from 'vitest'
 import corpus from '../../../tests/fixtures/timeline-corpus.json'
 import {
@@ -8,6 +9,7 @@ import {
   FOLDED_ACTIVITY,
   proposedPlanApproval,
   teamEntries,
+  withChatExpiration,
 } from '../src/activity'
 
 // The server's UI events and timeline cards for the same three-engine corpus Android renders.
@@ -27,6 +29,24 @@ function shown(run: CorpusRun) {
 }
 
 describe('conversation activity', () => {
+  it('restores a timestamp-only expiration once the earlier page is loaded', () => {
+    const earlier: ActivityEntry = {
+      kind: 'message',
+      id: 'a',
+      time: 1,
+      text: 'Original',
+    }
+    const later: ActivityEntry = {
+      kind: 'message',
+      id: 'b',
+      time: 3,
+      text: 'Resume',
+    }
+    expect(withChatExpiration([later], false, 2, true)).toEqual([later])
+    expect(withChatExpiration([earlier, later], false, 2, true).map(entry => entry.id))
+      .toEqual(['a', 'expiration:2', 'b'])
+  })
+
   it('binds proposal approval to the server card when delivery events are only markers', () => {
     const user = codex.entries.find(card => card.content.kind === 'userMessage')!
     if (user.content.kind !== 'userMessage')

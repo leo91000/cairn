@@ -28,6 +28,7 @@ import {
   ActivityGroups,
   FOLDED_ACTIVITY,
   proposedPlanApproval,
+  withChatExpiration,
 } from '../activity'
 import { currentPlan } from '../agent-plan'
 import { deliveryEntries } from '../deliverables'
@@ -174,13 +175,7 @@ const pendingWakeup = computed<ChatWakeup | null>((previous) => {
 // Pending sends and file updates leave the interpreted timeline intact.
 const historyEntries = computed(() => {
   const history = activityEntries(props.events, props.chat, activityGroups.value, pendingWakeup.value, props.timeline)
-  // An idle conversation may expire without a run to record a status event.
-  if (props.environmentExpired && !history.some(entry => entry.kind === 'expiration' && (props.environmentExpiredAt == null || entry.time === props.environmentExpiredAt))) {
-    const time = props.environmentExpiredAt ?? null
-    history.push({ kind: 'expiration', id: `expiration:${time}`, time })
-  }
-
-  return history
+  return withChatExpiration(history, !!props.environmentExpired, props.environmentExpiredAt ?? null, props.more)
 })
 const entries = computed(() => {
   if (!props.sending?.length && !props.deliverables?.length)

@@ -427,6 +427,35 @@ class TimelineTest {
     }
 
     @Test
+    fun `timestamp-only expiration returns with the page containing the previous messages`() {
+        val (events, cards) = withTimeline(listOf(event(1, "chat.user"), event(4, "chat.user")))
+        fun history(start: Int) =
+            timelineEntries(
+                events.drop(start),
+                chat = true,
+                cards = cards.drop(start),
+                environmentExpiredAt = 3000,
+                hasOlder = true,
+            )
+        assertEquals(listOf("user:4"), history(1).map { it.key })
+        val entries = history(0)
+        assertEquals(listOf("user:1", "expiration:3000", "user:4"), entries.map { it.key })
+
+        // A file published without a subsequent reply stays above the divider.
+        val file =
+            build.cairn.app.data.Deliverable(
+                id = "file",
+                chatId = "chat",
+                key = "report",
+                createdAt = 2000,
+            )
+        assertEquals(
+            listOf("user:1", "files:user:1", "expiration:3000", "user:4"),
+            deliveryTimeline(entries, listOf(file)).map { it.key },
+        )
+    }
+
+    @Test
     fun `publication before a new user message remains before that message`() {
         val file =
             build.cairn.app.data.Deliverable(

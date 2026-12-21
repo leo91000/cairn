@@ -12,7 +12,7 @@ internal fun EnvironmentExpirationRow(expiration: EnvironmentExpiration) {
     ConversationDivider(
         title = "Environnement expiré",
         detail =
-            if (expiration == EnvironmentExpiration.CURRENT)
+            if (expiration.current)
                 "Reprise au prochain message avec l’historique. Modifications non poussées perdues."
             else "",
         icon = CairnIcons.Hourglass,
