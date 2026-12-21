@@ -192,4 +192,15 @@ function time(timestamp: number) {
   .switcher-content { max-height: calc(min(82dvh, 100dvh - env(safe-area-inset-top) - 16px) - env(safe-area-inset-bottom)); }
   .chat-switcher::backdrop { background: #0a091080; backdrop-filter: blur(3px); }
 }
+/* Short windows need the search field and results in the same scroll area. */
+@media (max-height: 480px) {
+  .switcher-content {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .switcher-content nav {
+    flex: none;
+    overflow: visible;
+  }
+}
 </style>

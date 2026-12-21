@@ -5,6 +5,7 @@ import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import {
   signIn as authenticateWorkspace,
   expect,
+  openChatDetails,
   test,
   useRelayForHttpMocks,
   workspacePath,
@@ -455,7 +456,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await authenticateWorkspace(page)
   const overview = page.getByRole('button', { name: 'Conversation panel', exact: true })
   await overview.click()
-  const runner = page.getByRole('button', { name: 'Node Recovery server' })
+  const runner = page.getByRole('button', { name: 'Execution node', exact: true })
   await runner.click()
   const placementDialog = page.getByRole('dialog', { name: 'Execution node', exact: true })
   await expect(placementDialog.getByRole('button', { name: 'Move…' })).toBeVisible()
@@ -464,8 +465,8 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await page.getByRole('button', { name: 'Close conversation panel' }).click()
   // Routine local storage stays out of the header; the menu names the node.
   const chip = page.locator('.chat-header').getByRole('button', { name: /^Execution node/ })
-  const details = page.getByRole('button', { name: 'Chat details', exact: true })
-  const nodeAction = page.getByRole('menu', { name: 'Chat details', exact: true }).getByRole('menuitem', { name: 'Execution node', exact: true })
+  const details = overview
+  const nodeAction = runner
   await details.click()
   await expect(nodeAction).toHaveAccessibleDescription(/^Recovery server · /)
   await expect(nodeAction).toHaveAccessibleDescription('Recovery server · Local disk', { timeout: 30000 })
@@ -491,7 +492,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect.poll(async () => (await workspace.api(`/api/nodes/placement/${chat.id}`)).pinnedNodeId).toBe(node.nodeId)
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
-  await expect(details).toBeFocused()
+  await expect(nodeAction).toBeFocused()
   // A legacy native file workspace is only saved once execution stops.
   workspace.service.store.updateRun(chat.id, {
     status: 'running',
@@ -499,7 +500,6 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     storage: { mode: 'native', localBytes: 191392768 },
   } as any)
   await heartbeat()
-  await details.click()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
   // A running native conversation synchronizes like a VM: its last sync stays visible.
   workspace.service.store.updateRun(chat.id, { storage: { mode: 'native', localBytes: 191392768 } } as any)
@@ -545,7 +545,6 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     },
   } as any)
   await heartbeat()
-  await details.click()
   await expect(nodeAction).toHaveAccessibleDescription('Recovery server · Local disk', { timeout: 15000 })
   await nodeAction.click()
   await expect(panel).toContainText('Local VM disk image')
@@ -559,30 +558,27 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   } as any)
   await heartbeat()
   // A full disk is visible in the header.
-  await expect(chip).toHaveText('Disk full', { timeout: 15000 })
-  await expect(chip).toHaveAccessibleName('Execution node: Disk full')
-  // The chip appears already filled, so the header's mounted live region announces it.
+  await expect(nodeAction).toHaveAccessibleDescription(/Disk full/, { timeout: 15000 })
   await expect(page.locator('.chat-header .sr-only[role="status"]')).toHaveText('Disk full')
   await expect(panel).toContainText('Paused until disk space is available.')
   await page.screenshot({ path: 'test-results/execution-desktop.png' })
   await page.keyboard.press('Escape')
-  await expect(details).toBeFocused()
-  // On a narrow tablet the chip shortens rather than running under the actions.
+  await expect(nodeAction).toBeFocused()
+  await page.getByRole('button', { name: 'Close conversation panel' }).click()
   for (const width of [1440, 700]) {
     await page.setViewportSize({ width, height: 720 })
-    const chipBox = (await chip.boundingBox())!
-    const actions = (await page.locator('.chat-header > div').last().boundingBox())!
-    expect(chipBox.x + chipBox.width).toBeLessThanOrEqual(actions.x)
+    await expect(details).toHaveAccessibleDescription(/Disk full/)
+    await expect(chip).toHaveCount(0)
   }
 
   await page.setViewportSize({ width: 1280, height: 720 })
   // A node problem already there when the conversation opens is not news.
   await page.reload()
-  await expect(chip).toHaveText('Disk full')
+  await expect(details).toHaveAccessibleDescription(/Disk full/)
   await page.waitForTimeout(1500)
   await expect(page.locator('.chat-header .sr-only[role="status"]')).toHaveText('')
-  // Opened from the chip, the panel keeps it until it closes; focus then falls back to ⋯ once it is gone.
-  await chip.click()
+  await details.click()
+  await nodeAction.click()
   await expect(panel).toBeVisible()
   workspace.service.store.updateRun(chat.id, {
     storage: {
@@ -592,17 +588,18 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     },
   } as any)
   await heartbeat()
-  await expect(chip).toHaveAccessibleName('Execution node: Local disk', { timeout: 15000 })
+  await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
   await expect(chip).toHaveCount(0)
-  await expect(details).toBeFocused()
+  await expect(nodeAction).toBeFocused()
+  await page.getByRole('button', { name: 'Close conversation panel' }).click()
   await page.setViewportSize({ width: 390, height: 844 })
   // Phones reach the runner from the conversation menu and the Connection sheet, not above the conversation.
   const header = page.getByRole('button', { name: 'Execution node', exact: true }).filter({ visible: true })
   await expect(header).toHaveCount(0)
   await details.click()
-  const sheet = page.getByRole('dialog', { name: 'Chat details', exact: true })
+  const sheet = page.getByTestId('conversation-panel')
   await expect(sheet.getByRole('button', { name: 'Execution node', exact: true })).toHaveAccessibleDescription(/^Recovery server · /)
   // The menu entry opens the details as a bottom sheet, then gives focus back to ⋯.
   await sheet.getByRole('button', { name: 'Execution node', exact: true }).click()
@@ -610,8 +607,8 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   expect(Math.round((await panel.boundingBox())!.y + (await panel.boundingBox())!.height)).toBe(844)
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
-  await expect(details).toBeFocused()
-  await details.click()
+  await expect(nodeAction).toBeFocused()
+  await sheet.locator('summary').click()
   await sheet.getByRole('button', { name: 'Connection', exact: true }).click()
   const connection = page.getByRole('dialog', { name: 'Connection', exact: true })
   await expect(connection.getByRole('button', { name: 'Execution node', exact: true })).toContainText('Recovery server')
@@ -683,14 +680,15 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await page.reload()
   // Members see no execution node: neither in the desktop dropdown nor in the phone sheet.
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.getByRole('button', { name: 'Chat details', exact: true }).click()
-  await expect(page.getByRole('menu', { name: 'Chat details', exact: true }).getByRole('menuitem', { name: 'Connection', exact: true })).toBeVisible()
-  await expect(page.getByRole('menu', { name: 'Chat details', exact: true }).getByRole('menuitem', { name: 'Execution node', exact: true })).toHaveCount(0)
+  const desktop = await openChatDetails(page)
+  await expect(desktop.action('Connection')).toBeVisible()
+  await expect(desktop.action('Execution node')).toHaveCount(0)
   await page.keyboard.press('Escape')
+  await expect(desktop.details).toHaveCount(0)
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.getByRole('button', { name: 'Chat details', exact: true }).click()
-  await expect(page.getByRole('dialog', { name: 'Chat details', exact: true }).getByRole('button', { name: 'Execution node', exact: true })).toHaveCount(0)
-  await page.getByRole('dialog', { name: 'Chat details', exact: true }).getByRole('button', { name: 'Connection', exact: true }).click()
+  const phone = await openChatDetails(page)
+  await expect(phone.action('Execution node')).toHaveCount(0)
+  await phone.action('Connection').click()
   await expect(connection.getByText('Role', { exact: true }).locator('..')).toContainText('Member')
   await expect(connection.getByText('Runner', { exact: true })).toHaveCount(0)
   await expect(connection.getByRole('button', { name: 'Execution node', exact: true })).toHaveCount(0)
@@ -1063,8 +1061,7 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
     })
     await page.goto(workspacePath(`/chats/${chat.id}`))
     await authenticateWorkspace(page)
-    await page.getByRole('button', { name: 'Chat details', exact: true }).click()
-    await page.getByRole('menuitem', { name: 'Execution node', exact: true }).click()
+    await (await openChatDetails(page)).action('Execution node').click()
     await page.getByRole('button', { name: 'Migrate this conversation…', exact: true }).click()
     const confirm = page.getByRole('dialog', { name: 'Migrate this conversation?', exact: true })
     await expect(confirm).toContainText('fresh engine session')

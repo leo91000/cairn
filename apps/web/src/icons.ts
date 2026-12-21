@@ -161,4 +161,5 @@ export const SquareFunction = 'i-lucide-square-function' as const
 export const Variable = 'i-lucide-variable' as const
 export const Webhook = 'i-lucide-webhook' as const
 export const UserCheck = 'i-lucide-user-check' as const
+export const PanelLeft = 'i-lucide-panel-left' as const
 export const PanelRight = 'i-lucide-panel-right' as const

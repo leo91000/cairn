@@ -38,7 +38,7 @@ type Mode = 'automatic' | 'preferred' | 'fixed'
 const props = withDefaults(defineProps<{
   run: ConversationExecution
   /** `attention` shows the chip only while the node needs attention or is changing; routine sync stays in the menu. */
-  variant?: 'chip' | 'attention'
+  variant?: 'chip' | 'attention' | 'panel'
   /** The visible control that takes focus when neither the opener nor the chip can. */
   fallbackFocus?: () => HTMLElement | undefined
 }>(), { variant: 'chip' })
@@ -125,7 +125,7 @@ const attention = computed(() => {
 // A chip whose panel is open stays until it closes, so focus can return to it.
 // The first placement answered, or failed: either way the node's state is known for now.
 const settled = computed(() => loaded.value || !!error.value)
-const showChip = computed(() => props.variant === 'chip' || attention.value || (open.value && !opener.value))
+const showChip = computed(() => props.variant === 'chip' || (props.variant === 'attention' && attention.value) || (open.value && !opener.value))
 // A focused chip that goes away hands focus on instead of dropping it to the page.
 watch(showChip, async (shown) => {
   if (shown || !chip.value || document.activeElement !== chip.value)
@@ -241,7 +241,7 @@ function close(returnFocus = false) {
   open.value = false
   if (returnFocus) {
     // A window crossing a breakpoint can hide the opener or the chip: focus the first one still shown.
-    const chipStays = props.variant === 'chip' || attention.value
+    const chipStays = props.variant === 'chip' || (props.variant === 'attention' && attention.value)
     const target = [opener.value, chipStays ? chip.value : undefined].find(element => element?.isConnected && element.getClientRects().length)
       ?? props.fallbackFocus?.()
     target?.focus()
