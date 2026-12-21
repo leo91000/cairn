@@ -324,7 +324,8 @@ internal fun InlineHtmlPreview(
         var running by remember(html) { mutableStateOf(false) }
         val reveal = remember(html, running) { Animatable(0f) }
         val moving = motionAllowed()
-        if (!running || reveal.value < 1f) {
+        val revealed by remember(reveal) { derivedStateOf { reveal.value == 1f } }
+        if (!revealed) {
             InertWebPage(html, alt, previewOnly = true) { page ->
                 page(
                     Modifier.graphicsLayer {
@@ -384,6 +385,9 @@ internal fun InlineHtmlPreview(
                     )
                 }
             }
+            // The circular clip only affects drawing. Shield the whole live page
+            // from taps until it is visible, keeping Stop and Open above it.
+            if (!revealed) Box(Modifier.matchParentSize().pointerInput(Unit) {})
             if (!visible)
                 CircularProgressIndicator(Modifier.align(Alignment.Center), color = Color.White)
         }

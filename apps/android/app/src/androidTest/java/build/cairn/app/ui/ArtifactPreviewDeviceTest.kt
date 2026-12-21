@@ -376,6 +376,46 @@ class ArtifactPreviewDeviceTest {
     }
 
     @Test
+    fun hiddenPageControlsCannotReceiveTapsDuringReveal() {
+        compose.setContent {
+            InlineHtmlPreview(
+                "<body style='background:lime'><script>document.body.style.background='red';" +
+                    "window.onpointerdown=()=>document.body.style.background='blue'</script>",
+                "demo.html",
+                false,
+                selected = true,
+                pauseFollow = {},
+            ) {}
+        }
+        compose.waitUntil(15000) { previewIsGreen() }
+        fun tapCorner() {
+            compose.onRoot().performTouchInput {
+                click(Offset(width * .12f, 275f * compose.density.density))
+            }
+        }
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.onNodeWithContentDescription("Lire l’aperçu HTML").performClick()
+            // Advance just until the live page appears at the centre.
+            compose.waitUntil(15000) {
+                compose.mainClock.advanceTimeByFrame()
+                screenContains(Color.RED)
+            }
+            if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                assertTrue("The corner must still show the preview", previewIsGreen())
+                tapCorner()
+            }
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        compose.waitForIdle()
+        compose.waitUntil(15000) { !previewIsGreen() }
+        assertTrue(screenContains(Color.RED))
+        tapCorner()
+        compose.waitUntil(15000) { screenContains(Color.BLUE) }
+    }
+
+    @Test
     fun inlineHtmlStartsInertAndReturnsToStaticContentOnStop() {
         var paused = false
         var opened = false
