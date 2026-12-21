@@ -2,9 +2,13 @@ package build.cairn.app.ui
 
 import android.graphics.Bitmap
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Warning
@@ -12,8 +16,19 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -290,36 +305,141 @@ internal fun InlineHtmlPreview(
     pauseFollow: () -> Unit,
     open: () -> Unit,
 ) {
-    // The pager retains neighbouring chats. Dispose their renderer and its run state.
-    var running by remember(html, selected) { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = open, modifier = Modifier.weight(1f)) {
-                Text(if (failed) "$alt · Aperçu indisponible" else alt)
-            }
-            if (html != null)
-                TextButton(
-                    enabled = selected,
-                    onClick = {
+    if (html == null) {
+        TextButton(onClick = open) {
+            Text(if (failed) "$alt · Aperçu indisponible" else alt)
+        }
+        return
+    }
+
+    Box(
+        Modifier.fillMaxWidth()
+            .height(320.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surface)
+    ) {
+        // Neighbouring chats stay composed. Leaving the selected chat drops both WebViews.
+        if (!selected) return@Box
+
+        var running by remember(html) { mutableStateOf(false) }
+        val reveal = remember(html, running) { Animatable(0f) }
+        val moving = motionAllowed()
+        val revealed by remember(reveal) { derivedStateOf { reveal.value == 1f } }
+        if (!revealed) {
+            InertWebPage(html, alt, previewOnly = true) { page ->
+                page(
+                    Modifier.graphicsLayer {
+                            scaleX = 1.07f
+                            scaleY = 1.07f
+                        }
+                        .blur(8.dp)
+                )
+                // Keep both the touch shield and Play inside the renderer layout.
+                // If the renderer dies its own Retry button must receive the tap.
+                Box(Modifier.matchParentSize().background(Color(0x33111429)).pointerInput(Unit) {})
+                if (!running) {
+                    PlayPreviewButton(Modifier.align(Alignment.Center)) {
                         pauseFollow()
-                        running = !running
-                        if (running)
-                            Analytics.track(
-                                "artifact_opened",
-                                mapOf("kind" to "code", "surface" to "inline"),
-                            )
-                    },
-                ) {
-                    Text(if (running) "Arrêter" else "Exécuter le HTML")
-                }
-        }
-        html?.let {
-            Box(Modifier.fillMaxWidth().height(320.dp)) {
-                if (selected)
-                    InertWebPage(it, alt, interactive = running) { page ->
-                        page(Modifier.onFocusChanged { focus -> if (focus.hasFocus) pauseFollow() })
+                        running = true
+                        Analytics.track(
+                            "artifact_opened",
+                            mapOf("kind" to "code", "surface" to "inline"),
+                        )
                     }
+                }
             }
         }
+
+        if (running) {
+            var visible by remember(html) { mutableStateOf(false) }
+            LaunchedEffect(visible) {
+                if (visible) reveal.animateTo(1f, settle(moving, 680))
+            }
+            Box(
+                Modifier.fillMaxSize().drawWithContent {
+                    val progress = reveal.value
+                    if (progress == 1f) drawContent()
+                    else if (progress > 0f) {
+                        val circle =
+                            Path().apply { addOval(Rect(center, size.maxDimension * progress)) }
+                        clipPath(circle) { this@drawWithContent.drawContent() }
+                        drawCircle(
+                            Color.White.copy(alpha = .65f * (1f - progress)),
+                            radius = 32.dp.toPx() * (1f + 2.2f * progress),
+                            style = Stroke(1.5.dp.toPx()),
+                        )
+                    }
+                }
+            ) {
+                InertWebPage(
+                    html,
+                    alt,
+                    interactive = true,
+                    onVisible = { visible = true },
+                    onInterrupted = { visible = true },
+                ) { page ->
+                    page(
+                        Modifier.padding(top = 48.dp).onFocusChanged { focus ->
+                            if (focus.hasFocus) pauseFollow()
+                        }
+                    )
+                }
+            }
+            // The circular clip only affects drawing. Shield the whole live page
+            // from taps until it is visible, keeping Stop and Open above it.
+            if (!revealed) Box(Modifier.matchParentSize().pointerInput(Unit) {})
+            if (!visible)
+                CircularProgressIndicator(Modifier.align(Alignment.Center), color = Color.White)
+        }
+        Row(Modifier.align(Alignment.TopEnd)) {
+            IconButton(onClick = open) {
+                Icon(
+                    CairnIcons.Expand,
+                    "Ouvrir $alt",
+                    Modifier.size(34.dp).background(Color(0xb310111b), CircleShape).padding(8.dp),
+                    tint = Color.White,
+                )
+            }
+            if (running) {
+                IconButton(onClick = { running = false }) {
+                    Icon(
+                        CairnIcons.StopSolid,
+                        "Arrêter",
+                        Modifier.size(34.dp)
+                            .background(Color(0xb310111b), CircleShape)
+                            .padding(8.dp),
+                        tint = Color.White,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayPreviewButton(modifier: Modifier, onClick: () -> Unit) {
+    IconButton(
+        onClick = onClick,
+        modifier =
+            modifier
+                .size(68.dp)
+                .background(
+                    Brush.linearGradient(
+                        listOf(Color(0x99ffffff), Color(0x55141929), Color(0x77ffffff))
+                    ),
+                    CircleShape,
+                )
+                .border(
+                    1.dp,
+                    Brush.linearGradient(listOf(Color.White, Color(0x44ffffff), Color(0xaaffffff))),
+                    CircleShape,
+                ),
+    ) {
+        Icon(
+            Icons.Default.PlayArrow,
+            "Lire l’aperçu HTML",
+            Modifier.size(38.dp),
+            tint = Color.White,
+        )
     }
 }

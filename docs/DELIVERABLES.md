@@ -48,7 +48,7 @@ label with a short description. For example, a screenshot could appear as
 ```
 
 Use the version’s `id` exactly as returned. A later revision with the same key
-does not change this message. Only agent answers embed published HTML pages. Keep the file self-contained and under 512 KiB. Show a useful initial state without scripts. The inline preview starts without scripts or network access. The reader can run the page in place under the same policy as the file viewer, including HTTPS access, and stop it to restore the initial state. Web requires the configured user content origin for this action. Larger pages open through the file link. Use ordinary links for other files. Avoid GitHub
+does not change this message. Only agent answers embed published HTML pages. Keep the file self-contained and under 512 KiB. Show a useful initial state without scripts. The inline preview starts without scripts or network access. A centered Play button covers the blurred preview when execution is available. The reader can run the page in place under the same policy as the file viewer, including HTTPS access, and stop it to restore the initial state. Web requires the configured user content origin for this action. Larger pages open through the file link. Use ordinary links for other files. Avoid GitHub
 `user-attachments`, private URLs and local paths for embeds. No public link is
 needed. To share outside Cairn by explicit request, use the returned `publicUrl`.
 
