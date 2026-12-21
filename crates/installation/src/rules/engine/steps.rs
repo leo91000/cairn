@@ -1216,40 +1216,25 @@ fn details_visible_for_agent(
     .uses_agent(db, agent)
 }
 
-/// A rule can change agents between versions. Check the actual conversation
-/// separately, even for the rule creator, and never link a deleted conversation.
-fn overlap(
-    db: &Db<'_>,
-    rule: &str,
-    chat: &str,
-    viewer: &super::super::Viewer,
-    details_visible: bool,
-) -> Result<HookRuleOverlap> {
-    let mut overlap = HookRuleOverlap {
-        conversation_id: None,
-    };
-    if !details_visible {
-        return Ok(overlap);
-    }
-
-    let agent: Option<String> =
-        db.0.prepare_cached(
-            "SELECT c.agent_id FROM hook_rule_conversations h
-             JOIN conversations c ON c.id=h.chat_id
-             WHERE h.rule_id=?1 AND h.chat_id=?2 AND c.lifecycle='active'",
-        )?
-        .query_row(params![rule, chat], |row| row.get(0))
-        .optional()?;
-    if let Some(agent) = agent
-        && (viewer.owner
-            || match &viewer.account {
-                None => true, // Authorized installation reader.
-                Some(account) => db.member_uses_agent(account, &agent)?,
-            })
-    {
-        overlap.conversation_id = uuid::Uuid::parse_str(chat).ok();
-    }
-    Ok(overlap)
+/// Every member can read an active conversation (ADR-0075). The link is a
+/// triggering detail, so also require access to this version's history.
+fn overlap(db: &Db<'_>, rule: &str, chat: &str, details_visible: bool) -> Result<HookRuleOverlap> {
+    let visible = details_visible
+        && db
+            .0
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM hook_rule_conversations h
+         JOIN conversations c ON c.id=h.chat_id
+         WHERE h.rule_id=?1 AND h.chat_id=?2 AND c.lifecycle='active')",
+            )?
+            .query_row(params![rule, chat], |row| row.get::<_, bool>(0))?;
+    Ok(HookRuleOverlap {
+        conversation_id: if visible {
+            uuid::Uuid::parse_str(chat).ok()
+        } else {
+            None
+        },
+    })
 }
 
 /// A warning, never a block: keep scheduling and clear it as soon as the
@@ -1257,7 +1242,6 @@ fn overlap(
 pub(crate) fn repeated_overlap(
     db: &Db<'_>,
     row: &RuleRow,
-    viewer: &super::super::Viewer,
     details_visible: bool,
 ) -> Result<Option<HookRuleOverlap>> {
     let chat: Option<String> =
@@ -1273,7 +1257,7 @@ pub(crate) fn repeated_overlap(
     if let Some(chat) = chat
         && conversations::find_working(db, &row.id, Some(&chat))?.is_some()
     {
-        return overlap(db, &row.id, &chat, viewer, details_visible).map(Some);
+        return overlap(db, &row.id, &chat, details_visible).map(Some);
     }
     Ok(None)
 }
@@ -1465,7 +1449,7 @@ pub(crate) fn list(
             entry.error = error;
         }
         if let Some(chat) = chat {
-            entry.overlap = Some(overlap(db, &rule, &chat, viewer, entry.details_visible)?);
+            entry.overlap = Some(overlap(db, &rule, &chat, entry.details_visible)?);
         }
         triggerings.push(entry);
     }
@@ -1513,7 +1497,7 @@ pub(crate) fn get(
         load_details(db, id, &mut entry)?;
     }
     if let Some(chat) = chat {
-        entry.overlap = Some(overlap(db, &rule_id, &chat, viewer, entry.details_visible)?);
+        entry.overlap = Some(overlap(db, &rule_id, &chat, entry.details_visible)?);
     }
     Ok(entry)
 }
@@ -1608,10 +1592,12 @@ mod tests {
                 params![earlier_chat, crate::config::MAIN_AGENT_ID, rule],
             )?;
             assert!(conversations::working_conversation(db, &rule)?.is_none());
-            // Access to history alone cannot expose the working chat.
-            let viewer = crate::rules::Viewer { account: Some("member".into()), owner: false };
-            assert!(overlap(db, &rule, &earlier_chat, &viewer, true)?.conversation_id.is_none());
+            // The creator keeps detail and chat read access after losing agent use.
             let row = db.hook_rule(&rule)?.unwrap();
+            let creator = crate::rules::Viewer { account: Some(row.creator_account_id.clone()), owner: false };
+            let visible = details_visible(db, &row, &version.definition, &creator)?;
+            assert!(!db.member_uses_agent(&row.creator_account_id, crate::config::MAIN_AGENT_ID)?);
+            assert_eq!(overlap(db, &rule, &earlier_chat, visible)?.conversation_id, uuid::Uuid::parse_str(&earlier_chat).ok());
             assert!(blocked(db, &row, &version)?.is_none());
             Ok((Act {
                 triggering: db.hook_triggering(&triggering)?.unwrap(),

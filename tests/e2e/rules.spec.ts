@@ -193,12 +193,14 @@ test('a clock overlap links the working conversation in history and warns after 
   await page.goto(workspacePath(`/rules?rule=${rule.id}`))
   await signIn(page)
   await expect(page.getByText('Repeated overlaps')).toBeVisible()
+  await expect(page.locator(`[data-rule-row="${rule.id}"]`)).toHaveAccessibleDescription(/Repeated overlaps/)
   await expect(page.getByText(/same conversation is still working/)).toBeVisible()
   await page.getByRole('button', { name: 'History', exact: true }).click()
   const history = page.getByRole('region', { name: 'History', exact: true })
   await expect(history.getByText(/No launch. A conversation/)).toHaveCount(3)
   await history.getByRole('link', { name: 'View working conversation' }).first().click()
-  await expect(page).toHaveURL(workspacePath(`/chats/${chat.slug}`))
+  await expect(page).toHaveURL(workspacePath(`/chats/${chat.id}`))
+  await expect(page.getByRole('textbox', { name: 'Message' })).toBeVisible()
 })
 
 test('rules show the actual saved code, creator controls and real triggering history', async ({ page, workspace }, testInfo) => {
