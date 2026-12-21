@@ -8,9 +8,9 @@ import {
   ref,
   useId,
   watch,
-  watchEffect,
 } from 'vue'
 import { state } from '../api'
+import { useDrawerViewport } from '../conversation-drawers'
 import { X } from '../icons'
 import { restoreDialogOpener } from '../navigation-focus'
 import { iconButton } from '../ui'
@@ -25,6 +25,7 @@ const props = withDefaults(defineProps<{
   workbench?: boolean
   sheet?: boolean
   drawer?: boolean
+  lateral?: boolean
   floating?: boolean
   mobileFullscreen?: boolean
   headless?: boolean
@@ -69,28 +70,7 @@ watch(() => props.open, (open) => {
     show()
   }
 }, { flush: 'post' })
-// A virtual keyboard can shrink and pan the visual viewport without resizing
-// the layout viewport. Keep the dialog inside it, leaving pinch zoom to the browser.
-watchEffect((cleanup) => {
-  const element = dialog.value
-  const viewport = window.visualViewport
-  if (!props.mobileFullscreen || !element || !viewport)
-    return
-
-  const resize = () => {
-    const zoomed = viewport.scale !== 1
-    element.style.setProperty('--visible-top', zoomed ? '0px' : `${viewport.offsetTop}px`)
-    element.style.setProperty('--visible-height', zoomed ? '100dvh' : `${viewport.height}px`)
-  }
-
-  resize()
-  viewport.addEventListener('resize', resize)
-  viewport.addEventListener('scroll', resize)
-  cleanup(() => {
-    viewport.removeEventListener('resize', resize)
-    viewport.removeEventListener('scroll', resize)
-  })
-})
+useDrawerViewport(dialog, () => !!(props.mobileFullscreen || props.lateral))
 
 onBeforeUnmount(close)
 </script>
@@ -102,7 +82,7 @@ onBeforeUnmount(close)
       class="modal m-auto border border-line rounded-[15px] max-w-[min(560px,_calc(100vw_-_28px))] w-full max-h-[calc(100dvh_-_32px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))] bg-raised text-ink [box-shadow:0_25px_90px_light-dark(#12112335,_#00000035)] p-0"
       :aria-labelledby="headless ? undefined : titleId"
       :aria-label="headless ? title : undefined"
-      :class="{ wide, drawer, floating, workbench, 'mobile-fullscreen': mobileFullscreen, 'mobile-sheet': sheet || drawer }"
+      :class="{ wide, drawer, lateral, floating, workbench, 'mobile-fullscreen': mobileFullscreen, 'mobile-sheet': sheet || drawer }"
       @cancel.prevent="emit('close')"
       @click="
         (e) => {
@@ -247,5 +227,23 @@ onBeforeUnmount(close)
     /* Even a keyboard taller than the remaining space must leave actions reachable. */
     overflow-y: auto;
   }
+}
+
+.drawer.lateral {
+  inset: var(--visible-top, 0px) 0 auto auto;
+  margin: 0;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) 0;
+  width: min(410px, 87vw);
+  max-width: none;
+  height: var(--visible-height, 100dvh);
+  max-height: none;
+  border: none;
+  border-radius: 28px 0 0 28px;
+}
+.drawer.lateral .modal-inner { height: 100%; max-height: none; padding: 0; }
+.drawer.lateral::backdrop { background: #07091485; backdrop-filter: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .drawer.lateral[open] { animation-name: tools-in; }
+  @keyframes tools-in { from { transform: translateX(100%); } }
 }
 </style>

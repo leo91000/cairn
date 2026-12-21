@@ -336,10 +336,10 @@ class ContextCompactionJourneyTest {
 
                 // The menu holds this conversation's options only, starting with its context.
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
                 compose
                     .onNodeWithTag("menu-context")
                     .assertTextEquals("Contexte · 150 k / 200 k · 75 %")
+                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
                 compose.onNodeWithText("Avancé").assert(isHeading())
                 compose.onNodeWithText("Connexion").assertExists()
                 compose.onNodeWithText("Nouvelle conversation").assertDoesNotExist()
@@ -382,7 +382,7 @@ class ContextCompactionJourneyTest {
 
                 // Renaming sends the trimmed title with the revision it was read at.
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-                compose.onNodeWithText("Renommer").performClick()
+                compose.onNodeWithContentDescription("Renommer").performClick()
                 waitText("Renommer la conversation")
                 // The compact request may still be finishing after the server saw the POST.
                 // Wait for the editable field before checking the unchanged title.
@@ -430,7 +430,7 @@ class ContextCompactionJourneyTest {
                 )
                 serverTitle.set(null)
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-                compose.onNodeWithText("Renommer").performClick()
+                compose.onNodeWithContentDescription("Renommer").performClick()
                 waitText("Renommer la conversation")
                 // A rename refused again after reading the conversation once more is reported, and
                 // its error does not follow the sheet once closed.
@@ -440,7 +440,7 @@ class ContextCompactionJourneyTest {
                 assertEquals(3, renames.size)
                 compose.onNodeWithText("Annuler").performClick()
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-                compose.onNodeWithText("Renommer").performClick()
+                compose.onNodeWithContentDescription("Renommer").performClick()
                 waitText("Renommer la conversation")
                 compose
                     .onAllNodesWithText("This conversation changed. Reload before renaming.")
@@ -482,7 +482,8 @@ class ContextCompactionJourneyTest {
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
                 compose.onNodeWithText("Compacter le contexte").assertDoesNotExist()
-                compose.onNodeWithText("Renommer").assertIsEnabled().performClick()
+                compose.onNodeWithContentDescription("Retour au panneau").performClick()
+                compose.onNodeWithContentDescription("Renommer").assertIsEnabled().performClick()
                 waitText("Renommer la conversation")
                 compose.onNodeWithTag("rename-title").performTextReplacement("Titre du membre")
                 compose.onNodeWithText("Enregistrer").assertIsEnabled().performClick()

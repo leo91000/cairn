@@ -536,6 +536,7 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   expect(await unreadOf(workspace, notes.id)).toBe(true)
 
   // Returning to the Fil on phone restores the scroll position saved before the resize.
+  await page.getByRole('button', { name: 'Conversations', exact: true }).click()
   await page.getByRole('link', { name: 'Back to the Fil' }).click()
   const phoneScroller = page.locator('aside[aria-label="Fil"] .fil > div.overflow-y-auto')
   await expect(phoneScroller).toBeVisible()

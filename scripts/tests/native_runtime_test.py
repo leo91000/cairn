@@ -569,7 +569,9 @@ def main():
         def api(path, body=None, method='POST', raw=False, timeout=120):
             connection = host.UnixControllerConnection(state / 'controller.sock', timeout=timeout)
             try:
-                connection.request(method, path, body=json.dumps(body or {}).encode() if method != 'GET' else None,
+                # A bodyless handler can reply and close before a second write of synthetic JSON.
+                request_body = None if body is None or method == 'GET' else json.dumps(body).encode()
+                connection.request(method, path, body=request_body,
                     headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
                 response = connection.getresponse()
                 payload = response.read()

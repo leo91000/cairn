@@ -402,8 +402,7 @@ private fun WorkspaceApp(
 
     val backStack by nav.currentBackStackEntryAsState()
     val route = backStack?.destination?.route ?: "fil"
-    var detailScreen by remember(route) { mutableStateOf<PerfScreen?>(null) }
-    val performanceScreen = detailScreen ?: PerfScreen.fromRoute(route)
+    val performanceScreen = PerfScreen.fromRoute(route)
     SideEffect { Performance.screen = performanceScreen }
     LaunchedEffect(route) {
         Analytics.trackScreen(route)
@@ -417,10 +416,9 @@ private fun WorkspaceApp(
     LaunchedEffect(targetChat, vm.api.cacheScope) {
         if (targetChat.isNotBlank() && targetCacheScope == vm.api.cacheScope) {
             nav.navigate(notificationRoute(targetChat)) {
-                // A pager may now display a different page from its route's starting id.
-                val pager = nav.currentDestination?.route
-                if (pager == "chat/{id}") {
-                    popUpTo(pager) { inclusive = true }
+                val current = nav.currentDestination?.route
+                if (current == "chat/{id}") {
+                    popUpTo(current) { inclusive = true }
                 }
                 launchSingleTop = true
             }
@@ -452,7 +450,6 @@ private fun WorkspaceApp(
     }
     CompositionLocalProvider(
         LocalFocusMode provides { focusedContent = it },
-        LocalPerformanceScreen provides { detailScreen = it },
         LocalSnackbar provides snackbar,
         LocalAgentPortraits provides rememberAgentPortraits(vm, state),
         LocalFilSnapshot provides FilSnapshot(conversations),
@@ -588,10 +585,13 @@ private fun WorkspaceApp(
                                     state,
                                     entry.arguments?.getString("id"),
                                     openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
-                                    back = { nav.popBackStack() },
+                                    back = { nav.popBackStack("fil", inclusive = false) },
                                     create = { nav.navigate("new-chat") },
                                     openConnections = ::openConnections,
                                     openSettings = ::openSettings,
+                                    openRules = {
+                                        nav.navigate("rules") { launchSingleTop = true }
+                                    },
                                 )
                             }
                             composable("new-chat?agent={agent}&project={project}") { entry ->
@@ -611,10 +611,13 @@ private fun WorkspaceApp(
                                         entry.arguments?.getString("project").orEmpty(),
                                     composerFocusRequest = composerFocusRequest,
                                     openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
-                                    back = { nav.popBackStack() },
+                                    back = { nav.popBackStack("fil", inclusive = false) },
                                     create = { nav.navigate("new-chat") },
                                     openConnections = ::openConnections,
                                     openSettings = ::openSettings,
+                                    openRules = {
+                                        nav.navigate("rules") { launchSingleTop = true }
+                                    },
                                 )
                             }
                             composable(

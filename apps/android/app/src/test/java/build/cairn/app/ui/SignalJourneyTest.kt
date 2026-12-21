@@ -425,7 +425,10 @@ class SignalJourneyTest {
         compose
             .onNodeWithTag("agent-working")
             .assert(hasContentDescription("Agent principal réfléchit"))
-        compose.onNodeWithContentDescription("Retour").performClick()
+        compose.onNodeWithContentDescription("Conversations").performClick()
+        compose
+            .onNode(hasText("Fil") and hasAnyAncestor(hasTestTag("conversation-list-drawer")))
+            .performClick()
         // Answering a question opens its conversation.
         waitText("Répondre")
         compose.onNodeWithText("Répondre").performClick()

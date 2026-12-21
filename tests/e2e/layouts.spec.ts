@@ -8,6 +8,7 @@ import {
   expectSingleScroll,
   openAgentSection,
   openChatDetails,
+  openPhoneConversations,
   test,
   useRelayForHttpMocks,
   workspacePath,
@@ -91,6 +92,8 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       if (!await dock.isVisible()) {
         // Phone reading screens hide the dock. Return through their SPA controls:
         // reloading here can race a poll and make WebKit report an access-control error.
+        if (await page.locator('.chat-header').isVisible())
+          await openPhoneConversations(page)
         const back = page.getByRole('link', { name: /^Back to (?:the Fil|agents)$/ }).or(
           page.getByRole('button', { name: 'Back to settings', exact: true }),
         )
@@ -177,7 +180,8 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     expect((await page.locator('.activity-scroll').boundingBox())!.height).toBeGreaterThan(65)
     const head = await page.locator('.chat-header').boundingBox()
     const actions = await page.locator('.activity-scroll').boundingBox()
-    expect(actions!.y).toBeGreaterThanOrEqual(head!.y + head!.height - 1)
+    expect(actions!.y).toBeLessThan(head!.y + head!.height)
+    await expect(page.locator('.chat-header')).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
     // Reading older output pauses following and offers a way back to the latest messages.
     await page.locator('.activity-scroll').evaluate(element => element.scrollTop = 0)
     await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toBeVisible()

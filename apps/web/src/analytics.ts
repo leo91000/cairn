@@ -69,6 +69,7 @@ export type AnalyticsEventName
     | 'conversation_run_finished'
     | 'conversation_composer_expanded'
     | 'conversation_panel_opened'
+    | 'conversation_drawer_opened'
     | 'conversation_title_opened'
     | 'conversation_prompt_selected'
     | 'project_editor_opened'

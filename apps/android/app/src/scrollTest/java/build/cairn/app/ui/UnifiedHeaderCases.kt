@@ -2,12 +2,16 @@ package build.cairn.app.ui
 
 import android.app.Application
 import android.view.View
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
@@ -15,6 +19,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.util.concurrent.CountDownLatch
@@ -236,6 +241,36 @@ abstract class UnifiedHeaderCases {
     }
 
     @Test
+    fun conversationSearchFitsAboveALandscapeKeyboard() {
+        MockWebServer().use { server ->
+            val vm = fixture(server)
+            compose.setContent {
+                CairnTheme {
+                    Box(Modifier.height(220.dp)) {
+                        ConversationList(
+                            listOf(chat, chat.copy(id = "other", title = "Autre sujet")),
+                            null,
+                            false,
+                            null,
+                            {},
+                            {},
+                            vm,
+                            close = {},
+                            destinations = { Spacer(Modifier.height(72.dp)) },
+                        )
+                    }
+                }
+            }
+            val list = compose.onNodeWithTag("conversation-list")
+            list.performScrollToNode(hasSetTextAction())
+            compose.onNode(hasSetTextAction()).performTextInput("release")
+            list.performScrollToNode(hasText(chat.title))
+            compose.onNodeWithText(chat.title).assertIsDisplayed()
+            compose.onNodeWithText("Autre sujet").assertDoesNotExist()
+        }
+    }
+
+    @Test
     fun panelDoesNotGuessTheAgentOrReportReadyBeforeTheFirstSnapshot() {
         MockWebServer().use { server ->
             val release = CountDownLatch(1)
@@ -270,7 +305,6 @@ abstract class UnifiedHeaderCases {
                     title,
                     project,
                     null,
-                    back = {},
                     choose = {},
                     requester = ChatRequester("parent", "Bilan de la semaine"),
                     openRequester = { opened = it },
@@ -360,13 +394,14 @@ abstract class UnifiedHeaderCases {
                     )
                     .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
                 compose
                     .onNodeWithContentDescription(
                         "Connexion : Maison · Relais",
                         useUnmergedTree = true,
                     )
                     .assertExists()
+                capture("conversation-drawer")
+                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
                 compose.onNodeWithText("Connexion").performScrollTo().performClick()
                 waitText("Agent · projet")
                 compose.onNodeWithText("Agent principal · Cairn").assertExists()

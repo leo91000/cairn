@@ -109,6 +109,7 @@ import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiNotice from '../components/UiNotice.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
+import { drawerSwipe } from '../conversation-drawers'
 import { takeTransferredConversationText } from '../draft-transfer'
 import { launchMessage } from '../first-send'
 import { savedIsCurrent } from '../history-cache'
@@ -136,9 +137,11 @@ import {
   Pencil,
   Plug,
   Plus,
+  Settings,
   Shield,
   Trash2,
   X,
+  Zap,
 } from '../icons'
 import { installationKey, routeLabel } from '../installation-context'
 import { provideLiveMoments } from '../live-moments'
@@ -533,7 +536,7 @@ const historyButton = ref<HTMLButtonElement>()
 function switcherAnchor() {
   if (historyButton.value?.getClientRects().length)
     return historyButton.value
-  return titleControl.value?.button
+  return document.querySelector<HTMLButtonElement>('.chat-header [data-responsive-nav="fil-conversation-back"]') ?? titleControl.value?.button
 }
 
 // A member without access to the conversation's agent reads it but cannot direct it.
@@ -1101,8 +1104,18 @@ function newConversation(text = '', { focus = true } = {}) {
 }
 
 function openConversations() {
+  titleControl.value?.dismiss()
+  analytics.track('conversation_drawer_opened')
   history.value = true
 }
+
+const edgeSwipe = drawerSwipe((direction) => {
+  if (direction === 'right')
+    openConversations()
+  else if (detailsButton.value)
+    togglePanel(detailsButton.value)
+}, () => !docked.value && !history.value && !panelOpen.value && !sideOpen.value
+  && !openedSubagent.value && !document.querySelector('dialog[open], :popover-open'))
 
 defineExpose({
   newConversation,
@@ -1892,7 +1905,7 @@ function key(event: KeyboardEvent) {
     @close="technicalDetailsOpen = false"
   />
   <div class="flex h-full min-h-0 min-w-0 flex-1">
-    <div :class="{ 'restoring-motion': restoringMotion }" class="chat-page relative flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 px-6 pb-4 pt-3 phone:gap-0 phone:px-3 phone:pb-2 phone:pt-[env(safe-area-inset-top)]">
+    <div :class="{ 'restoring-motion': restoringMotion, 'reading-chat': feedShown }" class="chat-page relative flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 px-6 pb-4 pt-3 phone:gap-0 phone:px-3 phone:pb-2 phone:pt-[env(safe-area-inset-top)]" v-on="edgeSwipe">
       <ChatSwitcher
         v-if="history"
         :chats="chats"
@@ -1901,20 +1914,29 @@ function key(event: KeyboardEvent) {
         @close="history = false"
         @create="workspaceActions ? workspaceActions.followNewConversation($event) : newConversation()"
         @deleted="id => { if (id === selectedChatId) newConversation('', { focus: false }) }"
-      />
+      >
+        <RouterLink v-slot="{ href, navigate }" to="/" custom>
+          <a :href="href" aria-label="Back to the Fil" @click="workspaceActions ? workspaceActions.returnToPhoneFil($event, navigate) : navigate($event)"><Icon :name="Layers" :size="18" />Fil</a>
+        </RouterLink>
+        <RouterLink v-slot="{ href, navigate }" to="/rules" custom>
+          <a :href="href" @click="workspaceActions ? workspaceActions.followWorkspacePage($event, navigate, '/rules') : navigate($event)"><Icon :name="Zap" :size="18" />Rules</a>
+        </RouterLink>
+        <RouterLink v-slot="{ href, navigate }" to="/settings" custom>
+          <a :href="href" @click="workspaceActions ? workspaceActions.followSettings($event, navigate) : navigate($event)"><Icon :name="Settings" :size="18" />Settings</a>
+        </RouterLink>
+      </ChatSwitcher>
       <header class="chat-header">
         <span role="status" class="sr-only">{{ announcedStatus }}</span>
-        <RouterLink v-slot="{ href, navigate }" to="/" custom>
-          <a
-            :href="href"
-            class="chat-float hidden size-11 place-items-center phone:grid"
-            aria-label="Back to the Fil"
-            data-responsive-nav="fil-conversation-back"
-            @click="workspaceActions ? workspaceActions.returnToPhoneFil($event, navigate) : navigate($event)"
-          >
-            <Icon :name="PanelLeft" :size="20" />
-          </a>
-        </RouterLink>
+        <button
+          class="chat-float hidden size-11 place-items-center phone:grid"
+          data-responsive-nav="fil-conversation-back"
+          aria-label="Conversations"
+          aria-haspopup="dialog"
+          :aria-expanded="history"
+          @click="openConversations"
+        >
+          <Icon :name="PanelLeft" :size="20" />
+        </button>
         <button
           ref="historyButton"
           class="chat-float grid size-11 place-items-center phone:hidden"
@@ -2003,7 +2025,7 @@ function key(event: KeyboardEvent) {
           @click.capture="returnToReading"
         >
           <!-- A floating pill, as on Android: connection status never moves the conversation. -->
-          <p v-if="connectionNotice" role="status" class="pointer-events-none absolute top-3 left-1/2 z-10 m-0! -translate-x-1/2 rounded-full border border-line bg-surface/95 px-3 py-1.5 text-xs whitespace-nowrap text-muted shadow-[0_4px_16px_#0000000f] backdrop-blur-sm">
+          <p v-if="connectionNotice" role="status" class="pointer-events-none absolute top-[calc(var(--chat-head,0px)+12px)] left-1/2 z-10 m-0! -translate-x-1/2 rounded-full border border-line bg-surface/95 px-3 py-1.5 text-xs whitespace-nowrap text-muted shadow-[0_4px_16px_#0000000f] backdrop-blur-sm">
             {{ connectionNotice }}
           </p>
           <!-- As on Android, a conversation never read before opens on the outline of a
@@ -2537,8 +2559,7 @@ function key(event: KeyboardEvent) {
     <Modal
       v-if="panelOpen && !docked"
       title="Conversation panel"
-      mobile-fullscreen
-      floating
+      lateral
       drawer
       headless
       @close="closePanel"
@@ -2578,6 +2599,20 @@ function key(event: KeyboardEvent) {
     pointer-events: none;
   }
 }
+.reading-chat {
+  --chat-head: 76px;
+}
+.reading-chat .chat-header {
+  position: absolute;
+  top: max(8px, env(safe-area-inset-top));
+  inset-inline: 24px;
+  pointer-events: none;
+  z-index: 15;
+}
+.reading-chat .chat-header > :not(.sr-only) { pointer-events: auto; }
+@media (max-width: 640px) {
+  .reading-chat .chat-header { inset-inline: 12px; top: max(6px, env(safe-area-inset-top)); }
+}
 .chat-header {
   display: grid;
   grid-template-columns: 44px minmax(0, 1fr) 44px;
@@ -2590,7 +2625,7 @@ function key(event: KeyboardEvent) {
   min-width: 0;
   border: 1px solid var(--color-line);
   border-radius: 26px;
-  background: color-mix(in srgb, var(--color-raised) 92%, transparent);
+  background: color-mix(in srgb, var(--color-raised) 79%, transparent);
   color: var(--color-ink);
   box-shadow: 0 2px 3px #302b2210, 0 6px 24px -8px #16151d21;
   backdrop-filter: blur(16px);

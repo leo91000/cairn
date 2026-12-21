@@ -85,7 +85,6 @@ test('reviews the open workspace layout and compact chat controls across themes 
   await projects.getByRole('radio', { name: 'All authorized projects' }).press('ArrowRight')
   await expect(project).toBeChecked()
   await expectSingleScroll(page)
-  await page.locator('.chat-header h1 button').click()
   await page.getByRole('button', { name: 'Conversations', exact: true }).click()
   await expect(page.getByRole('dialog', { name: 'Conversations' })).toBeVisible()
   await page.getByRole('button', { name: 'Close conversations' }).click()

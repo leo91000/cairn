@@ -15,17 +15,14 @@ Native Kotlin / Jetpack Compose client for the Cairn API in this repository.
 Performance reports are available in **Paramètres → Diagnostic des performances**.
 Automatic sharing of technical performance reports with Beacon is enabled by default and can be disabled there.
 See [performance diagnostics](docs/PERFORMANCE.md) for collection scope and reproduction steps.
-Swipe left or right across a conversation to slide between active chats in the
-selector's most-recent-first order. The full screens follow the finger, with the
-neighboring chat's real content prepared ahead of time. Only the settled chat keeps
-a live stream: neighbors show their cached history, or fetch one snapshot when
-nothing is cached, then disconnect. Releasing snaps to a page,
-and reversing the gesture lets you stay in the current chat. Drafts and reading
-positions stay with each chat. The composer retains its editing gestures. List
-updates wait until a swipe settles, and navigation stops at either end. New
-conversations and archives do not participate.
 
-Artifact previews also slide under the finger, revealing the neighboring file
+Swipe inward from the left edge of an open conversation or tap the top-left
+button to search conversations and select another chat. Swipe inward from
+the right edge or tap the top-right button for messages, files and conversation
+tools. Opening a drawer keeps the current chat in place. Each conversation
+retains its draft and reading position. The composer keeps its editing gestures.
+
+Artifact previews slide under the finger, revealing the neighboring file
 before release. The gallery opens from Files, inline files and artifact links;
 Files follows the displayed group/filter/version order, while links use the latest
 versions and retain the exact linked version when it is older. The browsing list

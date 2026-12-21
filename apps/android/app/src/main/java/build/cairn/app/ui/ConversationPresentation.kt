@@ -13,12 +13,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import kotlinx.serialization.json.*
@@ -347,7 +350,7 @@ internal fun ConversationHeader(
     project: String?,
     status: String?,
     harness: String? = null,
-    back: () -> Unit,
+    headerBounds: (Int, Int) -> Unit = { _, _ -> },
     choose: () -> Unit,
     requester: ChatRequester? = null,
     openRequester: (String) -> Unit = {},
@@ -356,12 +359,21 @@ internal fun ConversationHeader(
     var preview by remember { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth()
+            .zIndex(2f)
+            .onGloballyPositioned { headerBounds(it.positionInRoot().y.toInt(), it.size.height) }
             .testTag("conversation-header")
             .padding(horizontal = 10.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        RoundAction("Retour", CairnIcons.PanelRight, Modifier.rotate(180f), onClick = back)
+        RoundAction(
+            "Conversations",
+            CairnIcons.PanelRight,
+            Modifier.rotate(180f),
+            container = MaterialTheme.colorScheme.surface.copy(alpha = .93f),
+            outlined = true,
+            onClick = choose,
+        )
         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
             Surface(
                 onClick = {
@@ -378,7 +390,7 @@ internal fun ConversationHeader(
                                 .joinToString(" · ")
                         if (!status.isNullOrBlank()) stateDescription = status
                     },
-                color = MaterialTheme.colorScheme.surface,
+                color = MaterialTheme.colorScheme.surface.copy(alpha = .94f),
                 shape = RoundedCornerShape(24.dp),
                 shadowElevation = 2.dp,
                 border =

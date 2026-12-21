@@ -503,6 +503,36 @@ class RetainedHealthTest(unittest.TestCase):
         api.assert_called_once_with('/health', method='GET')
 
 
+class ControllerRequestTest(unittest.TestCase):
+    def test_only_explicit_payloads_write_after_the_headers(self):
+        # Exercise the fixture's nested API and HTTP framing without starting systemd.
+        api = next(node for node in ast.walk(ast.parse(path.read_text()))
+                   if isinstance(node, ast.FunctionDef) and node.name == 'api')
+        scope = dict(state=Path('/fixture'), token='fixture', host=runtime.host, json=json)
+        exec(compile(ast.Module(body=[api], type_ignores=[]), str(path), 'exec'), scope)
+
+        for method, route, args, expected in (
+            ('POST', '/disks/run/storage-status', (), None),
+            ('POST', '/runs/attempt', (), None),
+            ('POST', '/runs/attempt/wait', (), None),
+            ('DELETE', '/runs/attempt', (), None),
+            ('GET', '/health', (), None),
+            ('POST', '/runs/attempt/lease', ({'remainingMs': 1000},), b'{"remainingMs": 1000}'),
+            ('POST', '/runs/attempt', ({},), b'{}'),
+        ):
+            with self.subTest(method=method, route=route, args=args):
+                connection = runtime.host.UnixControllerConnection
+                with patch.object(connection, 'send') as send, patch.object(connection, 'getresponse') as response:
+                    response.return_value.status = 200
+                    response.return_value.read.return_value = b'{}'
+                    scope['api'](route, *args, method=method)
+
+                headers, *body = [write.args[0] for write in send.call_args_list]
+                self.assertTrue(headers.startswith(f'{method} {route} HTTP/1.1\r\n'.encode()))
+                self.assertTrue(headers.endswith(b'\r\n\r\n'))
+                self.assertEqual(body, [] if expected is None else [expected])
+
+
 class CompletedLocalDiskTest(unittest.TestCase):
     def status(self):
         return dict(mode='native', availability='available', localBytes=4096, paused=False, waitingFor=None)

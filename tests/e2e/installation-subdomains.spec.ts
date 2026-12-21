@@ -1310,7 +1310,7 @@ async function runInstallationSubdomainJourney(
     const phoneConversationUrl = `${conversationUrl}?source=account#reply`
     await page.goto(phoneConversationUrl)
     await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
-    const backToFil = page.getByRole('link', { name: 'Back to the Fil', exact: true })
+    const backToFil = page.getByRole('button', { name: 'Conversations', exact: true })
     await backToFil.focus()
     await page.keyboard.press('g')
     await page.keyboard.press('s')
