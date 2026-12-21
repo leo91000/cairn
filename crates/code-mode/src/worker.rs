@@ -16,6 +16,20 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
     <&RawValue>::deserialize(deserializer).map(Some)
 }
 
+// The manager writes the tag before the value. Serde can decode this
+// adjacent tag directly into Value without also buffering the entire page
+// as it does for the internally tagged Frame enum.
+#[derive(Deserialize)]
+#[serde(
+    tag = "type",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum HostReply {
+    Reply(Value),
+}
+
 fn read(reader: &mut impl BufRead) -> Result<Frame, String> {
     let mut bytes = Vec::new();
     reader
@@ -25,7 +39,13 @@ fn read(reader: &mut impl BufRead) -> Result<Frame, String> {
     if bytes.len() > MAX_FRAME || bytes.last() != Some(&b'\n') {
         return Err("Invalid code input.".into());
     }
-    serde_json::from_slice(&bytes).map_err(|_| "Invalid code frame.".into())
+
+    let frame = if bytes.starts_with(br#"{"type":"reply","#) {
+        serde_json::from_slice(&bytes).map(|HostReply::Reply(value)| Frame::Reply { value })
+    } else {
+        serde_json::from_slice(&bytes)
+    };
+    frame.map_err(|_| "Invalid code frame.".into())
 }
 
 fn write(frame: &Frame) -> Result<(), String> {
@@ -46,7 +66,12 @@ fn host(name: String, args: &str) -> String {
         let args = serde_json::from_str(args).map_err(|_| "Invalid operation arguments.")?;
         write(&Frame::Call { name, args })?;
         match read(&mut std::io::stdin().lock())? {
-            Frame::Reply { value } => Ok(json!({ "ok": true, "value": value })),
+            Frame::Reply { value } => {
+                // Move the page into the envelope. json! would copy it.
+                let mut reply = json!({ "ok": true });
+                reply["value"] = value;
+                Ok(reply)
+            }
             Frame::Denied { message, status } => {
                 Ok(json!({ "ok": false, "message": message, "status": status }))
             }
@@ -162,4 +187,81 @@ pub fn run() -> Result<(), String> {
         Err(message) => Frame::Failure { message },
     };
     write(&frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manager_replies_use_the_direct_decoder_and_preserve_json_values() {
+        for value in [
+            Value::Null,
+            json!({
+                "type": "denied",
+                "value": [null, true, -1.5, u64::MAX, "quoted \"\n雪"],
+                "status": 403,
+            }),
+            json!([{"id": 1}, {"id": 2}]),
+        ] {
+            let frame = Frame::Reply { value };
+            let mut bytes = serde_json::to_vec(&frame).unwrap();
+            bytes.push(b'\n');
+
+            assert!(bytes.starts_with(br#"{"type":"reply","#));
+            let decoded = read(&mut bytes.as_slice()).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&decoded).unwrap(),
+                &bytes[..bytes.len() - 1]
+            );
+        }
+    }
+
+    #[test]
+    fn reply_decoding_keeps_frame_validation_and_nesting_limits() {
+        for body in [
+            r#"{"type":"reply","other":null}"#,
+            r#"{"type":"reply","value":1,"extra":2}"#,
+            r#"{"type":"reply","value":1,"value":2}"#,
+            r#"{"type":"reply","type":"denied","value":1}"#,
+            r#"{"type":"reply","value":1}{}"#,
+            r#"{"type":"reply","value":1e999}"#,
+        ] {
+            let line = format!("{body}\n");
+            assert!(serde_json::from_str::<Frame>(&line).is_err());
+            assert_eq!(
+                read(&mut line.as_bytes()).err().as_deref(),
+                Some("Invalid code frame.")
+            );
+        }
+
+        for depth in [126, 127, 128] {
+            let value = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
+            let line = format!("{{\"type\":\"reply\",\"value\":{value}}}\n");
+            assert_eq!(
+                read(&mut line.as_bytes()).is_ok(),
+                serde_json::from_str::<Frame>(&line).is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn reordered_replies_and_denials_still_read_one_frame_at_a_time() {
+        let mut lines = concat!(
+            "{\"value\":42,\"type\":\"reply\"}\n",
+            "{\"type\":\"denied\",\"status\":403,\"message\":\"refused\"}\n",
+            "{\"type\":\"reply\",\"value\":null}"
+        )
+        .as_bytes();
+
+        assert!(matches!(read(&mut lines), Ok(Frame::Reply { value }) if value == 42));
+        assert!(matches!(
+            read(&mut lines),
+            Ok(Frame::Denied { status: 403, message }) if message == "refused"
+        ));
+        assert_eq!(
+            read(&mut lines).err().as_deref(),
+            Some("Invalid code input.")
+        );
+    }
 }
