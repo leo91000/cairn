@@ -862,6 +862,11 @@ impl Db<'_> {
             summary: String,
             finished_at: Option<i64>,
         }
+
+        // The answer usually precedes turn completion and a final status. Check one
+        // recent completed item before decoding a turn's worth of tool output.
+        // Keep both searches on the chat index (no materialized turn), with the
+        // same exact match even for older events that only stored text.
         let mut query = self.0.prepare_cached(
             "SELECT r.chat_id,r.summary,r.finished_at FROM conversation_executions r
              JOIN conversations c ON c.id=r.chat_id
@@ -870,9 +875,21 @@ impl Db<'_> {
                AND c.lifecycle='active'
                AND length(trim(COALESCE(r.summary,''),char(9)||char(10)||char(13)||' '))>0
                AND NOT EXISTS (
-                 SELECT 1 FROM events e WHERE e.chat_id=r.chat_id
-                   AND e.id>COALESCE((SELECT MAX(u.id) FROM events u WHERE u.chat_id=r.chat_id AND u.type='chat.user'),0)
-                   AND (json_extract(e.payload,'$.item.type')='agent_message'
+                 WITH latest_turn AS NOT MATERIALIZED (
+                   SELECT id,type,payload,text FROM events
+                   WHERE chat_id=r.chat_id
+                     AND id>COALESCE((
+                       SELECT MAX(u.id) FROM events u WHERE u.chat_id=r.chat_id AND u.type='chat.user'
+                     ),0)
+                 ),
+                 recent AS (SELECT * FROM latest_turn ORDER BY id DESC LIMIT 4),
+                 last_item AS (SELECT * FROM recent WHERE type='item.completed' LIMIT 1)
+                 SELECT 1 FROM (
+                   SELECT * FROM last_item
+                   UNION ALL
+                   SELECT * FROM latest_turn
+                 ) e
+                 WHERE (json_extract(e.payload,'$.item.type')='agent_message'
                      OR (e.type='item.completed' AND json_extract(e.payload,'$.item.type') IS NULL))
                    AND trim(substr(COALESCE(json_extract(e.payload,'$.item.text'),e.text),1,100000),char(9)||char(10)||char(13)||' ')
                      =trim(r.summary,char(9)||char(10)||char(13)||' ')

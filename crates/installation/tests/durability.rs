@@ -105,6 +105,72 @@ async fn restart_restores_missing_chat_summaries_once_without_repeating_existing
     }
 }
 
+#[tokio::test]
+async fn restart_checks_the_whole_latest_turn_when_the_last_item_is_not_the_answer() {
+    let root = TempDir::new().unwrap();
+    let config = config(&root);
+    let service = Service::new(config.clone()).await.unwrap();
+    let ids = [id(), id(), id()];
+    let fixtures = ids.clone();
+
+    service
+        .store
+        .transaction(move |db| {
+            let [early, legacy, missing] = &fixtures;
+            let answer = json!({
+                "item": { "type": "agent_message", "text": format!("\t{COMPLETE}\r\n") },
+            });
+
+            for chat in &fixtures {
+                db.add_run_fixture(&summarized_run(0, chat))?;
+                if chat == missing {
+                    db.event(chat, &EventKind::ItemCompleted, COMPLETE, Some(&answer))?;
+                }
+                db.event(chat, &EventKind::ChatUser, "Do work", None)?;
+            }
+
+            // Typed messages count even on non-completion events.
+            db.event(early, &EventKind::ItemUpdated, "", Some(&answer))?;
+
+            let tool = json!({
+                "item": { "type": "command_execution", "text": COMPLETE },
+            });
+            for _ in 0..6 {
+                db.event(early, &EventKind::ItemCompleted, COMPLETE, Some(&tool))?;
+                db.event(legacy, &EventKind::ItemCompleted, COMPLETE, Some(&tool))?;
+            }
+
+            // Older backups may contain only the completed item's event text.
+            db.event(legacy, &EventKind::ItemCompleted, COMPLETE, None)?;
+            db.event(missing, &EventKind::ItemCompleted, COMPLETE, Some(&tool))?;
+
+            for chat in &fixtures {
+                db.event(chat, &EventKind::TurnCompleted, "", None)?;
+                db.event(chat, &EventKind::Status, "succeeded", None)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        let restarted = Service::new(config.clone()).await.unwrap();
+        restarted.worker.initialize(&restarted).await.unwrap();
+        for (chat, expected) in ids.clone().into_iter().zip([0, 0, 1]) {
+            let events = restarted
+                .store
+                .read(move |db| db.events_fixture(&chat, 0, 100))
+                .await
+                .unwrap();
+            let repairs = events
+                .iter()
+                .filter(|e| e["payload"]["item"]["recovered"] == true)
+                .count();
+            assert_eq!(repairs, expected);
+        }
+    }
+}
+
 #[test]
 fn weekly_schedules_dst_leap_days_and_day_union_have_explicit_calendar_results() {
     let cases = json!([
