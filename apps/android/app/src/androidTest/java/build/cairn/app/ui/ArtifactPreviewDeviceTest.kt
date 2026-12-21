@@ -390,7 +390,7 @@ class ArtifactPreviewDeviceTest {
         compose.waitUntil(15000) { previewIsGreen() }
         fun tapCorner() {
             compose.onRoot().performTouchInput {
-                click(Offset(width * .12f, 275f * compose.density.density))
+                click(previewCorner(width))
             }
         }
         compose.mainClock.autoAdvance = false
@@ -450,13 +450,17 @@ class ArtifactPreviewDeviceTest {
         compose.waitUntil(15000) { previewIsGreen() }
     }
 
+    // Check the actual tap position. The wave can already cover the inner quarter of the page.
+    private fun previewCorner(width: Int) = Offset(width * .12f, 275f * compose.density.density)
+
     // The inert preview is dimmed. Check its hue away from the glass control.
     private fun previewIsGreen(): Boolean {
         val bitmap =
             InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
                 ?: return false
         try {
-            val sample = bitmap.getPixel(bitmap.width / 4, bitmap.height / 5)
+            val corner = previewCorner(bitmap.width)
+            val sample = bitmap.getPixel(corner.x.toInt(), corner.y.toInt())
             return Color.green(sample) > 140 && Color.red(sample) < 70 && Color.blue(sample) < 70
         } finally {
             bitmap.recycle()

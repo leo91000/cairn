@@ -4,7 +4,7 @@ export const usercontentOrigin = root?.getAttribute?.('data-usercontent-origin')
 
 export interface DeliverableFrameOptions {
   host?: Window
-  /** Called after the isolated loader accepts its first page. */
+  /** Called once when the isolated loader is ready to receive the page. */
   onReady?: () => void
   /**
    * Called when the loader has not announced itself: `loadGraceMs` after the frame
