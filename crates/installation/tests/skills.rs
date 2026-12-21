@@ -965,6 +965,64 @@ async fn archives_round_trip_and_imports_let_the_user_choose_a_folder() {
 }
 
 #[tokio::test]
+async fn snapshots_keep_selected_skills_in_order_across_cold_and_warm_batches() {
+    use common::AgentFixture;
+
+    let api = Api::new().await;
+    let service = &api.service;
+    let mut grants = Vec::new();
+    for index in (0..12).rev() {
+        let name = format!("skill-{index:02}");
+        let directory = api.skill_dir(&name);
+        std::fs::create_dir_all(&directory).unwrap();
+        let content = SKILL.replace("review", &name);
+        std::fs::write(directory.join("SKILL.md"), content).unwrap();
+        if index != 3 {
+            grants.push(format!("global/{name}"));
+        }
+    }
+
+    let agent = service
+        .agent_fixture(
+            json!({
+                "name": "Reviewer",
+                "access": { "skills": grants },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let task = json!({
+        "id": cairn_installation::config::id(),
+        "name": "Review",
+        "agentId": agent["id"],
+        "prompt": "Review",
+        "worktree": false,
+    });
+    // Two conversations can select the same unpublished revisions.
+    let mut other = task.clone();
+    other["id"] = cairn_installation::config::id().into();
+    let (cold, concurrent) =
+        tokio::try_join!(service.snapshot(task.clone()), service.snapshot(other),).unwrap();
+    let warm = service.snapshot(task).await.unwrap();
+    let skills = &cold["snapshot"]["skills"];
+    assert_eq!(*skills, concurrent["snapshot"]["skills"]);
+    assert_eq!(*skills, warm["snapshot"]["skills"]);
+    let selected = skills.as_array().unwrap();
+    assert_eq!(selected.len(), grants.len());
+
+    for (skill, key) in selected.iter().zip(grants.iter().rev()) {
+        let name = key.strip_prefix("global/").unwrap();
+        assert_eq!(skill["name"], name);
+        let frozen =
+            cairn_installation::skills::frozen(&service.config, text(skill, "bundle")).unwrap();
+        let content = std::fs::read_to_string(frozen.join("SKILL.md")).unwrap();
+        assert_eq!(content, SKILL.replace("review", name));
+        assert_eq!(skill["content"], content);
+    }
+}
+
+#[tokio::test]
 async fn runs_install_the_files_frozen_when_they_were_created() {
     let api = Api::new().await;
     let s = &api.service;
