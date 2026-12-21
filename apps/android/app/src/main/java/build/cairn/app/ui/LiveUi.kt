@@ -636,6 +636,7 @@ fun MessageRow(
                                             skillMentionStyle(),
                                         ),
                                         style = MaterialTheme.typography.bodyLarge,
+                                        color = colors.onPrimaryContainer,
                                     )
                                 }
                             else
