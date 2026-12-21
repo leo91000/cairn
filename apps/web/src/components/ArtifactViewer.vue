@@ -12,7 +12,12 @@ import { fileSize, latestArtifacts } from '../../../../packages/contracts/artifa
 import { deleteChatArtifacts } from '../../../../packages/contracts/generated/deleteChatArtifacts'
 import { analytics } from '../analytics'
 import { api, notify, state } from '../api'
-import { formatJson, parseDelimited } from '../artifact-preview'
+import {
+  codePreviewBytes,
+  documentPreviewBytes,
+  formatJson,
+  parseDelimited,
+} from '../artifact-preview'
 import {
   deliverableFrameUrl,
   feedDeliverableFrame,
@@ -166,7 +171,11 @@ watch([pageFrame, content], ([frame, page], _, cleanup) => {
     cleanup(feedDeliverableFrame(frame, page, { onUnavailable: () => unavailableFrame.value = id }))
 })
 const formatted = computed(() => extension.value === 'json' ? formatJson(content.value) : content.value)
-const html = computed(() => highlight(formatted.value, language.value))
+// Limit source layout even when the whole HTML page fits in its isolated frame.
+const sourceExcerpt = computed(() => rendering.value === 'page' && content.value.length > codePreviewBytes
+  ? content.value.slice(0, codePreviewBytes).toWellFormed()
+  : undefined)
+const html = computed(() => highlight(sourceExcerpt.value ?? formatted.value, language.value))
 watch(() => current.value?.id, async (_, __, cleanup) => {
   const item = current.value
   const controller = new AbortController()
@@ -181,8 +190,9 @@ watch(() => current.value?.id, async (_, __, cleanup) => {
   loading.value = false
   if (!item || !['markdown', 'code'].includes(item.kind))
     return
-  if (item.size > 512 * 1024) {
-    error.value = 'This document is too large for an inline preview. Download the original to read it.'
+  const limit = documentPreviewBytes(item.kind, rendering.value)
+  if (item.size > limit) {
+    error.value = `This document exceeds the ${fileSize(limit)} preview limit. Download the original to read it.`
     return
   }
 
@@ -241,7 +251,9 @@ async function copySource() {
     notify('Source copied.')
   }
   catch {
-    notify('Could not copy the source. Select the text to copy it manually.')
+    notify(sourceExcerpt.value
+      ? 'Could not copy the source. Download the original for the full source.'
+      : 'Could not copy the source. Select the text to copy it manually.')
   }
 }
 
@@ -579,7 +591,12 @@ onBeforeUnmount(() => {
               :title="current.title"
               class="block size-full rounded-lg border border-line bg-white"
             />
-            <pre v-else-if="current.kind === 'code'" class="mx-auto max-w-6xl overflow-x-auto rounded-xl bg-inset p-5 whitespace-pre-wrap wrap-anywhere text-sm leading-relaxed phone:p-3"><code v-html="html" /></pre>
+            <div v-else-if="current.kind === 'code'" class="mx-auto max-w-6xl">
+              <p v-if="sourceExcerpt" class="text-sm text-muted">
+                Showing a source excerpt. Copy or download for the full source.
+              </p>
+              <pre class="overflow-x-auto rounded-xl bg-inset p-5 whitespace-pre-wrap wrap-anywhere text-sm leading-relaxed phone:p-3"><code v-html="html" /></pre>
+            </div>
             <div v-else class="mx-auto flex min-h-full max-w-md flex-col items-center justify-center gap-4 text-center">
               <Icon :name="FileText" :size="44" class="text-accent" /><p class="max-w-full text-sm wrap-anywhere text-muted">
                 {{ current.name }} · {{ fileSize(current.size) }}

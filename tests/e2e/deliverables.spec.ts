@@ -11,7 +11,7 @@ import {
   expectSingleScroll,
   initializeRepository,
   openChatDetails,
-  test,
+  isolatedWorkspaceTest as test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
@@ -275,8 +275,9 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
   // real loader, with its headers, outside the browser instead.
     const loader = (url: URL) => url.origin === usercontent && url.pathname === '/'
     await page.context().route(loader, async route => route.fulfill({ response: await route.fetch() }))
-    const demo = await publish('Interactive page', 'interactive.html', 'code', new TextEncoder().encode([
-      '<!doctype html><html><head><style>',
+    const pageHtml = (padding: number) => new TextEncoder().encode([
+      '<!doctype html><html><head>',
+      `<!--${'x'.repeat(padding)}--><style>`,
       '@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; }',
       'h1 { color: rgb(0, 128, 0) }',
       '</style></head><body><h1>Interactive</h1>',
@@ -286,8 +287,10 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
       '<a href="https://elsewhere.test/">Source site</a>',
       '<script>window.name = String(Number(window.name || 0) + 1); document.body.dataset.runs = window.name</script>',
       '</body></html>',
-    ].join('')))
-    const answer = `![Demo](artifact:${demo.id})`
+    ].join(''))
+    const demo = await publish('Small demo', 'demo.html', 'code', pageHtml(0))
+    const large = await publish('Interactive page', 'interactive.html', 'code', pageHtml(2_800_000))
+    const answer = `![Demo](artifact:${demo.id})\n\n![Large demo](artifact:${large.id})`
     workspace.service.store.event(chat.id, 'item.completed', answer, {
       type: 'item.completed',
       item: { id: 'embedded-page', type: 'agent_message', text: answer },
@@ -315,6 +318,10 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
     await expect(inline.locator('iframe')).toHaveAttribute('sandbox', '')
     await inline.getByRole('link', { name: 'Demo' }).click()
     const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+    await expect(viewer.locator('iframe[title="Small demo"]')).toBeVisible()
+    await viewer.getByRole('button', { name: 'Close viewer', exact: true }).click()
+    // A large page stays a link in the chat and opens in the full viewer.
+    await page.getByRole('link', { name: 'Large demo', exact: true }).click()
     const iframe = viewer.locator('iframe[title="Interactive page"]')
     await expect(iframe).toHaveAttribute('src', new RegExp(`^${usercontent}/\\?frame=[0-9a-f-]{36}$`))
     await expect(iframe).toHaveAttribute('sandbox', 'allow-scripts allow-forms')
@@ -347,6 +354,15 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
     await page.context().unroute(loader)
     await page.context().route(loader, route => route.abort())
     await viewer.getByRole('button', { name: 'Source', exact: true }).click()
+    await expect(viewer.getByText('Showing a source excerpt.', { exact: false })).toBeVisible()
+    await expect(viewer.locator('pre code')).not.toContainText('<h1>Interactive</h1>')
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: async () => { throw new DOMException('Denied', 'NotAllowedError') } },
+      })
+    })
+    await viewer.getByRole('button', { name: 'Copy source' }).click()
+    await expect(viewer.getByRole('status')).toContainText('Download the original for the full source')
     await viewer.getByRole('button', { name: 'Source', exact: true }).click()
     await expect(iframe).toHaveAttribute('sandbox', '', { timeout: 15000 })
     await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')

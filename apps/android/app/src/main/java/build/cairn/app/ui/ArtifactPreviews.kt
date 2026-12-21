@@ -41,6 +41,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.viewinterop.AndroidView
+import java.io.File
+import java.io.IOException
 import kotlin.math.roundToInt
 import org.xmlpull.v1.XmlPullParser
 
@@ -242,7 +244,7 @@ private fun isInteractivePage(url: android.net.Uri) =
     url.buildUpon().fragment(null).build().toString() == INTERACTIVE_PAGE_URL
 
 /** The interactive page's own document, served with [INTERACTIVE_PAGE_POLICY]. */
-internal fun interactivePageResponse(html: String) =
+private fun interactivePageResponse(html: String, file: File?) =
     WebResourceResponse(
         "text/html",
         "utf-8",
@@ -252,7 +254,12 @@ internal fun interactivePageResponse(html: String) =
             "Content-Security-Policy" to INTERACTIVE_PAGE_POLICY,
             "Cache-Control" to "no-store",
         ),
-        html.byteInputStream(),
+        try {
+            file?.inputStream() ?: html.byteInputStream()
+        } catch (_: IOException) {
+            // The cache may have been cleared between the initial load and a reload.
+            "<p>Aperçu indisponible. Rouvrez le fichier.</p>".byteInputStream()
+        },
     )
 
 /**
@@ -266,9 +273,10 @@ internal fun InertWebPage(
     description: String,
     onInterrupted: () -> Unit = {},
     interactive: Boolean = false,
+    pageFile: File? = null,
     layout: @Composable (content: @Composable (Modifier) -> Unit) -> Unit = { it(Modifier) },
 ) {
-    key(html, interactive) {
+    key(html, interactive, pageFile) {
         val notifyInterruption by rememberUpdatedState(onInterrupted)
         var interrupted by remember { mutableStateOf(false) }
         if (interrupted) {
@@ -331,7 +339,7 @@ internal fun InertWebPage(
                                                 request.method == "GET" &&
                                                 isInteractivePage(request.url)
                                         )
-                                            interactivePageResponse(html)
+                                            interactivePageResponse(html, pageFile)
                                         else if (
                                             request.url.scheme == "data" ||
                                                 (interactive &&

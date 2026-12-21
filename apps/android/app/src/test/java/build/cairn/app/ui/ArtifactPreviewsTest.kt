@@ -147,6 +147,38 @@ class ArtifactPreviewsTest {
     }
 
     @Test
+    fun markdownPreviewStopsAtTwoMiBWithoutSplittingUtf8() {
+        val file = File.createTempFile("report", ".md")
+        try {
+            val limit = 2 * 1024 * 1024
+            val exact = "é".repeat(limit / 2)
+            file.writeText(exact)
+            assertEquals(exact, readMarkdownPreview(file))
+            file.appendText("hidden")
+            assertEquals(exact, readMarkdownPreview(file))
+
+            val prefix = "x" + exact.dropLast(1)
+            file.writeText(prefix + "🌄hidden")
+            assertEquals(prefix, readMarkdownPreview(file))
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun textExcerptsPreserveMultibyteCharacters() {
+        val file = File.createTempFile("excerpt", ".txt")
+        try {
+            val text = "é".repeat(600_000)
+            file.writeText(text + "🌄")
+            assertEquals(text + "🌄", readTextExcerpt(file, 1024 * 1024))
+            assertEquals(text, readTextExcerpt(file, text.length + 1))
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
     fun copyUsesTheOriginalHtmlAcrossUnicodeChunkBoundaries() {
         val text = "x".repeat(4095) + "🌄" + "y".repeat(4096)
         val chunks = htmlSourceChunks(text)
@@ -225,8 +257,10 @@ class ArtifactPreviewsTest {
 
     @Test
     fun htmlDeliverablesRunScriptsInAnIsolatedPage() {
+        val file = File(compose.activity.cacheDir, "page.html")
+        file.writeText("<script>document.title = 'ran'</script>")
         compose.setContent {
-            InertWebPage("<script>document.title = 'ran'</script>", "page.html", interactive = true)
+            InertWebPage("", "page.html", interactive = true, pageFile = file)
         }
         compose.waitForIdle()
         val web = findWebView(compose.activity.window.decorView)!!
@@ -277,6 +311,32 @@ class ArtifactPreviewsTest {
                 .responseHeaders
                 .containsKey("Content-Security-Policy")
         )
+        assertTrue(file.delete())
+        val reload = client.shouldInterceptRequest(web, request(INTERACTIVE_PAGE_URL, true))!!
+        assertEquals(INTERACTIVE_PAGE_POLICY, reload.responseHeaders["Content-Security-Policy"])
+        assertTrue(
+            reload.data.bufferedReader().use { it.readText() }.contains("Rouvrez le fichier")
+        )
+    }
+
+    @Test
+    fun oversizedHtmlDoesNotStartAWebView() {
+        val file = File(compose.activity.cacheDir, "oversized.htm")
+        RandomAccessFile(file, "rw").use { it.setLength(25L * 1024 * 1024 + 1) }
+        try {
+            compose.setContent {
+                FileContent(file, file.name, "text/html", "code", true, {}, runPages = true)
+            }
+            compose.waitUntil(10000) {
+                compose
+                    .onAllNodesWithText("Page trop volumineuse", substring = true)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            assertNull(findWebView(compose.activity.window.decorView))
+        } finally {
+            file.delete()
+        }
     }
 
     @Test
