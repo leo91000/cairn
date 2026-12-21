@@ -1072,24 +1072,10 @@ pub async fn seed(
     selection: Value,
     target: &Path,
 ) -> Result<()> {
-    if crate::native::enabled() {
-        let (client, master, token, attempt, target) = (
-            client.clone(),
-            master.clone(),
-            token.to_owned(),
-            attempt.to_owned(),
-            target.to_owned(),
-        );
-        let stop = tokio_util::sync::CancellationToken::new();
-        let _cancel = stop.clone().drop_guard();
-        return tokio::spawn(async move {
-            seed_with_stop(
-                &client, &master, &token, &attempt, selection, &target, &stop, None,
-            )
-            .await
-        })
-        .await
-        .map_err(Error::internal)?;
+    // A dropped relay cancels the stream. Keep the staging owner alive until
+    // all accepted writes and project syncs drain, on either backend.
+    if crate::native::enabled() || selection["kind"] == "project" {
+        return seed_owned(client, master, token, attempt, selection, target, None).await;
     }
     seed_with_stop(
         client,
@@ -1102,6 +1088,35 @@ pub async fn seed(
         None,
     )
     .await
+}
+
+pub(super) async fn seed_owned(
+    client: &reqwest::Client,
+    master: &url::Url,
+    token: &str,
+    attempt: &str,
+    selection: Value,
+    target: &Path,
+    owner: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+) -> Result<()> {
+    let (client, master, token, attempt, target) = (
+        client.clone(),
+        master.clone(),
+        token.to_owned(),
+        attempt.to_owned(),
+        target.to_owned(),
+    );
+    let stop = tokio_util::sync::CancellationToken::new();
+    let _cancel = stop.clone().drop_guard();
+    tokio::spawn(async move {
+        let _owner = owner;
+        seed_with_stop(
+            &client, &master, &token, &attempt, selection, &target, &stop, None,
+        )
+        .await
+    })
+    .await
+    .map_err(Error::internal)?
 }
 
 pub(super) async fn lock_live_staging(
@@ -1383,7 +1398,11 @@ pub(super) async fn seed_with_stop(
     }
     timing.cache_mode(skill_hit, reserved);
     timing.next("receive");
+    let project = selection["kind"] == "project";
     let mut admit = |bytes| {
+        if project {
+            check_preparing(stop)?;
+        }
         if let Some(remaining) = &mut remaining {
             charge_seed_allocation(remaining, bytes, reserved)?;
         }
@@ -1425,7 +1444,10 @@ pub(super) async fn seed_with_stop(
     });
     let mut reader = BufReader::new(tokio_util::io::StreamReader::new(stream));
     let received = async {
-        if crate::native::enabled() {
+        use super::files::{Durability, FileSyncs, receive_admitted};
+
+        let mut syncs = FileSyncs::default();
+        let transfer = if crate::native::enabled() {
             let keep = selection["keepArchives"]
                 .as_array()
                 .into_iter()
@@ -1435,7 +1457,7 @@ pub(super) async fn seed_with_stop(
                 .collect::<Vec<_>>();
             let data = super::node_data_dir();
             let multiplier = if selection["kind"] == "inbox" { 2 } else { 1 };
-            super::files::receive_admitted(
+            receive_admitted(
                 &mut reader,
                 temp.path(),
                 budget,
@@ -1456,16 +1478,32 @@ pub(super) async fn seed_with_stop(
                     }
                 },
                 if barrier.is_some() {
-                    super::files::Durability::StagedTree
+                    Durability::StagedTree
+                } else if project {
+                    Durability::Pipelined(&mut syncs)
                 } else {
-                    super::files::Durability::PerFile
+                    Durability::PerFile
                 },
                 &mut admit,
             )
-            .await?;
+            .await
+        } else if project {
+            receive_admitted(
+                &mut reader,
+                temp.path(),
+                budget,
+                budget,
+                |_| std::future::ready(Ok(0)),
+                Durability::Pipelined(&mut syncs),
+                &mut |_| check_preparing(stop),
+            )
+            .await
         } else {
-            super::files::receive(&mut reader, temp.path(), budget).await?;
-        }
+            super::files::receive(&mut reader, temp.path(), budget).await
+        };
+
+        // Drain even a failed transfer before releasing admission or the tree.
+        syncs.finish(transfer).await?;
 
         // The protocol marker alone cannot prove the HTTP body arrived intact.
         let mut trailing = [0; 1];
@@ -1595,6 +1633,9 @@ pub(super) async fn seed_with_stop(
         return install_runtime_files(temp.path(), target).await;
     }
     // Only host staging files are replaced. Guest disks remain authoritative.
+    if project {
+        return publish_project(temp, target.to_owned(), stop.clone()).await;
+    }
     if target.exists() {
         tokio::fs::remove_dir_all(target).await?;
     }
@@ -1604,6 +1645,32 @@ pub(super) async fn seed_with_stop(
     }
     timing.finish();
     Ok(())
+}
+
+async fn publish_project(
+    temp: tempfile::TempDir,
+    target: PathBuf,
+    stop: tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let exists = match target.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => true,
+            Ok(_) => return Err(Error::bad("Invalid project staging directory.")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+
+        // Cancellation can arrive while waiting for a blocking worker. Once
+        // replacement starts, complete it without an intervening await.
+        check_preparing(&stop)?;
+        if exists {
+            crate::skills::bundle::replace_directory(temp.path(), &target)
+        } else {
+            std::fs::rename(temp.path(), target).map_err(Into::into)
+        }
+    })
+    .await
+    .map_err(Error::internal)?
 }
 
 /// Inbox bytes stay in private host staging and are mounted read-only into the
@@ -2130,6 +2197,35 @@ mod native_inbox_tests {
 #[cfg(test)]
 mod seed_tests {
     use super::*;
+
+    #[test]
+    fn cancelled_project_waiting_for_a_publication_worker_keeps_the_old_tree() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("project");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("old"), "private").unwrap();
+        let staged = tempfile::tempdir_in(root.path()).unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+
+        runtime.block_on(async {
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let held = tokio::task::spawn_blocking(move || wait.blocking_recv());
+            let publish = publish_project(staged, target.clone(), stop.clone());
+            tokio::pin!(publish);
+            assert!(futures_util::poll!(&mut publish).is_pending());
+            stop.cancel();
+            release.send(()).unwrap();
+            held.await.unwrap().unwrap();
+            assert!(publish.await.is_err());
+        });
+
+        assert_eq!(std::fs::read(target.join("old")).unwrap(), b"private");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
 
     #[tokio::test]
     async fn staged_wait_plan_refuses_a_node_removed_before_publication() {

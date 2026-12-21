@@ -357,13 +357,13 @@ where
 
 pub(crate) enum Durability<'a> {
     PerFile,
-    /// Only for a native ingress worker that drains the queue before releasing the tree.
+    /// The staging owner must drain the queue before releasing the tree.
     Pipelined(&'a mut FileSyncs),
     /// The caller holds a filesystem barrier opened before receiving the tree.
     StagedTree,
 }
 
-/// Bound both open files and blocking workers per native import. The original
+/// Bound both open files and blocking workers per transfer. The original
 /// descriptor carries writeback errors that reopening by path could miss.
 #[derive(Default)]
 pub(crate) struct FileSyncs {
@@ -375,7 +375,12 @@ impl FileSyncs {
 
     async fn submit(&mut self, file: tokio::fs::File) -> Result<()> {
         let file = file.into_std().await;
-        self.pending.spawn_blocking(move || file.sync_all());
+        self.pending.spawn_blocking(move || {
+            file.sync_all()?;
+            #[cfg(test)]
+            project_tests::after_sync()?;
+            Ok(())
+        });
         if self.pending.len() == Self::LIMIT {
             self.complete_one().await?;
         }
@@ -538,6 +543,9 @@ async fn receive_contents_admitted(
     drained?;
     Ok(())
 }
+
+#[cfg(test)]
+mod project_tests;
 
 #[cfg(test)]
 mod tests {
