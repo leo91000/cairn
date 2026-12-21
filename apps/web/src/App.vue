@@ -163,12 +163,20 @@ watch([paletteOpen, shortcutsOpen, filSnoozing], async ([palette, shortcuts, sno
 const conversationView = ref<InstanceType<typeof Chats>>()
 const mainLandmark = ref<HTMLElement>()
 const mainScroller = ref<HTMLElement>()
-const workspaceSidebar = ref<HTMLElement>()
+const sidebarCollapsed = ref(false)
+
+// Only conversations have a control for reopening the desktop sidebar.
+watch(() => route.path.startsWith('/chats'), (inChat) => {
+  if (!inChat)
+    sidebarCollapsed.value = false
+})
+
 const pointerOutsideConversation = ref(false)
 const connectionOpen = ref(false)
 let connectionOpener: HTMLButtonElement | undefined
 provide(workspaceActionsKey, {
   search: () => { paletteOpen.value = true },
+  sidebarCollapsed,
   connectionOpen,
   openConnection: (opener) => {
     connectionOpener = opener
@@ -527,10 +535,9 @@ watch(() => [state.authenticated, state.accountId, state.installationId], ([auth
 const layoutFocus = trackLayoutFocus(document)
 
 async function closeConnection() {
-  // Escape can arrive with the sidebar already hidden by CSS and the phone
-  // Fil still unmounted. Read the laid-out sidebar and mount the return target
-  // before the native dialog closes and restores focus.
-  phone.value = workspaceSidebar.value ? !workspaceSidebar.value.getClientRects().length : phoneQuery.matches
+  // The sidebar can also be collapsed on desktop. Use the actual breakpoint
+  // to mount the return target before the dialog restores focus.
+  phone.value = phoneQuery.matches
   await nextTick()
   connectionOpen.value = false
 }
@@ -545,15 +552,17 @@ async function onPhone() {
   const focused = layoutFocus.current()
   const source = focused?.isConnected ? focused : undefined
   const responsiveKey = responsiveNavKey(source ?? null)
-  const filOwnedFocus = Boolean(source?.closest('.fil'))
+  const fromSidebar = source?.closest('.fil, [aria-controls="workspace-sidebar"]')
   const isPhone = phoneQuery.matches
   phone.value = isPhone
+  if (isPhone)
+    sidebarCollapsed.value = false
   // The target may be a newly mounted Fil or Settings control.
   await nextTick()
   if (!source || phone.value !== isPhone)
     return
 
-  if (isPhone && filOwnedFocus && route.path.startsWith('/chats')
+  if (isPhone && fromSidebar && route.path.startsWith('/chats')
     && (document.activeElement === source || focusIsUnclaimed(document))
     && focusAndReveal(mainScroller.value?.querySelector<HTMLElement>(filConversationBack))) {
     return
@@ -863,7 +872,12 @@ function submitSnooze() {
       <Icon :name="LoaderCircle" :size="12" class="animate-spin motion-reduce:animate-none" />
       Connection lost · reconnecting…
     </p>
-    <aside ref="workspaceSidebar" class="sidebar z-30 flex w-68 shrink-0 flex-col border-r border-line bg-sidebar phone:hidden" aria-label="Sidebar">
+    <aside
+      id="workspace-sidebar"
+      class="sidebar z-30 flex w-68 shrink-0 flex-col border-r border-line bg-sidebar phone:hidden"
+      :inert="sidebarCollapsed"
+      aria-label="Sidebar"
+    >
       <template v-if="!settingsMode">
         <div data-fil-scroller class="flex min-h-0 flex-1 flex-col short:overflow-y-auto short:[scrollbar-width:thin] short:scroll-pb-2">
           <div class="shrink-0 px-3.5 pb-2 pt-3.5">
@@ -1208,6 +1222,17 @@ function submitSnooze() {
 
 <style scoped>
 .dock-pill { transition: transform 0.36s var(--ease-spring); }
+.sidebar[inert] {
+  visibility: hidden;
+  margin-left: -272px;
+}
+
+@media (width > 640px) and (prefers-reduced-motion: no-preference) {
+  .sidebar {
+    transition: margin-left 220ms var(--ease-signal), visibility 220ms;
+  }
+}
+
 .sidebar-item { display: flex; height: 2rem; align-items: center; gap: 0.625rem; border-radius: 0.5rem; padding-inline: 0.5rem; font-size: 13.5px; font-weight: 500; color: var(--color-muted); transition: color 0.15s, background-color 0.15s; }
 .sidebar-item:hover { background: var(--color-hover); color: var(--color-ink); }
 .sidebar-item-current { background: var(--color-surface); color: var(--color-ink); font-weight: 600; box-shadow: var(--shadow-arcade); }

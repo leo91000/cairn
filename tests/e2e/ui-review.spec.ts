@@ -106,7 +106,7 @@ test('reviews the open workspace layout and compact chat controls across themes 
   }
 
   await page.setViewportSize({ width: 1440, height: 1000 })
-  await expect(page.getByRole('button', { name: 'Conversations', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Hide sidebar', exact: true })).toBeVisible()
   await page.keyboard.press('Control+k')
   await expect(page.getByRole('dialog', { name: 'Search and commands' })).toBeVisible()
   await expect(page.locator('.activity-scroll')).toBeVisible()

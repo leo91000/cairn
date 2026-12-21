@@ -70,6 +70,7 @@ export type AnalyticsEventName
     | 'conversation_composer_expanded'
     | 'conversation_panel_opened'
     | 'conversation_drawer_opened'
+    | 'workspace_sidebar_toggled'
     | 'conversation_title_opened'
     | 'conversation_disk_wait_opened'
     | 'conversation_prompt_selected'

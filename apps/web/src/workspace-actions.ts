@@ -25,6 +25,7 @@ export function activateNewConversation(
 
 export const workspaceActionsKey: InjectionKey<{
   search: () => void
+  sidebarCollapsed: Ref<boolean>
   connectionOpen: Readonly<Ref<boolean>>
   openConnection: (opener: HTMLButtonElement | undefined) => void
   followNewConversation: (event: MouseEvent, query?: LocationQueryRaw) => void

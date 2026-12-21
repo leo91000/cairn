@@ -194,6 +194,13 @@ import { chatPath } from '../workspace-links'
 const router = useRouter()
 const route = useRoute()
 const workspaceActions = inject(workspaceActionsKey)
+const sidebarCollapsed = workspaceActions?.sidebarCollapsed ?? ref(false)
+
+function toggleSidebar() {
+  sidebarCollapsed.value = !sidebarCollapsed.value
+  analytics.track('workspace_sidebar_toggled', { collapsed: sidebarCollapsed.value })
+}
+
 const detail = shallowRef<ChatDetail | null>(null)
 const inactive = computed(() => !!detail.value?.lifecycle && detail.value.lifecycle !== 'active')
 const chatId = computed(() => typeof route.params.id === 'string' ? route.params.id : undefined)
@@ -530,12 +537,12 @@ async function detailAction(item: ConversationAction) {
   item.run(trigger)
 }
 
-const historyButton = ref<HTMLButtonElement>()
+const sidebarButton = ref<HTMLButtonElement>()
 
-// The title opens the switcher on phones. Desktop has a dedicated button.
+// The phone drawer can still be open when the desktop sidebar toggle appears.
 function switcherAnchor() {
-  if (historyButton.value?.getClientRects().length)
-    return historyButton.value
+  if (sidebarButton.value?.getClientRects().length)
+    return sidebarButton.value
   return document.querySelector<HTMLButtonElement>('.chat-header [data-responsive-nav="fil-conversation-back"]') ?? titleControl.value?.button
 }
 
@@ -1941,12 +1948,14 @@ function key(event: KeyboardEvent) {
           <Icon :name="PanelLeft" :size="20" />
         </button>
         <button
-          ref="historyButton"
+          ref="sidebarButton"
           class="chat-float grid size-11 place-items-center phone:hidden"
-          aria-label="Conversations"
-          aria-haspopup="dialog"
-          :aria-expanded="history"
-          @click="openConversations"
+          aria-controls="workspace-sidebar"
+          :aria-label="sidebarCollapsed ? 'Show sidebar' : 'Hide sidebar'"
+          :data-tip="sidebarCollapsed ? 'Show sidebar' : 'Hide sidebar'"
+          data-side="bottom"
+          :aria-expanded="!sidebarCollapsed"
+          @click="toggleSidebar"
         >
           <Icon :name="PanelLeft" :size="20" />
         </button>
@@ -2021,9 +2030,11 @@ function key(event: KeyboardEvent) {
           @close="closeSubagent"
         />
       </aside>
-      <div ref="chatBody" class="flex min-h-0 flex-1 flex-col motion-safe:transition-[margin] motion-safe:duration-260 motion-safe:ease-[var(--ease-signal)]" :class="docked && (subagentTeam || sideOpen ? 'mr-104' : panelOpen && 'mr-92')">
+      <div class="flex min-h-0 flex-1 flex-col [container-type:inline-size]">
         <section
-          class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          ref="chatBody"
+          class="chat-workspace relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          :class="docked && (subagentTeam || sideOpen ? 'with-thread' : panelOpen && 'with-panel')"
           :style="{ '--dock-overlap': `${dockOverlap}px` }"
           :aria-busy="!!route.params.id && !detail"
           aria-label="Chat workspace"
@@ -2638,7 +2649,7 @@ function key(event: KeyboardEvent) {
   transition: background .16s, color .16s;
 }
 .chat-header :deep(.chat-float:hover) { background: var(--color-hover); }
-.chat-header > button[aria-expanded=true].chat-float { background: var(--color-accent); color: var(--color-on-brand); }
+.chat-header > button[aria-expanded=true].chat-float:not([aria-controls="workspace-sidebar"]) { background: var(--color-accent); color: var(--color-on-brand); }
 @media (max-width: 640px) {
  .chat-header { gap: 7px; padding-block: 8px; }
 }
