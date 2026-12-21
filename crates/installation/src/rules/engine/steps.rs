@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::columns;
-use cairn_contracts::HookRuleTriggering;
+use cairn_contracts::{HookRuleOverlap, HookRuleTriggering};
 
 /// This path is only for preparation failures, before invocation can have effects.
 pub(super) fn pre_call_failure(error: Error) -> Result<Json> {
@@ -207,6 +207,7 @@ pub(super) async fn run(s: &Arc<Service>, id: &str) -> Result<()> {
 /// What the interpreter decided before an effect, computed off the async runtime.
 pub(super) enum Plan {
     Done,
+    Overlap(String),
     Fail(String),
     Act(Box<Acting>),
 }
@@ -387,6 +388,7 @@ pub(super) fn conversation_input(
 
 /// What Cairn predicates read, from the planner's blocking thread.
 pub(super) struct EngineFacts {
+    working: std::cell::Cell<Option<String>>,
     pub(super) store: crate::store::Store,
     pub(super) runtime: tokio::runtime::Handle,
     pub(super) rule: String,
@@ -425,12 +427,16 @@ impl Facts for EngineFacts {
 
     fn rule_conversation_working(&self) -> std::result::Result<bool, String> {
         let rule = self.rule.clone();
-        self.runtime
+        let working = self
+            .runtime
             .block_on(
                 self.store
-                    .read(move |db| conversations::rule_has_working_conversation(db, &rule)),
+                    .read(move |db| conversations::working_conversation(db, &rule)),
             )
-            .map_err(|error| error.message)
+            .map_err(|error| error.message)?;
+        let answer = working.is_some();
+        self.working.set(working);
+        Ok(answer)
     }
 }
 
@@ -560,6 +566,7 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
         );
         let deadline = std::time::Instant::now() + EVALUATION;
         let facts = EngineFacts {
+            working: std::cell::Cell::default(),
             store: s.store.clone(),
             runtime: tokio::runtime::Handle::current(),
             rule: row.id.clone(),
@@ -570,7 +577,13 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
             EVALUATION,
             tokio::task::spawn_blocking(move || {
                 evaluate::with_deadline(deadline, || {
-                    plan(&definition, cursor, pending, base, &facts)
+                    let planned = plan(&definition, cursor, pending, base, &facts);
+                    if matches!(planned, Plan::Done)
+                        && let Some(chat) = facts.working.take()
+                    {
+                        return Plan::Overlap(chat);
+                    }
+                    planned
                 })
             }),
         )
@@ -583,6 +596,13 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
             return Ok(Step::Done);
         }
         Ok(Err(error)) => return Err(Error::internal(error)),
+        Ok(Ok(Plan::Overlap(chat))) => {
+            if triggering.actions == 0 {
+                triggering.cursor.overlap = Some(chat);
+            }
+            finish(s, triggering, "completed", None).await?;
+            return Ok(Step::Done);
+        }
         Ok(Ok(Plan::Done)) => {
             finish(s, triggering, "completed", None).await?;
             return Ok(Step::Done);
@@ -1053,16 +1073,19 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
             }
             // Input can arrive for the earlier conversation during preparation.
             // Recheck before admitting this slot or consuming its budget.
-            if guard_working && conversations::rule_has_working_conversation(db, &row.id)? {
-                db.save_hook_triggering(&triggering, "completed", None, None)?;
-                return Ok((Step::Done, None));
-            }
-
-            // An explicit request continues the rule with a result instead. Like the
-            // quick schedule's guard, a skipped launch uses neither hourly cap.
-            if skip_working && conversations::rule_has_working_conversation(db, &row.id)? {
+            if (guard_working || skip_working)
+                && let Some(chat) = conversations::working_conversation(db, &row.id)?
+            {
                 let mut acting = triggering.clone();
                 acting.cursor = cursor;
+                acting.cursor.overlap = Some(chat);
+                if guard_working {
+                    db.save_hook_triggering(&acting, "completed", None, None)?;
+                    return Ok((Step::Done, None));
+                }
+
+                // An explicit launch continues the handler without using either
+                // hourly cap. The replay result never contains the conversation.
                 acting.actions += 1;
                 acting.cursor.skipped += 1;
                 let result = json!({ "started": false, "skipped": true });
@@ -1193,18 +1216,70 @@ fn details_visible_for_agent(
     .uses_agent(db, agent)
 }
 
-// History never resumes an execution. Keep checkpoints and pending actions out of
-// both queries, and load the event and step payloads only for authorized details.
-const HISTORY_COLUMNS: &str =
-    "id,rule_id,version,status,actions,created_at,updated_at,finished_at,next_at,error";
+/// Every member can read an active conversation (ADR-0075). The link is a
+/// triggering detail, so also require access to this version's history.
+fn overlap(db: &Db<'_>, rule: &str, chat: &str, details_visible: bool) -> Result<HookRuleOverlap> {
+    let visible = details_visible
+        && db
+            .0
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM hook_rule_conversations h
+         JOIN conversations c ON c.id=h.chat_id
+         WHERE h.rule_id=?1 AND h.chat_id=?2 AND c.lifecycle='active')",
+            )?
+            .query_row(params![rule, chat], |row| row.get::<_, bool>(0))?;
+    Ok(HookRuleOverlap {
+        conversation_id: if visible {
+            uuid::Uuid::parse_str(chat).ok()
+        } else {
+            None
+        },
+    })
+}
 
-fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<(HookRuleTriggering, Option<String>)> {
+/// A warning, never a block: keep scheduling and clear it as soon as the
+/// conversation stops working or a different outcome finishes.
+pub(crate) fn repeated_overlap(
+    db: &Db<'_>,
+    row: &RuleRow,
+    details_visible: bool,
+) -> Result<Option<HookRuleOverlap>> {
+    let chat: Option<String> =
+        db.0.prepare_cached(
+            "SELECT chat FROM (
+                SELECT json_extract(cursor,'$.overlap') AS chat FROM hook_rule_triggerings
+                WHERE rule_id=?1 AND version=?2 AND finished_at IS NOT NULL
+                ORDER BY created_at DESC,id DESC LIMIT 3
+             ) GROUP BY chat HAVING count(*)=3 AND chat IS NOT NULL",
+        )?
+        .query_row(params![row.id, row.version], |r| r.get(0))
+        .optional()?;
+    if let Some(chat) = chat
+        && conversations::find_working(db, &row.id, Some(&chat))?.is_some()
+    {
+        return overlap(db, &row.id, &chat, details_visible).map(Some);
+    }
+    Ok(None)
+}
+
+// Read only the overlap reference from the checkpoint. Event and step payloads
+// remain exclusive to authorized detail reads.
+const HISTORY_COLUMNS: &str = "id,rule_id,version,status,actions,created_at,updated_at,finished_at,next_at,error,json_extract(cursor,'$.overlap')";
+
+struct Summary {
+    entry: HookRuleTriggering,
+    error: Option<String>,
+    chat: Option<String>,
+}
+
+fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Summary> {
     let entry = HookRuleTriggering {
         id: columns::uuid(row, 0)?,
         rule_id: cairn_contracts::HookRuleId(columns::uuid(row, 1)?),
         version: row.get(2)?,
         status: columns::tag(row, 3)?,
         actions: row.get(4)?,
+        overlap: None,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
         finished_at: row.get(7)?,
@@ -1214,7 +1289,11 @@ fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<(HookRuleTriggering, Opt
         event: None,
         steps: None,
     };
-    Ok((entry, row.get(9)?))
+    Ok(Summary {
+        entry,
+        error: row.get(9)?,
+        chat: row.get(10)?,
+    })
 }
 
 // A bad stored field affects just its record. Propagate query and storage failures.
@@ -1334,7 +1413,11 @@ pub(crate) fn list(
     let mut next_cursor = None;
 
     while let Some(record) = rows.next()? {
-        let (mut entry, error) = match summary(record) {
+        let Summary {
+            mut entry,
+            error,
+            chat,
+        } = match summary(record) {
             Ok(entry) => entry,
             Err(error) if unreadable_field(&error) => {
                 tracing::warn!(%rule, "Skipping unreadable rule history entry");
@@ -1365,6 +1448,9 @@ pub(crate) fn list(
         if entry.details_visible {
             entry.error = error;
         }
+        if let Some(chat) = chat {
+            entry.overlap = Some(overlap(db, &rule, &chat, entry.details_visible)?);
+        }
         triggerings.push(entry);
     }
 
@@ -1389,7 +1475,14 @@ pub(crate) fn get(
     id: &str,
     viewer: &super::super::Viewer,
 ) -> Result<cairn_contracts::HookRuleTriggering> {
-    let (rule_id, (mut entry, error)) = required(
+    let (
+        rule_id,
+        Summary {
+            mut entry,
+            error,
+            chat,
+        },
+    ) = required(
         db.0.prepare_cached(&format!(
             "SELECT {HISTORY_COLUMNS} FROM hook_rule_triggerings WHERE id=?"
         ))?
@@ -1403,6 +1496,9 @@ pub(crate) fn get(
         entry.error = error;
         load_details(db, id, &mut entry)?;
     }
+    if let Some(chat) = chat {
+        entry.overlap = Some(overlap(db, &rule_id, &chat, entry.details_visible)?);
+    }
     Ok(entry)
 }
 
@@ -1412,22 +1508,33 @@ mod tests {
 
     #[tokio::test]
     async fn a_guarded_clock_launch_skips_work_queued_after_planning() {
-        launch_after_work_queued_after_planning(false, false).await;
+        launch_after_work_queued_after_planning(false, End::Complete).await;
     }
 
     #[tokio::test]
     async fn an_unless_rule_working_launch_skips_work_queued_after_planning() {
-        launch_after_work_queued_after_planning(true, false).await;
+        launch_after_work_queued_after_planning(true, End::Complete).await;
     }
 
     #[tokio::test]
-    async fn a_rule_stopped_after_a_skipped_launch_keeps_no_triggering() {
-        launch_after_work_queued_after_planning(true, true).await;
+    async fn a_rule_stopped_after_a_skipped_launch_keeps_the_overlap() {
+        launch_after_work_queued_after_planning(true, End::Stop).await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_tool_after_a_skipped_launch_keeps_the_overlap() {
+        launch_after_work_queued_after_planning(true, End::InterruptedTool).await;
+    }
+
+    enum End {
+        Complete,
+        Stop,
+        InterruptedTool,
     }
 
     /// The quick schedule's guard finishes the triggering. `unlessRuleWorking`
     /// continues it with a skipped result. Neither uses an hourly cap.
-    async fn launch_after_work_queued_after_planning(unless_rule_working: bool, stop: bool) {
+    async fn launch_after_work_queued_after_planning(unless_rule_working: bool, end: End) {
         use crate::run_fixture::DbRunFixture;
 
         let root = tempfile::tempdir().unwrap();
@@ -1495,8 +1602,13 @@ mod tests {
                  VALUES(?1,'owner',?2,?3,'{}',1)",
                 params![earlier_chat, crate::config::MAIN_AGENT_ID, rule],
             )?;
-            assert!(!conversations::rule_has_working_conversation(db, &rule)?);
+            assert!(conversations::working_conversation(db, &rule)?.is_none());
+            // The creator keeps detail and chat read access after losing agent use.
             let row = db.hook_rule(&rule)?.unwrap();
+            let creator = crate::rules::Viewer { account: Some(row.creator_account_id.clone()), owner: false };
+            let visible = details_visible(db, &row, &version.definition, &creator)?;
+            assert!(!db.member_uses_agent(&row.creator_account_id, crate::config::MAIN_AGENT_ID)?);
+            assert_eq!(overlap(db, &rule, &earlier_chat, visible)?.conversation_id, uuid::Uuid::parse_str(&earlier_chat).ok());
             assert!(blocked(db, &row, &version)?.is_none());
             Ok((Act {
                 triggering: db.hook_triggering(&triggering)?.unwrap(),
@@ -1560,7 +1672,9 @@ mod tests {
 
                 let current = db.hook_triggering(&triggering)?;
                 if !unless_rule_working {
-                    assert!(current.is_none());
+                    let current = current.unwrap();
+                    assert_eq!(current.status, "completed");
+                    assert!(current.cursor.overlap.is_some());
                     return Ok((rule, None));
                 }
                 let current = current.unwrap();
@@ -1578,30 +1692,52 @@ mod tests {
             .await
             .unwrap();
 
-        // A triggering whose only action was a skipped launch had no effect,
-        // whether it finishes or its rule stops it.
         if let Some(current) = triggering {
             let id = current.id.clone();
-            if stop {
-                let rule = rule.clone();
-                service
-                    .store
-                    .transaction(move |db| super::super::stop_rule(db, &rule, "Disabled."))
-                    .await
-                    .unwrap();
-            } else {
-                finish(&service, current, "completed", None).await.unwrap();
-            }
+            let overlap = current.cursor.overlap.clone().unwrap();
+            let expected = match end {
+                End::Complete => {
+                    finish(&service, current, "completed", None).await.unwrap();
+                    "completed"
+                }
+                End::Stop => {
+                    let rule = rule.clone();
+                    service
+                        .store
+                        .transaction(move |db| super::super::stop_rule(db, &rule, "Disabled."))
+                        .await
+                        .unwrap();
+                    "stopped"
+                }
+                End::InterruptedTool => {
+                    service.store.transaction(move |db| {
+                        db.0.execute(
+                            "UPDATE hook_rule_triggerings SET in_flight=1,lease_until=1,actions=2,tool_calls=1 WHERE id=?",
+                            [&current.id],
+                        )?;
+                        Ok(())
+                    }).await.unwrap();
+                    assert!(
+                        intake::claim(&service, 1, &HashSet::new())
+                            .await
+                            .unwrap()
+                            .is_empty()
+                    );
+                    "failed"
+                }
+            };
             service
                 .store
                 .read(move |db| {
-                    assert!(db.hook_triggering(&id)?.is_none());
+                    let saved = db.hook_triggering(&id)?.unwrap();
+                    assert_eq!(saved.cursor.overlap, Some(overlap));
+                    assert_eq!(saved.status, expected);
                     let quiet: i64 = db.0.query_row(
                         "SELECT coalesce(sum(count),0) FROM hook_rule_quiet_hours WHERE rule_id=?",
                         [&rule],
                         |row| row.get(0),
                     )?;
-                    assert_eq!(quiet, 1);
+                    assert_eq!(quiet, 0);
                     Ok(())
                 })
                 .await

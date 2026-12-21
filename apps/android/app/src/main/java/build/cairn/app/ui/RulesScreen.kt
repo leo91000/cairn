@@ -145,6 +145,7 @@ fun RulesScreen(
                                     "revision",
                                     "version",
                                     "blocks",
+                                    "repeatedOverlap",
                                     "allowed",
                                     "updatedAt",
                                     "nextRun",
@@ -518,6 +519,9 @@ internal fun RuleDetailPanel(
                 )
             }
         }
+        rule.obj("repeatedOverlap")?.let {
+            RuleOverlapNotice(it, true, openConversation = openConversation)
+        }
         blocks.forEach { block ->
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -756,6 +760,41 @@ internal fun RuleVersionsPanel(
 }
 
 @Composable
+internal fun RuleOverlapNotice(
+    overlap: JsonObject,
+    repeated: Boolean,
+    checkOnly: Boolean = false,
+    openConversation: (String) -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+    ) {
+        Column(Modifier.fillMaxWidth().padding(12.dp)) {
+            Text(
+                if (repeated)
+                    "La même conversation travaille encore après trois chevauchements de suite."
+                else if (checkOnly)
+                    "Aucun lancement. Une conversation de la règle travaillait encore."
+                else "Lancement ignoré car une conversation de la règle travaillait encore.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            val chat = overlap.text("conversationId")
+            if (chat.isNotBlank()) {
+                TextButton(
+                    onClick = {
+                        Analytics.track("rule_overlap_opened", mapOf("repeated" to repeated))
+                        openConversation(chat)
+                    }
+                ) {
+                    Text("Voir la conversation en cause")
+                }
+            }
+        }
+    }
+}
+
+@Composable
 internal fun RuleHistoryPanel(
     vm: CairnViewModel,
     ruleId: String,
@@ -820,7 +859,7 @@ internal fun RuleHistoryPanel(
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (quiet > 0)
             Text(
-                "$quiet événements sans action ces dernières 24 h. Ils ne consomment pas le budget.",
+                "$quiet événements sans action ni chevauchement enregistré ces dernières 24 h. Ils ne consomment pas le budget.",
                 style = MaterialTheme.typography.bodySmall,
             )
         if (refused > 0)
@@ -862,6 +901,9 @@ internal fun RuleHistoryPanel(
                             )
                         }
                         Text(if (expanded == id) "⌃" else "⌄")
+                    }
+                    entry.obj("overlap")?.let {
+                        RuleOverlapNotice(it, false, entry.text("actions") == "0", openConversation)
                     }
                     (entry.jsonObject["resumesAt"] as? JsonPrimitive)
                         ?.longOrNull

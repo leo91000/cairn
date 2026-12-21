@@ -200,7 +200,8 @@ pub(super) async fn claim(
             .execute(params![at, interrupted])?;
             db.0.prepare_cached(
                 "UPDATE hook_rule_triggerings SET status='failed',error=?2,in_flight=0,\
-                 lease_until=NULL,finished_at=?1,updated_at=?1,pending=NULL,cursor=?3 \
+                 lease_until=NULL,finished_at=?1,updated_at=?1,pending=NULL, \
+                 cursor=json_patch(?3,json_object('overlap',json_extract(cursor,'$.overlap'))) \
                  WHERE status='running' AND in_flight=1 AND lease_until<?1",
             )?
             .execute(params![at, interrupted, serde_json::to_string(&Cursor::default())?])?;
