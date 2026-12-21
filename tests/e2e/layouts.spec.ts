@@ -8,6 +8,7 @@ import {
   expectSingleScroll,
   openAgentSection,
   openChatDetails,
+  openPhoneConversations,
   test,
   useRelayForHttpMocks,
   workspacePath,
@@ -91,6 +92,8 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       if (!await dock.isVisible()) {
         // Phone reading screens hide the dock. Return through their SPA controls:
         // reloading here can race a poll and make WebKit report an access-control error.
+        if (await page.locator('.chat-header').isVisible())
+          await openPhoneConversations(page)
         const back = page.getByRole('link', { name: /^Back to (?:the Fil|agents)$/ }).or(
           page.getByRole('button', { name: 'Back to settings', exact: true }),
         )

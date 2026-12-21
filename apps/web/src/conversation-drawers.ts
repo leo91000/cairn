@@ -26,9 +26,17 @@ export function drawerSwipe(onSwipe: (direction: 'left' | 'right') => void, edge
         return
 
       const { clientX: x, clientY: y, identifier: id } = event.touches[0]!
-      const inward = x <= 32 ? 'right' : x >= innerWidth - 32 ? 'left' : undefined
-      if (edgeOnly && !inward)
-        return
+      let inward: 'left' | 'right' | undefined
+      if (edgeOnly) {
+        if (!(event.currentTarget instanceof Element))
+          return
+        // Landscape can leave the Fil alongside the conversation.
+        const { left, right } = event.currentTarget.getBoundingClientRect()
+        inward = x <= left + 32 ? 'right' : x >= right - 32 ? 'left' : undefined
+        if (!inward)
+          return
+      }
+
       start = {
         x,
         y,

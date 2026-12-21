@@ -143,9 +143,11 @@ test('phone edge gestures open drawers without moving the current conversation',
 
   async function swipe(selector: string, from: number, to: number) {
     await page.locator(selector).evaluate((target, [from, to]) => {
+      const rect = target.getBoundingClientRect()
+      const y = rect.top + rect.height / 2
       for (const [type, x] of [['touchstart', from], ['touchmove', to], ['touchend', to]] as const) {
         const event = new Event(type, { bubbles: true })
-        const touches = [{ identifier: 1, clientX: x, clientY: 400 }]
+        const touches = [{ identifier: 1, clientX: x, clientY: y }]
         Object.assign(event, { touches: type === 'touchend' ? [] : touches, changedTouches: touches })
         target.dispatchEvent(event)
       }
@@ -179,6 +181,24 @@ test('phone edge gestures open drawers without moving the current conversation',
   await expect.poll(async () => (await tools.boundingBox())!.height).toBe(420)
   await expect.poll(async () => (await tools.boundingBox())!.y).toBe(32)
   await swipe('.conversation-tools', 110, 340)
+  await expect(tools).toHaveCount(0)
+
+  // In landscape the Fil sits to the left of the conversation.
+  await page.evaluate(() => {
+    Reflect.deleteProperty(window.visualViewport!, 'height')
+    Reflect.deleteProperty(window.visualViewport!, 'offsetTop')
+  })
+  await page.setViewportSize({ width: 844, height: 390 })
+  const surface = page.locator('.chat-page')
+  await expect.poll(async () => (await surface.boundingBox())!.x).toBeGreaterThan(32)
+  const { x, width } = (await surface.boundingBox())!
+  await swipe('.chat-page', x + 12, x + 210)
+  await expect(navigation).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(navigation).toHaveCount(0)
+  await swipe('.chat-page', x + width - 12, x + width - 210)
+  await expect(tools).toBeVisible()
+  await page.keyboard.press('Escape')
   await expect(tools).toHaveCount(0)
   await expect(draft).toHaveValue('Keep this draft')
   await expect(page).toHaveURL(original)
