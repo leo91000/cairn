@@ -130,8 +130,15 @@ watch(
   () => !state.installationId ? 'none' : state.connectionLost || state.installationOnline === false ? 'offline' : state.transportRoute === 'direct' ? 'direct' : 'relay',
   (route, previous) => {
     analytics.setContext({ transportRoute: route })
-    if (previous && previous !== 'none' && route !== 'none' && route !== previous)
-      analytics.track('transport_route_changed', { route })
+    if (previous && previous !== 'none' && route !== 'none' && route !== previous) {
+      analytics.track('transport_route_changed', {
+        route,
+        previous_route: previous,
+        connection_lost: state.connectionLost,
+        installation_online: state.installationOnline,
+        document_hidden: document.hidden,
+      })
+    }
   },
   { immediate: true },
 )
