@@ -354,6 +354,28 @@ class ArtifactPreviewDeviceTest {
     }
 
     @Test
+    @SdkSuppress(minSdkVersion = 29)
+    fun retryingAnInterruptedInlinePreviewDoesNotStartIt() {
+        var paused = false
+        compose.setContent {
+            InlineHtmlPreview(
+                "<body style='background:lime'><script>document.body.style.background='red'</script>",
+                "demo.html",
+                false,
+                selected = true,
+                pauseFollow = { paused = true },
+            ) {}
+        }
+        compose.waitUntil(15000) { previewIsGreen() }
+        interruptRendererAndRetry {
+            compose.onNodeWithContentDescription("Lire l’aperçu HTML").assertDoesNotExist()
+        }
+        compose.waitUntil(15000) { previewIsGreen() }
+        compose.onNodeWithContentDescription("Lire l’aperçu HTML").assertIsDisplayed()
+        compose.runOnIdle { assertFalse(paused) }
+    }
+
+    @Test
     fun inlineHtmlStartsInertAndReturnsToStaticContentOnStop() {
         var paused = false
         var opened = false

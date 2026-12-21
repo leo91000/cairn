@@ -333,9 +333,20 @@ internal fun InlineHtmlPreview(
                         }
                         .blur(8.dp)
                 )
+                // Keep both the touch shield and Play inside the renderer layout.
+                // If the renderer dies its own Retry button must receive the tap.
+                Box(Modifier.matchParentSize().background(Color(0x33111429)).pointerInput(Unit) {})
+                if (!running) {
+                    PlayPreviewButton(Modifier.align(Alignment.Center)) {
+                        pauseFollow()
+                        running = true
+                        Analytics.track(
+                            "artifact_opened",
+                            mapOf("kind" to "code", "surface" to "inline"),
+                        )
+                    }
+                }
             }
-            // Also covers devices before Android 12 where RenderEffect blur is unavailable.
-            Box(Modifier.matchParentSize().background(Color(0x33111429)).pointerInput(Unit) {})
         }
 
         if (running) {
@@ -375,40 +386,6 @@ internal fun InlineHtmlPreview(
             }
             if (!visible)
                 CircularProgressIndicator(Modifier.align(Alignment.Center), color = Color.White)
-        } else {
-            IconButton(
-                onClick = {
-                    pauseFollow()
-                    running = true
-                    Analytics.track(
-                        "artifact_opened",
-                        mapOf("kind" to "code", "surface" to "inline"),
-                    )
-                },
-                modifier =
-                    Modifier.align(Alignment.Center)
-                        .size(68.dp)
-                        .background(
-                            Brush.linearGradient(
-                                listOf(Color(0x99ffffff), Color(0x55141929), Color(0x77ffffff))
-                            ),
-                            CircleShape,
-                        )
-                        .border(
-                            1.dp,
-                            Brush.linearGradient(
-                                listOf(Color.White, Color(0x44ffffff), Color(0xaaffffff))
-                            ),
-                            CircleShape,
-                        ),
-            ) {
-                Icon(
-                    Icons.Default.PlayArrow,
-                    "Lire l’aperçu HTML",
-                    Modifier.size(38.dp),
-                    tint = Color.White,
-                )
-            }
         }
         Row(Modifier.align(Alignment.TopEnd)) {
             IconButton(onClick = open) {
@@ -432,5 +409,33 @@ internal fun InlineHtmlPreview(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PlayPreviewButton(modifier: Modifier, onClick: () -> Unit) {
+    IconButton(
+        onClick = onClick,
+        modifier =
+            modifier
+                .size(68.dp)
+                .background(
+                    Brush.linearGradient(
+                        listOf(Color(0x99ffffff), Color(0x55141929), Color(0x77ffffff))
+                    ),
+                    CircleShape,
+                )
+                .border(
+                    1.dp,
+                    Brush.linearGradient(listOf(Color.White, Color(0x44ffffff), Color(0xaaffffff))),
+                    CircleShape,
+                ),
+    ) {
+        Icon(
+            Icons.Default.PlayArrow,
+            "Lire l’aperçu HTML",
+            Modifier.size(38.dp),
+            tint = Color.White,
+        )
     }
 }

@@ -59,28 +59,6 @@ watch(frame, (element, _, cleanup) => {
 
 <template>
   <span class="embed" :class="{ playable, ready, running: !!running }">
-    <Transition name="fade">
-      <iframe
-        v-if="preview && !ready"
-        class="still"
-        loading="lazy"
-        :srcdoc="preview"
-        sandbox=""
-        referrerpolicy="no-referrer"
-        :inert="playable"
-        :title="page?.label"
-      />
-    </Transition>
-    <iframe
-      v-if="running"
-      ref="frame"
-      class="live"
-      :src="running"
-      sandbox="allow-scripts allow-forms"
-      referrerpolicy="no-referrer"
-      :inert="!ready"
-      :title="page?.label"
-    />
     <span class="controls">
       <span class="file">
         <slot />
@@ -129,13 +107,35 @@ watch(frame, (element, _, cleanup) => {
         </svg>
       </button>
     </span>
+    <Transition name="fade">
+      <iframe
+        v-if="preview && !ready"
+        class="still"
+        loading="lazy"
+        :srcdoc="preview"
+        sandbox=""
+        referrerpolicy="no-referrer"
+        :inert="playable"
+        :title="page?.label"
+      />
+    </Transition>
+    <iframe
+      v-if="running"
+      ref="frame"
+      class="live"
+      :src="running"
+      sandbox="allow-scripts allow-forms"
+      referrerpolicy="no-referrer"
+      :inert="!ready"
+      :title="page?.label"
+    />
     <span v-if="running" class="wave" aria-hidden="true" />
   </span>
 </template>
 
 <style>
 :host { display: block; min-width: 0; }
-.embed { display: flex; flex-direction: column-reverse; position: relative; isolation: isolate; overflow: hidden; border-radius: 16px; }
+.embed { display: flex; flex-direction: column; position: relative; isolation: isolate; overflow: hidden; border-radius: 16px; }
 .playable { height: min(60vh, 26rem); background: var(--color-surface); }
 iframe { display: block; border: 0; background: white; width: 100%; height: min(60vh, 26rem); }
 .playable iframe { position: absolute; inset: 0; }
@@ -145,7 +145,7 @@ iframe { display: block; border: 0; background: white; width: 100%; height: min(
 .fade-leave-active { transition: opacity .68s; }
 .fade-leave-to { opacity: 0; }
 .controls { display: flex; align-items: center; justify-content: space-between; gap: .5rem; font-size: .875rem; overflow-wrap: anywhere; }
-.playable .controls { position: absolute; inset: 0 0 auto; justify-content: flex-end; height: 44px; gap: 0; }
+.playable .controls { z-index: 1; position: absolute; inset: 0 0 auto; justify-content: flex-end; height: 44px; gap: 0; }
 .playable .file, button { position: relative; width: 44px; height: 44px; display: grid; place-items: center; color: white; }
 .playable .file { opacity: 0; transition: opacity .16s; }
 .embed:hover .file, .embed:focus-within .file, .running .file { opacity: 1; }
