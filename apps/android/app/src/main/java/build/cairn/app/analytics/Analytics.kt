@@ -82,7 +82,7 @@ class PostHogClient(
     private val deviceProperties: () -> Map<String, Any> = ::defaultDeviceProperties,
     private val nowIso: () -> String = { Instant.now().toString() },
 ) {
-    private data class Turn(val chatId: String, var responded: Boolean = false)
+    private data class Turn(val chatId: String, var finished: Boolean = false)
 
     private val lock = Any()
     private val turns = linkedMapOf<String, Turn>()
@@ -264,48 +264,54 @@ class PostHogClient(
 
     internal fun observeTurn(run: ConversationExecution, cards: List<TimelineEntry>) {
         val messageId = run.chatExecution?.messageId ?: return
+        if (run.status !in listOf("succeeded", "failed", "cancelled", "interrupted")) return
         synchronized(lock) {
-            val turn = turns[messageId]?.takeIf { it.chatId == run.chatId } ?: return
-            val provider = run.provider ?: run.snapshot?.agent?.provider ?: "unknown"
-            if (!turn.responded) {
-                var sentAt = 0L
-                for (card in cards) {
-                    if (card.chatId != run.chatId) continue
-                    val content = card.content
-                    if (content is TimelineContent.A && content.messageId == messageId)
-                        sentAt = content.sentAt
-                    if (
-                        sentAt > 0 &&
-                            content is TimelineContent.B &&
-                            content.echo != true &&
-                            content.text.isNotBlank() &&
-                            card.createdAt >= sentAt
-                    ) {
-                        turn.responded = true
-                        track(
-                            "conversation_first_response_received",
-                            mapOf(
-                                "coding_agent" to provider,
-                                "latency_ms" to card.createdAt - sentAt,
-                            ),
-                        )
-                        break
-                    }
-                }
-            }
+            val turn = turns[messageId] ?: return
+            if (turn.finished || turn.chatId != run.chatId) return
 
-            if (run.status in listOf("succeeded", "failed", "cancelled", "interrupted")) {
-                turns.remove(messageId)
+            // A failure can retroactively mark a reply as an echo. Keep the settled
+            // message ID so another acknowledgement cannot double-count this turn.
+            turn.finished = true
+            val provider = run.provider ?: run.snapshot?.agent?.provider ?: "unknown"
+            val latency = firstResponseLatency(cards, run.chatId, messageId)
+            if (latency != null) {
                 track(
-                    "conversation_run_finished",
-                    mapOf(
-                        "coding_agent" to provider,
-                        "status" to run.status,
-                        "responded" to turn.responded,
-                    ),
+                    "conversation_first_response_received",
+                    mapOf("coding_agent" to provider, "latency_ms" to latency),
                 )
             }
+            track(
+                "conversation_run_finished",
+                mapOf(
+                    "coding_agent" to provider,
+                    "status" to run.status,
+                    "responded" to (latency != null),
+                ),
+            )
         }
+    }
+
+    private fun firstResponseLatency(
+        cards: List<TimelineEntry>,
+        chatId: String,
+        messageId: String,
+    ): Long? {
+        var sentAt = 0L
+        for (card in cards) {
+            if (card.chatId != chatId) continue
+            val content = card.content
+            if (content is TimelineContent.A && content.messageId == messageId)
+                sentAt = content.sentAt
+            if (
+                sentAt > 0 &&
+                    content is TimelineContent.B &&
+                    content.echo != true &&
+                    content.text.isNotBlank() &&
+                    card.createdAt >= sentAt
+            )
+                return card.createdAt - sentAt
+        }
+        return null
     }
 
     fun trackScreen(route: String?, properties: Map<String, Any?> = emptyMap()) {

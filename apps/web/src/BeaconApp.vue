@@ -201,7 +201,9 @@ const accountWorkspaceReturn = accountUrlParams.get('workspace_return')
 
 watch(deviceCode, () => deviceReview.value = null)
 
+let availabilityFailures = 0
 watch(session, (value) => {
+  availabilityFailures = 0
   const previousAccount = state.accountId
   const previousInstallation = state.installationId
   state.accountId = value?.account?.id || ''
@@ -801,7 +803,6 @@ async function renameInstallation() {
 
 let availabilityTimer: ReturnType<typeof setTimeout> | undefined
 let availabilityRequest: AbortController | undefined
-let availabilityFailures = 0
 let availabilityStopped = false
 
 async function refreshAvailability() {

@@ -41,7 +41,10 @@ async function navigationSetup() {
     csrf: 'fixture',
     installations: [installation],
   }
+  let failAvailability = false
   const fetch = vi.fn(async (path: string) => {
+    if (path === '/api/installations' && failAvailability)
+      throw new Error('transient')
     if (path === '/api/account/session')
       return Response.json(account)
     if (path === '/api/installations')
@@ -128,6 +131,7 @@ async function navigationSetup() {
     fetch,
     authorizations,
     availability,
+    failPolls(value: boolean) { failAvailability = value },
     handoff,
     transfer,
     destination,
@@ -270,12 +274,18 @@ it('does not drop an online installation on one failed Beacon status check', asy
     fixture.transfer.reject(new Error('Stay here'))
     await vi.waitFor(() => expect(fixture.availability()).toHaveLength(1))
     expect(fixture.state.installationOnline).toBe(true)
-    fixture.fetch.mockRejectedValueOnce(new Error('transient'))
+    fixture.failPolls(true)
     await fixture.page.refreshAvailability()
     expect(fixture.state.installationOnline).toBe(true)
-    fixture.fetch.mockRejectedValueOnce(new Error('persistent'))
+    Object.assign(document, { hidden: true })
+    fixture.page.session.value = { ...fixture.page.session.value }
+    await vi.waitFor(() => expect(fixture.state.redirecting).toBe(false))
+    Object.assign(document, { hidden: false })
+    await fixture.page.refreshAvailability()
+    expect(fixture.state.installationOnline).toBe(true)
     await fixture.page.refreshAvailability()
     expect(fixture.state.installationOnline).toBe(false)
+    fixture.failPolls(false)
     await fixture.page.refreshAvailability()
     expect(fixture.state.installationOnline).toBe(true)
     fixture.fetch.mockResolvedValueOnce(Response.json([{ id: 'install', online: false }]))

@@ -73,10 +73,27 @@ class PostHogClientTest {
             client.observeTurn(run.copy(chatId = "other"), cards)
             repeat(2) { client.observeTurn(run, cards) }
             repeat(2) { client.observeTurn(run.copy(status = "succeeded"), cards) }
+            client.turnSent(run.chatId, "private-message")
+            client.observeTurn(run.copy(status = "succeeded"), cards)
+
+            val another = run.copy(chatExecution = ChatExecution(messageId = "another"))
+            val request =
+                card(
+                    1,
+                    TimelineContent.A(
+                        emptyList(),
+                        messageId = "another",
+                        sentAt = 1000,
+                        text = "private request",
+                    ),
+                )
+            val error =
+                TimelineContent.B(itemId = "error", state = "done", text = "private failure")
             client.turnSent(run.chatId, "another")
+            client.observeTurn(another, listOf(request, card(2, error)))
             client.observeTurn(
-                run.copy(status = "failed", chatExecution = ChatExecution(messageId = "another")),
-                emptyList(),
+                another.copy(status = "failed"),
+                listOf(request, card(2, error.copy(echo = true))),
             )
             client.flushNow()
 
@@ -109,10 +126,19 @@ class PostHogClientTest {
                 batch[2].jsonObject["properties"]!!.jsonObject["status"]!!.jsonPrimitive.content,
             )
 
-            client.turnSent(run.chatId, "private-message")
+            assertFalse(
+                batch[2].jsonObject["properties"]!!.jsonObject["responded"]!!.jsonPrimitive.boolean
+            )
+            client.turnSent(run.chatId, "pending")
             client.setEnabled(false, recordChange = false)
             client.setEnabled(true, recordChange = false)
-            client.observeTurn(run, cards)
+            client.observeTurn(
+                run.copy(
+                    status = "cancelled",
+                    chatExecution = ChatExecution(messageId = "pending"),
+                ),
+                emptyList(),
+            )
             client.flushNow()
             assertEquals(1, server.requestCount)
         } finally {

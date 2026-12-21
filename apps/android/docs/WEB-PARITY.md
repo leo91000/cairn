@@ -1839,7 +1839,9 @@ records the first terminal status observed for that message (`succeeded`, `faile
 `coding_agent`. Divide successes by observed terminal events for the share that
 succeeded. This measures client-observed turns. Background tasks, steering that
 does not start a turn, and completions missed while away may be absent.
-Correlation uses at most 128 pending message IDs in memory and clears on
+Both events are emitted at the first observed terminal state so later corrections
+to failure echoes are reflected in the latency. Correlation keeps up to 128
+pending or completed message IDs in memory to deduplicate retries and clears on
 sign-out, account change or analytics opt-out. Reopening history alone sends nothing.
 
 On route changes both apps report the previous route, connection loss and

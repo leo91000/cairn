@@ -517,33 +517,52 @@ describe('observed conversation turns', () => {
 
   it('uses server timestamps and emits only once for a locally submitted turn across replay', async () => {
     const { sdk, runtime } = setup()
-    runtime.observeTurn(run, cards)
+    const done = { ...run, status: 'succeeded' as const }
+    runtime.observeTurn(done, cards)
     runtime.turnSent(run.chatId, 'private-message')
-    runtime.observeTurn({ ...run, chatId: 'different' }, cards)
+    runtime.observeTurn({ ...done, chatId: 'different' }, cards)
     runtime.observeTurn(run, cards.slice(0, 2))
     expect(sdk.capture).not.toHaveBeenCalled()
     runtime.observeTurn(run, cards)
-    runtime.observeTurn(run, cards)
-    for (let i = 0; i < 2; i++)
-      runtime.observeTurn({ ...run, status: 'succeeded' }, cards)
+    runtime.observeTurn(done, cards)
+    runtime.turnSent(run.chatId, 'private-message')
+    runtime.observeTurn(done, cards)
     await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalledTimes(2))
     expect(sdk.capture).toHaveBeenNthCalledWith(1, 'conversation_first_response_received', expect.objectContaining({ coding_agent: 'claude', latency_ms: 1000 }))
     expect(sdk.capture).toHaveBeenNthCalledWith(2, 'conversation_run_finished', expect.objectContaining({ coding_agent: 'claude', status: 'succeeded' }))
     expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain('private')
   })
 
-  it('records terminal failures without a response and forgets sends on opt-out or reset', async () => {
+  it.each(['live', 'replay'])('excludes a reply later marked as a failure echo during %s', async (mode) => {
     const { sdk, runtime } = setup()
+    const failed = { ...run, status: 'failed' as const }
+    const revised = cards.map(card => card.content.kind === 'agentMessage'
+      ? { ...card, content: { ...card.content, echo: true } }
+      : card)
     runtime.turnSent(run.chatId, 'private-message')
-    runtime.observeTurn({ ...run, status: 'failed' }, [])
-    await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalledWith('conversation_run_finished', expect.objectContaining({ status: 'failed' })))
+    if (mode === 'live')
+      runtime.observeTurn(run, cards)
+    runtime.observeTurn(failed, revised)
+    await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalledWith('conversation_run_finished', expect.objectContaining({ responded: false, status: 'failed' })))
+    expect(sdk.capture).toHaveBeenCalledTimes(1)
+  })
+
+  it('forgets pending turns on opt-out, reset or account change', async () => {
+    const { sdk, runtime } = setup()
+    await vi.waitFor(() => expect(sdk.identify).toHaveBeenCalled())
+    const done = { ...run, status: 'succeeded' as const }
     runtime.turnSent(run.chatId, 'private-message')
     runtime.setEnabled(false)
     runtime.setEnabled(true)
-    runtime.observeTurn(run, cards)
+    runtime.observeTurn(done, cards)
     runtime.turnSent(run.chatId, 'private-message')
     runtime.reset()
-    runtime.observeTurn(run, cards)
+    runtime.observeTurn(done, cards)
+    runtime.identify('account', '')
+    runtime.turnSent(run.chatId, 'private-message')
+    runtime.identify('other', '')
+    runtime.observeTurn(done, cards)
     expect(sdk.capture.mock.calls.flat()).not.toContain('conversation_first_response_received')
+    expect(sdk.capture.mock.calls.flat()).not.toContain('conversation_run_finished')
   })
 })

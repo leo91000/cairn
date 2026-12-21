@@ -392,6 +392,19 @@ export interface AnalyticsRuntimeOptions {
   buildId?: string
 }
 
+function firstResponseLatency(cards: readonly TimelineEntry[], chatId: string, messageId: string) {
+  let sentAt = 0
+  for (const card of cards) {
+    if (card.chatId !== chatId)
+      continue
+    const content = card.content
+    if (content.kind === 'userMessage' && content.messageId === messageId)
+      sentAt = content.sentAt
+    if (sentAt > 0 && content.kind === 'agentMessage' && !content.echo && content.text.trim() && card.createdAt >= sentAt)
+      return card.createdAt - sentAt
+  }
+}
+
 export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
   const preference = performancePreference({
     read: options.readPreference ?? readStoredPreference,
@@ -412,7 +425,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
   let pendingReset = false
   let pendingResetIfIdentified = false
   // Only correlate turns submitted on this client. Never persist or send these IDs.
-  const turns = new Map<string, { chatId: string, responded: boolean }>()
+  const turns = new Map<string, { chatId: string, finished: boolean }>()
   let lastScreen: AnalyticsScreen | '' = ''
   let currentContext: AnalyticsContext = { installationRole: 'none', transportRoute: 'none' }
   const pending: PendingOperation[] = []
@@ -657,7 +670,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
       return
     if (turns.size >= 128)
       turns.delete(turns.keys().next().value!)
-    turns.set(messageId, { chatId, responded: false })
+    turns.set(messageId, { chatId, finished: false })
   }
 
   function observeTurn(run: ConversationExecution, cards: readonly TimelineEntry[]) {
@@ -665,30 +678,20 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     if (!messageId)
       return
     const turn = turns.get(messageId)
-    if (!turn || turn.chatId !== run.chatId)
+    if (!turn || turn.finished || turn.chatId !== run.chatId)
       return
+    if (!['succeeded', 'failed', 'cancelled', 'interrupted'].includes(run.status))
+      return
+
+    // A later failure can mark a previously visible reply as an echo. Use the
+    // settled timeline, retaining the ID in case the same send is acknowledged twice.
+    turn.finished = true
     const provider = run.provider ?? run.snapshot?.agent?.provider
     const codingAgent = provider && ['claude', 'codex', 'opencode', 'antigravity'].includes(provider) ? provider : 'unknown'
-    if (!turn.responded) {
-      let sentAt = 0
-      for (const card of cards) {
-        if (card.chatId !== run.chatId)
-          continue
-        const content = card.content
-        if (content.kind === 'userMessage' && content.messageId === messageId)
-          sentAt = content.sentAt
-        if (sentAt > 0 && content.kind === 'agentMessage' && !content.echo && content.text.trim() && card.createdAt >= sentAt) {
-          turn.responded = true
-          track('conversation_first_response_received', { coding_agent: codingAgent, latency_ms: card.createdAt - sentAt })
-          break
-        }
-      }
-    }
-
-    if (['succeeded', 'failed', 'cancelled', 'interrupted'].includes(run.status)) {
-      turns.delete(messageId)
-      track('conversation_run_finished', { coding_agent: codingAgent, status: run.status, responded: turn.responded })
-    }
+    const latency = firstResponseLatency(cards, run.chatId, messageId)
+    if (latency !== undefined)
+      track('conversation_first_response_received', { coding_agent: codingAgent, latency_ms: latency })
+    track('conversation_run_finished', { coding_agent: codingAgent, status: run.status, responded: latency !== undefined })
   }
 
   function trackScreen(screen: AnalyticsScreen, properties?: AnalyticsProperties) {
