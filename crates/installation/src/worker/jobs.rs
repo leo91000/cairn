@@ -107,6 +107,15 @@ const RECOVERING: &str = "json_extract(outcome,'$.diskRecovery.state')='pending'
 const UNSETTLED: &str = "(outcome IS NULL OR json_extract(outcome,'$.state')='running'
     OR json_extract(outcome,'$.diskRecovery.state')='pending')";
 
+// Match the refresh predicate exactly so SQLite can skip settled receipts
+// without decoding their log tails. Keep the full index for admission counts.
+pub(crate) fn ensure_unsettled_index(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    db.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS background_jobs_unsettled
+         ON background_jobs(chat_id,attempt_id) WHERE {UNSETTLED}"
+    ))
+}
+
 const CACHED_RECEIPT_READ_BUDGET: Duration = Duration::from_secs(2);
 
 pub(crate) fn has_pending_job(db: &Db<'_>, run: &str, attempt: Option<&str>) -> Result<bool> {
@@ -605,6 +614,10 @@ pub(crate) fn unknown(db: &Db<'_>, run: &str, attempt: &str, reason: &str) -> Re
     Ok(())
 }
 
+fn unsettled_chats_sql() -> String {
+    format!("SELECT DISTINCT chat_id FROM background_jobs WHERE {UNSETTLED}")
+}
+
 /// Observe outside a store transaction: slow controller I/O never holds SQLite.
 pub(crate) async fn refresh_all(s: &Service) -> Result<()> {
     let runs = s
@@ -612,9 +625,7 @@ pub(crate) async fn refresh_all(s: &Service) -> Result<()> {
         .read(|db| {
             Ok(db
                 .0
-                .prepare(&format!(
-                    "SELECT DISTINCT chat_id FROM background_jobs WHERE {UNSETTLED}"
-                ))?
+                .prepare(&unsettled_chats_sql())?
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })
@@ -697,6 +708,83 @@ pub(super) async fn reserve_many(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refresh_indexes_existing_jobs_and_tracks_settlement_across_reopens() {
+        use crate::{run_fixture::DbRunFixture, store::Store};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                // Recreate a current-version store from before the index shipped.
+                db.0.execute_batch("DROP INDEX background_jobs_unsettled")?;
+                for chat in ["reserved", "running", "recovering", "settled"] {
+                    db.add_run_fixture(&json!({ "chatId": chat, "status": "running" }))?;
+                }
+                db.0.execute_batch(
+                    r#"INSERT INTO background_jobs VALUES
+                        ('a','reserved','one',NULL,'hash',NULL),
+                        ('b','running','one','b','hash','{"state":"running"}'),
+                        ('c','running','two','c','hash',NULL),
+                        ('d','recovering','one','d','hash','{"state":"finished","diskRecovery":{"state":"pending"}}'),
+                        ('e','settled','one','e','hash','{"state":"finished"}'),
+                        ('f','settled','two',NULL,'hash','{"state":"unknown"}'),
+                        ('g','settled','two','g','hash','{"state":"finished","diskRecovery":{"state":"pool_full"}}')"#,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(root.path()).unwrap();
+        store
+            .read(|db| {
+                let sql = unsettled_chats_sql();
+                let plan: String =
+                    db.0.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |row| row.get(3))?;
+                assert!(plan.contains("background_jobs_unsettled"), "{plan}");
+
+                let mut chats =
+                    db.0.prepare(&sql)?
+                        .query_map([], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                chats.sort();
+                assert_eq!(chats, ["recovering", "reserved", "running"]);
+                assert!(has_pending_job(db, "reserved", None)?);
+                assert!(!has_pending_job(db, "reserved", Some("one"))?);
+                assert!(has_pending_job(db, "running", Some("one"))?);
+                assert!(has_pending_job(db, "running", Some("two"))?);
+                assert!(!has_pending_job(db, "running", Some("other"))?);
+                assert!(has_recovering_job(db, "recovering")?);
+                assert!(!has_recovering_job(db, "settled")?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        store
+            .write(|db| {
+                db.0.execute_batch(
+                    r#"UPDATE background_jobs SET outcome='{"state":"unknown"}'
+                       WHERE chat_id!='settled'"#,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+
+        Store::open(root.path())
+            .unwrap()
+            .read(|db| {
+                assert!(!db.0.prepare(&unsettled_chats_sql())?.exists([])?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn an_any_wait_freezes_the_first_receipt_before_the_next_scheduler_tick() {
