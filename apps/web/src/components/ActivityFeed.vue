@@ -28,6 +28,7 @@ import {
   ActivityGroups,
   FOLDED_ACTIVITY,
   proposedPlanApproval,
+  withChatExpiration,
 } from '../activity'
 import { currentPlan } from '../agent-plan'
 import { deliveryEntries } from '../deliverables'
@@ -75,7 +76,7 @@ import ChatNotice from './ChatNotice.vue'
 import ChatOutcome from './ChatOutcome.vue'
 import ChatQuotaRecovery from './ChatQuotaRecovery.vue'
 import ChatWaitCard from './ChatWaitCard.vue'
-import ContextCompaction from './ContextCompaction.vue'
+import ConversationDivider from './ConversationDivider.vue'
 import Icon from './Icon.vue'
 import MessageActions from './MessageActions.vue'
 import MessageAttachments from './MessageAttachments.vue'
@@ -100,6 +101,8 @@ const props = defineProps<{
   compactToolbar?: boolean
   panelOpen?: boolean
   chat?: boolean
+  environmentExpired?: boolean
+  environmentExpiredAt?: number | null
   outcome?: TaskOutcome | null
   deliverables?: Deliverable[]
   sending?: SendingMessage[]
@@ -170,7 +173,10 @@ const pendingWakeup = computed<ChatWakeup | null>((previous) => {
   return previous && next?.id === previous.id && JSON.stringify(next.observation) === JSON.stringify(previous.observation) ? previous : next
 })
 // Pending sends and file updates leave the interpreted timeline intact.
-const historyEntries = computed(() => activityEntries(props.events, props.chat, activityGroups.value, pendingWakeup.value, props.timeline))
+const historyEntries = computed(() => {
+  const history = activityEntries(props.events, props.chat, activityGroups.value, pendingWakeup.value, props.timeline)
+  return withChatExpiration(history, !!props.environmentExpired, props.environmentExpiredAt ?? null, props.more)
+})
 const entries = computed(() => {
   if (!props.sending?.length && !props.deliverables?.length)
     return historyEntries.value
@@ -277,6 +283,15 @@ onBeforeUnmount(() => {
   clearTimeout(revealIndicator)
   clearTimeout(unquiet)
 })
+
+// Keep a wrapped explanation's space when its shorter receipt replaces it.
+// A bottom-following conversation would otherwise move the message by a line.
+const vDeliveryCaption = {
+  beforeUpdate(element: HTMLElement, { value, oldValue }: { value: boolean, oldValue: boolean | null }) {
+    if (oldValue && !value)
+      element.style.minHeight = getComputedStyle(element).height
+  },
+}
 
 // A message keeps its row from the moment it is sent to its delivered copy.
 function entryKey(entry: {
@@ -1420,7 +1435,7 @@ defineExpose({
                     <span class="sr-only">You</span>
                     <MessageAttachments v-if="entry.attachments?.length" :attachments="entry.attachments" />
                     <div :class="entry.text ? 'user-bubble w-fit max-w-full rounded-card rounded-br-sm bg-variant px-4 py-3' : 'contents'">
-                      <p v-if="entry.text" class="whitespace-pre-wrap text-lg leading-normal">
+                      <p v-if="entry.text" class="ml-auto w-fit max-w-full whitespace-pre-wrap text-lg leading-normal">
                         <template v-for="(segment, index) in mentionSegments(entry.text, skillNames)" :key="index">
                           <span
                             v-if="segment.skill"
@@ -1430,19 +1445,36 @@ defineExpose({
                           /><span v-else v-text="segment.text" />
                         </template>
                       </p>
-                      <p class="flex justify-end gap-2 text-2xs text-muted" :class="entry.text ? 'mt-1.5! mb-0!' : 'm-0!'">
+                      <p v-delivery-caption="entry.delivery != null" class="flex items-center justify-end gap-2 text-2xs text-muted" :class="entry.text ? 'mt-1.5! mb-0!' : 'm-0!'">
                         <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
-                        <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
-                        <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
-                        <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
-                        <span v-if="chat && entry.delivery == null" data-testid="message-delivered">
-                          <Icon :name="CheckCheck" :size="15" class="text-accent" />
-                          <span class="sr-only">Message delivered</span>
+                        <span v-if="entry.delivery != null" role="status" class="mr-auto inline-flex items-center gap-1.5 font-medium text-accent">
+                          <svg
+                            aria-hidden="true"
+                            class="size-4 shrink-0"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                          >
+                            <circle cx="12" cy="12" r="9.5" />
+                            <path class="pending-hand" d="M12 6.5V12l3.5 2" />
+                          </svg>
+                          {{ entry.delivery || 'Pending' }}
                         </span>
+                        <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
+                        <time class="shrink-0" :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
+                        <Transition name="delivery">
+                          <span v-if="chat && entry.delivery == null" data-testid="message-delivered">
+                            <Icon :name="CheckCheck" :size="15" class="text-accent" />
+                            <span class="sr-only">Message delivered</span>
+                          </span>
+                        </Transition>
                       </p>
                     </div>
                     <MessageActions
-                      v-if="chat && !entry.delivery"
+                      v-if="chat"
+                      :reserve="entry.delivery != null && (entry.text ? !!entry.delivery : !!forkSources)"
                       :text="entry.text"
                       :source="forkSources?.get(entry.id)"
                       @fork="emit('fork', $event)"
@@ -1517,7 +1549,11 @@ defineExpose({
                   <SubagentTeam v-else-if="entry.kind === 'team'" :agents="entry.agents" :active="active" />
                   <PlanCard v-else-if="entry.kind === 'plan'" :plan="entry.plan" :live="entry.id === livePlan && !!plan" />
                   <PlanUpdate v-else-if="entry.kind === 'plan-update'" :change="entry.change" :progress="entry.progress" />
-                  <ContextCompaction v-else-if="entry.kind === 'compaction'" :entry="entry" />
+                  <ConversationDivider v-else-if="entry.kind === 'compaction'" :compaction="entry" />
+                  <ConversationDivider
+                    v-else-if="entry.kind === 'expiration'"
+                    :current-expiration="environmentExpired && entry.time === (environmentExpiredAt ?? null)"
+                  />
                   <ChatWaitCard
                     v-else-if="entry.kind === 'wait'"
                     :wait="entry.wait"

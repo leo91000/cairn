@@ -811,6 +811,44 @@
   padding: 12px 17px 9px;
 }
 
+/* The same keyed bubble stays in place when the transcript acknowledges it.
+   Fade a separate outline so changing border style never changes its size. */
+.chat-message .user-bubble { position: relative; }
+.chat-message[data-sending] .user-bubble {
+  background: var(--color-surface);
+  border-color: transparent;
+}
+
+.chat-message .user-bubble::after {
+  opacity: 0;
+  content: "";
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  border: 1.5px dashed color-mix(in srgb, var(--color-accent) 70%, transparent);
+  border-radius: inherit;
+}
+
+.chat-message[data-sending] .user-bubble::after { opacity: 1; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .chat-message .user-bubble::after { transition: opacity 240ms; }
+  .chat-message .user-bubble {
+    transition: background-color 240ms, border-color 240ms;
+  }
+  .pending-hand {
+    transform-origin: 12px 12px;
+    animation: pending-turn 3s ease-in-out infinite;
+  }
+  .delivery-enter-active { transition: opacity 180ms, transform 180ms; }
+  .delivery-enter-from { opacity: 0; transform: scale(.65); }
+}
+
+@keyframes pending-turn {
+  0%, 12% { transform: rotate(0deg); }
+  80%, 100% { transform: rotate(360deg); }
+}
+
 .reply-initial {
   display: grid;
   place-items: center;

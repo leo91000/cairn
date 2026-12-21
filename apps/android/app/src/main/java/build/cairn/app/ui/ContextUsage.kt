@@ -8,6 +8,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -151,18 +152,30 @@ internal fun compactionText(compaction: ContextCompaction): Pair<String, String>
 @Composable
 internal fun ContextCompactionRow(compaction: ContextCompaction) {
     val (title, detail) = compactionText(compaction)
+    ConversationDivider(
+        title,
+        detail,
+        CairnIcons.Layers,
+        "context-compaction",
+        failed = compaction.state == "failed",
+    )
+}
+
+@Composable
+internal fun ConversationDivider(
+    title: String,
+    detail: String,
+    icon: ImageVector,
+    tag: String,
+    failed: Boolean = false,
+) {
     val color =
-        if (compaction.state == "failed") MaterialTheme.colorScheme.error
-        else MaterialTheme.colorScheme.onSurfaceVariant
+        if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
     Row(
-        Modifier.fillMaxWidth()
-            .padding(vertical = 12.dp)
-            .testTag("context-compaction")
-            .clearAndSetSemantics {
-                role = Role.Image
-                contentDescription =
-                    listOf(title, detail).filter { it.isNotBlank() }.joinToString(". ")
-            },
+        Modifier.fillMaxWidth().padding(vertical = 12.dp).testTag(tag).clearAndSetSemantics {
+            role = Role.Image
+            contentDescription = listOf(title, detail).filter { it.isNotBlank() }.joinToString(". ")
+        },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -175,7 +188,7 @@ internal fun ContextCompactionRow(compaction: ContextCompaction) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(CairnIcons.Layers, null, Modifier.size(14.dp), tint = color)
+                Icon(icon, null, Modifier.size(14.dp), tint = color)
                 Text(
                     title,
                     style = MaterialTheme.typography.labelMedium,
