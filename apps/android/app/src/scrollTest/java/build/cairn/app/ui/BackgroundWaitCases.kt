@@ -4,6 +4,8 @@ import android.app.Application
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -12,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
@@ -151,7 +154,7 @@ abstract class BackgroundWaitCases {
             compose
                 .onNodeWithText("Reprise automatique dès qu’un compte est disponible.")
                 .assertIsDisplayed()
-            compose.onNodeWithText("En attente de quota").assertExists()
+            compose.onNode(hasStateDescription("En attente de quota")).assertExists()
             compose.onAllNodesWithTag("agent-working").assertCountEquals(0)
             compose.onNodeWithText("L’agent a rencontré une erreur").assertDoesNotExist()
             compose.onNodeWithText("Exécution en échec").assertDoesNotExist()
@@ -211,7 +214,7 @@ abstract class BackgroundWaitCases {
     fun quotaWaitRemainsAutomaticWhileFollowupQueueIsPaused() =
         conversation("running", quota = true, paused = true) { _, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
-            compose.onNodeWithText("En pause").assertExists()
+            compose.onNode(hasStateDescription("En pause")).assertExists()
             compose
                 .onNodeWithText("Reprise automatique dès qu’un compte est disponible.")
                 .assertIsDisplayed()
@@ -840,7 +843,7 @@ abstract class BackgroundWaitCases {
                         "En attente d’une tâche en arrière-plan : Vérifier la CI. L’agent reprend quand elle se termine."
                     )
                 )
-            compose.onNodeWithText("Tâche en arrière-plan", substring = true).assertExists()
+            compose.onNode(hasStateDescription("Tâche en arrière-plan")).assertExists()
         }
 
     @Test
@@ -849,12 +852,8 @@ abstract class BackgroundWaitCases {
             CairnTheme {
                 ConversationHeader(
                     title = "Conversation de test",
-                    agent = "Agent principal",
-                    agentKey = MAIN_AGENT_ID,
+                    project = null,
                     status = "Tâche en arrière-plan",
-                    working = true,
-                    route = ConnectionRoute.DIRECT,
-                    installation = "Maison",
                     back = {},
                     choose = {},
                     actions = {},
@@ -862,20 +861,17 @@ abstract class BackgroundWaitCases {
             }
         }
         // The agent waits rather than works: the header says so, without a running label or timer.
-        compose.onNodeWithText("Tâche en arrière-plan", useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("Tâche en arrière-plan", useUnmergedTree = true).assertDoesNotExist()
         // TalkBack reads it with the conversation button, whose description stays its title.
         compose
             .onNode(
-                hasContentDescription("Changer de conversation : Conversation de test") and
+                hasContentDescription("Titre de la conversation : Conversation de test") and
                     hasStateDescription("Tâche en arrière-plan")
             )
             .assertExists()
         compose
             .onAllNodesWithText("travaille", substring = true, useUnmergedTree = true)
             .assertCountEquals(0)
-        compose
-            .onNodeWithContentDescription("Connexion : Maison · Direct", useUnmergedTree = true)
-            .assertExists()
     }
 
     @Test
@@ -886,7 +882,8 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithText(message).assertIsDisplayed()
             compose
                 .onNode(
-                    hasText("Échec") and hasAnyAncestor(hasTestTag("conversation-header")),
+                    hasStateDescription("Échec") and
+                        hasAnyAncestor(hasTestTag("conversation-header")),
                     useUnmergedTree = true,
                 )
                 .assertExists()
@@ -898,9 +895,13 @@ abstract class BackgroundWaitCases {
     @Test
     fun scheduledSleepDisplaysAutomaticResumeWithoutWorkingIndicator() =
         conversation("succeeded", sleeping = true) { _, _ ->
-            compose
-                .onNodeWithText("Reprise dans 7 min", substring = true, useUnmergedTree = true)
-                .assertExists()
+            compose.onNode(hasStateDescription("Attente programmée")).assertExists()
+            compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+            compose.onNodeWithText("Reprise dans 7 min", substring = true).assertExists()
+            compose.onNodeWithContentDescription("Fermer le panneau").performClick()
+            compose.waitUntil(5000) {
+                compose.onAllNodesWithTag("conversation-panel").fetchSemanticsNodes().isEmpty()
+            }
             // The scheduling is outside the loaded history: the pending wait still has its card.
             compose.onNodeWithTag("chat-wait").assertIsDisplayed()
             compose.onNodeWithText("Reprise à ", substring = true).assertIsDisplayed()
@@ -1010,13 +1011,13 @@ abstract class BackgroundWaitCases {
     @Test
     fun conditionWaitShowsResultAndDeadlineWithoutWorkingIndicator() =
         conversation("succeeded", conditional = true) { _, _ ->
-            compose
-                .onNodeWithText(
-                    "Résultat attendu · 7 min max",
-                    substring = true,
-                    useUnmergedTree = true,
-                )
-                .assertExists()
+            compose.onNode(hasStateDescription("Attente programmée")).assertExists()
+            compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+            compose.onNodeWithText("Résultat attendu · 7 min max", substring = true).assertExists()
+            compose.onNodeWithContentDescription("Fermer le panneau").performClick()
+            compose.waitUntil(5000) {
+                compose.onAllNodesWithTag("conversation-panel").fetchSemanticsNodes().isEmpty()
+            }
             compose.onNodeWithTag("chat-wait").assertIsDisplayed()
             compose.onNodeWithText("Attente de la fin d’une tâche déléguée").assertIsDisplayed()
             compose.onNodeWithText("7 min max").assertIsDisplayed()
@@ -1117,13 +1118,21 @@ abstract class BackgroundWaitCases {
         compose.setContent {
             CairnTheme {
                 CompositionLocalProvider(LocalLiveWait provides LiveWait(wakeup, paused = false)) {
-                    WaitCard(ActivityWait(wakeup))
+                    // On a compact phone the expanded reason can fill the conversation viewport.
+                    Box(
+                        Modifier.safeDrawingPadding()
+                            .sizeIn(maxWidth = 360.dp, maxHeight = 640.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        WaitCard(ActivityWait(wakeup))
+                    }
                 }
             }
         }
-        compose.onNodeWithText("Voir plus").assertExists().performClick()
-        compose.onNodeWithText("Voir moins").assertExists().performClick()
-        compose.onNodeWithText("Voir plus").assertExists()
+
+        compose.onNodeWithText("Voir plus").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Voir moins").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("Voir plus").assertIsDisplayed()
     }
 
     @Test
@@ -1149,7 +1158,7 @@ abstract class BackgroundWaitCases {
                 CompositionLocalProvider(LocalLiveWait provides live) {
                     // The conversation scrolls: a long explanation never hides the action.
                     androidx.compose.foundation.layout.Column(
-                        Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())
+                        Modifier.verticalScroll(rememberScrollState())
                     ) {
                         WaitCard(recorded)
                     }

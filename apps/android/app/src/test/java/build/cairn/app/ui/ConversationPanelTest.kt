@@ -1,8 +1,15 @@
 package build.cairn.app.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import build.cairn.app.data.TimelineCard
 import build.cairn.contracts.TimelineContent
 import java.time.Instant
@@ -19,6 +26,31 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36], qualifiers = "w412dp-h915dp-mdpi")
 class ConversationPanelTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun fullContextDoesNotSqueezeTheAgentOutAtDoubleFontScale() {
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
+                CairnTheme {
+                    // A 320dp phone with 16dp padding on either side.
+                    Box(Modifier.width(288.dp)) {
+                        PanelStatus(
+                            "Agent principal",
+                            "En attente",
+                            false,
+                            ConnectionRoute.DIRECT,
+                            "Maison",
+                            "150 k / 200 k · 75 %",
+                        )
+                    }
+                }
+            }
+        }
+        val state = compose.onNodeWithText("Agent principal · En attente").assertIsDisplayed()
+        val context = compose.onNodeWithTag("menu-context").assertIsDisplayed()
+        assertTrue(state.fetchSemanticsNode().boundsInRoot.width > 0f)
+        assertTrue(context.getBoundsInRoot().top >= state.getBoundsInRoot().bottom)
+    }
 
     @Test
     fun editorUsesOnlyGitHubRemotes() {

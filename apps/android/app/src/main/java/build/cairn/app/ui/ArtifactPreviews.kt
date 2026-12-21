@@ -274,10 +274,13 @@ internal fun InertWebPage(
     onInterrupted: () -> Unit = {},
     interactive: Boolean = false,
     pageFile: File? = null,
+    previewOnly: Boolean = false,
+    onVisible: () -> Unit = {},
     layout: @Composable (content: @Composable (Modifier) -> Unit) -> Unit = { it(Modifier) },
 ) {
     key(html, interactive, pageFile) {
         val notifyInterruption by rememberUpdatedState(onInterrupted)
+        val notifyVisible by rememberUpdatedState(onVisible)
         var interrupted by remember { mutableStateOf(false) }
         if (interrupted) {
             Column(
@@ -301,6 +304,12 @@ internal fun InertWebPage(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                 )
                             contentDescription = description
+                            if (previewOnly) {
+                                isFocusable = false
+                                importantForAccessibility =
+                                    android.view.View
+                                        .IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                            }
                             settings.javaScriptEnabled = interactive
                             settings.blockNetworkLoads = !interactive
                             settings.domStorageEnabled = false
@@ -309,6 +318,10 @@ internal fun InertWebPage(
                             settings.allowContentAccess = false
                             webViewClient =
                                 object : WebViewClient() {
+                                    override fun onPageCommitVisible(view: WebView, url: String) {
+                                        if (view.isAttachedToWindow) notifyVisible()
+                                    }
+
                                     // Every WebView sharing the dead renderer must acknowledge the
                                     // loss. Removing AndroidView triggers onRelease, never reuse
                                     // it.

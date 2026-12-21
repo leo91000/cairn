@@ -840,6 +840,84 @@ pub fn headers(bearer: &str, version: &str, session: Option<&str>) -> Result<Hea
     Ok(headers)
 }
 
+/// Detect a reply in a growing response without re-parsing earlier events or
+/// incomplete JSON. Only offsets and framing state survive between chunks.
+#[derive(Default)]
+pub(crate) struct SseReplyDetector {
+    scanned: usize,
+    event_start: usize,
+    line_start: usize,
+    object: ObjectBoundary,
+}
+
+impl SseReplyDetector {
+    pub(crate) fn has_reply(&mut self, bytes: &[u8], id: &Value) -> bool {
+        let mut candidate = false;
+        for part in bytes[self.scanned..].split_inclusive(|&byte| byte == b'\n') {
+            let start = self.scanned;
+            self.scanned += part.len();
+            let line = &bytes[self.line_start..self.scanned];
+
+            // Match the non-overlapping "\n\n" split after CRLF normalization.
+            if self.line_start > self.event_start && matches!(line, b"\n" | b"\r\n") {
+                if candidate && sse_result(&bytes[self.event_start..self.scanned], id).is_ok() {
+                    return true;
+                }
+                self.event_start = self.scanned;
+                self.object = ObjectBoundary::default();
+                candidate = false;
+            } else if line.starts_with(b"data:") {
+                let from = start.max(self.line_start + b"data:".len());
+                candidate |= self.object.push(&bytes[from..self.scanned]);
+            }
+
+            if part.ends_with(b"\n") {
+                self.line_start = self.scanned;
+            }
+        }
+
+        // A persistent server may omit the delimiter. Check the entire chunk
+        // tail, since further data in the same event can invalidate a reply.
+        candidate && sse_result(&bytes[self.event_start..], id).is_ok()
+    }
+}
+
+/// A matching JSON value must be an object. Once its outer brace closes,
+/// appending data cannot turn a rejected object into a matching one. Leave
+/// UTF-8 conversion, JSON validation and ID matching to sse_result.
+#[derive(Default)]
+struct ObjectBoundary {
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+    closed: bool,
+}
+
+impl ObjectBoundary {
+    fn push(&mut self, data: &[u8]) -> bool {
+        if self.closed {
+            return false;
+        }
+        for &byte in data {
+            match byte {
+                _ if self.escaped => self.escaped = false,
+                b'\\' if self.quoted => self.escaped = true,
+                b'"' => self.quoted = !self.quoted,
+                b'{' if !self.quoted => self.depth += 1,
+                b'}' if !self.quoted && self.depth > 0 => {
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        self.closed = true;
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
 pub fn sse_result(bytes: &[u8], id: &Value) -> Result<Value> {
     let data = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
     for event in data.split("\n\n") {
@@ -870,6 +948,120 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
     use tempfile::TempDir;
+
+    #[test]
+    fn sse_detection_matches_whole_response_at_chunk_boundaries() {
+        let cases: &[&[u8]] = &[
+            concat!(
+                ": { heartbeat\r\nevent: message\r\ndata: {broken\r\n\r\n",
+                "data: {\"id\":\"7\",\"result\":0}\n\n",
+                "data: {\"method\":\"notifications/progress\"}\n\r\n",
+                "data: {\"id\":7}\r\n\n",
+                "data: {\"result\":[{\"text\":\"🎒 } { \\\" \\\\\"}],\r\n",
+                "event: }\ndata:\ndata:\"id\":7}\r\n\r\n: still open",
+            )
+            .as_bytes(),
+            b"data:{\"id\":7,\"error\":{\"code\":-32601}}",
+            b"data: {\"id\":7,\"result\":true}\ndata: extra\n\n",
+            b"data: {\"id\":7,\"result\":1}{}\n\ndata: {\"result\":null,\"id\":7}",
+            b"data: {\"id\":7,\"result\":\"\xff\"}\n: heartbeat",
+            b"\n\n\n\r\ndata: {\"id\":7,\n\ndata: \"result\":1}\n",
+            b"data: {\"id\":7,\r\r\n\r\r\ndata: \"result\":1}\n",
+            b"data: {\"id\":7,\"result\":false}\n\ndata: {\"id\":7,\"error\":null}",
+        ];
+        let id = json!(7);
+        for &bytes in cases {
+            for width in 1..=bytes.len() {
+                let mut detector = SseReplyDetector::default();
+                let mut end = 0;
+                for chunk in bytes.chunks(width) {
+                    end += chunk.len();
+                    let prefix = &bytes[..end];
+                    let matched = detector.has_reply(prefix, &id);
+                    assert_eq!(
+                        matched,
+                        sse_result(prefix, &id).is_ok(),
+                        "{width} {prefix:?}"
+                    );
+                    if matched {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_http_reader_stops_on_fragmented_reply_and_charges_full_chunks() {
+        use axum::{
+            Router,
+            body::{Body, Bytes},
+            routing::post,
+        };
+        use futures_util::{StreamExt, stream};
+        use std::sync::atomic::AtomicUsize;
+
+        let mut chunks = vec![Bytes::from_static(
+            b"data: {\"id\":8,\"result\":1}\r\n\r\ndata: {\"method\":\"progress\"}\n\n",
+        )];
+        let text = "} { \\\"🎒".repeat(32 * 1024);
+        let result = json!({ "text": text });
+        let data = format!("data: {{\"id\":7,\r\ndata:\"result\":{result}}}");
+        let (body, tail) = data.as_bytes().split_at(data.len() - 24);
+        chunks.extend(body.chunks(8192).map(Bytes::copy_from_slice));
+        chunks.extend(tail.chunks(1).map(Bytes::copy_from_slice));
+        let expected = chunks.concat();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/",
+            post(move || {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let chunks = chunks.clone();
+                async move {
+                    let stream = stream::iter(chunks)
+                        .map(Ok::<_, std::io::Error>)
+                        .chain(stream::pending());
+                    (
+                        [
+                            ("content-type", "text/event-stream; charset=utf-8"),
+                            ("mcp-session-id", "session"),
+                        ],
+                        Body::from_stream(stream),
+                    )
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let fetch = |limit| {
+            network::fetch_with_response_limit(
+                &url,
+                Method::POST,
+                HeaderMap::new(),
+                Some(br#"{"id":7}"#.to_vec()),
+                true,
+                Some(limit),
+                |_, _| Some(Duration::from_secs(5)),
+            )
+        };
+        let response = fetch(expected.len()).await.unwrap();
+        assert_eq!(response.bytes, expected);
+        assert!(response.private_network);
+        assert_eq!(response.headers["mcp-session-id"], "session");
+        assert_eq!(
+            sse_result(&response.bytes, &json!(7)).unwrap()["result"],
+            result
+        );
+
+        let error = fetch(expected.len() - 1).await.err().unwrap();
+        assert_eq!(error.status, 413);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
 
     #[tokio::test]
     async fn stdio_fallback_revalidates_before_restarting_after_revocation() {

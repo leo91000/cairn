@@ -354,8 +354,71 @@ class ArtifactPreviewDeviceTest {
     }
 
     @Test
+    @SdkSuppress(minSdkVersion = 29)
+    fun retryingAnInterruptedInlinePreviewDoesNotStartIt() {
+        var paused = false
+        compose.setContent {
+            InlineHtmlPreview(
+                "<body style='background:lime'><script>document.body.style.background='red'</script>",
+                "demo.html",
+                false,
+                selected = true,
+                pauseFollow = { paused = true },
+            ) {}
+        }
+        compose.waitUntil(15000) { previewIsGreen() }
+        interruptRendererAndRetry {
+            compose.onNodeWithContentDescription("Lire l’aperçu HTML").assertDoesNotExist()
+        }
+        compose.waitUntil(15000) { previewIsGreen() }
+        compose.onNodeWithContentDescription("Lire l’aperçu HTML").assertIsDisplayed()
+        compose.runOnIdle { assertFalse(paused) }
+    }
+
+    @Test
+    fun hiddenPageControlsCannotReceiveTapsDuringReveal() {
+        compose.setContent {
+            InlineHtmlPreview(
+                "<body style='background:lime'><script>document.body.style.background='red';" +
+                    "window.onpointerdown=()=>document.body.style.background='blue'</script>",
+                "demo.html",
+                false,
+                selected = true,
+                pauseFollow = {},
+            ) {}
+        }
+        compose.waitUntil(15000) { previewIsGreen() }
+        fun tapCorner() {
+            compose.onRoot().performTouchInput {
+                click(previewCorner(width))
+            }
+        }
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.onNodeWithContentDescription("Lire l’aperçu HTML").performClick()
+            // Advance just until the live page appears at the centre.
+            compose.waitUntil(15000) {
+                compose.mainClock.advanceTimeByFrame()
+                screenContains(Color.RED)
+            }
+            if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                assertTrue("The corner must still show the preview", previewIsGreen())
+                tapCorner()
+            }
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        compose.waitForIdle()
+        compose.waitUntil(15000) { !previewIsGreen() }
+        assertTrue(screenContains(Color.RED))
+        tapCorner()
+        compose.waitUntil(15000) { screenContains(Color.BLUE) }
+    }
+
+    @Test
     fun inlineHtmlStartsInertAndReturnsToStaticContentOnStop() {
         var paused = false
+        var opened = false
         val selected = mutableStateOf(true)
         compose.setContent {
             InlineHtmlPreview(
@@ -364,20 +427,44 @@ class ArtifactPreviewDeviceTest {
                 false,
                 selected = selected.value,
                 pauseFollow = { paused = true },
-            ) {}
+            ) {
+                opened = true
+            }
         }
-        compose.waitUntil(15000) { screenContains(Color.GREEN) }
-        compose.onNodeWithText("Exécuter le HTML").performClick()
+        compose.waitUntil(15000) { previewIsGreen() }
+        compose.onNodeWithContentDescription("Ouvrir demo.html").performClick()
+        compose.runOnIdle {
+            assertTrue(opened)
+            assertFalse(paused)
+        }
+        compose.onNodeWithContentDescription("Lire l’aperçu HTML").performClick()
         compose.runOnIdle { assertTrue(paused) }
         compose.waitUntil(15000) { screenContains(Color.RED) }
         compose.runOnIdle { selected.value = false }
-        compose.onNodeWithText("Arrêter").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Arrêter").assertDoesNotExist()
         compose.runOnIdle { selected.value = true }
-        compose.waitUntil(15000) { screenContains(Color.GREEN) }
-        compose.onNodeWithText("Exécuter le HTML").performClick()
+        compose.waitUntil(15000) { previewIsGreen() }
+        compose.onNodeWithContentDescription("Lire l’aperçu HTML").performClick()
         compose.waitUntil(15000) { screenContains(Color.RED) }
-        compose.onNodeWithText("Arrêter").performClick()
-        compose.waitUntil(15000) { screenContains(Color.GREEN) }
+        compose.onNodeWithContentDescription("Arrêter").performClick()
+        compose.waitUntil(15000) { previewIsGreen() }
+    }
+
+    // Check the actual tap position. The wave can already cover the inner quarter of the page.
+    private fun previewCorner(width: Int) = Offset(width * .12f, 275f * compose.density.density)
+
+    // The inert preview is dimmed. Check its hue away from the glass control.
+    private fun previewIsGreen(): Boolean {
+        val bitmap =
+            InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+                ?: return false
+        try {
+            val corner = previewCorner(bitmap.width)
+            val sample = bitmap.getPixel(corner.x.toInt(), corner.y.toInt())
+            return Color.green(sample) > 140 && Color.red(sample) < 70 && Color.blue(sample) < 70
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     @Test

@@ -34,6 +34,8 @@ class SignalContrastTest {
         assertContrast("Réglages search placeholder", scheme.onSurfaceVariant, scheme.surface)
         assertContrast("Fil failed status", signal.attention, scheme.background)
         assertContrast("Fil review status", signal.warning, scheme.background)
+        assertContrast("Delegated task marker", signal.answer, scheme.surface)
+        assertContrast("Delegated conversation link", signal.answer, scheme.surfaceVariant)
         assertContrast("Fil answer status", signal.answer, scheme.background)
         assertContrast("Fil error", scheme.error, scheme.background)
         assertContrast("Fil secondary text", scheme.onSurfaceVariant, scheme.background)

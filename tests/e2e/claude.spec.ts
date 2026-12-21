@@ -7,9 +7,9 @@ import {
   signIn as authenticateWorkspace,
   createAgent,
   expect,
+  expectPanelStatus,
   expectSingleScroll,
   grantFullAccess,
-  headerStatus,
   openAgentSection,
   test,
   useRelayForHttpMocks,
@@ -95,7 +95,7 @@ test('a Claude spend limit waits automatically and appears once in the real conv
     await page.emulateMedia({ colorScheme: 'dark' })
     await page.screenshot({ path: testInfo.outputPath('quota-web-desktop-dark.png'), animations: 'disabled' })
     await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
-    await expect(headerStatus(page, /^Paused$/)).toBeVisible()
+    await expectPanelStatus(page, /^Paused$/)
     // Screen readers hear the new status through the header's mounted live region.
     await expect(page.locator('.chat-header .sr-only[role="status"]')).toHaveText('Paused')
     await expect(card.getByText('Work resumes automatically when an account is available.')).toBeVisible()
@@ -495,7 +495,7 @@ test('an agent idle until its background build finishes says it is waiting, not 
   await expect(waiting).toHaveAccessibleName('Waiting for a background task: Wait for build. The agent resumes when it finishes.')
   await expect(waiting.getByText('Wait for build', { exact: true })).toBeVisible()
   await expect(page.locator('.agent-working')).toHaveCount(0)
-  await expect(headerStatus(page, /^Background task$/)).toBeVisible()
+  await expectPanelStatus(page, /^Background task$/)
   await page.screenshot({ path: testInfo.outputPath('claude-background-wait.png'), animations: 'disabled' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
   await expect(waiting).toHaveCount(0)

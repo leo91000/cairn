@@ -153,10 +153,11 @@ class MemberConversationTest {
             compose.onNodeWithContentDescription("Joindre").assertIsNotEnabled()
 
             // Resuming needs access; pausing and reading do not.
-            compose.onNodeWithContentDescription("Options de la conversation").performClick()
+            compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+            compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
             compose.onNodeWithText("Détails de la conversation").assertExists()
             compose.onAllNodesWithText("Reprendre").assertCountEquals(0)
-            compose.onNodeWithText("Suivre les réponses").performClick()
+            compose.onNodeWithText("Suivre les réponses").performScrollTo().performClick()
 
             // The owner gives access: a refused action shows the current agents at once.
             usable.set("[\"$MAIN_AGENT_ID\"]")

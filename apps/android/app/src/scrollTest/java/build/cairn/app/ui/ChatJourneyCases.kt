@@ -50,8 +50,8 @@ abstract class ChatJourneyCases {
             val chatId = "00000000-0000-4000-8000-000000000088"
             val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
             fun shareConversation() {
-                compose.onNodeWithContentDescription("Options de la conversation").performClick()
-                compose.onNodeWithText("Partager la conversation").performClick()
+                compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+                compose.onNodeWithText("Partager").performClick()
 
                 val inSharingDialog = hasAnyAncestor(isDialog())
                 val expirationEditor = hasSetTextAction() and isEnabled() and inSharingDialog
@@ -745,7 +745,7 @@ abstract class ChatJourneyCases {
             compose.runOnIdle { compact = true }
             compose.waitForIdle()
             compose.onNodeWithContentDescription("Envoyer maintenant").assertIsDisplayed()
-            compose.onNodeWithContentDescription("Options de la conversation").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Panneau de la conversation").assertIsDisplayed()
             System.getProperty("cairn.screenshots.dir")?.let { dir ->
                 compose
                     .onNodeWithTag("app-viewport")
@@ -774,8 +774,9 @@ abstract class ChatJourneyCases {
             compose.onNode(hasSetTextAction() and hasText("Brouillon à conserver")).assertExists()
             // New conversations start from the conversation list, not the conversation's options.
             compose
-                .onNode(hasContentDescription("Changer de conversation", substring = true))
+                .onNode(hasContentDescription("Titre de la conversation", substring = true))
                 .performClick()
+            compose.onNodeWithText("Changer de conversation").performClick()
             compose.waitUntil(10000) {
                 compose
                     .onAllNodesWithContentDescription("Nouvelle conversation")
@@ -789,8 +790,9 @@ abstract class ChatJourneyCases {
             }
             assertEquals("Brouillon à conserver", vm.chatDrafts[chatId]?.text)
             compose
-                .onNode(hasContentDescription("Changer de conversation", substring = true))
+                .onNode(hasContentDescription("Titre de la conversation", substring = true))
                 .performClick()
+            compose.onNodeWithText("Changer de conversation").performClick()
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("Revue du projet").fetchSemanticsNodes().isNotEmpty()
             }

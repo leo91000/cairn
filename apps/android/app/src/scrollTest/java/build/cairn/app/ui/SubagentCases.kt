@@ -86,7 +86,7 @@ abstract class SubagentCases {
         compose.waitUntil(5000) {
             compose.onAllNodesWithTag("subagent-bar").fetchSemanticsNodes().isEmpty()
         }
-        compose.onNodeWithContentDescription("Options de la conversation").performClick()
+        compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
         compose.onNodeWithText("Plein écran").performClick()
         compose.onNodeWithTag("subagent-bar").assertDoesNotExist()
         compose.onNodeWithTag("agent-working").assertIsDisplayed()
