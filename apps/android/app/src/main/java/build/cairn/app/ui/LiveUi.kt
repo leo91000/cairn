@@ -1,5 +1,10 @@
 package build.cairn.app.ui
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -10,6 +15,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -350,6 +362,7 @@ internal fun TimelineRow(
     canImplement: Boolean = false,
     previousPublications: Set<String> = emptySet(),
     timelineKeys: TimelineKeys? = null,
+    justDelivered: Boolean = false,
 ) {
     if (entry.files.isNotEmpty()) ArtifactStrip(vm, entry.files, previousPublications)
     else if (entry.agents.isNotEmpty()) SubagentTeam(entry.agents, active, identity = entry.key)
@@ -368,6 +381,7 @@ internal fun TimelineRow(
                 receivedBy = (card.content as? TimelineContent.A)?.receivedBy,
                 itemId = (card.content as? TimelineContent.B)?.itemId.orEmpty(),
                 delivered = true,
+                justDelivered = justDelivered,
                 streaming = (card.content as? TimelineContent.B)?.state == "running",
                 firstEvent = card.position,
                 lastEvent = card.source,
@@ -437,6 +451,17 @@ internal class ActivityPresentationCache {
     }
 }
 
+// A witnessed delivery can happen while the conversation is still opening.
+@Composable
+internal fun deliveryProgress(justDelivered: Boolean): Float {
+    val animate = remember { justDelivered }
+    if (!animate || !motionAllowed()) return 1f
+
+    val fade = remember { Animatable(0f) }
+    LaunchedEffect(fade) { fade.animateTo(1f, tween(DELIVERY_MS)) }
+    return fade.value
+}
+
 /** A person's message or the agent's reply, from its timeline card. */
 @Composable
 fun MessageRow(
@@ -452,6 +477,8 @@ fun MessageRow(
     lastEvent: Long = firstEvent,
     receivedBy: String? = null,
     delivered: Boolean = false,
+    pendingLabel: String? = null,
+    justDelivered: Boolean = false,
     streaming: Boolean = false,
 ) {
     run {
@@ -476,19 +503,39 @@ fun MessageRow(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (attachments.isNotEmpty()) MessageAttachments(vm, attachments)
-                if (!user || content.isNotBlank() || attachments.isEmpty())
+                val progress =
+                    if (pendingLabel != null) 0f else deliveryProgress(justDelivered && user)
+                if (!user || content.isNotBlank() || attachments.isEmpty()) {
+                    val shape = RoundedCornerShape(20.dp, 20.dp, 5.dp, 20.dp)
+                    val colors = MaterialTheme.colorScheme
+                    val edge = colors.primary.copy(alpha = 0.7f * (1f - progress))
                     Surface(
                         color =
-                            if (user) MaterialTheme.colorScheme.primaryContainer
-                            else androidx.compose.ui.graphics.Color.Transparent,
-                        shape =
-                            RoundedCornerShape(
-                                topStart = 20.dp,
-                                topEnd = 20.dp,
-                                bottomStart = 20.dp,
-                                bottomEnd = 5.dp,
-                            ),
-                        modifier = if (user) Modifier else Modifier.fillMaxWidth(),
+                            if (user) lerp(colors.surface, colors.primaryContainer, progress)
+                            else Color.Transparent,
+                        shape = shape,
+                        modifier =
+                            when {
+                                !user -> Modifier.fillMaxWidth()
+                                progress >= 1f -> Modifier
+                                else ->
+                                    Modifier.drawWithCache {
+                                        val outline =
+                                            shape.createOutline(size, layoutDirection, this)
+                                        val stroke =
+                                            Stroke(
+                                                1.5.dp.toPx(),
+                                                pathEffect =
+                                                    PathEffect.dashPathEffect(
+                                                        floatArrayOf(5.dp.toPx(), 4.dp.toPx())
+                                                    ),
+                                            )
+                                        onDrawWithContent {
+                                            drawContent()
+                                            drawOutline(outline, edge, style = stroke)
+                                        }
+                                    }
+                            },
                     ) {
                         Column(
                             Modifier.padding(
@@ -579,7 +626,9 @@ fun MessageRow(
                                     )
                                 }
                             if (user)
-                                androidx.compose.foundation.text.selection.SelectionContainer {
+                                androidx.compose.foundation.text.selection.SelectionContainer(
+                                    Modifier.align(Alignment.End)
+                                ) {
                                     Text(
                                         highlightSkills(
                                             content,
@@ -587,6 +636,7 @@ fun MessageRow(
                                             skillMentionStyle(),
                                         ),
                                         style = MaterialTheme.typography.bodyLarge,
+                                        color = colors.onPrimaryContainer,
                                     )
                                 }
                             else
@@ -605,11 +655,13 @@ fun MessageRow(
                                     caption,
                                     planRequest,
                                     delivered,
+                                    pendingLabel,
+                                    progress,
                                     Modifier.align(Alignment.End),
                                 )
                         }
                     }
-                else MessageCaption(caption, planRequest, delivered)
+                } else MessageCaption(caption, planRequest, delivered, pendingLabel, progress)
             }
         }
     }
@@ -620,6 +672,8 @@ private fun MessageCaption(
     caption: String,
     planRequest: Boolean,
     delivered: Boolean,
+    pendingLabel: String?,
+    progress: Float,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -627,9 +681,33 @@ private fun MessageCaption(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        if (pendingLabel != null) {
+            val rotation =
+                if (motionAllowed()) {
+                    rememberInfiniteTransition(label = "Pending message")
+                        .animateFloat(
+                            0f,
+                            360f,
+                            infiniteRepeatable(tween(3000)),
+                            label = "Clock",
+                        )
+                } else null
+            Icon(
+                CairnIcons.Clock,
+                null,
+                Modifier.size(15.dp).graphicsLayer { rotationZ = rotation?.value ?: 0f },
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                pendingLabel,
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
         Text(
             caption,
-            Modifier.weight(1f, fill = false),
+            if (pendingLabel == null) Modifier.weight(1f, fill = false) else Modifier,
             style = MaterialTheme.typography.labelSmall,
             color =
                 if (planRequest) MaterialTheme.colorScheme.primary
@@ -637,9 +715,9 @@ private fun MessageCaption(
         )
         if (delivered)
             Icon(
-                CairnIcons.Check,
+                CairnIcons.CheckCheck,
                 "Message remis",
-                Modifier.size(15.dp),
+                Modifier.size(15.dp).graphicsLayer { alpha = progress },
                 tint = MaterialTheme.colorScheme.primary,
             )
     }
