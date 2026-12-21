@@ -27,72 +27,85 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import kotlin.math.abs
 import kotlinx.coroutines.launch
 
-/** Reserve only the middle of each edge, leaving the rest for Android's Back gesture. */
+internal class NavigationPull {
+    var distance by mutableFloatStateOf(0f)
+    // null while the finger is down. Only a completed pull is a saved navigation action.
+    var settleOpen by mutableStateOf<Boolean?>(null)
+}
+
 @Composable
-internal fun Modifier.conversationEdges(
-    openLeft: () -> Unit,
-    openRight: () -> Unit,
+internal fun Modifier.conversationNavigation(
+    onPull: (NavigationPull) -> Unit,
+    open: () -> Unit,
     historyBounds: () -> IntRange,
 ): Modifier {
     val bounds by rememberUpdatedState(historyBounds)
-    val left by rememberUpdatedState(openLeft)
-    val right by rememberUpdatedState(openRight)
+    val startPull by rememberUpdatedState(onPull)
+    val openDrawer by rememberUpdatedState(open)
     val edge = with(LocalDensity.current) { 32.dp.toPx() }
     val half = with(LocalDensity.current) { 95.dp.toPx() }
+    // Let Android own the entire right edge. Only reserve the middle of the left edge.
     return this.systemGestureExclusion {
             Rect(0f, it.size.height / 2f - half, edge, it.size.height / 2f + half)
-        }
-        .systemGestureExclusion {
-            Rect(
-                it.size.width - edge,
-                it.size.height / 2f - half,
-                it.size.width.toFloat(),
-                it.size.height / 2f + half,
-            )
         }
         .pointerInput(edge) {
             awaitEachGesture {
                 val start =
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                if (start.position.y.toInt() !in bounds()) return@awaitEachGesture
-                val direction =
-                    when {
-                        start.position.x <= edge -> 1
-                        start.position.x >= size.width - edge -> -1
-                        else -> return@awaitEachGesture
-                    }
-                var tracking = false
-                while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                    val move = event.changes.singleOrNull() ?: break
-                    if (move.id != start.id || move.isConsumed) break
-                    val delta = move.position - start.position
-                    val distance = direction * delta.x
-                    if (!tracking && delta.getDistance() > viewConfiguration.touchSlop) {
-                        if (distance <= abs(delta.y) * 1.3f) break
-                        tracking = true
-                    }
-                    if (tracking) move.consume()
-                    if (!move.pressed) {
-                        if (tracking && distance >= 58.dp.toPx()) {
-                            if (direction == 1) left() else right()
+                if (start.position.y.toInt() !in bounds() || start.position.x > 96.dp.toPx())
+                    return@awaitEachGesture
+
+                // Outside the original edge, let horizontal children such as tables claim
+                // the drag first. Once claimed, the drawer owns the rest of the gesture.
+                val atEdge = start.position.x <= edge
+                var pull: NavigationPull? = null
+                try {
+                    while (true) {
+                        val initial = awaitPointerEvent(PointerEventPass.Initial)
+                        val event =
+                            if (atEdge || pull != null) initial
+                            else awaitPointerEvent(PointerEventPass.Main)
+                        val move = event.changes.singleOrNull() ?: break
+                        if (move.id != start.id || move.isConsumed) break
+
+                        val delta = move.position - start.position
+                        if (pull == null) {
+                            if (!move.pressed) break
+                            if (delta.getDistance() <= viewConfiguration.touchSlop) continue
+                            if (delta.x <= abs(delta.y) * 1.3f) break
+                            if (delta.x <= viewConfiguration.touchSlop) continue
+                            pull = NavigationPull().also(startPull)
                         }
-                        break
+
+                        move.consume()
+                        pull.distance = delta.x.coerceAtLeast(0f)
+                        if (!move.pressed) {
+                            val commit = pull.distance >= 58.dp.toPx()
+                            pull.settleOpen = commit
+                            if (commit) openDrawer()
+                            break
+                        }
                     }
+                } finally {
+                    if (pull?.settleOpen == null) pull?.settleOpen = false
                 }
             }
         }
@@ -104,6 +117,7 @@ internal fun ChatDrawer(
     left: Boolean,
     title: String,
     close: () -> Unit,
+    pull: NavigationPull? = null,
     content: @Composable ColumnScope.(dismiss: (() -> Unit) -> Unit) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -125,18 +139,44 @@ internal fun ChatDrawer(
         onDismissRequest = { dismiss {} },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        LaunchedEffect(Unit) { if (!closing) slide.animateTo(0f, tween(310)) }
+        var width by remember { mutableIntStateOf(0) }
+        var following by remember { mutableStateOf(pull != null) }
+        fun offset(): Float =
+            if (following && pull != null && width > 0)
+                (1f - pull.distance / width).coerceIn(0f, 1f)
+            else slide.value
+
+        LaunchedEffect(pull?.settleOpen, width > 0) {
+            if (width == 0 || closing) return@LaunchedEffect
+            if (pull != null) {
+                val commit = pull.settleOpen ?: return@LaunchedEffect
+                slide.snapTo(offset())
+                following = false
+                if (!commit) {
+                    dismissNow {}
+                    return@LaunchedEffect
+                }
+            }
+            slide.animateTo(0f, tween(if (pull == null) 310 else 200))
+        }
+
+        // A window's default dim appears all at once, even on a barely started pull.
+        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+        LaunchedEffect(window) { window?.setDimAmount(0f) }
         val direction = if (left) -1 else 1
         val colors = MaterialTheme.colorScheme
         Box(Modifier.fillMaxSize()) {
             Box(
-                Modifier.matchParentSize().clickable(
-                    interactionSource = null,
-                    indication = null,
-                    onClickLabel = "Fermer",
-                ) {
-                    dismiss {}
-                }
+                Modifier.matchParentSize()
+                    .graphicsLayer { alpha = 1f - offset() }
+                    .background(Color.Black.copy(alpha = .32f))
+                    .clickable(
+                        interactionSource = null,
+                        indication = null,
+                        onClickLabel = "Fermer",
+                    ) {
+                        dismiss {}
+                    }
             )
             Surface(
                 modifier =
@@ -147,7 +187,8 @@ internal fun ChatDrawer(
                         .fillMaxHeight()
                         .widthIn(max = 410.dp)
                         .fillMaxWidth(.87f)
-                        .graphicsLayer { translationX = direction * size.width * slide.value }
+                        .onSizeChanged { width = it.width }
+                        .graphicsLayer { translationX = direction * size.width * offset() }
                         .testTag(
                             if (left) "conversation-list-drawer" else "conversation-tools-drawer"
                         )
