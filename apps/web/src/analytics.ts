@@ -396,6 +396,27 @@ export interface AnalyticsRuntimeOptions {
   buildId?: string
 }
 
+// Live frames come from the installation. Never pass arbitrary strings from
+// an unvalidated frame to the analytics SDK, even for numeric properties.
+function validatedTiming(timing: ConversationExecution['turnTiming']) {
+  if (!timing)
+    return
+  const {
+    queueMs,
+    executionMs,
+    totalMs,
+    firstActivityMs,
+    firstTextMs,
+  } = timing
+  if (![queueMs, executionMs, totalMs].every(ms => Number.isSafeInteger(ms) && ms >= 0))
+    return
+  if (queueMs + executionMs !== totalMs)
+    return
+  if ([firstActivityMs, firstTextMs].some(ms => ms != null && (!Number.isSafeInteger(ms) || ms < 0 || ms > executionMs)))
+    return
+  return timing
+}
+
 export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
   const preference = performancePreference({
     read: options.readPreference ?? readStoredPreference,
@@ -675,7 +696,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
 
     const provider = run.provider ?? run.snapshot?.agent?.provider
     const codingAgent = provider && ['claude', 'codex', 'opencode', 'antigravity'].includes(provider) ? provider : 'unknown'
-    const timing = run.turnTiming
+    const timing = validatedTiming(run.turnTiming)
     if (timing?.firstTextMs != null) {
       track('conversation_first_response_received', {
         coding_agent: codingAgent,

@@ -543,6 +543,24 @@ describe('observed conversation turns', () => {
     expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain('private')
   })
 
+  it.each([
+    { firstTextMs: 'private value' },
+    { queueMs: -1 },
+    { executionMs: 42.5 },
+    { totalMs: Number.MAX_SAFE_INTEGER + 1 },
+    { firstActivityMs: timing.executionMs + 1 },
+    { queueMs: Number.MAX_SAFE_INTEGER },
+  ])('drops malformed timing before analytics capture (%j)', async (invalid) => {
+    const { sdk, runtime } = setup()
+    runtime.turnSent(run.chatId, 'private-message')
+    const turnTiming = { ...timing, ...invalid } as typeof timing
+    runtime.observeTurn({ ...run, status: 'succeeded', turnTiming })
+    await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalled())
+    expect(sdk.capture).toHaveBeenCalledTimes(1)
+    expect(sdk.capture).toHaveBeenCalledWith('conversation_run_finished', expect.objectContaining({ timing_source: 'unavailable' }))
+    expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain('private')
+  })
+
   it('distinguishes an older installation from a measured turn without a reply', async () => {
     const { sdk, runtime } = setup()
     runtime.turnSent(run.chatId, 'private-message')

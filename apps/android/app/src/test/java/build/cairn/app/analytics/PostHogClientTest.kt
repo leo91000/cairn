@@ -63,6 +63,13 @@ class PostHogClientTest {
                     turnTiming = timing.copy(firstTextMs = null),
                 )
             )
+            client.turnSent(run.chatId, "invalid")
+            client.observeTurn(
+                done.copy(
+                    chatExecution = ChatExecution(messageId = "invalid"),
+                    turnTiming = timing.copy(firstTextMs = Long.MAX_VALUE),
+                )
+            )
             client.flushNow()
 
             val payload = server.takeRequest().body.readUtf8()
@@ -70,7 +77,9 @@ class PostHogClientTest {
             val batch = Json.parseToJsonElement(payload).jsonObject["batch"]!!.jsonArray
             fun property(index: Int, key: String) =
                 batch[index].jsonObject["properties"]!!.jsonObject[key]?.jsonPrimitive?.content
-            assertEquals(4, batch.size)
+            assertEquals(5, batch.size)
+            assertEquals("unavailable", property(4, "timing_source"))
+            assertNull(property(4, "first_text_ms"))
             assertEquals(
                 "conversation_first_response_received",
                 batch[0].jsonObject["event"]!!.jsonPrimitive.content,

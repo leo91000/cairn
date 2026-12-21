@@ -1304,3 +1304,41 @@ async fn turn_timing_excludes_echoes_and_matches_plans_across_retries() {
         Ok(())
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn turn_timing_ignores_a_recovered_summary_after_restart() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            db.save_conversation_boundary(&json!({ "id": "chat" }))?;
+            let run = serde_json::from_value(json!({
+                "chatId": "chat",
+                "status": "succeeded",
+                "summary": "Recovered text",
+                "finishedAt": 5000
+            }))?;
+            db.admit_run(&run, None, &json!({}))?;
+            db.event_at(
+                "chat",
+                &EventKind::Status,
+                "Preparing workspace",
+                Some(&json!({ "attempt": true, "turnMessageId": "message" })),
+                1000,
+            )?;
+            let before = state(db, "chat")?.timing.unwrap();
+            db.restore_chat_summaries(None)?;
+            assert!(
+                window(db, "chat", 0)?
+                    .iter()
+                    .any(|entry| matches!(entry.content, TimelineContent::AgentMessage { .. }))
+            );
+            let after = state(db, "chat")?.timing.unwrap();
+            assert_eq!(before, after);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

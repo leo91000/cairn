@@ -42,6 +42,12 @@ impl TurnClock {
         }
         let Some(clock) = clock else { return };
         let item = event.item();
+        // Startup can restore a missing summary at finishedAt. It is not a
+        // new observation of agent activity or of the first text.
+        if item["recovered"] == true {
+            return;
+        }
+
         let top_level = event.item_event() && text(item, "parent_id").is_empty();
         let kind = text(item, "type");
         if top_level && !kind.is_empty() {

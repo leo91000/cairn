@@ -269,7 +269,13 @@ class PostHogClient(
             turn.finished = true
 
             val provider = run.provider ?: run.snapshot?.agent?.provider ?: "unknown"
-            val timing = run.turnTiming
+            val timing =
+                run.turnTiming?.takeIf {
+                    it.totalMs <= 9_007_199_254_740_991L &&
+                        it.totalMs - it.queueMs == it.executionMs &&
+                        (it.firstActivityMs ?: 0L) <= it.executionMs &&
+                        (it.firstTextMs ?: 0L) <= it.executionMs
+                }
             timing?.firstTextMs?.let { firstText ->
                 track(
                     "conversation_first_response_received",
