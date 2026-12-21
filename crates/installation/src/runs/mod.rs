@@ -115,7 +115,13 @@ pub(crate) struct RunRecord {
 impl RunRecord {
     pub fn wire(self) -> Result<Value> {
         let mut value = self.boundary;
-        if matches!(self.state.status, RunStatus::Queued | RunStatus::Running)
+        // An unavailable environment takes precedence over its retained
+        // capacity reason until recovery can contact the node again.
+        let waiting_for_node = self.state.status == RunStatus::Queued
+            && self.state.recovery_pending
+            && self.placement.node_state.as_deref() == Some("waiting-for-node");
+        if !waiting_for_node
+            && matches!(self.state.status, RunStatus::Queued | RunStatus::Running)
             && self.state.cancel_requested_at.is_none()
             && self.state.account_required.is_none()
             && let Some(wait) = self

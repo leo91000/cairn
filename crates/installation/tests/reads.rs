@@ -1068,6 +1068,63 @@ async fn personal_state_follows_the_authorizing_account_and_never_an_execution()
 }
 
 #[tokio::test]
+async fn disk_wait_is_shared_by_chat_readers_and_yields_to_an_unavailable_node() {
+    let app = App::new().await;
+    let execution = installation_token(&app.service).await;
+    let public = common::relay_fixture::grant(&app.service, &["read"]).await;
+    let chat = app.finished_chat().await;
+    let id = text(&chat, "id");
+    let path = format!("/api/chats/{id}");
+    let reason = "Waiting for capacity. No authorized node has a free execution slot and enough shared headroom. Titan needs 2.15 GB more disk space (staging reserve).";
+
+    app.service
+        .store
+        .change_run_fixture(
+            id,
+            json!({
+                "status": "queued",
+                "finishedAt": null,
+                "accountWaitReason": reason,
+            }),
+        )
+        .await
+        .unwrap();
+
+    let expected = json!({ "nodeName": "Titan", "shortfallGb": "2.15", "checking": false });
+    assert_eq!(
+        app.get(&app.owner, &path).await["execution"]["diskWait"],
+        expected
+    );
+    for (route, token) in [("/mcp", &public), ("/mcp-installation", &execution)] {
+        let detail = tool(
+            &app.router,
+            route,
+            token,
+            "get_chat",
+            json!({ "chatId": id }),
+        )
+        .await;
+        assert_eq!(result(&detail)["chat"]["execution"]["diskWait"], expected);
+    }
+
+    app.service
+        .store
+        .change_run_fixture(
+            id,
+            json!({
+                "recoveryPending": true,
+                "nodeState": "waiting-for-node",
+            }),
+        )
+        .await
+        .unwrap();
+    let blocked = &app.get(&app.owner, &path).await["execution"];
+    assert_eq!(blocked["accountWaitReason"], reason);
+    assert_eq!(blocked["nodeState"], "waiting-for-node");
+    assert!(blocked["diskWait"].is_null());
+}
+
+#[tokio::test]
 async fn conversation_snoozes_on_a_tool_stay_with_its_account() {
     let app = App::new().await;
     let execution = installation_token(&app.service).await;

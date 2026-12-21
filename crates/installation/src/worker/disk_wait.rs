@@ -1,10 +1,34 @@
 //! Translate the scheduler's persisted capacity reasons once, for all conversation clients.
 //! Older queued executions have only the human-readable reason.
 use super::schedule::CAPACITY_WAIT_REASON;
-use crate::nodes::{disk_capacity, placement::NO_CAPACITY};
+use crate::nodes::{
+    disk_capacity,
+    placement::{CAPACITY_DETAILS, NO_CAPACITY},
+};
 use cairn_contracts::DiskWait;
 
 pub(crate) fn disk_wait(reason: &str) -> Option<DiskWait> {
+    disk_wait_for(reason, None)
+}
+
+/// Recovery and ordinary scheduling must agree on when a measurement
+/// supersedes the last shortage for this node.
+pub(super) fn capacity_reason(previous: Option<&str>, detail: &str) -> String {
+    let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
+    if let Some(previous) = previous
+        && let Some(last) = disk_wait(previous)
+        && !last.checking
+        && let Some(next) = disk_wait_for(&reason, last.node_name.as_deref())
+        && next.checking
+        && (next.node_name.is_none() || next.node_name == last.node_name)
+    {
+        return previous.to_owned();
+    }
+
+    reason
+}
+
+fn disk_wait_for(reason: &str, preferred: Option<&str>) -> Option<DiskWait> {
     let detail = reason
         .strip_prefix(CAPACITY_WAIT_REASON)?
         .trim_start()
@@ -14,12 +38,11 @@ pub(crate) fn disk_wait(reason: &str) -> Option<DiskWait> {
         node_name: None,
         shortfall_gb: None,
     };
-    if let Some(nodes) =
-        detail.strip_prefix(" has a free execution slot and enough shared headroom. ")
-    {
-        // Prefer a concrete measurement over a candidate whose inventory is still pending.
+    if let Some(nodes) = detail.strip_prefix(CAPACITY_DETAILS) {
+        // Older messages separated candidates with a space after the semicolon.
+        let separator = if nodes.starts_with('\n') { ";\n" } else { "; " };
         let mut checking = None;
-        for node in nodes.split("; ") {
+        for node in nodes.trim_start().split(separator) {
             if let Some((name, deficit)) = node.rsplit_once(" needs ")
                 && let Some(shortfall) = shortfall_gb(deficit)
             {
@@ -45,7 +68,11 @@ pub(crate) fn disk_wait(reason: &str) -> Option<DiskWait> {
                 .or_else(|| node.rsplit_once(" is retiring the previous disk in the background"))
                 .or_else(|| node.rsplit_once(" is retiring a disk in the background"))
             {
-                checking = Some(name.to_owned());
+                // Keep looking for a measured deficit, even if the preferred
+                // node is still measuring.
+                if checking.is_none() || preferred == Some(name) {
+                    checking = Some(name.to_owned());
+                }
             }
         }
         wait.node_name = Some(checking?);

@@ -658,15 +658,9 @@ pub(super) async fn report_capacity_wait(
     run: &ExecutionState,
     detail: &str,
 ) -> Result<()> {
-    let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
+    let reason = super::disk_wait::capacity_reason(run.account_wait_reason.as_deref(), detail);
     let previous = run.account_wait_reason.as_deref().unwrap_or_default();
-    // A remeasurement does not resolve a known shortage. Keep the last
-    // measured amount until a new measurement or successful admission.
-    if previous == reason
-        || matches!((super::disk_wait(previous), super::disk_wait(&reason)),
-            (Some(last), Some(next)) if !last.checking && next.checking
-                && (next.node_name.is_none() || last.node_name == next.node_name))
-    {
+    if previous == reason {
         return Ok(());
     }
     let run_id = &run.chat_id;
@@ -2104,7 +2098,8 @@ fn finish_recovery_in(
                 .capacity_retry_at
                 .get_or_insert(at + super::execution::CONTROLLER_CAPACITY_RETRY_MS);
             let detail = controller_wait_detail(db, &saved, saved.last_error())?;
-            let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
+            let reason =
+                super::disk_wait::capacity_reason(current.account_wait_reason.as_deref(), &detail);
             saved.store_in(db, id)?;
             db.change_run(
                 id,

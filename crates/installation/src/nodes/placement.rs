@@ -1180,15 +1180,19 @@ pub fn is_no_capacity(error: &Error) -> bool {
     error.is_unavailable() && error.message.starts_with(NO_CAPACITY)
 }
 
+pub(crate) const CAPACITY_DETAILS: &str = " has a free execution slot and enough shared headroom.";
+
 fn shortage(full: &[String]) -> String {
     if full.is_empty() {
         return format!(
             "{NO_CAPACITY} is online and accepting this conversation. The existing environment is preserved."
         );
     }
+    // Node names may contain semicolons. Line breaks are reserved for
+    // separating candidates, so the display name survives a round trip.
     format!(
-        "{NO_CAPACITY} has a free execution slot and enough shared headroom. {}. The existing environment is preserved.",
-        full.join("; ")
+        "{NO_CAPACITY}{CAPACITY_DETAILS}\n{}. The existing environment is preserved.",
+        full.join(";\n")
     )
 }
 
@@ -2707,6 +2711,21 @@ mod tests {
         assert_eq!(size(0, 20_001), 8192);
         assert_eq!(size(6, 10), 16384);
         assert_eq!(size(20, 10), 32768);
+    }
+
+    #[test]
+    fn disk_wait_preserves_punctuation_in_the_measured_candidate() {
+        let name = "Paris; Titan";
+        let other = "Vega is measuring disk capacity";
+        let full = shortage(&[
+            other.into(),
+            disk_wait(name, 2_150_000_000, "staging reserve"),
+        ]);
+        let prefix = "Waiting for capacity.";
+        let previous = format!("{prefix} {full}");
+        let wait = crate::worker::disk_wait(&previous).unwrap();
+        assert_eq!(wait.node_name.as_deref(), Some(name));
+        assert_eq!(wait.shortfall_gb.as_deref(), Some("2.15"));
     }
 
     #[tokio::test]

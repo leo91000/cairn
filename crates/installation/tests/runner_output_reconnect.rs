@@ -18,6 +18,11 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 async fn output_reconnect_does_not_restart_stop_or_repeat_the_attempt() {
+    check_reconnect(false).await;
+    check_reconnect(true).await;
+}
+
+async fn check_reconnect(report_admission: bool) {
     let starts = Arc::new(AtomicUsize::new(0));
     let stops = Arc::new(AtomicUsize::new(0));
     let offsets = Arc::new(Mutex::new(Vec::new()));
@@ -61,9 +66,13 @@ async fn output_reconnect_does_not_restart_stop_or_repeat_the_attempt() {
         axum::serve(listener, app).await.unwrap();
     });
     let root = tempfile::tempdir().unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"));
+    command.env_clear();
+    if report_admission {
+        command.env("CAIRN_REPORT_DISK_ADMISSION", "1");
+    }
+    let output = command
         .args(["runner-client", "00000000-0000-4000-8000-000000000123"])
-        .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", root.path())
         .env("RUNNER_URL", format!("http://{address}"))
@@ -80,7 +89,12 @@ async fn output_reconnect_does_not_restart_stop_or_repeat_the_attempt() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, b"first\nsecond\n");
+    let expected = if report_admission {
+        "{\"type\":\"runner.disk_admitted\"}\nfirst\nsecond\n"
+    } else {
+        "first\nsecond\n"
+    };
+    assert_eq!(output.stdout, expected.as_bytes());
     assert_eq!(*offsets.lock().unwrap(), [0, 100]);
     assert_eq!(starts.load(Ordering::SeqCst), 1);
     assert_eq!(stops.load(Ordering::SeqCst), 0);

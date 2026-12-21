@@ -123,6 +123,51 @@ async fn fixture_with_urls(
 }
 
 #[tokio::test]
+async fn disk_wait_keeps_a_measurement_through_candidate_checks_and_native_recovery() {
+    use super::super::checkpoint::NativeResume;
+    use crate::node_fixture::DbNodeFixture;
+    use crate::nodes::disk_capacity::NATIVE_DISK_RETIRING_MESSAGE;
+
+    let (_root, service, id, _, _) = fixture().await;
+    let prefix = "No authorized node has a free execution slot and enough shared headroom.";
+    let measured = format!(
+        "{prefix} Titan needs 2.15 GB more disk space (staging reserve); Vega is measuring disk capacity"
+    );
+    let checking =
+        format!("{prefix}\nVega is measuring disk capacity;\nTitan is measuring disk capacity");
+    for detail in [&measured, &checking] {
+        let state = service.store.run_state(&id).await.unwrap();
+        report_capacity_wait(&service, &state, detail)
+            .await
+            .unwrap();
+        let wait = &service.store.run(&id).await.unwrap()["diskWait"];
+        assert_eq!(wait["nodeName"], "Titan");
+        assert_eq!(wait["shortfallGb"], "2.15");
+    }
+
+    service.store.transaction(move |db| {
+        let node = crate::config::id();
+        db.put_node_fixture(&json!({ "id": node, "name": "Titan" }))?;
+        db.change_run(&id, crate::runs::RunChanges {
+            recovery_pending: Some(true),
+            ..Default::default()
+        })?;
+        let mut saved = RunCheckpoint::fresh(None);
+        saved.node_id = Some(Some(node));
+        saved.start_rejected = Some(true);
+        saved.native_preparation_refused_at = Some(now());
+        saved.native_resume = Some(NativeResume::Preparing { deadline: now() + 60_000 });
+        saved.last_error = Some(Some(format!("No authorized node can accept this execution right now. {NATIVE_DISK_RETIRING_MESSAGE}")));
+        saved.store_in(db, &id)?;
+        assert!(!finish_recovery(db, &id, Some(&saved))?);
+        let run = db.run(&id)?.unwrap();
+        assert_eq!(run["recoveryPending"], false);
+        assert_eq!(run["diskWait"]["shortfallGb"], "2.15");
+        Ok(())
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn disk_wait_rechecks_on_a_new_report_only_after_a_disk_refusal() {
     use crate::node_fixture::DbNodeFixture;
 
