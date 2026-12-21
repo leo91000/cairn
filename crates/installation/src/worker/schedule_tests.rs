@@ -475,6 +475,12 @@ async fn disk_wait_rechecks_on_a_new_report_only_after_a_disk_refusal() {
             assert_eq!(eligible_run(db, &id)?, captured > refused);
         }
 
+        // An incomplete observation after staging retains a checking-only
+        // placement report. A healthy report can still wake the same node.
+        let checking = "No authorized node has a free execution slot and enough shared headroom.\nTitan is measuring its staging reserve. The existing environment is preserved.";
+        report_capacity_wait_in(db, &id, checking, vec![node.clone()])?;
+        assert!(eligible_run(db, &id)?);
+
         // The first measured seed can be rejected before any runner binds.
         saved.node_id = None;
         saved.native_preparation_refused_at = None;

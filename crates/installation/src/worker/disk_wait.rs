@@ -181,9 +181,9 @@ fn candidates(nodes: &str) -> impl Iterator<Item = &str> {
         .split(separator)
 }
 
-/// Only reports from candidates that actually lack space can shorten a
-/// preparation delay. A busy sibling's heartbeat is irrelevant.
-pub(super) fn measured_candidates(reason: &str, ids: Vec<String>) -> Vec<String> {
+/// A fresh report can advance a shortage or a pending disk check.
+/// Slot and workspace waits keep their original delay.
+pub(super) fn disk_candidates(reason: &str, ids: Vec<String>) -> Vec<String> {
     let Some(nodes) = reason
         .strip_prefix(CAPACITY_WAIT_REASON)
         .and_then(|s| s.trim_start().strip_prefix(NO_CAPACITY))
@@ -193,7 +193,11 @@ pub(super) fn measured_candidates(reason: &str, ids: Vec<String>) -> Vec<String>
     };
     ids.into_iter()
         .zip(candidates(nodes))
-        .filter_map(|(id, report)| measured_node(report).map(|_| id))
+        .filter_map(|(id, report)| {
+            measured_node(report)
+                .or_else(|| checking_node(report))
+                .map(|_| id)
+        })
         .collect()
 }
 

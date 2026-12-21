@@ -396,7 +396,11 @@ fn disk_reason(deficit: &super::disk_capacity::DiskDeficit, active: bool) -> &'s
     }
 }
 
+/// Reasons for bypassing individual nodes while selecting a ready fallback.
+type CandidateReports = Vec<(String, String)>;
+
 struct Candidate {
+    rejected: CandidateReports,
     preferred: bool,
     priority: usize,
     headroom: f64,
@@ -831,6 +835,7 @@ impl Snapshot {
         headroom: f64,
     ) -> Candidate {
         Candidate {
+            rejected: Vec::new(),
             preferred: node["id"] == request.run["preferredNodeId"],
             priority: self.priority(node),
             headroom,
@@ -1146,6 +1151,8 @@ impl Snapshot {
                     _ => {}
                 }
             }
+            // This node passed every check and has no rejection in full.
+            candidate_ids.pop();
             if background == Some(BackgroundDeletion::Unacknowledged) {
                 // A disconnected controller can still be deleting. Prefer a ready node;
                 // keep conservative capacity usable when this is the only destination.
@@ -1167,14 +1174,16 @@ impl Snapshot {
                 best = Some(candidate);
             }
         }
-        best.or(refused).or(provisional).ok_or_else(|| {
-            // In the absence of a viable candidate, each available node
-            // contributed exactly one reason in this order.
-            debug_assert_eq!(candidate_ids.len(), full.len());
+        debug_assert_eq!(candidate_ids.len(), full.len());
+        let ids = candidate_ids.into_iter().map(str::to_owned);
+        if let Some(mut ready) = best.or(refused).or(provisional) {
+            ready.rejected = ids.zip(full).collect();
+            Ok(ready)
+        } else {
             let mut error = Error::unavailable(shortage(&full));
-            error.capacity_nodes = Some(candidate_ids.into_iter().map(str::to_owned).collect());
-            error
-        })
+            error.capacity_nodes = Some(ids.collect());
+            Err(error)
+        }
     }
 }
 
@@ -1290,7 +1299,7 @@ fn reserve_in(
 
 enum Reservation {
     Ready(Result<Value>),
-    Pressure(Pressure, Result<()>),
+    Pressure(Pressure, Result<CandidateReports>),
 }
 
 struct PreparationCapacity {
@@ -1363,7 +1372,7 @@ enum Pressure {
 }
 
 impl Pressure {
-    fn wait(&self, selection: Result<()>) -> Error {
+    fn wait(&self, selection: Result<CandidateReports>) -> Error {
         let retiring =
             "awaits confirmation of background disk retirement or a fresh capacity report";
         let (id, name, activity) = match self {
@@ -1383,16 +1392,25 @@ impl Pressure {
         // Retirement or inventory on one candidate must not hide a measured
         // shortfall on another. Only use the current authorized selection.
         // The pressure state still controls retry timing.
-        let mut error = match selection {
-            Err(error) if crate::worker::disk_wait_detail(&error.message).is_some() => error,
-            _ => {
-                let mut error = Error::unavailable(format!(
-                    "{NO_CAPACITY} can take this work while {name} {activity}."
-                ));
-                error.capacity_nodes = Some(Box::new([id.clone()]));
-                error
-            }
+        let report = match selection {
+            Err(error) => Some(error),
+            // A ready fallback can still wait for reclamation on a preferred
+            // node. Keep only the reason for the node blocking that start.
+            Ok(rejected) => rejected
+                .into_iter()
+                .find(|(candidate, _)| candidate == id)
+                .map(|(_, reason)| Error::unavailable(shortage(&[reason]))),
         };
+        let mut error = report
+            .filter(|error| crate::worker::disk_wait_detail(&error.message).is_some())
+            .unwrap_or_else(|| {
+                Error::unavailable(format!(
+                    "{NO_CAPACITY} can take this work while {name} {activity}."
+                ))
+            });
+        error
+            .capacity_nodes
+            .get_or_insert_with(|| Box::new([id.clone()]));
         if matches!(self, Self::Measuring(_)) {
             error.code = Some(RECLAMATION_MEASUREMENT_PENDING.into());
         }
@@ -1970,7 +1988,7 @@ fn check_in(
     configured: bool,
     excluded: &HashSet<String>,
     proof: PreparationProof,
-) -> Result<(Result<()>, Option<Pressure>)> {
+) -> Result<(Result<CandidateReports>, Option<Pressure>)> {
     let current = db.run(text(run, "chatId"))?;
     if let Some(current) = &current {
         crate::environment_expiration::require_admission_revision(
@@ -2039,7 +2057,7 @@ fn check_in(
         } else {
             None
         };
-    Ok((selection.map(|_| ()), pressure))
+    Ok((selection.map(|candidate| candidate.rejected), pressure))
 }
 
 /// Checks placement before acquiring a coding account. Prefer reclaiming a
@@ -2066,7 +2084,7 @@ pub async fn check(s: &Service, run: &Value) -> Result<()> {
             Err(wait.wait(ready))
         }
         Some(Pressure::Reclaim { .. } | Pressure::InspectPreparation) => Ok(()),
-        None => ready,
+        None => ready.map(|_| ()),
     }
 }
 
@@ -2788,7 +2806,7 @@ mod tests {
         );
 
         // A newly selected destination must not inherit Titan's shortage.
-        let moved = waiting.wait(Ok(()));
+        let moved = waiting.wait(Ok(Vec::new()));
         assert!(moved.message.contains("while Vega"));
         assert!(!moved.message.contains("Titan"));
     }
@@ -3094,6 +3112,7 @@ mod tests {
             let access = json!({"backend":"auto","nodes":[&native,&vm]});
             let request = Request::new(&run, &access, &Value::Null);
             let bound = admit(db, &request, &Candidate {
+                rejected: Vec::new(),
                 preferred: false, priority: 0, headroom: 1.0, node: primary.clone(),
                 resources: request.resources_for(&primary).unwrap(),
                 staging_required: false,
@@ -4549,12 +4568,21 @@ mod tests {
                     publish(&mut snapshot.nodes[0], &mut operating_sample)?;
                     let ready = snapshot.select(db, &operating, true)?;
                     assert_eq!(ready.node["id"], fallback);
+                    let pressure = snapshot.pressure(db, &operating, true, Some(&ready), &HashSet::new())?;
                     assert_eq!(
-                        snapshot.pressure(db, &operating, true, Some(&ready), &HashSet::new())?,
+                        pressure,
                         shares_pool.then(|| Pressure::Reclaim {
                             node: primary.clone(), name: primary.clone(), victim: oldest.clone(),
                         }),
                     );
+                    if let Some(pressure) = pressure {
+                        let refusal = pressure.wait(Ok(ready.rejected));
+                        let wait = crate::worker::disk_wait_detail(&refusal.message).unwrap();
+                        assert_eq!(wait.node_name.as_deref(), Some(primary.as_str()));
+                        assert!(!wait.checking);
+                        assert!(wait.shortfall_gb.is_some());
+                        assert_eq!(refusal.capacity_nodes.as_deref(), Some(std::slice::from_ref(&primary)));
+                    }
                 }
                 for deficit in [Some(25 * 1024 * MIB), None] {
                     shared_sample.stamp = Some(pressure_sample.stamp.clone());

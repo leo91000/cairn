@@ -543,7 +543,7 @@ fn eligible_run(db: &Db<'_>, id: &str) -> Result<bool> {
             nodes.extend(saved.node_id.clone().flatten());
         }
         let mut refreshed = false;
-        for id in super::disk_wait::measured_candidates(reason, nodes) {
+        for id in super::disk_wait::disk_candidates(reason, nodes) {
             if let Some(node) = db.node(&id)? {
                 let captured_at =
                     if node.capabilities.backend == cairn_contracts::NodeBackend::Native {
