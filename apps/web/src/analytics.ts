@@ -1,8 +1,6 @@
 import type { PostHog } from 'posthog-js/no-external'
 import type { Router } from 'vue-router'
-import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { ConversationExecution } from '../../../packages/contracts/generated/typescript/ConversationExecution'
-import type { TimelineEntry } from '../../../packages/contracts/live'
 import { ref } from 'vue'
 import {
   installationSubdomains,
@@ -398,52 +396,25 @@ export interface AnalyticsRuntimeOptions {
   buildId?: string
 }
 
-interface ObservedTurn {
-  chatId: string
-  finished: boolean
-  request?: { position: number, source: number, sentAt: number }
-  textTimes: Map<number, number>
-  planAt?: number
-}
-
-function observeReply(turn: ObservedTurn, messageId: string, cards: readonly TimelineEntry[], events: readonly ChatEvent[]) {
-  // A reconnect can replace the timeline with a window that omits the request.
-  if (!turn.request) {
-    const card = cards.findLast(card => card.chatId === turn.chatId && card.content.kind === 'userMessage' && card.content.messageId === messageId)
-    if (card?.content.kind !== 'userMessage' || card.content.sentAt <= 0)
-      return
-    turn.request = { position: card.position, source: card.source, sentAt: card.content.sentAt }
-  }
-
-  const { position, source, sentAt } = turn.request
-  // Keep the first nonblank update per reply. A retry can reclassify an earlier
-  // reply as a failure echo after a genuine reply has started streaming.
-  for (const card of cards) {
-    if (card.chatId !== turn.chatId || card.position <= position || card.updatedAt < sentAt)
-      continue
-    const content = card.content
-    if (content.kind !== 'agentMessage')
-      continue
-    if (content.echo || !content.text.trim())
-      turn.textTimes.delete(card.position)
-    else if (!turn.textTimes.has(card.position) && turn.textTimes.size < 128)
-      turn.textTimes.set(card.position, card.updatedAt)
-  }
-
-  // A plan can be the entire response. It lives in activity events.
-  for (const event of events) {
-    if (event.chatId !== turn.chatId || event.id <= source || event.type !== 'item.completed' || event.createdAt < sentAt)
-      continue
-    const item = event.payload?.item as Record<string, unknown> | undefined
-    if (item?.type === 'proposed_plan' && !item.parent_id && item.request_id === messageId && typeof item.text === 'string' && item.text.trim())
-      turn.planAt = Math.min(turn.planAt ?? event.createdAt, event.createdAt)
-  }
-
-  if (!turn.finished)
+// Live frames come from the installation. Never pass arbitrary strings from
+// an unvalidated frame to the analytics SDK, even for numeric properties.
+function validatedTiming(timing: ConversationExecution['turnTiming']) {
+  if (!timing)
     return
-  const first = Math.min(turn.planAt ?? Infinity, ...turn.textTimes.values())
-  turn.textTimes.clear()
-  return Number.isFinite(first) ? first - sentAt : undefined
+  const {
+    queueMs,
+    executionMs,
+    totalMs,
+    firstActivityMs,
+    firstTextMs,
+  } = timing
+  if (![queueMs, executionMs, totalMs].every(ms => Number.isSafeInteger(ms) && ms >= 0))
+    return
+  if (queueMs + executionMs !== totalMs)
+    return
+  if ([firstActivityMs, firstTextMs].some(ms => ms != null && (!Number.isSafeInteger(ms) || ms < 0 || ms > executionMs)))
+    return
+  return timing
 }
 
 export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
@@ -466,7 +437,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
   let pendingReset = false
   let pendingResetIfIdentified = false
   // Only correlate turns submitted on this client. Never persist or send these IDs.
-  const turns = new Map<string, ObservedTurn>()
+  const turns = new Map<string, { chatId: string, finished: boolean }>()
   let lastScreen: AnalyticsScreen | '' = ''
   let currentContext: AnalyticsContext = { installationRole: 'none', transportRoute: 'none' }
   const pending: PendingOperation[] = []
@@ -711,27 +682,40 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
       return
     if (turns.size >= 128)
       turns.delete(turns.keys().next().value!)
-    turns.set(messageId, { chatId, finished: false, textTimes: new Map() })
+    turns.set(messageId, { chatId, finished: false })
   }
 
-  function observeTurn(run: ConversationExecution, cards: readonly TimelineEntry[], events: readonly ChatEvent[] = []) {
+  function observeTurn(run: ConversationExecution) {
     const messageId = run.chatExecution?.messageId
-    if (!messageId)
+    if (!messageId || !['succeeded', 'failed', 'cancelled', 'interrupted'].includes(run.status))
       return
     const turn = turns.get(messageId)
     if (!turn || turn.finished || turn.chatId !== run.chatId)
       return
-    // Retain finished IDs in case the same send is acknowledged twice.
-    turn.finished = ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(run.status)
-    const latency = observeReply(turn, messageId, cards, events)
-    if (!turn.finished)
-      return
+    turn.finished = true
 
     const provider = run.provider ?? run.snapshot?.agent?.provider
     const codingAgent = provider && ['claude', 'codex', 'opencode', 'antigravity'].includes(provider) ? provider : 'unknown'
-    if (latency !== undefined)
-      track('conversation_first_response_received', { coding_agent: codingAgent, latency_ms: latency })
-    track('conversation_run_finished', { coding_agent: codingAgent, status: run.status, responded: latency !== undefined })
+    const timing = validatedTiming(run.turnTiming)
+    if (timing?.firstTextMs != null) {
+      track('conversation_first_response_received', {
+        coding_agent: codingAgent,
+        timing_source: 'server',
+        latency_ms: timing.queueMs + timing.firstTextMs,
+      })
+    }
+
+    track('conversation_run_finished', {
+      coding_agent: codingAgent,
+      status: run.status,
+      timing_source: timing ? 'server' : 'unavailable',
+      responded: timing ? timing.firstTextMs != null : undefined,
+      queue_ms: timing?.queueMs,
+      first_activity_ms: timing?.firstActivityMs,
+      first_text_ms: timing?.firstTextMs,
+      execution_ms: timing?.executionMs,
+      total_ms: timing?.totalMs,
+    })
   }
 
   function trackScreen(screen: AnalyticsScreen, properties?: AnalyticsProperties) {

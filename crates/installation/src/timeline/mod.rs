@@ -230,6 +230,32 @@ fn state(db: &Db<'_>, run: &str) -> Result<State> {
         .unwrap_or_default())
 }
 
+/// Use only the clock for the execution being returned. Older checkpoints,
+/// pre-dispatch failures and internal wakeups may have no matching message.
+pub(crate) fn turn_timing(db: &Db<'_>, run: &Value) -> Result<Option<cairn_contracts::TurnTiming>> {
+    let (Some(chat), Some(message), Some(finished)) = (
+        run["chatId"].as_str(),
+        run["chatExecution"]["messageId"].as_str(),
+        run["finishedAt"].as_i64(),
+    ) else {
+        return Ok(None);
+    };
+    if crate::chats::is_compaction(run)
+        || !run["waitInputId"].is_null()
+        || !cairn_contracts::RunStatus::of(run).is_some_and(|status| !status.is_active())
+    {
+        return Ok(None);
+    }
+    let Some(clock) = state(db, chat)?.timing else {
+        return Ok(None);
+    };
+    let sent =
+        db.0.prepare_cached("SELECT created_at FROM chat_messages WHERE chat_id=? AND id=?")?
+            .query_row(params![chat, message], |row| row.get::<_, i64>(0))
+            .optional()?;
+    Ok(sent.and_then(|sent| clock.finish(message, sent, finished)))
+}
+
 pub(crate) fn save_state(db: &Db<'_>, run: &str, state: &State) -> Result<()> {
     db.0.prepare_cached(
         "INSERT INTO timeline_state(chat_id,state) VALUES(?,?)

@@ -1872,24 +1872,33 @@ Web uses the bundled `posthog-js/no-external` SDK (no external scripts, no autoc
 session replay, `localStorage` persistence); Android batches events directly over OkHttp
 using PostHog's `/batch/` wire protocol.
 
-Both clients correlate acknowledged composer sends with the matching execution in
-a synchronized conversation. `conversation_first_response_received` records
-`latency_ms` from the server's user message send time to the first nonempty,
-non-echo text revision observed or completed top-level plan for the same request,
-whichever comes first. This includes queueing. Empty streaming starts do not
-count. When updates coalesce or only the final revision survives a reconnect,
-its server timestamp gives an upper bound on the time to first text. `conversation_run_finished`
-records the first terminal status observed for that message (`succeeded`, `failed`,
-`cancelled` or `interrupted`) and whether a reply was observed. Both include
-`coding_agent`. Divide successes by observed terminal events for the share that
-succeeded. This measures client-observed turns. Background tasks, steering that
-does not start a turn, and completions missed while away may be absent.
-Both events are emitted at the first observed terminal state so later corrections
-to failure echoes are reflected in the latency. Correlation keeps up to 128
-pending or completed message IDs in memory to deduplicate retries. Each pending
-turn keeps the request timing and up to 128 reply timestamps across reconnects.
-The tracker clears on
-sign-out, account change or analytics opt-out. Reopening history alone sends nothing.
+Both clients correlate acknowledged composer sends with the matching synchronized
+execution. The installation records per-turn times in its timeline checkpoint,
+including when neither app is open. The first dispatch starts the execution clock.
+Retries of the same input keep that start. A top-level item marks first activity.
+The first nonblank agent text or completed top-level plan for the input marks
+first text. Child replies and failure echoes are excluded.
+
+The apps emit `conversation_run_finished` on the first observed terminal state
+(`succeeded`, `failed`, `cancelled` or `interrupted`). Filter on
+`timing_source=server` and group by `coding_agent`. All values are milliseconds.
+
+| Property | Server interval |
+| --- | --- |
+| `queue_ms` | Acceptance to worker dispatch, including time held in the queue |
+| `first_activity_ms` | Dispatch to first activity, when observed |
+| `first_text_ms` | Dispatch to first text, when observed |
+| `execution_ms` | Dispatch to completion, including preparation and retries |
+| `total_ms` | Acceptance to completion |
+
+With a measured reply, `conversation_first_response_received.latency_ms` is
+`queue_ms + first_text_ms`. A terminal state without server timing (including an
+older installation) has `timing_source=unavailable` and omits durations and
+`responded`. Neither app estimates from a replayed card. The server calculation
+survives restarts, while analytics delivery requires the sending client to
+observe completion. Its in-memory tracker keeps up to 128 message IDs to
+deduplicate retries and clears on opt-out, account change or sign-out. Missed
+completions and steering without a separate execution may be absent.
 
 On route changes both apps report the previous route, connection loss and
 installation availability. Web also reports document visibility. Web bounds
