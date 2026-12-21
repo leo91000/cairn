@@ -161,6 +161,35 @@ export type ActivityEntry
   }
   /** The coding agent compacted its context; the history above stays as it was. */
   | CompactionEntry
+  | { kind: 'expiration', id: string, time: number | null }
+
+/**
+ * A fork can expire before its first run, leaving only the chat timestamp.
+ * Keep that boundary after resumption, once its part of the history is loaded.
+ */
+export function withChatExpiration(entries: ActivityEntry[], expired: boolean, at: number | null, more: boolean): ActivityEntry[] {
+  if (!expired && at == null)
+    return entries
+  if (entries.some(entry => entry.kind === 'expiration' && (at == null || entry.time === at)))
+    return entries
+
+  const divider: ActivityEntry = { kind: 'expiration', id: `expiration:${at}`, time: at }
+  if (expired || at == null)
+    return [...entries, divider]
+
+  let inWindow = !more
+  for (const [index, entry] of entries.entries()) {
+    const time = entry.kind === 'notice' ? entry.artifact.time : entry.kind === 'message' ? entry.time : null
+    if (time == null)
+      continue
+    if (time > at)
+      return inWindow ? entries.toSpliced(index, 0, divider) : entries
+    inWindow = true
+  }
+
+  // Pending sends follow this history until the agent acknowledges them.
+  return inWindow ? [...entries, divider] : entries
+}
 
 /** A durable wait the agent scheduled with `sleep` or `wait_for`, then how it ended. */
 export interface ActivityWait {
@@ -597,6 +626,8 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
 
   // By run and item: a compaction's start and end update one divider.
   const compactions = new Map<string, CompactionEntry>()
+  // A live interruption and the subsequent cleanup report the same expiration.
+  const expirations = new Set<number>()
   for (const [eventIndex, stored] of events.entries()) {
     const event = stored
     placeCards(event.id)
@@ -613,6 +644,16 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
         if (compaction.state === 'running' && key.startsWith(`${event.chatId}:`))
           compaction.state = end
       }
+    }
+
+    const expiredAt = event.payload?.environmentExpiredAt
+    if (chat && event.type === 'status' && typeof expiredAt === 'number') {
+      if (!expirations.has(expiredAt)) {
+        expirations.add(expiredAt)
+        entries.push({ kind: 'expiration', id: `expiration:${expiredAt}`, time: expiredAt })
+      }
+
+      continue
     }
 
     // Context usage is a measurement the conversation header shows, not an activity.
