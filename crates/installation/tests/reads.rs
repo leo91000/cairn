@@ -1075,7 +1075,7 @@ async fn disk_wait_is_shared_by_chat_readers_and_yields_to_an_unavailable_node()
     let chat = app.finished_chat().await;
     let id = text(&chat, "id");
     let path = format!("/api/chats/{id}");
-    let reason = "Waiting for capacity. No authorized node has a free execution slot and enough shared headroom. Titan needs 2.15 GB more disk space (staging reserve).";
+    let reason = "Waiting for capacity. No authorized node has a free execution slot and enough shared headroom.\nTitan needs 2.15 GB more disk space (staging reserve). The existing environment is preserved.";
 
     app.service
         .store

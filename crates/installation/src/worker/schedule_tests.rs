@@ -343,11 +343,17 @@ fn disk_wait_keeps_the_refusing_node_while_other_candidates_are_busy() {
                 nodes.join(";\n")
             );
             let reason = capacity_reason(Some(&previous), &detail);
-            assert_eq!(reason, previous);
-            assert_eq!(
-                super::super::disk_wait(&reason).is_some(),
-                cause == NATIVE_DISK_RETIRING_MESSAGE
-            );
+            let wait = super::super::disk_wait(&reason);
+            if cause == NATIVE_DISK_RETIRING_MESSAGE {
+                let wait = wait.unwrap();
+                assert_eq!(wait.node_name.as_deref(), Some("Titan"));
+                assert!(wait.checking);
+                assert!(wait.shortfall_gb.is_none());
+                assert!(reason.contains(busy));
+            } else {
+                assert_eq!(reason, previous);
+                assert!(wait.is_none());
+            }
         }
         let measured = format!(
             "{prefix}\n{pending};\nVega needs 1.50 GB more disk space (pool quota). The existing environment is preserved."
