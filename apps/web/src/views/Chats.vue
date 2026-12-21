@@ -2619,7 +2619,8 @@ function key(event: KeyboardEvent) {
   position: absolute;
   inset: 0 0 auto;
   height: calc(var(--chat-head) + env(safe-area-inset-top));
-  z-index: 14;
+  /* Above the history, below the composer and its popovers. */
+  z-index: 9;
   pointer-events: none;
 }
 .reading-chat::before {
