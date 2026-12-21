@@ -1019,6 +1019,14 @@ watch(live.snapshot, (value) => {
   if (value?.chats)
     publishChats(value.chats, { saved: live.restored.value, planTurnsEnabled: value.planTurnsEnabled })
 }, { immediate: true })
+
+function observeTurn() {
+  const run = detail.value?.execution
+  if (run && live.synced.value && !catchingUp.value && run.chatId === selectedChatId.value)
+    analytics.observeTurn(run, timeline.value, events.value)
+}
+
+watch([detail, timeline, events, live.synced, catchingUp, selectedChatId], observeTurn)
 // The open conversation's finished turns are read while the page is visible.
 useReadWhileOpen(() => {
   const chat = detail.value
@@ -1218,7 +1226,8 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       await editChatMessage(api, { chatId: chat.id, messageId: editingMessage, message: submission.message })
     }
     else {
-      await sendChatMessage(api, { chatId: chat.id, message: submission.message })
+      const message = submission.message
+      await sendChatMessage(api, { chatId: chat.id, message })
       analytics.track('conversation_message_sent', {
         coding_agent: selectedProvider,
         mode: direct && mode !== 'steer' ? 'send' : mode,
@@ -1226,6 +1235,9 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
         attachment_count: selectedAttachments.length,
         plan_approval: Boolean(planApproval),
       })
+      analytics.turnSent(chat.id, message.id)
+      // The stream can beat the POST acknowledgement.
+      observeTurn()
     }
 
     acceptDraftSend()

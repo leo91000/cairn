@@ -9,11 +9,11 @@ function bootstrap(stored: string | null = null, dark = false, blocked = false) 
   const listeners: Record<string, (event?: any) => void> = {}
   const media = { matches: dark, addEventListener: (_: string, callback: () => void) => listeners.system = callback }
   let value = stored
-  let color = ''
+  const attributes: Record<string, string> = {}
   const window: any = { matchMedia: () => media, addEventListener: (name: string, callback: () => void) => listeners[name] = callback }
   runInNewContext(script, {
     window,
-    document: { documentElement: root, querySelector: () => ({ setAttribute: (_: string, value: string) => color = value }) },
+    document: { documentElement: root, querySelector: () => ({ setAttribute: (name: string, value: string) => attributes[name] = value }) },
     localStorage: {
       getItem: () => {
         if (blocked)
@@ -33,7 +33,8 @@ function bootstrap(stored: string | null = null, dark = false, blocked = false) 
     listeners,
     controller: window.cairnTheme,
     stored: () => value,
-    color: () => color,
+    color: () => attributes.content,
+    favicon: () => attributes.href,
   }
 }
 
@@ -43,6 +44,7 @@ describe('theme bootstrap', () => {
     expect(page.root.dataset).toEqual({ theme: 'dark', themePreference: 'system' })
     expect(page.root.style.colorScheme).toBe('dark')
     expect(page.color()).toBe('#0f0f14')
+    expect(page.favicon()).toBe('/brand/cairn-app-dark.svg')
     expect(bootstrap('light', true).root.dataset.theme).toBe('light')
     expect(bootstrap('invalid', true).root.dataset.themePreference).toBe('system')
   })
@@ -53,9 +55,11 @@ describe('theme bootstrap', () => {
     expect(page.root.dataset.theme).toBe('dark')
     page.controller.setPreference('light')
     expect(page.stored()).toBe('light')
+    expect(page.favicon()).toBe('/favicon.svg')
     page.listeners.system()
     expect(page.root.dataset.theme).toBe('light')
     page.controller.setPreference('system')
+    expect(page.favicon()).toBe('/brand/cairn-app-dark.svg')
     expect(page.root.dataset.theme).toBe('dark')
   })
   it('synchronizes other tabs and reset-to-system without changing unrelated storage', () => {

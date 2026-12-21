@@ -18,6 +18,12 @@ indique uniquement l’assistant et le contexte d’ouverture.
 
 Les deux applications affichent les trois pierres sculptées de Cairn. Android
 utilise une icône adaptative et conserve le texte natif à côté du symbole.
+Dans l’en-tête, le fond du logo suit le thème de Cairn, même si le système
+utilise l’autre thème. Il passe du papier au bleu nuit avec un halo discret.
+Sur Android, le démarrage et l’icône adaptative suivent le thème du téléphone.
+Sur le web, l’icône de l’onglet suit le thème de Cairn. Les icônes installées
+de la PWA restent sur fond papier.
+
 Le web utilise le lettrage vectoriel. Les petites icônes de notification et
 le lanceur Android en mode monochrome reprennent la silhouette des trois pierres.
 
@@ -1829,3 +1835,29 @@ events. This preference is UI-only and excluded from public MCP and `cairn_insta
 Web uses the bundled `posthog-js/no-external` SDK (no external scripts, no autocapture, no
 session replay, `localStorage` persistence); Android batches events directly over OkHttp
 using PostHog's `/batch/` wire protocol.
+
+Both clients correlate acknowledged composer sends with the matching execution in
+a synchronized conversation. `conversation_first_response_received` records
+`latency_ms` from the server's user message send time to the first nonempty,
+non-echo text revision observed or completed top-level plan for the same request,
+whichever comes first. This includes queueing. Empty streaming starts do not
+count. When updates coalesce or only the final revision survives a reconnect,
+its server timestamp gives an upper bound on the time to first text. `conversation_run_finished`
+records the first terminal status observed for that message (`succeeded`, `failed`,
+`cancelled` or `interrupted`) and whether a reply was observed. Both include
+`coding_agent`. Divide successes by observed terminal events for the share that
+succeeded. This measures client-observed turns. Background tasks, steering that
+does not start a turn, and completions missed while away may be absent.
+Both events are emitted at the first observed terminal state so later corrections
+to failure echoes are reflected in the latency. Correlation keeps up to 128
+pending or completed message IDs in memory to deduplicate retries. Each pending
+turn keeps the request timing and up to 128 reply timestamps across reconnects.
+The tracker clears on
+sign-out, account change or analytics opt-out. Reopening history alone sends nothing.
+
+On route changes both apps report the previous route, connection loss and
+installation availability. Web also reports document visibility. Web bounds
+recovery and availability probes at ten seconds and tolerates one failed Beacon
+poll. An explicit offline reply takes effect immediately. Android retains its
+native OkHttp deadlines. JVM tests use explicit fixtures even for APKs configured
+with a distribution Beacon origin.

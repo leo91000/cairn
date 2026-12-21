@@ -41,7 +41,10 @@ async function navigationSetup() {
     csrf: 'fixture',
     installations: [installation],
   }
+  let failAvailability = false
   const fetch = vi.fn(async (path: string) => {
+    if (path === '/api/installations' && failAvailability)
+      throw new Error('transient')
     if (path === '/api/account/session')
       return Response.json(account)
     if (path === '/api/installations')
@@ -128,6 +131,7 @@ async function navigationSetup() {
     fetch,
     authorizations,
     availability,
+    failPolls(value: boolean) { failAvailability = value },
     handoff,
     transfer,
     destination,
@@ -261,5 +265,58 @@ it('marks keyboard settings destinations leaving central Account without marking
     vi.doUnmock('../src/api')
     vi.unstubAllGlobals()
     vi.resetModules()
+  }
+})
+
+it('does not drop an online installation on one failed Beacon status check', async () => {
+  const fixture = await navigationSetup()
+  try {
+    fixture.transfer.reject(new Error('Stay here'))
+    await vi.waitFor(() => expect(fixture.availability()).toHaveLength(1))
+    expect(fixture.state.installationOnline).toBe(true)
+    fixture.failPolls(true)
+    await fixture.page.refreshAvailability()
+    expect(fixture.state.installationOnline).toBe(true)
+    Object.assign(document, { hidden: true })
+    fixture.page.session.value = { ...fixture.page.session.value }
+    await vi.waitFor(() => expect(fixture.state.redirecting).toBe(false))
+    Object.assign(document, { hidden: false })
+    await fixture.page.refreshAvailability()
+    expect(fixture.state.installationOnline).toBe(true)
+    await fixture.page.refreshAvailability()
+    expect(fixture.state.installationOnline).toBe(false)
+    fixture.failPolls(false)
+    await fixture.page.refreshAvailability()
+    expect(fixture.state.installationOnline).toBe(true)
+    fixture.fetch.mockResolvedValueOnce(Response.json([{ id: 'install', online: false }]))
+    await fixture.page.refreshAvailability()
+    expect(fixture.state.installationOnline).toBe(false)
+  }
+  finally {
+    fixture.scope.stop()
+  }
+})
+
+it('reschedules availability when an unresponsive Beacon poll times out', async () => {
+  vi.useFakeTimers()
+  const fixture = await navigationSetup()
+  try {
+    fixture.transfer.reject(new Error('Stay here'))
+    await vi.waitFor(() => expect(fixture.availability()).toHaveLength(1))
+    let signal: AbortSignal | undefined
+    fixture.fetch.mockImplementationOnce((...args: any[]) => new Promise((_resolve, reject) => {
+      signal = args[1].signal
+      signal!.addEventListener('abort', () => reject(signal!.reason))
+    }))
+    const pending = fixture.page.refreshAvailability()
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(signal?.aborted).toBe(true)
+    await pending
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(fixture.availability()).toHaveLength(3)
+  }
+  finally {
+    fixture.scope.stop()
+    vi.useRealTimers()
   }
 })

@@ -157,6 +157,11 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     for (const [name, url, ready] of screens) {
       await navigate(url)
       await expect(page.locator(ready).first()).toBeVisible()
+      if (name === 'overview') {
+        const icon = colorScheme === 'dark' ? /cairn-app-dark\.svg/ : /cairn-app\.svg/
+        await expect(page.locator('.installation-header:visible .cairn-app-tile')).toHaveCSS('background-image', icon)
+      }
+
       await screenshot(`${viewport.width}-${name}`)
       if (name === 'skills') {
         const geometry = await page.locator('.search-field').evaluate((field) => {
