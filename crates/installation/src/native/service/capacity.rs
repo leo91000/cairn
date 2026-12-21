@@ -1382,10 +1382,15 @@ impl Controller {
                         .parse::<i32>()
                         .map(|code| json!({ "StatusCode": code }))
                         .or_else(|_| serde_json::from_str::<Value>(&code));
-                    if let Some(result) = result
-                        .map(|value| controller.recovery.wait_result(&id, value))
-                        .transpose()
-                    {
+                    let observed = match result {
+                        Ok(value) => controller
+                            .recovery
+                            .wait_result(&controller.state, &id, value)
+                            .await
+                            .map(Ok),
+                        Err(error) => Some(Err(error)),
+                    };
+                    if let Some(result) = observed {
                         let result = match result {
                             Ok(value) if observe_retirement => Ok(Bytes::from(
                                 controller

@@ -2745,7 +2745,12 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
     tokio::time::advance(super::super::cleanup::WAIT).await;
     tokio::time::resume();
     let interrupted = json!({ "StatusCode": crate::runner::CONTROLLER_INTERRUPTED });
-    assert!(unfenced.wait_result(&attempt, interrupted).is_none());
+    assert!(
+        unfenced
+            .wait_result(&controller.state, &attempt, interrupted)
+            .await
+            .is_none()
+    );
     for record in [
         exit_record(0, false, None),
         exit_record(crate::runner::CONTROLLER_INTERRUPTED, false, None),
@@ -2753,7 +2758,10 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
     ] {
         let value: Value = serde_json::from_str(&record).unwrap();
         assert_eq!(
-            controller.recovery.wait_result(&attempt, value.clone()),
+            controller
+                .recovery
+                .wait_result(&controller.state, &attempt, value.clone())
+                .await,
             Some(value)
         );
     }
@@ -2767,7 +2775,32 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
     )
     .await
     .unwrap();
-    let stalled = controller.wait(&attempt, true);
+    let stopped = controller.stopped_result(&attempt).await;
+    assert!(crate::runner::native_cleanup_failure(&stopped, &attempt).is_some());
+
+    // Restart again before the worker releases quarantine. Only its owner
+    // remains in the startup inventory.
+    let mut restarted = controller.clone();
+    let run = std::fs::read_to_string(controller.file(&attempt, "run")).unwrap();
+    restarted.recovery =
+        cleanup::RecoveryTickets::new(&HashMap::from([(run, owner.clone())]), Vec::new());
+    let restarted_worker = restarted.recovery.worker(&owner);
+    restarted_worker.register(ticket.clone());
+    restarted_worker.confirm_fence();
+    let mut waiting = restarted
+        .wait(&attempt, true)
+        .into_body()
+        .into_data_stream();
+    let heartbeat = tokio::time::timeout(Duration::from_secs(3), waiting.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(heartbeat.iter().all(u8::is_ascii_whitespace));
+    tokio::time::pause();
+    tokio::time::advance(super::super::cleanup::WAIT).await;
+    tokio::time::resume();
+    let stalled = restarted.wait(&attempt, true);
     let bytes = tokio::time::timeout(
         Duration::from_secs(3),
         axum::body::to_bytes(stalled.into_body(), 4096),
@@ -2787,6 +2820,11 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
         ticket.wait(Duration::from_secs(3)).await,
         super::super::cleanup::Outcome::Complete
     ));
+
+    assert_eq!(
+        controller.stopped_result(&attempt).await,
+        crate::runner::CONTROLLER_INTERRUPTED
+    );
 
     // The manager makes a fresh request, which reads the preserved exit.
     for _ in 0..2 {
