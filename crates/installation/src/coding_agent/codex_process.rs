@@ -1722,7 +1722,7 @@ impl Chat<'_> {
                 Some((question, result)) = self.samples.next(), if !self.samples.is_empty() => {
                     self.side_settled(question, result).await?;
                 }
-                () = publication.changed(), if !self.cancel.is_cancelled() => self.steer(plan).await?,
+                () = publication.changed(&self.cancel) => self.steer(plan).await?,
                 _ = interval.tick() => self.steer(plan).await?,
             }
         }

@@ -2444,7 +2444,7 @@ async fn drive_acp(
                     }
                 }
             }
-            () = publication.changed() => turn.poll_inbox(errors).await?,
+            () = publication.changed(cancel) => turn.poll_inbox(errors).await?,
         }
     }
 }
@@ -2497,7 +2497,7 @@ async fn drive(
                 turn.publish_headless_preview(false).await?;
                 previews.reset_after(headless_preview_interval(*turn.headless_preview_bytes));
             }
-            () = publication.changed(), if !stopping => turn.poll_inbox(errors).await?,
+            () = publication.changed(cancel), if !stopping => turn.poll_inbox(errors).await?,
             _ = timer.tick(), if !stopping => {
                 turn.group.refresh();
                 turn.poll_inbox(errors).await?;

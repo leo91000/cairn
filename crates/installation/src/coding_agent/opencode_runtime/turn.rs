@@ -1893,7 +1893,7 @@ async fn execute(
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             }
-            () = publication.changed(), if !cancel.is_cancelled() => turn.poll_inbox().await?,
+            () = publication.changed(&cancel) => turn.poll_inbox().await?,
             _ = timer.tick() => {
                 turn.poll_inbox().await?;
                 if turn.settling && turn.settle_when_idle().await? {

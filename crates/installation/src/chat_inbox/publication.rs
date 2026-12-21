@@ -2,6 +2,7 @@
 //! either precedes that read or queues a hint. Every adapter keeps polling:
 //! guest tar imports, watch failures and directory replacement can miss events.
 use std::path::Path;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Publication {
     #[cfg(target_os = "linux")]
@@ -19,10 +20,15 @@ impl Publication {
         }
     }
 
-    pub(crate) async fn changed(&mut self) {
+    pub(crate) async fn changed(&mut self, cancel: &CancellationToken) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = cancel;
+
         #[cfg(target_os = "linux")]
         if let Some(watch) = &mut self.watch {
-            if watch.changed().await {
+            // A select guard runs before parking. Stop may arrive alongside
+            // the rename, so check the token after waking instead.
+            if watch.changed().await && !cancel.is_cancelled() {
                 return;
             }
             self.watch = None;
@@ -179,6 +185,7 @@ mod tests {
         let directory = root.path().join("chat-input");
         fs::create_dir(&directory).unwrap();
         let mut publication = Publication::new(&directory);
+        let cancel = CancellationToken::new();
         let target = directory.join("messages.json");
 
         for contents in [b"[1]", b"[2]"] {
@@ -186,7 +193,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                timeout(Duration::from_millis(20), publication.changed())
+                timeout(Duration::from_millis(20), publication.changed(&cancel))
                     .await
                     .is_err()
             );
@@ -195,7 +202,7 @@ mod tests {
             publish(root.path(), &target, contents.to_vec())
                 .await
                 .unwrap();
-            timeout(Duration::from_secs(2), publication.changed())
+            timeout(Duration::from_secs(2), publication.changed(&cancel))
                 .await
                 .unwrap();
             assert_eq!(
@@ -203,6 +210,29 @@ mod tests {
                 contents
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stop_while_parked_suppresses_an_already_queued_hint() {
+        let root = tempfile::tempdir().unwrap();
+        let mut publication = Publication::new(root.path());
+        assert!(publication.watch.is_some());
+        let cancel = CancellationToken::new();
+        {
+            let mut hint = std::pin::pin!(publication.changed(&cancel));
+            assert!(futures_util::poll!(&mut hint).is_pending());
+
+            publish(
+                root.path(),
+                &root.path().join("messages.json"),
+                b"[]".to_vec(),
+            )
+            .await
+            .unwrap();
+            cancel.cancel();
+            assert!(timeout(Duration::from_millis(100), hint).await.is_err());
+        }
+        assert!(publication.watch.is_none());
     }
 
     #[tokio::test]
@@ -230,8 +260,9 @@ mod tests {
                 .await
                 .unwrap()
         );
+        let cancel = CancellationToken::new();
         tokio::select! {
-            () = missing.changed() => panic!("unexpected hint"),
+            () = missing.changed(&cancel) => panic!("unexpected hint"),
             () = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
 

@@ -1725,7 +1725,7 @@ impl Turn<'_> {
                 () = tokio::time::sleep_until(flush_at.unwrap_or_else(tokio::time::Instant::now)), if flush_at.is_some() => {
                     self.flush_preview().await?;
                 }
-                () = publication.changed(), if self.finishing.is_none() && !cancel.is_cancelled() => {
+                () = publication.changed(cancel), if self.finishing.is_none() => {
                     self.poll_inbox().await?;
                 }
                 _ = timer.tick() => {
