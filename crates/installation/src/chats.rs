@@ -663,6 +663,9 @@ pub(crate) fn public_stream_detail(db: &Db<'_>, id: &str, window: bool) -> Resul
         return Ok(result);
     }
     let mut result = detail_messages(db, id, window)?;
+    if let Some(timing) = crate::timeline::turn_timing(db, &result["execution"])? {
+        result["execution"]["turnTiming"] = serde_json::to_value(timing)?;
+    }
     let private = db.private_answer_messages(id)?;
     if let Some(messages) = result["messages"].as_array_mut() {
         for message in messages {

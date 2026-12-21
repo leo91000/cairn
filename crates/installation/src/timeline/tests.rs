@@ -1197,3 +1197,148 @@ async fn plan_delivery_flag_is_hydrated_without_changing_the_stored_card_or_priv
     let reopened = Store::open(root.path()).unwrap();
     assert!(cards(&reopened, CODEX).await.iter().any(|entry| matches!(&entry.content, TimelineContent::UserMessage { plan: true, message_id, .. } if message_id.as_deref() == Some("protected-attachment"))));
 }
+
+#[tokio::test]
+async fn turn_timing_survives_replay_without_observing_the_stream() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store.transaction(|db| {
+        db.save_conversation_boundary(&json!({ "id": "chat" }))?;
+        db.put_message(&json!({
+            "chatId": "chat",
+            "id": "m",
+            "text": "private request",
+            "status": "delivered",
+            "createdAt": 1000
+        }))?;
+        let emit = |at, kind, payload: Value| db.event_at("chat", &kind, "", Some(&payload), at);
+        emit(3000, EventKind::Status, json!({ "attempt": true, "turnMessageId": "m" }))?;
+        emit(4000, EventKind::ChatUser, json!({ "messageId": "m", "createdAt": 1000 }))?;
+        emit(4500, EventKind::ItemStarted, json!({
+            "item": { "type": "agent_message", "id": "child", "parent_id": "p", "text": "child" }
+        }))?;
+        emit(6000, EventKind::ItemStarted, json!({ "item": { "type": "command_execution" } }))?;
+        let reply = |body: &str| json!({
+            "item": { "type": "agent_message", "id": "a", "text": body }
+        });
+        emit(6500, EventKind::ItemStarted, reply(""))?;
+        emit(11000, EventKind::ItemUpdated, reply("first"))?;
+        emit(1_200_000, EventKind::ItemCompleted, reply("private final text"))?;
+        Ok(())
+    }).await.unwrap();
+    drop(store);
+
+    let store = Store::open(root.path()).unwrap();
+    store
+        .read(|db| {
+            let mut run = json!({
+                "chatId": "chat",
+                "chatExecution": { "messageId": "m" },
+                "status": "succeeded",
+                "finishedAt": 1_201_000
+            });
+            assert_eq!(
+                serde_json::to_value(turn_timing(db, &run)?)?,
+                json!({
+                    "queueMs": 2000,
+                    "firstActivityMs": 3000,
+                    "firstTextMs": 8000,
+                    "executionMs": 1198000,
+                    "totalMs": 1200000
+                })
+            );
+            let state = serde_json::to_string(&state(db, "chat")?)?;
+            assert!(!state.contains("private"));
+            run["status"] = "running".into();
+            assert!(turn_timing(db, &run)?.is_none());
+            run["status"] = "failed".into();
+            run["chatExecution"]["messageId"] = "other".into();
+            assert!(turn_timing(db, &run)?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn turn_timing_excludes_echoes_and_matches_plans_across_retries() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store.transaction(|db| {
+        db.save_conversation_boundary(&json!({ "id": "chat" }))?;
+        let emit = |at, kind, payload: Value| db.event_at("chat", &kind, "", Some(&payload), at);
+        let marker = |id| json!({ "attempt": true, "turnMessageId": id });
+        let sample = || Ok::<_,crate::error::Error>(state(db, "chat")?.timing.unwrap().finish("m", 100, 1000));
+        assert!(state(db, "chat")?.timing.is_none());
+        emit(200, EventKind::Status, marker("m"))?;
+        emit(250, EventKind::ItemCompleted, json!({
+            "item": { "type": "agent_message", "id": "a", "text": "API Error: 500" }
+        }))?;
+        emit(260, EventKind::TurnFailed, json!({ "error": { "message": "API Error: 500" } }))?;
+        assert_eq!(sample()?.unwrap().first_text_ms, None);
+        emit(300, EventKind::Status, marker("m"))?;
+        emit(320, EventKind::ChatUser, json!({ "messageId": "steer", "turnMessageId": "m" }))?;
+        let plan = |id, parent| json!({
+            "item": { "type": "proposed_plan", "request_id": id, "parent_id": parent, "text": "draft" }
+        });
+        emit(330, EventKind::ItemCompleted, plan("other", ""))?;
+        emit(340, EventKind::ItemCompleted, plan("m", "child"))?;
+        emit(350, EventKind::ItemUpdated, plan("m", ""))?;
+        assert_eq!(sample()?.unwrap().first_text_ms, None);
+        emit(400, EventKind::ItemCompleted, plan("m", ""))?;
+        assert_eq!(sample()?.unwrap().first_text_ms, Some(200));
+        emit(420, EventKind::ItemCompleted, json!({
+            "item": { "type": "agent_message", "id": "a", "text": "later" }
+        }))?;
+        let timing = sample()?.unwrap();
+        assert_eq!(timing.queue_ms, 100);
+        assert_eq!(timing.first_activity_ms, Some(50));
+        assert_eq!(timing.first_text_ms, Some(200));
+        emit(500, EventKind::Status, marker("next"))?;
+        assert!(sample()?.is_none());
+        assert!(state(db, "chat")?.timing.unwrap().finish("next", 600, 1000).is_none());
+        Ok(())
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn turn_timing_ignores_a_recovered_summary_after_restart() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            db.save_conversation_boundary(&json!({ "id": "chat" }))?;
+            let run = serde_json::from_value(json!({
+                "chatId": "chat",
+                "status": "succeeded",
+                "summary": "Recovered text",
+                "finishedAt": 5000
+            }))?;
+            db.admit_run(&run, None, &json!({}))?;
+            db.event_at(
+                "chat",
+                &EventKind::Status,
+                "Preparing workspace",
+                Some(&json!({ "attempt": true, "turnMessageId": "message" })),
+                1000,
+            )?;
+            let before = state(db, "chat")?.timing.unwrap();
+            db.restore_chat_summaries(None)?;
+            assert!(
+                window(db, "chat", 0)?
+                    .iter()
+                    .any(|entry| matches!(entry.content, TimelineContent::AgentMessage { .. }))
+            );
+            let after = state(db, "chat")?.timing.unwrap();
+            assert_eq!(before, after);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

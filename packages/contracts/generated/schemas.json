@@ -3318,6 +3318,16 @@
           ],
           "default": null
         },
+        "turnTiming": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TurnTiming"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "usage": {
           "additionalProperties": true,
           "default": null,
@@ -11383,6 +11393,48 @@
       ],
       "type": "object"
     },
+    "TurnTiming": {
+      "description": "Server observations for one completed execution of a composer message.\nQueue and total start at acceptance. Activity, text and execution start at dispatch.",
+      "properties": {
+        "executionMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "firstActivityMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "firstTextMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "queueMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "totalMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "queueMs",
+        "executionMs",
+        "totalMs"
+      ],
+      "type": "object"
+    },
     "UpdateMcpInput": {
       "additionalProperties": false,
       "properties": {
@@ -12505,6 +12557,7 @@
     "TimeCondition": "deserialize",
     "TimelineChange": "serialize",
     "TimelineEntry": "serialize",
+    "TurnTiming": "serialize",
     "UpdateMcpInput": "deserialize",
     "UpdateNodeInput": "deserialize",
     "UpdateNodeStorageInput": "deserialize",
@@ -13975,6 +14028,16 @@
             }
           ],
           "default": null
+        },
+        "turnTiming": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TurnTiming"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "usage": {
           "additionalProperties": true,
@@ -21869,6 +21932,48 @@
       "required": [
         "inputTokens",
         "outputTokens"
+      ],
+      "type": "object"
+    },
+    "TurnTiming": {
+      "description": "Server observations for one completed execution of a composer message.\nQueue and total start at acceptance. Activity, text and execution start at dispatch.",
+      "properties": {
+        "executionMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "firstActivityMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "firstTextMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "queueMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "totalMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "queueMs",
+        "executionMs",
+        "totalMs"
       ],
       "type": "object"
     },

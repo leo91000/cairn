@@ -439,6 +439,7 @@ fn main() {
         Serialize,
         ChatTimelineOutput,
         ConversationExecution,
+        TurnTiming,
         DiskWait,
         ExecutionState,
         Retry,
@@ -971,6 +972,7 @@ fn main() {
         if matches!(
             name.as_str(),
             "ConversationExecution"
+                | "TurnTiming"
                 | "DiskWait"
                 | "ExecutionState"
                 | "ConversationSnapshot"

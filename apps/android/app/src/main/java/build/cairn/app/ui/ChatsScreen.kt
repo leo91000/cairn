@@ -167,9 +167,8 @@ internal fun ChatPage(
     // If the stream wins the race against the POST, recheck after acknowledgement.
     var acceptedMessage by remember(id) { mutableStateOf("") }
     val synced = live.synced && !live.catchingUp
-    LaunchedEffect(synced, chat?.execution, live.entries, live.events, acceptedMessage) {
-        if (synced)
-            chat?.execution?.let { Analytics.client.observeTurn(it, live.entries, live.events) }
+    LaunchedEffect(synced, chat?.execution, acceptedMessage) {
+        if (synced) chat?.execution?.let { Analytics.client.observeTurn(it) }
     }
     val savedResumeExecution = chat?.execution
     val savedResumeAgent = savedResumeExecution?.snapshot?.agent
