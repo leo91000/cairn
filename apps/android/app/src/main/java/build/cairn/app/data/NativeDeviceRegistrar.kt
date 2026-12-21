@@ -34,7 +34,7 @@ internal val nativeRegistrationRevisionKey =
 class NativeDeviceRegistrar(
     private val context: Context,
     private val vault: SessionVault = KeystoreSessionVault(context),
-    private val beaconOrigin: String = BuildConfig.BEACON_SERVICE_ORIGIN,
+    private val beaconOrigin: String = defaultBeaconOrigin,
     private val tokens: PushTokens = FirebasePushTokens(),
 ) {
     suspend fun enable() {

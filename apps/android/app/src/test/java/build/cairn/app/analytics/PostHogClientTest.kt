@@ -1,10 +1,18 @@
 package build.cairn.app.analytics
 
+import build.cairn.contracts.ChatEvent
+import build.cairn.contracts.ChatExecution
+import build.cairn.contracts.ConversationExecution
+import build.cairn.contracts.TimelineContent
+import build.cairn.contracts.TimelineEntry
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -15,6 +23,227 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PostHogClientTest {
+    @Test
+    fun correlatesLocalTurnsOnceWithoutSendingMessageOrChatData() {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200))
+        server.start()
+        val http = OkHttpClient()
+        val client = PostHogClient(deviceProperties = { emptyMap() })
+        try {
+            client.configure(server.url("/"), PostHogOptions(apiKey = "fixture"), http)
+            val run =
+                ConversationExecution(
+                    chatId = "private-chat",
+                    chatExecution = ChatExecution(messageId = "private-message"),
+                    provider = "claude",
+                    status = "running",
+                )
+            fun card(position: Long, content: TimelineContent) =
+                TimelineEntry(
+                    attempt = 0,
+                    chatId = run.chatId,
+                    content = content,
+                    createdAt = 1000 + position * 500,
+                    updatedAt = 3000,
+                    id = "private-card",
+                    position = position,
+                    revision = position,
+                    source = position,
+                    turn = 1,
+                )
+            val cards =
+                listOf(
+                    card(
+                        1,
+                        TimelineContent.A(
+                            emptyList(),
+                            messageId = "private-message",
+                            sentAt = 1000,
+                            text = "private request",
+                        ),
+                    ),
+                    card(
+                        2,
+                        TimelineContent.B(
+                            itemId = "private-item",
+                            state = "running",
+                            text = "private response",
+                        ),
+                    ),
+                )
+            client.observeTurn(run, cards)
+            client.turnSent(run.chatId, "private-message")
+            client.observeTurn(run.copy(chatId = "other"), cards)
+            val response = cards[1].content as TimelineContent.B
+            val blank = cards[1].copy(updatedAt = 2000, content = response.copy(text = ""))
+            client.observeTurn(run, listOf(cards[0], blank))
+            val first = cards[1].copy(updatedAt = 2500, content = response.copy(text = "p"))
+            client.observeTurn(run, listOf(cards[0], first))
+            repeat(2) { client.observeTurn(run, cards) }
+            repeat(2) { client.observeTurn(run.copy(status = "succeeded"), cards) }
+            client.turnSent(run.chatId, "private-message")
+            client.observeTurn(run.copy(status = "succeeded"), cards)
+
+            val another = run.copy(chatExecution = ChatExecution(messageId = "another"))
+            val request =
+                card(
+                    1,
+                    TimelineContent.A(
+                        emptyList(),
+                        messageId = "another",
+                        sentAt = 1000,
+                        text = "private request",
+                    ),
+                )
+            val error =
+                TimelineContent.B(itemId = "error", state = "done", text = "private failure")
+            client.turnSent(run.chatId, "another")
+            client.observeTurn(another, listOf(request, card(2, error)))
+            client.observeTurn(
+                another.copy(status = "failed"),
+                listOf(request, card(2, error.copy(echo = true))),
+            )
+
+            val plan =
+                run.copy(status = "succeeded", chatExecution = ChatExecution(messageId = "plan"))
+            val planRequest =
+                card(
+                    1,
+                    TimelineContent.A(
+                        emptyList(),
+                        messageId = "plan",
+                        sentAt = 1000,
+                        text = "private request",
+                    ),
+                )
+            fun proposal(id: Long, requestId: String, child: Boolean = false) =
+                ChatEvent(
+                    chatId = run.chatId,
+                    id = id,
+                    type = "item.completed",
+                    createdAt = 1500 + id * 100,
+                    text = "",
+                    payload =
+                        buildJsonObject {
+                            putJsonObject("item") {
+                                put("type", "proposed_plan")
+                                put("request_id", requestId)
+                                put("text", "private plan")
+                                if (child) put("parent_id", "private-child")
+                            }
+                        },
+                )
+            val proposals =
+                listOf(
+                    proposal(1, "plan"),
+                    proposal(2, "plan", true),
+                    proposal(3, "other"),
+                    proposal(4, "plan"),
+                )
+            client.turnSent(run.chatId, "plan")
+            client.observeTurn(plan, listOf(planRequest), proposals)
+
+            for (recent in listOf(false, true)) {
+                val id = "retry-$recent"
+                val retry = run.copy(chatExecution = ChatExecution(messageId = id))
+                val original =
+                    card(
+                        1,
+                        TimelineContent.A(
+                            emptyList(),
+                            messageId = id,
+                            sentAt = 1000,
+                            text = "private request",
+                        ),
+                    )
+                client.turnSent(run.chatId, id)
+                client.observeTurn(retry, listOf(original, card(2, error)))
+                val prefix = listOf(original, card(2, error.copy(echo = true)))
+                client.observeTurn(retry.copy(status = "queued"), prefix)
+                val reply = card(3, response).copy(updatedAt = 5000)
+                client.observeTurn(retry, prefix + reply)
+                val history = if (recent) emptyList() else prefix
+                client.observeTurn(
+                    retry.copy(status = "succeeded"),
+                    history + reply.copy(updatedAt = 30000),
+                )
+            }
+            client.flushNow()
+
+            val payload = server.takeRequest().body.readUtf8()
+            assertFalse(payload.contains("private"))
+            val batch = Json.parseToJsonElement(payload).jsonObject["batch"]!!.jsonArray
+            assertEquals(9, batch.size)
+            for (index in listOf(5, 7)) {
+                assertEquals(
+                    "4000",
+                    batch[index]
+                        .jsonObject["properties"]!!
+                        .jsonObject["latency_ms"]!!
+                        .jsonPrimitive
+                        .content,
+                )
+            }
+            assertEquals(
+                "conversation_first_response_received",
+                batch[0].jsonObject["event"]!!.jsonPrimitive.content,
+            )
+            assertEquals(
+                "1500",
+                batch[0]
+                    .jsonObject["properties"]!!
+                    .jsonObject["latency_ms"]!!
+                    .jsonPrimitive
+                    .content,
+            )
+            assertEquals(
+                "conversation_run_finished",
+                batch[1].jsonObject["event"]!!.jsonPrimitive.content,
+            )
+            assertEquals(
+                "succeeded",
+                batch[1].jsonObject["properties"]!!.jsonObject["status"]!!.jsonPrimitive.content,
+            )
+            assertEquals(
+                "failed",
+                batch[2].jsonObject["properties"]!!.jsonObject["status"]!!.jsonPrimitive.content,
+            )
+
+            assertFalse(
+                batch[2].jsonObject["properties"]!!.jsonObject["responded"]!!.jsonPrimitive.boolean
+            )
+            assertEquals(
+                "900",
+                batch[3]
+                    .jsonObject["properties"]!!
+                    .jsonObject["latency_ms"]!!
+                    .jsonPrimitive
+                    .content,
+            )
+            assertTrue(
+                batch[4].jsonObject["properties"]!!.jsonObject["responded"]!!.jsonPrimitive.boolean
+            )
+            client.turnSent(run.chatId, "pending")
+            client.setEnabled(false, recordChange = false)
+            client.setEnabled(true, recordChange = false)
+            client.observeTurn(
+                run.copy(
+                    status = "cancelled",
+                    chatExecution = ChatExecution(messageId = "pending"),
+                ),
+                emptyList(),
+            )
+            client.flushNow()
+            assertEquals(1, server.requestCount)
+        } finally {
+            client.close()
+            http.dispatcher.executorService.shutdown()
+            http.connectionPool.evictAll()
+            server.shutdown()
+        }
+    }
+
     @Test
     fun normalizesRoutesWithoutLeakingIdsOrQueries() {
         assertEquals("fil", normalizeAndroidScreen("fil"))

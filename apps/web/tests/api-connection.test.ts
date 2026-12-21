@@ -689,3 +689,22 @@ it('checks reachable lists even when the browser still reports offline', async (
   expect(request.mock.calls.filter(([url]) => url.endsWith('/agents'))).toHaveLength(3)
   expect(client.listStatus.agents.phase).toBe('ready')
 })
+
+it('abandons a stalled recovery probe and retries a shared read before a 75 second network timeout', async () => {
+  let probe: AbortSignal | undefined
+  request.mockRejectedValueOnce(new TypeError('offline'))
+  request.mockImplementationOnce((_url: string, options: RequestInit) => new Promise((_resolve, reject) => {
+    probe = options.signal!
+    probe.addEventListener('abort', () => reject(probe!.reason))
+  }))
+  request.mockImplementation((url: string) => successful(url))
+
+  const result = client.api('/settings')
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(client.state.connectionLost).toBe(true)
+  expect(probe?.aborted).toBe(false)
+  await vi.advanceTimersByTimeAsync(12000)
+  expect(probe?.aborted).toBe(true)
+  expect(client.state.connectionLost).toBe(false)
+  await expect(result).resolves.toEqual({})
+})

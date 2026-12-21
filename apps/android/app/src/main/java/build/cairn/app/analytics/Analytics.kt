@@ -2,6 +2,10 @@ package build.cairn.app.analytics
 
 import android.os.Build
 import build.cairn.app.BuildConfig
+import build.cairn.contracts.ChatEvent
+import build.cairn.contracts.ConversationExecution
+import build.cairn.contracts.TimelineContent
+import build.cairn.contracts.TimelineEntry
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -15,7 +19,9 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -79,7 +85,18 @@ class PostHogClient(
     private val deviceProperties: () -> Map<String, Any> = ::defaultDeviceProperties,
     private val nowIso: () -> String = { Instant.now().toString() },
 ) {
+    private data class RequestTime(val position: Long, val source: Long, val sentAt: Long)
+
+    private data class Turn(
+        val chatId: String,
+        var finished: Boolean = false,
+        var request: RequestTime? = null,
+        val textTimes: MutableMap<Long, Long> = mutableMapOf(),
+        var planAt: Long? = null,
+    )
+
     private val lock = Any()
+    private val turns = linkedMapOf<String, Turn>()
     private var endpoint: HttpUrl? = null
     private var originHeader: String = ""
     private var apiKey: String = ""
@@ -148,6 +165,7 @@ class PostHogClient(
                 jobToCancel = flushLoop
                 flushLoop = null
                 queue.clear()
+                turns.clear()
             }
             jobToCancel?.cancel()
             if (recordChange && isConfigured) {
@@ -191,6 +209,7 @@ class PostHogClient(
                 anonymousId = UUID.randomUUID().toString()
                 lastScreen = null
                 queue.clear()
+                turns.clear()
             }
             pendingIdentity = accountId to email
         }
@@ -236,12 +255,117 @@ class PostHogClient(
             anonymousId = UUID.randomUUID().toString()
             lastScreen = null
             queue.clear()
+            turns.clear()
         }
     }
 
     fun track(event: String, properties: Map<String, Any?> = emptyMap()) {
         if (!enabled) return
         enqueueEvent(event, properties, bypassEnabled = false)
+    }
+
+    // Correlation lives only in this client. Neither ID goes into the event.
+    internal fun turnSent(chatId: String, messageId: String) {
+        synchronized(lock) {
+            if (!enabled || !isConfigured || messageId.isEmpty() || messageId in turns) return
+            if (turns.size >= 128) turns.remove(turns.keys.first())
+            turns[messageId] = Turn(chatId)
+        }
+    }
+
+    internal fun observeTurn(
+        run: ConversationExecution,
+        cards: List<TimelineEntry>,
+        events: List<ChatEvent> = emptyList(),
+    ) {
+        val messageId = run.chatExecution?.messageId ?: return
+        synchronized(lock) {
+            val turn = turns[messageId] ?: return
+            if (turn.finished || turn.chatId != run.chatId) return
+
+            // Retain finished IDs in case the same send is acknowledged twice.
+            turn.finished = run.status in listOf("succeeded", "failed", "cancelled", "interrupted")
+            val latency = observeReply(turn, messageId, cards, events)
+            if (!turn.finished) return
+
+            val provider = run.provider ?: run.snapshot?.agent?.provider ?: "unknown"
+            if (latency != null) {
+                track(
+                    "conversation_first_response_received",
+                    mapOf("coding_agent" to provider, "latency_ms" to latency),
+                )
+            }
+            track(
+                "conversation_run_finished",
+                mapOf(
+                    "coding_agent" to provider,
+                    "status" to run.status,
+                    "responded" to (latency != null),
+                ),
+            )
+        }
+    }
+
+    private fun observeReply(
+        turn: Turn,
+        messageId: String,
+        cards: List<TimelineEntry>,
+        events: List<ChatEvent>,
+    ): Long? {
+        // A reconnect can replace the timeline with a window that omits the request.
+        val chatId = turn.chatId
+        val request =
+            turn.request
+                ?: run {
+                    val card =
+                        cards.lastOrNull {
+                            it.chatId == chatId &&
+                                (it.content as? TimelineContent.A)?.messageId == messageId
+                        } ?: return null
+                    val sentAt = (card.content as TimelineContent.A).sentAt
+                    if (sentAt <= 0) return null
+                    RequestTime(card.position, card.source, sentAt).also { turn.request = it }
+                }
+
+        // Retain first text timestamps across revisions, excluding any reply
+        // reclassified as a failure echo while a retry streams a new one.
+        for (card in cards) {
+            if (
+                card.chatId != chatId ||
+                    card.position <= request.position ||
+                    card.updatedAt < request.sentAt
+            )
+                continue
+            val content = card.content as? TimelineContent.B ?: continue
+            if (content.echo == true || content.text.isBlank()) turn.textTimes.remove(card.position)
+            else if (turn.textTimes.size < 128)
+                turn.textTimes.putIfAbsent(card.position, card.updatedAt)
+        }
+
+        // A plan can be the entire response. It lives in activity events.
+        for (event in events) {
+            if (
+                event.chatId != chatId ||
+                    event.id <= request.source ||
+                    event.type != "item.completed" ||
+                    event.createdAt < request.sentAt
+            )
+                continue
+            val item = event.payload?.get("item") as? JsonObject ?: continue
+            fun field(key: String) = (item[key] as? JsonPrimitive)?.contentOrNull
+            if (
+                field("type") == "proposed_plan" &&
+                    field("parent_id").isNullOrEmpty() &&
+                    field("request_id") == messageId &&
+                    !field("text").isNullOrBlank()
+            )
+                turn.planAt = minOf(turn.planAt ?: event.createdAt, event.createdAt)
+        }
+
+        if (!turn.finished) return null
+        val first = listOfNotNull(turn.planAt, turn.textTimes.values.minOrNull()).minOrNull()
+        turn.textTimes.clear()
+        return first?.minus(request.sentAt)
     }
 
     fun trackScreen(route: String?, properties: Map<String, Any?> = emptyMap()) {
@@ -274,6 +398,7 @@ class PostHogClient(
             originHeader = ""
             httpClient = null
             queue.clear()
+            turns.clear()
         }
         job?.cancel()
     }
