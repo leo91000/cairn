@@ -201,7 +201,9 @@ const accountWorkspaceReturn = accountUrlParams.get('workspace_return')
 
 watch(deviceCode, () => deviceReview.value = null)
 
+let availabilityFailures = 0
 watch(session, (value) => {
+  availabilityFailures = 0
   const previousAccount = state.accountId
   const previousInstallation = state.installationId
   state.accountId = value?.account?.id || ''
@@ -801,7 +803,6 @@ async function renameInstallation() {
 
 let availabilityTimer: ReturnType<typeof setTimeout> | undefined
 let availabilityRequest: AbortController | undefined
-let availabilityFailures = 0
 let availabilityStopped = false
 
 async function refreshAvailability() {
@@ -812,6 +813,11 @@ async function refreshAvailability() {
   const controller = new AbortController()
   availabilityRequest = controller
   const current = session.value
+  let timedOut = false
+  const deadline = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, 10_000)
   try {
     const response = await fetch('/api/installations', { credentials: 'same-origin', signal: controller.signal })
     if (controller.signal.aborted)
@@ -831,7 +837,7 @@ async function refreshAvailability() {
     if (!response.ok)
       throw new Error('Installation status unavailable')
     const statuses = await response.json() as AccountSession['installations']
-    if (session.value !== current || availabilityStopped)
+    if (controller.signal.aborted || session.value !== current || availabilityStopped)
       return
     addressChanged.value = false
     for (const item of current.installations) {
@@ -855,21 +861,23 @@ async function refreshAvailability() {
     availabilityFailures = 0
   }
   catch {
-    if (controller.signal.aborted)
+    if (availabilityRequest !== controller || (controller.signal.aborted && !timedOut) || session.value !== current)
       return
-    if (session.value === current) {
+    // A single lost Beacon poll says nothing about a working direct channel.
+    availabilityFailures++
+    if (availabilityFailures >= 2) {
       for (const item of current.installations)
         item.online = false
       state.installationOnline = false
     }
-
-    availabilityFailures++
   }
   finally {
-    if (availabilityRequest === controller)
+    clearTimeout(deadline)
+    if (availabilityRequest === controller) {
       availabilityRequest = undefined
-    if (!availabilityStopped && !controller.signal.aborted && !state.signingOut && session.value?.authenticated)
-      availabilityTimer = setTimeout(refreshAvailability, Math.min(15000, 3000 * 2 ** Math.min(availabilityFailures, 3)))
+      if (!availabilityStopped && (!controller.signal.aborted || timedOut) && !state.signingOut && session.value?.authenticated)
+        availabilityTimer = setTimeout(refreshAvailability, Math.min(15000, 3000 * 2 ** Math.min(availabilityFailures, 3)))
+    }
   }
 }
 
