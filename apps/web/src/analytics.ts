@@ -111,6 +111,7 @@ export type AnalyticsEventName
     | 'node_token_created'
     | 'node_updated'
     | 'node_deleted'
+    | 'node_disks_cleaned'
     | 'installation_settings_saved'
     | 'notifications_toggled'
 

@@ -4,17 +4,24 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
+import build.cairn.contracts.DeleteStaleDisksInput
 import build.cairn.contracts.GetNodeRuntimeSettingsInput
+import build.cairn.contracts.GetStaleDiskCleanupInput
 import build.cairn.contracts.ReleaseExclusiveInput
+import build.cairn.contracts.StaleDiskCleanup
 import build.cairn.contracts.getNodeRuntimeSettings
+import build.cairn.contracts.getStaleDiskCleanup
 import build.cairn.contracts.releaseNodeReservation
 import build.cairn.contracts.saveNodeRuntimeSettings
 import java.util.Date
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
@@ -74,7 +81,9 @@ fun NodesScreen(
         val next = nodes.find { it.id == node }
         if (previous != null && next != null) retiring = previous to next
     }
-    var cleaning by remember { mutableStateOf<ExecutionNode?>(null) }
+    var cleaningId by rememberSaveable(state.installation?.id) { mutableStateOf<String?>(null) }
+    val screen = rememberCoroutineScope()
+    val cleaning = nodes.find { it.id == cleaningId }
     var advanced by remember { mutableStateOf(false) }
     var showRevoked by remember { mutableStateOf(false) }
     // Polls and post-action refreshes can overlap: an answer older than one already applied is
@@ -285,7 +294,7 @@ fun NodesScreen(
                                     "Anciens disques : ${formatMiB(node.staleDisks.diskMiB)} (${node.staleDisks.count} conversation${if (node.staleDisks.count > 1) "s" else ""})",
                                     Modifier.weight(1f),
                                 )
-                                TextButton(onClick = { cleaning = node }) { Text("Libérer") }
+                                TextButton(onClick = { cleaningId = node.id }) { Text("Libérer") }
                             }
                         node.maintenance?.let {
                             Text(
@@ -582,23 +591,137 @@ fun NodesScreen(
         }
     }
     cleaning?.let { node ->
-        Confirm(
-            "Libérer les anciens disques de ${node.name} ?",
-            "Ces disques appartiennent à des conversations supprimées ou qui tournent maintenant sur une autre machine. La suppression est définitive. La machine doit être en ligne ; les disques des conversations en cours sont conservés.",
-            state.busy,
-            state.error,
-            { cleaning = null },
-        ) {
-            vm.perform {
-                val result: StaleDiskCleanup =
-                    api.send("POST", "/nodes/${node.id}/stale-disks/delete", buildJsonObject {})
-                cleaning = null
-                notify(
-                    if (result.failed > 0)
-                        "${formatMiB(result.freedMiB)} libérés ; ${result.failed} disques utilisés ou machine injoignable"
-                    else "${formatMiB(result.freedMiB)} libérés"
-                )
-                load()
+        var operation by rememberSaveable(node.id) { mutableStateOf<String?>(null) }
+        var start by remember(node.id) { mutableStateOf(false) }
+        var progress by remember(node.id) { mutableStateOf<StaleDiskCleanup?>(null) }
+        var reconnecting by remember(node.id) { mutableStateOf(false) }
+        var problem by remember(node.id) { mutableStateOf<String?>(null) }
+        val operationId = operation
+        if (operationId == null) {
+            Confirm(
+                "Libérer les anciens disques de ${node.name} ?",
+                "Ces disques appartiennent à des conversations supprimées ou qui tournent maintenant sur une autre machine. La suppression est définitive. Les disques des conversations en cours sont conservés.",
+                state.busy,
+                problem,
+                { cleaningId = null },
+            ) {
+                start = true
+                operation = java.util.UUID.randomUUID().toString()
+            }
+        } else {
+            val result = progress
+            val finished = result?.pending == 0L
+            val canDismiss = result != null || reconnecting
+            val summary = result?.let {
+                buildString {
+                    append(
+                        "${formatMiB(it.freedMiB)} libérés · Suppressions : ${it.freed} · Refus : ${it.failed}"
+                    )
+                    if (it.retrying > 0) append(" · ${it.retrying} à réessayer automatiquement")
+                }
+            }
+            AlertDialog(
+                onDismissRequest = { if (canDismiss) cleaningId = null },
+                title = {
+                    Text(if (finished) "Nettoyage terminé" else "Nettoyage de ${node.name}")
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (result != null && result.total > 0) {
+                            val processed = result.total - result.pending
+                            Text("Disques traités : $processed sur ${result.total}")
+                            LinearProgressIndicator(
+                                progress = { processed.toFloat() / result.total },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else if (!finished) LinearProgressIndicator(Modifier.fillMaxWidth())
+                        if (summary != null) Text(summary)
+                        if (reconnecting)
+                            Text(
+                                "Reconnexion pour vérifier la progression. Inutile de relancer le nettoyage."
+                            )
+                    }
+                },
+                confirmButton = {
+                    TextButton(enabled = canDismiss, onClick = { cleaningId = null }) {
+                        Text("Fermer")
+                    }
+                },
+            )
+            LaunchedEffect(operationId, state.installation?.id) {
+                val api = vm.api
+                var missing = 0
+                while (true) {
+                    val submit = start
+                    start = false
+                    try {
+                        val update =
+                            if (submit)
+                                api.startDiskCleanup(
+                                    DeleteStaleDisksInput(true, node.id, operationId)
+                                ) { old ->
+                                    vm.notify(
+                                        "${formatMiB(old.freedMiB)} libérés · Sans confirmation : ${old.failed}"
+                                    )
+                                }
+                            else
+                                api.getStaleDiskCleanup(
+                                    GetStaleDiskCleanupInput(node.id, operationId)
+                                )
+                        if (update == null) break
+                        check(update.operationId == operationId) {
+                            "Réponse de nettoyage inattendue."
+                        }
+                        progress = update
+                        reconnecting = false
+                        if (update.pending == 0L) {
+                            Analytics.track(
+                                "node_disks_cleaned",
+                                mapOf(
+                                    "freed" to update.freed,
+                                    "refused" to update.failed,
+                                    "retrying" to update.retrying,
+                                ),
+                            )
+                            break
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val awaitingCommit =
+                            e is ApiException &&
+                                e.status == 404 &&
+                                !submit &&
+                                progress == null &&
+                                ++missing <= 3
+                        if (
+                            !isConnectionFailure(e) &&
+                                !awaitingCommit &&
+                                !(e is ApiException && e.status == 429)
+                        ) {
+                            problem =
+                                e.message?.takeIf { it.isNotBlank() }
+                                    ?: "Impossible de vérifier le nettoyage."
+                            operation = null
+                            progress = null
+                            reconnecting = false
+                            return@LaunchedEffect
+                        }
+                        reconnecting = true
+                    }
+                    delay(if (reconnecting) 2000L else 800L)
+                }
+                if (progress != null) delay(1800)
+                cleaningId = null
+                screen.launch {
+                    try {
+                        load()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        vm.report(e)
+                    }
+                }
             }
         }
     }

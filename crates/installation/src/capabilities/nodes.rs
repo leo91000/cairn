@@ -34,6 +34,10 @@ crate::capabilities::operations! {
         "Preview or confirm the node's current native mode and exact affected access. Agents may propose administrator mode; only the authenticated owner can approve it.";
     "update_node_storage", "manage", UpdateNodeStorageInput => ExecutionNode,
         "Replace a node's disk reserve at its current revision. Working disks stay on that node.";
+    "delete_stale_disks", "manage", DeleteStaleDisksInput => StaleDiskCleanup,
+        "Permanently delete old working disks of deleted or moved conversations on this node. Check staleDisks in list_nodes first. Requires confirm: true. Supply a unique operationId for idempotent retries. Poll get_stale_disk_cleanup while pending is positive.";
+    "get_stale_disk_cleanup", "manage", GetStaleDiskCleanupInput => StaleDiskCleanup,
+        "Read a cleanup batch for seven days. Reports confirmed disk count and inventory MiB, refusals, outstanding requests and disks scheduled for background retry.";
     "revoke_node", "manage", RevokeNodeInput => NodeRevocation,
         "Revoke the node identity and its live grants, optionally releasing pinned/preferred placements. Every working environment on the node expires: its working files are lost; history, attachments and artifacts are kept. Requires discardWorkingFiles: true; a request without it is refused with that warning.";
 }
@@ -41,7 +45,11 @@ crate::capabilities::operations! {
 impl NodeOperation {
     fn annotations(&self) -> Value {
         crate::capabilities::standard_annotations(
-            self.scope == "read" || self.name == "get_node_move_operation",
+            self.scope == "read"
+                || matches!(
+                    self.name,
+                    "get_node_move_operation" | "get_stale_disk_cleanup"
+                ),
         )
     }
 
@@ -191,6 +199,16 @@ impl NodeOperation {
                 )
                 .await
             }
+            "delete_stale_disks" => {
+                let input: DeleteStaleDisksInput = decode(input)?;
+                if !input.confirm {
+                    return Err(Error::bad(
+                        "Confirm permanent deletion of old working disks with confirm: true.",
+                    ));
+                }
+                nodes::cleanup::start(s, input, authorize).await
+            }
+            "get_stale_disk_cleanup" => nodes::cleanup::status(s, decode(input)?, authorize).await,
             "update_node_storage" => {
                 let input: UpdateNodeStorageInput = decode(input)?;
                 nodes::configure_storage_live(

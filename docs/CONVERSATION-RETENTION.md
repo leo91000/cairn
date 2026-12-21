@@ -8,6 +8,15 @@ server-side. The default remains **7 days**; whole numbers from 0 to 36500 are
 accepted. **0 disables future automatic expiration**. Both apps confirm the
 irreversible loss of working files before saving.
 
+Cairn also removes old disks left by deleted conversations and confirmed
+moves. This continues with inactivity expiration disabled. Cleanup runs in
+the background and before reclaiming a usable environment for admission or
+the native start reserve. Offline nodes catch up after reconnecting.
+With **Free old disks** on web or **Libérer** on Android, one confirmation
+queues the whole batch. Closing the dialog or disconnecting does not cancel
+cleanup. The dialog shows progress, released MiB, refusals and any disks queued
+for retry, then closes. The node measures physical free space independently.
+
 If a new task cannot fit on its preferred eligible native node, Cairn can
 expire inactive environments there before the configured delay. Only measured
 exclusive physical allocation counts towards the disk shortfall. Cairn selects

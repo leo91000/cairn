@@ -4029,6 +4029,32 @@
       ],
       "type": "object"
     },
+    "DeleteStaleDisksInput": {
+      "additionalProperties": false,
+      "properties": {
+        "confirm": {
+          "description": "Confirm irreversible deletion of old working disks on this node.",
+          "type": "boolean"
+        },
+        "nodeId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "operationId": {
+          "description": "Reuse this UUID to recover the same batch after a lost response.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "nodeId",
+        "confirm"
+      ],
+      "type": "object"
+    },
     "Deliverable": {
       "additionalProperties": false,
       "properties": {
@@ -4970,6 +4996,24 @@
       },
       "required": [
         "chatId"
+      ],
+      "type": "object"
+    },
+    "GetStaleDiskCleanupInput": {
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "operationId": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "nodeId",
+        "operationId"
       ],
       "type": "object"
     },
@@ -10643,6 +10687,55 @@
       ],
       "type": "object"
     },
+    "StaleDiskCleanup": {
+      "additionalProperties": false,
+      "properties": {
+        "failed": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "freed": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "freedMiB": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "operationId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "pending": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retrying": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "operationId",
+        "total",
+        "pending",
+        "retrying",
+        "freed",
+        "freedMiB",
+        "failed"
+      ],
+      "type": "object"
+    },
     "StaleDisks": {
       "additionalProperties": false,
       "properties": {
@@ -12140,6 +12233,7 @@
     "DeletePluginPackageOutput": "serialize",
     "DeleteProjectOutput": "serialize",
     "DeleteSkillOutput": "deserialize",
+    "DeleteStaleDisksInput": "deserialize",
     "Deliverable": "deserialize",
     "DuplicateHookRuleInput": "deserialize",
     "EditChatMessageInput": "deserialize",
@@ -12162,6 +12256,7 @@
     "GetInstallationSettingsInput": "deserialize",
     "GetNodeRuntimeSettingsInput": "deserialize",
     "GetPlacementInput": "deserialize",
+    "GetStaleDiskCleanupInput": "deserialize",
     "GetTaskStorageLimitsInput": "deserialize",
     "HistoryPage": "deserialize",
     "HookRule": "serialize",
@@ -12351,6 +12446,7 @@
     "SkillSourceVersion": "deserialize",
     "SkillUpload": "deserialize",
     "StageSkillUploadInput": "deserialize",
+    "StaleDiskCleanup": "deserialize",
     "StaleDisks": "deserialize",
     "SwitchChatCodingAgentInput": "deserialize",
     "TaskCancelInput": "deserialize",

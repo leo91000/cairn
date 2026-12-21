@@ -469,6 +469,38 @@ pub struct NodeInput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeleteStaleDisksInput {
+    pub node_id: NodeId,
+    /// Reuse this UUID to recover the same batch after a lost response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub operation_id: Option<Uuid>,
+    /// Confirm irreversible deletion of old working disks on this node.
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GetStaleDiskCleanupInput {
+    pub node_id: NodeId,
+    pub operation_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StaleDiskCleanup {
+    pub operation_id: Uuid,
+    pub total: u32,
+    pub pending: u32,
+    pub retrying: u32,
+    pub freed: u32,
+    #[ts(type = "number")]
+    pub freed_mi_b: u64,
+    pub failed: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RevokeNodeInput {
     pub node_id: NodeId,
     #[serde(default)]

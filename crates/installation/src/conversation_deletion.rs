@@ -41,6 +41,7 @@ async fn disk_on(
 ) -> Result<()> {
     let orphan = retirement.is_some_and(|entry| entry.legacy_run_id.as_deref() == Some(run));
     let disk = retirement.map_or(run, Retirement::physical_id);
+    let stale_cleanup = retirement.is_some_and(|entry| entry.stale_disk);
     let retirement = retirement.map(|entry| entry.id.as_str());
     let base = match destination {
         Some(node) if node != crate::nodes::LOCAL_NODE_ID => format!(
@@ -113,6 +114,19 @@ async fn disk_on(
     let (run, node, disk) = (run.to_owned(), node.to_owned(), disk.to_owned());
     s.store
         .transaction(move |db| {
+            if stale_cleanup
+                && let Some(volume) = db.get("node-volumes", &format!("{run}:{node}"))?
+            {
+                db.audit(
+                    "node.stale-disk.reclaimed",
+                    &json!({
+                        "nodeId": node,
+                        "runId": run,
+                        "diskMiB": volume["diskMiB"],
+                        "retirementId": retirement_id,
+                    }),
+                )?;
+            }
             forget_deleted_disk(db, &run, &node, &disk)?;
             if !acknowledged {
                 return Ok(());
@@ -153,6 +167,16 @@ async fn forget_revoked_disk(s: &Service, run: &str, node: &str, disk: &str) -> 
         s.store
             .transaction(move |db| {
                 forget_deleted_disk(db, &run_id, &node_id, &disk)?;
+                if db.0.changes() != 0 {
+                    db.audit(
+                        "node.disk.forgotten",
+                        &json!({
+                            "nodeId": node_id,
+                            "runId": run_id,
+                            "remoteErasureConfirmed": false,
+                        }),
+                    )?;
+                }
                 crate::environment_expiration::forget_purge_release(db, &run_id, &node_id)
             })
             .await?;
@@ -193,10 +217,18 @@ pub(crate) async fn delete_retired_disk(
     if forget_revoked_disk(s, run, node, retirement.physical_id()).await? {
         return Ok(());
     }
-    let native = s
-        .store
-        .node_boundary(node)
-        .await?
+    let record = s.store.node_boundary(node).await?;
+    if retirement.stale_disk
+        && node != crate::nodes::LOCAL_NODE_ID
+        && !record
+            .as_ref()
+            .is_some_and(crate::nodes::stale_cleanup_reachable)
+    {
+        return Err(Error::unavailable(
+            "Old disk cleanup will retry when the node reconnects.",
+        ));
+    }
+    let native = record
         .as_ref()
         .is_some_and(crate::native::policy::node_native);
     let request_timeout = if native {
