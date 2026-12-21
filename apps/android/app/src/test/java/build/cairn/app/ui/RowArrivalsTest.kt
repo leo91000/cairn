@@ -50,6 +50,41 @@ class RowArrivalsTest {
     }
 
     @Test
+    fun confirmationRevealsOnlyMessagesAfterThePreviewAndCapsTheWait() {
+        val arrivals = opened()
+        arrivals.confirm(true, sequenceOf("f", "e", "d", "c", "b", "message:a", "older"))
+        assertEquals(now, arrivals.resumeStart("f", 1f))
+        assertEquals(now + 30, arrivals.resumeStart("e", 1f))
+        assertEquals(now + 90, arrivals.resumeStart("b", 1f))
+        assertNull(arrivals.resumeStart("message:a", 1f))
+        assertNull(arrivals.resumeStart("older", 1f))
+        assertNull(arrivals.resumeStart("f", 0f))
+        now += 290
+        assertNull(arrivals.resumeStart("b", 1f))
+    }
+
+    @Test
+    fun deliveringAPendingSteerDoesNotHideTheResumedReplyBeforeIt() {
+        val arrivals = RowArrivals(clock = { now })
+        arrivals.update(listOf("a", "steer"), still = true, sending = listOf("steer"))
+        arrivals.confirm(true, sequenceOf("steer", "reply", "a"))
+        assertNull(arrivals.resumeStart("steer", 1f))
+        assertEquals(now, arrivals.resumeStart("reply", 1f))
+        assertNull(arrivals.resumeStart("a", 1f))
+    }
+
+    @Test
+    fun pausedReaderAndFirstSnapshotWithoutPreviewStayStill() {
+        val reader = opened()
+        reader.confirm(false, sequenceOf("b"))
+        reader.confirm(true, sequenceOf("b"))
+        assertNull(reader.resumeStart("b", 1f))
+        val fresh = RowArrivals(clock = { now })
+        fresh.confirm(true, sequenceOf("a"))
+        assertNull(fresh.resumeStart("a", 1f))
+    }
+
+    @Test
     fun onlyTheRowJoiningTheEndArrives() {
         val arrivals = opened()
         // An older page joins the start while two rows join the end at once.

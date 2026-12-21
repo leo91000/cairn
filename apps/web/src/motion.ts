@@ -34,3 +34,20 @@ export const ARRIVAL: { keyframes: Keyframe[], options: KeyframeAnimationOptions
   ],
   options: { duration: DURATION.slow, easing: EASE_SETTLE },
 }
+
+/** A confirmed backlog opens newest first, in at most 290 ms regardless of its size. */
+export function revealMessages(newestFirst: Element[]) {
+  newestFirst.forEach((row, index) => {
+    row.animate([
+      // A completely replaced window should never flash blank.
+      { opacity: 0.2, transform: 'translateY(6px)' },
+      { opacity: 1, transform: 'none' },
+    ], {
+      id: 'resume-message',
+      duration: 200,
+      delay: Math.min(index, 3) * 30,
+      easing: 'cubic-bezier(0.22, 0.7, 0.25, 1)',
+      fill: 'backwards',
+    })
+  })
+}

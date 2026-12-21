@@ -317,6 +317,24 @@ async function publishReport(format: 'markdown' | 'html' | 'video' = 'markdown')
 }
 
 const sending = shallowRef<SendingMessage[]>([])
+const synced = ref(false)
+const delivered = shallowRef<TimelineEntry[]>([])
+
+async function resumeWithSteer(deliver: boolean) {
+  await sendMessage('steer', 'Include the tests', 0)
+  startConversation('Check the branch')
+  await settle()
+  const card = event(3, 'Include the tests', true)
+  if (deliver && card.content.kind === 'userMessage') {
+    card.content.messageId = 'steer'
+    delivered.value = [card]
+    sending.value = []
+  }
+
+  synced.value = true
+  await streamReply('I checked the branch.', true)
+  await nextTick()
+}
 
 function startConversation(question: string, reportOutcome = false) {
   const root = document.getElementById('app')!
@@ -328,7 +346,8 @@ function startConversation(question: string, reportOutcome = false) {
   createApp({
     render: () => h(ActivityFeed, {
       events: [],
-      timeline: reply.value ? [prompt, reply.value] : [prompt],
+      timeline: reply.value ? [prompt, reply.value, ...delivered.value] : [prompt],
+      synced: synced.value,
       active: !reply.value || (reply.value.content.kind === 'agentMessage' && reply.value.content.state === 'running'),
       agent: 'Cairn',
       task: question,
@@ -597,6 +616,7 @@ const harness = {
   showSteps,
   showCard,
   startConversation,
+  resumeWithSteer,
   publishReport,
   streamReply,
   sendMessage,
