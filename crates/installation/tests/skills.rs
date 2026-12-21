@@ -1023,6 +1023,41 @@ async fn snapshots_keep_selected_skills_in_order_across_cold_and_warm_batches() 
 }
 
 #[tokio::test]
+async fn global_and_project_skills_can_share_a_new_frozen_revision() {
+    let api = Api::new().await;
+    let service = &api.service;
+    let project = api._root.path().join("project");
+    let global = api.skill_dir("review");
+    let local = project.join(".agents/skills/review");
+    for directory in [&global, &local] {
+        std::fs::create_dir_all(directory).unwrap();
+        std::fs::write(directory.join("SKILL.md"), SKILL).unwrap();
+    }
+    service
+        .project_fixture(json!({ "name": "Local", "path": project }), None)
+        .await
+        .unwrap();
+
+    let run = service
+        .snapshot(json!({
+            "id": cairn_installation::config::id(),
+            "name": "Review",
+            "agentId": MAIN_AGENT_ID,
+            "prompt": "Review",
+            "worktree": false,
+        }))
+        .await
+        .unwrap();
+    let skills = run["snapshot"]["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 2);
+    assert_eq!(skills[0]["path"], json!(global.join("SKILL.md")));
+    assert_eq!(skills[1]["path"], json!(local.join("SKILL.md")));
+    assert_eq!(skills[0]["bundle"], skills[1]["bundle"]);
+    let store = service.config.data_dir.join("skill-bundles");
+    assert_eq!(std::fs::read_dir(store).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn runs_install_the_files_frozen_when_they_were_created() {
     let api = Api::new().await;
     let s = &api.service;

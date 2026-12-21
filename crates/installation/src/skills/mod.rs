@@ -845,6 +845,7 @@ impl Skills {
 
         let store = self.config.data_dir.join("skill-bundles");
         private_dir(&store).await?;
+        let mut publications = std::collections::HashSet::new();
         let mut pending = Vec::new();
         let mut pending_bytes = 0;
         for skill_file in selected {
@@ -860,7 +861,9 @@ impl Skills {
 
             let target = store.join(&revision);
             frozen.push((revision, content));
-            if fs::try_exists(&target).await? {
+            // The same revision can occur in more than one scope. Keep both
+            // selections but never stage the same directory twice.
+            if fs::try_exists(&target).await? || !publications.insert(target.clone()) {
                 continue;
             }
 
