@@ -943,10 +943,11 @@ async fn both_tools_show_guarded_launches_without_disclosing_the_chat_to_handler
     let f = granted().await;
     f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
     let public = common::relay_fixture::grant(&f.s, &["read", "manage", "run"]).await;
+    let hour = (cairn_installation::config::now() / 3_600_000 + 6) % 24;
     let created = f.mcp("/mcp", &public, "create_hook_rule", json!({
         "definition": {
             "name": "Daily review",
-            "trigger": { "type": "clock", "cron": "0 9 * * *", "timezone": "Europe/Paris" },
+            "trigger": { "type": "clock", "cron": format!("0 {hour} * * *"), "timezone": "UTC" },
             "executionAgentId": MAIN_AGENT_ID,
             "limits": { "triggeringsPerHour": 2, "conversationsPerHour": 2 },
             "steps": [],

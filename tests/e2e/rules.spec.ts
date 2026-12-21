@@ -184,6 +184,8 @@ test('a clock overlap links the working conversation in history and warns after 
   await workspace.api('/api/chats')
   const agent = workspace.service.agent({ name: 'Scheduler' })
   const definition = scheduleDefinition('Daily review', agent.id, 'Review work. fixture:chat-hang')
+  const hour = (new Date().getUTCHours() + 6) % 24
+  definition.trigger = { type: 'clock', cron: `0 ${hour} * * *`, timezone: 'UTC' }
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition })
   const chat = await runSchedule(workspace, rule)
   for (let i = 0; i < 3; i++)

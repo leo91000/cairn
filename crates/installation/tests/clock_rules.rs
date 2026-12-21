@@ -683,10 +683,11 @@ async fn check_clock_overlap(handler: Option<&str>) {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // 2. Create a cron Clock rule with !ruleConversationWorking guard.
+    // Keep the next automatic occurrence clear of the manual overlap checks.
+    let hour = (now() / 3_600_000 + 6) % 24;
     let mut def = schedule_rule_definition(
         "Morning triage",
-        &json!({ "type": "clock", "cron": "*/5 * * * *", "timezone": "UTC" }),
+        &json!({ "type": "clock", "cron": format!("0 {hour} * * *"), "timezone": "UTC" }),
     );
     if let Some(code) = handler {
         app.service
@@ -709,8 +710,8 @@ async fn check_clock_overlap(handler: Option<&str>) {
     assert!(created["nextRun"].as_i64().is_some());
     assert_eq!(created["allowed"]["runNow"], true);
 
-    // 3. Rewind next_run 2 hours into the past to simulate downtime catch-up.
-    let missed = now() - 2 * 3_600_000;
+    // Simulate two missed occurrences and catch up only once.
+    let missed = created["nextRun"].as_i64().unwrap() - 2 * 86_400_000;
     let rule_id_db = rule_id.clone();
     app.service
         .store
