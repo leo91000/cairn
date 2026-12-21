@@ -80,6 +80,7 @@ internal class RowArrivals(
     var confirmed = false
         private set
 
+    private val pending = HashSet<Any>()
     private val resumed = HashMap<Any, Pair<Long, Int>>()
 
     /**
@@ -92,6 +93,8 @@ internal class RowArrivals(
 
         val now = clock()
         newestMessages
+            // A steer may now be delivered after replies that were missing from the preview.
+            .filterNot { it in pending }
             .takeWhile { it !in known }
             .forEachIndexed { index, key ->
                 resumed[key] = now to (minOf(index, 3) * 30)
@@ -117,9 +120,11 @@ internal class RowArrivals(
         still: Boolean,
         notice: Any? = null,
         rails: Map<String, List<String>> = emptyMap(),
+        sending: List<Any> = emptyList(),
     ) {
         if (keys === recorded) return
         recorded = keys
+        if (!confirmed) pending.addAll(sending)
 
         val now = clock()
         arrivals.values.removeAll { now - it >= ARRIVAL_MS * MAX_ANIMATION_SCALE }

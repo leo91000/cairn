@@ -560,6 +560,8 @@ watch(() => props.synced, async (synced) => {
   if (!follow.value)
     return
 
+  // A pending steer can sit below new replies, even as it becomes delivered.
+  const pending = new Set(content.querySelectorAll(':scope > [data-sending]'))
   const cached = new Set(content.querySelectorAll(':scope > .chat-message'))
   await nextTick()
   if (conversation.value !== content || !follow.value || document.hidden)
@@ -573,7 +575,7 @@ watch(() => props.synced, async (synced) => {
   const viewport = area.getBoundingClientRect()
   const messages: Element[] = []
   for (let row = content.lastElementChild; row; row = row.previousElementSibling) {
-    if (!row.classList.contains('chat-message'))
+    if (!row.classList.contains('chat-message') || row.hasAttribute('data-sending') || pending.has(row))
       continue
     if (cached.has(row))
       break
@@ -1409,6 +1411,7 @@ defineExpose({
                     v-else-if="entry.kind === 'message' && entry.role === 'user'"
                     class="activity-message chat-message ml-auto! my-3 flex w-fit max-w-[90%] flex-col items-end gap-1.5"
                     :data-message-id="entry.messageId"
+                    :data-sending="entry.delivery != null ? '' : undefined"
                     :data-prompt="entryKey(entry)"
                     tabindex="-1"
                   >

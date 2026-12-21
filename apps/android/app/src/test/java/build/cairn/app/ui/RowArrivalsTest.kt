@@ -64,6 +64,16 @@ class RowArrivalsTest {
     }
 
     @Test
+    fun deliveringAPendingSteerDoesNotHideTheResumedReplyBeforeIt() {
+        val arrivals = RowArrivals(clock = { now })
+        arrivals.update(listOf("a", "steer"), still = true, sending = listOf("steer"))
+        arrivals.confirm(true, sequenceOf("steer", "reply", "a"))
+        assertNull(arrivals.resumeStart("steer", 1f))
+        assertEquals(now, arrivals.resumeStart("reply", 1f))
+        assertNull(arrivals.resumeStart("a", 1f))
+    }
+
+    @Test
     fun pausedReaderAndFirstSnapshotWithoutPreviewStayStill() {
         val reader = opened()
         reader.confirm(false, sequenceOf("b"))
