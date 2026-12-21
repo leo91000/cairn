@@ -66,35 +66,6 @@ require(releaseKeystore == null || beaconOrigin.startsWith("https://")) {
     "Signed distribution requires the fixed HTTPS CAIRN_BEACON_ORIGIN."
 }
 
-// Only the vetted programs ship in the application: the evaluator and the block workspace
-// that calls it. Fixtures are instrumentation assets.
-abstract class PackageReply : DefaultTask() {
-    @get:InputFiles
-    @get:PathSensitive(PathSensitivity.NAME_ONLY)
-    abstract val programs: ConfigurableFileCollection
-    @get:OutputDirectory abstract val destination: DirectoryProperty
-
-    @TaskAction
-    fun packageProgram() {
-        programs.forEach {
-            it.copyTo(destination.file(it.name).get().asFile, overwrite = true)
-        }
-    }
-}
-
-val replyAssets by
-    tasks.registering(PackageReply::class) {
-        programs.from(
-            rootProject.file("../../packages/interactive/reply.js"),
-            rootProject.file("../../packages/interactive/workspace.js"),
-        )
-        destination.set(layout.buildDirectory.dir("generated/interactive"))
-    }
-
-androidComponents.onVariants {
-    it.sources.assets?.addGeneratedSourceDirectory(replyAssets, PackageReply::destination)
-}
-
 android {
     namespace = "build.cairn.app"
     compileSdk = 37
@@ -120,10 +91,6 @@ android {
     }
     testOptions { unitTests.isIncludeAndroidResources = true }
     sourceSets {
-        getByName("androidTest")
-            .assets
-            .directories
-            .add(rootProject.file("../../packages/interactive").path)
         getByName("test").kotlin.directories.add("src/scrollTest/java")
         getByName("androidTest").kotlin.directories.add("src/scrollTest/java")
     }
@@ -181,7 +148,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.10.0")
     implementation("com.squareup.okhttp3:okhttp:5.3.2")
     implementation("io.github.webrtc-sdk:android:150.7871.01")
-    implementation("io.github.dokar3:quickjs-kt-android:1.1.4")
     implementation("io.noties.markwon:core:4.6.2")
     implementation("io.noties.markwon:ext-tables:4.6.2")
     implementation("io.noties.markwon:ext-strikethrough:4.6.2")
@@ -205,6 +171,8 @@ tasks.withType<Test>().configureEach {
     systemProperty("cairn.unitTest", "true")
     maxHeapSize = "512m"
     maxParallelForks = 1
+    // Recycle the worker before Robolectric's SDKs and UI fixtures fill the heap.
+    forkEvery = 64
 
     providers.environmentVariable("CAIRN_ROBOLECTRIC_REPOSITORY_URL").orNull?.let {
         systemProperty("robolectric.dependency.repo.url", it)

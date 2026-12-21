@@ -105,7 +105,7 @@ class NativeNotificationReceiver(
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val notification =
             NotificationCompat.Builder(context, channel)
-                .setSmallIcon(R.drawable.ic_cairn)
+                .setSmallIcon(R.drawable.ic_cairn_monochrome)
                 .setContentTitle(
                     if (rule != null) "Une règle a atteint sa limite horaire"
                     else if (question != null) "Cairn attend votre réponse"

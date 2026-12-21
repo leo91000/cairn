@@ -1,6 +1,8 @@
 package build.cairn.app.ui
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.text.Selection
 import android.text.Spannable
 import android.view.ActionMode
@@ -52,6 +54,30 @@ class MarkdownSideQuestionTest {
         val menu = PopupMenu(activity, view).menu
         view.customSelectionActionModeCallback.onCreateActionMode(Mode(), menu)
         return menu
+    }
+
+    @Test
+    fun largeMarkdownKeepsSelectionWithoutCopyingTheWholeReport() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            var report = "a".repeat(320_000)
+            val view = MarkdownTextView(activity) { report }
+            activity.setContentView(view)
+            view.setText("Visible text", android.widget.TextView.BufferType.SPANNABLE)
+            Selection.setSelection(view.text as Spannable, 0, 7)
+            val copy = menu(view, activity).getItem(0)
+            assertEquals("Copier tout le texte", copy.title)
+
+            report = "Visible text\n\n<!--" + "x".repeat(1_500_000) + "-->"
+            assertEquals(0, menu(view, activity).size())
+            assertTrue(view.isTextSelectable)
+            val clipboard = activity.getSystemService(ClipboardManager::class.java)
+            clipboard.setPrimaryClip(ClipData.newPlainText("Test", "previous"))
+            val mode = Mode()
+            view.customSelectionActionModeCallback.onActionItemClicked(mode, copy)
+            assertTrue(mode.finished)
+            assertEquals("previous", clipboard.primaryClip!!.getItemAt(0).text.toString())
+        }
     }
 
     @Test

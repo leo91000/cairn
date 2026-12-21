@@ -74,23 +74,19 @@ The complete per-screen captures are retained in the `browser-evidence` CI artif
 for 14 days. Screenshots and automated layout checks are review evidence, not a
 pixel-diff baseline or a claim to have tested every possible user-generated value.
 
-## Cairn · Balise palette
+## Cairn · Ember
 
-The approved B identity uses Prussian blue `#14365A`, a light-mode primary
-button with white text, and `#8DB8E8` with dark ink `#0F0F14` in dark mode.
-Links use the same primary pair. The ocher flame `#F2A93B` belongs only to the
-logo; attention, warning and success retain their existing semantic colors.
+The three sculpted stones use amber, cobalt and midnight blue. The app tile
+uses paper `#F4F2EC` so the dark base stays visible. The light primary button
+keeps white text on Prussian blue `#14365A` (12.32:1), and the dark theme keeps
+ink `#0F0F14` on `#8DB8E8` (9.24:1). Links use the same primary pair.
 
-WCAG AA contrast ratios: white on Prussian blue **12.32:1**; Prussian blue on
-paper `#F4F2EC` **11.00:1**; dark ink on `#8DB8E8` **9.24:1**. The dark icon
-outline `#346AA3` distinguishes the mark from the dark canvas. Sources live in
-`apps/web/public/brand`; `uv run scripts/dev/generate-brand-icons.py` regenerates
-PNG icons and social/email images. Icons at 16/32 px use the optical mark without
-arcs. Android uses the same geometry within the adaptive-icon safe zone.
+Run `uv run scripts/dev/generate-brand-icons.py` from the repository root.
+It uses the transparent PNG and outlined lettering in `scripts/dev/brand` to
+build the web, social, email and Android assets. Web SVGs embed the raster
+artwork so they load as standalone images. The Android adaptive foreground and
+PWA maskable icon have extra padding for circular masks.
 
-The standalone symbol and wordmark on light surfaces use the darker ocher
-`#B8650A`: its contrast is **3.83:1** against paper `#F4F2EC`
-and **4.28:1** against white. The approved flame `#F2A93B`
-would reach only **1.78:1** against paper. This light-surface
-variant keeps the small flame distinguishable; icons on Prussian blue retain
-`#F2A93B`. Neither ocher is used for controls or semantic status.
+Beacon inlines `crates/beacon/src/ember.svg` on its OAuth page, which blocks
+image requests. Its three separated paths also supply the silhouettes for
+notification badges and Android themed icons.

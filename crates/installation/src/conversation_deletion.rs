@@ -41,6 +41,7 @@ async fn disk_on(
 ) -> Result<()> {
     let orphan = retirement.is_some_and(|entry| entry.legacy_run_id.as_deref() == Some(run));
     let disk = retirement.map_or(run, Retirement::physical_id);
+    let stale_cleanup = retirement.is_some_and(|entry| entry.stale_disk);
     let retirement = retirement.map(|entry| entry.id.as_str());
     let base = match destination {
         Some(node) if node != crate::nodes::LOCAL_NODE_ID => format!(
@@ -113,6 +114,19 @@ async fn disk_on(
     let (run, node, disk) = (run.to_owned(), node.to_owned(), disk.to_owned());
     s.store
         .transaction(move |db| {
+            if stale_cleanup
+                && let Some(volume) = db.get("node-volumes", &format!("{run}:{node}"))?
+            {
+                db.audit(
+                    "node.stale-disk.reclaimed",
+                    &json!({
+                        "nodeId": node,
+                        "runId": run,
+                        "diskMiB": volume["diskMiB"],
+                        "retirementId": retirement_id,
+                    }),
+                )?;
+            }
             forget_deleted_disk(db, &run, &node, &disk)?;
             if !acknowledged {
                 return Ok(());
@@ -153,6 +167,16 @@ async fn forget_revoked_disk(s: &Service, run: &str, node: &str, disk: &str) -> 
         s.store
             .transaction(move |db| {
                 forget_deleted_disk(db, &run_id, &node_id, &disk)?;
+                if db.0.changes() != 0 {
+                    db.audit(
+                        "node.disk.forgotten",
+                        &json!({
+                            "nodeId": node_id,
+                            "runId": run_id,
+                            "remoteErasureConfirmed": false,
+                        }),
+                    )?;
+                }
                 crate::environment_expiration::forget_purge_release(db, &run_id, &node_id)
             })
             .await?;
@@ -193,10 +217,18 @@ pub(crate) async fn delete_retired_disk(
     if forget_revoked_disk(s, run, node, retirement.physical_id()).await? {
         return Ok(());
     }
-    let native = s
-        .store
-        .node_boundary(node)
-        .await?
+    let record = s.store.node_boundary(node).await?;
+    if retirement.stale_disk
+        && node != crate::nodes::LOCAL_NODE_ID
+        && !record
+            .as_ref()
+            .is_some_and(crate::nodes::stale_cleanup_reachable)
+    {
+        return Err(Error::unavailable(
+            "Old disk cleanup will retry when the node reconnects.",
+        ));
+    }
+    let native = record
         .as_ref()
         .is_some_and(crate::native::policy::node_native);
     let request_timeout = if native {
@@ -386,8 +418,6 @@ async fn files(s: &Service, chat: &Value) -> Result<()> {
 
 /// Deletes every record of a conversation and its run.
 fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
-    crate::interactive_reply::notebook::forget(db, cid)?;
-    crate::interactive_reply::operations::forget(db, cid)?;
     let [side_questions, open_side_questions, used_side_questions] =
         crate::chats::side_question_prefixes(cid);
     for prefix in [side_questions, open_side_questions] {
@@ -404,6 +434,27 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
             used_side_questions,
             format!("{used_side_questions}\u{10ffff}")
         ],
+    )?;
+    // Older installations can still have private notes, proposals and receipts.
+    // Include both the conversation's records and its agent's notes in other chats.
+    for prefix in [
+        "reply-notebook",
+        "reply-action",
+        "reply-action-id",
+        "reply-proposal",
+        "reply-plugin-read",
+    ] {
+        let start = format!("{prefix}:{cid}:");
+        db.0.execute(
+            "DELETE FROM kv WHERE key >= ?1 AND key < ?2",
+            rusqlite::params![start, format!("{start}\u{10ffff}")],
+        )?;
+    }
+    let agent = crate::auth::digest(&format!("agent:{cid}"));
+    db.0.execute(
+        "DELETE FROM kv WHERE key >= 'reply-notebook:' AND key < 'reply-notebook;' \
+         AND (instr(key, ?1) > 0 OR instr(key, ?2) > 0)",
+        rusqlite::params![format!(":private:{agent}:"), format!(":receipt:{agent}:")],
     )?;
     // Physical purge already fenced execution and deleted/forgot every disk.
     // Retire admission that never reached checkpoint publication as well.
@@ -546,7 +597,11 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(&json!({ "id": "run", "taskId": "chat", "status": "succeeded", "createdAt": 0 }))?;
                 db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
+                let note = format!("reply-notebook:elsewhere:private:{}:block", crate::auth::digest("agent:chat"));
                 let keys = [
+                    note.as_str(),
+                    "reply-notebook:chat:revision",
+                    "reply-proposal:chat:proposal",
                     "turn-speed:run",
                     "turn-returned:run",
                     "turn-settled:run",
@@ -568,7 +623,9 @@ mod tests {
                 }))?;
                 db.set("message-returned:returned", &json!("alice"), None)?;
                 db.set("message-returned:elsewhere", &json!("alice"), None)?;
+                db.set("reply-notebook:elsewhere:revision", &json!(3), None)?;
                 forget(db, "chat", "run")?;
+                assert_eq!(db.kv("reply-notebook:elsewhere:revision")?, Some(json!(3)));
                 for key in keys {
                     assert!(db.kv(key)?.is_none(), "{key}");
                 }

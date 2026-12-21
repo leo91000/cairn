@@ -301,49 +301,9 @@ freely composed ordinary messages.
 
 | Scope | Conversation operations |
 | --- | --- |
-| `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `preview_interactive_reply`, `read_reply_workspace`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
-| `manage` | `create_chat`, `fork_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `manage_reply_workspace`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
+| `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
+| `manage` | `create_chat`, `fork_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
 | `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `resolve_chat_delivery`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
-
-`read_reply_workspace` and `manage_reply_workspace` reach an interactive block's
-saved views and discussion. Call `read_reply_workspace` with
-`{"chatId":"…","args":{"op":"guide"}}` for the commands. Agents and public grants can read, save and delete their own views,
-publish and revoke their own publication, comment and resolve. Recording a shared decision needs a person in the
-Cairn apps. Preparing or executing an artifact write and changing the workspace
-policy need the installation owner in the apps; both tools return an explicit
-refusal. Among people, only the installation owner (in the apps or with their
-public grant) runs data queries and plugin reads. The installation owner, in the apps or
-with their public grant, also revokes other people's shared views and resolves
-their comments. A public grant needs the `read` scope for workspace reads, and both
-`read` and `manage` for `manage_reply_workspace`. Reading a chat's views,
-comments and decisions counts as reading content from other writers (ADR-0075). The
-guide and policy do not; an operation read counts like `get_chat` of that chat.
-
-`preview_interactive_reply` accepts an empty object for the current authoring
-guide. Supply `source` as a JSON string without Markdown fences and optional
-`values` keyed by component ID to exercise a local scenario. Arguments are
-limited to 64 KiB. Read `preview.nodes`, `preview.values`, `preview.errors`
-and `preview.valid` to inspect the result. A required field can legitimately
-start unanswered. Correct a document diagnostic in `preview.error` before
-embedding the returned `markdown` in an agent reply. The block uses the
-authored defaults, excluding simulated edits. Include the conclusion and
-assumptions in ordinary text and keep secrets out of both arguments.
-
-The public and installation operations use the same evaluator as the
-`cairn_workspace` tool in ordinary agent turns. An optional `bind` on a
-top-level node resolves up to 12 authorized resource references per document
-at preview time. See the [snapshot and decision guide](../packages/interactive/decisions.md).
-The Markdown contains a copy of the resolved data or an immutable media ID.
-Check the audience before sharing it. Rendering a reply never runs those
-lookups or submits an answer.
-
-For a follow-up, review `preview.review` and explicitly use
-`send_chat_message` or `fork_chat` followed by a separate send. For
-a document linked to a Cairn question, check `list_chat_questions`
-and submit the reviewed comment and selections via `answer_chat_question`
-with a stable message UUID. Check its `messageId` before retrying.
-A question ID refers to an immutable questionnaire. A changed target or
-reply revision requires fresh review. Access to preview grants no write scope.
 
 `list_chats` lists active conversations, with agent/project filters. Lists and
 `get_chat` take `offset` and `limit` (default 50, maximum 100); follow `nextOffset`
@@ -468,7 +428,7 @@ it. File IDs are checked against the specified chat. These tools accept no host
 filesystem paths. Agents publish new deliverables from their current workspace
 using the existing `cairn_workspace.publish_artifact` tool.
 
-For images and videos, paste the successful publication’s `inlineMarkdown` into
+For images, videos and HTML previews, paste the successful publication’s `inlineMarkdown` into
 the agent reply. The syntax is `![description](artifact:<id>)`. Use the exact
 version ID in that conversation. Never embed GitHub `user-attachments` or
 private URLs. The reference grants no access. Readers of chat history through
@@ -535,8 +495,8 @@ consent from the owner.
 
 | Scope | Operations |
 | --- | --- |
-| `read` | `list_agents`, `list_agent_accounts`, `list_models`, `list_projects`, `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `preview_interactive_reply`, `read_reply_workspace`, `preview_schedule`, `list_skills`, `read_skill`, `list_mcps` |
-| `manage` | `save_agent`, `update_agent`, `save_project`, `create_chat`, `manage_reply_workspace`, `create_hook_rule`, `replace_hook_rule`, `mark_read`, `snooze_chat`, `save_skill`, `edit_skill_files`, `create_mcp`, `update_mcp`, `probe_mcp`, `test_mcp`, `disconnect_mcp`, `delete_mcp` |
+| `read` | `list_agents`, `list_agent_accounts`, `list_models`, `list_projects`, `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `preview_schedule`, `list_skills`, `read_skill`, `list_mcps` |
+| `manage` | `save_agent`, `update_agent`, `save_project`, `create_chat`, `create_hook_rule`, `replace_hook_rule`, `mark_read`, `snooze_chat`, `save_skill`, `edit_skill_files`, `create_mcp`, `update_mcp`, `probe_mcp`, `test_mcp`, `disconnect_mcp`, `delete_mcp` |
 | `run` | `send_chat_message`, `run_hook_rule`, `stop_chat`, `resume_chat` |
 
 `list_models` returns a coding agent's catalog as the app's picker shows it, including `connected` (also returned by `task_models`), which is false when runs need an account to be connected or resumed. Codex can also use an existing legacy host login. The apps direct owners to Connections and retain the conversation's or saved agent's selection. The catalog also includes each Codex model's `serviceTiers` (speed id, Codex's name and usage description, `limited` when some signed-in account able to run the model lacks it or cannot confirm it) and Codex's catalog `defaultServiceTier`, which Cairn does not apply. Agents (`save_agent`, `replace_agent`) and messages (`send_chat_message`, `edit_chat_message`) accept `speed`: a tier id, `standard`, or empty to inherit the agent's or conversation's speed, otherwise Standard. A message naming the coding agent of the conversation's latest turn keeps that turn's speed, as the apps show it, while an omitted model and reasoning come from the agent; an edit that omits `speed` keeps the queued one. Before each Codex turn with a faster speed, the run checks it against the model list of the Codex process running the turn; `get_run` events then include a `status` event when its outcome changes for the message: `payload.speed.applied` is `standard` when the turn runs at Standard, `payload.speed.confirmed` is `true` when both the Codex process and the account's recent catalog list the tier for the model and the turn asks for it (a request: the account's plan decides), and `payload.speed.unconfirmed` is `true` when the speed cannot be confirmed for the account and model (a model list could not be read or does not name the model exactly, or the account's catalog is unknown or older than 30 minutes), as the apps show it. Use a `serviceTiers` id from `list_models` or `standard`; Cairn sends Standard for another id, such as Codex's own `fast` alias, since Codex's list does not name it for the model, and the notice says so. A speed is rejected when the turn runs with Claude Code or OpenCode, named by the message or inherited from the queue or conversation. `replace_agent` replaces every setting: send the agent's `speed` to keep it, since an omitted or empty one runs at Standard, and a speed is rejected for a Claude Code or OpenCode agent.
@@ -734,6 +694,21 @@ is unnecessary for an already expired environment. A confirmed migration expires
 the environment, with no disk reuse, transfer or conversion. History, attachments
 and artifacts remain. An explicit owner may adopt the conversation into their
 native grant; installation agents retain their bounded parent grant.
+
+On public MCP and `cairn_installation`, inspect `staleDisks` in `list_nodes`.
+Use `delete_stale_disks` with `nodeId`, `confirm: true` and a fresh UUID as
+`operationId` to permanently remove detached disks on that node. Omitting
+the ID asks the server to allocate it. Supplying it allows a caller to recover
+even if the first response is lost. For seven days, submitting the same ID
+on the same node returns the original batch without adding new disks.
+
+Poll `get_stale_disk_cleanup` with `nodeId` and `operationId` while `pending`
+is positive. Both operations require public `manage` scope or a live installation
+grant. Each of the `total` disks is either confirmed (`freed`), refused or
+unconfirmed (`failed`), waiting for a background retry (`retrying`) or still
+in progress (`pending`). `freedMiB` sums confirmed inventory allocations.
+The node measures physical space separately. The worker continues independently
+of the client and retries even after the status lookup expires.
 
 `move_to_node` on HTTP, public MCP, `cairn_installation` and the agent workspace
 uses the same expiration and requires `discardWorkingFiles: true` while files

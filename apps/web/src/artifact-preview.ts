@@ -1,3 +1,13 @@
+export const codePreviewBytes = 512 * 1024
+
+export function documentPreviewBytes(kind: string, rendering?: 'page' | 'table') {
+  if (kind === 'markdown')
+    return 2 * 1024 * 1024
+  if (rendering === 'page')
+    return 25 * 1024 * 1024
+  return codePreviewBytes
+}
+
 export interface TablePreview {
   rows: string[][]
   columns: number

@@ -1,5 +1,26 @@
 # Android 0.6.0 / web parity
 
+## Sélecteur de modèle compact
+
+Dans le chat et les réglages de l’agent, les onglets des assistants précèdent
+une liste défilante. La recherche filtre les modèles par nom, identifiant et
+assistant connecté. Elle charge les autres catalogues après vérification des
+connexions. Chaque résultat précise son assistant. Les réglages du modèle actif
+restent sous la liste pendant le filtrage. Le web utilise des boutons segmentés
+et Android conserve le curseur natif de raisonnement et les boutons de vitesse
+dans la feuille du bas. Les deux reprennent les vitesses du catalogue Codex,
+y compris Ultra Fast si disponible, et signalent les limites liées aux comptes.
+Les deux outils disposent déjà des catalogues et des mêmes choix via
+`list_models`. La recherche est locale. L’événement `model_picker_opened`
+indique uniquement l’assistant et le contexte d’ouverture.
+
+## Identité visuelle Ember
+
+Les deux applications affichent les trois pierres sculptées de Cairn. Android
+utilise une icône adaptative et conserve le texte natif à côté du symbole.
+Le web utilise le lettrage vectoriel. Les petites icônes de notification et
+le lanceur Android en mode monochrome reprennent la silhouette des trois pierres.
+
 ## Réponses en direct
 
 Dans les deux lecteurs, les titres rythment la réponse et les colonnes d’un tableau
@@ -104,8 +125,6 @@ commentaires et chaînes du langage indiqué (`#` en Python ou shell, `--` en SQ
 Le fondu d’arrivée part de la couleur propre du texte (lien, citation, code).
 Les diagrammes et les aperçus de données structurées conservent leurs
 commandes dédiées. Comme pour la copie du message, le presse-papiers est local.
-Le texte placé autour des blocs `cairn-ui` utilise ce même lecteur ; seule sa
-dernière partie est traitée comme en cours d’écriture.
 Les agents autorisés retrouvent le Markdown de la réponse avec
 `read_chat_timeline` et, en cas de troncature, `read_chat_content` dans
 le MCP public et dans `cairn_installation`. Les droits restent inchangés.
@@ -147,264 +166,26 @@ sert la page elle-même avec la politique de contenu du chargeur web en en-tête
 (origine opaque, ressources HTTPS, ni cadre chargeant une autre adresse ni envoi de formulaire),
 sans pont JavaScript, cookies, stockage, fichiers ni navigation de la page
 principale ; un rechargement la sert à nouveau, ancres comprises, sauf après un changement d’adresse par `history.pushState` (comme sur le web). Un lien vers une autre adresse ne fait rien sur Android, alors que le web l’ouvre dans le cadre de la page. Android exécute ces pages même
-sans le réglage Beacon, uniquement dans le lecteur de livrables et pour la page
-ouverte : les pièces jointes HTML restent sans script. Les images SVG restent sans
+sans le réglage Beacon, dans le lecteur de livrables pour la page ouverte ou
+dans une réponse après activation explicite. Changer de conversation arrête
+l’exécution dans le message. Les pièces jointes HTML restent sans script. Les images SVG restent sans
 script ni réseau sur les deux plateformes. Sur Android, si le
 processus de rendu est arrêté, le lecteur propose de réessayer et laisse
-la source et l’enregistrement accessibles. Les fichiers HTML au-delà de 1 Mo
-sur Android ou de 512 Ko sur le web se téléchargent pour une lecture complète.
-La vue source HTML permet de copier le texte original. Sur Android, au-delà
-de 320 000 unités UTF-16, le lecteur propose d’enregistrer le fichier pour
-éviter de dépasser les limites du presse-papiers.
+la source et l’enregistrement accessibles. Les deux lecteurs affichent les pages HTML publiées
+jusqu’à 25 Mio et le Markdown jusqu’à 2 Mio. Au-delà, le web propose le
+téléchargement et Android conserve un extrait. Pour le reste du code, le web
+garde sa limite de 512 Kio et Android son extrait de 1 048 576 unités UTF-16.
+La vue source HTML sur le web affiche au plus 524 288 unités UTF-16 et
+permet de copier le texte original complet. Android lit la page directement
+depuis le cache et limite l’extrait source à 1 048 576 unités UTF-16. Si la source est tronquée
+ou dépasse 320 000 unités UTF-16, Android propose d’enregistrer le fichier
+pour éviter de dépasser les limites du presse-papiers. La même limite de
+320 000 unités UTF-16 s’applique à « Copier tout le texte » en Markdown.
+La sélection de passages reste disponible pour les textes plus longs.
 
 Ces interactions sont locales. Le MCP public et `cairn_installation` exposent
 déjà les versions et les octets via `list_chat_artifacts` et
 `read_chat_artifact`. Le partage et la suppression conservent leurs droits.
-
-## Réponses interactives
-
-Dans une réponse d’agent, les blocs `cairn-ui` utilisent le même évaluateur
-borné sur Android, le web et les outils MCP. Android dessine les contrôles
-en Compose et les graphiques sur un Canvas accompagné d’un tableau lisible.
-Seul le programme empaqueté avec l’application tourne dans QuickJS. Les
-messages, les données et les choix lui parviennent comme des valeurs JSON.
-Les fichiers, les citations et les liens gardent les lecteurs Markdown
-existants. La rédaction d’un suivi ne déclenche aucun envoi.
-
-Un bloc ouvert pendant la diffusion attend sa fermeture. Une nouvelle
-révision de la carte conserve les modifications locales compatibles grâce
-aux identifiants de carte, de bloc et de champ. Si le nouveau document les
-refuse, l’application signale leur réinitialisation. Un nouveau message
-commence avec ses propres valeurs. Sur Android le modèle de vue garde en
-mémoire les 32 derniers brouillons interactifs, y compris après rotation
-ou recyclage de la ligne. Un changement d’installation ou de compte efface
-ce cache. Le Web conserve les choix tant que le bloc reste monté.
-Le mode texte seul s’applique à toutes les réponses sur l’appareil.
-L’interaction ou la prise de focus d’un contrôle suspend le suivi automatique
-des nouvelles lignes. « Copier le message » copie le texte d’origine avec les
-résumés des blocs, sans inclure les choix ou les valeurs saisis localement.
-« Voir la source » conserve le document d’origine.
-
-Le tableau mobile fait défiler ses colonnes et ouvre les détails de la ligne
-dans la largeur du téléphone. Une pression sur un en-tête change le tri.
-« Ajouter au brouillon » ajoute un résumé modifiable au texte déjà saisi.
-Le bouton disparaît en lecture seule ou pendant la modification d’un
-message en attente. Un format inconnu conserve le résumé et la source.
-
-`InteractiveReplyDeviceTest` rejoue les exemples communs et vérifie le
-rendu à 320 dp, les modifications pendant la diffusion et la sélection
-de lignes. `ReplyDraftsTest` vérifie la séparation des brouillons.
-
-### Décisions et exploration de données
-
-Les deux applications conservent les valeurs locales quand une réponse est
-agrandie, ouverte dans un dialogue ou réduite. On peut annuler, rétablir,
-comparer trois scénarios et reprendre une copie. Les champs répétables, les
-étapes conditionnelles, le classement et les galeries utilisent le même document
-que le MCP. Android utilise des champs avec indications et suggestions, le web
-ajoute les sélecteurs du navigateur pour les dates, les heures et les couleurs.
-Les fuseaux sont des décalages UTC fixes. La révision désigne le contenu
-présenté et ne donne aucun droit.
-
-Les tableaux, graphiques et diagrammes proposent une sélection par ligne,
-une plage et des contrôles accessibles. Le web dessine en SVG et Android
-sur Canvas. Le détail reste lisible dans le tableau. La validation d’une
-grille reste locale. La revue de correctifs, les journaux, les régions d’image,
-les pages et les extraits temporels préparent une question. Une région
-annote le fichier original et ne masque pas les autres pixels. Seul un geste
-explicite ajoute une pièce jointe au brouillon.
-
-Les choix de ressources et les données CSV ou JSON proviennent d’un
-instantané construit par l’installation après contrôle des droits. Le texte de
-l’agent est séparé du statut de la conversation et des reçus. Un questionnaire
-actif s’ouvre dans le formulaire Cairn avec son commentaire proposé. Il faut
-toujours vérifier et envoyer la réponse. Les actions de brouillon, de fork et
-d’envoi conservent leurs contrôles habituels. Les outils utilisent
-`preview_interactive_reply`, les lectures autorisées et les commandes de
-question et de conversation existantes.
-
-Les exports CSV et JSON et la copie Markdown restent locaux. Android écrit
-le PDF dans le document choisi, le web utilise la boîte de dialogue
-d’impression. Le banc d’essai du dépôt est un outil de développement web.
-Le corpus, les tests Compose sur appareil et les parcours Playwright couvrent
-les mêmes calculs et les principaux gestes.
-
-### Cartes, traces et automates
-
-Les nœuds `map`, `trace` et `machine` partagent le calcul de `reply.js` :
-couches, mesure de distance, zoom 1×, 2× et 4×, déplacement, mode cascade ou
-flammes, détail de la source et des journaux, transitions déclarées. Le web
-dessine en SVG, Android sur Canvas. La lecture automatique ne démarre que sur
-un geste explicite et s’arrête quand le bloc sort de l’écran : le web suit
-`IntersectionObserver` et la visibilité de la page, Android le cycle de vie et
-la position du composant. Elle est désactivée avec `prefers-reduced-motion`
-sur le web et quand `ValueAnimator.areAnimatorsEnabled()` est faux sur
-Android, qui affiche alors « Animations réduites · Avance manuelle ». Les
-libellés des contrôles sont en anglais sur le web et en français sur Android.
-Chaque filtre de couche porte la pastille de couleur de ses marques, et le
-cadre annonce ses raccourcis clavier (Entrée, Espace, plus et moins, flèches)
-comme le groupe étiqueté du web, et ne les prend que lorsqu’il a lui-même le
-focus, comme `@keydown.self`. Une région cède le toucher au point ou au
-tracé qu’elle contient, comme le dessus du SVG sur le web. Une épingle se
-touche là où elle est dessinée, sur sa tête au-dessus du point comme sur son
-étiquette en dessous, avec une marge de 8 dp, comme les éléments HTML des
-épingles du web ; entre deux épingles, la plus proche l’emporte, puis celle
-du dessus. Zoomée, une trace ne se déplace qu’à gauche et à droite, sans
-boutons Haut et Bas ni flèches verticales, comme sur le web. La pastille 📏 arrondit la distance (au kilomètre dès 100 km, sinon au dixième) sur les deux
-plateformes, Android avec une virgule décimale ; la légende du programme emploie le même arrondi
-avec un point décimal (sans locale).
-L’automate n’a pas de liste : ses boutons nomment les états suivants.
-`InteractiveReplyDeviceTest` couvre la sélection, la mesure, les couches, le
-zoom, le détail d’une trace et les transitions, et l’avis d’animations réduites
-quand l’appareil les désactive. Le parcours Playwright de `chat-rendering`
-couvre en plus la lecture automatique et `prefers-reduced-motion`.
-
-### Espace de travail d’un bloc
-
-Un bloc doté d’un identifiant propose **Espace de travail** hors diffusion.
-Android exécute dans QuickJS le programme fixe `workspace.js` partagé avec le
-web, dans le même contexte que l’évaluateur qu’il reçoit comme rappel
-`interactive`. Il en dessine la vue (texte sélectionnable, boutons et champs
-bornés) et n’exécute que ses effets prévus : `read_reply_workspace` ou
-`manage_reply_workspace`, une seule demande à la fois par bloc, la copie
-d’un lien `…/chats/{id}?block={bloc}` et la restauration des valeurs et
-scénarios compatibles. Une erreur Cairn garde son statut HTTP ; une coupure
-ou un relais sans confirmation laisse le résultat inconnu, à vérifier avant
-toute nouvelle écriture. Les rafraîchissements n’ont lieu que si le panneau
-est visible et l’écran actif, sans minuteries cumulées ; une saisie, un
-changement du bloc ou la lecture ne repoussent pas l’échéance. Seule une
-demande en cours affiche « En attente de Cairn… » et désactive les boutons,
-comme `aria-busy` et `aria-disabled` sur le web (où les boutons restent focalisables
-pendant la demande pour ne pas perdre le focus clavier) ; la pastille ne pulse pas, comme sur le web, et
-garde ainsi son contraste. Comme les régions `aria-live` toujours montées du
-web, deux régions annoncées restent composées en permanence (1 dp, sans
-quoi TalkBack n’annonce pas un nœud qui apparaît avec son texte) et masquées à
-l’accessibilité tant qu’elles sont vides pour éviter un arrêt de TalkBack : l’une
-annonce l’attente, l’autre la ligne de message du programme quand elle change
-(« Enregistré », un refus, un conflit), suivie après une réponse perdue de
-l’avis « Résultat inconnu… » qui précède le bouton de vérification. Une ligne
-de danger, une erreur ou un résultat inconnu est annoncé de façon assertive,
-les autres résultats et avertissements poliment ; l’état d’ouverture du
-panneau ne dit rien. Android y ajoute l’avis « Espace de travail
-indisponible ». Un
-rafraîchissement est sauté tant qu’une évaluation tourne. Une action de la
-personne qui arrive pendant un rafraîchissement ou l’ouverture attend la fin de
-cette évaluation, et de la demande qu’elle lance, puis s’exécute : aucune
-pression n’est perdue à cause d’un rafraîchissement. Une seconde pression
-pendant une action en cours reste ignorée. Le web évalue de façon synchrone et
-n’a pas ce cas. Chaque section de la vue (carte, onglets, rangée de boutons,
-champ, ligne) a une clé tirée de son contenu et non de sa position, comme les
-clés du web : un champ garde sa saisie, son focus et le clavier quand des cartes
-apparaissent au-dessus de lui, par exemple « Ma vue enregistrée » et la
-comparaison après la première sauvegarde automatique.
-
-Le modèle reste dans le modèle de vue pendant le défilement, l’agrandissement
-et la rotation. Comme sur le web, au plus 32 modèles restent en mémoire : le
-plus ancien qui n’est ni affiché ni occupé part, même ouvert. Android limite
-chaque évaluation à 2 s et 32 Mio ; au-delà, le panneau l’indique et propose
-de réessayer, comme le web quand le programme échoue. Le web n’a pas cette limite.
-Seule une écriture qui porte un identifiant de requête laisse, après une réponse
-illisible, une requête à vérifier ; un reçu ou la politique se revérifient d’eux-mêmes.
-Fermer l’app abandonne les modèles avant d’annuler leurs demandes : une écriture
-en cours ne laisse pas de requête à vérifier, comme sur le web. Différence :
-changer d’installation ou de compte sur Android abandonne aussi les modèles en
-mémoire, sans requête à vérifier ; le web garde les siens par installation
-jusqu’à la déconnexion. Quand une conversation est supprimée ou quitte la
-liste, ses modèles s’arrêtent et ses instantanés sont effacés pour tous les
-comptes de l’installation ; comme `dispose(true)` du web, un panneau ouvert
-reste affiché avec « Cette conversation n’est plus disponible. », sans
-bouton, champ ni demande, et un panneau fermé disparaît. Le refermer puis le
-rouvrir repart d’un modèle neuf, comme un panneau remonté sur le web. Le dernier modèle reçu est chiffré sur l’appareil par
-installation, compte, rôle, conversation, message, bloc et révision, dans la
-limite de 256 Kio par instantané (en octets UTF-8 ; le web compte des
-caractères UTF-16). Android en garde au plus 64,
-le web s’en remet au quota du navigateur et garde sa copie en clair dans le
-stockage local. Il est rouvert comme
-instantané ancien hors ligne. Une écriture au résultat inconnu y reste
-jusqu’à la réponse suivante, pour être vérifiée après un redémarrage. Un
-panneau rouvert redemande la liste tant que sa copie est ancienne, absente ou
-révoquée, comme sur le web ; une modification du bloc ne fait que redessiner
-le panneau. Un panneau ouvert le reste sur une nouvelle révision du bloc.
-Une révocation, une nouvelle révision ou la déconnexion efface l’instantané ;
-il expire après sept jours. Android passe `fr` au
-programme et l’affiche en français. Le lien copié ouvre le bloc sur le web, dans le dernier message qui porte cet
-identifiant ;
-Android n’intercepte pas encore ces liens. `ReplyWorkspaceTest` évalue le
-programme empaqueté avec Node, faute de QuickJS sur la JVM, et vérifie les
-demandes, les échecs, la double pression, une pression pendant un
-rafraîchissement, les rafraîchissements, le focus d’un champ quand des cartes
-apparaissent au-dessus, la partition et la suppression des instantanés (dans un dossier non chiffré),
-l’éviction et la restauration, les régions annoncées (attente, réussite polie,
-résultat inconnu assertif), la fermeture de l’app pendant une écriture (par le
-modèle de vue) et la conversation qui quitte la liste. Le chiffrement par Keystore, la limite de
-taille et l’effacement à la déconnexion n’ont pas de test automatisé.
-
-
-### Langage visuel commun (2026-12-19)
-
-Les deux applications dessinent les blocs interactifs et leur espace de travail avec les
-mêmes repères : cinq tons doux (ciel, menthe, soleil, pêche, lilas ; `warn` donne
-soleil, `info` lilas, `danger` pêche) en clair et en sombre, la même suite de couleurs
-pour les séries, les couches de carte, la profondeur des traces et les avatars, des
-cartes arrondies, des pastilles, des bulles de discussion (initiales ou 🤖, couleur
-stable par auteur, décision en menthe ; les initiales sont les deux premiers points de
-code du dernier segment et la couleur vient de la même empreinte non signée sur 32 bits
-que `avatar` du web, vérifiées par `ReplyAvatarTest`) et des boutons principaux « 3D ». Android lit
-les attributs `style`, `tone`, `icon`, `card`, `who`, `meta` et `selected` émis par
-`workspace.js` ; les onglets n’ont plus de préfixe « • » et gardent l’état `selected`
-(le web garde `aria-current`). Les icônes emoji sont décoratives : `aria-hidden` sur
-le web, exclues de la sémantique sur Android, si bien que le nom accessible reste le
-texte. La carte (fond d’eau et de terres décoratif, épingles, tracés en pointillés,
-régions translucides), la cascade des traces et le flux d’états de l’automate sont
-dessinés sur Canvas, le web en SVG et HTML. Les animations (pression des boutons,
-valeurs qui « sautent », onglet choisi, chevrons, halo pulsé de l’état courant)
-disparaissent quand `ValueAnimator.areAnimatorsEnabled()` est faux, comme avec
-`prefers-reduced-motion` sur le web.
-
-En clair, le corail, la menthe et le soleil de la suite sont plus foncés (`#b4501f`,
-`#24845a`, `#8a6a0c`) pour garder un contraste de 3:1 sur les fonds et l’eau de la
-carte, avec un texte blanc sur chaque série ; en sombre, le lilas passe à `#a593f0`
-(encre `#16151d`) pour garder au moins 3:1 sur la terre sombre de la carte, tandis que
-corail, menthe et soleil gardent `#e8743b`, `#2f9e6a` et `#d9a21b`. Les séries d’un graphique prennent sept couleurs dans l’ordre (marine,
-corail, menthe, lilas, soleil, sarcelle `#0f7a82`/`#2fb3b5`, rose `#b8336f`/`#e86a9e`,
-alors que les couches de carte et les avatars gardent les cinq premières) ; seuls la ligne cible, les pas
-négatifs d’une cascade et le chemin critique d’un calendrier, d’une chronologie ou
-d’un Gantt gardent la couleur de danger, et les repères sont atténués
-(`plotPaint`, vérifié par `ReplyPlotPaintTest`). Un filtre de couche ou de série
-désactivé est barré et atténué, en plus de son état non coché pour TalkBack
-(`aria-pressed="false"` sur le web). Le halo de sélection est un ambre foncé
-`#a35f00` en clair, à au moins 3:1 sur la surface, l’encart et l’eau de la carte, et
-`#f5b84a` en sombre : il entoure l’étiquette de l’épingle choisie, la barre de trace,
-la région ou le tracé choisi et la ligne choisie de la liste, qui porte aussi une
-coche ✓ (décorative) et une barre épaisse côté début, comme sur le web. Les boutons
-principaux sont marine en clair et `#2f6ec7` avec un texte blanc en sombre, où la
-marque pâle se lirait comme désactivée ; un segment choisi est blanc en clair et
-marine `#21354c` en sombre, comme le web. L’icône du bloc vient de son premier nœud significatif, après les mises en
-page, titres, textes et séparateurs, avec la même table que `replyIcon` du web (une case
-à cocher donne 📝, une table avec graphique 📈, une galerie 🖼). Hors avertissement, un
-badge est ciel et un encadré lilas avec 💡. Dans l’espace de travail, un premier élément
-`status` hors carte (« Enregistré », « Règles appliquées ») s’affiche en pastille dans
-l’en-tête ; la carte « Ma vue enregistrée » porte une bordure en pointillés sur les deux
-plateformes ; un commentaire résolu garde la bulle neutre avec une bordure menthe. Les
-choix uniques en segments (champ `segmented`, présentation d’une galerie, mode d’une
-trace, niveaux de zoom `1×`/`2×`/`4×`) sont des boutons radio pour TalkBack, et seuls les onglets de l’espace de travail
-et du nœud `tabs` sont des onglets ; le web y emploie des boutons radio (champ), une
-liste déroulante (galerie) et `aria-pressed` (mode de trace et zoom). Les barres de progression
-(`bar`, `progress`) annoncent leur valeur entre 0 et le maximum. Android relit le réglage
-des animations à chaque retour au premier plan.
-
-Différences voulues : Android ignore l’attribut `title` (instant exact en infobulle) ;
-un filtre désactivé garde le fond de surface (le web passe au fond de survol) et un
-bouton principal désactivé reste à 45 % d’opacité (le web passe au fond de survol avec
-un texte atténué) ;
-les titres utilisent Manrope 700, seule graisse embarquée ; les boutons ronds de
-déplacement de la carte portent leur nom (« Gauche », « Droite », « Haut », « Bas »)
-en description de contenu ; le champ d’un `slider` passe sous sa piste dans une
-colonne étroite ; l’en-tête de l’espace de travail rappelle « Bloc · identifiant » ;
-dans un nœud `steps`, « Précédent » et « Suivant » occupent la première ligne, les points
-et « Étape n / m » passent dessous pour ne jamais être écrasés à 320 dp (le web les met
-entre les boutons et passe à la ligne). Comme sur le web, seul le bouton qui mène à la
-revue (« Vérifier », « Review ») est principal ; « Suivant » reste secondaire.
 
 ## Fork de conversation
 
@@ -446,10 +227,22 @@ Voir [Cairn Live](../../../docs/LIVE.md).
 Les deux applications résolvent `![description](artifact:<id>)` parmi les
 versions de la conversation sur l’installation active. Un clic ouvre le
 fichier. Une version supprimée ou inconnue reste signalée comme indisponible.
+Les aperçus réservent leur place dès le premier affichage selon les dimensions
+connues, ou en 16:9 par défaut. Un indicateur animé laisse place au média en
+fondu ou à un message d’erreur avec accès au fichier. Le web ajoute un reflet
+et un léger zoom, désactivés si la réduction des animations est demandée.
+L’action vidéo se trouve dans le cadre, en haut à droite ou sous le message
+d’erreur. Elle disparaît pendant la lecture sur le web. Sur Android, toute
+la vignette reste tactile.
 Le web lit aussi les vidéos sur place et remplace les images externes en
 échec par des liens. Android affiche la vignette vidéo disponible et ouvre le
 lecteur natif au toucher. Pour limiter les téléchargements, Android affiche
 un bouton si une image sans vignette dépasse 10 Mio ou utilise le format SVG.
+Les pages HTML publiées de 512 Kio ou moins apparaissent dans le message avec
+un aperçu sans script ni réseau. Le lecteur peut les exécuter sur place puis
+arrêter les scripts, selon les mêmes règles que dans le lecteur de fichiers.
+Sur le web, cette commande dépend du domaine de contenu configuré. Un lien
+ouvre le fichier complet, y compris au-delà de cette limite.
 Les images externes restent des liens sur Android. Dans un tableau, Android
 conserve les descriptions dans les cellules et affiche les aperçus juste en
 dessous, dans l’ordre de lecture.
@@ -1479,6 +1272,7 @@ The public MCP and built-in installation tool return the same inventory fields.
 | Compressed conversation history | Web and Android negotiate HTTP compression through the relay and gzip on the direct DataChannel; both direct clients decode gzip and retain the 8 MB decoded-response limit. Older browsers without DecompressionStream request identity. History windows share a 256 KiB gzip event budget, at most 1,000 events, and a 4 MiB decoded ceiling; a single oversized event remains whole for cursor progress. The opening window counts 300 summarized events or five user messages, and forward batches 100 summarized events, within their raw-byte limits (see Summarized activity). Public MCP and cairn_installation read complete events through read_run_history, retaining their existing bounded previews and chunked full-content reads, and opened activity through read_run_activity. SSE stays uncompressed so live events arrive promptly; direct streaming paths, including shared and private artifact files and their JSON errors, request identity; the installation also forces identity on direct streams. Both readers retain a visible row's offset when older pages arrive; web corrects missed native anchoring after a large prepend, Android retains its lazy-list item key and offset. | Web direct-transport tests; Android DirectTransportTest; backend live, relay, mcps and installation_mcp suites; browser/network qualification. |
 | Typed events and history (#407) | Both apps use Rust-generated durable event and history-page models; run windows use the generated `readRunHistory` GET client. UI windows carry summarized activity whose details are read when opened (see Summarized activity); tool windows use bounded previews with full chunked content available. Connection-local text deltas, durable cursor/history revisions, encrypted caches, backwards pages and native presentation stay unchanged. Public MCP and `cairn_installation` share typed forward pages, explicit complete/truncated event previews, full digest-pinned UTF-8 reads and the backwards-window capability. Chat/wait/artifact payload interpretation remains with C1–C4 and its owning conversion tickets. | Shared Rust/TS/Kotlin corpus; live, durability, store_notifications, worker, mcps, installation_mcp and chat_process; browser live/reconnection/history journeys and Android live/cache/paging JVM/device journeys. |
 | Typed run actions (#406) | Web and Android use generated run, retry and snapshot models and generated queue/retry/cancel/cleanup calls. Resume retains the same run, chat history, session, workspace, attachments and checkpoint generation; retry creates a new run. A stopped chat resume may select model and reasoning from the saved provider, plus Codex speed, while requiring the current run and turn identities. The picker tracks an explicit model-default or effort choice separately from its raw value, so untouched inherited blanks stay blank and a same-model default choice can replace a saved effort. Model, provider, route, draft and saved-turn changes clear stale intent; speed changes do not. Both pickers submit the effective displayed speed: if a saved Codex tier is no longer offered, they show and submit Standard. At the API, empty Codex speed inherits the saved request, while explicit `standard` selects Standard; non-Codex speed remains empty. Web uses a picker dialog and radio chips; Android uses a native Material bottom sheet and filter chips. Public MCP and `cairn_installation` dispatch matching run/chat resume operations with their existing grants and identity checks. Cleanup keeps the existing retained-disk and dirty-worktree refusals. | Shared run/chat contract corpus and `chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan`; web same-provider resume journey in `tests/e2e/chats.spec.ts`; Android `BackgroundWaitCases.savedCodexQuotaResumeUsesExplicitSameModelDefaultEffort`, `savedCodexQuotaResumeKeepsExplicitEffortOverModelDefault` and `savedCodexQuotaResumeClearsDefaultIntentWhenReturningToConversationModel` on JVM/device |
+| Native continuation after manager restart | Web and Android use the same server recovery status while the node checks saved delivery. Both keep the existing Stop and pause controls and show the existing failure when the adapter cannot verify the session. No new client action or state. |
 | Automatic agent recovery | Both clients show a local countdown, five-attempt progress, expandable reason and cancel action in conversation and run views. Web uses English and Android French. Cancelling pauses the conversation or stops the run through existing authorized actions, also available to agents as `stop_chat` and `cancel_run`. Startup recovery preserves the pending message and workspace; account and fencing waits take precedence. | `run_retry` policy and worker restart/startup/budget/cancellation tests; countdown/cancel browser journeys; shared `RetryNoticeCases` on JVM and device |
 | Node privilege mode | Web node details show Native protected / Native administrator and a preview dialog; Android uses Natif protégé / Natif administrateur and a native Material sheet. Both preview affected agents, conversations, rules and trusted people, explain real host sudo, controlled interruptions and root's cooperative limits, require owner confirmation, and display effective mode separately from pending/applied/failed state. A node without a privilege report displays an unconfirmed effective mode. Each affected rule appears once even when it can start multiple affected agents. Both retain files/history and explain that returning to protected does not clean or restore the machine. Agent permission and node trust editors explain administrative host access; all-node/future grants require a node review. Conversation execution details distinguish the last attempt's mode from the node's confirmed mode, show pending/failed confirmation and blocked placement, and refresh the observed state while open without replacing unsaved placement choices. Both native removal commands delete Cairn-owned sudo policies before the account; protected startup removes owned rules for its username across older UID filenames. Public MCP and `cairn_installation` share `change_native_node_mode` and list observable state; delegated elevation requests await owner review. | Native backend and shared MCP admission regressions, browser node-mode flow, shared Compose node-mode cases and disposable native-runtime CI. |
 | Codex speed | Both clients show a Speed / « Vitesse » row in the chosen Codex model's card of the shared picker: the inherited default (agent's or conversation's speed, otherwise Standard: Cairn never claims Codex's catalog default, which its app server does not apply), Standard and each tier the catalog lists for that model, named and described with Codex's own words plus a link to OpenAI's usage rates; a tier not every signed-in account confirms says so. The speed is kept across model and reasoning changes, cleared when switching to Claude Code or OpenCode (which say they have no speed setting), saved on agents, sent with each message, restored when editing a queued message and shown on queued messages. A speed the chosen model lacks is flagged and never claimed by the trigger; before each turn the run checks the speed against its Codex process model list, and the conversation shows a notice when the turn runs at Standard (“This turn runs at Standard speed” / « Ce tour passe en vitesse Standard »), when Codex cannot confirm the speed (“Speed not confirmed for this turn” / « Vitesse non confirmée pour ce tour »), or when Codex lists it and the turn asks for it (“Selected speed requested for this turn” / « Vitesse choisie demandée pour ce tour »), once per message and outcome; the picker label says a speed not every account confirms is requested, and queued messages and the Android agent overview always call a faster speed requested (“Fast speed requested” / « vitesse Fast demandée »). Android uses Material filter chips in its bottom sheet and a gauge vector; web uses radio chips in its dialog and the Lucide gauge icon. No parity difference beyond presentation; the same values reach the public MCP and `cairn_installation` (`list_models`, agent and message `speed`). | `SpeedsTest`, `ModelPickerTest.speedIsKeptAcrossModelsAndOnlyClaimedWhereCodexOffersIt`, `EngineStatusTest` / web `engine-status.test.ts` Standard-speed notice, web `speeds.test.ts`, `agent-access.test.ts`, `models.spec.ts` speed journey, backend `codex`, `chat_process` and `installation_mcp` speed tests |
@@ -1527,6 +1321,7 @@ The public MCP and built-in installation tool return the same inventory fields.
 | Plugin grant review context | Before saving plugin grants, both apps review which plugin access changes and what those grants allow. A new agent starts without plugin access until its owner selects contributions. Full instance revocation uses the reduction warning on both clients and still requires confirmation. Instructions appear as a grant only when Rust `str::trim` would retain text; web and Android use Rust's Unicode whitespace set, including U+0085 and excluding U+001C–U+001F. These screens configure plugin rights only; no-code hook rules are configured separately. | Web plugin-grants unit tests, Android `PluginGrantsTest`, backend `agent_grants`, browser `contribution grants use resource ancestry, review, conflicts and explicit credential suppliers`, Android `AgentPageCases` on Robolectric/device |
 | Typed agent contracts (#403) | Both editors use generated profile/settings/permissions, complete revision-checked create/replace and read-only preview commands, creation retry identities, and generated avatar configuration/generation/upload calls. No visual redesign. Explicit nulls preserve all-resource selections; unknown providers fail decoding. Unsaved profiles never request a portrait. Native owner confirmations stay in the review command; agents cannot broaden their own grants. | Shared agent wire corpus (Rust/TS/Kotlin), `AgentEditingTest`, `AgentPageCases` JVM/device, web agent access/avatar journeys, both MCP interfaces |
 | Main agent | Projects, skills and MCP are shown as locked « 🔒 Fixé » rows with the explanation banner; nodes, exclusive reservations, 1Password/plugins, installation management, execution mode, model and advanced settings stay editable. Android no longer offers restrictions the server rejects | `AgentPageCases.mainAgentShowsFixedAccessAndKeepsItsEditableGrants` |
+| Old node disks | Both apps confirm permanent deletion, recover progress by operation ID after a connection loss, show processed disks, released MiB, refusals and pending retries, then close the dialog. Web also shows a notification. Automatic cleanup runs on the manager. |
 | Nodes and exclusive reservations | Every node supports the same exclusive grants and reservation display/release on web and Android. Native and automatic agents can hold native grants; execution-backend mismatches remain refused. Public MCP and `cairn_installation` share the same profile grants and capability projection, with owner-only grant changes. Native CPU suspension affects managed cgroups; external host applications and GPU allocations continue, and administrator enforcement is cooperative. Execution and « Réserver en exclusivité » are granted per node on the agent page (`access.nodes`, and the live grant `exclusiveNodes` at the agent's top level, outside `access`); exclusivity needs execution, and turning execution off removes it. Node cards list who can run there and who can reserve it, read-only, with « Gérer l’accès depuis les agents ›»; « Configurer » no longer edits or sends `exclusiveAgents`. After enrolling a machine, a single last step « Qui peut utiliser « X » ? » (« Plus tard » / « Terminer ») calls `PUT /nodes/{id}/agents` with `{ agentIds, add: true }`: only the newly chosen agents are sent and granted, never revoking anyone; agents already allowed on that machine are shown checked and locked (« Déjà autorisé sur cette machine »), and agents allowed on every node are not sent. Nothing is sent when no agent is newly chosen. New agents default to Firecracker. The « Qui peut utiliser » step lists agents of another backend disabled with the reason (the server refuses them); a newly enrolled native node is configured first (native execution, trusted people), then opens the same add-only step offering native agents. A node's « Passer en natif » / « Passer en VM » (web “Switch to native” / “Switch to VM”) action pre-fills the add-machine step with its name and the other backend (no backend choice), runs the usual configuration and agent steps for the new node, then offers « Retirer l’ancienne node VM/native ? » / “Retire the previous Firecracker VM/native process node?” (both nodes usually share the machine name, so the dialog says “previous”/“new” node): it lists agents granted the previous node by name, explains that pinned and preferred conversations return to automatic placement while conversations keep their backend, shows the previous runtime's uninstall command, and revokes with `releasePlacements`. The enrollment assigns the replacement identity before connection, so concurrent enrollments cannot advance this switch. The same setup and retirement controls are available through public Cairn MCP and `cairn_installation` (`list_nodes`, `list_native_callers`, `create_node_enrollment`, `update_node`, `update_node_storage`, `revoke_node`), with management scopes and revocable installation grants. Android uses French Material toggles on nodes; web uses a backend selector and checkbox rows. Firecracker remains the default. | Native policy/lease tests; native browser and Compose cases (`NodePlacementCases`, `AgentPageCases`, `AgentEditingTest`); device validation recorded in PR |
 | Adding a machine without an address | Both clients create the enrollment without an address by default; the returned command (`…/install/node.sh` with the installation ID, backend and manager certificate pin) installs the node gateway, which Beacon introduces to the manager: no address, certificate or open port. Both explain that the machine connects directly when the networks allow it and that otherwise its traffic, conversation disks included, transits Cairn's servers encrypted end to end, and offer an optional direct manager address (web « Connect directly instead » disclosure, Android « Se connecter directement plutôt » button) sent as `managerUrl` only when filled. Uninstall commands also remove the gateway once no other Cairn runtime remains on the machine. Both native uninstall commands refuse removal while migrated XFS pool units remain installed and direct the operator to the native-node removal procedure. The public MCP and `cairn_installation` `create_node_enrollment` behave the same (`route: beacon` without `managerUrl`). | Beacon `node_channel` tests (real Beacon, installation and gateway); `nodes` enrollment tests; Chromium beacon installation journey; Android device validation pending |
 | Projects | Remote branch or committed local snapshot, path and base branch, starting revision in run details | Contract decoding; form/API comparison |

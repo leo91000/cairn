@@ -85,6 +85,7 @@ export type AnalyticsEventName
     | 'conversation_wait_resumed'
     | 'artifact_opened'
     | 'artifact_visibility_changed'
+    | 'model_picker_opened'
     | 'agent_created'
     | 'agent_updated'
     | 'agent_deleted'
@@ -114,6 +115,7 @@ export type AnalyticsEventName
     | 'node_token_created'
     | 'node_updated'
     | 'node_deleted'
+    | 'node_disks_cleaned'
     | 'installation_settings_saved'
     | 'notifications_toggled'
 

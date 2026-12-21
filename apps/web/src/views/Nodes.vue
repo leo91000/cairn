@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { NodeConfiguration } from '../../../../packages/contracts/generated/typescript/NodeConfiguration'
+import type { StaleDiskCleanup } from '../../../../packages/contracts/generated/typescript/StaleDiskCleanup'
 import type {
   ExecutionNode,
   NodeEnrollment,
@@ -16,7 +17,9 @@ import {
   watch,
 } from 'vue'
 import { createNodeEnrollment } from '../../../../packages/contracts/generated/createNodeEnrollment'
+import { deleteStaleDisks } from '../../../../packages/contracts/generated/deleteStaleDisks'
 import { getNodeRuntimeSettings } from '../../../../packages/contracts/generated/getNodeRuntimeSettings'
+import { getStaleDiskCleanup } from '../../../../packages/contracts/generated/getStaleDiskCleanup'
 import { releaseNodeReservation } from '../../../../packages/contracts/generated/releaseNodeReservation'
 import { revokeNode } from '../../../../packages/contracts/generated/revokeNode'
 import { saveNodeRuntimeSettings } from '../../../../packages/contracts/generated/saveNodeRuntimeSettings'
@@ -32,6 +35,8 @@ import { nodeBackend } from '../agent-access'
 import { analytics } from '../analytics'
 import {
   api,
+  ApiError,
+  apiOnce,
   notify,
   refresh,
   state,
@@ -399,15 +404,111 @@ function saveGrants() {
   }, node.id)
 }
 
-function freeStaleDisks() {
+const cleanup = ref<StaleDiskCleanup | null>(null)
+const checkingCleanup = ref(false)
+const reconnecting = ref(false)
+const cleanupSummary = computed(() => {
+  const result = cleanup.value
+  if (!result)
+    return 'Starting cleanup…'
+  const counts = [`Freed ${formatMiB(result.freedMiB)}`, `${result.freed} deleted`, `${result.failed} refused`]
+  if (result.retrying)
+    counts.push(`${result.retrying} queued for retry`)
+  return counts.join(' · ')
+})
+let cleanupController: AbortController | undefined
+onBeforeUnmount(() => cleanupController?.abort())
+
+function closeCleanup() {
+  cleanupController?.abort()
+  checkingCleanup.value = false
+  cleaning.value = null
+}
+
+async function freeStaleDisks() {
   const node = cleaning.value
-  if (!node)
+  if (!node || busy.value || checkingCleanup.value)
     return
-  return action(async () => {
-    const result = await api<{ freedMiB: number, failed: number }>(`/nodes/${node.id}/stale-disks/delete`, { method: 'POST', body: '{}' })
-    cleaning.value = null
-    notify(result.failed ? `Freed ${formatMiB(result.freedMiB)}; ${result.failed} disks are in use or the node is unreachable` : `Freed ${formatMiB(result.freedMiB)}`)
-  }, node.id)
+
+  const installation = state.installationId
+  const account = state.accountId
+  cleanupController = new AbortController()
+  const { signal } = cleanupController
+  const current = () => !signal.aborted && installation === state.installationId && account === state.accountId
+  const query = { nodeId: node.id, operationId: crypto.randomUUID() }
+
+  function request<T>(path: string, options: RequestInit) {
+    return apiOnce<T>(path, { ...options, signal })
+  }
+
+  checkingCleanup.value = true
+  cleanup.value = null
+  reconnecting.value = false
+  error.value = ''
+  let starting = true
+  let missing = 0
+  try {
+    while (current()) {
+      try {
+        const result = starting
+          ? await deleteStaleDisks(apiOnce, { ...query, confirm: true })
+          : await getStaleDiskCleanup(request, query)
+        if (!current())
+          return
+        // An older installation can still return the synchronous summary.
+        if (!result.operationId) {
+          notify(`Freed ${formatMiB(result.freedMiB)} · ${result.failed} unconfirmed`)
+          cleaning.value = null
+          void load()
+          return
+        }
+
+        if (result.operationId !== query.operationId)
+          throw new ApiError('Unexpected cleanup operation.', 409)
+        cleanup.value = result
+        reconnecting.value = false
+        if (result.pending === 0) {
+          analytics.track('node_disks_cleaned', { freed: result.freed, refused: result.failed, retrying: result.retrying })
+          notify(cleanupSummary.value)
+          await new Promise(resolve => setTimeout(resolve, 1800))
+          if (current()) {
+            cleaning.value = null
+            void load()
+          }
+
+          return
+        }
+      }
+      catch (cause) {
+        if (!current())
+          return
+        // The manager may have committed the batch before losing the response.
+        // Recover by its client-generated ID, never by repeating the deletion.
+        if (cause instanceof ApiError) {
+          const awaitingCommit = !starting && cause.status === 404 && !cleanup.value && ++missing <= 3
+          const unavailable = [0, 429, 502, 504].includes(cause.status)
+            || (cause.status === 503 && (!starting || !cause.explained || cause.message.startsWith('Installation ')))
+          if (!awaitingCommit && !unavailable)
+            throw cause
+        }
+
+        reconnecting.value = true
+      }
+
+      starting = false
+      await new Promise(resolve => setTimeout(resolve, reconnecting.value ? 2000 : 800))
+    }
+  }
+  catch (cause) {
+    error.value = (cause as Error).message || 'Could not confirm cleanup. Refresh the node to check its disks.'
+    errorNodeId.value = node.id
+  }
+  finally {
+    if (signal === cleanupController?.signal) {
+      checkingCleanup.value = false
+      reconnecting.value = false
+    }
+  }
 }
 
 /** Why an agent cannot run on the node being granted: the server only accepts agents of its backend. */
@@ -762,16 +863,38 @@ function revoke() {
       v-if="cleaning"
       sheet
       :title="`Free old disks on ${cleaning.name}`"
-      @close="cleaning = null"
+      @close="closeCleanup"
     >
-      <div class="node-form">
+      <div
+        v-if="checkingCleanup"
+        class="node-form"
+        role="status"
+        aria-live="polite"
+      >
+        <p v-if="cleanup" class="font-medium">
+          {{ cleanup.pending ? `Processed ${cleanup.total - cleanup.pending} of ${cleanup.total} disks` : 'Cleanup complete' }}
+        </p>
+        <progress
+          v-if="cleanup?.total"
+          class="w-full"
+          aria-label="Disks processed"
+          :value="cleanup.total - cleanup.pending"
+          :max="cleanup.total"
+        />
+        <p>{{ cleanupSummary }}</p>
+        <p v-if="reconnecting" class="text-sm text-muted">
+          Reconnecting to check progress. You don’t need to submit again.
+        </p>
+      </div>
+      <div v-else class="node-form">
         <p>These disks belong to conversations that were deleted or now run on another machine. Deleting them is permanent.</p>
         <p class="text-sm text-muted">
-          The machine must be online. Disks of running conversations are kept.
+          Disks in use are kept. Cleanup retries when the machine reconnects.
         </p>
         <UiAlert v-if="error">
           {{ error }}
-        </UiAlert><div>
+        </UiAlert>
+        <div>
           <UiButton variant="danger" :disabled="busy" @click="freeStaleDisks">
             Delete {{ formatMiB(cleaning.staleDisks?.diskMiB || 0) }}
           </UiButton>

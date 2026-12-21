@@ -1,6 +1,7 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
@@ -9,10 +10,14 @@ import android.view.ViewGroup
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -20,6 +25,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -42,6 +48,55 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ArtifactPreviewsTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+
+    @Test
+    fun inlinePreviewKeepsTheNextLineStillThroughLoadingRevealAndFailure() {
+        var bitmap by mutableStateOf<Bitmap?>(null)
+        var failed by mutableStateOf(false)
+        compose.setContent {
+            Column(Modifier.width(256.dp)) {
+                InlinePreview(16f / 9f, bitmap, failed, "Démo")
+                Text("Suite")
+            }
+        }
+
+        fun nextLine() = compose.onNodeWithText("Suite").fetchSemanticsNode().boundsInRoot.top
+        compose.onNodeWithContentDescription("Chargement de Démo").assertIsDisplayed()
+        val initial = nextLine()
+        compose.runOnIdle { bitmap = Bitmap.createBitmap(32, 96, Bitmap.Config.ARGB_8888) }
+        compose.onNodeWithContentDescription("Démo").assertIsDisplayed()
+        assertEquals(initial, nextLine())
+
+        compose.runOnIdle {
+            bitmap = null
+            failed = true
+        }
+        compose.onNodeWithText("Aperçu indisponible").assertIsDisplayed()
+        compose.onNodeWithText("Ouvrir Démo").assertIsDisplayed()
+        assertEquals(initial, nextLine())
+    }
+
+    @Test
+    fun videoActionStaysInsideThePreviewAndIsReplacedOnFailure() {
+        var failed by mutableStateOf(false)
+        compose.setContent {
+            Column(Modifier.width(256.dp)) {
+                InlinePreview(16f / 9f, null, failed, "Démo", video = true)
+                Text("Suite")
+            }
+        }
+
+        val nextLine = compose.onNodeWithText("Suite").fetchSemanticsNode().boundsInRoot.top
+        val action = compose.onNodeWithText("Démo").assertIsDisplayed()
+        assertTrue(action.fetchSemanticsNode().boundsInRoot.bottom <= nextLine)
+        compose.runOnIdle { failed = true }
+        compose.onNodeWithText("Ouvrir Démo").assertIsDisplayed()
+        compose.onNodeWithText("Démo").assertDoesNotExist()
+        assertEquals(
+            nextLine,
+            compose.onNodeWithText("Suite").fetchSemanticsNode().boundsInRoot.top,
+        )
+    }
 
     @Test
     fun delimitedFilesKeepQuotedCellsMultilineValuesAndRaggedRows() {
@@ -89,6 +144,38 @@ class ArtifactPreviewsTest {
         val document = imageDocument(bytes, "image/gif")
         val data = document.substringAfter("data:image/gif;base64,").substringBefore('"')
         assertArrayEquals(bytes, Base64.decode(data, Base64.DEFAULT))
+    }
+
+    @Test
+    fun markdownPreviewStopsAtTwoMiBWithoutSplittingUtf8() {
+        val file = File.createTempFile("report", ".md")
+        try {
+            val limit = 2 * 1024 * 1024
+            val exact = "é".repeat(limit / 2)
+            file.writeText(exact)
+            assertEquals(exact, readMarkdownPreview(file))
+            file.appendText("hidden")
+            assertEquals(exact, readMarkdownPreview(file))
+
+            val prefix = "x" + exact.dropLast(1)
+            file.writeText(prefix + "🌄hidden")
+            assertEquals(prefix, readMarkdownPreview(file))
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun textExcerptsPreserveMultibyteCharacters() {
+        val file = File.createTempFile("excerpt", ".txt")
+        try {
+            val text = "é".repeat(600_000)
+            file.writeText(text + "🌄")
+            assertEquals(text + "🌄", readTextExcerpt(file, 1024 * 1024))
+            assertEquals(text, readTextExcerpt(file, text.length + 1))
+        } finally {
+            file.delete()
+        }
     }
 
     @Test
@@ -170,8 +257,10 @@ class ArtifactPreviewsTest {
 
     @Test
     fun htmlDeliverablesRunScriptsInAnIsolatedPage() {
+        val file = File(compose.activity.cacheDir, "page.html")
+        file.writeText("<script>document.title = 'ran'</script>")
         compose.setContent {
-            InertWebPage("<script>document.title = 'ran'</script>", "page.html", interactive = true)
+            InertWebPage("", "page.html", interactive = true, pageFile = file)
         }
         compose.waitForIdle()
         val web = findWebView(compose.activity.window.decorView)!!
@@ -222,6 +311,32 @@ class ArtifactPreviewsTest {
                 .responseHeaders
                 .containsKey("Content-Security-Policy")
         )
+        assertTrue(file.delete())
+        val reload = client.shouldInterceptRequest(web, request(INTERACTIVE_PAGE_URL, true))!!
+        assertEquals(INTERACTIVE_PAGE_POLICY, reload.responseHeaders["Content-Security-Policy"])
+        assertTrue(
+            reload.data.bufferedReader().use { it.readText() }.contains("Rouvrez le fichier")
+        )
+    }
+
+    @Test
+    fun oversizedHtmlDoesNotStartAWebView() {
+        val file = File(compose.activity.cacheDir, "oversized.htm")
+        RandomAccessFile(file, "rw").use { it.setLength(25L * 1024 * 1024 + 1) }
+        try {
+            compose.setContent {
+                FileContent(file, file.name, "text/html", "code", true, {}, runPages = true)
+            }
+            compose.waitUntil(10000) {
+                compose
+                    .onAllNodesWithText("Page trop volumineuse", substring = true)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            assertNull(findWebView(compose.activity.window.decorView))
+        } finally {
+            file.delete()
+        }
     }
 
     @Test

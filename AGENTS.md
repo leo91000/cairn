@@ -49,11 +49,6 @@
   by a rule of another current account (owner or member), or of any account outside
   such a conversation
   ([ADR-0075](docs/adr/0075-plugin-hooks-rules-and-scoped-grants.md)).
-  In an interactive reply workspace, a shared decision, a reviewed artifact write
-  and the workspace policy need a person in the apps, and only the owner (in the
-  apps or with their public grant) moderates other people's shared views (a view's
-  author may still resolve comments on it): both tools list the operations and
-  return an explicit refusal, since agent output is never consent.
 - Separate logical steps with blank lines. Give complex expressions descriptive
   intermediate names when that makes the flow easier to follow. Avoid arbitrary
   function-size limits or extracting helpers solely to reduce line counts.
@@ -69,12 +64,17 @@
 
 ## PR validation and failures
 
+- **Keep PR validation local.** Never add automatic CI for pull requests,
+  branch pushes or scheduled test runs, or require GitHub checks for merge.
+  Reserve hosted validation for version tags and explicitly requested manual
+  qualifications. Scheduled maintenance such as the daily engine watch can continue.
 - Before every PR and merge, read [PR validation](docs/agents/pr-validation.md).
-  Map the changed behavior, indirect dependants and shared contracts to tests;
-  run every affected suite locally, choosing broader coverage when uncertain.
-  The short GitHub checks supplement this work. Record the tested commit,
-  commands, results and any missing coverage in the PR description, and rerun
-  affected checks after the final correction or base update.
+  Map the changed behavior, indirect dependants and shared contracts to tests.
+  Run every affected suite locally, choosing broader coverage when uncertain.
+  Record the tested commit, commands, results and any missing coverage in the PR.
+  Before merge, verify the branch includes the latest main, rerun affected checks
+  after corrections or base updates and get independent review of test coverage.
+  Missing required validation blocks merge.
 - Own every validation failure, including failures reproduced on the PR base.
   Fix a focused defect in this PR. For a separate repair, start a delegated task
   or sub-agent with explicit instructions to create another PR, apply

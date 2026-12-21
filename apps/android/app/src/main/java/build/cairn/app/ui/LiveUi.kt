@@ -153,18 +153,16 @@ fun rememberLive(
                                     // screen does not cancel the removal.
                                     val left =
                                         if (path == "/chats/stream")
-                                            leftChats(value.state?.chats, it.state?.chats)
+                                            leftChatPaths(value.state?.chats, it.state?.chats)
                                         else emptyList()
                                     value = pages.display(it)
-                                    // Its workspace snapshots hold other people's views.
-                                    for (id in left) vm.forgetChatWorkspaces(api, id)
                                     if (left.isNotEmpty())
                                         vm.viewModelScope.launch {
-                                            for (id in left) vm.historyCache.forget(
+                                            for (saved in left) vm.historyCache.forget(
                                                 vm.historyCache.key(
                                                     api.cacheScope,
                                                     api.csrf,
-                                                    savedChatPath(id),
+                                                    saved,
                                                 )
                                             )
                                         }
@@ -352,7 +350,6 @@ internal fun TimelineRow(
     /** Queues the implementation of this proposed plan, when it is the latest one. */
     implement: (() -> Unit)? = null,
     canImplement: Boolean = false,
-    appendResults: ((String) -> Unit)? = null,
     previousPublications: Set<String> = emptySet(),
     timelineKeys: TimelineKeys? = null,
 ) {
@@ -372,11 +369,10 @@ internal fun TimelineRow(
                 planRequest = (card.content as? TimelineContent.A)?.plan == true,
                 receivedBy = (card.content as? TimelineContent.A)?.receivedBy,
                 itemId = (card.content as? TimelineContent.B)?.itemId.orEmpty(),
+                delivered = true,
+                streaming = (card.content as? TimelineContent.B)?.state == "running",
                 firstEvent = card.position,
                 lastEvent = card.source,
-                replyKey = card.chatId to card.id,
-                streaming = (card.content as? TimelineContent.B)?.state == "running",
-                appendResults = appendResults,
             )
         }
     else if (entry.proposal) ProposedPlanCard(entry.events.single(), implement, canImplement)
@@ -457,9 +453,8 @@ fun MessageRow(
     firstEvent: Long = 0,
     lastEvent: Long = firstEvent,
     receivedBy: String? = null,
-    replyKey: Pair<String, String>? = null,
+    delivered: Boolean = false,
     streaming: Boolean = false,
-    appendResults: ((String) -> Unit)? = null,
 ) {
     run {
         val time =
@@ -605,30 +600,18 @@ fun MessageRow(
                                                 { quote -> actions.ask(itemId, quote, firstEvent) }
                                             }
                                 ) {
-                                    if (
-                                        replyKey != null &&
-                                            content.length <= 500000 &&
-                                            content.contains("```cairn-ui")
-                                    )
-                                        AgentReply(
-                                            content,
-                                            streaming,
-                                            replyKey,
-                                            vm.replyDrafts,
-                                            appendResults,
-                                        )
-                                    else Markdown(content, streaming, reply = true)
+                                    Markdown(content, streaming, reply = true)
                                 }
                             if (user)
                                 MessageCaption(
                                     caption,
                                     planRequest,
-                                    replyKey != null,
+                                    delivered,
                                     Modifier.align(Alignment.End),
                                 )
                         }
                     }
-                else MessageCaption(caption, planRequest, replyKey != null)
+                else MessageCaption(caption, planRequest, delivered)
             }
         }
     }

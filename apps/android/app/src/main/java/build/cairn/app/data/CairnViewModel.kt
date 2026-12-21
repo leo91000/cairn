@@ -31,11 +31,8 @@ import build.cairn.contracts.snoozeChat
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -175,55 +172,13 @@ internal constructor(
         }
 
     val files = Files(application)
-    internal val replyDrafts = ReplyDrafts()
-    // Not the view model scope: that one is cancelled before onCleared, which would let a write
-    // in flight record an unknown outcome before its model is discarded.
-    private val replyWorkspaceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    internal val replyWorkspaces = ReplyWorkspaces(replyWorkspaceScope)
-    internal val replyWorkspaceCache by lazy { ReplyWorkspaceCache.encrypted(application) }
-
-    /**
-     * Partitions offline workspace snapshots by installation, account and permission: owner-only
-     * pages, proposals and policy never reach a member's copy.
-     */
-    internal fun replyWorkspaceScope(): String? {
-        val api = connection ?: return null
-        val account = state.value.session.account?.id ?: return null
-        val role = if (state.value.isOwner) "owner" else "member"
-        return "${api.cacheScope}\u0000$account\u0000$role"
-    }
-
     val chatDrafts = mutableMapOf<String, ChatDraft>()
     // Retained pages may still try to save on disposal after deletion.
     private val deletedChatDrafts = mutableSetOf<String>()
 
     fun discardDeletedChatDraft(chatId: String) {
-        replyDrafts.discard(chatId)
-        val first = deletedChatDrafts.add(chatId)
-        if (first) connection?.let { forgetChatWorkspaces(it, chatId) }
+        deletedChatDrafts.add(chatId)
         chatDrafts.remove(chatId)?.let { files.discard(it.attachments) }
-    }
-
-    /**
-     * Drops a conversation's workspaces when it is deleted or leaves the list. Its offline
-     * snapshots hold other people's comments and data rows. Every account and role of the
-     * installation goes, so only the installation is needed.
-     */
-    fun forgetChatWorkspaces(api: CairnApi, chatId: String) {
-        replyWorkspaces.discard(chatId)
-        val scope = api.cacheScope
-        viewModelScope.launch(Dispatchers.IO) { replyWorkspaceCache.removeChat(scope, chatId) }
-    }
-
-    /**
-     * A workspace request the installation refused, as on the web: an expired session signs out
-     * (which wipes every workspace snapshot), and a refused change refreshes the usable agents. The
-     * workspace program still receives the error.
-     */
-    fun replyWorkspaceRefused(error: Throwable) {
-        if (error !is ApiException) return
-        if (error.status == 401) report(error)
-        else if (error.status == 403) viewModelScope.launch { refreshUsableAgents() }
     }
 
     fun canSaveChatDraft(key: String): Boolean =
@@ -238,8 +193,6 @@ internal constructor(
 
     private fun clearDrafts() {
         chatDrafts.values.forEach { files.discard(it.attachments) }
-        replyDrafts.clear()
-        replyWorkspaces.clear()
         chatDrafts.clear()
         deletedChatDrafts.clear()
     }
@@ -248,10 +201,6 @@ internal constructor(
 
     override fun onCleared() {
         Analytics.flushAsync()
-        // Closing the app is no failure: models are discarded before their requests are
-        // cancelled, so no unknown-outcome marker is saved, as on the web.
-        replyWorkspaces.clear()
-        replyWorkspaceScope.cancel()
         connection?.closeStreams()
         accountConnection?.closeStreams()
     }
@@ -360,6 +309,10 @@ internal constructor(
         get() = checkNotNull(connection) { "Choisissez une installation." }
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            // Retire private offline snapshots from older installations.
+            application.noBackupFilesDir.resolve("reply-workspaces-v1").deleteRecursively()
+        }
         perform {
             val origin = beaconOrigin
             if (origin.isNotBlank()) connect(origin)
@@ -513,10 +466,7 @@ internal constructor(
             Analytics.reset()
             connection?.clearSession()
             accountConnection?.clearSession()
-            withContext(Dispatchers.IO) {
-                ruleDrafts.clear()
-                replyWorkspaceCache.clear()
-            }
+            withContext(Dispatchers.IO) { ruleDrafts.clear() }
         }
 
         if (scheduleNotifications != null) schedule(getApplication(), scheduleNotifications)
@@ -1306,7 +1256,9 @@ internal constructor(
             if (availabilityOnly) return fresh
             val catalog = fresh.withCachedInventory(state.value.modelCatalog(provider))
             mutable.update { it.copy(modelCatalogs = it.modelCatalogs + (provider to catalog)) }
-            catalog
+            // The picker can display cached rows. Search needs to know which rows
+            // the installation actually returned, including partial inventories.
+            fresh
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             if (connection !== target || !state.value.session.authenticated) return null

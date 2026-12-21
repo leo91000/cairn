@@ -11,7 +11,7 @@ import {
   expectSingleScroll,
   initializeRepository,
   openChatDetails,
-  test,
+  isolatedWorkspaceTest as test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
@@ -275,8 +275,9 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
   // real loader, with its headers, outside the browser instead.
     const loader = (url: URL) => url.origin === usercontent && url.pathname === '/'
     await page.context().route(loader, async route => route.fulfill({ response: await route.fetch() }))
-    await publish('Interactive page', 'interactive.html', 'code', new TextEncoder().encode([
-      '<!doctype html><html><head><style>',
+    const pageHtml = (padding: number) => new TextEncoder().encode([
+      '<!doctype html><html><head>',
+      `<!--${'x'.repeat(padding)}--><style>`,
       '@property --p { syntax: \'<number>\'; inherits: true; initial-value: 0; }',
       'h1 { color: rgb(0, 128, 0) }',
       '</style></head><body><h1>Interactive</h1>',
@@ -286,7 +287,14 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
       '<a href="https://elsewhere.test/">Source site</a>',
       '<script>window.name = String(Number(window.name || 0) + 1); document.body.dataset.runs = window.name</script>',
       '</body></html>',
-    ].join('')))
+    ].join(''))
+    const demo = await publish('Small demo', 'demo.html', 'code', pageHtml(0))
+    const large = await publish('Interactive page', 'interactive.html', 'code', pageHtml(2_800_000))
+    const answer = `![Demo](artifact:${demo.id})\n\n![Large demo](artifact:${large.id})`
+    workspace.service.store.event(chat.id, 'item.completed', answer, {
+      type: 'item.completed',
+      item: { id: 'embedded-page', type: 'agent_message', text: answer },
+    })
     await page.route(url => url.pathname.endsWith(`/chats/${chat.id}`), async (route) => {
       if (route.request().resourceType() !== 'document')
         return route.fallback()
@@ -298,8 +306,22 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
     await page.goto(workspacePath('/'))
     await authenticateWorkspace(page)
     await page.goto(workspacePath(`/chats/${chat.id}`))
-    await page.getByRole('button', { name: 'Open Interactive page', exact: true }).click()
+    const inline = page.locator('cairn-html-preview')
+    await expect(inline.locator('iframe')).toHaveAttribute('sandbox', '')
+    await expect(inline.frameLocator('iframe').getByRole('heading')).toHaveText('Interactive')
+    await expect(inline.frameLocator('iframe').locator('body')).not.toHaveAttribute('data-runs')
+    await inline.getByRole('button', { name: 'Run HTML' }).click()
+    await expect(inline.frameLocator('iframe').locator('body')).toHaveAttribute('data-runs', '1')
+    await inline.frameLocator('iframe').getByRole('button', { name: 'Submit answer' }).click()
+    await expect(inline.frameLocator('iframe').locator('body')).toHaveAttribute('data-submitted', 'yes')
+    await inline.getByRole('button', { name: 'Stop' }).click()
+    await expect(inline.locator('iframe')).toHaveAttribute('sandbox', '')
+    await inline.getByRole('link', { name: 'Demo' }).click()
     const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+    await expect(viewer.locator('iframe[title="Small demo"]')).toBeVisible()
+    await viewer.getByRole('button', { name: 'Close viewer', exact: true }).click()
+    // A large page stays a link in the chat and opens in the full viewer.
+    await page.getByRole('link', { name: 'Large demo', exact: true }).click()
     const iframe = viewer.locator('iframe[title="Interactive page"]')
     await expect(iframe).toHaveAttribute('src', new RegExp(`^${usercontent}/\\?frame=[0-9a-f-]{36}$`))
     await expect(iframe).toHaveAttribute('sandbox', 'allow-scripts allow-forms')
@@ -332,6 +354,15 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
     await page.context().unroute(loader)
     await page.context().route(loader, route => route.abort())
     await viewer.getByRole('button', { name: 'Source', exact: true }).click()
+    await expect(viewer.getByText('Showing a source excerpt.', { exact: false })).toBeVisible()
+    await expect(viewer.locator('pre code')).not.toContainText('<h1>Interactive</h1>')
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: async () => { throw new DOMException('Denied', 'NotAllowedError') } },
+      })
+    })
+    await viewer.getByRole('button', { name: 'Copy source' }).click()
+    await expect(viewer.getByRole('status')).toContainText('Download the original for the full source')
     await viewer.getByRole('button', { name: 'Source', exact: true }).click()
     await expect(iframe).toHaveAttribute('sandbox', '', { timeout: 15000 })
     await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')
@@ -682,6 +713,144 @@ test('owners can cancel, delete one file with its versions, select files and cle
   expect(await workspace.api(`/api/chats/${chatId}/artifacts`)).toEqual([])
 })
 
+test('inline artifact loads and failures leave the following text in place', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { chatId, publish } = await deliverableChat(workspace)
+  const photo = await publish('Image', 'image.png', 'image', await readFile('tests/fixtures/artifacts/thumbnail.png'))
+  const video = await publish('Clip', 'video.mp4', 'video', await readFile('tests/fixtures/artifacts/walkthrough.mp4'))
+  const broken = {
+    ...photo,
+    id: randomUUID(),
+    key: 'portrait',
+    width: 900,
+    height: 1200,
+  }
+  workspace.service.store.insertArtifact(broken)
+  const answer = `![Photo](artifact:${photo.id})\n\n![Movie](artifact:${video.id})\n\n![Portrait](artifact:${broken.id})\n\nNext paragraph`
+  workspace.service.store.event(chatId, 'item.completed', answer, {
+    type: 'item.completed',
+    item: { id: 'preview-layout', type: 'agent_message', text: answer },
+  })
+
+  await useRelayForHttpMocks(page)
+  const gate = Promise.withResolvers<void>()
+  await page.route(`**/chats/${chatId}/artifacts/*`, async (route) => {
+    await gate.promise
+    await route.continue()
+  })
+
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chatId}`))
+  const message = page.locator('.chat-message .markdown').filter({ hasText: 'Next paragraph' })
+  const frames = message.locator('.artifact-frame')
+  const videoFrame = frames.nth(1)
+  const openVideo = videoFrame.getByRole('link', { name: 'Open video · Movie' })
+  const layout = () => message.evaluate((root) => {
+    const top = root.getBoundingClientRect().top
+    return Array.from(root.querySelectorAll('.artifact-frame, p:last-child'), (element) => {
+      const box = element.getBoundingClientRect()
+      return { top: box.top - top, height: box.height, width: box.width }
+    })
+  })
+
+  try {
+    await expect(frames.locator('[role=status]')).toHaveCount(3)
+    // A keyboard play request during buffering must leave the viewer available.
+    await videoFrame.locator('video').dispatchEvent('play')
+    await expect(openVideo).toBeVisible()
+    expect(await openVideo.evaluate(link => link.getAnimations().length)).toBe(0)
+    const before = await layout()
+    expect(before[0]!.height / before[0]!.width).toBeCloseTo(9 / 16)
+    expect(before[2]!.height / before[2]!.width).toBeCloseTo(4 / 3)
+    // Lazy loading may defer the load event until the image enters the viewport.
+    await frames.first().scrollIntoViewIfNeeded()
+    gate.resolve()
+    await expect(frames.first()).toHaveAttribute('data-state', 'ready')
+    await frames.last().scrollIntoViewIfNeeded()
+    await expect(frames.last()).toHaveAttribute('data-state', 'error')
+    await expect(frames.locator('[role=status]')).toHaveCount(0)
+    await expect(openVideo).toBeVisible()
+    expect(await layout()).toEqual(before)
+    const player = videoFrame.locator('video')
+    await player.dispatchEvent('playing')
+    await expect(openVideo).toBeHidden()
+    await player.dispatchEvent('pause')
+    await expect(openVideo).toBeVisible()
+    await player.dispatchEvent('error')
+    await expect(videoFrame.getByRole('link', { name: 'Preview unavailable · Open Movie' })).toBeVisible()
+    expect(await layout()).toEqual(before)
+  }
+  finally {
+    gate.resolve()
+  }
+})
+
+test('expanding a reply table during loading keeps artifact previews interactive', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { chatId, publish } = await deliverableChat(workspace)
+  const photo = await publish('Image', 'image.png', 'image', await readFile('tests/fixtures/artifacts/thumbnail.png'))
+  const video = await publish('Clip', 'video.mp4', 'video', await readFile('tests/fixtures/artifacts/walkthrough.mp4'))
+  const answer = `| Photo | Clip | A | B |\n| --- | --- | --- | --- |\n| ![Photo](artifact:${photo.id}) | ![Movie](artifact:${video.id}) | 1 | 2 |`
+  workspace.service.store.event(chatId, 'item.completed', answer, {
+    type: 'item.completed',
+    item: { id: 'preview-table', type: 'agent_message', text: answer },
+  })
+
+  await useRelayForHttpMocks(page)
+  let gate = Promise.withResolvers<void>()
+  await page.route(`**/chats/${chatId}/artifacts/*`, async (route) => {
+    await gate.promise
+    await route.continue()
+  })
+
+  const dialog = page.getByRole('dialog', { name: 'Expanded table' })
+  try {
+    await page.goto(workspacePath('/'))
+    await authenticateWorkspace(page)
+    await page.goto(workspacePath(`/chats/${chatId}`))
+    await page.getByRole('button', { name: 'Expand table' }).click()
+    await expect(dialog.locator('.artifact-loader')).toHaveCount(2)
+  }
+  finally {
+    gate.resolve()
+  }
+
+  await expect(dialog.locator('.artifact-frame[data-state="ready"]')).toHaveCount(2)
+  const player = dialog.locator('video')
+  const open = dialog.getByRole('link', { name: 'Open video · Movie' })
+  await player.dispatchEvent('playing')
+  await expect(open).toBeHidden()
+  await player.dispatchEvent('pause')
+  await expect(open).toBeVisible()
+  await player.dispatchEvent('error')
+  await expect(dialog.getByRole('link', { name: 'Preview unavailable · Open Movie' })).toBeVisible()
+  await dialog.getByRole('button', { name: 'Close table' }).click()
+  await expect(page.locator('dialog.reply-overlay')).toHaveCount(0)
+  const grid = page.locator('.chat-message .reply-grid')
+  await expect(grid.locator('.artifact-frame[data-state="ready"]')).toHaveCount(2)
+
+  // A new player still needs metadata when the inline player is already ready.
+  gate = Promise.withResolvers<void>()
+  try {
+    await grid.getByRole('button', { name: 'Expand table' }).click()
+    await expect(dialog.getByRole('status', { name: 'Loading Movie' })).toBeVisible()
+  }
+  finally {
+    gate.resolve()
+  }
+
+  await expect(dialog.locator('.artifact-frame[data-state="ready"]')).toHaveCount(2)
+  await dialog.getByRole('button', { name: 'Close table' }).click()
+  await expect(page.locator('dialog.reply-overlay')).toHaveCount(0)
+
+  await grid.evaluate(element => element.style.width = '340px')
+  await grid.locator('img').dispatchEvent('error')
+  await grid.locator('video').dispatchEvent('error')
+  await expect(grid.locator('.artifact-preview-error .underline')).toBeVisible()
+  await expect(grid.getByRole('link', { name: 'Preview unavailable · Open Movie' }).locator('i')).toBeVisible()
+})
+
 test('agent Markdown embeds scoped versions and replaces inaccessible images', async ({ page, workspace }) => {
   test.setTimeout(60000)
   const { chatId, publish } = await deliverableChat(workspace)
@@ -689,6 +858,7 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   const first = await publish('Original', 'original.png', 'image', bytes)
   await publish('Updated', 'new.png', 'image', bytes, first.key, 2)
   const clip = await publish('Video', 'clip.mp4', 'video', await readFile('tests/fixtures/artifacts/walkthrough.mp4'))
+  const report = await publish('Report', 'report.HTM', 'code', new TextEncoder().encode('<p>Initial value</p><script>document.body.innerText="Changed"</script>'))
   const broken = await publish('Unreadable', 'broken.png', 'image', new Uint8Array([0]))
   const otherChat = await workspace.api('/api/chats', 'POST', {})
   const foreign = {
@@ -704,6 +874,7 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   await page.context().route(external, route => route.fulfill({ status: 404 }))
   const answer = [
     `![Before & after](artifact:${first.id})`,
+    `![Values](artifact:${report.id})`,
     `![Walkthrough](artifact:${clip.id})`,
     `![Legacy](/api/chats/${chatId}/artifacts/${first.id})`,
     `![Wrong chat](/api/chats/${otherChat.id}/artifacts/${first.id})`,
@@ -727,9 +898,6 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   await expect(message.getByRole('img', { name: 'Legacy' })).toHaveAttribute('src', `/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${first.id}`)
   await image.scrollIntoViewIfNeeded()
   await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
-  const video = message.locator('video[controls]')
-  await expect(video).toBeVisible()
-  await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.readyState)).toBeGreaterThan(0)
   await expect(message.getByRole('link', { name: 'Private screenshot' })).toHaveAttribute('href', external)
   await expect(message.locator('code')).toHaveText(`![Example](artifact:${first.id})`)
   for (const label of ['Foreign', 'Invalid', 'Wrong chat', 'Wrong installation'])
@@ -738,18 +906,34 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   await expect(message).not.toContainText(foreign.title)
 
   await expect(message.getByRole('link', { name: 'Preview unavailable · Open Corrupt' })).toBeVisible()
-  // A decoder error after loadedmetadata may already have replaced the video
-  // with its fallback. Dispatch only if the preview is still mounted.
-  await message.evaluate(root => root.querySelector('video[controls]')?.dispatchEvent(new Event('error')))
-  await message.getByRole('link', { name: 'Preview unavailable · Open Walkthrough' }).click()
-  await expect(page.getByRole('dialog').locator('video')).toBeVisible()
-  await page.getByRole('button', { name: 'Close viewer' }).click()
+  const inline = message.locator('cairn-html-preview')
+  await inline.scrollIntoViewIfNeeded()
+  await expect(inline.frameLocator('iframe').locator('body')).toHaveText('Initial value')
+  await expect(inline.getByRole('button')).toHaveCount(0)
+  const video = message.locator('video[controls]')
+  await expect(video).toBeVisible()
+  // The next render after deleting the image should retry this video even
+  // if the discarded element reported a late load error.
+  await video.evaluate((element) => {
+    element.remove()
+    element.dispatchEvent(new Event('error'))
+  })
+
   await image.click()
   await expect(page.getByRole('dialog').getByRole('img', { name: 'Original' })).toBeVisible()
   await page.getByRole('button', { name: 'Delete file', exact: true }).click()
   await page.getByRole('button', { name: 'Delete permanently' }).click()
   await expect(message.getByText('Before & after · File unavailable')).toBeVisible()
   await expect(image).toHaveCount(0)
+
+  await expect(video).toBeVisible()
+  await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.readyState)).toBeGreaterThan(0)
+  // A decoder error after loadedmetadata may already have replaced the video
+  // with its fallback. Dispatch only if the preview is still mounted.
+  await message.evaluate(root => root.querySelector('video[controls]')?.dispatchEvent(new Event('error')))
+  await message.getByRole('link', { name: 'Preview unavailable · Open Walkthrough' }).click()
+  await expect(page.getByRole('dialog').locator('video')).toBeVisible()
+  await page.getByRole('button', { name: 'Close viewer' }).click()
 })
 
 test('Live sessions explain an unconfigured Beacon without opening a preview', async ({ page, workspace }) => {

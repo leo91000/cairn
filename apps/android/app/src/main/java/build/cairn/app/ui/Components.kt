@@ -573,7 +573,7 @@ fun Markdown(content: String, streaming: Boolean = false, reply: Boolean = false
             key(index) {
                 val diagram = block.diagram
                 if (block.artifact != null) {
-                    InlineArtifact(block.artifact, block.text.toString())
+                    InlineArtifact(block.artifact, block.text.toString(), allowHtml = reply)
                 } else if (diagram != null) {
                     DiagramFigure(
                         diagram,

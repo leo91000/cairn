@@ -9,6 +9,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NodesTest {
+    @Test
+    fun legacyDiskCleanupAlreadyFinished() {
+        var summary: LegacyCleanup? = null
+        assertNull(decodeDiskCleanup("""{"freedMiB":1024,"failed":2}""") { summary = it })
+        assertEquals(LegacyCleanup(1024, 2), summary)
+    }
+
     private val node =
         ExecutionNode(
             id = "67096815-500d-5d8e-94fc-396f75f5aedf",

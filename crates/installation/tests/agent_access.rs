@@ -276,33 +276,6 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {refused}");
     }
 
-    // A block's discussion is read like the chat, by every member; writing directs nothing
-    // but still needs the agent's access.
-    let workspace = format!("/api/chats/{chat}/reply-workspace");
-    let (status, listed) = member(
-        &s,
-        "POST",
-        &format!("{workspace}/read"),
-        json!({ "op": "list" }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{listed}");
-    assert_eq!(listed["data"]["writable"], false);
-    let save = json!({
-        "op": "save", "requestId": cairn_installation::config::id(), "blockId": "plan",
-        "expectedRevision": 0, "source": "{}", "values": {}, "note": "", "days": 7,
-    });
-    let (status, refused) = member(&s, "POST", &format!("{workspace}/manage"), save).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
-    // Removing one's own view needs no access: here there is none to remove.
-    let delete = json!({
-        "op": "delete", "requestId": cairn_installation::config::id(), "blockId": "plan",
-        "expectedRevision": 0,
-    });
-    let (status, missing) = member(&s, "POST", &format!("{workspace}/manage"), delete).await;
-    assert_ne!(status, StatusCode::FORBIDDEN, "{missing}");
-
-    // Native-backend chats do not require native execution authority to read or manage workspaces.
     let native_node = cairn_installation::config::id();
     s.store
         .put_node_fixture(json!({
@@ -339,7 +312,6 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
         .await
         .unwrap();
     // Prove native preflight blocks execution routes on this chat without a native grant,
-    // while reply-workspace read and manage bypass it.
     let (status, blocked) = owner(
         &s,
         "POST",
@@ -348,46 +320,6 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{blocked}");
-    let native_ws = format!("/api/chats/{native_chat}/reply-workspace");
-    let (status, native_read) = member(
-        &s,
-        "POST",
-        &format!("{native_ws}/read"),
-        json!({
-            "op": "list",
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{native_read}");
-    let valid_source = json!({
-        "version": 1,
-        "id": "plan",
-        "summary": "Plan",
-        "nodes": [{
-            "kind": "metric",
-            "id": "m",
-            "label": "M",
-            "value": 1,
-        }],
-    })
-    .to_string();
-    let (status, native_save) = owner(
-        &s,
-        "POST",
-        &format!("{native_ws}/manage"),
-        json!({
-            "op": "save",
-            "requestId": cairn_installation::config::id(),
-            "blockId": "plan",
-            "expectedRevision": 0,
-            "source": valid_source,
-            "values": {},
-            "note": "",
-            "days": 7,
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{native_save}");
 
     for id in [&chat, &unknown] {
         let unknown_route = format!("/api/chats/{id}/unknown");

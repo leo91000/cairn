@@ -354,6 +354,33 @@ class ArtifactPreviewDeviceTest {
     }
 
     @Test
+    fun inlineHtmlStartsInertAndReturnsToStaticContentOnStop() {
+        var paused = false
+        val selected = mutableStateOf(true)
+        compose.setContent {
+            InlineHtmlPreview(
+                "<body style='background:lime'><script>document.body.style.background='red'</script>",
+                "demo.html",
+                false,
+                selected = selected.value,
+                pauseFollow = { paused = true },
+            ) {}
+        }
+        compose.waitUntil(15000) { screenContains(Color.GREEN) }
+        compose.onNodeWithText("Exécuter le HTML").performClick()
+        compose.runOnIdle { assertTrue(paused) }
+        compose.waitUntil(15000) { screenContains(Color.RED) }
+        compose.runOnIdle { selected.value = false }
+        compose.onNodeWithText("Arrêter").assertDoesNotExist()
+        compose.runOnIdle { selected.value = true }
+        compose.waitUntil(15000) { screenContains(Color.GREEN) }
+        compose.onNodeWithText("Exécuter le HTML").performClick()
+        compose.waitUntil(15000) { screenContains(Color.RED) }
+        compose.onNodeWithText("Arrêter").performClick()
+        compose.waitUntil(15000) { screenContains(Color.GREEN) }
+    }
+
+    @Test
     fun htmlRendersWithoutExecutingScriptsOrLoadingNetworkResources() {
         MockWebServer().use { server ->
             server.start()
@@ -373,24 +400,31 @@ class ArtifactPreviewDeviceTest {
 
     @Test
     fun interactiveHtmlRunsInAnOpaqueOriginAndReloads() {
-        compose.setContent {
-            InertWebPage(
-                "<!doctype html><style>html,body{margin:0;height:100%}</style><body><script>" +
-                    "let ok = origin === 'null';" +
-                    "try { localStorage.length; ok = false } catch (e) {}" +
-                    "try { document.cookie = 'probe=1'; if (document.cookie) ok = false } catch (e) {}" +
-                    "if (!ok) document.body.style.background = 'red';" +
-                    "else if (window.name === 'reloaded') document.body.style.background = 'lime';" +
-                    "else { window.name = 'reloaded'; document.body.style.background = 'blue';" +
-                    " location.hash = 'notes';" +
-                    " location.reload() }" +
-                    "</script>",
-                "page.html",
-                interactive = true,
-            )
+        val file = File(compose.activity.cacheDir, "interactive.HTM")
+        file.writeText(
+            "<!doctype html><style>html,body{margin:0;height:100%}</style><body>" +
+                "<!--" +
+                "x".repeat(2_800_000) +
+                "--><script>" +
+                "let ok = origin === 'null';" +
+                "try { localStorage.length; ok = false } catch (e) {}" +
+                "try { document.cookie = 'probe=1'; if (document.cookie) ok = false } catch (e) {}" +
+                "if (!ok) document.body.style.background = 'red';" +
+                "else if (window.name === 'reloaded') document.body.style.background = 'lime';" +
+                "else { window.name = 'reloaded'; document.body.style.background = 'blue';" +
+                " location.hash = 'notes';" +
+                " location.reload() }" +
+                "</script>"
+        )
+        try {
+            compose.setContent {
+                FileContent(file, file.name, "text/html", "code", true, {}, runPages = true)
+            }
+            compose.waitUntil(15000) { screenContains(Color.GREEN) || screenContains(Color.RED) }
+            assertFalse(screenContains(Color.RED))
+        } finally {
+            file.delete()
         }
-        compose.waitUntil(15000) { screenContains(Color.GREEN) || screenContains(Color.RED) }
-        assertFalse(screenContains(Color.RED))
     }
 
     @Test

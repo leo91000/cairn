@@ -152,6 +152,41 @@ test('shows disk accounting and keeps the storage draft revision through invento
   await cleaning.getByRole('button', { name: 'Close dialog', exact: true }).click()
   await expect(cleaning).toHaveCount(0)
   await expect(panel).toBeVisible()
+  // The write reached the manager but its response was lost. Resume by
+  // reading the same batch, including through a transient status failure.
+  const posts: string[] = []
+  let reads = 0
+  await page.route(`**/api/nodes/${node.id}/stale-disks/*`, async (route) => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON()
+      expect(body.confirm).toBe(true)
+      posts.push(body.operationId)
+      return route.abort('connectionreset')
+    }
+
+    expect(route.request().url()).toMatch(new RegExp(`/${posts[0]}$`))
+    if (++reads === 1)
+      return route.fulfill({ status: 502 })
+    const pending = reads === 2 ? 1 : 0
+    return route.fulfill({
+      json: {
+        operationId: posts[0],
+        total: 2,
+        pending,
+        retrying: 0,
+        freed: 1,
+        freedMiB: 2048,
+        failed: 1 - pending,
+      },
+    })
+  })
+  await panel.getByRole('button', { name: 'Free old disks', exact: true }).click()
+  await cleaning.getByRole('button', { name: 'Delete 3 GiB', exact: true }).click()
+  await expect(cleaning).toContainText('Reconnecting')
+  await expect(cleaning).toContainText('Processed 1 of 2 disks', { timeout: 10000 })
+  await expect(cleaning).toContainText('Freed 2 GiB · 1 deleted · 1 refused')
+  await expect(cleaning).toHaveCount(0)
+  expect(posts).toHaveLength(1)
   const details = panel.getByRole('region', { name: 'Disk capacity details' })
   await expect(figure(details, 'Stored locally')).toHaveText('80 GiB')
   await expect(figure(details, 'Deduplicated since node start')).toHaveText('3 GiB')

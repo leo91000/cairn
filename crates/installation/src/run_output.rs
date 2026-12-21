@@ -567,8 +567,8 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             to public or use cairn_workspace.set_artifact_visibility on an existing \
             artifact, and share its returned publicUrl. Never make an artifact public \
             merely because it is a deliverable. Store export files in the current run \
-            workspace or /tmp. Wait for successful publication. To show a screenshot \
-            or video in this conversation, paste the returned inlineMarkdown \
+            workspace or /tmp. Wait for successful publication. To show a screenshot, \
+            video or HTML preview in this conversation, paste the returned inlineMarkdown \
             (![description](artifact:<id>)) in your reply. Never embed GitHub \
             user-attachments or private URLs. For other files include the returned \
             durable URL in your reply. When the request ends blocked, call \
@@ -636,7 +636,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             unopened repositories are not on disk):\n{}\n\n{tooling}\n{storage}\n\nSelected skills (read a skill's SKILL.md before using it; its \
             scripts and references sit beside it):\n{skills}\n\n{plugins}\n\nRun this task to completion within \
             its stated scope. Preserve unrelated files. Do not expose credentials. \
-            {interaction}\n{interactive_replies}{deliverables}{requested}\n{waiting}{delegation} All task-authorized effects such as creating \
+            {interaction}\n{presentation}{deliverables}{requested}\n{waiting}{delegation} All task-authorized effects such as creating \
             PRs or releasing must follow their checks. Use .agents/skills for skills. \
             Summarize actual changes, validation, external links and remaining blockers \
             at the end.",
@@ -647,12 +647,16 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
         } else {
             &projects
         },
-        interactive_replies = if run["isolated"] == true && !crate::chats::planning(run) {
-            "Use prose for facts and simple tables for short comparisons. When readers can explore \
-                assumptions, data or choices, call cairn_workspace.preview_interactive_reply with {} \
-                for the format, validate the document and place its returned Markdown in your reply. \
-                Include a readable conclusion and assumptions. Respect requests for text alone. \
-                Never use interactive blocks for credentials or approvals.\n"
+        presentation = if run["isolated"] == true && !crate::chats::planning(run) {
+            "Use prose for facts and simple tables for short comparisons. Respect requests for text alone. \
+                Embed a published, self-contained HTML file (up to 512 KiB) with its returned inlineMarkdown only \
+                for requested prototypes or when changing a value or exploring a visualization \
+                materially helps answer the question. Skip controls that merely restate a fact. \
+                Give the conclusion, assumptions and sources in Markdown. Keep the page compact, \
+                responsive, accessible and in the conversation language. Use the system font, \
+                one accent and light/dark themes. Avoid decorative cards, gradients, emoji and \
+                duplicate headings. Show useful initial content without scripts. No external \
+                requests, sensitive inputs or approvals. Use Cairn questions for decisions.\n"
         } else {
             ""
         },
@@ -824,6 +828,16 @@ pub(crate) fn native_chat_privileges(chat: &mut Value, run: &Value, mode: &Value
     context["nativeMode"] = mode.clone();
     context["snapshot"]["task"]["prompt"] = "".into();
     let notice = native_privileges(mode);
+    if chat["reconcileNativeInput"] == true {
+        let plan_boundary = if chat["planning"] == true {
+            format!("{}\n\n", crate::chats::PLAN_TURN)
+        } else {
+            String::new()
+        };
+        chat["nativeHistoryPrompt"] = format!(
+            "{notice}\n\n{plan_boundary}Continue the interrupted conversation from its last completed step. Preserve completed work and verify external effects before repeating any action."
+        ).into();
+    }
     chat["instructions"] = format!("{notice}\n\n{}", prompt(&context, true)).into();
     chat["execution"]["text"] = format!("{notice}\n\n{}", text(&chat["execution"], "text")).into();
 }
@@ -881,6 +895,7 @@ mod tests {
             });
             for mode in ["protected", "administrator"] {
                 let mut chat = serde_json::json!({ "instructions": "stale mode instructions", "execution": { "text": "continue the task", "recovery": true } });
+                chat["reconcileNativeInput"] = true.into();
                 super::native_chat_privileges(
                     &mut chat,
                     &run,
@@ -892,6 +907,9 @@ mod tests {
                     "Effective node mode: Native protected."
                 };
                 assert!(chat["instructions"].as_str().unwrap().starts_with(expected));
+                let prompt = chat["nativeHistoryPrompt"].as_str().unwrap();
+                assert!(prompt.starts_with(expected));
+                assert!(!prompt.contains("continue the task"));
                 assert!(
                     chat["execution"]["text"]
                         .as_str()

@@ -1,7 +1,19 @@
 import { describe, expect, it } from 'vitest'
-import { formatJson, inertDocument, parseDelimited } from '../src/artifact-preview'
+import {
+  documentPreviewBytes,
+  formatJson,
+  inertDocument,
+  parseDelimited,
+} from '../src/artifact-preview'
 
 describe('artifact previews', () => {
+  it('reserves the larger preview limits for rendered pages and Markdown', () => {
+    expect(documentPreviewBytes('code', 'page')).toBe(25 * 1024 * 1024)
+    expect(documentPreviewBytes('markdown')).toBe(2 * 1024 * 1024)
+    expect(documentPreviewBytes('code')).toBe(512 * 1024)
+    expect(documentPreviewBytes('code', 'table')).toBe(512 * 1024)
+  })
+
   it('parses quoted cells, escaped quotes, CRLF and multiline values', () => {
     const table = parseDelimited('﻿name,notes\r\n"Doe, Jane","said ""hi"""\r\nBob,"two\nlines"\n', ',')
     expect(table).toEqual({

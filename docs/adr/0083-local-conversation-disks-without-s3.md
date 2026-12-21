@@ -79,6 +79,46 @@ environnement déjà expiré, qui n’a plus de fichiers à perdre, choisir la p
 node ou le prochain backend passe par les choix de placement existants ou par
 `migrate_chat_backend`, sans avertissement.
 
+### Rattrapage des anciens disques
+
+Le manager recherche aussi les disques matérialisés restés sans demande de
+suppression. Il traite au plus un nouveau disque par node joignable et par
+passage, en commençant par la plus grande allocation enregistrée. Il le fait
+en arrière-plan avant la réserve de démarrages natifs et lors du placement
+avant d’envisager l’expiration anticipée d’un environnement inactif.
+
+Le contrôle et l’inscription dans la file de suppression sont atomiques. La
+conversation et son exécution ont disparu, ou le point de reprise désigne
+explicitement une autre node. Un placement encore local, une tentative non
+libérée sur la node, une expiration en cours ou une identité de disque ambiguë
+interdisent de créer une nouvelle demande. La reprise reste locale et les
+anciens noms physiques restent sous la responsabilité de la migration.
+Le contrôleur local configuré peut recevoir une demande même au repos, sans
+battement périodique. Sur une node révoquée, seule la référence est oubliée,
+sans crédit d’espace physique.
+
+Aucun délai supplémentaire ne s’applique aux fichiers déjà détachés. La perte
+est définitive dès la suppression ou le changement confirmé. La file empêche
+la réutilisation du disque et conserve la même demande en cas de déconnexion.
+Le manager journalise l’allocation retirée après acquittement. Seule la capacité
+observée permet de compter les gains physiques sur une node native. Ce rattrapage
+reste actif lorsque l’expiration pour inactivité est désactivée.
+
+Si aucune destination ne convient, le placement attend au plus une période
+de nouvelle tentative (60 secondes) pour une suppression récente, puis autant
+pour sa mesure, avant d’expirer une conversation sur une autre node. Une
+suppression en échec ne retarde pas ce choix. Une autre destination prête
+reste utilisable immédiatement.
+
+Le bouton de nettoyage et les deux outils enregistrent tout le lot et ses
+demandes de suppression dans une seule transaction. Les clients choisissent
+un identifiant avant l’envoi. La perte d’une réponse impose seulement une
+lecture de progression. Pendant sept jours, le même identifiant retrouve les
+mêmes demandes sans ajouter de nouveaux disques. Une suppression acquittée
+est comptée une fois par lot, même si la conversation a recréé un autre disque.
+Les refus et les nouvelles tentatives automatiques sont distingués. Le délai
+de consultation ne limite pas la durée de la file de suppression.
+
 ### Changement de node confirmé
 
 Avant un changement de node, le web et Android affichent, et le MCP public et

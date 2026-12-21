@@ -240,7 +240,7 @@ impl Cursors {
 
 // Codex persists client IDs in history. A reserved wire namespace preserves
 // operational identity across turns without changing provider message UUIDs.
-const OPERATIONAL_ID: &str = "cairn-runtime-disk:";
+const OPERATIONAL_ID: &str = "cairn-runtime-";
 
 /// A side question and Codex's reply to its `thread/sample` request.
 type Sample = Pin<Box<dyn Future<Output = (String, Result<Value>)> + Send + Sync>>;
@@ -965,6 +965,9 @@ impl Chat<'_> {
         let result = self.request(method, serde_json::to_value(params)?).await?;
         self.thread = text(&result["thread"], "id").to_owned();
         self.thread_model = text(&result, "model").to_owned();
+        if plan["reconcileNativeInput"] == true && plan["sessionId"] != self.thread {
+            return Err(uncertain_input());
+        }
         if self.thread.is_empty() {
             return Err(Error::bad_gateway(
                 "Codex returned an invalid conversation.",
@@ -977,7 +980,11 @@ impl Chat<'_> {
     }
 
     /// Every turn of a paginated thread, newest first, without its items.
-    async fn list_turns(&mut self, revision: &Value) -> Result<(Vec<Value>, bool)> {
+    async fn list_turns(
+        &mut self,
+        revision: &Value,
+        reconcile: bool,
+    ) -> Result<(Vec<Value>, bool)> {
         let mut unchanged = revision.is_string();
         let mut turns = Vec::new();
         let mut cursor = Value::Null;
@@ -993,6 +1000,9 @@ impl Chat<'_> {
                 params["cursor"] = cursor;
             }
             let page = self.request("thread/turns/list", params).await?;
+            if reconcile && page.get("nextCursor").is_none() {
+                return Err(uncertain_input());
+            }
             unchanged &= page["itemsRevision"] == *revision;
             let data = page["data"].as_array().cloned().ok_or_else(|| {
                 Error::bad_gateway("Codex returned invalid conversation history.")
@@ -1002,7 +1012,7 @@ impl Chat<'_> {
             if cursor.is_null() {
                 return Ok((turns, unchanged));
             }
-            if !cursors.fresh(&cursor) {
+            if cursor.as_str().is_none_or(str::is_empty) || !cursors.fresh(&cursor) {
                 return Err(Error::bad_gateway(
                     "Codex returned invalid conversation pagination.",
                 ));
@@ -1014,7 +1024,7 @@ impl Chat<'_> {
     // output. Summary view omits steered user messages, whose client IDs are necessary to
     // avoid delivering them twice after restart. One item per request made every resume
     // wait for thousands of guest round trips before the turn could start.
-    async fn load_items(&mut self, turns: &mut Vec<Value>) -> Result<()> {
+    async fn load_items(&mut self, turns: &mut Vec<Value>, revision: Option<&Value>) -> Result<()> {
         let mut indices: HashMap<String, usize> = turns
             .iter()
             .enumerate()
@@ -1031,6 +1041,16 @@ impl Chat<'_> {
                 "cursor": cursor,
             });
             let page = self.request("thread/items/list", params).await?;
+            // Require explicit end-of-scan. An omitted cursor or a conflicting
+            // optional revision cannot establish that the input was absent.
+            if let Some(expected) = revision
+                && (page.get("nextCursor").is_none()
+                    || page
+                        .get("itemsRevision")
+                        .is_some_and(|value| value != expected))
+            {
+                return Err(uncertain_input());
+            }
             let entries = page["data"]
                 .as_array()
                 .ok_or_else(|| Error::bad_gateway("Codex returned invalid conversation items."))?;
@@ -1064,13 +1084,20 @@ impl Chat<'_> {
                 };
                 previous_item_turn = Some(index);
 
-                keep_item(&mut turns[index], &entry["item"])?;
+                let item = &entry["item"];
+                if revision.is_some()
+                    && (text(item, "type").is_empty()
+                        || (item["type"] != "userMessage" && !item["clientId"].is_null()))
+                {
+                    return Err(uncertain_input());
+                }
+                keep_item(&mut turns[index], item)?;
             }
             cursor = page["nextCursor"].clone();
             if cursor.is_null() {
                 return Ok(());
             }
-            if !cursors.fresh(&cursor) {
+            if cursor.as_str().is_none_or(str::is_empty) || !cursors.fresh(&cursor) {
                 return Err(Error::bad_gateway(
                     "Codex returned invalid conversation item pagination.",
                 ));
@@ -1105,12 +1132,45 @@ impl Chat<'_> {
         }
 
         if resume && paginated {
-            let (mut turns, unchanged) = self.list_turns(&result["itemsRevision"]).await?;
+            let reconcile = plan["reconcileNativeInput"] == true;
+            let (mut turns, unchanged) =
+                self.list_turns(&result["itemsRevision"], reconcile).await?;
             if track && unchanged && self.restore_receipts(plan, result, &turns)? {
                 return Ok((Vec::new(), true));
             }
 
-            self.load_items(&mut turns).await?;
+            if reconcile {
+                let mut ids = HashSet::new();
+                if !unchanged
+                    || text(result, "itemsRevision").is_empty()
+                    || turns.iter().any(|turn| {
+                        let id = text(turn, "id");
+                        id.is_empty()
+                            || !ids.insert(id)
+                            || !turn["items"].as_array().is_some_and(Vec::is_empty)
+                            || !matches!(
+                                text(turn, "status"),
+                                "completed" | "interrupted" | "failed" | "inProgress"
+                            )
+                    })
+                {
+                    return Err(uncertain_input());
+                }
+            }
+
+            self.load_items(&mut turns, reconcile.then_some(&result["itemsRevision"]))
+                .await?;
+            if reconcile {
+                // Item pages have no revision of their own. Bracket the full
+                // scan with persisted revision reads on the same thread.
+                let header = self
+                    .request("thread/turns/list", receipts::latest(&self.thread))
+                    .await?;
+                if header["itemsRevision"] != result["itemsRevision"] {
+                    return Err(uncertain_input());
+                }
+                verify_dispatched_input(plan, &turns)?;
+            }
             if track
                 && unchanged
                 && plan["codexReceipts"].is_null()
@@ -1141,7 +1201,19 @@ impl Chat<'_> {
                 "This conversation has no saved Codex session to compact.",
             ));
         }
+        let reconcile = plan["reconcileNativeInput"] == true;
+        if reconcile
+            && (!resume
+                || compacting(plan)
+                || !self.native
+                || plan["execution"]["recovery"] != true)
+        {
+            return Err(uncertain_input());
+        }
         let result = self.open_thread(plan, &effort, resume).await?;
+        if reconcile && result["thread"]["historyMode"] != "paginated" {
+            return Err(uncertain_input());
+        }
         if compacting(plan) {
             return self.compact(plan).await;
         }
@@ -1171,9 +1243,11 @@ impl Chat<'_> {
             }
         }
         let accepted = turns.iter().rev().find(|t| {
-            t["items"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|i| i["clientId"] == *message_id))
+            t["items"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|i| i["type"] == "userMessage" && i["clientId"] == *message_id)
+            })
         });
         if require_saved_input && accepted.is_none() {
             return Err(Error::conflict(
@@ -1197,14 +1271,29 @@ impl Chat<'_> {
             if previous["status"] == "completed" {
                 // Native history can place the initial request block after its first
                 // output. Subsequent user blocks change only the items that follow them.
-                self.proposal_request = previous["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|item| item["type"] == "userMessage")
-                    .filter_map(|item| item["clientId"].as_str())
-                    .find(|id| !id.starts_with(OPERATIONAL_ID))
-                    .map(str::to_owned);
+                self.proposal_request =
+                    if reconcile && accepted.is_some_and(|turn| turn["id"] != previous["id"]) {
+                        // A completed synthetic turn can begin with a plan. Its
+                        // owner is the last real input before this turn. Replay
+                        // any subsequent steering in native item order below.
+                        turns
+                            .iter()
+                            .skip(1)
+                            .flat_map(|turn| turn["items"].as_array().into_iter().flatten().rev())
+                            .filter(|item| item["type"] == "userMessage")
+                            .filter_map(|item| item["clientId"].as_str())
+                            .find(|id| !id.starts_with(OPERATIONAL_ID))
+                            .map(str::to_owned)
+                    } else {
+                        previous["items"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|item| item["type"] == "userMessage")
+                            .filter_map(|item| item["clientId"].as_str())
+                            .find(|id| !id.starts_with(OPERATIONAL_ID))
+                            .map(str::to_owned)
+                    };
                 for item in previous["items"].as_array().into_iter().flatten() {
                     self.item(item.clone(), "item.completed").await?;
                 }
@@ -1260,7 +1349,14 @@ impl Chat<'_> {
         // inbox before submitting any input, independently of provider timing.
         crate::chat_inbox::read(inbox(plan), crate::chat_inbox::ADAPTER_LIMIT).await?;
 
-        let message = if continuing {
+        let from_history = continuing && plan["reconcileNativeInput"] == true;
+        let message = if from_history {
+            plan["nativeHistoryPrompt"]
+                .as_str()
+                .filter(|prompt| !prompt.is_empty())
+                .ok_or_else(uncertain_input)?
+                .to_owned()
+        } else if continuing {
             let mut pending = text(&plan["execution"], "text").to_owned();
             if plan["planning"] == true {
                 pending = format!("{}\n\n{pending}", crate::chats::PLAN_TURN);
@@ -1271,15 +1367,31 @@ impl Chat<'_> {
         } else {
             crate::chats::execution_text(plan)
         };
-        let input =
-            crate::attachments::input(&message, &plan["execution"]["attachments"], inbox(plan));
+        let attachments = if from_history {
+            &Value::Null
+        } else {
+            &plan["execution"]["attachments"]
+        };
+        let input = crate::attachments::input(&message, attachments, inbox(plan));
         let collaboration_mode = self.collaboration_mode(plan, effort).await;
         let (service_tier, speed_notice) = self.service_tier(plan).await?;
+        // An anonymous synthetic user item would make absence ambiguous
+        // for every later dispatch on this thread. Never acknowledge it as
+        // a person or let it take ownership of an implementation proposal.
+        let resume_id = from_history.then(|| {
+            Value::String(format!(
+                "{OPERATIONAL_ID}resume:{}:{}",
+                text(&plan["execution"], "messageId"),
+                crate::config::id()
+            ))
+        });
         let params = TurnParams {
             thread_id: &self.thread,
             input,
             effort: (!effort.is_empty()).then_some(effort),
-            client_user_message_id: (!continuing).then(|| &plan["execution"]["messageId"]),
+            client_user_message_id: resume_id
+                .as_ref()
+                .or_else(|| (!continuing).then(|| &plan["execution"]["messageId"])),
             model: model(plan),
             sandbox_policy: (plan["planning"] == true || plan["afterPlan"] == true)
                 .then(|| sandbox_policy(plan)),
@@ -1679,7 +1791,7 @@ impl Chat<'_> {
                 continue;
             }
             let client_id = if message["operationalNotice"] == true {
-                format!("{OPERATIONAL_ID}{id}")
+                format!("{OPERATIONAL_ID}disk:{id}")
             } else {
                 id.to_owned()
             };
@@ -1722,6 +1834,59 @@ impl Chat<'_> {
         .await?;
         self.emit(json!({ "type": "turn.completed" })).await
     }
+}
+
+fn uncertain_input() -> Error {
+    Error::conflict(crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE)
+}
+
+/// Absence is evidence only in a readable saved conversation with identified
+/// user inputs. An earlier acknowledgement must never become permission to send.
+fn verify_dispatched_input(plan: &Value, turns: &[Value]) -> Result<()> {
+    let message = text(&plan["execution"], "messageId");
+    let resume_prefix = format!("{OPERATIONAL_ID}resume:{message}:");
+    let mut matched = false;
+    let mut identified = false;
+    let mut ambiguous = false;
+    for turn in turns.iter().rev() {
+        let items = turn["items"].as_array().ok_or_else(uncertain_input)?;
+        let mut continuation = false;
+        ambiguous |= !items.iter().any(|item| item["type"] == "userMessage");
+        let later = matched;
+        for item in items.iter().filter(|item| item["type"] == "userMessage") {
+            let id = text(item, "clientId");
+            if id.is_empty() {
+                ambiguous = true;
+            } else if id == message {
+                if matched {
+                    return Err(uncertain_input());
+                }
+                matched = true;
+            } else if id.starts_with(&resume_prefix) {
+                if !later {
+                    return Err(uncertain_input());
+                }
+                continuation = true;
+            } else if !id.starts_with(OPERATIONAL_ID) {
+                identified = true;
+            }
+        }
+        // Only our own follow-on turns can provide a newer completion
+        // for this input. Steering within a turn retains its precedence.
+        if later && !continuation {
+            return Err(uncertain_input());
+        }
+    }
+    if message.is_empty()
+        || (!matched
+            && (!identified
+                || ambiguous
+                || plan["requireNativeInput"] == true
+                || plan["codexRequireSavedInput"] == true))
+    {
+        return Err(uncertain_input());
+    }
+    Ok(())
 }
 
 /// Keeps what settling a turn needs from one of its items.

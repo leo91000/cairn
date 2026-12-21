@@ -14,7 +14,6 @@ import {
   readChatList,
   writeChatList,
 } from './history-cache'
-import { forgetChatWorkspaces } from './reply-workspace'
 import { cacheSession, useLiveRun } from './use-live-run'
 import { captureWorkspaceDraftScope, reconcileMissingConversationDrafts } from './workspace-drafts'
 
@@ -85,11 +84,6 @@ function forgetRemoved(previous: ChatView[], chats: ChatView[], spareRecent = fa
   const removed = previous.filter(chat => !listed.has(chat.id) && (!spareRecent || chat.createdAt < newest - RECENT))
   if (!removed.length)
     return
-  // Its workspace snapshots hold other people's views and comments.
-  const installationId = state.installationId
-  for (const chat of removed)
-    forgetChatWorkspaces(installationId, chat.id)
-
   void cacheScope(cacheSession()).then((scope) => {
     for (const chat of removed) {
       for (const key of new Set([chat.slug || chat.id, chat.id]))

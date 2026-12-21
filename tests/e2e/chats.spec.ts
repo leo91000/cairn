@@ -890,42 +890,13 @@ test('same-provider quota resume preserves an inherited blank model', async ({ p
   })
 })
 
-test('same-provider quota resume submits the changed model default and unchanged saved effort', async ({ page, workspace }) => {
+// Each resume has its own real failed turn, request probe and Playwright deadline.
+async function openQuotaResume(page: Page, workspace: Workspace, reasoning: string, speed: string) {
   await useRelayForHttpMocks(page)
-  const changed = await createFailedCodexQuotaChat(workspace, {
+  const { chat, turnId, before } = await createFailedCodexQuotaChat(workspace, {
     model: 'fixture-fast',
-    reasoning: 'low',
-    speed: 'priority',
-  })
-  const unchanged = await createFailedCodexQuotaChat(workspace, {
-    model: 'fixture-fast',
-    reasoning: 'high',
-    speed: 'priority',
-  })
-  const inheritedNoChange = await createFailedCodexQuotaChat(workspace, {
-    model: 'fixture-fast',
-    reasoning: '',
-    speed: '',
-  })
-  const inheritedSpeedOnly = await createFailedCodexQuotaChat(workspace, {
-    model: 'fixture-fast',
-    reasoning: '',
-    speed: 'priority',
-  })
-  const sameModelDefault = await createFailedCodexQuotaChat(workspace, {
-    model: 'fixture-fast',
-    reasoning: 'high',
-    speed: 'priority',
-  })
-  const sameModelEffort = await createFailedCodexQuotaChat(workspace, {
-    model: 'fixture-fast',
-    reasoning: 'high',
-    speed: '',
-  })
-  const resetDefaultIntent = await createFailedCodexQuotaChat(workspace, {
-    model: 'fixture-fast',
-    reasoning: 'high',
-    speed: '',
+    reasoning,
+    speed,
   })
   await page.route('**/codex/models', route => route.fulfill({
     json: {
@@ -968,50 +939,33 @@ test('same-provider quota resume submits the changed model default and unchanged
       error: '',
     },
   }))
-  const changedRequests: Record<string, unknown>[] = []
-  const unchangedRequests: Record<string, unknown>[] = []
-  const inheritedNoChangeRequests: Record<string, unknown>[] = []
-  const inheritedSpeedRequests: Record<string, unknown>[] = []
-  const sameModelDefaultRequests: Record<string, unknown>[] = []
-  const sameModelEffortRequests: Record<string, unknown>[] = []
-  const resetDefaultRequests: Record<string, unknown>[] = []
+  const requests: Record<string, unknown>[] = []
   await installResumeDiagnosticProbe(page)
-  await page.route(`**/chats/${changed.chat.id}/resume`, async (route) => {
-    changedRequests.push(route.request().postDataJSON())
-    await route.fulfill({ json: { ...changed.before, status: 'queued', resumeAvailable: false } })
-  })
-  await page.route(`**/chats/${unchanged.chat.id}/resume`, async (route) => {
-    unchangedRequests.push(route.request().postDataJSON())
-    await route.fulfill({ json: { ...unchanged.before, status: 'queued', resumeAvailable: false } })
-  })
-  await page.route(`**/chats/${inheritedNoChange.chat.id}/resume`, async (route) => {
-    inheritedNoChangeRequests.push(route.request().postDataJSON())
-    await route.fulfill({ json: { ...inheritedNoChange.before, status: 'queued', resumeAvailable: false } })
-  })
-  await page.route(`**/chats/${inheritedSpeedOnly.chat.id}/resume`, async (route) => {
-    inheritedSpeedRequests.push(route.request().postDataJSON())
-    await route.fulfill({ json: { ...inheritedSpeedOnly.before, status: 'queued', resumeAvailable: false } })
-  })
-  await page.route(`**/chats/${sameModelDefault.chat.id}/resume`, async (route) => {
-    sameModelDefaultRequests.push(route.request().postDataJSON())
-    await route.fulfill({ json: { ...sameModelDefault.before, status: 'queued', resumeAvailable: false } })
-  })
-  await page.route(`**/chats/${sameModelEffort.chat.id}/resume`, async (route) => {
-    sameModelEffortRequests.push(route.request().postDataJSON())
-    await route.fulfill({ json: { ...sameModelEffort.before, status: 'queued', resumeAvailable: false } })
-  })
-  await page.route(`**/chats/${resetDefaultIntent.chat.id}/resume`, async (route) => {
-    resetDefaultRequests.push(route.request().postDataJSON())
-    await route.fulfill({ json: { ...resetDefaultIntent.before, status: 'queued', resumeAvailable: false } })
+  await page.route(`**/chats/${chat.id}/resume`, async (route) => {
+    requests.push(route.request().postDataJSON())
+    await route.fulfill({ json: { ...before, status: 'queued', resumeAvailable: false } })
   })
 
-  await page.goto(workspacePath(`/chats/${changed.chat.id}`))
+  await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
-  const changedCard = page.getByRole('status', { name: 'Coding agent quota reached' })
-  await expect(changedCard).toBeVisible()
+  const card = page.getByRole('status', { name: 'Coding agent quota reached' })
+  await expect(card).toBeVisible()
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
-  await picker.click()
   const menu = page.getByRole('dialog', { name: 'Agent & model' })
+
+  async function resume() {
+    await card.getByRole('button', { name: 'Resume conversation', exact: true }).click()
+    await expectSingleResumeRequest(page, () => requests.length)
+    expect(requests[0]).toMatchObject({ chatId: chat.id, turnId })
+    return requests[0]
+  }
+
+  return { picker, menu, resume }
+}
+
+test('same-provider quota resume uses the new model default', async ({ page, workspace }) => {
+  const { picker, menu, resume } = await openQuotaResume(page, workspace, 'low', 'priority')
+  await picker.click()
   const selectedModel = menu.getByRole('radio', { name: 'Deep thinker', exact: true })
   await selectedModel.click()
   const changedDefault = menu.getByRole('radiogroup', { name: 'Reasoning' })
@@ -1019,129 +973,78 @@ test('same-provider quota resume submits the changed model default and unchanged
   await expect(changedDefault).toHaveAttribute('aria-checked', 'true')
   await menu.getByRole('button', { name: 'Close', exact: true }).click()
   await expect(picker).toHaveAccessibleName(/Deep thinker · High reasoning/)
-  await changedCard.getByRole('button', { name: 'Resume conversation', exact: true }).click()
-  await expectSingleResumeRequest(page, () => changedRequests.length)
-  expect(changedRequests[0]).toMatchObject({
-    chatId: changed.chat.id,
-    turnId: changed.turnId,
-    selection: { model: 'fixture-deep', reasoning: 'high', speed: 'standard' },
-  })
+  expect(await resume()).toMatchObject({ selection: { model: 'fixture-deep', reasoning: 'high', speed: 'standard' } })
+})
 
-  await page.goto(workspacePath(`/chats/${unchanged.chat.id}`))
-  const unchangedCard = page.getByRole('status', { name: 'Coding agent quota reached' })
-  await expect(unchangedCard).toBeVisible()
-  const inheritedPicker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
-  await expect(inheritedPicker).toHaveAccessibleName(/Quick coder · High reasoning/)
-  await inheritedPicker.click()
-  const inheritedMenu = page.getByRole('dialog', { name: 'Agent & model' })
-  const savedDefault = inheritedMenu.getByRole('radiogroup', { name: 'Reasoning' })
+test('same-provider quota resume keeps the saved effort when changing speed', async ({ page, workspace }) => {
+  const { picker, menu, resume } = await openQuotaResume(page, workspace, 'high', 'priority')
+  await expect(picker).toHaveAccessibleName(/Quick coder · High reasoning/)
+  await picker.click()
+  const savedDefault = menu.getByRole('radiogroup', { name: 'Reasoning' })
     .getByRole('radio', { name: 'High', exact: true })
   await expect(savedDefault).toHaveAttribute('aria-checked', 'true')
-  await inheritedMenu.getByRole('radiogroup', { name: 'Speed' }).getByRole('radio', { name: 'Standard', exact: true }).click()
-  await inheritedMenu.getByRole('button', { name: 'Close', exact: true }).click()
-  await expect(inheritedPicker).toHaveAccessibleName(/Quick coder · High reasoning/)
-  await unchangedCard.getByRole('button', { name: 'Resume conversation', exact: true }).click()
-  await expectSingleResumeRequest(page, () => unchangedRequests.length)
-  expect(unchangedRequests[0]).toMatchObject({
-    chatId: unchanged.chat.id,
-    turnId: unchanged.turnId,
-    selection: { model: 'fixture-fast', reasoning: 'high', speed: 'standard' },
-  })
+  await menu.getByRole('radiogroup', { name: 'Speed' }).getByRole('radio', { name: 'Standard', exact: true }).click()
+  await menu.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(picker).toHaveAccessibleName(/Quick coder · High reasoning/)
+  expect(await resume()).toMatchObject({ selection: { model: 'fixture-fast', reasoning: 'high', speed: 'standard' } })
+})
 
-  await page.goto(workspacePath(`/chats/${inheritedNoChange.chat.id}`))
-  const inheritedNoChangeCard = page.getByRole('status', { name: 'Coding agent quota reached' })
-  await expect(inheritedNoChangeCard).toBeVisible()
-  const inheritedNoChangePicker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
-  await expect(inheritedNoChangePicker).toHaveAccessibleName(/Quick coder · Low reasoning/)
-  await inheritedNoChangeCard.getByRole('button', { name: 'Resume conversation', exact: true }).click()
-  await expectSingleResumeRequest(page, () => inheritedNoChangeRequests.length)
-  expect(inheritedNoChangeRequests[0]).toMatchObject({
-    chatId: inheritedNoChange.chat.id,
-    turnId: inheritedNoChange.turnId,
-  })
-  expect(inheritedNoChangeRequests[0]).not.toHaveProperty('selection')
+test('same-provider quota resume leaves inherited settings untouched', async ({ page, workspace }) => {
+  const { picker, resume } = await openQuotaResume(page, workspace, '', '')
+  await expect(picker).toHaveAccessibleName(/Quick coder · Low reasoning/)
+  expect(await resume()).not.toHaveProperty('selection')
+})
 
-  await page.goto(workspacePath(`/chats/${inheritedSpeedOnly.chat.id}`))
-  const inheritedSpeedCard = page.getByRole('status', { name: 'Coding agent quota reached' })
-  await expect(inheritedSpeedCard).toBeVisible()
-  const inheritedSpeedPicker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
-  await expect(inheritedSpeedPicker).toHaveAccessibleName(/Quick coder · Low reasoning/)
-  await inheritedSpeedPicker.click()
-  const inheritedSpeedMenu = page.getByRole('dialog', { name: 'Agent & model' })
-  const inheritedEffort = inheritedSpeedMenu.getByRole('radiogroup', { name: 'Reasoning' })
+test('same-provider quota resume preserves an inherited empty effort when changing speed', async ({ page, workspace }) => {
+  const { picker, menu, resume } = await openQuotaResume(page, workspace, '', 'priority')
+  await expect(picker).toHaveAccessibleName(/Quick coder · Low reasoning/)
+  await picker.click()
+  const inheritedEffort = menu.getByRole('radiogroup', { name: 'Reasoning' })
     .getByRole('radio', { name: 'Low', exact: true })
   await expect(inheritedEffort).toHaveAttribute('aria-checked', 'true')
-  await inheritedSpeedMenu.getByRole('radiogroup', { name: 'Speed' }).getByRole('radio', { name: 'Standard', exact: true }).click()
+  await menu.getByRole('radiogroup', { name: 'Speed' }).getByRole('radio', { name: 'Standard', exact: true }).click()
   await expect(inheritedEffort).toHaveAttribute('aria-checked', 'true')
-  await inheritedSpeedMenu.getByRole('button', { name: 'Close', exact: true }).click()
-  await expect(inheritedSpeedPicker).toHaveAccessibleName(/Quick coder · Low reasoning/)
-  await inheritedSpeedCard.getByRole('button', { name: 'Resume conversation', exact: true }).click()
-  await expectSingleResumeRequest(page, () => inheritedSpeedRequests.length)
-  expect(inheritedSpeedRequests[0]).toMatchObject({
-    chatId: inheritedSpeedOnly.chat.id,
-    turnId: inheritedSpeedOnly.turnId,
-    selection: { model: 'fixture-fast', reasoning: '', speed: 'standard' },
-  })
+  await menu.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(picker).toHaveAccessibleName(/Quick coder · Low reasoning/)
+  expect(await resume()).toMatchObject({ selection: { model: 'fixture-fast', reasoning: '', speed: 'standard' } })
+})
 
-  await page.goto(workspacePath(`/chats/${sameModelDefault.chat.id}`))
-  const sameModelDefaultCard = page.getByRole('status', { name: 'Coding agent quota reached' })
-  await expect(sameModelDefaultCard).toBeVisible()
-  const sameModelDefaultPicker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
-  await sameModelDefaultPicker.click()
-  const sameModelDefaultMenu = page.getByRole('dialog', { name: 'Agent & model' })
-  const explicitModelDefault = sameModelDefaultMenu.getByRole('radiogroup', { name: 'Reasoning' })
+test('same-provider quota resume sends the explicit default effort with a speed change', async ({ page, workspace }) => {
+  const { picker, menu, resume } = await openQuotaResume(page, workspace, 'high', 'priority')
+  await picker.click()
+  const explicitModelDefault = menu.getByRole('radiogroup', { name: 'Reasoning' })
     .getByRole('radio', { name: 'Low', exact: true })
   await explicitModelDefault.click()
   await expect(explicitModelDefault).toHaveAttribute('aria-checked', 'true')
-  await sameModelDefaultMenu.getByRole('radiogroup', { name: 'Speed' })
+  await menu.getByRole('radiogroup', { name: 'Speed' })
     .getByRole('radio', { name: 'Standard', exact: true })
     .click()
   await expect(explicitModelDefault).toHaveAttribute('aria-checked', 'true')
-  await sameModelDefaultMenu.getByRole('button', { name: 'Close', exact: true }).click()
-  await sameModelDefaultCard.getByRole('button', { name: 'Resume conversation', exact: true }).click()
-  await expectSingleResumeRequest(page, () => sameModelDefaultRequests.length)
-  expect(sameModelDefaultRequests[0]).toMatchObject({
-    chatId: sameModelDefault.chat.id,
-    turnId: sameModelDefault.turnId,
-    selection: { model: 'fixture-fast', reasoning: 'low', speed: 'standard' },
-  })
+  await menu.getByRole('button', { name: 'Close', exact: true }).click()
+  expect(await resume()).toMatchObject({ selection: { model: 'fixture-fast', reasoning: 'low', speed: 'standard' } })
+})
 
-  await page.goto(workspacePath(`/chats/${sameModelEffort.chat.id}`))
-  const sameModelEffortCard = page.getByRole('status', { name: 'Coding agent quota reached' })
-  await expect(sameModelEffortCard).toBeVisible()
-  await page.getByRole('button', { name: /^Agent, model, reasoning and speed/ }).click()
-  const sameModelEffortMenu = page.getByRole('dialog', { name: 'Agent & model' })
-  await sameModelEffortMenu.getByRole('radiogroup', { name: 'Reasoning' })
+test('same-provider quota resume sends the explicit default effort without a speed change', async ({ page, workspace }) => {
+  const { picker, menu, resume } = await openQuotaResume(page, workspace, 'high', '')
+  await picker.click()
+  await menu.getByRole('radiogroup', { name: 'Reasoning' })
     .getByRole('radio', { name: 'Low', exact: true })
     .click()
-  await sameModelEffortMenu.getByRole('button', { name: 'Close', exact: true }).click()
-  await sameModelEffortCard.getByRole('button', { name: 'Resume conversation', exact: true }).click()
-  await expectSingleResumeRequest(page, () => sameModelEffortRequests.length)
-  expect(sameModelEffortRequests[0]).toMatchObject({
-    chatId: sameModelEffort.chat.id,
-    turnId: sameModelEffort.turnId,
-    selection: { model: 'fixture-fast', reasoning: 'low', speed: 'standard' },
-  })
+  await menu.getByRole('button', { name: 'Close', exact: true }).click()
+  expect(await resume()).toMatchObject({ selection: { model: 'fixture-fast', reasoning: 'low', speed: 'standard' } })
+})
 
-  await page.goto(workspacePath(`/chats/${resetDefaultIntent.chat.id}`))
-  const resetDefaultCard = page.getByRole('status', { name: 'Coding agent quota reached' })
-  await expect(resetDefaultCard).toBeVisible()
-  await page.getByRole('button', { name: /^Agent, model, reasoning and speed/ }).click()
-  const resetDefaultMenu = page.getByRole('dialog', { name: 'Agent & model' })
-  await resetDefaultMenu.getByRole('radiogroup', { name: 'Reasoning' })
+test('same-provider quota resume clears default intent when returning to the saved effort', async ({ page, workspace }) => {
+  const { picker, menu, resume } = await openQuotaResume(page, workspace, 'high', '')
+  await picker.click()
+  await menu.getByRole('radiogroup', { name: 'Reasoning' })
     .getByRole('radio', { name: 'Low', exact: true })
     .click()
-  await resetDefaultMenu.getByRole('radiogroup', { name: 'Reasoning' })
+  await menu.getByRole('radiogroup', { name: 'Reasoning' })
     .getByRole('radio', { name: 'High', exact: true })
     .click()
-  await resetDefaultMenu.getByRole('button', { name: 'Close', exact: true }).click()
-  await resetDefaultCard.getByRole('button', { name: 'Resume conversation', exact: true }).click()
-  await expectSingleResumeRequest(page, () => resetDefaultRequests.length)
-  expect(resetDefaultRequests[0]).toMatchObject({
-    chatId: resetDefaultIntent.chat.id,
-    turnId: resetDefaultIntent.turnId,
-  })
-  expect(resetDefaultRequests[0]).not.toHaveProperty('selection')
+  await menu.getByRole('button', { name: 'Close', exact: true }).click()
+  expect(await resume()).not.toHaveProperty('selection')
 })
 
 // Each Chromium and WebKit journey starts with its own account read budget.
@@ -1263,67 +1166,4 @@ test('sending with full session storage preserves the empty Plan composer on rel
   await page.reload()
   await expect(composer).toHaveValue('')
   await expect(plan).toHaveAttribute('aria-pressed', 'true')
-})
-
-test('interactive replies append a calculation to the editable composer only on request', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Estimate time.' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
-  const text = [
-    'Estimated minutes',
-    '```cairn-ui',
-    JSON.stringify({
-      version: 1,
-      id: 'estimate',
-      summary: 'What if?',
-      nodes: [
-        { kind: 'toggle', id: 'fast', label: 'Parallel' },
-        {
-          kind: 'bar',
-          id: 'duration',
-          label: 'Duration',
-          value: ['if', ['get', 'fast'], 10, 18],
-          max: 18,
-          unit: 'min',
-        },
-      ],
-    }),
-    '```',
-  ].join('\n')
-  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'estimate', type: 'agent_message', text } })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
-  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
-  await composer.fill('Please check this')
-  const reply = page.getByRole('region', { name: 'Interactive reply' })
-  await reply.getByRole('switch', { name: 'Parallel' }).check()
-  await expect(composer).toHaveValue('Please check this')
-  await reply.getByRole('button', { name: 'Add results to draft' }).click()
-  await expect(composer).toBeFocused()
-  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled()
-  await composer.fill('Please check this')
-  await page.getByRole('button', { name: 'Chat details', exact: true }).click()
-  await page.getByRole('menuitem', { name: 'Open activity fullscreen', exact: true }).click()
-  const fullscreen = page.getByRole('dialog', { name: 'Fullscreen activity' })
-  await fullscreen.getByRole('button', { name: 'Add results to draft' }).click()
-  await expect(fullscreen).not.toBeVisible()
-  await expect(composer).toBeFocused()
-  await expect(composer).toHaveValue('Please check this\n\nWhat if?\nParallel: true\nDuration: 10 min')
-  await expect(composer).toBeEditable()
-  const longDraft = 'x'.repeat(49998)
-  await composer.fill(longDraft)
-  await reply.getByRole('button', { name: 'Add results to draft' }).click()
-  await expect(page.getByText('Shorten your draft', { exact: false })).toBeVisible()
-  await expect(composer).toHaveValue(longDraft)
-  await composer.fill('Keep this draft')
-  await reply.getByRole('button', { name: 'Draft in a fork' }).click()
-  const fork = page.getByRole('dialog', { name: 'Fork conversation' })
-  await expect(fork).toContainText('Duration: 10 min')
-  await expect(fork.getByRole('combobox')).toBeDisabled()
-  await fork.getByRole('button', { name: 'Fork', exact: true }).click()
-  await expect(page.locator('.chat-header').getByRole('heading')).toHaveText(/^Fork · /)
-  await expect(composer).toHaveValue(/Duration: 10 min/)
-  await expect(composer).toHaveValue(/"blockId":"estimate"/)
-  await page.goBack()
-  await expect(composer).toHaveValue('Keep this draft')
 })

@@ -864,11 +864,8 @@ pub async fn authorize_request(s: &Service, input: &crate::http::Input) -> Resul
         && matches!(
             parts.as_slice(),
             ["runs" | "chats", _, "timeline-content" | "event-content"]
-                | ["chats", _, "reply-workspace", "read" | "manage"]
         )
     {
-        // These endpoints read snapshots or manage reply workspaces/artifacts; they never start
-        // or direct native agent execution.
         return Ok(());
     }
     // These operations validate their destination grant in their own writer

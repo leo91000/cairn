@@ -357,22 +357,6 @@ async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Resul
                 crate::nodes::moves::request_by_agent_authorized(s, &run, args, authorize).await;
             ToolResult::from_result(result, summary)
         }
-        "preview_interactive_reply" => ToolResult::from_result(
-            crate::interactive_reply::authorized(
-                if args.is_null() {
-                    json!({})
-                } else {
-                    args.clone()
-                },
-                crate::interactive_reply::Access::Workspace(s, bearer),
-            )
-            .await,
-            |output| {
-                output["guide"]
-                    .as_str()
-                    .map_or_else(|| output.to_string(), str::to_owned)
-            },
-        ),
         "ask_questions" => ToolResult::from_result(
             crate::chats::questions::ask(s, bearer, args.clone()).await,
             summary,
@@ -407,6 +391,15 @@ async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Resul
                 let label = match text(&file, "kind") {
                     "image" => "Image",
                     "video" => "Video",
+                    "code"
+                        if text(&file, "name")
+                            .rsplit_once('.')
+                            .is_some_and(|(_, ext)| {
+                                ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
+                            }) =>
+                    {
+                        "HTML"
+                    }
                     _ => return file,
                 };
                 file["inlineMarkdown"] =
@@ -494,11 +487,6 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
         .read(move |db| Ok(crate::delegation::offered(db, &token)))
         .await
         .unwrap_or(false);
-    let mut preview = crate::capabilities::chat_operation("preview_interactive_reply")
-        .expect("interactive preview registered")
-        .descriptor();
-    // The run grant authorizes workspace tools, independently of OAuth scopes.
-    preview.as_object_mut().unwrap().remove("_meta");
     let mut tools = vec![
         open_project_tool(),
         crate::artifacts::tool(),
@@ -515,7 +503,6 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
         crate::nodes::exclusive::release_tool(),
         crate::nodes::exclusive::status_tool(),
         crate::nodes::exclusive::renew_tool(),
-        preview,
     ];
     if live {
         tools.push(crate::live_sessions::tool());

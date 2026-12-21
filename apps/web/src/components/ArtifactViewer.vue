@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import type { Deliverable } from '../../../../packages/contracts/artifacts'
-import DOMPurify from 'dompurify'
 import {
   computed,
   defineAsyncComponent,
@@ -13,9 +12,13 @@ import { fileSize, latestArtifacts } from '../../../../packages/contracts/artifa
 import { deleteChatArtifacts } from '../../../../packages/contracts/generated/deleteChatArtifacts'
 import { analytics } from '../analytics'
 import { api, notify, state } from '../api'
-import { formatJson, inertDocument, parseDelimited } from '../artifact-preview'
 import {
-  defuseStyleMarkup,
+  codePreviewBytes,
+  documentPreviewBytes,
+  formatJson,
+  parseDelimited,
+} from '../artifact-preview'
+import {
   deliverableFrameUrl,
   feedDeliverableFrame,
   usercontentOrigin,
@@ -36,6 +39,7 @@ import {
   Trash2,
   X,
 } from '../icons'
+import { inertPage } from '../inert-page'
 import { iconButton } from '../ui'
 import ArtifactGallery from './ArtifactGallery.vue'
 import ArtifactImage from './ArtifactImage.vue'
@@ -152,21 +156,7 @@ const rendering = computed(() => {
   return undefined
 })
 const table = computed(() => rendering.value === 'table' ? parseDelimited(content.value, extension.value === 'tsv' ? '\t' : ',') : undefined)
-// Own instance, so its hook never reaches the app's other sanitizers.
-const pagePurifier = DOMPurify(window)
-pagePurifier.addHook('uponSanitizeElement', (node, data) => {
-  if (data.tagName === 'style' && node instanceof HTMLStyleElement && node.textContent)
-    node.textContent = defuseStyleMarkup(node.textContent)
-})
-const pageDocument = computed(() => {
-  const sanitized = pagePurifier.sanitize(content.value, {
-    WHOLE_DOCUMENT: true,
-    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'base', 'meta', 'form'],
-    FORBID_ATTR: ['href', 'xlink:href', 'action', 'formaction', 'target', 'ping'],
-  })
-  // DOMPurify removes doctypes. Keep CSS layout in standards mode after sanitizing.
-  return inertDocument(`<!doctype html>${sanitized}`)
-})
+const pageDocument = computed(() => inertPage(content.value))
 const pageFrame = ref<HTMLIFrameElement>()
 // One frame name per opened deliverable: re-rendering must not reload the frame.
 const pageFrameUrl = ref('')
@@ -181,7 +171,11 @@ watch([pageFrame, content], ([frame, page], _, cleanup) => {
     cleanup(feedDeliverableFrame(frame, page, { onUnavailable: () => unavailableFrame.value = id }))
 })
 const formatted = computed(() => extension.value === 'json' ? formatJson(content.value) : content.value)
-const html = computed(() => highlight(formatted.value, language.value))
+// Limit source layout even when the whole HTML page fits in its isolated frame.
+const sourceExcerpt = computed(() => rendering.value === 'page' && content.value.length > codePreviewBytes
+  ? content.value.slice(0, codePreviewBytes).toWellFormed()
+  : undefined)
+const html = computed(() => highlight(sourceExcerpt.value ?? formatted.value, language.value))
 watch(() => current.value?.id, async (_, __, cleanup) => {
   const item = current.value
   const controller = new AbortController()
@@ -196,8 +190,9 @@ watch(() => current.value?.id, async (_, __, cleanup) => {
   loading.value = false
   if (!item || !['markdown', 'code'].includes(item.kind))
     return
-  if (item.size > 512 * 1024) {
-    error.value = 'This document is too large for an inline preview. Download the original to read it.'
+  const limit = documentPreviewBytes(item.kind, rendering.value)
+  if (item.size > limit) {
+    error.value = `This document exceeds the ${fileSize(limit)} preview limit. Download the original to read it.`
     return
   }
 
@@ -256,7 +251,9 @@ async function copySource() {
     notify('Source copied.')
   }
   catch {
-    notify('Could not copy the source. Select the text to copy it manually.')
+    notify(sourceExcerpt.value
+      ? 'Could not copy the source. Download the original for the full source.'
+      : 'Could not copy the source. Select the text to copy it manually.')
   }
 }
 
@@ -594,7 +591,12 @@ onBeforeUnmount(() => {
               :title="current.title"
               class="block size-full rounded-lg border border-line bg-white"
             />
-            <pre v-else-if="current.kind === 'code'" class="mx-auto max-w-6xl overflow-x-auto rounded-xl bg-inset p-5 whitespace-pre-wrap wrap-anywhere text-sm leading-relaxed phone:p-3"><code v-html="html" /></pre>
+            <div v-else-if="current.kind === 'code'" class="mx-auto max-w-6xl">
+              <p v-if="sourceExcerpt" class="text-sm text-muted">
+                Showing a source excerpt. Copy or download for the full source.
+              </p>
+              <pre class="overflow-x-auto rounded-xl bg-inset p-5 whitespace-pre-wrap wrap-anywhere text-sm leading-relaxed phone:p-3"><code v-html="html" /></pre>
+            </div>
             <div v-else class="mx-auto flex min-h-full max-w-md flex-col items-center justify-center gap-4 text-center">
               <Icon :name="FileText" :size="44" class="text-accent" /><p class="max-w-full text-sm wrap-anywhere text-muted">
                 {{ current.name }} · {{ fileSize(current.size) }}
