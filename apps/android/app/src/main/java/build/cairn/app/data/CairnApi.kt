@@ -1,5 +1,6 @@
 package build.cairn.app.data
 
+import build.cairn.app.BuildConfig
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.diagnostics.PerfOperation
 import build.cairn.app.diagnostics.Performance
@@ -34,6 +35,12 @@ import okio.BufferedSink
 import okio.ForwardingSink
 import okio.ForwardingSource
 import okio.buffer
+
+// JVM tests may inject a fixture explicitly, never inherit the distribution server.
+internal val defaultBeaconOrigin: String
+    get() =
+        if (java.lang.Boolean.getBoolean("cairn.unitTest")) ""
+        else BuildConfig.BEACON_SERVICE_ORIGIN
 
 val wireJson = Json {
     ignoreUnknownKeys = true
