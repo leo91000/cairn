@@ -510,11 +510,32 @@ fn eligible_run(db: &Db<'_>, id: &str) -> Result<bool> {
     {
         return Ok(false);
     }
-    if checkpoint
-        .and_then(|checkpoint| checkpoint.capacity_retry_at)
-        .is_some_and(|deadline| deadline > now())
+    if let Some(saved) = checkpoint
+        && saved
+            .capacity_retry_at
+            .is_some_and(|deadline| deadline > now())
     {
-        return Ok(false);
+        // A newer report from the refusing controller can wake disk admission
+        // early. Placement still checks the full request and reserves the space.
+        let Some(refused) = saved.native_preparation_refused_at else {
+            return Ok(false);
+        };
+        let Some(node) = saved.node_id.as_ref().and_then(Option::as_deref) else {
+            return Ok(false);
+        };
+        if record
+            .state
+            .account_wait_reason
+            .as_deref()
+            .and_then(super::disk_wait)
+            .is_none()
+            || !db
+                .node(node)?
+                .and_then(|node| node.disk_capacity)
+                .is_some_and(|sample| sample.captured_at > refused && sample.captured_at <= now())
+        {
+            return Ok(false);
+        }
     }
     match crate::conversation_lifecycle::require_active_run(db, id) {
         Ok(()) => Ok(true),
@@ -639,7 +660,13 @@ pub(super) async fn report_capacity_wait(
 ) -> Result<()> {
     let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
     let previous = run.account_wait_reason.as_deref().unwrap_or_default();
-    if previous == reason {
+    // A remeasurement does not resolve a known shortage. Keep the last
+    // measured amount until a new measurement or successful admission.
+    if previous == reason
+        || matches!((super::disk_wait(previous), super::disk_wait(&reason)),
+            (Some(last), Some(next)) if !last.checking && next.checking
+                && (next.node_name.is_none() || last.node_name == next.node_name))
+    {
         return Ok(());
     }
     let run_id = &run.chat_id;

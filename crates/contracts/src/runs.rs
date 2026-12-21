@@ -123,6 +123,16 @@ pub struct ConversationSkill {
     pub bundle: Option<String>,
 }
 
+/// Disk admission is still pending, including while a retry prepares the workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskWait {
+    pub checking: bool,
+    pub node_name: Option<String>,
+    /// Last measured shortfall in decimal GB, rounded up to two places.
+    pub shortfall_gb: Option<String>,
+}
+
 /// Execution detail embedded on a conversation once it has started its first turn.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -130,6 +140,9 @@ pub struct ConversationExecution {
     #[serde(flatten)]
     #[ts(flatten)]
     pub state: ExecutionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub disk_wait: Option<DiskWait>,
     #[serde(default)]
     pub snapshot: Option<ConversationSnapshot>,
     #[serde(default)]

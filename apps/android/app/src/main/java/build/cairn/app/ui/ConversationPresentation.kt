@@ -3,6 +3,9 @@
 package build.cairn.app.ui
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -19,11 +22,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.zIndex
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
+import build.cairn.contracts.DiskWait
 import kotlinx.serialization.json.*
 
 internal val LocalFocusMode = compositionLocalOf<(Boolean) -> Unit> { {} }
@@ -40,6 +47,58 @@ internal data class ChatDelivery(val sending: List<SendingMessage>, val queued: 
 /** [account] names the coding agent whose account the user must connect, reconnect or resume. */
 internal data class ChatWaitNotice(val message: String, val account: String? = null)
 
+internal fun ConversationExecution.diskAdmissionWait(): DiskWait? = diskWait?.takeIf {
+    (status == "queued" || status == "running") &&
+        cancelRequestedAt == null &&
+        accountRequired == null
+}
+
+@Composable
+private fun DiskWaitDropdown(wait: DiskWait, dismiss: () -> Unit) {
+    Popup(
+        alignment = Alignment.TopCenter,
+        onDismissRequest = dismiss,
+        properties = PopupProperties(focusable = true),
+    ) {
+        Surface(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp).width(248.dp),
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            shadowElevation = 4.dp,
+        ) {
+            Row(
+                Modifier.padding(start = 12.dp, end = 16.dp, top = 11.dp, bottom = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+            ) {
+                Icon(
+                    CairnIcons.Server,
+                    null,
+                    Modifier.size(32.dp)
+                        .background(signal.warningSoft, RoundedCornerShape(10.dp))
+                        .padding(7.dp),
+                    tint = signal.warning,
+                )
+                wait.nodeName?.let {
+                    Text(it, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                }
+                Text(
+                    wait.shortfallGb?.let { "Il manque ${it.replace('.', ',')} Go" }
+                        ?: if (wait.checking) "Calcul en cours…" else "Espace insuffisant",
+                    Modifier.widthIn(max = 136.dp),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.End,
+                )
+            }
+        }
+    }
+}
+
+private val DiskWait.label: String
+    get() = if (checking) "Vérification du disque…" else "En attente d’espace disque"
+
 /** The wait a finished turn scheduled; the header counts it down, as [waitStatus] words it. */
 internal fun scheduledWakeup(chat: Chat?): ChatWakeup? {
     val wakeup = chat?.wakeup ?: return null
@@ -52,6 +111,9 @@ internal fun chatWaitNotice(
     execution: ConversationExecution?,
     now: Long = System.currentTimeMillis(),
 ): ChatWaitNotice? {
+    execution?.diskAdmissionWait()?.let {
+        return ChatWaitNotice(it.label)
+    }
     if (execution?.status != "queued") return null
     if (execution.cancelRequestedAt != null)
         return ChatWaitNotice("Arrêt demandé. En attente de la fin de l’exécution.")
@@ -106,8 +168,13 @@ internal fun conversationState(
 
     val execution = chat.execution?.status.orEmpty()
     val quota = chatQuota(chat.execution, emptyList())
+    val diskWait = chat.execution?.diskAdmissionWait()
     val working =
-        execution == "running" && !chat.paused && !chat.exclusiveSuspended && quota == null
+        diskWait == null &&
+            execution == "running" &&
+            !chat.paused &&
+            !chat.exclusiveSuspended &&
+            quota == null
     val tasks = wait?.tasks?.size ?: 0
     val status =
         when {
@@ -115,6 +182,7 @@ internal fun conversationState(
             chat.exclusiveSuspended -> "Suspendue (exclusivité)"
             quota != null && quota.refusalTitle == null && !quota.requiresFollowUp ->
                 "En attente de quota"
+            diskWait != null -> diskWait.label
             execution == "queued" -> statusLabel("queued")
             scheduledWakeup(chat) != null -> waitStatus(chat.wakeup!!, now)
             // The turn that scheduled a ready wait shows no progress: it blocks the resume.
@@ -240,9 +308,7 @@ internal fun chatDelivery(
         if (local || starting || steering || (canStart && index == 0)) {
             // Private/question responses are rendered only from the server transcript.
             if (message.questionId == null) {
-                val notice =
-                    if (chat?.execution?.status == "queued") chatWaitNotice(chat.execution)
-                    else null
+                val notice = chatWaitNotice(chat?.execution)
                 val provider =
                     chat?.execution?.provider
                         ?: message.provider.ifBlank { chat?.provider.orEmpty() }
@@ -354,9 +420,11 @@ internal fun ConversationHeader(
     choose: () -> Unit,
     requester: ChatRequester? = null,
     openRequester: (String) -> Unit = {},
+    diskWait: DiskWait? = null,
     actions: @Composable RowScope.() -> Unit,
 ) {
     var preview by remember { mutableStateOf(false) }
+    var diskOpen by remember(diskWait != null) { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth()
             .zIndex(2f)
@@ -388,7 +456,8 @@ internal fun ConversationHeader(
                                     harness?.let { "Dernier harness : ${providerLabel(it)}" },
                                 )
                                 .joinToString(" · ")
-                        if (!status.isNullOrBlank()) stateDescription = status
+                        if (diskWait != null) stateDescription = diskWait.label
+                        else if (!status.isNullOrBlank()) stateDescription = status
                     },
                 color = MaterialTheme.colorScheme.surface.copy(alpha = .94f),
                 shape = RoundedCornerShape(24.dp),
@@ -400,7 +469,11 @@ internal fun ConversationHeader(
                     ),
             ) {
                 Row(
-                    Modifier.heightIn(min = 44.dp).padding(horizontal = 14.dp, vertical = 6.dp),
+                    Modifier.heightIn(min = 44.dp)
+                        .padding(
+                            horizontal = 14.dp,
+                            vertical = if (diskWait == null) 6.dp else 3.dp,
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -417,13 +490,44 @@ internal fun ConversationHeader(
                             Modifier.size(16.dp),
                             tint = MaterialTheme.colorScheme.primary,
                         )
-                    Text(
-                        title,
-                        Modifier.weight(1f, fill = false),
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Column(Modifier.weight(1f, fill = false)) {
+                        Text(
+                            title,
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = if (diskWait == null) 2 else 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (diskWait != null) {
+                            Row(
+                                Modifier.clickable(onClickLabel = "Espace disque requis") {
+                                    diskOpen = true
+                                    Analytics.track("conversation_disk_wait_opened")
+                                },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    diskWait.label,
+                                    Modifier.weight(1f, fill = false),
+                                    color = signal.warning,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Icon(
+                                    CairnIcons.Down,
+                                    null,
+                                    Modifier.size(14.dp).rotate(if (diskOpen) 180f else 0f),
+                                    tint = signal.warning,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (diskOpen && diskWait != null) {
+                Box(Modifier.align(Alignment.BottomCenter)) {
+                    DiskWaitDropdown(diskWait) { diskOpen = false }
                 }
             }
             DropdownMenu(

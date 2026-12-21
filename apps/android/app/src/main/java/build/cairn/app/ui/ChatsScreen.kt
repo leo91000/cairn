@@ -437,7 +437,8 @@ internal fun ChatPage(
         }
     val loadOlder = rememberHistoryPaging(live, listState, positionReady && !gallery)
     val active = chat?.execution?.active == true
-    val running = chat?.execution?.status == "running" && quota == null
+    val diskWait = chat?.execution?.diskAdmissionWait()
+    val running = chat?.execution?.status == "running" && quota == null && diskWait == null
     val waitingTasks =
         remember(live.entries, running) {
             if (running) backgroundWait(live.entries) else null
@@ -1227,6 +1228,7 @@ internal fun ChatPage(
                 if (!fullscreen) {
                     ConversationHeader(
                         title = conversationTitle,
+                        diskWait = diskWait,
                         project = headerProject,
                         status =
                             if (scheduledWakeup(chat) != null) statusLabel("waiting")
@@ -1431,7 +1433,7 @@ internal fun ChatPage(
                         ActionIcon("Masquer l’erreur", CairnIcons.Close) { errorDismissed = true }
                     }
                 // A recovery the conversation opens with is already there.
-                if (quota == null)
+                if (quota == null && (diskWait == null || fullscreen))
                     ChatRunWaitingNotice(
                         chat?.execution,
                         openConnections,
@@ -2556,6 +2558,8 @@ internal fun ChatPage(
                                                                 else "Ajouter à la file…"
                                                             else if (liveWakeup(chat) != null)
                                                                 "Répondre maintenant annule l’attente"
+                                                            else if (diskWait != null)
+                                                                "Ajouter un message…"
                                                             else if (steers)
                                                                 "Écrire à l’agent pendant qu’il travaille…"
                                                             else if (active) "Ajouter un message…"

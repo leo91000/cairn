@@ -1,5 +1,17 @@
 # Android 0.6.0 / web parity
 
+## Attente d’espace disque
+
+Sur le web et Android, le titre de la conversation indique la vérification ou
+l’attente d’espace disque. Un appui sur le chevron ou le statut déroule
+sous le titre une ligne avec la machine et la quantité manquante en Go,
+ou la mention du calcul en cours.
+Un appui sur le titre conserve le menu de la conversation. Android garde un
+avis court en plein écran lorsque le titre est masqué. Le flux de conversation
+et la lecture du détail par les deux outils exposent le même état facultatif
+`execution.diskWait`. L’événement `conversation_disk_wait_opened` ne transmet
+ni la machine ni la quantité.
+
 ## Sélecteur de modèle compact
 
 Dans le chat et les réglages de l’agent, les onglets des assistants précèdent

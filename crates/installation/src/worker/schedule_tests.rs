@@ -123,6 +123,50 @@ async fn fixture_with_urls(
 }
 
 #[tokio::test]
+async fn disk_wait_rechecks_on_a_new_report_only_after_a_disk_refusal() {
+    use crate::node_fixture::DbNodeFixture;
+
+    let (_root, service, id, _, _) = fixture().await;
+    service.store.transaction(move |db| {
+        let node = crate::config::id();
+        let refused = now() - 1000;
+        let mut saved = RunCheckpoint::fresh(None);
+        saved.node_id = Some(Some(node.clone()));
+        saved.native_preparation_refused_at = Some(refused);
+        saved.capacity_retry_at = Some(now() + 30_000);
+        saved.store_in(db, &id)?;
+        let reason = format!("{CAPACITY_WAIT_REASON} No authorized node can take this work while Titan measures disk space in inactive environments.");
+        db.change_run(&id, crate::runs::RunChanges {
+            account_wait_reason: Some(Some(reason)),
+            ..Default::default()
+        })?;
+
+        for captured in [refused, refused + 1] {
+            db.put_node_fixture(&json!({
+                "id": node,
+                "capabilities": { "backend": "native" },
+                "diskCapacity": {
+                    "capturedAt": captured,
+                    "freeBytes": 1024,
+                    "usedBytes": 2048,
+                    "ownedBytes": {},
+                    "retainedBytes": {},
+                    "requests": []
+                }
+            }))?;
+            assert_eq!(eligible_run(db, &id)?, captured > refused);
+        }
+
+        db.change_run(&id, crate::runs::RunChanges {
+            account_wait_reason: Some(Some("Waiting for capacity. All slots occupied.".into())),
+            ..Default::default()
+        })?;
+        assert!(!eligible_run(db, &id)?);
+        Ok(())
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn delegated_resume_replaces_a_stale_disk_wait_when_siblings_take_the_slots() {
     let (_root, service, queued, _, _) = fixture().await;
     let parent = text(&service.chat_create(json!({})).await.unwrap(), "id").to_owned();

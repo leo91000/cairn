@@ -684,6 +684,31 @@ pub(super) async fn record(
         }
         return Ok(false);
     }
+    if event["type"] == "runner.disk_admitted" {
+        let id = id.to_owned();
+        s.store
+            .transaction(move |db| {
+                if let Some(state) = db.run_state(&id)?
+                    && state.status == crate::run_status::RunStatus::Running
+                    && state
+                        .account_wait_reason
+                        .as_deref()
+                        .and_then(super::disk_wait)
+                        .is_some()
+                {
+                    db.change_run(
+                        &id,
+                        crate::runs::RunChanges {
+                            account_wait_reason: Some(None),
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .await?;
+        return Ok(false);
+    }
     if event["type"] == "runner.start_rejected" {
         let rejection = StartRejection {
             attempt,

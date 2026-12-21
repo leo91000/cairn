@@ -36,6 +36,92 @@ async fn preparation_fixture(root: &Path) -> (Arc<Service>, Value) {
 }
 
 #[tokio::test]
+async fn disk_wait_survives_remeasurement_and_preparation_until_controller_start() {
+    use super::super::schedule::report_capacity_wait;
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, initial) = preparation_fixture(root.path()).await;
+    let id = text(&initial, "chatId").to_owned();
+    service
+        .store
+        .change_run(
+            &id,
+            crate::runs::RunChanges::status(crate::run_status::RunStatus::Queued),
+        )
+        .await
+        .unwrap();
+    let measuring = "No authorized node can take this work while Titan measures disk space in inactive environments.";
+    let full = "No authorized node has a free execution slot and enough shared headroom. Titan needs 2.15 GB more disk space (staging reserve). The existing environment is preserved.";
+
+    for (reason, checking) in [(measuring, true), (full, false), (measuring, false)] {
+        let state = service.store.run_state(&id).await.unwrap();
+        report_capacity_wait(&service, &state, reason)
+            .await
+            .unwrap();
+        let wait = &service.store.run(&id).await.unwrap()["diskWait"];
+        assert_eq!(wait["checking"], checking);
+        assert_eq!(wait["nodeName"], "Titan");
+    }
+
+    let mut run = service.store.run(&id).await.unwrap();
+    let directory = service.config.data_dir.join("runs").join(&id);
+    let checkpoint = Checkpoint::new(
+        service.store.clone(),
+        id.clone(),
+        RunCheckpoint::fresh(None),
+    );
+    let cancel = CancellationToken::new();
+    let sensitive = History::default();
+    let execution = Execution {
+        s: &service,
+        id: id.clone(),
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &cancel,
+        checkpoint: &checkpoint,
+        sensitive: &sensitive,
+        observation: None,
+        provider: Provider::Codex,
+        directory,
+        attempt_id: String::new(),
+        reservation: None,
+        retained: false,
+        turn: String::new(),
+        output_probe: None,
+    };
+    execution.mark_running().await.unwrap();
+    let preparing = service.store.run(&id).await.unwrap();
+    assert_eq!(preparing["status"], "running");
+    assert_eq!(preparing["diskWait"]["shortfallGb"], "2.15");
+
+    let admitted = output::Output {
+        kind: output::OutputKind::Stdout,
+        raw: r#"{"type":"runner.disk_admitted"}"#.into(),
+        received: tokio::time::Instant::now(),
+    };
+    let mut activity = crate::performance::Activity::new(&id, "fixture", "native", Provider::Codex);
+    output::record(
+        &service,
+        &admitted,
+        &checkpoint,
+        output::Attempt {
+            previously_launched: false,
+            antigravity_adapter: false,
+        },
+        &[],
+        &mut 0,
+        &mut activity,
+    )
+    .await
+    .unwrap();
+    let running = service.store.run(&id).await.unwrap();
+    assert!(running["diskWait"].is_null());
+    assert!(running["accountWaitReason"].is_null());
+}
+
+#[tokio::test]
 async fn a_seed_prepared_before_placement_can_reopen_on_the_selected_native_backend() {
     use crate::agent_fixture::StoreAgentFixture;
 

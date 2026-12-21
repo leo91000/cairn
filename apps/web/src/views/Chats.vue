@@ -625,6 +625,7 @@ const recovery = useRetryState(() => detail.value?.execution)
 const scheduled = computed(() => scheduledWakeup(detail.value))
 // The scheduled wait shows as a card in the conversation; these notices explain a conversation that cannot start.
 const waitNotice = computed(() => recovery.value ? null : chatWaitNotice(detail.value?.execution))
+const diskWait = computed(() => waitNotice.value?.diskWait)
 const waitNow = ref(Date.now())
 let waitClock: ReturnType<typeof setInterval> | undefined
 watch(() => !!scheduled.value, (waiting) => {
@@ -665,6 +666,8 @@ const chatStatus = computed(() => {
   if (suspended.value)
     return exclusiveSuspensionLabel
   // "Waiting" names the Fil section of scheduled waits; a run waiting for a runner is queued.
+  if (waitNotice.value?.diskWait)
+    return waitNotice.value.message
   if (status === 'queued')
     return 'Queued'
   if (status === 'running') {
@@ -687,7 +690,7 @@ const headerProject = computed(() => {
   return route.params.id ? undefined : state.projects.find(project => project.id === projectId.value)?.name
 })
 // The panel shows work on the agent avatar.
-const working = computed(() => detail.value?.execution?.status === 'running' && !detail.value.paused && !suspended.value && !quota.value)
+const working = computed(() => !diskWait.value && detail.value?.execution?.status === 'running' && !detail.value.paused && !suspended.value && !quota.value)
 // Keep the route available in the accessible title description.
 const connectionDescription = computed(() => currentInstallation.value
   ? `${currentInstallation.value.name} · ${currentInstallation.value.status} · ${routeLabel(state.transportRoute)}`
@@ -1954,6 +1957,8 @@ function key(event: KeyboardEvent) {
           :project="headerProject"
           :requester="heading?.requester"
           :description="phoneDescription"
+          :disk-wait="diskWait"
+          :disk-label="diskWait ? waitNotice?.message : undefined"
           @switch="openConversations"
         />
         <button
@@ -2159,7 +2164,7 @@ function key(event: KeyboardEvent) {
             :can-manage-accounts="state.installationRole === 'owner'"
             :busy="busy"
             :wakeup="liveWait"
-            :active="detail?.execution?.status === 'running' && !quota"
+            :active="detail?.execution?.status === 'running' && !quota && !diskWait"
             :awaiting="awaitingReply"
             :queued="detail?.execution?.status === 'queued' && !waitNotice"
             :suspended="suspended"
@@ -2326,7 +2331,7 @@ function key(event: KeyboardEvent) {
               />
             </MotionCollapse>
             <UiNotice
-              v-if="waitNotice && !quota && !recovery"
+              v-if="waitNotice && !diskWait && !quota && !recovery"
               role="status"
               class="mb-3"
               :tone="waitNotice.account ? 'warning' : 'info'"
@@ -2444,7 +2449,7 @@ function key(event: KeyboardEvent) {
                     :skills="skills"
                     aria-label="Message"
                     :disabled="readOnly || noAgent"
-                    :placeholder="compactComposer ? `Message ${headerAgent}…` : readOnly || noAgent ? 'Only people with access to this agent can write here' : planRequested ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (held ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : steers ? 'Message the agent while it works…' : responding ? 'Add a follow-up…' : skills.length ? 'Message your agent… Type $ for skills' : 'Message your agent…'"
+                    :placeholder="compactComposer ? `Message ${headerAgent}…` : readOnly || noAgent ? 'Only people with access to this agent can write here' : planRequested ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (held ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : diskWait ? 'Add a message…' : steers ? 'Message the agent while it works…' : responding ? 'Add a follow-up…' : skills.length ? 'Message your agent… Type $ for skills' : 'Message your agent…'"
                     :rows="feedShown ? 1 : 2"
                     maxlength="50000"
                     @focus="beginWriting"

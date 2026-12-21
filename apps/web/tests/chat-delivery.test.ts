@@ -337,3 +337,28 @@ describe('failure reasons', () => {
     expect(failureReason(held, reason, true)).toBe(reason)
   })
 })
+
+it('holds the first message through disk admission retries without hiding a stop or account wait', () => {
+  const diskWait = { checking: false, nodeName: 'Titan', shortfallGb: '2.15' }
+  const run = chat([], {
+    status: 'queued',
+    diskWait,
+    chatExecution: {
+      messageId: 'm',
+      attachments: [],
+      text: '',
+      recovery: false,
+    },
+  }).execution!
+  expect(chatWaitNotice({ ...run, diskWait: { ...diskWait, checking: true } })?.message).toBe('Checking disk space…')
+  for (const status of ['queued', 'running', 'queued'] as const) {
+    const current = { ...run, status }
+    expect(chatWaitNotice(current)?.message).toBe('Waiting for disk space')
+    expect(chatDelivery(chat([message('m')], current), []).sending[0]?.held).toBe(true)
+  }
+
+  expect(chatWaitNotice({ ...run, status: 'running', diskWait: undefined })).toBeNull()
+  expect(chatWaitNotice({ ...run, status: 'failed' })).toBeNull()
+  expect(chatWaitNotice({ ...run, cancelRequestedAt: 1 })?.message).toContain('Stop requested')
+  expect(chatWaitNotice({ ...run, accountRequired: 'codex', accountWaitReason: 'Connect.' })?.account).toBe('Codex')
+})

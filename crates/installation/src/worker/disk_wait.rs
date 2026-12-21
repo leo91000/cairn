@@ -1,0 +1,84 @@
+//! Translate the scheduler's persisted capacity reasons once, for all conversation clients.
+//! Older queued executions have only the human-readable reason.
+use super::schedule::CAPACITY_WAIT_REASON;
+use crate::nodes::{disk_capacity, placement::NO_CAPACITY};
+use cairn_contracts::DiskWait;
+
+pub(crate) fn disk_wait(reason: &str) -> Option<DiskWait> {
+    let detail = reason
+        .strip_prefix(CAPACITY_WAIT_REASON)?
+        .trim_start()
+        .strip_prefix(NO_CAPACITY)?;
+    let mut wait = DiskWait {
+        checking: true,
+        node_name: None,
+        shortfall_gb: None,
+    };
+    if let Some(nodes) =
+        detail.strip_prefix(" has a free execution slot and enough shared headroom. ")
+    {
+        // Prefer a concrete measurement over a candidate whose inventory is still pending.
+        let mut checking = None;
+        for node in nodes.split("; ") {
+            if let Some((name, deficit)) = node.rsplit_once(" needs ")
+                && let Some(shortfall) = shortfall_gb(deficit)
+            {
+                wait.node_name = Some(name.to_owned());
+                wait.shortfall_gb = Some(shortfall);
+                wait.checking = false;
+                return Some(wait);
+            }
+            if let Some((name, _)) = node
+                .rsplit_once(" is measuring disk ")
+                .or_else(|| node.rsplit_once(" could not measure disk preparation"))
+                .or_else(|| node.rsplit_once(" is measuring its staging reserve"))
+                .or_else(|| {
+                    node.rsplit_once(
+                        " is awaiting a fresh capacity measurement after refusing preparation",
+                    )
+                })
+                .or_else(|| {
+                    node.rsplit_once(
+                        " reports disk pressure and is updating its capacity measurement",
+                    )
+                })
+                .or_else(|| node.rsplit_once(" is retiring the previous disk in the background"))
+                .or_else(|| node.rsplit_once(" is retiring a disk in the background"))
+            {
+                checking = Some(name.to_owned());
+            }
+        }
+        wait.node_name = Some(checking?);
+    } else if let Some(activity) = detail.strip_prefix(" can take this work while ") {
+        let name = activity.strip_suffix(" measures disk space in inactive environments.")
+            .or_else(|| activity.strip_suffix(" awaits confirmation of background disk retirement or a fresh capacity report."))?;
+        wait.node_name = Some(name.to_owned());
+    } else if detail.contains(disk_capacity::NATIVE_PREPARATION_HEADROOM)
+        || detail.contains(disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET)
+        || detail.contains(disk_capacity::NATIVE_DISK_RETIRING_MESSAGE)
+        || detail.starts_with(" can stage this native workspace yet.")
+    {
+        wait.checking = detail.contains(disk_capacity::NATIVE_DISK_RETIRING_MESSAGE)
+            || detail.starts_with(" can stage this native workspace yet.");
+        wait.shortfall_gb = detail
+            .split_once(" GB more disk space")
+            .and_then(|(prefix, _)| prefix.split_whitespace().next_back())
+            .map(str::to_owned);
+        wait.node_name = detail
+            .rsplit_once(" Selected node: ")
+            .and_then(|(_, name)| name.strip_suffix('.'))
+            .map(str::to_owned);
+    } else if detail != " can take this work before its preparation is measured." {
+        return None;
+    }
+    Some(wait)
+}
+
+fn shortfall_gb(deficit: &str) -> Option<String> {
+    let (amount, _) = deficit.split_once(" GB more disk space")?;
+    amount
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0)?;
+    Some(amount.to_owned())
+}

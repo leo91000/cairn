@@ -583,7 +583,11 @@ impl Execution<'_> {
             status: Some(RunStatus::Running),
             started_at: Some(Some(self.run["startedAt"].as_i64().unwrap_or_else(now))),
             finished_at: Some(None),
-            account_wait_reason: Some(None),
+            // Preparing a workspace can still fail disk admission. The controller
+            // confirms startup separately, after reservation and staging.
+            account_wait_reason: (self.run["diskWait"].is_null()
+                || !execution::uses_vm(self.run, &s.config))
+            .then_some(None),
             account_required: Some(None),
             account_id: Some(
                 self.account

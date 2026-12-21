@@ -3,6 +3,10 @@ pub(crate) mod checkpoint;
 use cairn_contracts::EventKind;
 
 pub(crate) mod control;
+mod disk_wait;
+
+pub(crate) use disk_wait::disk_wait;
+
 mod execution;
 pub(crate) mod held;
 pub(crate) mod jobs;

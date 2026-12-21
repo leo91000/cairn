@@ -35,6 +35,7 @@ pub const RUN_FIELDS: &[&str] = &[
     "accountId",
     "accountName",
     "accountWaitReason",
+    "diskWait",
     "accountRequired",
     "provider",
     "capacityWaitUntil",
@@ -114,6 +115,17 @@ pub(crate) struct RunRecord {
 impl RunRecord {
     pub fn wire(self) -> Result<Value> {
         let mut value = self.boundary;
+        if matches!(self.state.status, RunStatus::Queued | RunStatus::Running)
+            && self.state.cancel_requested_at.is_none()
+            && self.state.account_required.is_none()
+            && let Some(wait) = self
+                .state
+                .account_wait_reason
+                .as_deref()
+                .and_then(crate::worker::disk_wait)
+        {
+            value["diskWait"] = serde_json::to_value(wait)?;
+        }
         let Value::Object(fields) = serde_json::to_value(self.state)? else {
             unreachable!("ExecutionState serializes to an object")
         };
