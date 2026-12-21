@@ -183,10 +183,11 @@ web latency matrix at 100, 1,000 and 10,000 conversations for opening or renderi
   outdated one, is kept: it resumes from its own cursor with its loaded pages and position.
   One read runs at a time; none runs offline. Opening the conversation stops its read ahead;
   on Android, selecting a conversation waits only for a read ahead under way.
-- While following new output and until a scroll gesture ends, entries between
-  the first and last eight use `content-visibility: auto` to skip layout and paint
-  for off-screen rows. Pausing
-  keeps a visible row anchored while the browser measures the loaded rows. Saved
+- While following new output and until a scroll gesture ends, the browser keeps
+  the first eight and last 24 entries laid out. This gives WebKit room to scroll
+  up through short replies before measuring older rows. Most entries in between
+  use `content-visibility: auto` to skip layout and paint off screen. Pausing keeps
+  a visible row anchored while the browser measures the loaded rows. Saved
   offsets and prepended pages then use actual heights when the reader returns.
   Collapsed calls, folded runs and unopened subagents render no details.
 - The Fil follows the list on the conversation's stream on the conversation page and on the
