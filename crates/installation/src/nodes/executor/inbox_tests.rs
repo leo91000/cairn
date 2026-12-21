@@ -158,6 +158,16 @@ impl Inbox {
         .unwrap();
     }
 
+    async fn staged(&self) {
+        timeout(Duration::from_secs(3), async {
+            while !self.target.join("chat-input").is_dir() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     async fn waiting(&self) {
         timeout(Duration::from_secs(2), async {
             while !crate::chat_inbox::Observer::waiting(&self.source) {
@@ -187,13 +197,7 @@ async fn loopback_inbox_wakes_for_publication_and_reconciles_unannounced_changes
     let stop = CancellationToken::new();
     let refresh = inbox.start(&stop);
     // Initial missing messages and the first explicit empty file are distinct.
-    timeout(Duration::from_secs(3), async {
-        while !inbox.target.join("chat-input").is_dir() {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    inbox.staged().await;
     inbox.waiting().await;
     inbox.publish(b"[]").await;
     inbox.received(b"[]").await;
@@ -288,10 +292,12 @@ async fn duplicate_observer_falls_back_to_paced_reads_and_retries_failed_seed() 
     sleep(Duration::from_millis(200)).await;
     assert_eq!(inbox.polls.load(Ordering::SeqCst), 1);
 
+    // Restore only the directory. The file revision stays "missing", so
+    // this transfer depends on the failed seed remaining unacknowledged.
+    assert!(!inbox.target.join("chat-input").exists());
     drop(other);
     std::fs::create_dir(&inbox.source).unwrap();
-    inbox.publish(b"[]").await;
-    inbox.received(b"[]").await;
+    inbox.staged().await;
     sleep(Duration::from_millis(200)).await;
     stop.cancel();
     refresh.await.unwrap();
