@@ -1,6 +1,11 @@
 //! Atomic publication and bounded reads of the chat inbox.
 use crate::error::{Error, Result};
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
+};
+use tokio::sync::Notify;
 
 pub(crate) const ADAPTER_LIMIT: usize = 2_000_000;
 // Transport reads allow headroom above the adapters’ 2 MB validation limit.
@@ -41,14 +46,92 @@ pub(crate) async fn stage(run: &Path, bytes: Vec<u8>) -> Result<tempfile::NamedT
     .map_err(Error::internal)?
 }
 
+pub(crate) fn message_revision(bytes: Option<&[u8]>) -> String {
+    use sha2::{Digest, Sha256};
+    match bytes {
+        Some(bytes) => hex::encode(Sha256::digest(bytes)),
+        None => "missing".into(),
+    }
+}
+
+#[derive(Default)]
+struct Signal {
+    file: OnceLock<String>,
+    changed: Notify,
+}
+
+// A relayed HTTP/1.1 request occupies a channel. Even when all the nodes
+// share one address, reserve half its channel budget for other operations.
+pub(crate) const MAX_OBSERVERS: usize = cairn_protocol::MAX_NODE_CHANNELS_PER_ADDRESS / 2;
+
+// One long poll per live inbox. Keep no history for idle or retired runs.
+static OBSERVERS: LazyLock<Mutex<HashMap<PathBuf, Arc<Signal>>>> = LazyLock::new(Mutex::default);
+
+pub(crate) struct Observer {
+    target: PathBuf,
+    signal: Arc<Signal>,
+}
+
+impl Observer {
+    pub(crate) fn register(directory: &Path) -> Option<Self> {
+        let target = directory.join("messages.json");
+        let mut observers = OBSERVERS.lock().unwrap();
+        if observers.len() >= MAX_OBSERVERS || observers.contains_key(&target) {
+            return None;
+        }
+        let signal = Arc::new(Signal::default());
+        observers.insert(target.clone(), signal.clone());
+        Some(Self { target, signal })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting(directory: &Path) -> bool {
+        OBSERVERS
+            .lock()
+            .unwrap()
+            .get(&directory.join("messages.json"))
+            .is_some_and(|signal| signal.file.get().is_some())
+    }
+
+    pub(crate) async fn changed(&self, file: &str) {
+        self.signal.file.get_or_init(|| file.to_owned());
+        self.signal.changed.notified().await;
+    }
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        OBSERVERS.lock().unwrap().remove(&self.target);
+    }
+}
+
+// Compute outside the steering claim transaction and only for an observed
+// file. If registration races staging, unconditionally notify after rename.
+pub(crate) fn staged_revision(target: &Path, bytes: &[u8]) -> Option<String> {
+    let observed = OBSERVERS.lock().unwrap().contains_key(target);
+    observed.then(|| message_revision(Some(bytes)))
+}
+
+pub(crate) fn published(target: &Path, revision: Option<&str>) {
+    let signal = OBSERVERS.lock().unwrap().get(target).cloned();
+    // Retain a permit even if publication races the initial read.
+    if let Some(signal) = signal
+        && (revision.is_none() || signal.file.get().map(String::as_str) != revision)
+    {
+        signal.changed.notify_one();
+    }
+}
+
 pub(crate) async fn publish(run: &Path, target: &Path, bytes: Vec<u8>) -> Result<()> {
     // Cancellation while staging must not publish the file later.
+    let revision = staged_revision(target, &bytes);
     let staged = stage(run, bytes).await?;
     let target = target.to_owned();
     tokio::task::spawn_blocking(move || {
         staged
             .persist(&target)
             .map_err(|error| Error::io_at("publish chat input", &target)(error.error))?;
+        published(&target, revision.as_deref());
         Ok(())
     })
     .await
@@ -98,6 +181,18 @@ async fn read_at_attempt(
     attempt: Option<&str>,
 ) -> Result<Option<Vec<u8>>> {
     let original = messages(directory, limit).await?;
+    Ok(with_notices(directory, limit, attempt, original.as_deref())
+        .await?
+        .or(original))
+}
+
+/// Return the augmented input only when there are notices to include.
+pub(crate) async fn with_notices(
+    directory: &Path,
+    limit: usize,
+    attempt: Option<&str>,
+    original: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>> {
     let current_notice = notice_json(&directory.join("disk-notice.json"))
         .await
         .filter(valid_notice);
@@ -108,12 +203,12 @@ async fn read_at_attempt(
         recovery.extend(reports.into_iter().filter(valid_notice));
     }
     if current_notice.is_none() && recovery.is_empty() {
-        return Ok(original);
+        return Ok(None);
     }
-    let mut inbox: Vec<serde_json::Value> = match original.as_deref() {
+    let mut inbox: Vec<serde_json::Value> = match original {
         Some(bytes) => match serde_json::from_slice(bytes) {
             Ok(messages) => messages,
-            Err(_) => return Ok(original),
+            Err(_) => return Ok(None),
         },
         None => Vec::new(),
     };
@@ -128,7 +223,7 @@ async fn read_at_attempt(
         }
     }
     if admitted.is_empty() {
-        return Ok(original);
+        return Ok(None);
     }
     inbox.extend(admitted.into_iter().rev());
     Ok(Some(serde_json::to_vec(&inbox)?))
