@@ -829,6 +829,7 @@ pub(super) async fn publish_inbox(
         return crate::chat_inbox::publish(staging, &target, bytes).await;
     };
 
+    let revision = crate::chat_inbox::staged_revision(&target, &bytes);
     let staged = crate::chat_inbox::stage(staging, bytes).await?;
 
     // The writer serializes the durable claim, rename and any compensation with
@@ -861,7 +862,7 @@ pub(super) async fn publish_inbox(
                 tx.commit()?;
                 return Err(Error::io_at("publish steering inbox", &target)(error.error));
             }
-            crate::chat_inbox::published(&target);
+            crate::chat_inbox::published(&target, revision.as_deref());
             Ok(())
         })
         .await

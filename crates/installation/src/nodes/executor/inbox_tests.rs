@@ -154,7 +154,7 @@ impl Inbox {
 
     async fn waiting(&self) {
         timeout(Duration::from_secs(2), async {
-            while !crate::chat_inbox::Observer::registered(&self.source) {
+            while !crate::chat_inbox::Observer::waiting(&self.source) {
                 sleep(Duration::from_millis(5)).await;
             }
         })
@@ -209,7 +209,12 @@ async fn loopback_inbox_wakes_for_publication_and_reconciles_unannounced_changes
 
     inbox.waiting().await;
     let polls = inbox.polls.load(Ordering::SeqCst);
-    sleep(Duration::from_millis(1100)).await;
+    // Worker ticks can republish the same steering on unrelated activity.
+    for _ in 0..5 {
+        inbox.publish(message).await;
+        sleep(Duration::from_millis(30)).await;
+    }
+    sleep(Duration::from_millis(950)).await;
     assert!(inbox.polls.load(Ordering::SeqCst) <= polls + 1);
     assert_eq!(inbox.seeds.load(Ordering::SeqCst), 3);
     std::fs::write(inbox.source.join("messages.json"), b"[]").unwrap();
@@ -319,15 +324,18 @@ async fn mismatched_seed_cannot_acknowledge_a_replaced_snapshot() {
         .unwrap();
     inbox.publish(b"[2]").await;
     let target = inbox.target.join("chat-input");
-    inbox
-        .session
-        .seed(json!({ "kind": "inbox" }), &target)
-        .await
-        .unwrap();
-    inbox.publish(b"[1]").await;
-    assert!(
-        verify_seed(&target, &before["inboxRevision"]["file"])
-            .await
-            .is_err()
-    );
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("messages.json"), b"[0]").unwrap();
+    for expected in [before["inboxRevision"]["file"].clone(), json!("missing")] {
+        let selection = json!({ "kind": "inbox", "expectedInboxFile": expected });
+        assert!(inbox.session.seed(selection, &target).await.is_err());
+        assert_eq!(std::fs::read(target.join("messages.json")).unwrap(), b"[0]");
+    }
+
+    let messages = inbox.source.join("messages.json");
+    std::fs::remove_file(&messages).unwrap();
+    std::os::unix::fs::symlink("missing-file", &messages).unwrap();
+    let selection = json!({ "kind": "inbox", "expectedInboxFile": "missing" });
+    assert!(inbox.session.seed(selection, &target).await.is_err());
+    assert_eq!(std::fs::read(target.join("messages.json")).unwrap(), b"[0]");
 }

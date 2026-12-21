@@ -780,10 +780,11 @@ async fn refresh_inbox(session: Session, root: PathBuf, stop: CancellationToken)
             let observing = value["inboxRevision"].is_object();
             if value != previous {
                 previous = Value::Null;
-                session.seed(json!({ "kind": "inbox" }), &target).await?;
+                let mut selection = json!({ "kind": "inbox" });
                 if observing {
-                    verify_seed(&target, &value["inboxRevision"]["file"]).await?;
+                    selection["expectedInboxFile"] = value["inboxRevision"]["file"].clone();
                 }
+                session.seed(selection, &target).await?;
                 previous = value;
             }
             Ok::<_, Error>(observing)
@@ -801,25 +802,6 @@ async fn refresh_inbox(session: Session, root: PathBuf, stop: CancellationToken)
             () = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
     }
-}
-
-// The seed opens its own snapshot. Don't acknowledge A if the file changed
-// to B during transfer and then back to A before the next observation.
-async fn verify_seed(target: &Path, expected: &Value) -> Result<()> {
-    use crate::chat_inbox::{TRANSPORT_LIMIT, messages};
-    if expected == "missing" && crate::native::enabled() {
-        // A missing file leaves a native mounted inbox untouched.
-        return Ok(());
-    }
-    let actual = match messages(target, TRANSPORT_LIMIT).await {
-        Ok(bytes) => super::workspace::message_revision(bytes.as_deref()),
-        Err(error) if error.status == 400 => "oversized".into(),
-        Err(error) => return Err(error),
-    };
-    if *expected != actual {
-        return Err(Error::conflict("Inbox changed during seed."));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

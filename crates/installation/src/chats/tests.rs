@@ -1591,14 +1591,20 @@ async fn stopped_native_wake_keeps_the_steering_omitted_from_its_inbox() {
         .await
         .unwrap();
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(10), observer.changed())
-            .await
-            .is_err()
+        tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            observer.changed("missing")
+        )
+        .await
+        .is_err()
     );
     publish(candidates[..1].to_vec()).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(1), observer.changed())
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        observer.changed("missing"),
+    )
+    .await
+    .unwrap();
     store
         .transaction(|db| {
             assert_eq!(

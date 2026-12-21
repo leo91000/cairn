@@ -3,7 +3,7 @@ use crate::error::{Error, Result};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 use tokio::sync::Notify;
 
@@ -46,12 +46,26 @@ pub(crate) async fn stage(run: &Path, bytes: Vec<u8>) -> Result<tempfile::NamedT
     .map_err(Error::internal)?
 }
 
+pub(crate) fn message_revision(bytes: Option<&[u8]>) -> String {
+    use sha2::{Digest, Sha256};
+    match bytes {
+        Some(bytes) => hex::encode(Sha256::digest(bytes)),
+        None => "missing".into(),
+    }
+}
+
+#[derive(Default)]
+struct Signal {
+    file: OnceLock<String>,
+    changed: Notify,
+}
+
 // One long poll per live inbox. Keep no history for idle or retired runs.
-static OBSERVERS: LazyLock<Mutex<HashMap<PathBuf, Arc<Notify>>>> = LazyLock::new(Mutex::default);
+static OBSERVERS: LazyLock<Mutex<HashMap<PathBuf, Arc<Signal>>>> = LazyLock::new(Mutex::default);
 
 pub(crate) struct Observer {
     target: PathBuf,
-    signal: Arc<Notify>,
+    signal: Arc<Signal>,
 }
 
 impl Observer {
@@ -61,21 +75,23 @@ impl Observer {
         if observers.len() >= 1024 || observers.contains_key(&target) {
             return None;
         }
-        let signal = Arc::new(Notify::new());
+        let signal = Arc::new(Signal::default());
         observers.insert(target.clone(), signal.clone());
         Some(Self { target, signal })
     }
 
     #[cfg(test)]
-    pub(crate) fn registered(directory: &Path) -> bool {
+    pub(crate) fn waiting(directory: &Path) -> bool {
         OBSERVERS
             .lock()
             .unwrap()
-            .contains_key(&directory.join("messages.json"))
+            .get(&directory.join("messages.json"))
+            .is_some_and(|signal| signal.file.get().is_some())
     }
 
-    pub(crate) async fn changed(&self) {
-        self.signal.notified().await;
+    pub(crate) async fn changed(&self, file: &str) {
+        self.signal.file.get_or_init(|| file.to_owned());
+        self.signal.changed.notified().await;
     }
 }
 
@@ -85,23 +101,33 @@ impl Drop for Observer {
     }
 }
 
-pub(crate) fn published(target: &Path) {
+// Compute outside the steering claim transaction and only for an observed
+// file. If registration races staging, unconditionally notify after rename.
+pub(crate) fn staged_revision(target: &Path, bytes: &[u8]) -> Option<String> {
+    let observed = OBSERVERS.lock().unwrap().contains_key(target);
+    observed.then(|| message_revision(Some(bytes)))
+}
+
+pub(crate) fn published(target: &Path, revision: Option<&str>) {
     let signal = OBSERVERS.lock().unwrap().get(target).cloned();
-    if let Some(signal) = signal {
-        // Retain a permit even if publication races the initial read.
-        signal.notify_one();
+    // Retain a permit even if publication races the initial read.
+    if let Some(signal) = signal
+        && (revision.is_none() || signal.file.get().map(String::as_str) != revision)
+    {
+        signal.changed.notify_one();
     }
 }
 
 pub(crate) async fn publish(run: &Path, target: &Path, bytes: Vec<u8>) -> Result<()> {
     // Cancellation while staging must not publish the file later.
+    let revision = staged_revision(target, &bytes);
     let staged = stage(run, bytes).await?;
     let target = target.to_owned();
     tokio::task::spawn_blocking(move || {
         staged
             .persist(&target)
             .map_err(|error| Error::io_at("publish chat input", &target)(error.error))?;
-        published(&target);
+        published(&target, revision.as_deref());
         Ok(())
     })
     .await
