@@ -428,7 +428,9 @@ test('a failed activity detail keeps its retry button clickable', async ({ page 
   ))
   await page.getByRole('button', { expanded: false }).first().click()
   const retry = page.getByTestId('artifact-error').getByRole('button', { name: 'Retry' })
-  await expect(retry).toBeVisible()
+  // While the card opens, Playwright can scroll the clipped button under the pointer
+  // and lose it again between mouse down and mouse up.
+  await expect(retry).toBeInViewport({ ratio: 1 })
   const before = requests
   await retry.click()
   await expect.poll(() => requests).toBeGreaterThan(before)
