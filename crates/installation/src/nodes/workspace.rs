@@ -1072,7 +1072,9 @@ pub async fn seed(
     selection: Value,
     target: &Path,
 ) -> Result<()> {
-    if crate::native::enabled() {
+    // A dropped relay cancels the stream. Keep the staging owner alive until
+    // all accepted writes and project syncs drain, on either backend.
+    if crate::native::enabled() || selection["kind"] == "project" {
         let (client, master, token, attempt, target) = (
             client.clone(),
             master.clone(),
@@ -1383,7 +1385,11 @@ pub(super) async fn seed_with_stop(
     }
     timing.cache_mode(skill_hit, reserved);
     timing.next("receive");
+    let project = selection["kind"] == "project";
     let mut admit = |bytes| {
+        if project {
+            check_preparing(stop)?;
+        }
         if let Some(remaining) = &mut remaining {
             charge_seed_allocation(remaining, bytes, reserved)?;
         }
@@ -1425,7 +1431,10 @@ pub(super) async fn seed_with_stop(
     });
     let mut reader = BufReader::new(tokio_util::io::StreamReader::new(stream));
     let received = async {
-        if crate::native::enabled() {
+        use super::files::{Durability, FileSyncs, receive_admitted};
+
+        let mut syncs = FileSyncs::default();
+        let transfer = if crate::native::enabled() {
             let keep = selection["keepArchives"]
                 .as_array()
                 .into_iter()
@@ -1435,7 +1444,7 @@ pub(super) async fn seed_with_stop(
                 .collect::<Vec<_>>();
             let data = super::node_data_dir();
             let multiplier = if selection["kind"] == "inbox" { 2 } else { 1 };
-            super::files::receive_admitted(
+            receive_admitted(
                 &mut reader,
                 temp.path(),
                 budget,
@@ -1456,16 +1465,32 @@ pub(super) async fn seed_with_stop(
                     }
                 },
                 if barrier.is_some() {
-                    super::files::Durability::StagedTree
+                    Durability::StagedTree
+                } else if project {
+                    Durability::Pipelined(&mut syncs)
                 } else {
-                    super::files::Durability::PerFile
+                    Durability::PerFile
                 },
                 &mut admit,
             )
-            .await?;
+            .await
+        } else if project {
+            receive_admitted(
+                &mut reader,
+                temp.path(),
+                budget,
+                budget,
+                |_| std::future::ready(Ok(0)),
+                Durability::Pipelined(&mut syncs),
+                &mut |_| check_preparing(stop),
+            )
+            .await
         } else {
-            super::files::receive(&mut reader, temp.path(), budget).await?;
-        }
+            super::files::receive(&mut reader, temp.path(), budget).await
+        };
+
+        // Drain even a failed transfer before releasing admission or the tree.
+        syncs.finish(transfer).await?;
 
         // The protocol marker alone cannot prove the HTTP body arrived intact.
         let mut trailing = [0; 1];
@@ -1597,6 +1622,9 @@ pub(super) async fn seed_with_stop(
     // Only host staging files are replaced. Guest disks remain authoritative.
     if target.exists() {
         tokio::fs::remove_dir_all(target).await?;
+        if project {
+            check_preparing(stop)?;
+        }
     }
     tokio::fs::rename(temp.path(), target).await?;
     if staged {
