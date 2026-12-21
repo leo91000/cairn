@@ -185,6 +185,32 @@ async fn disk_wait_keeps_a_measurement_through_candidate_checks_and_native_recov
 }
 
 #[test]
+fn disk_wait_retains_the_same_nodes_shortfall_after_an_unquantified_507() {
+    use super::super::disk_wait::{capacity_update, disk_wait};
+    use crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM;
+
+    let ids = vec![crate::config::id()];
+    let measured = "Waiting for capacity. No authorized node has a free execution slot and enough shared headroom.\nTitan needs 2.15 GB more disk space (staging reserve). The existing environment is preserved.";
+    let refusal = format!(
+        "No authorized node can accept this execution right now. Execution controller rejected startup (HTTP 507 Insufficient Storage). {NATIVE_PREPARATION_HEADROOM} Selected node: Titan."
+    );
+    let pending = "No authorized node has a free execution slot and enough shared headroom.\nTitan is awaiting a fresh capacity measurement after refusing preparation. The existing environment is preserved.";
+
+    let mut previous = measured.to_owned();
+    for detail in [refusal.as_str(), pending] {
+        let (reason, current) = capacity_update(Some(&previous), &ids, detail, ids.clone());
+        let wait = disk_wait(&reason).unwrap();
+        assert_eq!(current, ids);
+        assert_eq!(wait.shortfall_gb.as_deref(), Some("2.15"));
+        assert!(!wait.checking);
+        previous = reason;
+    }
+
+    let (other, _) = capacity_update(Some(measured), &ids, &refusal, vec![crate::config::id()]);
+    assert!(disk_wait(&other).unwrap().shortfall_gb.is_none());
+}
+
+#[test]
 fn disk_wait_does_not_read_a_slot_refusals_node_name_as_a_diagnosis() {
     let slot = format!(
         "{CAPACITY_WAIT_REASON} No authorized node has a free execution slot and enough shared headroom.\nTitan needs 2.15 GB more disk space has 0 free slots. The existing environment is preserved."

@@ -68,15 +68,17 @@ pub(super) fn capacity_update(
         .strip_prefix(NO_CAPACITY)
         .and_then(|s| s.strip_prefix(CAPACITY_DETAILS))
     else {
-        // A controller can report activity for just one current candidate.
-        if let Some(next) = disk_wait(&reason).filter(|wait| wait.checking)
-            && let Some(name) = next
-                .node_name
-                .as_deref()
-                .or_else(|| last.as_ref()?.node_name.as_deref())
-            && let Some(suffix) = measured.get(&key(&ids, 0, name))
-        {
-            return (placement_reason(&[format!("{name}{suffix}")]), ids);
+        // An older controller can confirm the shortage without quantifying
+        // it. Keep the last measurement until a new number supersedes it.
+        if let Some(next) = disk_wait(&reason).filter(|wait| wait.shortfall_gb.is_none()) {
+            if next.node_name.is_none() && ids.is_empty() && last.is_some() {
+                return (previous.to_owned(), old_nodes.to_vec());
+            }
+            if let Some(name) = next.node_name.as_deref()
+                && let Some(suffix) = measured.get(&key(&ids, 0, name))
+            {
+                return (placement_reason(&[format!("{name}{suffix}")]), ids);
+            }
         }
         return (reason, ids);
     };
