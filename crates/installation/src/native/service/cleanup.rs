@@ -125,6 +125,14 @@ impl super::super::cleanup::Work for CloseWork {
     }
 }
 
+fn interrupted_exit(result: &Value) -> bool {
+    result["StatusCode"] == crate::runner::CONTROLLER_INTERRUPTED
+        && result["PhysicalFinalized"] != true
+        && result["FinalizationFailed"] != true
+        && result["NativeCleanup"].is_null()
+        && result["NativeStartupRefusal"].is_null()
+}
+
 fn pending_result(id: &str, message: &str, reason: Option<crate::runner::TerminalReason>) -> Value {
     let diagnostic: String = message
         .chars()
@@ -207,12 +215,23 @@ impl Controller {
     }
 
     pub(super) async fn reconcile_wait_result(&self, id: &str, mut result: Value) -> Value {
-        if crate::runner::native_cleanup_failure(&result, id).is_some() {
+        let interrupted = interrupted_exit(&result);
+        if interrupted || crate::runner::native_cleanup_failure(&result, id).is_some() {
             let retired = tokio::time::timeout(WAIT_RETIREMENT_PROBE, async {
                 self.cleanup_flushed(id).await && self.cleanup_reusable(id, Some(id)).await
             })
             .await
             .unwrap_or(false);
+            // A post-exit timeout leaves 75 on disk. A follow-up retirement
+            // query can still prove closure from the durable flush and owner
+            // receipts, even across a second restart. Ordinary waits keep 75.
+            if interrupted {
+                if !retired {
+                    return result;
+                }
+                let reason = serde_json::from_value(result["TerminalReason"].clone()).ok();
+                result = pending_result(id, "Native disk cleanup completed.", reason);
+            }
             let cleanup = result["NativeCleanup"].as_object_mut().unwrap();
             cleanup.remove("retired");
             if retired {
@@ -333,11 +352,7 @@ impl RecoveryTickets {
         };
         // Only preserve_interrupted_exit publishes an unfinalized interruption.
         // A crash between a final write and unlink must not hide that verdict.
-        if result["StatusCode"] != crate::runner::CONTROLLER_INTERRUPTED
-            || result["PhysicalFinalized"] == true
-            || result["FinalizationFailed"] == true
-            || !result["NativeCleanup"].is_null()
-        {
+        if !interrupted_exit(&result) {
             return Some(result);
         }
 

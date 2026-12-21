@@ -2788,8 +2788,21 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
         super::super::cleanup::Outcome::Complete
     ));
 
-    let reconciled = controller.reconcile_wait_result(&attempt, failure).await;
-    assert_eq!(reconciled["NativeCleanup"]["retired"], true);
+    // The manager makes a fresh request, which reads the preserved exit.
+    for _ in 0..2 {
+        let response = controller.wait(&attempt, true);
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(3),
+            axum::body::to_bytes(response.into_body(), 4096),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let reconciled = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert!(crate::runner::native_cleanup_failure(&reconciled, &attempt).is_some());
+        assert_eq!(reconciled["NativeCleanup"]["retired"], true);
+        controller.recovery = cleanup::RecoveryTickets::default();
+    }
 
     let result = tokio::time::timeout(Duration::from_secs(3), body.next())
         .await
