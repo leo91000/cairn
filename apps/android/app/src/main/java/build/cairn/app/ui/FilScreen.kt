@@ -13,7 +13,6 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
@@ -48,7 +47,6 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.collapse
@@ -812,20 +810,11 @@ private fun Stamp(value: Long, now: Long) {
 
 @Composable
 internal fun CairnLogo() {
+    val tile = if (signal == DarkSignal) R.drawable.cairn_tile_dark else R.drawable.cairn_tile_light
     Image(
-        painter = painterResource(R.drawable.ic_cairn),
+        painter = painterResource(tile),
         contentDescription = null,
-        modifier =
-            Modifier.size(40.dp)
-                .background(
-                    colorResource(R.color.cairn_brand),
-                    RoundedCornerShape(10.dp),
-                )
-                .border(
-                    1.dp,
-                    colorResource(R.color.cairn_icon_outline),
-                    RoundedCornerShape(10.dp),
-                ),
+        modifier = Modifier.size(40.dp),
     )
 }
 

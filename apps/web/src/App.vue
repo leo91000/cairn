@@ -130,8 +130,15 @@ watch(
   () => !state.installationId ? 'none' : state.connectionLost || state.installationOnline === false ? 'offline' : state.transportRoute === 'direct' ? 'direct' : 'relay',
   (route, previous) => {
     analytics.setContext({ transportRoute: route })
-    if (previous && previous !== 'none' && route !== 'none' && route !== previous)
-      analytics.track('transport_route_changed', { route })
+    if (previous && previous !== 'none' && route !== 'none' && route !== previous) {
+      analytics.track('transport_route_changed', {
+        route,
+        previous_route: previous,
+        connection_lost: state.connectionLost,
+        installation_online: state.installationOnline,
+        document_hidden: document.hidden,
+      })
+    }
   },
   { immediate: true },
 )
@@ -865,12 +872,7 @@ function submitSnooze() {
               class="press grid size-8 place-items-center rounded-[9px]"
               aria-label="Cairn home"
             >
-              <img
-                src="/brand/cairn-app-dark.svg"
-                alt=""
-                width="32"
-                height="32"
-              >
+              <span class="cairn-app-tile size-8" aria-hidden="true" />
             </RouterLink>
           </div>
           <nav class="flex shrink-0 flex-col gap-px px-2.5" aria-label="Workspace navigation">
