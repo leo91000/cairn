@@ -447,9 +447,12 @@ conserve ses limites de 64 MiB/s. Un lot tamponné en attente face à ce pair
 peut emprunter 192 MiB/s dans la limite collective ordinaire.
 
 Le contrôleur ajuste la slice commune pour couvrir les parts accordées.
-Une utilisation d’au moins 80 % des parts de chaque emprunteur, confirmée
-sur les deux couches, peut renouveler l’estimation du sens concerné si
-le total accordé atteint 512 MiB/s et que la file reste calme.
+Quand le total des parts relevées atteint 512 MiB/s et que la file reste
+calme, le contrôleur peut renouveler l’estimation des sens utilisés.
+Il exige au moins 80 % d’utilisation par emprunteur dans chaque sens relevé
+et la même proportion de transferts terminés sur le pool et son support.
+Une copie répartie entre lecture et écriture doit satisfaire les deux critères
+dans les deux sens.
 Sans preuve récente, y compris au démarrage simultané de deux transferts,
 le partage ordinaire s’applique.
 

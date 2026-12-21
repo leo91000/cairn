@@ -138,9 +138,11 @@ impl Capacity {
             // Require usage from each borrower and matching progress on
             // disk. Only refresh a direction still using its proven capacity.
             let mut used = true;
+            let mut utilized = true;
+            let mut total_granted = 0;
+            let mut active = [false; 2];
             for (i, completed) in progress.into_iter().enumerate() {
                 let mut granted = 0;
-                let mut utilized = true;
                 for attempt in busy.iter().filter(|a| a.sustained[i]) {
                     let rate = loans[&attempt.path][i];
                     granted += rate;
@@ -153,12 +155,17 @@ impl Capacity {
                 }
                 let expected = granted as f64 * elapsed.as_secs_f64();
                 used &= completed as f64 >= expected * 0.64;
-                if calm
-                    && utilized
-                    && granted >= WITH_LIGHT_PEER
-                    && completed as f64 >= expected * 0.8
-                {
-                    self.qualified[i] = Some(now);
+                utilized &= completed as f64 >= expected * 0.8;
+                total_granted += granted;
+                active[i] = true;
+            }
+            // A copy may split its entire 512 MiB/s share into two 256
+            // MiB/s legs. Renew only if every active leg independently passed.
+            if calm && utilized && total_granted >= WITH_LIGHT_PEER {
+                for (i, raised) in active.into_iter().enumerate() {
+                    if raised {
+                        self.qualified[i] = Some(now);
+                    }
                 }
             }
             share = if calm && used {
@@ -296,6 +303,34 @@ mod tests {
         assert!(!speed.recently_qualified(&loans, now));
         loans.insert("b".into(), [ATTEMPT, SLICE]);
         assert!(!speed.recently_qualified(&loans, now));
+    }
+
+    #[test]
+    fn a_copy_with_a_light_peer_renews_only_when_both_legs_keep_up() {
+        let start = Instant::now();
+        for (written, expected) in [(25, true), (18, false)] {
+            let mut speed = Capacity {
+                qualified: [Some(start); 2],
+                ..Default::default()
+            };
+            let mut a = reader("a", 25 * MIB);
+            a.sustained = [true; 2];
+            a.delta = [25 * MIB, written * MIB];
+            let busy = [a, reader("b", 4096)];
+            let full = Loans::from([("a".into(), [SLICE; 2]), ("b".into(), [ATTEMPT; 2])]);
+            let mut loans = Some(full.clone());
+            for tick in 1..=610 {
+                loans = speed.share(
+                    &busy,
+                    loans.as_ref(),
+                    busy[0].delta,
+                    SAMPLE,
+                    start + SAMPLE * tick,
+                    true,
+                );
+            }
+            assert_eq!(loans, expected.then_some(full));
+        }
     }
 
     #[test]
