@@ -2037,11 +2037,15 @@ async fn node_responses_keep_their_length_when_a_proxy_asks_for_compression() {
 async fn interrupted_workspace_seed_preserves_the_existing_tree_until_a_complete_transfer() {
     use tokio::io::AsyncReadExt;
 
-    for (finish_http, finish_transfer, expected_status) in [
-        (false, false, 502),
-        (false, true, 502),
-        (true, false, 400),
-        (true, true, 200),
+    for (kind, finish_http, finish_transfer, expected_status) in [
+        ("initial", false, false, 502),
+        ("initial", false, true, 502),
+        ("initial", true, false, 400),
+        ("initial", true, true, 200),
+        ("project", false, false, 502),
+        ("project", false, true, 502),
+        ("project", true, false, 400),
+        ("project", true, true, 200),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -2100,7 +2104,7 @@ async fn interrupted_workspace_seed_preserves_the_existing_tree_until_a_complete
                 &format!("http://{address}/").parse().unwrap(),
                 "synthetic-secret-token",
                 &id(),
-                json!({ "kind": "initial" }),
+                json!({ "kind": kind }),
                 &target,
             ),
         )
