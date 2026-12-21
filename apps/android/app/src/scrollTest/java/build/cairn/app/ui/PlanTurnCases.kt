@@ -634,9 +634,10 @@ abstract class PlanTurnCases {
                     compose.onAllNodesWithTag("implement-plan").fetchSemanticsNodes().isNotEmpty()
                 }
                 compose.onNodeWithTag("implement-plan").assertIsNotEnabled()
-                val pending = compose.onNodeWithText("En attente · Plan", substring = true)
+                val pending = compose.onNodeWithText("En attente")
                 if (status == "sending") {
                     pending.assertIsDisplayed()
+                    compose.onNodeWithText("Plan · ", substring = true).assertIsDisplayed()
                     compose.onNodeWithContentDescription("Message remis").assertDoesNotExist()
                     capture("sending-plan")
                 } else pending.assertDoesNotExist()

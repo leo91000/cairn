@@ -1418,7 +1418,7 @@ defineExpose({
                     <span class="sr-only">You</span>
                     <MessageAttachments v-if="entry.attachments?.length" :attachments="entry.attachments" />
                     <div :class="entry.text ? 'user-bubble w-fit max-w-full rounded-card rounded-br-sm bg-variant px-4 py-3' : 'contents'">
-                      <p v-if="entry.text" class="whitespace-pre-wrap text-lg leading-normal">
+                      <p v-if="entry.text" class="ml-auto w-fit max-w-full whitespace-pre-wrap text-lg leading-normal">
                         <template v-for="(segment, index) in mentionSegments(entry.text, skillNames)" :key="index">
                           <span
                             v-if="segment.skill"
@@ -1456,7 +1456,9 @@ defineExpose({
                       </p>
                     </div>
                     <MessageActions
-                      v-if="chat && !entry.delivery"
+                      v-if="chat"
+                      :class="{ invisible: entry.delivery }"
+                      :inert="!!entry.delivery"
                       :text="entry.text"
                       :source="forkSources?.get(entry.id)"
                       @fork="emit('fork', $event)"

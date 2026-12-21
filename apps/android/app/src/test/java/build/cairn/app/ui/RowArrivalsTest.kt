@@ -3,6 +3,7 @@ package build.cairn.app.ui
 import android.provider.Settings
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.getBoundsInRoot
@@ -69,6 +70,40 @@ class RowArrivalsTest {
         assertTrue(!arrivals.justDelivered("message:d"))
         now += DELIVERY_MS
         assertTrue(!arrivals.justDelivered("message:b"))
+    }
+
+    @Test fun deliveryDuringOpeningFades() = firstDelivery(1f)
+
+    @Test fun deliveryWithoutMotionIsImmediate() = firstDelivery(0f)
+
+    private fun firstDelivery(scale: Float) {
+        val resolver =
+            ApplicationProvider.getApplicationContext<android.content.Context>().contentResolver
+        val setting = Settings.Global.ANIMATOR_DURATION_SCALE
+        val previous = Settings.Global.getFloat(resolver, setting, 1f)
+        Settings.Global.putFloat(resolver, setting, scale)
+        try {
+            compose.mainClock.autoAdvance = false
+            val arrivals = RowArrivals(clock = { now })
+            arrivals.update(listOf("message:a"), still = false, sending = listOf("message:a"))
+            now = 100
+            arrivals.update(listOf("message:a"), still = false)
+            var progress = -1f
+            compose.setContent {
+                CompositionLocalProvider(LocalLiveMoments provides { false }) {
+                    progress = deliveryProgress(arrivals.justDelivered("message:a"))
+                }
+            }
+            compose.mainClock.advanceTimeBy(100)
+            compose.waitForIdle()
+            if (scale == 0f) assertEquals(1f, progress)
+            else assertTrue(progress > 0f && progress < 1f)
+            compose.mainClock.advanceTimeBy(DELIVERY_MS.toLong())
+            compose.waitForIdle()
+            assertEquals(1f, progress)
+        } finally {
+            Settings.Global.putFloat(resolver, setting, previous)
+        }
     }
 
     @Test

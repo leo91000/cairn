@@ -451,6 +451,17 @@ internal class ActivityPresentationCache {
     }
 }
 
+// A witnessed delivery can happen while the conversation is still opening.
+@Composable
+internal fun deliveryProgress(justDelivered: Boolean): Float {
+    val animate = remember { justDelivered }
+    if (!animate || !motionAllowed()) return 1f
+
+    val fade = remember { Animatable(0f) }
+    LaunchedEffect(fade) { fade.animateTo(1f, tween(DELIVERY_MS)) }
+    return fade.value
+}
+
 /** A person's message or the agent's reply, from its timeline card. */
 @Composable
 fun MessageRow(
@@ -492,13 +503,8 @@ fun MessageRow(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (attachments.isNotEmpty()) MessageAttachments(vm, attachments)
-                val pending = pendingLabel != null
-                val fade = remember { if (justDelivered && user) Animatable(0f) else null }
-                if (fade != null) {
-                    val spec = stateSpec<Float>(tween(DELIVERY_MS))
-                    LaunchedEffect(fade) { fade.animateTo(1f, spec) }
-                }
-                val progress = if (pending) 0f else fade?.value ?: 1f
+                val progress =
+                    if (pendingLabel != null) 0f else deliveryProgress(justDelivered && user)
                 if (!user || content.isNotBlank() || attachments.isEmpty()) {
                     val shape = RoundedCornerShape(20.dp, 20.dp, 5.dp, 20.dp)
                     val colors = MaterialTheme.colorScheme
@@ -620,7 +626,9 @@ fun MessageRow(
                                     )
                                 }
                             if (user)
-                                androidx.compose.foundation.text.selection.SelectionContainer {
+                                androidx.compose.foundation.text.selection.SelectionContainer(
+                                    Modifier.align(Alignment.End)
+                                ) {
                                     Text(
                                         highlightSkills(
                                             content,
@@ -689,13 +697,19 @@ private fun MessageCaption(
                 Modifier.size(16.dp).graphicsLayer { rotationZ = rotation?.value ?: 0f },
                 tint = MaterialTheme.colorScheme.primary,
             )
+            Text(
+                pendingLabel,
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
         }
         Text(
-            if (pendingLabel != null) "$pendingLabel · $caption" else caption,
-            Modifier.weight(1f, fill = false),
+            caption,
+            if (pendingLabel == null) Modifier.weight(1f, fill = false) else Modifier,
             style = MaterialTheme.typography.labelSmall,
             color =
-                if (planRequest || pendingLabel != null) MaterialTheme.colorScheme.primary
+                if (planRequest) MaterialTheme.colorScheme.primary
                 else MaterialTheme.colorScheme.onSurfaceVariant,
         )
         if (delivered)

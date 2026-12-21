@@ -2275,6 +2275,10 @@ internal fun ChatPage(
                                                 pendingLabel =
                                                     sending.label.ifEmpty { "En attente" },
                                             )
+                                            // Reserve the action row before the bottom-pinned
+                                            // history replaces this item with its delivered copy.
+                                            if (sending.message.text.isNotEmpty() || !readOnly)
+                                                Spacer(Modifier.height(MessageActionsHeight))
                                         }
                                     }
                                     if (chat?.exclusiveSuspended == true)
@@ -3197,6 +3201,8 @@ private fun TimelineCard.canForkHere(): Boolean =
         else -> false
     }
 
+private val MessageActionsHeight = 35.dp
+
 @Composable
 private fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -3208,7 +3214,7 @@ private fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) ->
         LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
     ) {
         Row(
-            Modifier.fillMaxWidth().padding(top = 3.dp),
+            Modifier.fillMaxWidth().heightIn(min = MessageActionsHeight).padding(top = 3.dp),
             horizontalArrangement = if (card.userMessage) Arrangement.End else Arrangement.Start,
         ) {
             if (text.isNotEmpty()) {

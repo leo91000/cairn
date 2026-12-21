@@ -350,6 +350,30 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
   })
 }
 
+for (const label of ['', 'Waiting for Codex']) {
+  test(`a short ${label ? 'steer' : 'message'} stays in place on delivery`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.evaluate(async (label) => {
+      const { startConversation, streamReply, sendMessage } = window.chatRendering
+      document.body.classList.add('chat-page')
+      startConversation('Compare les trajets.')
+      await streamReply('Le train reste le plus rapide.', true)
+      await sendMessage('short', 'OK', 0, label)
+      await document.fonts.ready
+    }, label)
+    const row = page.locator('[data-message-id="short"]')
+    const body = row.getByText('OK', { exact: true })
+    await expect(row.getByRole('status')).toHaveText(label || 'Pending')
+    const before = await body.boundingBox()
+    const height = (await row.boundingBox())!.height
+    await page.evaluate(() => window.chatRendering.deliverMessage())
+    await expect(row.getByTestId('message-delivered')).toBeVisible()
+    expect(await body.boundingBox()).toEqual(before)
+    expect((await row.boundingBox())!.height).toBe(height)
+  })
+}
+
 for (const delivered of [false, true]) {
   test(`a ${delivered ? 'delivered' : 'pending'} steer stays still without hiding the resumed reply before it`, async ({ page }) => {
     await page.emulateMedia({ reducedMotion: 'no-preference' })
