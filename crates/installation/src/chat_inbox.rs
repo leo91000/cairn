@@ -60,6 +60,10 @@ struct Signal {
     changed: Notify,
 }
 
+// A relayed HTTP/1.1 request occupies a channel. Even when all the nodes
+// share one address, reserve half its channel budget for other operations.
+pub(crate) const MAX_OBSERVERS: usize = cairn_protocol::MAX_NODE_CHANNELS_PER_ADDRESS / 2;
+
 // One long poll per live inbox. Keep no history for idle or retired runs.
 static OBSERVERS: LazyLock<Mutex<HashMap<PathBuf, Arc<Signal>>>> = LazyLock::new(Mutex::default);
 
@@ -72,7 +76,7 @@ impl Observer {
     pub(crate) fn register(directory: &Path) -> Option<Self> {
         let target = directory.join("messages.json");
         let mut observers = OBSERVERS.lock().unwrap();
-        if observers.len() >= 1024 || observers.contains_key(&target) {
+        if observers.len() >= MAX_OBSERVERS || observers.contains_key(&target) {
             return None;
         }
         let signal = Arc::new(Signal::default());

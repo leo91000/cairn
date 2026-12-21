@@ -665,21 +665,30 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
         .into_response()),
         "inbox" => {
             drop((run, plan));
-            // Excess or duplicate observers get the ordinary paced legacy response.
-            if input.body["observeInbox"] == true
-                && let Some(observer) =
-                    crate::chat_inbox::Observer::register(&root.join("chat-input"))
-            {
-                return observe_inbox(
-                    s,
-                    &node,
-                    attempt,
-                    super::transport::node_token_key(&input.headers)?,
-                    &root,
-                    &input.body["after"],
-                    observer,
-                )
-                .await;
+            if input.body["observeInbox"] == true {
+                let directory = root.join("chat-input");
+                if input.body["pollOnly"] != true
+                    && let Some(observer) = crate::chat_inbox::Observer::register(&directory)
+                {
+                    return observe_inbox(
+                        s,
+                        &node,
+                        attempt,
+                        super::transport::node_token_key(&input.headers)?,
+                        &root,
+                        &input.body["after"],
+                        observer,
+                    )
+                    .await;
+                }
+
+                // Keep seed verification even when the channel budget is full.
+                let revision = inbox_revision(&directory).await?;
+                return Ok(Json(json!({
+                    "inboxRevision": revision,
+                    "pollOnly": true,
+                }))
+                .into_response());
             }
 
             let bytes = crate::chat_inbox::read(

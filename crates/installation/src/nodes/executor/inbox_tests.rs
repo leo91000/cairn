@@ -106,10 +106,16 @@ impl Inbox {
                     move |request: axum::extract::Request, next: axum::middleware::Next| {
                         if request.uri().path().ends_with("/inbox") {
                             requests.fetch_add(1, Ordering::SeqCst);
-                        } else if request.uri().path().ends_with("/seed") {
-                            transfers.fetch_add(1, Ordering::SeqCst);
                         }
-                        next.run(request)
+                        let seed = request.uri().path().ends_with("/seed");
+                        let transfers = transfers.clone();
+                        async move {
+                            let response = next.run(request).await;
+                            if seed {
+                                transfers.fetch_add(1, Ordering::SeqCst);
+                            }
+                            response
+                        }
                     },
                 ));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -230,7 +236,7 @@ async fn loopback_inbox_wakes_for_publication_and_reconciles_unannounced_changes
 
 #[tokio::test]
 async fn parked_inbox_rechecks_node_identity_and_attempt_ownership() {
-    for revoke_token in [true, false] {
+    for (revoke_token, wake) in [(true, true), (false, true), (true, false)] {
         let inbox = Inbox::new().await;
         inbox.publish(b"[]").await;
         let mut request = json!({ "observeInbox": true });
@@ -256,17 +262,19 @@ async fn parked_inbox_rechecks_node_identity_and_attempt_ownership() {
                 .await
                 .unwrap();
         }
-        inbox.publish(b"[1]").await;
+        if wake {
+            inbox.publish(b"[1]").await;
+        }
         let error = poll.await.unwrap().unwrap_err();
         assert_eq!(error.status, if revoke_token { 401 } else { 403 });
     }
 }
 
 #[tokio::test]
-async fn duplicate_observer_falls_back_to_paced_legacy_reads_and_retries_failed_seed() {
+async fn duplicate_observer_falls_back_to_paced_reads_and_retries_failed_seed() {
     let inbox = Inbox::new().await;
-    let _other = crate::chat_inbox::Observer::register(&inbox.source).unwrap();
-    // A missing directory gives the legacy empty detector but fails the seed.
+    let other = crate::chat_inbox::Observer::register(&inbox.source).unwrap();
+    // The detector handles a missing directory, but the seed must fail.
     std::fs::remove_dir(&inbox.source).unwrap();
     let stop = CancellationToken::new();
     let refresh = inbox.start(&stop);
@@ -280,6 +288,7 @@ async fn duplicate_observer_falls_back_to_paced_legacy_reads_and_retries_failed_
     sleep(Duration::from_millis(200)).await;
     assert_eq!(inbox.polls.load(Ordering::SeqCst), 1);
 
+    drop(other);
     std::fs::create_dir(&inbox.source).unwrap();
     inbox.publish(b"[]").await;
     inbox.received(b"[]").await;
@@ -311,6 +320,16 @@ async fn observer_preserves_invalid_and_oversized_detection() {
         .unwrap();
     let result = inbox.session.json("inbox", &request).await.unwrap();
     assert_eq!(result["inboxRevision"]["file"], "oversized");
+    let selection = json!({
+        "kind": "inbox",
+        "expectedInboxFile": result["inboxRevision"]["file"],
+    });
+    let target = inbox.target.join("chat-input");
+    inbox.session.seed(selection, &target).await.unwrap();
+    let size = std::fs::metadata(target.join("messages.json"))
+        .unwrap()
+        .len();
+    assert_eq!(size, crate::chat_inbox::TRANSPORT_LIMIT as u64 + 1);
 }
 
 #[tokio::test]
@@ -338,4 +357,54 @@ async fn mismatched_seed_cannot_acknowledge_a_replaced_snapshot() {
     let selection = json!({ "kind": "inbox", "expectedInboxFile": "missing" });
     assert!(inbox.session.seed(selection, &target).await.is_err());
     assert_eq!(std::fs::read(target.join("messages.json")).unwrap(), b"[0]");
+}
+
+#[tokio::test]
+async fn limited_long_polls_leave_control_traffic_and_paced_observers_running() {
+    let first = Inbox::new().await;
+    let second = Inbox::new().await;
+    let slots = Arc::new(Semaphore::new(1));
+    let start = |inbox: &Inbox, stop: &CancellationToken| {
+        let session = inbox.session.clone();
+        let target = inbox.target.clone();
+        let slots = slots.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move { refresh_with_slots(session, target, stop, &slots).await })
+    };
+    let stop = CancellationToken::new();
+    first.publish(b"[]").await;
+    let parked = start(&first, &stop);
+    first.waiting().await;
+
+    let done = CancellationToken::new();
+    second.publish(b"[1]").await;
+    let paced = start(&second, &done);
+    second.received(b"[1]").await;
+    let plan = first
+        .session
+        .json("plan", &json!({ "credentialsOnly": true }))
+        .await
+        .unwrap();
+    assert!(plan.get("credentialFiles").is_some());
+    assert_eq!(first.seeds.load(Ordering::SeqCst), 1);
+    assert_eq!(slots.available_permits(), 0);
+
+    stop.cancel();
+    parked.await.unwrap();
+    assert_eq!(slots.available_permits(), 1);
+    timeout(Duration::from_secs(3), async {
+        while second.polls.load(Ordering::SeqCst) < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(100)).await;
+    assert!(!crate::chat_inbox::Observer::waiting(&second.source));
+    assert_eq!(second.seeds.load(Ordering::SeqCst), 1);
+    assert_eq!(second.polls.load(Ordering::SeqCst), 2);
+    second.publish(b"[2]").await;
+    second.received(b"[2]").await;
+    done.cancel();
+    paced.await.unwrap();
 }

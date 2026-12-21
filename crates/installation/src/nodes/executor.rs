@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 /// The master connection an attempt's node-side work runs under.
@@ -765,12 +765,31 @@ async fn grant_lease(session: &Session, data: &Path, stop: &CancellationToken) -
 
 /// Copies new chat input into the staged workspace until the attempt stops.
 async fn refresh_inbox(session: Session, root: PathBuf, stop: CancellationToken) {
+    // Bound connections before opening them. Leave room for other nodes
+    // behind the same gateway and for control traffic on this node.
+    static SLOTS: Semaphore = Semaphore::const_new(crate::chat_inbox::MAX_OBSERVERS / 4);
+    refresh_with_slots(session, root, stop, &SLOTS).await;
+}
+
+async fn refresh_with_slots(
+    session: Session,
+    root: PathBuf,
+    stop: CancellationToken,
+    slots: &Semaphore,
+) {
+    // Stay on paced reads for the rest of the attempt after falling back.
+    // Never queue an attempt behind a long-lived observer.
+    let mut slot = slots.try_acquire().ok();
     let target = root.join("chat-input");
     let mut previous = Value::Null;
     loop {
         let operation = async {
-            let request = json!({ "observeInbox": true, "after": previous["inboxRevision"] });
-            let value = session.json("inbox", &request).await?;
+            let request = json!({
+                "observeInbox": true,
+                "after": previous["inboxRevision"],
+                "pollOnly": slot.is_none(),
+            });
+            let mut value = session.json("inbox", &request).await?;
             if value["inboxTimeout"] == true {
                 return Ok(true);
             }
@@ -778,6 +797,12 @@ async fn refresh_inbox(session: Session, root: PathBuf, stop: CancellationToken)
             // Old managers ignore the request fields and return an immediate
             // messages/oversized response. Keep their original polling cadence.
             let observing = value["inboxRevision"].is_object();
+            let poll_only = value
+                .as_object_mut()
+                .and_then(|fields| fields.remove("pollOnly"));
+            if !observing || poll_only == Some(Value::Bool(true)) {
+                slot = None;
+            }
             if value != previous {
                 previous = Value::Null;
                 let mut selection = json!({ "kind": "inbox" });
@@ -787,7 +812,7 @@ async fn refresh_inbox(session: Session, root: PathBuf, stop: CancellationToken)
                 session.seed(selection, &target).await?;
                 previous = value;
             }
-            Ok::<_, Error>(observing)
+            Ok::<_, Error>(slot.is_some())
         };
         tokio::select! {
             () = stop.cancelled() => break,
@@ -1378,10 +1403,15 @@ mod tests {
             .await
             .unwrap();
         let path = source.path().to_owned();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = calls.clone();
         let app = Router::new()
             .route(
                 "/internal/node-workspace/attempt/inbox",
-                post(|| async { Json(json!({ "oversized": true })) }),
+                post(move || {
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { Json(json!({ "oversized": true })) }
+                }),
             )
             .route(
                 "/internal/node-workspace/attempt/seed",
@@ -1429,6 +1459,9 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.message, "Chat inbox is too large.");
+        // An older manager returns immediately even for an observing node.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         stop.cancel();
         refresh.await.unwrap();
         server.abort();
