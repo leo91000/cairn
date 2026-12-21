@@ -278,6 +278,15 @@ onBeforeUnmount(() => {
   clearTimeout(unquiet)
 })
 
+// Keep a wrapped explanation's space when its shorter receipt replaces it.
+// A bottom-following conversation would otherwise move the message by a line.
+const vDeliveryCaption = {
+  beforeUpdate(element: HTMLElement, { value, oldValue }: { value: boolean, oldValue: boolean | null }) {
+    if (oldValue && !value)
+      element.style.minHeight = getComputedStyle(element).height
+  },
+}
+
 // A message keeps its row from the moment it is sent to its delivered copy.
 function entryKey(entry: {
   id: string
@@ -1428,7 +1437,7 @@ defineExpose({
                           /><span v-else v-text="segment.text" />
                         </template>
                       </p>
-                      <p class="flex items-center justify-end gap-2 text-2xs text-muted" :class="entry.text ? 'mt-1.5! mb-0!' : 'm-0!'">
+                      <p v-delivery-caption="entry.delivery != null" class="flex items-center justify-end gap-2 text-2xs text-muted" :class="entry.text ? 'mt-1.5! mb-0!' : 'm-0!'">
                         <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
                         <span v-if="entry.delivery != null" role="status" class="mr-auto inline-flex items-center gap-1.5 font-medium text-accent">
                           <svg
@@ -1459,6 +1468,7 @@ defineExpose({
                       v-if="chat"
                       :class="{ invisible: entry.delivery }"
                       :inert="!!entry.delivery"
+                      :reserve-fork="entry.delivery != null && !!forkSources"
                       :text="entry.text"
                       :source="forkSources?.get(entry.id)"
                       @fork="emit('fork', $event)"

@@ -320,12 +320,15 @@ const sending = shallowRef<SendingMessage[]>([])
 const synced = ref(false)
 const delivered = shallowRef<TimelineEntry[]>([])
 
-function deliverMessage() {
+function deliverMessage(receivedBy?: string) {
   const { message } = sending.value[0]!
   const card = event(3, message.text, true)
   if (card.content.kind === 'userMessage') {
     card.content.messageId = message.id
     card.content.sentAt = message.createdAt
+    card.content.attachments = message.attachments
+    if (receivedBy)
+      card.content.receivedBy = receivedBy
     delivered.value = [card]
     sending.value = []
   }
@@ -374,6 +377,7 @@ function startConversation(question: string, reportOutcome = false) {
           }
         : null,
       sending: sending.value,
+      forkSources: new Map(delivered.value.map(card => [card.id, card.source])),
       deliverables: published.value,
     }),
   }).mount(root)
@@ -396,7 +400,18 @@ async function sendMessage(id: string, text: string, composerTop: number, label 
       mode: 'queue',
       status: 'queued',
       createdAt: Date.now(),
-      attachments: [],
+      attachments: text
+        ? []
+        : [{
+            id: 'notes',
+            chatId: 'measurement',
+            name: 'notes.txt',
+            kind: 'file',
+            mediaType: 'text/plain',
+            size: 12,
+            digest: 'abc',
+            createdAt: Date.now(),
+          }],
     },
   }]
   await nextTick()

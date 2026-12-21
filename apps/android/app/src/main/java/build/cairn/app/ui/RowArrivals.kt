@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /**
@@ -76,6 +77,14 @@ internal class RowArrivals(
     private val arrivals = HashMap<Any, Long>()
     private var sendingKeys = emptyList<Any>()
     private val deliveries = HashMap<Any, Long>()
+    private val sendingHeights = HashMap<Any, Dp>()
+
+    // Keep the space of a wrapped wait reason when a shorter receipt replaces it.
+    fun recordSendingHeight(key: Any, height: Dp) {
+        sendingHeights[key] = height
+    }
+
+    fun deliveryHeight(key: Any) = if (justDelivered(key)) sendingHeights[key] else null
 
     // Sending and history are separate lazy items. Only animate a handoff seen live.
     fun justDelivered(key: Any): Boolean =
@@ -139,6 +148,7 @@ internal class RowArrivals(
         for (key in sendingKeys) {
             if (key !in sending && key in keys) deliveries[key] = now
         }
+        sendingHeights.keys.removeAll { it !in sending && it !in deliveries }
         sendingKeys = sending
 
         arrivals.values.removeAll { now - it >= ARRIVAL_MS * MAX_ANIMATION_SCALE }

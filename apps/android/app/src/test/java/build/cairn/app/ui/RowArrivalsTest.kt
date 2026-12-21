@@ -58,6 +58,8 @@ class RowArrivalsTest {
         arrivals.update(listOf("message:a") + sending, still = false, sending = sending)
         assertTrue(!arrivals.justDelivered("message:b"))
 
+        arrivals.recordSendingHeight("message:b", 112.dp)
+
         // b was acknowledged, c was withdrawn and d is still waiting.
         arrivals.update(
             listOf("message:a", "message:b", "message:d"),
@@ -66,9 +68,11 @@ class RowArrivalsTest {
         )
         assertTrue(!arrivals.justDelivered("message:a"))
         assertTrue(arrivals.justDelivered("message:b"))
+        assertEquals(112.dp, arrivals.deliveryHeight("message:b"))
         assertTrue(!arrivals.justDelivered("message:c"))
         assertTrue(!arrivals.justDelivered("message:d"))
         now += DELIVERY_MS
+        assertNull(arrivals.deliveryHeight("message:b"))
         assertTrue(!arrivals.justDelivered("message:b"))
     }
 

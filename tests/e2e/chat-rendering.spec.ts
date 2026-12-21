@@ -298,6 +298,8 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
     await expect(pending.locator('.pending-hand')).toHaveCSS('animation-name', reducedMotion === 'reduce' ? 'none' : 'pending-turn')
     const outline = await pending.locator('.user-bubble').evaluate(el => getComputedStyle(el, '::after').borderStyle)
     expect(outline).toBe('dashed')
+    const duration = await pending.locator('.user-bubble').evaluate(el => Number.parseFloat(getComputedStyle(el).transitionDuration))
+    expect(duration).toBe(reducedMotion === 'reduce' ? 0 : 0.24)
     await expect(page.getByTestId('message-delivered')).toHaveCount(1)
     expect(result).toEqual(reducedMotion === 'reduce'
       ? {
@@ -371,6 +373,34 @@ for (const label of ['', 'Waiting for Codex']) {
     await expect(row.getByTestId('message-delivered')).toBeVisible()
     expect(await body.boundingBox()).toEqual(before)
     expect((await row.boundingBox())!.height).toBe(height)
+  })
+}
+
+for (const text of ['OK', '']) {
+  test(`delivery preserves the bottom-pinned ${text ? 'wrapped wait' : 'attachment'} row`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.setViewportSize({ width: 390, height: 640 })
+    await page.evaluate(async (text) => {
+      const { startConversation, streamReply, sendMessage } = window.chatRendering
+      document.body.classList.add('chat-page')
+      startConversation('Compare les trajets.\n'.repeat(40))
+      await streamReply('Le train reste le plus rapide.', true)
+      await sendMessage('last', text, 0, text ? 'Waiting for Claude Code · a subagent is still working' : '')
+      await document.fonts.ready
+    }, text)
+    const row = page.locator('[data-message-id="last"]')
+    const content = text ? row.getByText(text, { exact: true }) : row.getByRole('group', { name: 'Attachments' })
+    const scroll = page.locator('.activity-scroll')
+    await scroll.evaluate(el => el.scrollTop = el.scrollHeight)
+    await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBeGreaterThan(0)
+    await expect(content).toBeInViewport()
+    const before = await content.boundingBox()
+    const height = (await row.boundingBox())!.height
+    await page.evaluate(() => window.chatRendering.deliverMessage('Claude Code'))
+    await expect(row.getByRole('status')).toHaveText('Received by Claude Code')
+    await expect(row.getByRole('button', { name: /Fork/ })).toBeVisible()
+    expect((await row.boundingBox())!.height).toBeCloseTo(height, 1)
+    expect((await content.boundingBox())!.y).toBeCloseTo(before!.y, 1)
   })
 }
 

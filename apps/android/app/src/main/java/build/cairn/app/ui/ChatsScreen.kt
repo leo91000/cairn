@@ -50,6 +50,7 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
@@ -362,6 +363,9 @@ internal fun ChatPage(
     val chats = conversations.state?.chats
     // A member without access to the conversation's agent follows it without directing it.
     val readOnly = chat != null && !canDirectChat(state.usableAgents, chat, chats.orEmpty())
+
+    val canFork =
+        chat != null && chat.lifecycle == "active" && canUseAgent(state.usableAgents, chat.agentId)
 
     LaunchedEffect(readOnly) {
         if (readOnly) compacting = false
@@ -1985,14 +1989,14 @@ internal fun ChatPage(
                                             )
                                         }
                                     items(timeline, key = { messageKey(it) }) {
+                                        val key = messageKey(it)
+                                        val height =
+                                            remember(arrivals, key) { arrivals.deliveryHeight(key) }
                                         Column(
-                                            if (messageKey(it) in hiddenGroups) Modifier
+                                            if (key in hiddenGroups) Modifier
                                             else
-                                                Modifier.arrivalOrFlight(
-                                                    messageKey(it),
-                                                    arrivals,
-                                                    sendFlights,
-                                                )
+                                                Modifier.arrivalOrFlight(key, arrivals, sendFlights)
+                                                    .heightIn(min = height ?: 0.dp)
                                         ) {
                                             CompositionLocalProvider(
                                                 LocalOpenSubagent provides openSubagent,
@@ -2026,8 +2030,7 @@ internal fun ChatPage(
                                                     livePlan = livePlan,
                                                     previousPublications = previousPublications,
                                                     timelineKeys = timelineKeys,
-                                                    justDelivered =
-                                                        arrivals.justDelivered(messageKey(it)),
+                                                    justDelivered = arrivals.justDelivered(key),
                                                     implement =
                                                         if (it.key == implementable)
                                                             ({ implementPlan(it) })
@@ -2046,10 +2049,7 @@ internal fun ChatPage(
                                                 if (it.message && it.card != null && chat != null) {
                                                     MessageActions(
                                                         it.card,
-                                                        canUseAgent(
-                                                            state.usableAgents,
-                                                            chat.agentId,
-                                                        ) && chat.lifecycle == "active",
+                                                        canFork,
                                                     ) { source ->
                                                         point = source
                                                         forking = true
@@ -2254,12 +2254,16 @@ internal fun ChatPage(
                                         delivery.sending,
                                         key = { "message:${it.message.id}" },
                                     ) { sending ->
+                                        val key = "message:${sending.message.id}"
+                                        val density = LocalDensity.current
                                         Column(
-                                            Modifier.arrivalOrFlight(
-                                                "message:${sending.message.id}",
-                                                arrivals,
-                                                sendFlights,
-                                            )
+                                            Modifier.arrivalOrFlight(key, arrivals, sendFlights)
+                                                .onSizeChanged {
+                                                    arrivals.recordSendingHeight(
+                                                        key,
+                                                        with(density) { it.height.toDp() },
+                                                    )
+                                                }
                                         ) {
                                             MessageRow(
                                                 vm,
@@ -2277,7 +2281,7 @@ internal fun ChatPage(
                                             )
                                             // Reserve the action row before the bottom-pinned
                                             // history replaces this item with its delivered copy.
-                                            if (sending.message.text.isNotEmpty() || !readOnly)
+                                            if (sending.message.text.isNotEmpty() || canFork)
                                                 Spacer(Modifier.height(MessageActionsHeight))
                                         }
                                     }
