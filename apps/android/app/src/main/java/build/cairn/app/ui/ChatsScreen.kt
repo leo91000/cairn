@@ -1418,38 +1418,48 @@ internal fun ChatPage(
                         delegated = chat?.requester != null,
                         summary = {
                             Text(conversationTitle, style = MaterialTheme.typography.titleMedium)
-                            val wakeup = scheduledWakeup(chat)
-                            val status =
-                                when {
-                                    wakeup != null -> waitStatus(wakeup, rememberNow(wakeup.id))
-                                    notableStatus != null -> notableStatus
-                                    conversation.working -> "Au travail"
-                                    else -> "Prêt"
-                                }
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                ConnectionDot(
-                                    connectionRoute(state.installation, state.transportRoute),
-                                    description =
-                                        "Connexion : ${listOfNotNull(state.installation?.name,connectionRoute(state.installation,state.transportRoute).label).joinToString(" · ")}",
-                                )
+                            if (id != null && chat == null) {
                                 Text(
-                                    "$agentName · $status",
-                                    Modifier.weight(1f),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color =
-                                        if (conversation.failed) MaterialTheme.colorScheme.error
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    "Chargement de la conversation…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                if (chat?.execution != null)
-                                    Text(
-                                        "Contexte · ${contextSummary(chat.contextUsage).short}",
-                                        Modifier.testTag("menu-context"),
-                                        style = MaterialTheme.typography.labelSmall,
+                            } else {
+                                val wakeup = scheduledWakeup(chat)
+                                val status =
+                                    when {
+                                        wakeup != null -> waitStatus(wakeup, rememberNow(wakeup.id))
+                                        notableStatus != null -> notableStatus
+                                        conversation.working -> "Au travail"
+                                        else -> "Prêt"
+                                    }
+                                val route =
+                                    connectionRoute(state.installation, state.transportRoute)
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    ConnectionDot(
+                                        route,
+                                        description =
+                                            "Connexion : ${listOfNotNull(state.installation?.name, route.label).joinToString(" · ")}",
                                     )
+                                    Text(
+                                        "$agentName · $status",
+                                        Modifier.weight(1f),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color =
+                                            if (conversation.failed) MaterialTheme.colorScheme.error
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    if (chat?.execution != null)
+                                        Text(
+                                            "Contexte · ${contextSummary(chat.contextUsage).short}",
+                                            Modifier.testTag("menu-context"),
+                                            style = MaterialTheme.typography.labelSmall,
+                                        )
+                                }
                             }
                             chat?.requester?.let { RequesterLink(it, ::openParent) }
                             Row(

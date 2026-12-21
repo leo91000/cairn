@@ -75,12 +75,15 @@ abstract class UnifiedHeaderCases {
 
     private fun fixture(
         server: MockWebServer,
+        beforeChatResponse: () -> Unit = {},
         beforeAgentsResponse: () -> Unit = {},
     ): CairnViewModel {
         server.dispatcher =
             object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val path = request.path!!.substringBefore('?')
+                    if (path == "/api/installations/fixture/api/chats/${chat.id}/stream")
+                        beforeChatResponse()
                     when (path) {
                         "/api/installations/fixture/api/chats/stream" ->
                             return stream(LiveState(chats = listOf(chat)))
@@ -230,6 +233,29 @@ abstract class UnifiedHeaderCases {
         assertTrue("The top system inset is $topInset px", topInset > 0f)
         val top = node.fetchSemanticsNode().boundsInRoot.top
         assertTrue("Top $top should follow the $topInset px system inset", abs(top - topInset) < 2f)
+    }
+
+    @Test
+    fun panelDoesNotGuessTheAgentOrReportReadyBeforeTheFirstSnapshot() {
+        MockWebServer().use { server ->
+            val release = CountDownLatch(1)
+            val vm = fixture(server, beforeChatResponse = { release.await(30, TimeUnit.SECONDS) })
+            try {
+                setApp(vm, server)
+                compose.openRecentFilSection()
+                waitText(chat.title)
+                compose.onNodeWithText(chat.title).performClick()
+                waitDescription("Panneau de la conversation")
+                compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+                waitText("Chargement de la conversation…")
+                compose.onNodeWithText("Agent principal · Prêt").assertDoesNotExist()
+                release.countDown()
+                waitText("Agent principal · Prêt")
+            } finally {
+                release.countDown()
+                runCatching { vm.api.closeStreams() }
+            }
+        }
     }
 
     @Test

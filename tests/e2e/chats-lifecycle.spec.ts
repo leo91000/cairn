@@ -81,6 +81,22 @@ test('conversation navigation uses desktop search and the phone switcher without
     }
   }
 
+  // The dialog stays scrollable even when its header and search fill the viewport.
+  for (const width of [720, 568]) {
+    await page.setViewportSize({ width, height: 320 })
+    if (width > 640)
+      await trigger.click()
+    else
+      await openPhoneConversations(page)
+    const target = dialog.getByRole('link', { name: /Review the release notes/ })
+    await target.scrollIntoViewIfNeeded()
+    await expect(target).toBeInViewport({ ratio: 0.99 })
+    await target.click()
+    await expect(page).toHaveURL(workspacePath(`/chats/${second.slug}`))
+    await page.goBack()
+    await expect(message).toHaveValue('Keep this unsent draft')
+  }
+
   // Resizing an open phone list restores focus to a visible desktop control.
   await page.setViewportSize({ width: 390, height: 844 })
   await openPhoneConversations(page)
