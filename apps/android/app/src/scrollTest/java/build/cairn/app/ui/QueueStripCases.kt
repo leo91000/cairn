@@ -342,12 +342,9 @@ abstract class QueueStripCases {
             assertTrue("Removal must be confirmed", calls.none { it.first == "DELETE" })
             compose.onNodeWithText("Annuler").performClick()
 
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodesWithTag("chat-page:0788c8fb-8e0a-5fbf-a792-d3e259e21e5b")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            compose
+                .onNodeWithTag("chat-page:0788c8fb-8e0a-5fbf-a792-d3e259e21e5b")
+                .assertDoesNotExist()
             compose.onAllNodesWithTag("queued-message").onFirst().performTouchInput { swipeLeft() }
             compose.onNodeWithText("Retirer", substring = false).assertIsDisplayed()
             compose

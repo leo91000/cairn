@@ -1,4 +1,8 @@
 //! Atomic publication and bounded reads of the chat inbox.
+mod publication;
+
+pub(crate) use publication::Publication;
+
 use crate::error::{Error, Result};
 use std::{
     collections::HashMap,

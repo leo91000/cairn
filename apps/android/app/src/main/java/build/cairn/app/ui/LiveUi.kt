@@ -58,9 +58,7 @@ fun rememberLive(
     var value by remember(path, api) { mutableStateOf(LiveSnapshot()) }
     var reconnectGeneration by remember(path, api) { mutableIntStateOf(0) }
     val session = remember(path, api) { LiveSession() }
-    // The saved copy shown until the stream completes it. Retained pager pages become previews and
-    // then selected again without being restored: their latest snapshot is the copy. Whether it is
-    // outdated is decided again on every composition, so a Fil read after the copy still flags it.
+    // Recheck the saved copy until the stream completes it. A Fil read can mark it outdated.
     var savedCopy by
         remember(path, api, streaming) {
             val previous = session.snapshot
@@ -111,7 +109,7 @@ fun rememberLive(
                     value = session.snapshot
                 }
             // A conversation never saved opens on the copy read ahead of it: when its Fil row was
-            // pressed, or as the pager's neighbour, instead of a stream of its own.
+            // pressed, before the conversation started its stream.
             val chatId = Regex("^/chats/([^/]+)/stream$").matchEntire(path)?.groupValues?.get(1)
             if (session.path != path && chatId != null) {
                 val ahead =

@@ -1382,19 +1382,29 @@ impl Controller {
                         .parse::<i32>()
                         .map(|code| json!({ "StatusCode": code }))
                         .or_else(|_| serde_json::from_str::<Value>(&code));
-                    let result = match result {
-                        Ok(value) if observe_retirement => Ok(Bytes::from(
-                            controller
-                                .reconcile_wait_result(&id, value)
-                                .await
-                                .to_string(),
-                        )),
-                        Ok(value) => Ok(Bytes::from(value.to_string())),
-                        Err(error) => Err(std::io::Error::other(error)),
+                    let observed = match result {
+                        Ok(value) => controller
+                            .recovery
+                            .wait_result(&controller.state, &id, value)
+                            .await
+                            .transpose(),
+                        Err(error) => Some(Err(std::io::Error::other(error))),
                     };
-                    return Some((result, (controller, id, true)));
-                }
-                if released && let Some(receipt) = controller.native_start_refusal(&id).await {
+                    if let Some(result) = observed {
+                        let result = match result {
+                            Ok(value) if observe_retirement => Ok(Bytes::from(
+                                controller
+                                    .reconcile_wait_result(&id, value)
+                                    .await
+                                    .to_string(),
+                            )),
+                            Ok(value) => Ok(Bytes::from(value.to_string())),
+                            Err(error) => Err(error),
+                        };
+                        return Some((result, (controller, id, true)));
+                    }
+                } else if released && let Some(receipt) = controller.native_start_refusal(&id).await
+                {
                     return Some((Ok(Bytes::from(receipt.to_string())), (controller, id, true)));
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;

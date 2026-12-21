@@ -63,7 +63,10 @@ test('conversation navigation uses desktop search and the phone switcher without
       await openPhoneConversations(page)
       await expect(dialog).toBeVisible()
       await expect(page.getByRole('searchbox', { name: 'Search conversations' })).toBeFocused()
+      await dialog.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
       const box = await dialog.boundingBox()
+      expect(box!.width).toBeLessThan(width)
+      expect(box!.x).toBeCloseTo(0, 0)
       expect(box!.x).toBeGreaterThanOrEqual(0)
       expect(box!.x + box!.width).toBeLessThanOrEqual(width)
       if (width < 641)
@@ -74,7 +77,7 @@ test('conversation navigation uses desktop search and the phone switcher without
       expect(await page.evaluate(() => !!document.activeElement?.closest('dialog'))).toBe(true)
       await page.keyboard.press('Escape')
       await expect(dialog).toHaveCount(0)
-      await expect(page.locator('.chat-header h1 button')).toBeFocused()
+      await expect(trigger).toBeFocused()
       await expect(message).toHaveValue('Keep this unsent draft')
       await expectSingleScroll(page)
       await expect(message).toBeInViewport()
@@ -112,7 +115,7 @@ test('conversation navigation uses desktop search and the phone switcher without
   await search.fill('nothing-matches-this')
   await expect(dialog.getByRole('status')).toHaveText('No conversations match your search.')
   await search.fill('release notes')
-  await expect(dialog.getByRole('link')).toHaveCount(1)
+  await expect(dialog.getByRole('navigation', { name: 'Recent conversations' }).getByRole('link')).toHaveCount(1)
   await dialog.getByRole('link', { name: /Review the release notes/ }).click()
   await expect(page).toHaveURL(workspacePath(`/chats/${second.slug}`))
   await expect(dialog).toHaveCount(0)
@@ -127,6 +130,78 @@ test('conversation navigation uses desktop search and the phone switcher without
   await expect(message).toBeFocused()
   await expect(message).toHaveValue('')
   await workspace.restart()
+})
+
+test('phone edge gestures open drawers without moving the current conversation', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const draft = page.getByRole('textbox', { name: 'Message', exact: true })
+  await draft.fill('Keep this draft')
+  const original = page.url()
+
+  async function swipe(selector: string, from: number, to: number) {
+    await page.locator(selector).evaluate((target, [from, to]) => {
+      const rect = target.getBoundingClientRect()
+      const y = rect.top + rect.height / 2
+      for (const [type, x] of [['touchstart', from], ['touchmove', to], ['touchend', to]] as const) {
+        const event = new Event(type, { bubbles: true, cancelable: true })
+        const touches = [{ identifier: 1, clientX: x, clientY: y }]
+        Object.assign(event, { touches: type === 'touchend' ? [] : touches, changedTouches: touches })
+        target.dispatchEvent(event)
+      }
+    }, [from, to] as const)
+  }
+
+  // The keyboard may pan and shrink only the visual viewport.
+  await page.evaluate(() => {
+    const viewport = window.visualViewport!
+    Object.defineProperty(viewport, 'height', { configurable: true, value: 420 })
+    Object.defineProperty(viewport, 'offsetTop', { configurable: true, value: 32 })
+    viewport.dispatchEvent(new Event('resize'))
+  })
+  await swipe('.chat-page', 230, 60)
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await swipe('.chat-page', 12, 210)
+  const navigation = page.getByRole('dialog', { name: /Conversations/ })
+  await expect(navigation).toBeVisible()
+  await expect.poll(async () => (await navigation.boundingBox())!.height).toBe(420)
+  const fil = navigation.getByRole('link', { name: 'Back to the Fil' })
+  await fil.scrollIntoViewIfNeeded()
+  await expect.poll(async () => {
+    const rect = (await fil.boundingBox())!
+    return rect.y + rect.height
+  }).toBeLessThanOrEqual(452)
+  await swipe('.switcher-content', 210, 14)
+  await expect(navigation).toHaveCount(0)
+  await swipe('.chat-page', 380, 140)
+  const tools = page.getByRole('dialog', { name: 'Conversation panel' })
+  await expect(tools).toBeVisible()
+  await expect.poll(async () => (await tools.boundingBox())!.height).toBe(420)
+  await expect.poll(async () => (await tools.boundingBox())!.y).toBe(32)
+  await swipe('.conversation-tools', 110, 340)
+  await expect(tools).toHaveCount(0)
+
+  // In landscape the Fil sits to the left of the conversation.
+  await page.evaluate(() => {
+    Reflect.deleteProperty(window.visualViewport!, 'height')
+    Reflect.deleteProperty(window.visualViewport!, 'offsetTop')
+  })
+  await page.setViewportSize({ width: 844, height: 390 })
+  const surface = page.locator('.chat-page')
+  await expect.poll(async () => (await surface.boundingBox())!.x).toBeGreaterThan(32)
+  const { x, width } = (await surface.boundingBox())!
+  await swipe('.chat-page', x + 12, x + 210)
+  await expect(navigation).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(navigation).toHaveCount(0)
+  await swipe('.chat-page', x + width - 12, x + width - 210)
+  await expect(tools).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(tools).toHaveCount(0)
+  await expect(draft).toHaveValue('Keep this draft')
+  await expect(page).toHaveURL(original)
 })
 
 test('workspace shortcuts open search while the initial refresh is pending', async ({ page, workspace }) => {
@@ -1661,7 +1736,8 @@ isolatedWorkspaceTest('conversation panel navigates prompts beside the chat and 
   await expect(sheet).toBeInViewport({ ratio: 0.99 })
   const bounds = (await sheet.boundingBox())!
   expect(bounds.height).toBeCloseTo(844, 0)
-  expect(bounds.width).toBeCloseTo(390, 0)
+  expect(bounds.width).toBeLessThan(390)
+  expect(bounds.x + bounds.width).toBeCloseTo(390, 0)
   expect(bounds.y + bounds.height / 2).toBeCloseTo(844 / 2, 0)
   await page.screenshot({ animations: 'disabled', path: isolatedWorkspaceTest.info().outputPath('conversation-sheet.png') })
   await sheet.getByRole('button', { name: /Go to prompt/ }).click()

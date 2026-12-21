@@ -365,47 +365,6 @@ class SignalPresentationTest {
     }
 
     @Test
-    fun `read acknowledgement keeps the open conversation before the next unread page`() {
-        val chats =
-            listOf(
-                Chat(
-                    id = "a",
-                    title = "First result",
-                    unread = true,
-                    finishedAt = 30,
-                    updatedAt = 30,
-                ),
-                Chat(
-                    id = "b",
-                    title = "Second result",
-                    unread = true,
-                    finishedAt = 20,
-                    updatedAt = 20,
-                ),
-                Chat(id = "c", title = "Recent", updatedAt = 10),
-            )
-        val before = buildFeed(chats).keys()
-        val after =
-            buildFeed(chats.map { if (it.id == "a") it.copy(unread = false) else it }).keys()
-        assertEquals(listOf("chat:b", "chat:a", "chat:c"), after)
-        val held = pagerKeys(after, before, 0)
-        assertEquals(listOf("chat:a", "chat:b", "chat:c"), held)
-        assertEquals("chat:b", held[1])
-    }
-
-    @Test
-    fun `consecutive forward swipes keep the initial order as results are read`() {
-        val initial = listOf("chat:a", "chat:b", "chat:c")
-        val afterOpeningA = pagerKeys(listOf("chat:b", "chat:c", "chat:a"), initial, page = 0)
-        assertEquals(initial, afterOpeningA)
-        assertEquals("chat:b", afterOpeningA[1])
-
-        val afterOpeningB = pagerKeys(listOf("chat:c", "chat:b", "chat:a"), afterOpeningA, page = 1)
-        assertEquals(initial, afterOpeningB)
-        assertEquals("chat:c", afterOpeningB[2])
-    }
-
-    @Test
     fun `navigation badge counts unread questions and results independently of actions`() {
         val chats =
             listOf(

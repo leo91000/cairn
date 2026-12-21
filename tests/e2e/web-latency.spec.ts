@@ -143,6 +143,7 @@ for (const late of [false, true]) {
       await signIn(page)
       if (!late)
         await expect(page.locator('[data-fil-section="recent"]')).toBeAttached()
+      await page.getByRole('button', { name: 'Conversations', exact: true }).press('Enter')
       const back = page.getByRole('link', { name: 'Back to the Fil', exact: true })
       await back.press('Enter')
       await expect(page).toHaveURL(workspacePath('/'))

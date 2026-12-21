@@ -62,14 +62,17 @@ internal fun ConversationHistory(
     gesture: HistoryFollowGesture,
     overlap: Dp,
     bottomSpacing: Dp,
+    header: Dp = 0.dp,
+    readableTopInRoot: Int = 0,
     rows: HistoryRows.() -> Unit,
 ) {
     val original = LocalBringIntoViewSpec.current
-    val extra = with(LocalDensity.current) { overlap.roundToPx() }
+    val top = with(LocalDensity.current) { header.roundToPx() }
+    val extra = with(LocalDensity.current) { overlap.roundToPx() } + top
     // LazyColumn sees a taller viewport to paint the backdrop. Keyboard focus and paging
     // must use only the unobscured height, even when the controls grow.
     val relocation =
-        remember(original, extra) {
+        remember(original, extra, top) {
             if (extra == 0) original
             else
                 object : BringIntoViewSpec {
@@ -79,7 +82,7 @@ internal fun ConversationHistory(
                         containerSize: Float,
                     ): Float =
                         original.calculateScrollDistance(
-                            offset,
+                            offset - top,
                             size,
                             (containerSize - extra).coerceAtLeast(0f),
                         )
@@ -96,15 +99,18 @@ internal fun ConversationHistory(
             else -> false
         }
     }
-    CompositionLocalProvider(LocalBringIntoViewSpec provides relocation) {
+    CompositionLocalProvider(
+        LocalBringIntoViewSpec provides relocation,
+        LocalHistoryTopInRoot provides if (top > 0) readableTopInRoot else 0,
+    ) {
         LazyColumn(
-            modifier.underComposer(extra),
+            modifier.underControls(extra, top),
             state = state,
             overscrollEffect = rememberHistoryOverscroll(),
             contentPadding =
                 PaddingValues(
                     start = 16.dp,
-                    top = 16.dp,
+                    top = header + 16.dp,
                     end = 16.dp,
                     bottom = overlap + bottomSpacing,
                 ),
@@ -119,17 +125,17 @@ internal fun ConversationHistory(
  * Let the list paint directly behind the field. Matching content padding keeps the last line above
  * the controls, and the extra space is excluded from hit testing.
  */
-private fun Modifier.underComposer(extra: Int): Modifier {
+private fun Modifier.underControls(extra: Int, top: Int): Modifier {
     if (extra == 0) return this
     return layout { measurable, constraints ->
             val history = measurable.measure(constraints.offset(vertical = extra))
-            layout(history.width, history.height - extra) { history.place(0, 0) }
+            layout(history.width, history.height - extra) { history.place(0, -top) }
         }
-        .pointerInput(extra) {
+        .pointerInput(extra, top) {
             awaitEachGesture {
                 val down =
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                if (down.position.y >= size.height - extra) {
+                if (down.position.y < top || down.position.y >= size.height - extra + top) {
                     down.consume()
                     do {
                         val event = awaitPointerEvent(PointerEventPass.Initial)

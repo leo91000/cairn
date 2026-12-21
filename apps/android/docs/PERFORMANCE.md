@@ -23,7 +23,7 @@ per account for 14 days, with account-deletion cascade and scheduled cleanup.
 Opting out stops future uploads; it does not immediately delete existing reports.
 
 Open **Paramètres → Diagnostic des performances**, reset the measurements, reproduce
-the lag by navigating or swiping between conversations, then return and copy or
+the lag by opening conversations from the drawer, then return and copy or
 share the report. Reopening the settings refreshes the report; **Actualiser les
 mesures** refreshes it while the panel remains open.
 
@@ -35,7 +35,7 @@ sharing disabled; Android's chooser controls the manual share destination.
 The report includes app/build version, phone manufacturer/model, Android API,
 current direct/relay/offline connection category, Java heap usage and:
 
-- Frame counts by screen category and whether the conversation pager is moving.
+- Frame counts by screen category. The legacy swipe field stays false without a conversation pager.
   Missed deadlines use Android's per-frame deadline on API 31+, with the display
   refresh period as fallback on older devices. First-draw frames are excluded.
   Frames of at least 700 ms are counted separately. Dropped frame reports are
@@ -61,8 +61,7 @@ listener on a dedicated handler thread, attached only while the activity is star
 Screen/swipe attribution reflects the category when a callback is processed, so
 frames at navigation boundaries can fall into either adjacent category. These are
 diagnostics, not a replacement for a release-build Perfetto trace on the affected phone.
-The Fil pager reports the settled conversation page's category,
-including when a swipe does not change the original navigation route.
+The current navigation route determines the screen category.
 
 ## Regressions addressed
 
@@ -72,11 +71,9 @@ including when a swipe does not change the original navigation route.
    test uses real HTTP responses and a serializer that observes its executing
    thread, for both reads and writes.
 2. Preloaded conversation pages previously triggered older-history pagination
-   even while hidden. Only the selected page now starts automatic pagination.
-   Cached content and the first live snapshot remain available for previews.
-   The regression opens a paginated conversation, verifies that its neighbor is
-   rendered without a history request, then swipes to it and verifies pagination
-   starts. The same case runs under Robolectric and on an Android device.
+   even while hidden. Only the selected conversation loads history. The
+   regression opens a conversation, verifies that its neighbor stays unloaded,
+   then selects it from the drawer and verifies that pagination starts. The same case runs under Robolectric and on an Android device.
 3. Each older page rebuilds the conversation timeline on the UI thread, and that
    presented every tool event by pretty-printing its whole recorded JSON, outputs
    included, for a "Détails techniques" panel that is only shown when opened.
@@ -107,7 +104,7 @@ Tests in `PerformanceStoreTest` cover refresh-rate deadlines, frozen frames, bou
 retention, reset, percentile bounds and concurrent collectors.
 `PerformanceUploaderTest` exercises restarted foreground/opt-in collections and
 cancelled requests with a virtual clock. `FilPagerDeviceTest` checks screen
-attribution while swiping between conversations and returning to Fil.
+attribution while switching through the drawer and returning to Fil.
 These synthetic workloads do not measure production network latency or performance
 on the affected physical phone.
 
