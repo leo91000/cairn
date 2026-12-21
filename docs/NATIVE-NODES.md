@@ -210,8 +210,9 @@ therefore bounds quota credit by an independent project inventory.
   a current positive footprint for any nonempty workspace being resumed. Only
   mandatory staging counts toward this pressure. The manager checks that
   eligible inactive environments cover the peak, retires the oldest one
-  and waits for a new observation before deciding again. Background capacity
-  targets keep the more restrictive expiration policy.
+  and waits for a new observation before deciding again. The preventive
+  free-space target uses the same verified XFS calculation, with a minimum
+  preparation allowance and no credit for a future workspace.
 - A reconciled ext4 inventory partitions the pool into other usage and active
   grants. Each grant counts once against usable capacity. The incoming bytes
   must also fit in the currently free blocks.
