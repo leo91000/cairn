@@ -826,46 +826,106 @@ impl Skills {
     /// Copies a skill into the content-addressed store so a run installs
     /// exactly what it was created with. Returns the revision and `SKILL.md`.
     pub async fn freeze(&self, skill_file: &Path) -> Result<(String, String)> {
-        let directory = skill_file
-            .parent()
-            .ok_or_else(|| Error::bad("Invalid selected skill path."))?;
-        let (revision, files) = bundle::read_all(directory).await?;
-        let content = files
-            .iter()
-            .find(|(entry, _)| entry.path == "SKILL.md")
-            .and_then(|(_, bytes)| String::from_utf8(bytes.clone()).ok())
-            .ok_or_else(|| Error::bad("Selected skill has no readable SKILL.md."))?;
+        let mut frozen = self.freeze_selected(&[skill_file]).await?;
+        Ok(frozen.pop().expect("one selected skill"))
+    }
+
+    /// Read in selection order, retaining only missing revisions for publication.
+    /// Each publication syncs its own files in a private staging directory.
+    pub(crate) async fn freeze_selected(
+        &self,
+        selected: &[&Path],
+    ) -> Result<Vec<(String, String)>> {
+        const MAX_PUBLICATIONS: usize = 8;
+
+        let mut frozen = Vec::with_capacity(selected.len());
+        if selected.is_empty() {
+            return Ok(frozen);
+        }
 
         let store = self.config.data_dir.join("skill-bundles");
         private_dir(&store).await?;
-        let target = store.join(&revision);
-        if !fs::try_exists(&target).await? {
-            let temporary = store.join(format!(".tmp-{}", crate::config::id()));
-            let copied = async {
-                private_dir(&temporary).await?;
-                for (entry, bytes) in &files {
-                    bundle::parents(&temporary, &entry.path).await?;
-                    bundle::write_file(&temporary.join(&entry.path), bytes, entry.executable)
-                        .await?;
-                }
-                Ok::<_, Error>(())
+        let mut publications = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        let mut pending_bytes = 0;
+        for skill_file in selected {
+            let directory = skill_file
+                .parent()
+                .ok_or_else(|| Error::bad("Invalid selected skill path."))?;
+            let (revision, files) = bundle::read_all(directory).await?;
+            let content = files
+                .iter()
+                .find(|(entry, _)| entry.path == "SKILL.md")
+                .and_then(|(_, bytes)| String::from_utf8(bytes.clone()).ok())
+                .ok_or_else(|| Error::bad("Selected skill has no readable SKILL.md."))?;
+
+            let target = store.join(&revision);
+            frozen.push((revision, content));
+            // The same revision can occur in more than one scope. Keep both
+            // selections but never stage the same directory twice.
+            if fs::try_exists(&target).await? || !publications.insert(target.clone()) {
+                continue;
             }
-            .await;
-            let renamed = match copied {
-                Ok(()) => fs::rename(&temporary, &target).await.map_err(Error::from),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = renamed {
-                let _ = fs::remove_dir_all(&temporary).await;
-                if !fs::try_exists(&target).await? {
-                    return Err(error);
-                }
+
+            // Limit retained payloads using the bytes actually read. Even an
+            // oversized external bundle runs alone before we read the next one.
+            let bytes = files.iter().map(|(_, data)| data.len() as u64).sum::<u64>();
+            if pending.len() == MAX_PUBLICATIONS || pending_bytes + bytes > bundle::BUNDLE_BYTES {
+                publish_pending(&mut pending).await?;
+                pending_bytes = 0;
             }
+            if bytes > bundle::BUNDLE_BYTES {
+                publish_bundle(&store, target, files).await?;
+                continue;
+            }
+
+            pending.push(publish_bundle(&store, target, files));
+            pending_bytes += bytes;
         }
+
+        publish_pending(&mut pending).await?;
+
         // Completed bundles are immutable snapshot data. Age does not prove that
         // queued runs or dormant conversations have released their references.
-        Ok((revision, content))
+        Ok(frozen)
     }
+}
+
+// Let every started publication finish its rename or cleanup before returning
+// the first error in selection order.
+async fn publish_pending(pending: &mut Vec<impl Future<Output = Result<()>>>) -> Result<()> {
+    for result in futures_util::future::join_all(pending.drain(..)).await {
+        result?;
+    }
+    Ok(())
+}
+
+async fn publish_bundle(
+    store: &Path,
+    target: PathBuf,
+    files: Vec<(bundle::Entry, Vec<u8>)>,
+) -> Result<()> {
+    let temporary = store.join(format!(".tmp-{}", crate::config::id()));
+    let copied = async {
+        private_dir(&temporary).await?;
+        for (entry, bytes) in &files {
+            bundle::parents(&temporary, &entry.path).await?;
+            bundle::write_file(&temporary.join(&entry.path), bytes, entry.executable).await?;
+        }
+        Ok::<_, Error>(())
+    }
+    .await;
+    let renamed = match copied {
+        Ok(()) => fs::rename(&temporary, &target).await.map_err(Error::from),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = renamed {
+        let _ = fs::remove_dir_all(&temporary).await;
+        if !fs::try_exists(&target).await? {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Refuses imports beyond the bundle limits before extracting anything.
@@ -903,4 +963,33 @@ pub fn imported_name(changes: &[Change]) -> Result<String> {
     let content =
         std::str::from_utf8(content).map_err(|_| Error::bad("SKILL.md must be UTF-8 text."))?;
     Ok(metadata(content)?.name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_publications_settle_before_reporting_the_first_failure() {
+        let started = &tokio::sync::Barrier::new(2);
+        let mut pending = (0..2)
+            .map(|index| async move {
+                started.wait().await;
+                if index == 0 {
+                    tokio::task::yield_now().await;
+                }
+                Err(Error::bad(format!("publication {index}")))
+            })
+            .collect();
+
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            publish_pending(&mut pending),
+        )
+        .await
+        .expect("publications must start together")
+        .unwrap_err();
+        assert_eq!(error.message, "publication 0");
+        assert!(pending.is_empty());
+    }
 }
