@@ -806,6 +806,12 @@ function savePosition() {
 }
 
 async function followLatest() {
+  // A prompt jump focuses its target before the smooth scroll finishes.
+  // Stop that animation before pinning the tail, even if we are still at the bottom.
+  const el = scroller.value
+  if (el)
+    el.scrollTo({ top: el.scrollTop, behavior: 'instant' })
+
   pausePending.value = false
   follow.value = true
   // Pin against the deferred row heights that the next scroll will see.

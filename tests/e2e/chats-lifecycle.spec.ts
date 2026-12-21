@@ -1776,8 +1776,12 @@ isolatedWorkspaceTest('conversation panel navigates prompts beside the chat and 
     json: { projects: [{ ...project, origin: 'https://github.com/example/design.git' }] },
   }))
   await page.setViewportSize({ width: 1440, height: 800 })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await page.goto(workspacePath(`/chats?project=${project.id}`))
   await authenticateWorkspace(page)
+  const draft = await openChatDetails(page)
+  await expect(draft.details.getByRole('link', { name: 'GitHub' })).toHaveAttribute('href', 'https://github.com/example/design')
+  await closeChatDetails(page)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
   const trigger = page.getByRole('button', { name: 'Conversation panel', exact: true })
   await expect(page.locator('.user-bubble')).toHaveCount(prompts.length)
   await expect(page.getByRole('button', { name: 'Jump to question' })).toHaveCount(0)

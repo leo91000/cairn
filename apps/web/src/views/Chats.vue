@@ -690,11 +690,11 @@ const chatStatus = computed(() => {
 })
 const headerState = computed(() => detail.value ? headerStatus(chatStatus.value) : null)
 // A conversation not created yet already names the project it will start in; one still loading waits.
-const headerProject = computed(() => {
-  if (heading.value)
-    return heading.value.projectName
-  return route.params.id ? undefined : state.projects.find(project => project.id === projectId.value)?.name
+const panelProject = computed(() => {
+  const id = route.params.id ? heading.value?.projectId : projectId.value
+  return state.projects.find(project => project.id === id)
 })
+const headerProject = computed(() => heading.value?.projectName ?? panelProject.value?.name)
 // The panel shows work on the agent avatar.
 const working = computed(() => !diskWait.value && detail.value?.execution?.status === 'running' && !detail.value.paused && !suspended.value && !quota.value)
 // Keep the route available in the accessible title description.
@@ -1489,7 +1489,7 @@ const panelProps = computed(() => ({
   actions: conversationActions.value,
   onAction: detailAction,
   project: headerProject.value,
-  origin: state.projects.find(project => project.id === detail.value?.projectId)?.origin,
+  origin: panelProject.value?.origin,
   prompts: activity.value?.prompts ?? [],
   files: files.value,
   node: detail.value?.execution?.nodeId || nodeExecution.value?.relevant ? nodeExecution.value : undefined,

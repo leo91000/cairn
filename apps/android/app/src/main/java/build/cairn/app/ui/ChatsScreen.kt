@@ -1200,8 +1200,9 @@ internal fun ChatPage(
                     .testTag("conversation-surface")
                     .then(navigationGesture)
             ) {
-                val headerProject =
-                    chat?.projectName ?: state.projects.find { it.id == project }?.name
+                val panelProjectId = if (id == null) project else chat?.projectId
+                val panelProject = state.projects.find { it.id == panelProjectId }
+                val headerProject = chat?.projectName ?: panelProject?.name
                 val conversationTitle =
                     chat?.title
                         ?: conversations.state?.chats?.find { it.id == id }?.title
@@ -1644,7 +1645,7 @@ internal fun ChatPage(
                                 }
                             }
                         },
-                        origin = state.projects.find { it.id == chat?.projectId }?.origin,
+                        origin = panelProject?.origin,
                         node = {
                             if (state.isOwner)
                                 chat?.execution?.let {
