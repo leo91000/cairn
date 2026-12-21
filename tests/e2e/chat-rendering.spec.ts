@@ -345,6 +345,18 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
   })
 }
 
+for (const delivered of [false, true]) {
+  test(`a ${delivered ? 'delivered' : 'pending'} steer stays still without hiding the resumed reply before it`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+    const animated = await page.evaluate(async (deliver) => {
+      await window.chatRendering.resumeWithSteer(deliver)
+      return [...document.querySelectorAll('.chat-message')].map(row =>
+        row.getAnimations().some(animation => animation.id === 'resume-message'))
+    }, delivered)
+    expect(animated).toEqual([false, true, false])
+  })
+}
+
 test('unfolding the last group does not animate it as a new row', async ({ page }) => {
   await page.evaluate(() => window.chatRendering.foldedTail())
   const group = page.getByTestId('agent-actions')
