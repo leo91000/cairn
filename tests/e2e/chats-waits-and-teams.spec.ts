@@ -687,6 +687,12 @@ test('working subagents open from the conversation panel on desktop and phones',
     // The bar replaces the working indicator while the agent only waits for its subagent.
     await expect(page.locator('.agent-working')).toHaveCount(0)
     await expect(page.getByText('Waiting for the worker…')).toHaveCount(0)
+    await page.getByTestId('conversation-panel').getByRole('button', { name: /Go to prompt/ }).click()
+    await expect(bar).toBeHidden()
+    await expect(page.locator('.agent-working')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(bar).toBeVisible()
+    await expect(page.locator('.agent-working')).toHaveCount(0)
     const chip = bar.getByTestId('subagent-chip').filter({ hasText: 'Review the keyboard handling' })
     await page.screenshot({ path: test.info().outputPath('conversation-subagents.png'), animations: 'disabled' })
     await chip.press('Enter')

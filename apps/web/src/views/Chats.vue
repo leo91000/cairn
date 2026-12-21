@@ -128,7 +128,6 @@ import {
   Link,
   LoaderCircle,
   Lock,
-  Maximize2,
   Minimize2,
   NotebookPen,
   PanelLeft,
@@ -1422,16 +1421,6 @@ const conversationActions = computed(() => {
     })
   }
 
-  // A deleted conversation shows no activity to enlarge.
-  if (chat?.execution && !inactive.value) {
-    actions.push({
-      id: 'fullscreen',
-      label: 'Open activity fullscreen',
-      icon: Maximize2,
-      run: () => activity.value?.enterFullscreen(),
-    })
-  }
-
   if (chat && !inactive.value && state.installationRole === 'owner') {
     actions.push({
       id: 'live',
@@ -1497,7 +1486,7 @@ const panelProps = computed(() => ({
     context: detail.value?.execution ? context.value : undefined,
   },
   requester: heading.value?.requester,
-  actions: conversationActions.value.filter(item => item.id !== 'fullscreen' || !activity.value?.fullscreen),
+  actions: conversationActions.value,
   onAction: detailAction,
   project: headerProject.value,
   origin: state.projects.find(project => project.id === detail.value?.projectId)?.origin,
@@ -1518,6 +1507,14 @@ const panelProps = computed(() => ({
   onFiles: openPanelFiles,
   onLoad: () => activity.value?.loadOlder(),
   onJump: selectPrompt,
+  onLatest: async () => {
+    if (!docked.value) {
+      closePanel()
+      await nextTick()
+    }
+
+    activity.value?.followLatest()
+  },
 }))
 
 async function action(name: 'pause' | 'stop' | 'compact', body?: { paused?: boolean }) {
@@ -2009,7 +2006,7 @@ function key(event: KeyboardEvent) {
         <aside
           v-if="panelOpen"
           v-show="!subagentTeam"
-          class="absolute right-6 top-1/2 z-10 flex max-h-[calc(100%-168px)] w-88 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-line/80 bg-raised shadow-[0_3px_8px_#10182806,0_14px_38px_#1018280d]"
+          class="absolute right-6 top-1/2 z-10 flex h-[min(41rem,calc(100%-168px))] w-88 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-line/80 bg-raised shadow-[0_3px_8px_#10182806,0_14px_38px_#1018280d]"
           aria-label="Conversation panel"
         >
           <ConversationPanel ref="overview" v-bind="panelProps" />
@@ -2189,7 +2186,7 @@ function key(event: KeyboardEvent) {
             :loading="catchingUp"
             :trimmed="0"
             :skills="skillNames"
-            :subagent-bar="panelOpen && subagentBar"
+            :subagent-bar="!!overview?.home && panelOpen && subagentBar"
             :can-ask="!readOnly && !!detail?.canAskSideQuestion"
             :fork-sources="forkSources"
             :side-questions="sideQuestionCounts"
