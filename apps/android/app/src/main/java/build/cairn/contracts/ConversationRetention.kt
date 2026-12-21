@@ -8,10 +8,10 @@ import kotlinx.serialization.Serializable
 data class ConversationRetention(
     val inactivityDays: Int,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val nativeStartReserve: Int? = null,
+    val nativeReserveGiB: Int? = null,
 ) {
     init {
         require(inactivityDays in 0..36500)
-        nativeStartReserve?.let { require(it in 0..4) }
+        nativeReserveGiB?.let { require(it in 0..65535) }
     }
 }

@@ -1740,47 +1740,47 @@ impl Snapshot {
             {
                 return Ok(Some(Pressure::Inventory(node.into())));
             }
-            // Even when this workspace alone cannot close the gap, its proof
-            // can change the oldest prefix needed for a blocked XFS start.
-            let blocked_xfs_start = ready.is_none()
-                && pressure.reflink_pool_verified
-                && pressure
-                    .exclusive_pool_usage
-                    .as_ref()
-                    .is_some_and(|basis| basis.xfs_start.is_some());
-            // The grant may fit on its own while the mandatory seed does not.
+            // The grant may fit on its own while preparation does not. Reuse
+            // can reduce the peak even without a verified XFS backing basis.
+            // A ready fallback retains the ordinary grant-only wait policy.
             let resume_needed = match &staging {
-                Some(stage)
-                    if blocked_xfs_start
-                        && matches!(request.preparation, PreparationProof::Measured(_)) =>
-                {
-                    shortfall(stage.charge_mandatory(model))
-                }
+                Some(stage) if ready.is_none() => shortfall(stage.charge(model)),
                 _ => needed,
             };
-            if resume_needed > 0
-                && matches!(model, DiskModel::Reflink { .. })
+            let run = request.run_id();
+            let retained = sample.retained_bytes.get(run).copied().unwrap_or_default();
+            let proof = pressure.reclaimable.get(run);
+            // The shared staging reserve can require a victim scan even when
+            // the grant fits. Keep existing credit during that scan, without
+            // delaying independent staging cleanup to obtain a missing proof.
+            let shared_staging_shortfall = staging
+                .as_ref()
+                .is_some_and(|stage| stage.storage.shares_pool && stage.shortfall() > 0);
+            let refresh = ready.is_none()
+                && proof.is_some_and(|proof| proof.bytes > 0)
+                && (resume_needed > 0 || shared_staging_shortfall);
+            let missing = resume_needed > 0
+                && proof.is_none()
                 && (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
-                && !pressure.reclaimable.contains_key(request.run_id())
-                && let Some(&retained) = sample.retained_bytes.get(request.run_id())
-                && (retained >= resume_needed || blocked_xfs_start && retained > 0)
-            {
-                // Refreshing this proof must leave the victim prefix requested
-                // if a previous resume measurement could not cover admission.
-                if super::disk_capacity::wait_for_measurement(
-                    db,
-                    id,
-                    request.run_id(),
-                    true,
-                    &[request.run_id()],
-                    1,
-                )? {
+                && retained > 0
+                && (ready.is_none() || retained >= resume_needed);
+            if matches!(model, DiskModel::Reflink { .. }) && (refresh || missing) {
+                let waiting =
+                    super::disk_capacity::wait_for_measurement(db, id, run, true, &[run], 1)?;
+                if missing && waiting {
                     return Ok(Some(Pressure::Measuring(node.into())));
                 }
-                // Once the bounded wait ends, keep refreshing the hint without
-                // blocking independent pressure that even full reuse cannot fix.
-                if retained >= resume_needed {
-                    continue;
+                // Reuse may cover the grant, but it cannot free space for the
+                // mandatory seed. A proven shared reserve deficit therefore
+                // still warrants checking the eligible prefix after timeout.
+                if missing && retained >= resume_needed {
+                    let independent = staging
+                        .as_ref()
+                        .zip(pressure.observed_free_bytes)
+                        .is_some_and(|(stage, free)| stage.proven_staging_shortfall(free) > 0);
+                    if !independent {
+                        continue;
+                    }
                 }
             }
             // An independent write can consume staging space, and a released
@@ -3435,6 +3435,168 @@ mod tests {
                 let mut seed = super::super::workspace::empty_preparation_bound();
                 seed.staging_bytes = 3 * gib;
                 seed.required_staging_bytes = 3 * gib;
+
+                // Without active grants XFS supplies no backing basis. The
+                // resume fits at 64 + 30 GiB until the 3 GiB seed is added.
+                db.0.execute_batch("SAVEPOINT preparation_only")?;
+                let mut finished = db.attempt(&live)?.unwrap();
+                finished.released = true;
+                db.save_attempt(&finished)?;
+                let mut idle = sample.clone();
+                let mut small = record.clone();
+                small["limits"]["diskMiB"] = (96 * 1024).into();
+                idle["stamp"]["bootMs"] = 11.into();
+                idle["ownedBytes"] = json!({});
+                idle["preparedWorkAttempts"] = json!([]);
+                idle["exclusivePoolUsage"] = Value::Null;
+                idle["reclaimable"] = json!({
+                    (&waiting): { "bytes": 2 * gib, "attemptId": retained },
+                });
+                report(db, &mut small, &idle)?;
+                db.put_node_fixture(&small)?;
+                let (ready, pressure) = check_in(
+                    db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed),
+                )?;
+                assert!(ready.is_err());
+                assert_eq!(pressure, Some(Pressure::Measuring(node.clone().into())));
+                let reply = super::super::disk_capacity::growth_reply_without_grants(db, &node)?;
+                let runs = reply["reclaimableMeasurementRuns"].as_array().unwrap();
+                assert!(runs.contains(&json!(waiting)) && runs.contains(&json!(victim)), "{runs:?}");
+                db.0.execute_batch("ROLLBACK TO preparation_only")?;
+                db.save_attempt(&finished)?;
+                // The shared pool can fit the 33 GiB charge, but staging the
+                // seed leaves less than the 32 GiB operating reserve.
+                let mut shared = idle.clone();
+                let mut spacious = record.clone();
+                spacious["limits"]["diskMiB"] = (128 * 1024).into();
+                shared["freeBytes"] = (34 * gib).into();
+                shared["observedFreeBytes"] = (34 * gib).into();
+                shared["staging"]["sharesPool"] = true.into();
+                shared["staging"]["operatingReserveBytes"] = (32 * gib).into();
+                shared["staging"]["headroomBytes"] = (2 * gib).into();
+                report(db, &mut spacious, &shared)?;
+                db.put_node_fixture(&spacious)?;
+                let (ready, pressure) = check_in(
+                    db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed),
+                )?;
+                assert!(ready.is_err());
+                assert_eq!(pressure, Some(Pressure::Measuring(node.clone().into())));
+                let reply = super::super::disk_capacity::growth_reply_without_grants(db, &node)?;
+                let runs = reply["reclaimableMeasurementRuns"].as_array().unwrap();
+                assert!(runs.contains(&json!(waiting)) && runs.contains(&json!(victim)), "{runs:?}");
+                db.0.execute_batch("ROLLBACK TO preparation_only")?;
+                db.save_attempt(&finished)?;
+
+                // Even complete reuse cannot satisfy the independent staging
+                // reserve. A missing self proof may only delay that cleanup.
+                shared["reclaimable"] = json!({});
+                shared["stamp"]["bootMs"] = 12.into();
+                report(db, &mut spacious, &shared)?;
+                db.put_node_fixture(&spacious)?;
+                let (_, pressure) = check_in(
+                    db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed),
+                )?;
+                assert_eq!(pressure, Some(Pressure::Measuring(node.clone().into())));
+                let mut expired = db.run(&waiting)?.unwrap()[MEASUREMENT_ADMISSION].clone();
+                expired["waitUntil"] = 0.into();
+                db.update_run_boundary(&waiting, &json!({(MEASUREMENT_ADMISSION): expired}))?;
+                let _ = check_in(
+                    db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed),
+                )?;
+                let reply = super::super::disk_capacity::growth_reply_without_grants(db, &node)?;
+                let runs = reply["reclaimableMeasurementRuns"].as_array().unwrap();
+                assert!(runs.contains(&json!(waiting)) && runs.contains(&json!(victim)), "{runs:?}");
+                shared["stamp"]["bootMs"] = 13.into();
+                shared["reclaimable"] = json!({
+                    (&victim): { "bytes": 20 * gib, "attemptId": previous },
+                });
+                report(db, &mut spacious, &shared)?;
+                db.put_node_fixture(&spacious)?;
+                let (_, pressure) = check_in(
+                    db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed),
+                )?;
+                assert!(matches!(pressure, Some(Pressure::Reclaim { victim: ref run, .. }) if run == &victim));
+                db.0.execute_batch("ROLLBACK TO preparation_only")?;
+                db.save_attempt(&finished)?;
+
+                // At a 97 GiB limit, a fresh proof would close the entire gap.
+                // With 33 GiB free a 32 GiB task limit need not trigger a scan.
+                small["limits"]["diskMiB"] = (97 * 1024).into();
+                idle["stamp"]["bootMs"] = 12.into();
+                idle["reclaimable"] = json!({});
+                report(db, &mut small, &idle)?;
+                db.put_node_fixture(&small)?;
+                let (ready, pressure) = check_in(
+                    db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed),
+                )?;
+                assert!(ready.is_err());
+                assert_eq!(pressure, Some(Pressure::Measuring(node.clone().into())));
+                let reply = super::super::disk_capacity::growth_reply_without_grants(db, &node)?;
+                assert_eq!(reply["reclaimableMeasurementRuns"], json!([waiting]));
+                idle["stamp"]["bootMs"] = 13.into();
+                idle["reclaimable"] = json!({
+                    (&waiting): { "bytes": 2 * gib, "attemptId": retained },
+                });
+                report(db, &mut small, &idle)?;
+                db.put_node_fixture(&small)?;
+                let (ready, pressure) = check_in(
+                    db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed),
+                )?;
+                assert!(ready.is_ok(), "{:?}", ready.err());
+                assert_eq!(pressure, None);
+                db.0.execute_batch("ROLLBACK TO preparation_only; RELEASE preparation_only")?;
+
+                // Start with ordinary scan credit and a missing victim proof.
+                // Neither the focused victim scan nor an account pause should
+                // lose this workspace or reset its bounded wait.
+                db.0.execute_batch("SAVEPOINT fresh_resume")?;
+                let mut fresh = sample.clone();
+                let mut blocked = record.clone();
+                blocked["limits"]["diskMiB"] = (106 * 1024).into();
+                fresh["stamp"]["bootMs"] = 11.into();
+                fresh["reclaimable"] = json!({
+                    (&waiting): { "bytes": gib, "attemptId": retained },
+                });
+                report(db, &mut blocked, &fresh)?;
+                db.put_node_fixture(&blocked)?;
+                let mut deadline = None;
+                for pass in 0..2 {
+                    let (ready, pressure) = check_in(
+                        db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed),
+                    )?;
+                    assert!(ready.is_err());
+                    assert_eq!(pressure, Some(Pressure::Measuring(node.clone().into())));
+                    let reply = super::super::disk_capacity::growth_reply_without_grants(db, &node)?;
+                    let runs = reply["reclaimableMeasurementRuns"].as_array().unwrap();
+                    assert!(runs.contains(&json!(waiting)) && runs.contains(&json!(victim)));
+                    let current = db.run(&waiting)?.unwrap()[MEASUREMENT_ADMISSION]["waitUntil"].as_i64().unwrap();
+                    assert_eq!(current, *deadline.get_or_insert(current));
+                    if pass == 0 {
+                        super::super::disk_capacity::pause_reclamation_measurement_for_account(db, &waiting)?;
+                    }
+                }
+
+                // Losing the last slot stops disk checks. Both the victim
+                // request and the self hint must yield after their leases.
+                blocked["runtimeSlots"] = 1.into();
+                db.put_node_fixture(&blocked)?;
+                let key = format!("native-capacity-measurements:{node}");
+                let mut hints = db.get("native-capacity-measurements", &key)?.unwrap();
+                for hint in hints["requests"].as_object_mut().unwrap().values_mut() {
+                    hint["refreshedAt"] = 0.into();
+                }
+                db.put("native-capacity-measurements", &hints)?;
+                super::super::disk_capacity::request_headroom_measurement(db, &node, &["background".into()])?;
+                let (ready, _) = check_in(
+                    db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed),
+                )?;
+                assert!(ready.is_err());
+                assert_eq!(
+                    super::super::disk_capacity::growth_reply_without_grants(db, &node)?["reclaimableMeasurementRuns"],
+                    json!(["background"]),
+                );
+                db.0.execute_batch("ROLLBACK TO fresh_resume; RELEASE fresh_resume")?;
+
                 let (ready, pressure) = check_in(db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed))?;
                 assert!(ready.is_err());
                 assert_eq!(pressure, Some(Pressure::Measuring(node.clone().into())));

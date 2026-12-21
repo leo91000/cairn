@@ -1079,15 +1079,15 @@ pub struct ConversationRetention {
     #[schemars(range(min = 0, max = 36500))]
     pub inactivity_days: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 0, max = 4))]
-    pub native_start_reserve: Option<u8>,
+    #[schemars(range(min = 0, max = 65535))]
+    pub native_reserve_gi_b: Option<u16>,
 }
 
 impl Default for ConversationRetention {
     fn default() -> Self {
         Self {
             inactivity_days: 7,
-            native_start_reserve: Some(2),
+            native_reserve_gi_b: Some(64),
         }
     }
 }
@@ -1098,6 +1098,10 @@ pub struct SetConversationRetentionInput {
     #[schemars(range(min = 0, max = 36500))]
     pub inactivity_days: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 65535))]
+    pub native_reserve_gi_b: Option<u16>,
+    /// Compatibility with clients that reserved 8 GiB per standard start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0, max = 4))]
     pub native_start_reserve: Option<u8>,
 }
@@ -1106,6 +1110,9 @@ impl SetConversationRetentionInput {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.inactivity_days > 36500 {
             return Err("Choose a whole number of days from 0 to 36500.");
+        }
+        if self.native_reserve_gi_b.is_some() && self.native_start_reserve.is_some() {
+            return Err("Specify only one native disk reserve.");
         }
         if self.native_start_reserve.is_some_and(|starts| starts > 4) {
             return Err("Choose a whole number of reserved starts from 0 to 4.");

@@ -617,7 +617,7 @@ fn pending_stages(
 }
 
 /// Only a reconciled start can use its admission credit to justify early
-/// retirement. Background reserves and older reports keep the quota floor.
+/// retirement. Older or inconsistent reports keep the quota floor.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ReflinkBacking {
     bytes: u64,
@@ -1169,6 +1169,13 @@ pub(super) fn wait_for_measurement(
         .and_then(|runs| candidates.iter().rposition(|target| runs.contains(target)))
         .map_or(0, |index| index + 1);
     let runs = &candidates[..needed.max(retained)];
+    // Renew a self scan before the next ~30 s placement retry could cross
+    // its lease. A run waiting only for a slot must still yield on expiry.
+    let refresh_interval = if resume {
+        i64::from(RECLAIMABLE_FRESH_MS)
+    } else {
+        MEASUREMENT_WAIT_MS / 2
+    };
     if previous.is_none_or(|previous| {
         previous
             .runs
@@ -1176,7 +1183,7 @@ pub(super) fn wait_for_measurement(
             .map(String::as_str)
             .ne(runs.iter().copied())
             || previous.paused_for_account
-            || at.saturating_sub(previous.refreshed_at) >= MEASUREMENT_WAIT_MS / 2
+            || at.saturating_sub(previous.refreshed_at) >= refresh_interval
     }) {
         let started_at = previous.map_or(at, |previous| previous.started_at);
         requests.insert(
@@ -2134,6 +2141,8 @@ fn disk_growth_reply(
         .filter(|run| seen.insert(*run))
         .take(4096)
         .collect();
+    // First measurements run before refreshes on the node. Optional scans
+    // must not push a queued resume past its proof lifetime.
     let headroom = if runs.is_empty() {
         db.get(
             HEADROOM_MEASUREMENTS,
@@ -2298,6 +2307,44 @@ mod tests {
                 assert_eq!(
                     growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
                     json!(["background"])
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_resume_renews_its_scan_without_starving_background_work_after_expiry() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let node = "node";
+                db.add_run_fixture(&json!({
+                    "id": "queued", "taskId": crate::config::id(), "status": "queued",
+                }))?;
+                wait_for_measurement(db, node, "queued", true, &["queued"], 1)?;
+                let key = measurement_key(node);
+                let mut record = db.get(PRESSURE_MEASUREMENTS, &key)?.unwrap();
+                record["requests"]["resume:queued"]["refreshedAt"] =
+                    (now() - MEASUREMENT_WAIT_MS / 2 + 1000).into();
+                db.put(PRESSURE_MEASUREMENTS, &record)?;
+                request_headroom_measurement(db, node, &["oldest".into()])?;
+                assert_eq!(
+                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
+                    json!(["queued"])
+                );
+                let refreshed_at = now();
+                wait_for_measurement(db, node, "queued", true, &["queued"], 1)?;
+                let mut record = db.get(PRESSURE_MEASUREMENTS, &key)?.unwrap();
+                let timestamp = &mut record["requests"]["resume:queued"]["refreshedAt"];
+                assert!(timestamp.as_i64().unwrap() >= refreshed_at);
+                *timestamp = (now() - MEASUREMENT_WAIT_MS).into();
+                db.put(PRESSURE_MEASUREMENTS, &record)?;
+                assert_eq!(
+                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
+                    json!(["oldest"])
                 );
                 Ok(())
             })

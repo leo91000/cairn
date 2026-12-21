@@ -315,7 +315,7 @@ class SettingsRevampTest {
                                 path == "/api/installations/home/api/settings/chat-plan" ->
                                     """{"enabled":true}"""
                                 path == "/api/installations/home/api/settings/conversations" ->
-                                    """{"inactivityDays":7,"nativeStartReserve":2}"""
+                                    """{"inactivityDays":7,"nativeReserveGiB":64}"""
                                 path == "/api/account/methods" -> """{"methods":[]}"""
                                 path == "/api/account/options" ->
                                     """{"passkeys":false,"google":false,"github":false}"""

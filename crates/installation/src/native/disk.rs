@@ -275,6 +275,14 @@ impl From<u64> for Usage {
     }
 }
 
+pub(super) fn pool_usage(path: &Path) -> Result<u64> {
+    let filesystem = super::workspace::filesystem(path)?;
+    Ok(filesystem
+        .f_blocks
+        .saturating_sub(filesystem.f_bfree)
+        .saturating_mul(filesystem.f_frsize))
+}
+
 pub(super) fn actual_usage_parts(data: &Path, state: &Path) -> Result<Usage> {
     measure_usage(data, state, false, None, None)
 }
@@ -430,11 +438,7 @@ fn measure_usage(
         if name == "native-data" && dedicated_device.is_some() {
             // The dedicated data filesystem accounts directories, deleted-open
             // inodes and all project payloads without rescanning every file.
-            let filesystem = super::workspace::filesystem(&entry.path())?;
-            let pool_used = filesystem
-                .f_blocks
-                .saturating_sub(filesystem.f_bfree)
-                .saturating_mul(filesystem.f_frsize);
+            let pool_used = pool_usage(&entry.path())?;
             dedicated_pool = Some(pool_used);
             used = used.saturating_add(pool_used);
         } else if name == "roots" {

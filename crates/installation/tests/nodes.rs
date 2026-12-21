@@ -3299,7 +3299,7 @@ async fn stale_disk_sweep_waits_for_online_node_and_protects_active_and_uncertai
         .transaction(|db| {
             db.save_conversation_retention(&cairn_contracts::ConversationRetention {
                 inactivity_days: 0,
-                native_start_reserve: Some(0),
+                native_reserve_gi_b: Some(0),
             })
         })
         .await

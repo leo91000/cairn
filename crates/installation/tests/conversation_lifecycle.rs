@@ -601,11 +601,11 @@ async fn empty_conversations_start_their_inactivity_clock_at_creation() {
 }
 
 #[tokio::test]
-async fn retention_defaults_to_seven_days_and_two_starts_and_persists_owner_settings() {
+async fn retention_defaults_to_seven_days_and_64_gib_and_persists_owner_settings() {
     let app = App::new().await;
     assert_eq!(
         app.get(RETENTION).await.1,
-        json!({ "inactivityDays": 7, "nativeStartReserve": 2 })
+        json!({ "inactivityDays": 7, "nativeReserveGiB": 64 })
     );
     for invalid in [
         json!({}),
@@ -620,7 +620,7 @@ async fn retention_defaults_to_seven_days_and_two_starts_and_persists_owner_sett
             StatusCode::BAD_REQUEST
         );
     }
-    let policy = json!({ "inactivityDays": 14, "nativeStartReserve": 0 });
+    let policy = json!({ "inactivityDays": 14, "nativeReserveGiB": 0 });
     assert_eq!(
         app.request("PUT", RETENTION, policy.clone()).await.1,
         policy
@@ -947,24 +947,47 @@ async fn seven_day_expiration_preserves_history_uploads_artifacts_and_public_acc
 }
 
 #[tokio::test]
-async fn retention_keeps_the_native_start_reserve_when_older_clients_save_the_delay() {
+async fn retention_migrates_saved_starts_and_preserves_a_gib_override() {
+    let app = App::new().await;
+    for starts in [0, 1, 2, 4] {
+        app.service
+            .store
+            .set(
+                "conversation-retention:native-start-reserve",
+                json!(starts),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(app.get(RETENTION).await.1["nativeReserveGiB"], starts * 8);
+    }
+    let policy = json!({ "inactivityDays": 10, "nativeReserveGiB": 65 });
+    assert_eq!(
+        app.request("PUT", RETENTION, policy.clone()).await.1,
+        policy
+    );
+    assert_eq!(app.get(RETENTION).await.1, policy);
+}
+
+#[tokio::test]
+async fn retention_keeps_the_native_reserve_when_older_clients_save_the_delay() {
     let app = App::new().await;
     for (input, expected) in [
         (
             json!({ "inactivityDays": 7, "nativeStartReserve": 3 }),
-            json!({ "inactivityDays": 7, "nativeStartReserve": 3 }),
+            json!({ "inactivityDays": 7, "nativeReserveGiB": 24 }),
         ),
         (
             json!({ "inactivityDays": 0 }),
-            json!({ "inactivityDays": 0, "nativeStartReserve": 3 }),
+            json!({ "inactivityDays": 0, "nativeReserveGiB": 24 }),
         ),
         (
-            json!({ "inactivityDays": 7, "nativeStartReserve": 0 }),
-            json!({ "inactivityDays": 7, "nativeStartReserve": 0 }),
+            json!({ "inactivityDays": 7, "nativeReserveGiB": 0 }),
+            json!({ "inactivityDays": 7, "nativeReserveGiB": 0 }),
         ),
         (
             json!({ "inactivityDays": 8 }),
-            json!({ "inactivityDays": 8, "nativeStartReserve": 0 }),
+            json!({ "inactivityDays": 8, "nativeReserveGiB": 0 }),
         ),
     ] {
         let (status, policy) = app.request("PUT", RETENTION, input).await;
@@ -973,17 +996,28 @@ async fn retention_keeps_the_native_start_reserve_when_older_clients_save_the_de
         assert_eq!(app.get(RETENTION).await.1, expected);
     }
 
+    for invalid in [
+        json!({ "inactivityDays": 1, "nativeStartReserve": 5 }),
+        json!({ "inactivityDays": 1, "nativeStartReserve": 1, "nativeReserveGiB": 1 }),
+        json!({ "inactivityDays": 1, "nativeReserveGiB": -1 }),
+        json!({ "inactivityDays": 1, "nativeReserveGiB": 1.5 }),
+    ] {
+        assert_eq!(
+            app.request("PUT", RETENTION, invalid).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
     let (status, _) = app
         .request(
             "PUT",
             RETENTION,
-            json!({ "inactivityDays": 1, "nativeStartReserve": 5 }),
+            json!({ "inactivityDays": 1, "nativeReserveGiB": 65536 }),
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         app.get(RETENTION).await.1,
-        json!({ "inactivityDays": 8, "nativeStartReserve": 0 })
+        json!({ "inactivityDays": 8, "nativeReserveGiB": 0 })
     );
 }
 
