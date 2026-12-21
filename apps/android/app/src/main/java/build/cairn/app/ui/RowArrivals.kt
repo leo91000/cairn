@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /**
@@ -24,6 +25,7 @@ import androidx.compose.ui.unit.dp
  * arrives settles quickly, then glides to rest without overshooting.
  */
 internal const val ARRIVAL_MS = 420
+internal const val DELIVERY_MS = 240
 private const val RESUME_MS = 200
 private val ResumeEasing = CubicBezierEasing(0.22f, 0.7f, 0.25f, 1f)
 internal val ArrivalEasing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
@@ -73,6 +75,21 @@ internal class RowArrivals(
     fun knownPublications(): Set<String> = published.toSet()
 
     private val arrivals = HashMap<Any, Long>()
+    private var sendingKeys = emptyList<Any>()
+    private val deliveries = HashMap<Any, Long>()
+    private val sendingHeights = HashMap<Any, Dp>()
+
+    // Keep the space of a wrapped wait reason when a shorter receipt replaces it.
+    fun recordSendingHeight(key: Any, height: Dp) {
+        sendingHeights[key] = height
+    }
+
+    fun deliveryHeight(key: Any) = if (justDelivered(key)) sendingHeights[key] else null
+
+    // Sending and history are separate lazy items. Only animate a handoff seen live.
+    fun justDelivered(key: Any): Boolean =
+        deliveries[key]?.let { clock() - it < DELIVERY_MS } == true
+
     private var recorded: List<Any>? = null
 
     fun now() = clock()
@@ -127,6 +144,13 @@ internal class RowArrivals(
         if (!confirmed) pending.addAll(sending)
 
         val now = clock()
+        deliveries.values.removeAll { now - it >= DELIVERY_MS }
+        for (key in sendingKeys) {
+            if (key !in sending && key in keys) deliveries[key] = now
+        }
+        sendingHeights.keys.removeAll { it !in sending && it !in deliveries }
+        sendingKeys = sending
+
         arrivals.values.removeAll { now - it >= ARRIVAL_MS * MAX_ANIMATION_SCALE }
 
         // A publication can move from a tool to its reply without being new.

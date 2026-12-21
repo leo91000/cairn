@@ -667,6 +667,15 @@ internal object CairnIcons {
             moveTo(12f, 17f)
             lineTo(12f, 21f)
         }
+    val CheckCheck =
+        SignalIcons.line("CheckCheck", 2f) {
+            moveTo(1f, 12f)
+            lineTo(6f, 17f)
+            lineTo(17f, 6f)
+            moveTo(11f, 16f)
+            lineTo(13f, 18f)
+            lineTo(23f, 7f)
+        }
     val Check =
         SignalIcons.line("Check", 2.2f) {
             moveTo(5f, 12.5f)

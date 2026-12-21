@@ -292,7 +292,14 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
         arrivals: motions.filter(motion => motion.getKeyframes().some(frame => frame.filter)).length,
       }
     })
-    await expect(page.locator('[data-message-id="later"]').getByTestId('message-delivered')).toHaveCount(0)
+    const pending = page.locator('[data-message-id="later"]')
+    await expect(pending.getByTestId('message-delivered')).toHaveCount(0)
+    await expect(pending.getByRole('status')).toHaveText('Pending')
+    await expect(pending.locator('.pending-hand')).toHaveCSS('animation-name', reducedMotion === 'reduce' ? 'none' : 'pending-turn')
+    const outline = await pending.locator('.user-bubble').evaluate(el => getComputedStyle(el, '::after').borderStyle)
+    expect(outline).toBe('dashed')
+    const duration = await pending.locator('.user-bubble').evaluate(el => Number.parseFloat(getComputedStyle(el).transitionDuration))
+    expect(duration).toBe(reducedMotion === 'reduce' ? 0 : 0.24)
     await expect(page.getByTestId('message-delivered')).toHaveCount(1)
     expect(result).toEqual(reducedMotion === 'reduce'
       ? {
@@ -345,6 +352,59 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
   })
 }
 
+for (const label of ['', 'Waiting for Codex']) {
+  test(`a short ${label ? 'steer' : 'message'} stays in place on delivery`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.evaluate(async (label) => {
+      const { startConversation, streamReply, sendMessage } = window.chatRendering
+      document.body.classList.add('chat-page')
+      startConversation('Compare les trajets.')
+      await streamReply('Le train reste le plus rapide.', true)
+      await sendMessage('short', 'OK', 0, label)
+      await document.fonts.ready
+    }, label)
+    const row = page.locator('[data-message-id="short"]')
+    const body = row.getByText('OK', { exact: true })
+    await expect(row.getByRole('status')).toHaveText(label || 'Pending')
+    const before = await body.boundingBox()
+    const height = (await row.boundingBox())!.height
+    await page.evaluate(() => window.chatRendering.deliverMessage())
+    await expect(row.getByTestId('message-delivered')).toBeVisible()
+    expect(await body.boundingBox()).toEqual(before)
+    expect((await row.boundingBox())!.height).toBe(height)
+  })
+}
+
+for (const text of ['OK', '']) {
+  test(`delivery preserves the bottom-pinned ${text ? 'wrapped wait' : 'attachment'} row`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.setViewportSize({ width: 390, height: 640 })
+    await page.evaluate(async (text) => {
+      const { startConversation, streamReply, sendMessage } = window.chatRendering
+      document.body.classList.add('chat-page')
+      startConversation('Compare les trajets.\n'.repeat(40))
+      await streamReply('Le train reste le plus rapide.', true)
+      await sendMessage('last', text, 0, text ? 'Waiting for Claude Code · a subagent is still working' : '')
+      await document.fonts.ready
+    }, text)
+    const row = page.locator('[data-message-id="last"]')
+    const content = text ? row.getByText(text, { exact: true }) : row.getByRole('group', { name: 'Attachments' })
+    const scroll = page.locator('.activity-scroll')
+    await scroll.evaluate(el => el.scrollTop = el.scrollHeight)
+    await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBeGreaterThan(0)
+    await expect(content).toBeInViewport()
+    await expect(row.locator('.message-actions')).toHaveCSS('visibility', 'hidden')
+    const before = await content.boundingBox()
+    const height = (await row.boundingBox())!.height
+    await page.evaluate(() => window.chatRendering.deliverMessage('Claude Code'))
+    await expect(row.getByRole('status')).toHaveText('Received by Claude Code')
+    await expect(row.getByRole('button', { name: /Fork/ })).toBeVisible()
+    expect((await row.boundingBox())!.height).toBeCloseTo(height, 1)
+    expect((await content.boundingBox())!.y).toBeCloseTo(before!.y, 1)
+  })
+}
+
 for (const delivered of [false, true]) {
   test(`a ${delivered ? 'delivered' : 'pending'} steer stays still without hiding the resumed reply before it`, async ({ page }) => {
     await page.emulateMedia({ reducedMotion: 'no-preference' })
@@ -354,6 +414,10 @@ for (const delivered of [false, true]) {
         row.getAnimations().some(animation => animation.id === 'resume-message'))
     }, delivered)
     expect(animated).toEqual([false, true, false])
+    const steer = page.locator('[data-message-id="steer"]')
+    await expect(steer.getByTestId('message-delivered')).toHaveCount(delivered ? 1 : 0)
+    await expect(steer.locator('.pending-hand')).toHaveCount(delivered ? 0 : 1)
+    await expect.poll(() => steer.locator('.user-bubble').evaluate(el => getComputedStyle(el, '::after').opacity)).toBe(delivered ? '0' : '1')
   })
 }
 
