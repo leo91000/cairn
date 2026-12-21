@@ -535,9 +535,9 @@ watch(() => [state.authenticated, state.accountId, state.installationId], ([auth
 const layoutFocus = trackLayoutFocus(document)
 
 async function closeConnection() {
-  // The sidebar can also be collapsed on desktop. Use the actual breakpoint
-  // to mount the return target before the dialog restores focus.
-  phone.value = phoneQuery.matches
+  // WebKit can apply phone CSS before updating the existing MediaQueryList.
+  // Read the breakpoint afresh so Vue mounts the opener before focus returns.
+  phone.value = window.matchMedia(phoneQuery.media).matches
   await nextTick()
   connectionOpen.value = false
 }
