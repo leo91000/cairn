@@ -255,6 +255,11 @@ impl Controller {
     }
 
     async fn cleanup_reusable(&self, id: &str, attempt: Option<&str>) -> bool {
+        // Several interrupted attempts can share a startup worker. Its
+        // quarantine owner can differ from this attempt without being newer.
+        if !self.recovery.retired(id) {
+            return false;
+        }
         let Ok(Some(owner)) = read_attempt_evidence(&self.file(id, "run"), 36, false).await else {
             return false;
         };
@@ -312,6 +317,14 @@ impl RecoveryTickets {
 
     pub fn worker(&self, attempt: &str) -> Arc<RecoveryTicket> {
         self.0[attempt].clone()
+    }
+
+    fn retired(&self, id: &str) -> bool {
+        self.0.get(id).is_none_or(|recovery| {
+            recovery.registered.get().is_some_and(|(ticket, _)| {
+                matches!(ticket.current(), super::super::cleanup::Outcome::Complete)
+            })
+        })
     }
 
     pub fn wait_result(&self, id: &str, result: Value) -> Option<Value> {

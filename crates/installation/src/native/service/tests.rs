@@ -2686,6 +2686,7 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
     }
 
     let (_fixture, mut controller) = fixture().await;
+    let owner = crate::config::id();
     let attempt = crate::config::id();
     let run = crate::config::id();
     let marker = controller.file(&attempt, "active");
@@ -2693,9 +2694,9 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
         .await
         .unwrap();
     atomic_write(&marker, run.as_bytes()).await.unwrap();
-    super::super::cleanup::quarantine(&controller.state, &run, &attempt).unwrap();
+    super::super::cleanup::quarantine(&controller.state, &run, &owner).unwrap();
     controller.recovery = cleanup::RecoveryTickets::new(
-        &HashMap::from([(run.clone(), attempt.clone())]),
+        &HashMap::from([(run.clone(), owner.clone())]),
         vec![(attempt.clone(), run.clone())],
     );
 
@@ -2722,9 +2723,9 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
     let (release, blocked) = tokio::sync::oneshot::channel();
     let mut ticket = controller
         .cleanup
-        .start(&controller.state, &run, &attempt, Retire(blocked))
+        .start(&controller.state, &run, &owner, Retire(blocked))
         .unwrap();
-    let recovery = controller.recovery.worker(&attempt);
+    let recovery = controller.recovery.worker(&owner);
     recovery.register(ticket.clone());
     recovery.confirm_fence();
     std::fs::remove_file(marker).unwrap();
@@ -2747,8 +2748,8 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
     assert!(unfenced.wait_result(&attempt, interrupted).is_none());
     for record in [
         exit_record(0, false, None),
-        exit_record(75, false, None),
-        exit_record(70, true, None),
+        exit_record(crate::runner::CONTROLLER_INTERRUPTED, false, None),
+        exit_record(crate::runner::CONTROLLER_FAILED, true, None),
     ] {
         let value: Value = serde_json::from_str(&record).unwrap();
         assert_eq!(
@@ -2756,6 +2757,16 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
             Some(value)
         );
     }
+    // Even a flushed sibling with no active marker still shares this ticket.
+    atomic_write(
+        &controller.file(&attempt, "cleanup-result"),
+        &serde_json::to_vec(&cleanup::Completed {
+            completion: directory::Completion::Flushed,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
     let stalled = controller.wait(&attempt, true);
     let bytes = tokio::time::timeout(
         Duration::from_secs(3),
@@ -2766,6 +2777,7 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
     .unwrap();
     let failure = serde_json::from_slice::<Value>(&bytes).unwrap();
     assert!(crate::runner::native_cleanup_failure(&failure, &attempt).is_some());
+    assert!(failure["NativeCleanup"].get("retired").is_none());
     assert_eq!(
         std::fs::read_to_string(controller.file(&attempt, "exit")).unwrap(),
         crate::runner::CONTROLLER_INTERRUPTED.to_string()
@@ -2775,6 +2787,9 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
         ticket.wait(Duration::from_secs(3)).await,
         super::super::cleanup::Outcome::Complete
     ));
+
+    let reconciled = controller.reconcile_wait_result(&attempt, failure).await;
+    assert_eq!(reconciled["NativeCleanup"]["retired"], true);
 
     let result = tokio::time::timeout(Duration::from_secs(3), body.next())
         .await
