@@ -5,7 +5,7 @@ use std::{
     collections::HashSet,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
+    os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Component, Path},
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -15,11 +15,14 @@ pub(crate) const MAX_ENTRIES: usize = 500_000;
 struct BoundedFile {
     file: File,
     position: u64,
+    limit: u64,
+    exceeded: bool,
 }
 
 impl Write for BoundedFile {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.position.saturating_add(bytes.len() as u64) > super::CACHE_BYTES {
+        if self.position.saturating_add(bytes.len() as u64) > self.limit {
+            self.exceeded = true;
             return Err(std::io::Error::other(
                 "Project archive exceeds cache limit.",
             ));
@@ -46,7 +49,76 @@ fn archive_error(error: impl std::fmt::Display) -> Error {
 }
 
 pub(super) fn pack(source: &Path, file: File) -> Result<u64> {
-    let mut archive = ZipWriter::new(BoundedFile { file, position: 0 });
+    pack_bounded(source, file, super::CACHE_BYTES)
+}
+
+fn pack_bounded(source: &Path, file: File, limit: u64) -> Result<u64> {
+    let mut output = BoundedFile {
+        file,
+        position: 0,
+        limit,
+        exceeded: false,
+    };
+    let mut stored_pack = false;
+    let result = write_archive(source, &mut output, Some(&mut stored_pack));
+
+    // Samples can miss a compressible region. If the ZIP hit the hard
+    // limit, give the original encoding one chance in the same temp file.
+    if stored_pack && output.exceeded {
+        output.file.set_len(0)?;
+        output.rewind()?;
+        return write_archive(source, &mut output, None);
+    }
+    result
+}
+
+const MIN_PACK_BYTES: u64 = 16 * 1024 * 1024;
+
+fn store_git_pack(path: &Path, input: &File, len: u64) -> std::io::Result<bool> {
+    if len < MIN_PACK_BYTES
+        || path.parent() != Some(Path::new(".git/objects/pack"))
+        || path.extension().is_none_or(|ext| ext != "pack")
+    {
+        return Ok(false);
+    }
+
+    // Probe one 64 KiB window per MiB, up to 64 windows. Git can disable compression,
+    // and even compressed packs with many small objects can shrink again.
+    // Allow a little metadata at the edges within the measured level-1
+    // overhead on incompressible data. Never extrapolate it to larger packs.
+    let samples = (len / (1024 * 1024)).min(64);
+    let mut sample = vec![0; 64 * 1024];
+    let mut savings = 0;
+    for index in 0..samples {
+        let offset = index * (len - sample.len() as u64) / (samples - 1);
+        input.read_exact_at(&mut sample, offset)?;
+        if index == 0 && !sample.starts_with(b"PACK") {
+            return Ok(false);
+        }
+
+        let mut probe =
+            flate2::write::DeflateEncoder::new(std::io::sink(), flate2::Compression::fast());
+        probe.write_all(&sample)?;
+        probe.try_finish()?;
+        let saved = (sample.len() as u64).saturating_sub(probe.total_out());
+        if saved > 0 && index != 0 && index != samples - 1 {
+            return Ok(false);
+        }
+        savings += saved;
+        if savings > (len / 2048).min(16 * 1024) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn write_archive(
+    source: &Path,
+    output: &mut BoundedFile,
+    mut stored_pack: Option<&mut bool>,
+) -> Result<u64> {
+    let limit = output.limit;
+    let mut archive = ZipWriter::new(output);
     let mut pending = vec![source.to_owned()];
     let mut logical = 0u64;
     let mut count = 0;
@@ -104,6 +176,18 @@ pub(super) fn pack(source: &Path, file: File) -> Result<u64> {
                         "Project archive exceeds logical size limit.",
                     ));
                 }
+                // Prefer the original encoding when already close to capacity.
+                let options = if let Some(stored) = stored_pack.as_deref_mut()
+                    && logical + metadata.len() <= limit - limit / 8
+                    && store_git_pack(relative, &input, metadata.len())?
+                {
+                    *stored = true;
+                    options
+                        .compression_method(zip::CompressionMethod::Stored)
+                        .compression_level(None)
+                } else {
+                    options
+                };
                 archive.start_file(name, options).map_err(archive_error)?;
                 logical = logical
                     .checked_add(std::io::copy(&mut input, &mut archive)?)
@@ -312,6 +396,100 @@ pub(super) fn extract_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pack_payload() -> Vec<u8> {
+        use rand::{RngCore, SeedableRng};
+
+        let mut bytes = vec![0; MIN_PACK_BYTES as usize];
+        rand::rngs::StdRng::seed_from_u64(42).fill_bytes(&mut bytes);
+        bytes[..4].copy_from_slice(b"PACK");
+        bytes
+    }
+
+    #[test]
+    fn only_large_incompressible_git_packs_use_stored_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let name = ".git/objects/pack/pack-a.pack";
+        let path = source.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = pack_payload();
+        std::fs::write(&path, &bytes).unwrap();
+        let input = File::open(&path).unwrap();
+        assert!(!store_git_pack(Path::new("asset.pack"), &input, MIN_PACK_BYTES).unwrap());
+        assert!(!store_git_pack(Path::new(name), &input, MIN_PACK_BYTES - 1).unwrap());
+
+        let output = tempfile::tempfile().unwrap();
+        let logical = pack(&source, output.try_clone().unwrap()).unwrap();
+        assert_eq!(logical, MIN_PACK_BYTES);
+        let mut zip = ZipArchive::new(output.try_clone().unwrap()).unwrap();
+        assert_eq!(
+            zip.by_name(name).unwrap().compression(),
+            zip::CompressionMethod::Stored
+        );
+        let target = root.path().join("target");
+        assert_eq!(extract(output, &target, logical).unwrap(), logical);
+        assert_eq!(std::fs::read(target.join(name)).unwrap(), bytes);
+
+        bytes[..4].fill(0);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(!store_git_pack(Path::new(name), &input, MIN_PACK_BYTES).unwrap());
+
+        // Random ends alone must not qualify a mixed pack.
+        bytes[..4].copy_from_slice(b"PACK");
+        bytes[4 << 20..12 << 20].fill(0);
+        std::fs::write(path, bytes).unwrap();
+        let output = tempfile::tempfile().unwrap();
+        pack(&source, output.try_clone().unwrap()).unwrap();
+        let mut zip = ZipArchive::new(output).unwrap();
+        assert_eq!(
+            zip.by_name(name).unwrap().compression(),
+            zip::CompressionMethod::Deflated
+        );
+    }
+
+    #[test]
+    fn missed_compression_retries_with_deflate_inside_the_same_cache_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let name = ".git/objects/pack/pack-a.pack";
+        let path = source.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = pack_payload();
+        // This compressible island falls between the first two samples.
+        bytes[256 * 1024..768 * 1024].fill(0);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(
+            store_git_pack(Path::new(name), &File::open(&path).unwrap(), MIN_PACK_BYTES).unwrap()
+        );
+        let tail = &bytes[1 << 20..4 << 20];
+        std::fs::write(path.with_file_name("z"), tail).unwrap();
+
+        let logical = MIN_PACK_BYTES + tail.len() as u64;
+        let limit = logical - 128 * 1024;
+        let output = tempfile::tempfile().unwrap();
+        assert_eq!(
+            pack_bounded(&source, output.try_clone().unwrap(), limit).unwrap(),
+            logical
+        );
+        assert!(output.metadata().unwrap().len() < limit);
+        let mut zip = ZipArchive::new(output.try_clone().unwrap()).unwrap();
+        assert_eq!(
+            zip.by_name(name).unwrap().compression(),
+            zip::CompressionMethod::Deflated
+        );
+        let target = root.path().join("target");
+        assert_eq!(extract(output, &target, logical).unwrap(), logical);
+        assert_eq!(std::fs::read(target.join(name)).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(target.join(".git/objects/pack/z")).unwrap(),
+            tail
+        );
+
+        let output = tempfile::tempfile().unwrap();
+        assert!(pack_bounded(&source, output.try_clone().unwrap(), MIN_PACK_BYTES).is_err());
+        assert!(output.metadata().unwrap().len() <= MIN_PACK_BYTES);
+    }
 
     #[test]
     fn extraction_admission_stops_before_the_next_payload_write() {
