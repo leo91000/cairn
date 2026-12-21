@@ -1764,14 +1764,19 @@ impl Snapshot {
             let run = request.run_id();
             let retained = sample.retained_bytes.get(run).copied().unwrap_or_default();
             let proof = pressure.reclaimable.get(run);
-            let refresh = ready.is_none() && proof.is_some_and(|proof| proof.bytes > 0);
-            let missing = proof.is_none()
+            // Even without active grants or a verified XFS basis, preparation
+            // can be the only reason the measured workspace does not fit.
+            let refresh = ready.is_none()
+                && proof.is_some_and(|proof| proof.bytes > 0)
+                && (needed > 0
+                    || staging
+                        .as_ref()
+                        .is_some_and(|stage| shortfall(stage.charge(model)) > 0));
+            let missing = resume_needed > 0
+                && proof.is_none()
                 && (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
                 && (retained >= resume_needed || blocked_xfs_start && retained > 0);
-            if resume_needed > 0
-                && matches!(model, DiskModel::Reflink { .. })
-                && (refresh || missing)
-            {
+            if matches!(model, DiskModel::Reflink { .. }) && (refresh || missing) {
                 let waiting =
                     super::disk_capacity::wait_for_measurement(db, id, run, true, &[run], 1)?;
                 if missing && waiting {
@@ -3435,6 +3440,34 @@ mod tests {
                 let mut seed = super::super::workspace::empty_preparation_bound();
                 seed.staging_bytes = 3 * gib;
                 seed.required_staging_bytes = 3 * gib;
+
+                // Without active grants XFS supplies no backing basis. The
+                // resume fits at 64 + 30 GiB until the 3 GiB seed is added.
+                db.0.execute_batch("SAVEPOINT preparation_only")?;
+                let mut finished = db.attempt(&live)?.unwrap();
+                finished.released = true;
+                db.save_attempt(&finished)?;
+                let mut idle = sample.clone();
+                let mut small = record.clone();
+                small["limits"]["diskMiB"] = (96 * 1024).into();
+                idle["stamp"]["bootMs"] = 11.into();
+                idle["ownedBytes"] = json!({});
+                idle["preparedWorkAttempts"] = json!([]);
+                idle["exclusivePoolUsage"] = Value::Null;
+                idle["reclaimable"] = json!({
+                    (&waiting): { "bytes": 2 * gib, "attemptId": retained },
+                });
+                report(db, &mut small, &idle)?;
+                db.put_node_fixture(&small)?;
+                let (ready, pressure) = check_in(
+                    db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed),
+                )?;
+                assert!(ready.is_err());
+                assert_eq!(pressure, Some(Pressure::Measuring(node.clone().into())));
+                let reply = super::super::disk_capacity::growth_reply_without_grants(db, &node)?;
+                let runs = reply["reclaimableMeasurementRuns"].as_array().unwrap();
+                assert!(runs.contains(&json!(waiting)) && runs.contains(&json!(victim)), "{runs:?}");
+                db.0.execute_batch("ROLLBACK TO preparation_only; RELEASE preparation_only")?;
 
                 // Start with ordinary scan credit and a missing victim proof.
                 // Neither the focused victim scan nor an account pause should
