@@ -3036,7 +3036,9 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
             runtime.block_on(async move {
                 for (run, attempt) in pending {
                     let progress = Arc::new(Mutex::new(cleanup::RecoveryProgress::default()));
+                    let recovery = recovery_tickets.worker(&attempt);
                     let work = cleanup::RecoveryWork {
+                        recovery: recovery.clone(),
                         state: recovery_state.clone(),
                         run: run.clone(),
                         attempt: attempt.clone(),
@@ -3045,7 +3047,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
                     };
                     match recovery_cleanup.start(&recovery_state, &run, &attempt, work) {
                         Ok(ticket) => {
-                            recovery_tickets.register(&attempt, ticket.clone());
+                            recovery.register(ticket.clone());
                             if let Err(error) = cleanup::observe_recovery(recovery_state.clone(), attempt, progress, ticket) {
                                 tracing::error!(%error, %run, "Native recovery observer could not start");
                             }

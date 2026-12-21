@@ -125,7 +125,7 @@ impl super::super::cleanup::Work for CloseWork {
     }
 }
 
-async fn record_pending(state: &Path, id: &str, message: &str) -> Result<()> {
+fn pending_result(id: &str, message: &str, reason: Option<crate::runner::TerminalReason>) -> Value {
     let diagnostic: String = message
         .chars()
         .filter(|c| !c.is_control())
@@ -134,11 +134,15 @@ async fn record_pending(state: &Path, id: &str, message: &str) -> Result<()> {
     let mut result = json!({
         "NativeCleanup": { "attemptId": id, "workloadFenced": true, "message": diagnostic },
     });
-    if let Some(reason @ crate::runner::TerminalReason::UnstoppedProcess(_)) =
-        Controller::read_terminal_reason(&state.join(format!("{id}.terminal"))).await
-    {
+    if let Some(reason @ crate::runner::TerminalReason::UnstoppedProcess(_)) = reason {
         result["TerminalReason"] = json!(reason);
     }
+    result
+}
+
+async fn record_pending(state: &Path, id: &str, message: &str) -> Result<()> {
+    let reason = Controller::read_terminal_reason(&state.join(format!("{id}.terminal"))).await;
+    let result = pending_result(id, message, reason);
     let path = state.join(format!("{id}.exit"));
     let bytes = serde_json::to_vec(&result).unwrap();
     tokio::time::timeout(Duration::from_secs(2), atomic_write(&path, &bytes))
@@ -270,14 +274,30 @@ impl Controller {
 
 // A restarted controller has no in-memory Attempt. Index its startup inventory
 // before serving waits, including the interval before the worker gets a ticket.
-type RecoveryTicket = Arc<std::sync::OnceLock<super::super::cleanup::Ticket>>;
+#[derive(Default)]
+pub(super) struct RecoveryTicket {
+    registered: std::sync::OnceLock<(super::super::cleanup::Ticket, tokio::time::Instant)>,
+    fenced: std::sync::atomic::AtomicBool,
+}
+
+impl RecoveryTicket {
+    pub fn register(&self, ticket: super::super::cleanup::Ticket) {
+        self.registered
+            .get_or_init(|| (ticket, tokio::time::Instant::now()));
+    }
+
+    pub fn confirm_fence(&self) {
+        self.fenced
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
 
 #[derive(Clone, Default)]
-pub(super) struct RecoveryTickets(Arc<HashMap<String, RecoveryTicket>>);
+pub(super) struct RecoveryTickets(Arc<HashMap<String, Arc<RecoveryTicket>>>);
 
 impl RecoveryTickets {
     pub fn new(pending: &HashMap<String, String>, interrupted: Vec<(String, String)>) -> Self {
-        let mut tickets: HashMap<String, RecoveryTicket> = pending
+        let mut tickets: HashMap<String, Arc<RecoveryTicket>> = pending
             .values()
             .map(|attempt| (attempt.clone(), Arc::default()))
             .collect();
@@ -290,21 +310,37 @@ impl RecoveryTickets {
         Self(Arc::new(tickets))
     }
 
-    pub fn register(&self, attempt: &str, ticket: super::super::cleanup::Ticket) {
-        self.0[attempt].get_or_init(|| ticket);
+    pub fn worker(&self, attempt: &str) -> Arc<RecoveryTicket> {
+        self.0[attempt].clone()
     }
 
-    pub fn pending(&self, attempt: &str) -> bool {
-        self.0.get(attempt).is_some_and(|ticket| {
-            !matches!(
-                ticket.get().map(|ticket| ticket.current()),
-                Some(super::super::cleanup::Outcome::Complete)
-            )
-        })
+    pub fn wait_result(&self, id: &str, result: Value) -> Option<Value> {
+        let Some(recovery) = self.0.get(id) else {
+            return Some(result);
+        };
+        if crate::runner::native_cleanup_failure(&result, id).is_some() {
+            return Some(result);
+        }
+        let (ticket, started) = recovery.registered.get()?;
+        let super::super::cleanup::Outcome::Pending(message) = ticket.current() else {
+            return Some(result);
+        };
+
+        // Retirement can stall after the ordinary exit is committed, even
+        // while clearing quarantine. Preserve that exit on disk and report a
+        // bounded failure without taking the worker's completion lock.
+        if started.elapsed() < super::super::cleanup::WAIT
+            || !recovery.fenced.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        let reason = serde_json::from_value(result["TerminalReason"].clone()).ok();
+        Some(pending_result(id, &message, reason))
     }
 }
 
 pub(super) struct RecoveryWork {
+    pub recovery: Arc<RecoveryTicket>,
     pub state: PathBuf,
     pub run: String,
     pub attempt: String,
@@ -420,6 +456,7 @@ impl super::super::cleanup::Work for RecoveryWork {
         }
         // The independent observer publishes a failure only once this recovery
         // exceeds its observation budget and the workload fence is confirmed.
+        self.recovery.confirm_fence();
         self.progress.lock().await.attempts = self.fenced.clone();
         directory::recover_completed(&self.state, &self.run, &self.attempt).await?;
         super::super::suspension::recover(&self.state, &self.attempt).await?;
@@ -518,6 +555,7 @@ mod tests {
         std::fs::write(&marker, b"run").unwrap();
         let progress = Arc::new(Mutex::new(RecoveryProgress::default()));
         let mut work = RecoveryWork {
+            recovery: Arc::default(),
             state: root.path().into(),
             run: crate::config::id(),
             attempt: attempt.clone(),
@@ -540,6 +578,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let attempt = crate::config::id();
         let mut work = RecoveryWork {
+            recovery: Arc::default(),
             state: root.path().into(),
             run: crate::config::id(),
             attempt: attempt.clone(),

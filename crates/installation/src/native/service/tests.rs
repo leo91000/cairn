@@ -2724,7 +2724,8 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
         .cleanup
         .start(&controller.state, &run, &attempt, Retire(blocked))
         .unwrap();
-    controller.recovery.register(&attempt, ticket.clone());
+    let recovery = controller.recovery.worker(&attempt);
+    recovery.register(ticket.clone());
     std::fs::remove_file(marker).unwrap();
     let heartbeat = tokio::time::timeout(Duration::from_secs(3), body.next())
         .await
@@ -2732,6 +2733,34 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
         .unwrap()
         .unwrap();
     assert!(heartbeat.iter().all(u8::is_ascii_whitespace));
+
+    // The ticket still owns quarantine. A delayed cleanup can only report
+    // failure after the observation budget and proof of a workload fence.
+    tokio::time::pause();
+    tokio::time::advance(super::super::cleanup::WAIT).await;
+    tokio::time::resume();
+    let interrupted = json!({ "StatusCode": crate::runner::CONTROLLER_INTERRUPTED });
+    assert!(
+        controller
+            .recovery
+            .wait_result(&attempt, interrupted.clone())
+            .is_none()
+    );
+    recovery.confirm_fence();
+    let stalled = controller.wait(&attempt, true);
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(3),
+        axum::body::to_bytes(stalled.into_body(), 4096),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let failure = serde_json::from_slice::<Value>(&bytes).unwrap();
+    assert!(crate::runner::native_cleanup_failure(&failure, &attempt).is_some());
+    assert_eq!(
+        std::fs::read_to_string(controller.file(&attempt, "exit")).unwrap(),
+        crate::runner::CONTROLLER_INTERRUPTED.to_string()
+    );
     release.send(()).unwrap();
     assert!(matches!(
         ticket.wait(Duration::from_secs(3)).await,
@@ -2761,8 +2790,10 @@ async fn native_wait_returns_fenced_cleanup_during_shared_recovery() {
         &HashMap::from([(run.clone(), owner.clone())]),
         vec![(attempt.clone(), run)],
     );
-    assert!(controller.recovery.pending(&owner));
-    assert!(controller.recovery.pending(&attempt));
+    assert!(Arc::ptr_eq(
+        &controller.recovery.worker(&owner),
+        &controller.recovery.worker(&attempt)
+    ));
     controller
         .record_cleanup_pending(&attempt, "disk busy")
         .await

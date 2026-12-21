@@ -1382,13 +1382,10 @@ impl Controller {
                         .parse::<i32>()
                         .map(|code| json!({ "StatusCode": code }))
                         .or_else(|_| serde_json::from_str::<Value>(&code));
-                    // A fenced cleanup failure is itself the bounded response
-                    // while the physical worker still owns the directory.
-                    let recovering = controller.recovery.pending(&id)
-                        && result.as_ref().is_ok_and(|value| {
-                            crate::runner::native_cleanup_failure(value, &id).is_none()
-                        });
-                    if !recovering {
+                    if let Some(result) = result
+                        .map(|value| controller.recovery.wait_result(&id, value))
+                        .transpose()
+                    {
                         let result = match result {
                             Ok(value) if observe_retirement => Ok(Bytes::from(
                                 controller
