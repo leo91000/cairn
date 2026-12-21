@@ -28,7 +28,7 @@ function position(event: ToggleEvent) {
   window.addEventListener('resize', dismiss, { once: true })
   const rect = button.value.getBoundingClientRect()
   preview.value.style.top = `${rect.bottom + 10}px`
-  preview.value.style.left = `${rect.left + rect.width / 2}px`
+  preview.value.style.setProperty('--title-center', `${rect.left + rect.width / 2}px`)
   analytics.track('conversation_title_opened')
 }
 
@@ -43,7 +43,7 @@ function leave(event: FocusEvent) {
 }
 
 onBeforeUnmount(() => window.removeEventListener('resize', dismiss))
-defineExpose({ button })
+defineExpose({ button, dismiss })
 </script>
 
 <template>
@@ -113,7 +113,10 @@ h1 { width: fit-content; max-width: min(100%, 36rem); margin: 0; }
   position: fixed;
   inset: auto;
   margin: 0;
-  width: min(410px, 100vw - 28px);
+  --preview-width: min(410px, 100vw - 28px);
+  --gutter: calc(var(--preview-width) / 2 + 14px);
+  width: var(--preview-width);
+  left: clamp(var(--gutter), var(--title-center), 100vw - var(--gutter));
   max-height: calc(100dvh - 106px - env(safe-area-inset-top));
   transform: translateX(-50%);
   overscroll-behavior: contain;

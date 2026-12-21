@@ -170,7 +170,11 @@ test('starting a conversation from the command palette focuses its composer', as
   await startConversation()
   await page.keyboard.insertText('First draft')
   await expect(composer).toHaveValue('First draft')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+  await expect(page.getByTestId('conversation-panel')).toBeVisible()
   await startConversation()
+  await expect(page.getByTestId('conversation-panel')).toHaveCount(0)
   await expect(composer).toHaveValue('')
 
   await page.goto(workspacePath(`/chats/${chat.slug}`))
@@ -290,7 +294,7 @@ test('compact mobile toolbar keeps details and workspace controls accessible', a
   const panel = page.getByTestId('conversation-panel')
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
   await message.fill('Keep my draft while browsing details')
-  for (const viewport of [{ width: 390, height: 844 }, { width: 320, height: 600 }, { width: 600, height: 390 }, { width: 1440, height: 900 }]) {
+  for (const viewport of [{ width: 390, height: 844 }, { width: 320, height: 600 }, { width: 600, height: 390 }, { width: 641, height: 800 }, { width: 1440, height: 900 }]) {
     await page.setViewportSize(viewport)
     const header = page.locator('.chat-header')
     await expect(header.getByRole('button', { name: 'Chat details' })).toHaveCount(0)
@@ -305,6 +309,8 @@ test('compact mobile toolbar keeps details and workspace controls accessible', a
     await title.click()
     const preview = page.getByRole('dialog', { name: 'Conversation title' })
     await expect(preview).toContainText((await title.getAttribute('aria-label'))!)
+    await expect(preview).toBeInViewport({ ratio: 0.99 })
+    await expect(preview.getByRole('button', { name: 'Close title' })).toBeInViewport({ ratio: 1 })
     await page.keyboard.press('Escape')
     await expect(preview).toBeHidden()
     await trigger.click()
@@ -345,6 +351,59 @@ test('compact mobile toolbar keeps details and workspace controls accessible', a
   await expect(action('Open activity fullscreen')).toHaveCount(0)
   await closeChatDetails(page)
   await workspace.restart()
+})
+
+test('a delegated title and the conversation panel both lead to the requester', async ({ page, workspace }) => {
+  const parent = await workspace.api('/api/chats', 'POST', {})
+  const child = await workspace.api('/api/chats', 'POST', {})
+  const title = 'Check signups on iOS and Android after the newsletter went out on Thursday morning'
+  const projectName = 'Nova Analytics · Mobile acquisition and retention'
+  const requester = { chatId: parent.id, title: 'Weekly acquisition report' }
+  const chat = {
+    ...workspace.service.chats.detail(child.id),
+    title,
+    projectName,
+    requester,
+  }
+  const batch = {
+    events: [],
+    state: {
+      chat,
+      execution: null,
+      artifacts: [],
+      listPending: true,
+    },
+    reset: true,
+    more: false,
+  }
+  await useRelayForHttpMocks(page)
+  await page.route(`**/api/chats/${child.id}/stream?**`, route => route.fulfill({
+    contentType: 'text/event-stream',
+    body: `id: 0\nevent: batch\ndata: ${JSON.stringify(batch)}\n\n`,
+  }))
+  for (const width of [320, 1440]) {
+    await page.setViewportSize({ width, height: 800 })
+    await page.goto(workspacePath(`/chats/${child.id}`))
+    await authenticateWorkspace(page)
+    const heading = page.locator('.chat-header h1 button')
+    await expect(heading).toHaveAccessibleName(title)
+    await heading.click()
+    const preview = page.getByRole('dialog', { name: 'Conversation title' })
+    await expect(preview).toContainText(title)
+    await expect(preview).toContainText(projectName)
+    if (width === 320) {
+      await preview.getByRole('link', { name: /Weekly acquisition report/ }).click()
+    }
+    else {
+      await page.keyboard.press('Escape')
+      await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+      const panel = page.getByTestId('conversation-panel')
+      await expect(panel).toContainText(title)
+      await panel.getByRole('link', { name: /Weekly acquisition report/ }).click()
+    }
+
+    await expect(page).toHaveURL(workspacePath(`/chats/${parent.id}`))
+  }
 })
 
 test('phone headers carry the installation, its route and the conversation connection', async ({ page, workspace }) => {

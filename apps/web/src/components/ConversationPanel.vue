@@ -27,6 +27,7 @@ import {
   Settings2,
   X,
 } from '../icons'
+import { focusAndReveal } from '../navigation-focus'
 import { projectEditorUrl } from '../project-editor'
 import { iconButton } from '../ui'
 import { chatPath } from '../workspace-links'
@@ -81,7 +82,7 @@ const sideButton = ref<InstanceType<typeof SideQuestionButton>>()
 
 function focusSideQuestions() {
   const target = sideButton.value?.button ?? closeButton.value
-  target?.focus({ preventScroll: true })
+  focusAndReveal(target)
 }
 
 defineExpose({ focusSideQuestions })

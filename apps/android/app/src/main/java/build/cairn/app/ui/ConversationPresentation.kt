@@ -84,6 +84,7 @@ internal data class ConversationState(
     val status: String,
     val working: Boolean,
     val failed: Boolean = false,
+    val isPlace: Boolean = false,
 )
 
 internal fun conversationState(
@@ -98,7 +99,7 @@ internal fun conversationState(
     now: Long = System.currentTimeMillis(),
 ): ConversationState {
     val place = project?.takeIf { it.isNotBlank() } ?: agentName
-    if (chat == null) return ConversationState(if (newChat) place else "", false)
+    if (chat == null) return ConversationState(if (newChat) place else "", false, isPlace = true)
 
     val execution = chat.execution?.status.orEmpty()
     val quota = chatQuota(chat.execution, emptyList())
@@ -111,8 +112,7 @@ internal fun conversationState(
             chat.exclusiveSuspended -> "Suspendue (exclusivité)"
             quota != null && quota.refusalTitle == null && !quota.requiresFollowUp ->
                 "En attente de quota"
-            // A turn waiting to start is the conversation's own business: its indicator explains a
-            // lasting wait.
+            execution == "queued" -> statusLabel("queued")
             scheduledWakeup(chat) != null -> waitStatus(chat.wakeup!!, now)
             // The turn that scheduled a ready wait shows no progress: it blocks the resume.
             execution == "running" && chat.waitResume?.state == "blocked" -> "Attente bloquée"
@@ -121,7 +121,7 @@ internal fun conversationState(
             // The agent waits rather than works: say so.
             working && tasks == 1 -> "Tâche en arrière-plan"
             working && tasks > 1 -> "$tasks tâches en arrière-plan"
-            else -> place
+            else -> return ConversationState(place, working, isPlace = true)
         }
     return ConversationState(status, working)
 }
@@ -357,7 +357,7 @@ internal fun ConversationHeader(
     Row(
         Modifier.fillMaxWidth()
             .testTag("conversation-header")
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 10.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {

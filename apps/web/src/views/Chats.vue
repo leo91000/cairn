@@ -432,10 +432,14 @@ function closePanel() {
   panelTrigger?.focus({ preventScroll: true })
 }
 
-watch([chatId, () => !!activity.value?.fullscreen], () => {
+function resetConversationTools() {
+  titleControl.value?.dismiss()
+  history.value = false
   panelOpen.value = false
   panelTrigger = null
-})
+}
+
+watch(() => !!activity.value?.fullscreen, resetConversationTools)
 
 const chatBody = ref<HTMLElement>()
 
@@ -1042,7 +1046,7 @@ async function focusNewComposer(withContext = false) {
       loadConversation(undefined, undefined)
   }
 
-  history.value = false
+  resetConversationTools()
   connectionOpen.value = false
   assistantPicker.value?.close()
   await nextTick()
@@ -1070,7 +1074,7 @@ function newConversation(text = '', { focus = true } = {}) {
   // The composer resets belong to the destination, not the previous draft.
   draftKey = ''
   outgoing.value = null
-  history.value = false
+  resetConversationTools()
   draft.value = ''
   clearAttachments()
   provider.value = ''
@@ -1753,7 +1757,7 @@ function loadConversation(id: string | undefined, previousId: string | undefined
     replaceComposition()
 
   openedSubagent.value = null
-  history.value = false
+  resetConversationTools()
   showLive.value = false
   sharing.value = false
   forking.value = false

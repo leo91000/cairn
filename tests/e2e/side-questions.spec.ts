@@ -382,6 +382,7 @@ test('links reused native item IDs to the selected reply', async ({ page, worksp
 })
 
 test('retained questions without a reply stay accessible after reopening', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1280, height: 520 })
   const chat = await workspace.api('/api/chats', 'POST', {})
   const messageId = randomUUID()
   const text = 'Review. fixture:chat-hang'
@@ -405,6 +406,7 @@ test('retained questions without a reply stay accessible after reopening', async
   await page.keyboard.press('Escape')
   await expect(panel).toBeHidden()
   await expect(trigger).toBeFocused()
+  await expect(trigger).toBeInViewport({ ratio: 0.99 })
   await page.reload()
   await (await openOverview(page)).click()
   await expect(panel.getByText('General question', { exact: true })).toBeVisible()

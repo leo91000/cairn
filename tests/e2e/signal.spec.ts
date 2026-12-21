@@ -7,11 +7,12 @@ import { join } from 'node:path'
 import { renderedOutlineContrast } from '../fixtures/text-contrast'
 import {
   signIn as authenticateWorkspace,
+  closeChatDetails,
   expect,
-  expectPanelStatus,
   expectSingleScroll,
   expectUncovered,
   isolatedWorkspaceTest,
+  openChatDetails,
   test,
   useRelayForHttpMocks,
   workspacePath,
@@ -1721,9 +1722,10 @@ test('exclusive suspension stays live and suppresses working indicators until re
     await live.locator(`[data-fil-key="chat:${chat.id}"]`).click()
     await expect(page.getByRole('region', { name: 'Activity output' }).getByText('Suspended for exclusive work.')).toBeVisible()
     await expect(page.locator('.agent-working')).toHaveCount(0)
-    // The header names the suspension and stops the avatar's ring.
-    await expectPanelStatus(page, 'Suspended for exclusive work')
-    await expect(page.locator('.chat-header .avatar-orbit').filter({ visible: true })).toHaveCount(0)
+    const { details } = await openChatDetails(page)
+    await expect(details.getByText('Suspended for exclusive work', { exact: true })).toBeVisible()
+    await expect(details.locator('.avatar-orbit')).toHaveCount(0)
+    await closeChatDetails(page)
     workspace.service.store.updateRun(chat.id, { suspendedByExclusive: null })
     expect(workspace.service.store.run(chat.id)?.suspendedByExclusive ?? null).toBeNull()
     // This fixture writes from a separate process. The stream's fallback refresh is 15 seconds.
@@ -1829,7 +1831,9 @@ test('the Fil, sidebar and shortcuts lead through the workspace', async ({ page,
   const working = page.locator('.agent-working')
   await expect(working).toBeVisible({ timeout: 20000 })
   await expect(working).toHaveAttribute('aria-live', 'polite')
-  await expect(page.locator('.chat-page .avatar-orbit').filter({ visible: true })).toHaveCount(1)
+  const overview = await openChatDetails(page)
+  await expect(overview.details.locator('.avatar-orbit')).toHaveCount(1)
+  await closeChatDetails(page)
   await expectSingleScroll(page)
   await capture(page, testInfo, 'signal-conversation-desktop')
 

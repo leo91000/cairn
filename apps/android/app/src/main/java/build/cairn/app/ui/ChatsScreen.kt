@@ -1204,10 +1204,8 @@ internal fun ChatPage(
                         headerProject,
                         newChat = id == null,
                     )
-                val notableStatus =
-                    conversation.status.takeUnless {
-                        it == (headerProject?.takeIf { it.isNotBlank() } ?: agentName)
-                    }
+                val notableStatus = conversation.status.takeUnless { conversation.isPlace }
+
                 fun openParent(parent: String) {
                     panelOpen = false
                     persistDraft()
