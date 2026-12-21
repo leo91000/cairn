@@ -44,7 +44,18 @@ class ConversationArrivalTest {
     private val chatId = "b7c1e2d4-5a6f-4b8c-9d0e-1f2a3b4c5d6e"
 
     @Test
-    fun `a message joining the open conversation rises while the opening rows stay still`() {
+    fun `a message joining the open conversation rises while the opening rows stay still`() =
+        checkArrival(false)
+
+    @Test
+    fun `a saved preview reveals its missing reply before live arrivals resume`() =
+        checkArrival(true)
+
+    @Test
+    fun `a saved preview can catch up while navigation is still entering the chat`() =
+        checkArrival(true, entering = true)
+
+    private fun checkArrival(fromCache: Boolean, entering: Boolean = false) {
         val app = ApplicationProvider.getApplicationContext<Application>()
         androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
             app,
@@ -66,7 +77,7 @@ class ConversationArrivalTest {
                         chatId = chatId,
                     )
                 fun frame(cursor: Int, events: List<ChatEvent>) =
-                    "event: batch\nid: $cursor\ndata: ${wireJson.encodeToString(timelineBatch(events, state, false, false))}\n\n"
+                    "event: batch\nid: $cursor\ndata: ${wireJson.encodeToString(timelineBatch(events, state, false, false, "v2:run:1"))}\n\n"
                 server.dispatcher =
                     object : Dispatcher() {
                         override fun dispatch(request: RecordedRequest): MockResponse {
@@ -81,7 +92,7 @@ class ConversationArrivalTest {
                                     "/api/installations/fixture/api/chats/$chatId/stream"
                             ) {
                                 streams.add(request.path!!)
-                                return when (streams.size) {
+                                return when (streams.size + if (fromCache) 1 else 0) {
                                     // The opening history, after which the stream ends.
                                     1 ->
                                         MockResponse()
@@ -125,15 +136,30 @@ class ConversationArrivalTest {
                 val vm = CairnViewModel(app, MemoryVault(), beaconOrigin = "")
                 val now = AtomicLong(0)
                 lateinit var owner: Owner
-                var opened by mutableStateOf(true)
+                var opened by mutableStateOf(false)
                 compose.setContent {
                     val workspace by vm.state.collectAsStateWithLifecycle()
                     LaunchedEffect(Unit) {
                         vm.state.first { it.ready }
                         vm.connect(server.url("/").toString())
+                        if (fromCache) {
+                            val api = vm.api
+                            vm.historyCache.save(
+                                vm.historyCache.key(
+                                    api.cacheScope,
+                                    api.csrf,
+                                    savedChatPath(chatId),
+                                ),
+                                timelineCache(20, "v2:run:1", state, (1..20).map(::message)),
+                            )
+                        }
+                        opened = true
                     }
                     val testOwner = remember {
-                        Owner().also { it.registry.currentState = Lifecycle.State.RESUMED }
+                        Owner().also {
+                            it.registry.currentState =
+                                if (entering) Lifecycle.State.STARTED else Lifecycle.State.RESUMED
+                        }
                     }
                     owner = testOwner
                     if (workspace.session.authenticated && opened) {
@@ -169,7 +195,24 @@ class ConversationArrivalTest {
                         shown("Message 021")
                     }
                     repeat(3) { compose.mainClock.advanceTimeByFrame() }
+                    val confirmationGap = gap("Message 020", "Message 021")
+                    val rise = if (fromCache) 6.dp else 0.dp
+                    assertEquals((openingGap + rise).value, confirmationGap.value, 0.5f)
+                    if (entering) {
+                        compose.runOnUiThread {
+                            owner.registry.currentState = Lifecycle.State.RESUMED
+                        }
+                        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+                        assertEquals(
+                            confirmationGap.value,
+                            gap("Message 020", "Message 021").value,
+                            0.5f,
+                        )
+                    }
+                    now.addAndGet(290)
+                    repeat(3) { compose.mainClock.advanceTimeByFrame() }
                     assertEquals(openingGap.value, gap("Message 020", "Message 021").value, 0.5f)
+                    now.addAndGet(OPENING_GRACE_MS)
                     compose.waitUntil(20000) {
                         compose.mainClock.advanceTimeByFrame()
                         shown("Message 022")
@@ -186,7 +229,7 @@ class ConversationArrivalTest {
                         arriving - rested > 8.dp,
                     )
                     assertEquals(openingGap.value, gap("Message 019", "Message 020").value, 0.5f)
-                    assertEquals(2, streams.size)
+                    assertEquals(if (fromCache) 1 else 2, streams.size)
                 } finally {
                     compose.mainClock.autoAdvance = true
                     compose.runOnIdle {

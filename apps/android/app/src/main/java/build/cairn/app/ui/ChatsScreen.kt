@@ -289,11 +289,11 @@ internal fun ChatPage(
     val launching = id == null && outgoing != null
     val rise = remember(id) { Animatable(0f) }
     // A later message flies from the composer to its place in the conversation.
-    val shown =
-        LocalLifecycleOwner.current.lifecycle
-            .currentStateAsState()
-            .value
-            .isAtLeast(Lifecycle.State.RESUMED)
+    // Navigation already displays the saved page and collects its stream at STARTED.
+    // Keep the preview baseline when the enter transition finishes at RESUMED.
+    val chatLifecycle = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value
+    val visible = chatLifecycle.isAtLeast(Lifecycle.State.STARTED)
+    val shown = chatLifecycle.isAtLeast(Lifecycle.State.RESUMED)
     val isLive =
         rememberLiveMoments(id, shown, live.synced && !live.catchingUp, live.replayRevision)
     val arrivalClock = LocalArrivalClock.current
@@ -1869,7 +1869,7 @@ internal fun ChatPage(
                                 // brought back to the foreground opens again.
                                 val clock = LocalArrivalClock.current
                                 val arrivals =
-                                    remember(id, shown) {
+                                    remember(id, visible) {
                                         // The notice and the quota card can leave and return.
                                         RowArrivals(clock) {
                                             it == "exclusive-suspended" ||
@@ -1919,11 +1919,25 @@ internal fun ChatPage(
 
                                 // Recorded before the list composes its rows for this frame.
                                 SideEffect {
+                                    if (!arrivals.confirmed && live.synced && !live.catchingUp) {
+                                        arrivals.confirm(
+                                            visible && follow && positionReady && !handedOff,
+                                            timeline
+                                                .asReversed()
+                                                .asSequence()
+                                                .filter { it.message }
+                                                .map(::messageKey),
+                                        )
+                                    }
                                     arrivals.update(
                                         rowKeys,
                                         still = id == null || !isLive(),
                                         notice = "exclusive-suspended",
                                         rails = rails,
+                                        sending =
+                                            if (arrivals.confirmed) emptyList()
+                                            else
+                                                delivery.sending.map { "message:${it.message.id}" },
                                     )
                                 }
                                 ConversationHistory(

@@ -2152,6 +2152,7 @@ function key(event: KeyboardEvent) {
             :key="streamPath"
             :cache-key="streamPath"
             :position="live.position"
+            :synced="live.synced.value"
             :deliverables="deliverables"
             :outcome="detail?.execution?.status === 'succeeded' ? detail.execution.outcome : null"
             :sending="delivery.sending"

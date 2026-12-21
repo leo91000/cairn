@@ -752,8 +752,70 @@ test('a cached conversation restores the reading offset while its stream is stil
   await expectFollowing(page)
 })
 
+function savedHistory(page: Page, id: string) {
+  return page.evaluate(chatId => new Promise<{ cursor: number, top?: number, follow?: boolean } | null>((resolve) => {
+    const open = indexedDB.open('cairn-history-v5')
+    open.onsuccess = () => {
+      const db = open.result
+      const tx = db.transaction('entries')
+      const request = tx.objectStore('entries').getAll()
+      request.onsuccess = () => {
+        const value = request.result.map(entry => JSON.parse(entry.text)).find(entry => entry.state?.execution?.chatId === chatId)
+        resolve(value ? { cursor: value.cursor, top: value.position?.top, follow: value.position?.follow } : null)
+      }
+
+      tx.oncomplete = () => db.close()
+    }
+  }), id)
+}
+
+// Capture even the shortest cascade before the browser can finish it.
+async function trackResumeAnimations(page: Page) {
+  await page.addInitScript(() => {
+    const animate = Element.prototype.animate
+    Element.prototype.animate = function (this: Element, ...args: Parameters<Element['animate']>) {
+      const animation = animate.apply(this, args)
+      if (animation.id === 'resume-message')
+        this.setAttribute('data-resumed', String(animation.effect!.getTiming().delay))
+      return animation
+    }
+  })
+}
+
+test('a saved conversation reveals only appended messages and respects reduced motion', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await trackResumeAnimations(page)
+  const { chat } = await timelineChat(workspace, 'Saved preview')
+  const url = workspacePath(`${workspace.url}/chats/${chat.slug || chat.id}`)
+  const append = (text: string) => workspace.service.store.event(chat.id, 'item.completed', text, {
+    item: { id: randomUUID(), type: 'agent_message', text },
+  })
+  const messages = page.locator('.chat-message')
+  append('Already visible')
+  await page.goto(url)
+  await authenticateWorkspace(page)
+  await expect(messages.last()).toContainText('Already visible')
+  let cursor = 0
+
+  for (const reducedMotion of ['no-preference', 'reduce'] as const) {
+    await expect.poll(async () => (await savedHistory(page, chat.id))?.cursor ?? 0).toBeGreaterThan(cursor)
+    cursor = (await savedHistory(page, chat.id))!.cursor
+    await page.emulateMedia({ reducedMotion })
+    await page.goto(workspacePath(`${workspace.url}/agents`))
+    const text = `New reply with ${reducedMotion}`
+    append(text)
+    await page.goto(url)
+    await expect(messages.last()).toContainText(text)
+    await expect(page.locator('[data-resumed]')).toHaveCount(reducedMotion === 'reduce' ? 0 : 1)
+    if (reducedMotion !== 'reduce')
+      await expect(messages.last()).toHaveAttribute('data-resumed', '0')
+  }
+})
+
 test('following the latest output resumes a long backlog on the recent window, while a reader keeps its place', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  await trackResumeAnimations(page)
   const { chat } = await timelineChat(workspace, 'Backlog resume')
   const chatKey = chat.slug || chat.id
   const write = (from: number, to: number) => {
@@ -768,20 +830,7 @@ test('following the latest output resumes a long backlog on the recent window, w
   }
 
   const line = (i: number) => page.locator('.activity-message').filter({ hasText: `Resume line ${String(i).padStart(3, '0')}.` })
-  const saved = () => page.evaluate(chatId => new Promise<{ cursor: number, top?: number, follow?: boolean } | null>((resolve) => {
-    const open = indexedDB.open('cairn-history-v5')
-    open.onsuccess = () => {
-      const db = open.result
-      const tx = db.transaction('entries')
-      const request = tx.objectStore('entries').getAll()
-      request.onsuccess = () => {
-        const value = request.result.map(entry => JSON.parse(entry.text)).find(entry => entry.state?.execution?.chatId === chatId)
-        resolve(value ? { cursor: value.cursor, top: value.position?.top, follow: value.position?.follow } : null)
-      }
-
-      tx.oncomplete = () => db.close()
-    }
-  }), chat.id)
+  const saved = () => savedHistory(page, chat.id)
   const streams: string[] = []
   page.on('request', (request) => {
     if (request.url().includes(`/api/chats/${chat.id}/stream?`) || request.url().includes(`/api/chats/${chat.slug}/stream?`))
@@ -800,6 +849,10 @@ test('following the latest output resumes a long backlog on the recent window, w
   streams.length = 0
   await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
   await expect(line(499)).toBeVisible()
+  await expect(line(499)).toHaveAttribute('data-resumed', '0')
+  await expect(line(498)).toHaveAttribute('data-resumed', '30')
+  await expect(line(496)).toHaveAttribute('data-resumed', '90')
+  await expect(line(470)).not.toHaveAttribute('data-resumed')
   expect(new URL(streams[0]).searchParams.get('recent')).toBe('1')
   await expect(line(39)).toHaveCount(0)
   await expectFollowing(page)
@@ -838,6 +891,7 @@ test('following the latest output resumes a long backlog on the recent window, w
   streams.length = 0
   await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
   await expect(line(959)).toBeAttached()
+  await expect(page.locator('[data-resumed]')).toHaveCount(0)
   expect(new URL(streams[0]).searchParams.get('recent')).toBeNull()
   await expect.poll(async () => Math.abs(await anchorTop() - before)).toBeLessThan(2)
   await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toBeVisible()

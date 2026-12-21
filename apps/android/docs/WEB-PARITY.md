@@ -667,7 +667,11 @@ steps aside and returns
 only after one quiet second. The indicator's row opens and closes its height (260 ms). A row
 joining the end of an open conversation rises 10 px from 98.5 % of its size as it fades in
 (420 ms, ease-out `cubic-bezier(0.16, 1, 0.3, 1)`; the web also brings it into focus from a
-3 px blur). Rows shown as the conversation opens (its first 700 ms; on Android also after a
+3 px blur). When the server confirms a saved conversation while following the end, newly
+appended messages fade from 20% opacity and rise 6 px (6 dp on Android), newest first, over 200 ms
+with a 30 ms stagger capped at 90 ms. Web measures visible rows after pinning the end.
+Android times lazy rows from confirmation so scrolling cannot replay them. A paused
+reader keeps their place. Other rows shown as the conversation opens (its first 700 ms; on Android also after a
 return to the foreground), older pages, rows ahead of another row, rows
 reached later by scrolling and replaced rows neither move nor fade. A sent message keeps its
 row from send to delivery, its arrival continuing as it is delivered. The exclusivity
