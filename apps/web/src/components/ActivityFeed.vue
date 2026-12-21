@@ -1071,6 +1071,18 @@ function scrollWheel(event: WheelEvent) {
 function scrollKey(event: KeyboardEvent) {
   if (event.defaultPrevented)
     return
+  // WebKit can deliver scrollend partway through Home. Measuring deferred rows
+  // then cancels the rest of the jump. Leave editors and nested controls alone.
+  const feed = scroller.value
+  const onFeed = event.target === feed || (event.target instanceof HTMLElement && event.target.hasAttribute('data-item-id'))
+  if (feed && onFeed && event.key === 'Home' && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+    event.preventDefault()
+    cancelAnimationFrame(motion)
+    noteDirection('up')
+    feed.scrollTo({ top: 0, behavior: 'instant' })
+    return
+  }
+
   if (['ArrowUp', 'PageUp', 'Home'].includes(event.key))
     noteDirection('up')
   else if (['ArrowDown', 'PageDown', 'End'].includes(event.key))
