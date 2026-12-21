@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { renderedTextContrast } from '../fixtures/text-contrast'
@@ -191,10 +192,20 @@ test('a Codex reconnection shows its device code, survives a reload and can be c
   // A connected account survives a cancelled reconnection.
   await expect(codex.getByRole('button', { name: /^Second account,/ })).toBeVisible()
 
-  await codexSignInMode(workspace, account.id, 'hold')
   await codex.getByRole('button', { name: /^Second account,/ }).click()
-  await page.getByRole('dialog', { name: 'Second account' }).getByRole('button', { name: 'Reconnect' }).click()
+  const reconnect = page.getByRole('dialog', { name: 'Second account' }).getByRole('button', { name: 'Reconnect' })
+  // A poll can dismiss the dialog while cancellation is still deleting the login home.
+  // Wait for the action to finish before writing the next hold file in that same home.
+  await expect(reconnect).toBeEnabled()
+  expect(existsSync(home)).toBe(false)
+  await codexSignInMode(workspace, account.id, 'hold')
+  await reconnect.click()
   await expect(dialog.getByLabel('Verification code', { exact: true })).toHaveText('ABCD-12345')
+  expect((await workspace.api('/api/accounts')).signIn).toMatchObject({
+    accountId: account.id,
+    state: 'pending',
+    code: 'ABCD-12345',
+  })
   await writeFile(path.join(home, 'fixture-login-approve'), '')
   await expect(dialog).toHaveCount(0, { timeout: 15000 })
   expect((await workspace.api('/api/accounts')).signIn.state).toBe('complete')
