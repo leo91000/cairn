@@ -1,5 +1,16 @@
 # Android 0.6.0 / web parity
 
+## Messages envoyés en attente
+
+Dans le fil, les deux applications affichent une bulle neutre en pointillés,
+une horloge et « Pending » sur le web ou « En attente » sur Android.
+Une attente précise (agent, compte) garde son libellé. À la remise, la bulle
+reprend sa couleur en 240 ms, les pointillés s’effacent et une double coche
+apparaît. Si les animations sont désactivées, l’horloge reste fixe et la
+remise est immédiate. Pour une pièce jointe seule, les repères figurent
+près de l’heure, sans encadrer le fichier. La file du prochain tour et
+les états de remise exposés aux outils restent inchangés.
+
 ## Attente d’espace disque
 
 Sur le web et Android, le titre de la conversation indique la vérification ou
@@ -661,10 +672,8 @@ credentials. All three keep the existing management authorization.
 
 ## Conversation waiting states without engine vocabulary (2026-11-28)
 
-Web and Android stop naming the engine while a turn starts. A message on its way says
-nothing under its bubble (no "Sending…", "Starting agent…", "Sending to agent…" /
-"Envoi en cours…", "Démarrage de l’agent…", "Transmission à l’agent…"); only a wait the
-person can resolve, a missing coding-agent account, is still named. From the moment a
+Web and Android use a generic pending caption while a turn starts. A missing
+coding-agent account or pending steer keeps its specific explanation. From the moment a
 message leaves, the working indicator shows the agent thinking ("Main agent is thinking" /
 "Main agent réfléchit"), timed from the send. A turn still waiting for a free slot says so
 under the indicator only after 4 s ("Waiting for a free slot" / "En attente d’une place

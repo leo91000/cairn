@@ -292,7 +292,12 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
         arrivals: motions.filter(motion => motion.getKeyframes().some(frame => frame.filter)).length,
       }
     })
-    await expect(page.locator('[data-message-id="later"]').getByTestId('message-delivered')).toHaveCount(0)
+    const pending = page.locator('[data-message-id="later"]')
+    await expect(pending.getByTestId('message-delivered')).toHaveCount(0)
+    await expect(pending.getByRole('status')).toHaveText('Pending')
+    await expect(pending.locator('.pending-hand')).toHaveCSS('animation-name', reducedMotion === 'reduce' ? 'none' : 'pending-turn')
+    const outline = await pending.locator('.user-bubble').evaluate(el => getComputedStyle(el, '::after').borderStyle)
+    expect(outline).toBe('dashed')
     await expect(page.getByTestId('message-delivered')).toHaveCount(1)
     expect(result).toEqual(reducedMotion === 'reduce'
       ? {
@@ -354,6 +359,10 @@ for (const delivered of [false, true]) {
         row.getAnimations().some(animation => animation.id === 'resume-message'))
     }, delivered)
     expect(animated).toEqual([false, true, false])
+    const steer = page.locator('[data-message-id="steer"]')
+    await expect(steer.getByTestId('message-delivered')).toHaveCount(delivered ? 1 : 0)
+    await expect(steer.locator('.pending-hand')).toHaveCount(delivered ? 0 : 1)
+    await expect.poll(() => steer.locator('.user-bubble').evaluate(el => getComputedStyle(el, '::after').opacity)).toBe(delivered ? '0' : '1')
   })
 }
 

@@ -1939,9 +1939,7 @@ internal fun ChatPage(
                                         notice = "exclusive-suspended",
                                         rails = rails,
                                         sending =
-                                            if (arrivals.confirmed) emptyList()
-                                            else
-                                                delivery.sending.map { "message:${it.message.id}" },
+                                            delivery.sending.map { "message:${it.message.id}" },
                                     )
                                 }
                                 ConversationHistory(
@@ -2028,6 +2026,8 @@ internal fun ChatPage(
                                                     livePlan = livePlan,
                                                     previousPublications = previousPublications,
                                                     timelineKeys = timelineKeys,
+                                                    justDelivered =
+                                                        arrivals.justDelivered(messageKey(it)),
                                                     implement =
                                                         if (it.key == implementable)
                                                             ({ implementPlan(it) })
@@ -2272,16 +2272,9 @@ internal fun ChatPage(
                                                 sending.message.createdAt,
                                                 chat?.agentName ?: "Cairn",
                                                 planRequest = sending.message.plan == true,
+                                                pendingLabel =
+                                                    sending.label.ifEmpty { "En attente" },
                                             )
-                                            if (sending.label.isNotEmpty())
-                                                Text(
-                                                    sending.label,
-                                                    Modifier.align(Alignment.End)
-                                                        .padding(end = 16.dp),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color =
-                                                        MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
                                         }
                                     }
                                     if (chat?.exclusiveSuspended == true)

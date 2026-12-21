@@ -5,7 +5,7 @@ import { providers } from '../../../packages/contracts/accounts'
 
 export interface SendingMessage {
   message: ChatMessage
-  /** Pending steering or an account wait. Ordinary sends stay unlabelled. */
+  /** Pending steering or an account wait. An empty label uses the generic pending caption. */
   label: string
   /** The run waits for something the conversation explains in its own notice, not for the agent. */
   held?: boolean

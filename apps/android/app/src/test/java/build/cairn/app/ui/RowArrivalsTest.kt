@@ -50,6 +50,28 @@ class RowArrivalsTest {
     }
 
     @Test
+    fun onlyAVisibleHandoffToHistoryStartsTheDeliveryFade() {
+        val arrivals = opened()
+        arrivals.confirm(true, emptySequence())
+        val sending = listOf("message:b", "message:c", "message:d")
+        arrivals.update(listOf("message:a") + sending, still = false, sending = sending)
+        assertTrue(!arrivals.justDelivered("message:b"))
+
+        // b was acknowledged, c was withdrawn and d is still waiting.
+        arrivals.update(
+            listOf("message:a", "message:b", "message:d"),
+            still = false,
+            sending = listOf("message:d"),
+        )
+        assertTrue(!arrivals.justDelivered("message:a"))
+        assertTrue(arrivals.justDelivered("message:b"))
+        assertTrue(!arrivals.justDelivered("message:c"))
+        assertTrue(!arrivals.justDelivered("message:d"))
+        now += DELIVERY_MS
+        assertTrue(!arrivals.justDelivered("message:b"))
+    }
+
+    @Test
     fun confirmationRevealsOnlyMessagesAfterThePreviewAndCapsTheWait() {
         val arrivals = opened()
         arrivals.confirm(true, sequenceOf("f", "e", "d", "c", "b", "message:a", "older"))

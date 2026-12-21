@@ -1428,15 +1428,31 @@ defineExpose({
                           /><span v-else v-text="segment.text" />
                         </template>
                       </p>
-                      <p class="flex justify-end gap-2 text-2xs text-muted" :class="entry.text ? 'mt-1.5! mb-0!' : 'm-0!'">
+                      <p class="flex items-center justify-end gap-2 text-2xs text-muted" :class="entry.text ? 'mt-1.5! mb-0!' : 'm-0!'">
                         <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
-                        <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
-                        <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
-                        <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
-                        <span v-if="chat && entry.delivery == null" data-testid="message-delivered">
-                          <Icon :name="CheckCheck" :size="15" class="text-accent" />
-                          <span class="sr-only">Message delivered</span>
+                        <span v-if="entry.delivery != null" role="status" class="mr-auto inline-flex items-center gap-1.5 font-medium text-accent">
+                          <svg
+                            aria-hidden="true"
+                            class="size-4 shrink-0"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                          >
+                            <circle cx="12" cy="12" r="9.5" />
+                            <path class="pending-hand" d="M12 6.5V12l3.5 2" />
+                          </svg>
+                          {{ entry.delivery || 'Pending' }}
                         </span>
+                        <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
+                        <time class="shrink-0" :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
+                        <Transition name="delivery">
+                          <span v-if="chat && entry.delivery == null" data-testid="message-delivered">
+                            <Icon :name="CheckCheck" :size="15" class="text-accent" />
+                            <span class="sr-only">Message delivered</span>
+                          </span>
+                        </Transition>
                       </p>
                     </div>
                     <MessageActions
