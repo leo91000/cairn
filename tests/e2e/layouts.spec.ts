@@ -177,7 +177,8 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     expect((await page.locator('.activity-scroll').boundingBox())!.height).toBeGreaterThan(65)
     const head = await page.locator('.chat-header').boundingBox()
     const actions = await page.locator('.activity-scroll').boundingBox()
-    expect(actions!.y).toBeGreaterThanOrEqual(head!.y + head!.height - 1)
+    expect(actions!.y).toBeLessThan(head!.y + head!.height)
+    await expect(page.locator('.chat-header')).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
     // Reading older output pauses following and offers a way back to the latest messages.
     await page.locator('.activity-scroll').evaluate(element => element.scrollTop = 0)
     await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toBeVisible()

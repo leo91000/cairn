@@ -57,7 +57,6 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -141,7 +140,6 @@ internal fun ChatPage(
     state: Workspace,
     id: String?,
     conversations: LiveSnapshot,
-    selected: Boolean = true,
     initialAgent: String = MAIN_AGENT_ID,
     initialProject: String = "",
     composerFocusRequest: Int = 0,
@@ -150,6 +148,7 @@ internal fun ChatPage(
     create: () -> Unit = back,
     openConnections: () -> Unit = {},
     openSettings: () -> Unit = {},
+    openRules: () -> Unit = {},
 ) {
     val live =
         if (id == null) conversations
@@ -158,13 +157,13 @@ internal fun ChatPage(
                 vm,
                 state,
                 savedChatPath(id),
-                streaming = selected,
+                streaming = true,
                 current = { savedIsCurrent(it, conversations.state?.chats) },
             )
     val chat = live.state?.chat?.takeIf { it.id == id }
     // If the stream wins the race against the POST, recheck after acknowledgement.
     var acceptedMessage by remember(id) { mutableStateOf("") }
-    val synced = selected && live.synced && !live.catchingUp
+    val synced = live.synced && !live.catchingUp
     LaunchedEffect(synced, chat?.execution, live.entries, live.events, acceptedMessage) {
         if (synced)
             chat?.execution?.let { Analytics.client.observeTurn(it, live.entries, live.events) }
@@ -190,7 +189,7 @@ internal fun ChatPage(
     ReadWhileOpen(
         vm,
         chat
-            ?.takeIf { selected && live.synced && !live.catchingUp }
+            ?.takeIf { live.synced && !live.catchingUp }
             ?.let { it.readAt ?: it.execution?.finishedAt }
             ?.let { "chat:${chat.id}" to it },
     )
@@ -266,8 +265,12 @@ internal fun ChatPage(
     var forking by remember(id) { mutableStateOf(false) }
     var renaming by remember(id) { mutableStateOf(false) }
     var unconfirmedExpanded by rememberSaveable(id) { mutableStateOf(false) }
-    BackHandler(selected && fullscreen) { fullscreen = false }
+    BackHandler(fullscreen) { fullscreen = false }
     var choosing by rememberSaveable(id) { mutableStateOf(false) }
+    fun openNavigation() {
+        Analytics.track("conversation_drawer_opened")
+        choosing = true
+    }
     var details by rememberSaveable(id) { mutableStateOf(false) }
     var connection by rememberSaveable(id) { mutableStateOf(false) }
     // A conversation opened on the message just sent has nothing to show while it connects.
@@ -284,11 +287,10 @@ internal fun ChatPage(
     val rise = remember(id) { Animatable(0f) }
     // A later message flies from the composer to its place in the conversation.
     val shown =
-        selected &&
-            LocalLifecycleOwner.current.lifecycle
-                .currentStateAsState()
-                .value
-                .isAtLeast(Lifecycle.State.RESUMED)
+        LocalLifecycleOwner.current.lifecycle
+            .currentStateAsState()
+            .value
+            .isAtLeast(Lifecycle.State.RESUMED)
     val isLive =
         rememberLiveMoments(id, shown, live.synced && !live.catchingUp, live.replayRevision)
     val arrivalClock = LocalArrivalClock.current
@@ -430,8 +432,7 @@ internal fun ChatPage(
         ) {
             follow = it
         }
-    // Neighbors need a real preview, not an unbounded backwards history crawl.
-    val loadOlder = rememberHistoryPaging(live, listState, selected && positionReady && !gallery)
+    val loadOlder = rememberHistoryPaging(live, listState, positionReady && !gallery)
     val active = chat?.execution?.active == true
     val running = chat?.execution?.status == "running" && quota == null
     val waitingTasks =
@@ -665,9 +666,9 @@ internal fun ChatPage(
             mention != null &&
             mention.start != dismissedMention &&
             (suggestions.isNotEmpty() || mention.query.firstOrNull()?.isDigit() != true)
-    BackHandler(selected && showSkills) { dismissedMention = mention?.start }
-    LaunchedEffect(selected && showSkills) {
-        if (selected && showSkills) {
+    BackHandler(showSkills) { dismissedMention = mention?.start }
+    LaunchedEffect(showSkills) {
+        if (showSkills) {
             try {
                 vm.refreshSkills()
             } catch (error: Exception) {
@@ -960,16 +961,10 @@ internal fun ChatPage(
     val restored = remember(id) { mutableSetOf<String>() }
     val me = state.session.account?.id
     val returned = returnedMessages(chat, me, restored)
-    LaunchedEffect(returned.map { it.id }, readOnly, editing, state.busy, selected) {
+    LaunchedEffect(returned.map { it.id }, readOnly, editing, state.busy) {
         val current = chat ?: return@LaunchedEffect
         // Only the conversation shown restores: a neighbouring page shows a cached copy.
-        if (
-            !selected ||
-                returned.isEmpty() ||
-                readOnly ||
-                state.busy ||
-                current.lifecycle != "active"
-        )
+        if (returned.isEmpty() || readOnly || state.busy || current.lifecycle != "active")
             return@LaunchedEffect
         // The message being edited came back: the edit becomes an ordinary draft, which
         // already holds it, so only the returned copy is withdrawn.
@@ -1178,7 +1173,7 @@ internal fun ChatPage(
             vm,
             it.id,
             live.state?.artifacts.orEmpty(),
-            selected,
+            true,
             followGesture::pauseForPage,
         )
     }
@@ -1189,6 +1184,9 @@ internal fun ChatPage(
         LocalActivityReader provides activityReader,
     ) {
         ArtifactLinkHost(vm, live.state?.artifacts.orEmpty()) {
+            var headerTop by remember { mutableIntStateOf(0) }
+            var headerHeight by remember { mutableIntStateOf(0) }
+            var historyTop by remember { mutableIntStateOf(0) }
             Column(Modifier.fillMaxSize().padding(bottom = bottomInset)) {
                 val headerProject =
                     chat?.projectName ?: state.projects.find { it.id == project }?.name
@@ -1221,14 +1219,11 @@ internal fun ChatPage(
                         harness = chat?.provider,
                         requester = chat?.requester,
                         openRequester = ::openParent,
-                        back = {
-                            persistDraft()
-                            back()
+                        headerBounds = { top, height ->
+                            headerTop = top
+                            headerHeight = height
                         },
-                        choose = {
-                            persistDraft()
-                            choosing = true
-                        },
+                        choose = ::openNavigation,
                     ) {
                         Box(Modifier.focusRequester(sideFocusFallback)) {
                             RoundAction(
@@ -1259,28 +1254,49 @@ internal fun ChatPage(
                         }
                     }
                 if (choosing) {
-                    ModalBottomSheet(
-                        onDismissRequest = { choosing = false },
-                        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-                    ) {
-                        Box(Modifier.fillMaxHeight(0.88f)) {
+                    ChatDrawer(
+                        left = true,
+                        title = "Conversations",
+                        close = { choosing = false },
+                    ) { dismiss ->
+                        Box(Modifier.weight(1f)) {
                             ConversationList(
                                 conversations.state?.chats.orEmpty(),
                                 id,
                                 conversations.state == null,
                                 conversations.error,
-                                {
-                                    choosing = false
-                                    persistDraft()
-                                    openChat(it)
+                                { target ->
+                                    dismiss {
+                                        if (target != id) {
+                                            persistDraft()
+                                            openChat(target)
+                                        }
+                                    }
                                 },
                                 {
-                                    choosing = false
-                                    persistDraft()
-                                    create()
+                                    dismiss {
+                                        persistDraft()
+                                        create()
+                                    }
                                 },
                                 vm,
+                                close = { dismiss {} },
                             )
+                        }
+                        HorizontalDivider()
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                        ) {
+                            fun leave(go: () -> Unit) = dismiss {
+                                persistDraft()
+                                go()
+                            }
+                            DrawerDestination("Fil", CairnIcons.Layers) { leave(back) }
+                            DrawerDestination("Règles", CairnIcons.Bolt) { leave(openRules) }
+                            DrawerDestination("Réglages", Icons.Default.Settings) {
+                                leave(openSettings)
+                            }
                         }
                     }
                 }
@@ -1412,12 +1428,23 @@ internal fun ChatPage(
                         },
                         live = isLive(),
                     )
-                if (selected && panelOpen && !side.open) {
+                if (panelOpen && !side.open) {
                     ConversationPanel(
                         project = headerProject,
                         delegated = chat?.requester != null,
                         summary = {
-                            Text(conversationTitle, style = MaterialTheme.typography.titleMedium)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    conversationTitle,
+                                    Modifier.weight(1f),
+                                    style = MaterialTheme.typography.titleLarge,
+                                )
+                                if (chat?.lifecycle == "active")
+                                    ActionIcon("Renommer", Icons.Default.Edit) {
+                                        panelOpen = false
+                                        renaming = true
+                                    }
+                            }
                             if (id != null && chat == null) {
                                 Text(
                                     "Chargement de la conversation…",
@@ -1455,11 +1482,6 @@ internal fun ChatPage(
                                     PanelShortcut("Partager", Icons.Default.Share) {
                                         panelOpen = false
                                         sharing = true
-                                    }
-                                if (chat?.lifecycle == "active")
-                                    PanelShortcut("Renommer", Icons.Default.Edit) {
-                                        panelOpen = false
-                                        renaming = true
                                     }
                                 if (!fullscreen)
                                     PanelShortcut("Plein écran", CairnIcons.Expand) {
@@ -1627,11 +1649,13 @@ internal fun ChatPage(
                             }
                         },
                         origin = state.projects.find { it.id == chat?.projectId }?.origin,
-                        executionInfo = {
+                        node = {
                             if (state.isOwner)
                                 chat?.execution?.let {
                                     NodePlacement(vm, it, showCurrent = it.nodeId != null)
                                 }
+                        },
+                        executionInfo = {
                             if (sideChat != null && sideStatus != null)
                                 SideQuestionButton(sideChat, side, status = sideStatus)
                             if (subagentBar)
@@ -1791,14 +1815,22 @@ internal fun ChatPage(
                         // The controls below the history can grow with the draft, a queue,
                         // a question or a plan. The list still ends above all of them.
                         Box(
-                            Modifier.weight(1f).fillMaxWidth().onPlaced { history ->
-                                val parent = history.parentLayoutCoordinates ?: return@onPlaced
-                                footerHeight =
-                                    (parent.size.height -
-                                            history.positionInParent().y.toInt() -
-                                            history.size.height)
-                                        .coerceAtLeast(0)
-                            }
+                            Modifier.weight(1f)
+                                .fillMaxWidth()
+                                .then(
+                                    if (!fullscreen)
+                                        Modifier.conversationEdges(::openNavigation, ::openPanel)
+                                    else Modifier
+                                )
+                                .onGloballyPositioned { historyTop = it.positionInRoot().y.toInt() }
+                                .onPlaced { history ->
+                                    val parent = history.parentLayoutCoordinates ?: return@onPlaced
+                                    footerHeight =
+                                        (parent.size.height -
+                                                history.positionInParent().y.toInt() -
+                                                history.size.height)
+                                            .coerceAtLeast(0)
+                                }
                         ) {
                             if (live.catchingUp && id != null && !handedOff) {
                                 OpeningOutline(live.error ?: live.status, Modifier.fillMaxSize())
@@ -1814,7 +1846,7 @@ internal fun ChatPage(
 
                                 // Rows shown as the list appears stay still; a row joining its
                                 // end afterwards arrives. A first message rises instead. A page
-                                // swiped to or brought back to the foreground opens again.
+                                // brought back to the foreground opens again.
                                 val clock = LocalArrivalClock.current
                                 val arrivals =
                                     remember(id, shown) {
@@ -1886,6 +1918,11 @@ internal fun ChatPage(
                                     state = listState,
                                     gesture = followGesture,
                                     overlap = overlap,
+                                    // Notices above the list must stay unobscured.
+                                    header =
+                                        if (!fullscreen && historyTop == headerTop + headerHeight)
+                                            with(LocalDensity.current) { headerHeight.toDp() }
+                                        else 0.dp,
                                     // The working indicator already contributes its own spacing.
                                     bottomSpacing =
                                         if (workingRow && (id != null || launching)) 4.dp
@@ -2260,7 +2297,7 @@ internal fun ChatPage(
                                     follow = true
                                 }
                             }
-                            if (selected) SideQuestionAnnouncement(sideStatus)
+                            SideQuestionAnnouncement(sideStatus)
                         }
                         if (!fullscreen) requestPlan?.let { PlanBar(it) }
                         openedSubagent?.let { selected ->
@@ -2420,12 +2457,11 @@ internal fun ChatPage(
                                         lifecycle,
                                         composerEnabled,
                                         composerFocusRequest,
-                                        selected,
                                     ) {
                                         val focusNew =
                                             id == null &&
                                                 focusedComposerRequest != composerFocusRequest
-                                        if (selected && composerEnabled && focusNew) {
+                                        if (composerEnabled && focusNew) {
                                             lifecycle.withResumed {
                                                 if (composerFocus.requestFocus()) {
                                                     focusedComposerRequest = composerFocusRequest
@@ -2759,7 +2795,7 @@ internal fun ChatPage(
                         asking = null
                     }
             }
-            if (selected && side.open && chat != null)
+            if (side.open && chat != null)
                 SideQuestionScreen(
                     vm,
                     state,

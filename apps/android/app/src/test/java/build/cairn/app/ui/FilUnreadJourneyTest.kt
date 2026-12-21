@@ -476,14 +476,13 @@ class FilUnreadJourneyTest {
                     compose.onAllNodes(isRoot()).fetchSemanticsNodes()
                     started.get()
                 }
-                // Let the list arrive while the selected conversation response is still held.
+                // The list can arrive before the first snapshot. Its rows must not mark a chat
+                // read.
+                compose.onNodeWithContentDescription("Conversations").performClick()
                 compose.waitUntil(10000) {
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                    compose
-                        .onAllNodesWithTag("chat-page:765886cd-efa2-5d30-bdce-99340ee87a3d")
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
+                    compose.onAllNodesWithText(chats[1].title).fetchSemanticsNodes().isNotEmpty()
                 }
+                compose.onNodeWithContentDescription("Fermer les conversations").performClick()
                 compose.waitForIdle()
                 assertEquals(0, reads.size)
                 release.countDown()
@@ -503,7 +502,7 @@ class FilUnreadJourneyTest {
     }
 
     @Test
-    fun `pager follows local read marks immediately before the stream echoes them`() {
+    fun `drawer still offers locally read results before the stream echoes them`() {
         val unreadResult =
             Chat(
                 id = "a2b21257-b699-5665-82a6-6ee68c85fe62",
@@ -601,9 +600,6 @@ class FilUnreadJourneyTest {
                 compose.waitUntil(10000) {
                     compose.onAllNodesWithTag("fil-section-unread").fetchSemanticsNodes().isEmpty()
                 }
-                // Open the running conversation; the locally read result must sit AFTER it (in
-                // Récent),
-                // so swiping left reveals the read result rather than swiping right.
                 compose.onNodeWithText("Travail en cours").performClick()
                 compose.waitUntil(15000) {
                     compose
@@ -611,7 +607,8 @@ class FilUnreadJourneyTest {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                compose.onNodeWithTag("conversation-pager").performTouchInput { swipeLeft() }
+                compose.onNodeWithContentDescription("Conversations").performClick()
+                compose.onNodeWithText("Résultat terminé").performClick()
                 compose.waitUntil(15000) {
                     compose
                         .onAllNodes(hasTestTag("chat-page:${unreadResult.id}") and isSelected())

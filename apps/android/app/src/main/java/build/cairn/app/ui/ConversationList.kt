@@ -19,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -36,6 +37,7 @@ internal fun ConversationList(
     open: (String) -> Unit,
     create: () -> Unit,
     vm: CairnViewModel,
+    close: (() -> Unit)? = null,
 ) {
     val usableAgents = vm.state.collectAsState().value.usableAgents
     // The list can sit in a bottom sheet, above the app snackbar: it hosts its own feedback.
@@ -70,13 +72,30 @@ internal fun ConversationList(
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "Conversations",
-                    Modifier.weight(1f),
-                    style = MaterialTheme.typography.headlineSmall,
-                )
-                ActionIcon("Nouvelle conversation", CairnIcons.Plus, onClick = create)
+                if (close != null) Box(Modifier.weight(1f).padding(vertical = 10.dp)) { Wordmark() }
+                else
+                    Text(
+                        "Conversations",
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.headlineSmall,
+                    )
+                if (close == null)
+                    ActionIcon("Nouvelle conversation", CairnIcons.Plus, onClick = create)
+                else ActionIcon("Fermer les conversations", CairnIcons.Close, onClick = close)
             }
+            if (close != null)
+                Button(
+                    create,
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .padding(bottom = 8.dp)
+                            .heightIn(min = 48.dp)
+                            .semantics { contentDescription = "Nouvelle conversation" },
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Icon(CairnIcons.Plus, null, Modifier.size(18.dp))
+                    Text("Nouvelle conversation", Modifier.padding(start = 8.dp))
+                }
             SearchField("Rechercher une conversation", query) { query = it }
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }

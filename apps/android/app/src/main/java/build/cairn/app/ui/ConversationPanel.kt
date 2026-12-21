@@ -5,11 +5,15 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
@@ -19,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
@@ -32,7 +37,6 @@ import build.cairn.contracts.TimelineContent
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import kotlinx.coroutines.launch
 
 private val githubOrigin =
     Regex("""(?:(?:https?|ssh|git)://github\.com/|github\.com:)([\w-]+)/([\w.-]+?)(?:\.git)?/?""")
@@ -60,6 +64,7 @@ internal fun ConversationPanel(
     openFiles: () -> Unit,
     jump: (String) -> Unit,
     executionInfo: @Composable () -> Unit = {},
+    node: @Composable () -> Unit = {},
     delegated: Boolean = false,
     summary: @Composable () -> Unit = {},
     management: @Composable (() -> Unit)? = null,
@@ -92,42 +97,52 @@ internal fun ConversationPanel(
                 .filter { it.label.contains(term, ignoreCase = true) }
                 .groupBy { day.format(Instant.ofEpochMilli(it.time)) }
         }
-    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val scope = rememberCoroutineScope()
     val openArtifact = LocalArtifactLinks.current
     val currentJump by rememberUpdatedState(jump)
-    fun dismiss(then: () -> Unit = {}) {
-        scope.launch {
-            sheet.hide()
-            close()
-            then()
+    val list = rememberLazyListState()
+    ChatDrawer(left = false, title = "Conversation", close = close) { dismiss ->
+        if (managing && management != null) {
+            androidx.activity.compose.BackHandler { managing = false }
+            Row(
+                Modifier.fillMaxWidth().padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ActionIcon("Retour au panneau", CairnIcons.Back) { managing = false }
+                Text(
+                    "Gérer la conversation",
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                ActionIcon("Fermer le panneau", Icons.Default.Close) { dismiss {} }
+            }
+            HorizontalDivider()
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(12.dp)) {
+                management()
+            }
+            return@ChatDrawer
         }
-    }
-
-    ModalBottomSheet(
-        onDismissRequest = close,
-        sheetState = sheet,
-        modifier = Modifier.fillMaxSize().navigationBarsPadding(),
-        dragHandle = null,
-        shape = androidx.compose.ui.graphics.RectangleShape,
-    ) {
         Row(
-            Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
+            Modifier.fillMaxWidth().padding(start = 18.dp, end = 8.dp, top = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                if (delegated) "Tâche déléguée" else "Conversation",
-                Modifier.weight(1f),
-                style = MaterialTheme.typography.titleMedium,
-            )
-            ActionIcon("Fermer le panneau", Icons.Default.Close) { dismiss() }
+            Box(Modifier.weight(1f)) {
+                if (!project.isNullOrBlank()) PanelProject(project, origin?.let(::projectEditorUrl))
+                else
+                    Text(
+                        if (delegated) "Tâche déléguée" else "Conversation",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+            }
+            ActionIcon("Fermer le panneau", Icons.Default.Close) { dismiss {} }
         }
         LazyColumn(
             Modifier.fillMaxWidth().weight(1f).testTag("conversation-panel"),
+            state = list,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         ) {
             item { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { summary() } }
-            item { Column { executionInfo() } }
+            item { HorizontalDivider(Modifier.padding(vertical = 12.dp)) }
             item {
                 Row(
                     Modifier.fillMaxWidth()
@@ -137,7 +152,7 @@ internal fun ConversationPanel(
                         .padding(horizontal = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(CairnIcons.Chat, null, Modifier.size(18.dp))
+                    DrawerMark(Icons.Default.List, MaterialTheme.colorScheme.primary)
                     Text("Aller à un message", Modifier.weight(1f).padding(start = 12.dp))
                     Text(
                         "${prompts.size}${if (more) "+" else ""}",
@@ -233,34 +248,7 @@ internal fun ConversationPanel(
                         }
                     }
             }
-            if (!project.isNullOrBlank())
-                item { PanelProject(project, origin?.let(::projectEditorUrl)) }
-            if (management != null)
-                item {
-                    Column {
-                        HorizontalDivider()
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { managing = !managing }
-                                .heightIn(min = 48.dp)
-                                .padding(horizontal = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(Icons.Default.Settings, null, Modifier.size(18.dp))
-                            Text(
-                                "Gérer la conversation",
-                                Modifier.weight(1f).padding(start = 12.dp),
-                            )
-                            Icon(
-                                Icons.Default.KeyboardArrowRight,
-                                null,
-                                Modifier.rotate(if (managing) 90f else 0f),
-                            )
-                        }
-                        if (managing) management()
-                    }
-                }
+            item { Column { executionInfo() } }
             if (files.isNotEmpty()) {
                 item {
                     HorizontalDivider()
@@ -290,12 +278,14 @@ internal fun ConversationPanel(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            CairnIcons.File,
-                            null,
-                            Modifier.size(18.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
+                        val tone =
+                            when (file.name.substringAfterLast('.').lowercase()) {
+                                "pdf" -> MaterialTheme.colorScheme.error
+                                "csv",
+                                "xlsx" -> signal.success
+                                else -> MaterialTheme.colorScheme.primary
+                            }
+                        DrawerMark(CairnIcons.File, tone)
                         Text(
                             file.name,
                             Modifier.weight(1f),
@@ -312,6 +302,32 @@ internal fun ConversationPanel(
                 }
             }
         }
+        Column(
+            Modifier.fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .heightIn(max = 170.dp)
+                .verticalScroll(rememberScrollState())
+        ) {
+            HorizontalDivider()
+            node()
+            if (management != null)
+                Row(
+                    Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { managing = true }
+                        .heightIn(min = 52.dp)
+                        .padding(horizontal = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Default.Settings, null, Modifier.size(18.dp))
+                    Text(
+                        "Gérer la conversation",
+                        Modifier.weight(1f).padding(start = 12.dp),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    Icon(Icons.Default.KeyboardArrowRight, null)
+                }
+        }
     }
 }
 
@@ -326,7 +342,11 @@ private fun PanelProject(name: String, editor: String?) {
         Icon(CairnIcons.Folder, null, Modifier.size(18.dp))
         Text(
             name,
-            Modifier.weight(1f).padding(start = 12.dp),
+            Modifier.weight(1f).padding(start = 8.dp),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
         if (editor != null)
             TextButton(
@@ -387,13 +407,23 @@ internal fun RowScope.PanelShortcut(label: String, icon: ImageVector, action: ()
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
     ) {
-        Column(
-            Modifier.heightIn(min = 64.dp).padding(6.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically),
+        Row(
+            Modifier.heightIn(min = 48.dp).padding(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         ) {
             Icon(icon, null, Modifier.size(18.dp))
             Text(label, style = MaterialTheme.typography.labelMedium)
         }
+    }
+}
+
+@Composable
+internal fun DrawerMark(icon: ImageVector, color: Color) {
+    Box(
+        Modifier.size(36.dp).background(color.copy(alpha = .13f), RoundedCornerShape(12.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, null, Modifier.size(19.dp), tint = color)
     }
 }

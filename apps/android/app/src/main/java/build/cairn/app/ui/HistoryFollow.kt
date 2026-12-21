@@ -223,7 +223,7 @@ internal fun Modifier.historyFollowGesture(gesture: HistoryFollowGesture): Modif
  * Android's stretch overscroll only relaxes while its node keeps drawing, and it asks for those
  * frames through a state write that, on device, stopped redrawing the history's layer: the stretch
  * froze mid-release. A scrollable with overscroll in progress starts dragging on every down, so
- * taps and horizontal swipes over the history would never reach its items or the chat pager.
+ * taps and horizontal swipes over the history would never reach its items or the drawer gestures.
  */
 @Composable
 internal fun rememberHistoryOverscroll(): OverscrollEffect? {

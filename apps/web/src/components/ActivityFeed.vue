@@ -1299,7 +1299,7 @@ defineExpose({
           </div>
         </header>
         <div class="relative flex flex-1 min-h-0 flex-col">
-          <div v-if="olderError || (loadingOlder && atStart && reading)" role="status" class="absolute top-2 left-1/2 -translate-x-1/2 z-10 flex items-center gap-2 rounded-card bg-raised px-3 py-2 text-xs shadow-md max-w-[90%]">
+          <div v-if="olderError || (loadingOlder && atStart && reading)" role="status" class="absolute top-[calc(var(--chat-head,0px)+8px)] left-1/2 -translate-x-1/2 z-10 flex items-center gap-2 rounded-card bg-raised px-3 py-2 text-xs shadow-md max-w-[90%]">
             <template v-if="olderError">
               <span class="text-danger">{{ olderError }}</span>
               <UiButton class="text-xs" :disabled="loadingOlder" @click="loadOlder">

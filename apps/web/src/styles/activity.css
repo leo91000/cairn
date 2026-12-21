@@ -859,3 +859,7 @@
 .chat-message .message-actions:focus-within, .chat-message .message-actions:hover {
   background: var(--color-variant);
 }
+
+/* Only the controls carry a surface. History paints through the gaps between them. */
+.reading-chat .activity-scroll { scroll-padding-top: var(--chat-head); }
+.reading-chat .activity-conversation { padding-top: var(--chat-head); }

@@ -270,7 +270,6 @@ abstract class UnifiedHeaderCases {
                     title,
                     project,
                     null,
-                    back = {},
                     choose = {},
                     requester = ChatRequester("parent", "Bilan de la semaine"),
                     openRequester = { opened = it },
@@ -360,13 +359,14 @@ abstract class UnifiedHeaderCases {
                     )
                     .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
                 compose
                     .onNodeWithContentDescription(
                         "Connexion : Maison · Relais",
                         useUnmergedTree = true,
                     )
                     .assertExists()
+                capture("conversation-drawer")
+                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
                 compose.onNodeWithText("Connexion").performScrollTo().performClick()
                 waitText("Agent · projet")
                 compose.onNodeWithText("Agent principal · Cairn").assertExists()

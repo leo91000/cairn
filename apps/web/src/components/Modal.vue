@@ -25,6 +25,7 @@ const props = withDefaults(defineProps<{
   workbench?: boolean
   sheet?: boolean
   drawer?: boolean
+  lateral?: boolean
   floating?: boolean
   mobileFullscreen?: boolean
   headless?: boolean
@@ -102,7 +103,7 @@ onBeforeUnmount(close)
       class="modal m-auto border border-line rounded-[15px] max-w-[min(560px,_calc(100vw_-_28px))] w-full max-h-[calc(100dvh_-_32px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))] bg-raised text-ink [box-shadow:0_25px_90px_light-dark(#12112335,_#00000035)] p-0"
       :aria-labelledby="headless ? undefined : titleId"
       :aria-label="headless ? title : undefined"
-      :class="{ wide, drawer, floating, workbench, 'mobile-fullscreen': mobileFullscreen, 'mobile-sheet': sheet || drawer }"
+      :class="{ wide, drawer, lateral, floating, workbench, 'mobile-fullscreen': mobileFullscreen, 'mobile-sheet': sheet || drawer }"
       @cancel.prevent="emit('close')"
       @click="
         (e) => {
@@ -247,5 +248,23 @@ onBeforeUnmount(close)
     /* Even a keyboard taller than the remaining space must leave actions reachable. */
     overflow-y: auto;
   }
+}
+
+.drawer.lateral {
+  inset: 0 0 0 auto;
+  margin: 0;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) 0;
+  width: min(410px, 87vw);
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  border: none;
+  border-radius: 28px 0 0 28px;
+}
+.drawer.lateral .modal-inner { height: 100%; max-height: none; padding: 0; }
+.drawer.lateral::backdrop { background: #07091485; backdrop-filter: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .drawer.lateral[open] { animation-name: tools-in; }
+  @keyframes tools-in { from { transform: translateX(100%); } }
 }
 </style>

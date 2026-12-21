@@ -36,15 +36,12 @@ abstract class ChatSwipeCases {
     @get:Rule val compose = createComposeRule()
     private var incomingChat by mutableStateOf("")
     private val restoration = StateRestorationTester(compose)
-    private val pager
-        get() = compose.onNodeWithTag("conversation-pager")
 
     private val history
         get() = compose.onNodeWithTag("conversation-history")
 
     private lateinit var vm: CairnViewModel
     private lateinit var inputMode: InputModeManager
-    private var expectedPages = 1
     private val historyRequests = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val telemetryReports = java.util.concurrent.CopyOnWriteArrayList<String>()
 
@@ -140,31 +137,39 @@ abstract class ChatSwipeCases {
         Assert.assertFalse(text.contains("fixture"))
     }
 
+    private fun switchTo(name: String) {
+        compose.onNodeWithContentDescription("Conversations").performClick()
+        compose
+            .onNode(hasText(name) and hasAnyAncestor(hasTestTag("conversation-list-drawer")))
+            .performClick()
+        waitForChat(name)
+    }
+
+    private fun returnToFil() {
+        compose.onNodeWithContentDescription("Conversations").performClick()
+        compose
+            .onNode(hasText("Fil") and hasAnyAncestor(hasTestTag("conversation-list-drawer")))
+            .performClick()
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithTag("fil").fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
     @Test
-    fun swipesNavigateInSelectorOrderPreserveDraftsAndRespectEnds() = withChats {
+    fun drawerSelectionPreservesDraftsAndReturnsToFil() = withChats {
         open("Chat récent")
         compose.onNode(hasSetTextAction()).performTextInput("Brouillon récent")
-        history.performTouchInput { swipeRight() }
-        title("Chat récent").assertExists()
-        history.performTouchInput { swipeLeft() }
-        waitForChat("Chat intermédiaire")
+        switchTo("Chat intermédiaire")
         compose.onNode(hasSetTextAction()).performTextInput("Brouillon intermédiaire")
         restoration.emulateSavedInstanceStateRestore()
         waitForChat("Chat intermédiaire")
         compose.onNode(hasSetTextAction() and hasText("Brouillon intermédiaire")).assertExists()
-        history.performTouchInput { swipeLeft() }
-        waitForChat("Chat ancien")
-        history.performTouchInput { swipeLeft() }
-        title("Chat ancien").assertExists()
-        history.performTouchInput { swipeRight() }
-        waitForChat("Chat intermédiaire")
+        switchTo("Chat ancien")
+        switchTo("Chat intermédiaire")
         compose.onNode(hasSetTextAction() and hasText("Brouillon intermédiaire")).assertExists()
-        history.performTouchInput { swipeRight() }
-        waitForChat("Chat récent")
+        switchTo("Chat récent")
         compose.onNode(hasSetTextAction() and hasText("Brouillon récent")).assertExists()
-        // Switching replaces the detail route: Back returns directly to Fil.
-        compose.onNodeWithContentDescription("Retour").performClick()
-        compose.onNodeWithTag("fil").assertExists()
+        returnToFil()
     }
 
     @Test
@@ -190,100 +195,36 @@ abstract class ChatSwipeCases {
         title("Chat intermédiaire").assertExists()
         compose.onNode(hasSetTextAction()).performTouchInput { swipeLeft() }
         title("Chat intermédiaire").assertExists()
-        // A cancelled gesture must not leak its accumulated distance into the next one.
-        history.performTouchInput { swipeRight() }
-        waitForChat("Chat récent")
+        compose.onNodeWithTag("conversation-list-drawer").assertDoesNotExist()
+        compose.onNodeWithTag("conversation-tools-drawer").assertDoesNotExist()
     }
 
     @Test
-    fun fingerRevealsTheActualNeighborBeforeReleaseAndCanReturnToTheCurrentChat() = withChats {
+    fun edgeSwipesOpenOppositeDrawersWithoutMovingTheConversation() = withChats {
         open("Chat récent")
-        compose.waitUntil(10000) { hasReply("Chat intermédiaire", visible = false) }
-        val bounds = pager.getUnclippedBoundsInRoot()
-        val width = bounds.right.value - bounds.left.value
-        pager.performTouchInput {
-            down(Offset(this.width * .90f, height * .4f))
-            moveTo(Offset(this.width * .48f, height * .4f), 350)
-        }
-        compose.waitForIdle()
-        val current =
-            compose
-                .onNodeWithTag("chat-page:35bcbcf2-6d5f-5c5e-955f-b5256afbdffc")
-                .getUnclippedBoundsInRoot()
-        val next =
-            compose
-                .onNodeWithTag("chat-page:bd8d3a56-d149-50fb-add8-e245382bdd5b")
-                .getUnclippedBoundsInRoot()
-        Assert.assertTrue(
-            "The current screen follows the finger",
-            current.left.value < -width * .25f,
-        )
-        Assert.assertTrue("The next screen is already visible", next.left.value in 0f..width * .85f)
-        Assert.assertEquals("Pages stay side by side", current.right.value, next.left.value, 1f)
-        Assert.assertTrue(
-            "The preview contains the real reply",
-            hasReply("Chat intermédiaire", visible = true),
-        )
+        val screenWidth = compose.onRoot().getUnclippedBoundsInRoot().right
+        val initial =
+            history.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+        history.performTouchInput { swipeLeft(startX = width * .75f, endX = width * .25f) }
+        compose.onNodeWithTag("conversation-tools-drawer").assertDoesNotExist()
+        history.performTouchInput { swipeRight(startX = 2f, endX = centerX) }
+        val drawer = compose.onNodeWithTag("conversation-list-drawer").assertIsDisplayed()
+        Assert.assertTrue(drawer.getUnclippedBoundsInRoot().right < screenWidth)
+        compose.onNodeWithContentDescription("Fermer les conversations").performClick()
+        history.performTouchInput { swipeLeft(startX = right - 2f, endX = centerX) }
+        val panel = compose.onNodeWithTag("conversation-tools-drawer").assertIsDisplayed()
+        Assert.assertTrue(panel.getUnclippedBoundsInRoot().left.value > 0)
+        panel.performTouchInput { swipeRight() }
+        compose.onNodeWithTag("conversation-tools-drawer").assertDoesNotExist()
         title("Chat récent").assertExists()
-        screenshot("chat-swipe-preview-left")
-        // Change your mind without lifting: the same screens follow the finger back.
-        pager.performTouchInput {
-            moveTo(Offset(this.width * .88f, height * .4f), 350)
-            up()
-        }
-        waitForChat("Chat récent")
         Assert.assertEquals(
-            0f,
-            compose
-                .onNodeWithTag("chat-page:35bcbcf2-6d5f-5c5e-955f-b5256afbdffc")
-                .getUnclippedBoundsInRoot()
-                .left
-                .value,
+            initial,
+            history
+                .fetchSemanticsNode()
+                .config[SemanticsProperties.VerticalScrollAxisRange]
+                .value(),
             1f,
         )
-        history.performTouchInput { swipeLeft() }
-        waitForChat("Chat intermédiaire")
-        pager.performTouchInput {
-            down(Offset(this.width * .10f, height * .4f))
-            moveTo(Offset(this.width * .52f, height * .4f), 350)
-        }
-        compose.waitForIdle()
-        val previous =
-            compose
-                .onNodeWithTag("chat-page:35bcbcf2-6d5f-5c5e-955f-b5256afbdffc")
-                .getUnclippedBoundsInRoot()
-        val middle =
-            compose
-                .onNodeWithTag("chat-page:bd8d3a56-d149-50fb-add8-e245382bdd5b")
-                .getUnclippedBoundsInRoot()
-        Assert.assertTrue(
-            "The previous screen is visible while swiping right",
-            previous.right.value in 1f..width * .85f,
-        )
-        Assert.assertEquals(previous.right.value, middle.left.value, 1f)
-        Assert.assertTrue(hasReply("Chat récent", visible = true))
-        screenshot("chat-swipe-preview-right")
-        pager.performTouchInput {
-            moveTo(Offset(this.width * .12f, height * .4f), 350)
-            up()
-        }
-        waitForChat("Chat intermédiaire")
-    }
-
-    private fun hasReply(chat: String, visible: Boolean): Boolean = compose.runOnIdle {
-        val activity =
-            androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
-                .getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)
-                .first()
-        fun descendants(view: android.view.View): Sequence<android.view.View> = sequence {
-            yield(view)
-            if (view is android.view.ViewGroup)
-                for (index in 0 until view.childCount) yieldAll(descendants(view.getChildAt(index)))
-        }
-        descendants(activity.window.decorView).filterIsInstance<android.widget.TextView>().any {
-            it.text.contains("de $chat") &&
-                (!visible || it.getGlobalVisibleRect(android.graphics.Rect()))
-        }
     }
 
     private fun screenshot(name: String, target: SemanticsNodeInteraction = compose.onRoot()) {
@@ -298,39 +239,27 @@ abstract class ChatSwipeCases {
     }
 
     @Test
-    fun onlyTheSelectedChatKeepsALiveStreamWhileNeighborsStayPreviewed() = withChats {
+    fun onlyTheSelectedChatKeepsALiveStream() = withChats {
         open("Chat récent")
-        compose.waitUntil(10000) { hasReply("Chat intermédiaire", visible = false) }
         waitForChatStreams("35bcbcf2-6d5f-5c5e-955f-b5256afbdffc")
-        history.performTouchInput { swipeLeft() }
-        waitForChat("Chat intermédiaire")
-        compose.waitUntil(10000) {
-            hasReply("Chat ancien", visible = false) && hasReply("Chat récent", visible = false)
-        }
+        switchTo("Chat intermédiaire")
         waitForChatStreams("bd8d3a56-d149-50fb-add8-e245382bdd5b")
     }
 
     @Test
-    fun previewsDoNotFetchOlderHistoryUntilSelected() =
+    fun navigationDoesNotFetchHistoryUntilSelected() =
         withChats(paginated = true) {
             open("Chat récent")
             compose.waitUntil(10000) {
-                hasReply("Chat intermédiaire", visible = false) &&
-                    historyRequests.contains("35bcbcf2-6d5f-5c5e-955f-b5256afbdffc")
+                historyRequests.contains("35bcbcf2-6d5f-5c5e-955f-b5256afbdffc")
             }
-            compose.waitForIdle()
-            Assert.assertFalse(
-                "A hidden preview must not page through history",
-                historyRequests.contains("bd8d3a56-d149-50fb-add8-e245382bdd5b"),
-            )
-            history.performTouchInput { swipeLeft() }
-            waitForChat("Chat intermédiaire")
+            Assert.assertFalse(historyRequests.contains("bd8d3a56-d149-50fb-add8-e245382bdd5b"))
+            switchTo("Chat intermédiaire")
             compose.waitUntil(10000) {
                 historyRequests.contains("bd8d3a56-d149-50fb-add8-e245382bdd5b")
             }
         }
 
-    /** Previews release their catch-up stream; only the settled page may stay connected. */
     private fun waitForChatStreams(vararg expected: String) {
         fun open() =
             vm.api.streamCalls
@@ -350,7 +279,7 @@ abstract class ChatSwipeCases {
         Assert.assertEquals(expected.sorted(), open())
     }
 
-    @Test fun notificationReopensItsRequestedChatAfterSwipingAwayFromIt() = notificationJourney()
+    @Test fun notificationReopensItsRequestedChatAfterSwitching() = notificationJourney()
 
     @Test
     fun notificationReopensItsChatAfterSlowNeighborLoading() =
@@ -359,11 +288,10 @@ abstract class ChatSwipeCases {
     private fun notificationJourney(slowNeighbor: Boolean = false) =
         withChats(slowNeighbor = slowNeighbor) {
             open("Chat récent")
-            history.performTouchInput { swipeLeft() }
-            waitForChat("Chat intermédiaire")
+            switchTo("Chat intermédiaire")
             compose.runOnIdle { incomingChat = "35bcbcf2-6d5f-5c5e-955f-b5256afbdffc" }
             waitForChat("Chat récent")
-            compose.onNodeWithContentDescription("Retour").performClick()
+            returnToFil()
             compose.onNodeWithTag("fil").assertExists()
         }
 
@@ -372,15 +300,15 @@ abstract class ChatSwipeCases {
         withChats(single = true) {
             open("Chat récent")
             history.performTouchInput {
-                swipeLeft()
-                swipeRight()
+                swipeLeft(startX = width * .75f, endX = width * .25f)
+                swipeRight(startX = width * .25f, endX = width * .75f)
             }
             title("Chat récent").assertExists()
-            compose.onNodeWithContentDescription("Retour").performClick()
+            returnToFil()
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
             history.performTouchInput {
-                swipeLeft()
-                swipeRight()
+                swipeLeft(startX = width * .75f, endX = width * .25f)
+                swipeRight(startX = width * .25f, endX = width * .75f)
             }
             title("Nouvelle conversation").assertExists()
         }
@@ -401,16 +329,7 @@ abstract class ChatSwipeCases {
                     ?.config
                     ?.getOrNull(SemanticsProperties.VerticalScrollAxisRange)
                     ?.value()
-                    ?.let { it > 0f } == true &&
-                // History can be ready before the Fil's activity response supplies the
-                // pager's neighbors. Swiping a one-page pager is intentionally a no-op.
-                compose
-                    .onAllNodesWithTag("conversation-pager")
-                    .fetchSemanticsNodes()
-                    .singleOrNull()
-                    ?.config
-                    ?.getOrNull(SemanticsProperties.CollectionInfo)
-                    ?.columnCount == expectedPages
+                    ?.let { it > 0f } == true
         }
         compose.waitForIdle()
     }
@@ -483,7 +402,6 @@ abstract class ChatSwipeCases {
                             updatedAt = 200,
                         ),
                     )
-            expectedPages = chats.size
             server.dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
