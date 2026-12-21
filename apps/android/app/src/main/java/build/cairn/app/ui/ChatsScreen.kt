@@ -269,6 +269,7 @@ internal fun ChatPage(
     var unconfirmedExpanded by rememberSaveable(id) { mutableStateOf(false) }
     BackHandler(fullscreen) { fullscreen = false }
     var choosing by rememberSaveable(id) { mutableStateOf(false) }
+    var navigationPull by remember(id) { mutableStateOf<NavigationPull?>(null) }
     fun openNavigation() {
         Analytics.track("conversation_drawer_opened")
         choosing = true
@@ -1196,9 +1197,9 @@ internal fun ChatPage(
             var headerHeight by remember { mutableIntStateOf(0) }
             var historyTop by remember { mutableIntStateOf(0) }
             var historyHeight by remember { mutableIntStateOf(0) }
-            val edges =
+            val navigationGesture =
                 if (!fullscreen)
-                    Modifier.conversationEdges(::openNavigation, ::openPanel) {
+                    Modifier.conversationNavigation({ navigationPull = it }, ::openNavigation) {
                         val top = historyTop - headerTop
                         top until (top + historyHeight)
                     }
@@ -1207,7 +1208,7 @@ internal fun ChatPage(
                 Modifier.fillMaxSize()
                     .padding(bottom = bottomInset)
                     .testTag("conversation-surface")
-                    .then(edges)
+                    .then(navigationGesture)
             ) {
                 val headerProject =
                     chat?.projectName ?: state.projects.find { it.id == project }?.name
@@ -1275,11 +1276,15 @@ internal fun ChatPage(
                             }
                         }
                     }
-                if (choosing) {
+                if (choosing || navigationPull != null) {
                     ChatDrawer(
                         left = true,
                         title = "Conversations",
-                        close = { choosing = false },
+                        close = {
+                            choosing = false
+                            navigationPull = null
+                        },
+                        pull = navigationPull,
                     ) { dismiss ->
                         ConversationList(
                             conversations.state?.chats.orEmpty(),

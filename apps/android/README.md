@@ -16,10 +16,11 @@ Performance reports are available in **Paramètres → Diagnostic des performanc
 Automatic sharing of technical performance reports with Beacon is enabled by default and can be disabled there.
 See [performance diagnostics](docs/PERFORMANCE.md) for collection scope and reproduction steps.
 
-Swipe inward from the left edge of an open conversation or tap the top-left
-button to search conversations and select another chat. Swipe inward from
-the right edge or tap the top-right button for messages, files and conversation
-tools. Opening a drawer keeps the current chat in place. Each conversation
+Swipe right from near the left edge of an open conversation to pull the
+conversation list along with your finger. You can also tap the top-left button
+to search conversations and select another chat. Tap the top-right button for
+messages, files and conversation tools. The right edge stays available for
+Android’s Back gesture. Opening a drawer keeps the current chat in place. Each conversation
 retains its draft and reading position. The composer keeps its editing gestures.
 
 Artifact previews slide under the finger, revealing the neighboring file
