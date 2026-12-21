@@ -1682,6 +1682,7 @@ impl Chat<'_> {
 
     /// Steers the turn with the user's new messages until it completes.
     async fn wait(&mut self, plan: &Value) -> Result<()> {
+        let mut publication = crate::chat_inbox::Publication::new(inbox(plan));
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while self.completed.is_none() {
@@ -1721,6 +1722,7 @@ impl Chat<'_> {
                 Some((question, result)) = self.samples.next(), if !self.samples.is_empty() => {
                     self.side_settled(question, result).await?;
                 }
+                () = publication.changed(), if !self.cancel.is_cancelled() => self.steer(plan).await?,
                 _ = interval.tick() => self.steer(plan).await?,
             }
         }

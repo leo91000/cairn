@@ -1865,6 +1865,8 @@ async fn execute(
     }
     turn.legacy_v1_recovery = false;
     active.store(true, Ordering::Relaxed);
+    let mut publication =
+        crate::chat_inbox::Publication::new(Path::new(text(turn.plan, "inputDirectory")));
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
@@ -1891,6 +1893,7 @@ async fn execute(
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             }
+            () = publication.changed(), if !cancel.is_cancelled() => turn.poll_inbox().await?,
             _ = timer.tick() => {
                 turn.poll_inbox().await?;
                 if turn.settling && turn.settle_when_idle().await? {

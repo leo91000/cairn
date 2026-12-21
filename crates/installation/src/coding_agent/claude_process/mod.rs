@@ -1704,6 +1704,7 @@ impl Turn<'_> {
         self.request_context().await?;
         self.submit_initial().await?;
         let mut buffer = Vec::new();
+        let mut publication = crate::chat_inbox::Publication::new(self.inbox);
         let mut timer = tokio::time::interval(Duration::from_millis(250));
         let mut auth_timer = tokio::time::interval(Duration::from_secs(30));
         auth_timer.tick().await;
@@ -1723,6 +1724,9 @@ impl Turn<'_> {
                 }
                 () = tokio::time::sleep_until(flush_at.unwrap_or_else(tokio::time::Instant::now)), if flush_at.is_some() => {
                     self.flush_preview().await?;
+                }
+                () = publication.changed(), if self.finishing.is_none() && !cancel.is_cancelled() => {
+                    self.poll_inbox().await?;
                 }
                 _ = timer.tick() => {
                     if self.finish_after_report().await? {

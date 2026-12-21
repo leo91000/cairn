@@ -2333,6 +2333,8 @@ async fn drive_acp(
     cancel: &CancellationToken,
     disk_failure: Option<&watch::Receiver<Option<Instant>>>,
 ) -> Result<Outcome> {
+    let mut publication =
+        crate::chat_inbox::Publication::new(Path::new(text(turn.plan, "inputDirectory")));
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     loop {
         let Transport::Acp(session) = &mut turn.transport else {
@@ -2442,6 +2444,7 @@ async fn drive_acp(
                     }
                 }
             }
+            () = publication.changed() => turn.poll_inbox(errors).await?,
         }
     }
 }
@@ -2463,6 +2466,8 @@ async fn drive(
     cancel: &CancellationToken,
     disk_failure: Option<&watch::Receiver<Option<Instant>>>,
 ) -> Result<Outcome> {
+    let mut publication =
+        crate::chat_inbox::Publication::new(Path::new(text(turn.plan, "inputDirectory")));
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     let mut previews = tokio::time::interval(SNAPSHOT_INTERVAL);
     let mut stdout_complete = true;
@@ -2492,6 +2497,7 @@ async fn drive(
                 turn.publish_headless_preview(false).await?;
                 previews.reset_after(headless_preview_interval(*turn.headless_preview_bytes));
             }
+            () = publication.changed(), if !stopping => turn.poll_inbox(errors).await?,
             _ = timer.tick(), if !stopping => {
                 turn.group.refresh();
                 turn.poll_inbox(errors).await?;
