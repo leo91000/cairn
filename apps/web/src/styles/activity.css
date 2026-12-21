@@ -934,6 +934,6 @@
   background: var(--color-variant);
 }
 
-/* Only the controls carry a surface. History paints through the gaps between them. */
+/* Keep the first line and scroll targets below the fading header. */
 .reading-chat .activity-scroll { scroll-padding-top: var(--chat-head); }
 .reading-chat .activity-conversation { padding-top: var(--chat-head); }

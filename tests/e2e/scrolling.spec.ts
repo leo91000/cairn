@@ -67,6 +67,26 @@ test('keeps activity scrolling inside the workspace', async ({ page, workspace }
       await page.keyboard.press('PageDown')
       await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBeGreaterThan(0)
       await expectSingleScroll(page)
+      // In landscape the skill menu and expanded plan can reach the header.
+      const dockOrder = await page.locator('.chat-dock').evaluate(dock => Number(getComputedStyle(dock).zIndex))
+      const backdrop = await page.locator('.reading-chat').evaluate((chat) => {
+        const layers = ['::before', '::after'].map(pseudo => getComputedStyle(chat, pseudo))
+        return layers.filter(layer => layer.backdropFilter.includes('blur(')).map(layer => ({
+          mask: layer.maskImage,
+          order: Number(layer.zIndex),
+          pointerEvents: layer.pointerEvents,
+          height: Number.parseFloat(layer.height),
+        }))
+      })
+      expect(backdrop.length).toBeGreaterThan(0)
+      for (const layer of backdrop) {
+        expect(layer.order).toBeLessThan(dockOrder)
+        expect(layer.mask).toContain('linear-gradient')
+        expect(layer.pointerEvents).toBe('none')
+        expect(layer.height).toBeGreaterThan(0)
+        expect(layer.height).toBeLessThan(box!.height)
+      }
+
       await scroller.evaluate((element) => {
         element.scrollTop = 0
         if (element instanceof HTMLElement)

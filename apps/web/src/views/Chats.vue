@@ -2612,6 +2612,26 @@ function key(event: KeyboardEvent) {
 .reading-chat {
   --chat-head: 76px;
 }
+/* A softer blur carries the transition into the first readable line. */
+.reading-chat::before,
+.reading-chat::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: calc(var(--chat-head) + env(safe-area-inset-top));
+  /* Above the history, below the composer and its popovers. */
+  z-index: 9;
+  pointer-events: none;
+}
+.reading-chat::before {
+  backdrop-filter: blur(2px);
+  mask-image: linear-gradient(to bottom, black 50%, transparent);
+}
+.reading-chat::after {
+  background: color-mix(in srgb, var(--color-canvas) 30%, transparent);
+  backdrop-filter: blur(12px);
+  mask-image: linear-gradient(to bottom, black 10%, transparent 85%);
+}
 .reading-chat .chat-header {
   position: absolute;
   top: max(8px, env(safe-area-inset-top));
