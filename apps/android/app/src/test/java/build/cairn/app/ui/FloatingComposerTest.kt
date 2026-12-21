@@ -1,9 +1,11 @@
 package build.cairn.app.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -13,6 +15,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalInputModeManager
@@ -27,11 +31,45 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28, 36], qualifiers = "w412dp-h915dp-mdpi")
 class FloatingComposerTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun headerFadeEndsAtTheFirstReadableLine() {
+        compose.setContent {
+            val list = rememberLazyListState(initialFirstVisibleItemScrollOffset = 120)
+            val gesture = rememberHistoryFollowGesture(list, false) {}
+            CairnTheme("light") {
+                Box(Modifier.width(200.dp).height(360.dp).testTag("viewport")) {
+                    ConversationHistory(
+                        Modifier.padding(top = 60.dp),
+                        list,
+                        gesture,
+                        overlap = 0.dp,
+                        bottomSpacing = 0.dp,
+                        header = 60.dp,
+                    ) {
+                        item("solid") {
+                            Box(Modifier.width(160.dp).height(800.dp).background(Color.Black))
+                        }
+                    }
+                }
+            }
+        }
+
+        val pixels = compose.onNodeWithTag("viewport").captureToImage().toPixelMap()
+        // The tint is stronger without hardware blur. Both paths should fade within the header.
+        val top = pixels[80, 5].red
+        val lower = pixels[80, 50].red
+        assertTrue("Header tint: $top", top > .2f)
+        assertTrue("Fade: $top to $lower", lower > .05f && lower < top * .8f)
+        assertTrue(pixels[80, 65].red < .05f)
+    }
 
     @Test
     fun focusAndPagingUseOnlyTheVisibleHistory() {

@@ -2,6 +2,7 @@
 
 package build.cairn.app.ui
 
+import android.os.Build
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -15,18 +16,33 @@ import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.withSaveLayer
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.offset
 
@@ -104,7 +120,9 @@ internal fun ConversationHistory(
         LocalHistoryTopInRoot provides if (top > 0) readableTopInRoot else 0,
     ) {
         LazyColumn(
-            modifier.underControls(extra, top),
+            modifier
+                .underControls(extra, top)
+                .headerBackdrop(top, MaterialTheme.colorScheme.background, state),
             state = state,
             overscrollEffect = rememberHistoryOverscroll(),
             contentPadding =
@@ -117,6 +135,57 @@ internal fun ConversationHistory(
             verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Top),
         ) {
             HistoryRows(this, original, paging).rows()
+        }
+    }
+}
+
+private fun Modifier.headerBackdrop(top: Int, background: Color, state: LazyListState): Modifier {
+    if (top == 0) return this
+
+    return drawWithCache {
+        val strip = Size(size.width, top.toFloat())
+        val fade =
+            Brush.verticalGradient(
+                0.3f to background,
+                0.65f to background.copy(alpha = .8f),
+                1f to Color.Transparent,
+                // The brush otherwise spans the full list, even when drawing a shorter rect.
+                endY = strip.height,
+            )
+        val history = obtainGraphicsLayer()
+        val backdrop = obtainGraphicsLayer()
+        val radius = 4.dp.toPx()
+        backdrop.clip = true
+        backdrop.renderEffect = BlurEffect(radius, radius, TileMode.Clamp)
+        val bounds = Rect(Offset.Zero, strip)
+        val paint = Paint()
+
+        onDrawWithContent {
+            if (!state.canScrollBackward) {
+                drawContent()
+                return@onDrawWithContent
+            }
+
+            if (
+                Build.VERSION.SDK_INT < 31 || !drawContext.canvas.nativeCanvas.isHardwareAccelerated
+            ) {
+                drawContent()
+                drawRect(fade, size = strip)
+                return@onDrawWithContent
+            }
+
+            // Replay the list's drawing commands, limiting the blur to the covered rows.
+            history.record { this@onDrawWithContent.drawContent() }
+            drawLayer(history)
+            backdrop.record(IntSize(size.width.toInt(), top)) {
+                drawRect(background)
+                drawLayer(history)
+                drawRect(background, alpha = .3f)
+            }
+            drawContext.canvas.withSaveLayer(bounds, paint) {
+                drawLayer(backdrop)
+                drawRect(fade, size = strip, blendMode = BlendMode.DstIn)
+            }
         }
     }
 }
