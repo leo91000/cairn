@@ -422,13 +422,13 @@ impl RecoveryTickets {
     }
 }
 
-pub(super) async fn preserve_recovery_exit(path: &Path, attempt: &str, owner: &str) -> Result<()> {
+pub(super) async fn record_recovery_owner(path: &Path, attempt: &str, owner: &str) -> Result<()> {
     // The association must survive removal of this sibling's active marker.
     // It only selects an existing wait ticket, never a workload to stop.
     if attempt != owner {
         atomic_write(&path.with_extension("recovery-owner"), owner.as_bytes()).await?;
     }
-    preserve_interrupted_exit(path).await
+    Ok(())
 }
 
 pub(super) struct RecoveryWork {
@@ -550,6 +550,12 @@ impl super::super::cleanup::Work for RecoveryWork {
         // exceeds its observation budget and the workload fence is confirmed.
         self.recovery.confirm_fence();
         self.progress.lock().await.attempts = self.fenced.clone();
+
+        // Leave the fence observable if an owner write stalls before any
+        // exit exists. No active marker is removed until every write settles.
+        for (attempt, path) in self.fenced.as_ref().unwrap() {
+            record_recovery_owner(path, attempt, &self.attempt).await?;
+        }
         directory::recover_completed(&self.state, &self.run, &self.attempt).await?;
         super::super::suspension::recover(&self.state, &self.attempt).await?;
         match tokio::fs::remove_file(self.state.join("native-preparations").join(&self.attempt))
@@ -564,7 +570,7 @@ impl super::super::cleanup::Work for RecoveryWork {
         let mut progress = self.progress.lock().await;
         for (attempt, path) in self.fenced.as_ref().unwrap() {
             super::super::suspension::recover(&self.state, attempt).await?;
-            preserve_recovery_exit(path, attempt, &self.attempt).await?;
+            preserve_interrupted_exit(path).await?;
             match tokio::fs::remove_file(self.state.join("native-preparations").join(attempt)).await
             {
                 Ok(()) => {}
@@ -859,6 +865,58 @@ mod tests {
         );
         // Stop still fences the whole conversation.
         assert_eq!(controller.stopped_result(&attempt).await, value);
+    }
+
+    #[test]
+    fn stalled_sibling_owner_write_leaves_fence_observable_before_exit() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_root, controller) = super::super::tests::fixture().await;
+            let owner = crate::config::id();
+            let sibling = crate::config::id();
+            let marker = controller.file(&sibling, "active");
+            let run = crate::config::id();
+            std::fs::write(&marker, &run).unwrap();
+            let progress = Arc::new(Mutex::new(RecoveryProgress::default()));
+            let mut work = RecoveryWork {
+                recovery: Arc::default(),
+                state: controller.state.clone(),
+                run,
+                attempt: owner.clone(),
+                fenced: Some(vec![(sibling.clone(), marker.clone())]),
+                progress: progress.clone(),
+            };
+
+            // Hold the only blocking thread at the first metadata operation.
+            let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = blocked.blocking_recv();
+            });
+            let mut recovery = std::pin::pin!(work.run());
+            assert!(futures_util::poll!(&mut recovery).is_pending());
+            let current = progress.try_lock().expect("observer must see the fence");
+            assert!(!controller.file(&sibling, "exit").exists());
+            assert!(!marker.with_extension("recovery-owner").exists());
+
+            // Keep the worker suspended while the deadline observer publishes.
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            record_recovery_pending(
+                &controller.state,
+                &owner,
+                current.attempts.as_ref().unwrap(),
+                "stalled",
+            )
+            .await
+            .unwrap();
+            let result = controller.stopped_result(&sibling).await;
+            assert!(crate::runner::native_cleanup_failure(&result, &sibling).is_some());
+            assert!(marker.exists());
+        });
     }
 
     #[test]

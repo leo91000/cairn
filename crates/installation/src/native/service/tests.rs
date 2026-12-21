@@ -2701,9 +2701,10 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
     );
 
     // Pause startup recovery between publishing the exit and removing the active marker.
-    cleanup::preserve_recovery_exit(&marker, &attempt, &owner)
+    cleanup::record_recovery_owner(&marker, &attempt, &owner)
         .await
         .unwrap();
+    preserve_interrupted_exit(&marker).await.unwrap();
     let response = handler(
         State(controller.clone()),
         request(&format!("/runs/{attempt}/wait"), &json!({})),
