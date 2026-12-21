@@ -201,6 +201,25 @@ abstract class ChatSwipeCases {
     }
 
     @Test
+    fun tableHeadingsStayBelowTheFloatingHeader() {
+        val rows = (1..48).joinToString("\n") { "| T$it | 10:00 |" }
+        withChats(single = true, lastReply = "| Train | Départ |\n| --- | --- |\n$rows") {
+            open("Chat récent")
+            val bottom =
+                compose
+                    .onNodeWithTag("conversation-header")
+                    .fetchSemanticsNode()
+                    .boundsInRoot
+                    .bottom
+            val headings = compose.onAllNodesWithTag("table-heading", useUnmergedTree = true)
+            headings.assertCountEquals(2)
+            for (heading in headings.fetchSemanticsNodes()) {
+                Assert.assertEquals(bottom, heading.boundsInRoot.top, 2f)
+            }
+        }
+    }
+
+    @Test
     fun edgeSwipesOpenOppositeDrawersWithoutMovingTheConversation() = withChats {
         open("Chat récent")
         val screenWidth = compose.onRoot().getUnclippedBoundsInRoot().right
@@ -364,6 +383,7 @@ abstract class ChatSwipeCases {
         canAskSideQuestion: Boolean = false,
         paginated: Boolean = false,
         slowNeighbor: Boolean = false,
+        lastReply: String? = null,
         running: Boolean = false,
         test: () -> Unit,
     ) {
@@ -457,16 +477,22 @@ abstract class ChatSwipeCases {
                                                                 put("type", "agent_message")
                                                                 put(
                                                                     "text",
-                                                                    "Réponse **$it** de ${chat.title}. " +
-                                                                        "Du contenu sélectionnable pour faire défiler l’historique. "
-                                                                            .repeat(
-                                                                                if (
-                                                                                    running &&
-                                                                                        it == 13
-                                                                                )
-                                                                                    80
-                                                                                else 12
-                                                                            ),
+                                                                    if (
+                                                                        it == 30 &&
+                                                                            lastReply != null
+                                                                    )
+                                                                        lastReply
+                                                                    else
+                                                                        "Réponse **$it** de ${chat.title}. " +
+                                                                            "Du contenu sélectionnable pour faire défiler l’historique. "
+                                                                                .repeat(
+                                                                                    if (
+                                                                                        running &&
+                                                                                            it == 13
+                                                                                    )
+                                                                                        80
+                                                                                    else 12
+                                                                                ),
                                                                 )
                                                             }
                                                     )

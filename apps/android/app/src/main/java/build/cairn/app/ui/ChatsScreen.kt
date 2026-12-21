@@ -1932,6 +1932,7 @@ internal fun ChatPage(
                                     state = listState,
                                     gesture = followGesture,
                                     overlap = overlap,
+                                    readableTopInRoot = historyTop,
                                     // Notices above the list must stay unobscured.
                                     header =
                                         if (!fullscreen && historyTop == headerTop + headerHeight)

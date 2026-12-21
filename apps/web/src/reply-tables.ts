@@ -145,6 +145,9 @@ export class ReplyTables {
       panel.classList.toggle('pin-first', total * shares[0]! / 100 < width * 0.6)
     }
 
+    // Inline headings stick just below any floating conversation controls.
+    const inset = this.viewport ? Number.parseFloat(getComputedStyle(this.viewport).scrollPaddingTop) || 0 : 0
+    const top = (this.viewport?.getBoundingClientRect().top ?? 0) + inset
     for (const panel of this.panels.keys()) {
       const area = panel.lastElementChild as HTMLElement
       const { scrollLeft, scrollWidth, clientWidth } = area
@@ -155,7 +158,6 @@ export class ReplyTables {
       const head = table.tHead
       if (!head || panel === this.modal?.grid)
         continue
-      const top = this.viewport?.getBoundingClientRect().top ?? 0
       const shift = Math.min(top - table.getBoundingClientRect().top, table.offsetHeight - head.offsetHeight)
       head.style.transform = shift > 0 ? `translateY(${shift}px)` : ''
     }

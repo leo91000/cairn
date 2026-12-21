@@ -263,6 +263,25 @@ test('switching conversations never shows the previous one and reopens saved one
   }
 })
 
+test('inline table headings stay below the floating conversation controls', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 390, height: 740 })
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  workspace.service.chatRun(chat.id, 'Train timetable')
+  const rows = Array.from({ length: 48 }, (_, index) => `| T${index} | 10:00 |`)
+  const text = ['| Train | Departure |', '| --- | --- |', ...rows].join('\n')
+  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'trains', type: 'agent_message', text } })
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+
+  const feed = page.getByRole('region', { name: 'Activity output' })
+  const corner = feed.getByRole('columnheader', { name: 'Train' })
+  await expect(corner).toBeVisible()
+  await feed.evaluate(el => el.scrollTop = 320)
+  const controls = await page.locator('.chat-header').boundingBox()
+  await expect.poll(async () => (await corner.boundingBox())!.y).toBeGreaterThanOrEqual(controls!.y + controls!.height - 1)
+  await expect.poll(async () => (await corner.boundingBox())!.y).toBeLessThan(controls!.y + controls!.height + 30)
+})
+
 test('a slow conversation opens on a loader, then returns to the previous reading position at once', async ({ page, workspace }) => {
   test.setTimeout(60000)
   await useRelayForHttpMocks(page)

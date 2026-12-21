@@ -63,6 +63,7 @@ internal fun ConversationHistory(
     overlap: Dp,
     bottomSpacing: Dp,
     header: Dp = 0.dp,
+    readableTopInRoot: Int = 0,
     rows: HistoryRows.() -> Unit,
 ) {
     val original = LocalBringIntoViewSpec.current
@@ -98,7 +99,10 @@ internal fun ConversationHistory(
             else -> false
         }
     }
-    CompositionLocalProvider(LocalBringIntoViewSpec provides relocation) {
+    CompositionLocalProvider(
+        LocalBringIntoViewSpec provides relocation,
+        LocalHistoryTopInRoot provides if (top > 0) readableTopInRoot else 0,
+    ) {
         LazyColumn(
             modifier.underControls(extra, top),
             state = state,
