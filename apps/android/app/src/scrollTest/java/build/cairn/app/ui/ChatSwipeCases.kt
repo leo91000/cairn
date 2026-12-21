@@ -105,14 +105,14 @@ abstract class ChatSwipeCases {
         }
 
     @Test
-    fun savedSideAnswersStayAccessibleInFullscreen() =
+    fun savedSideAnswersStayAccessibleAfterBrowsingPrompts() =
         withChats(single = true, sideAnswer = true) {
             open("Chat récent")
             compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-            compose.onNodeWithText("Plein écran").performClick()
-            compose.onNodeWithContentDescription("Quitter le plein écran").assertExists()
+            compose.onNodeWithText("Plein écran").assertDoesNotExist()
+            compose.onNodeWithText("Aller à un message").performClick()
             compose.onNodeWithTag("side-question-button").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+            compose.onNodeWithContentDescription("Retour au panneau").performClick()
             compose.onNodeWithTag("side-question-button").performClick()
             compose.onNodeWithContentDescription("Revenir au message d’origine").assertExists()
             compose.onNodeWithContentDescription("Retour au panneau").performClick()

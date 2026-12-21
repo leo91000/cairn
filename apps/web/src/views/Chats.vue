@@ -128,7 +128,6 @@ import {
   Link,
   LoaderCircle,
   Lock,
-  Maximize2,
   Minimize2,
   NotebookPen,
   PanelLeft,
@@ -691,11 +690,11 @@ const chatStatus = computed(() => {
 })
 const headerState = computed(() => detail.value ? headerStatus(chatStatus.value) : null)
 // A conversation not created yet already names the project it will start in; one still loading waits.
-const headerProject = computed(() => {
-  if (heading.value)
-    return heading.value.projectName
-  return route.params.id ? undefined : state.projects.find(project => project.id === projectId.value)?.name
+const panelProject = computed(() => {
+  const id = route.params.id ? heading.value?.projectId : projectId.value
+  return state.projects.find(project => project.id === id)
 })
+const headerProject = computed(() => heading.value?.projectName ?? panelProject.value?.name)
 // The panel shows work on the agent avatar.
 const working = computed(() => !diskWait.value && detail.value?.execution?.status === 'running' && !detail.value.paused && !suspended.value && !quota.value)
 // Keep the route available in the accessible title description.
@@ -1422,16 +1421,6 @@ const conversationActions = computed(() => {
     })
   }
 
-  // A deleted conversation shows no activity to enlarge.
-  if (chat?.execution && !inactive.value) {
-    actions.push({
-      id: 'fullscreen',
-      label: 'Open activity fullscreen',
-      icon: Maximize2,
-      run: () => activity.value?.enterFullscreen(),
-    })
-  }
-
   if (chat && !inactive.value && state.installationRole === 'owner') {
     actions.push({
       id: 'live',
@@ -1497,10 +1486,10 @@ const panelProps = computed(() => ({
     context: detail.value?.execution ? context.value : undefined,
   },
   requester: heading.value?.requester,
-  actions: conversationActions.value.filter(item => item.id !== 'fullscreen' || !activity.value?.fullscreen),
+  actions: conversationActions.value,
   onAction: detailAction,
   project: headerProject.value,
-  origin: state.projects.find(project => project.id === detail.value?.projectId)?.origin,
+  origin: panelProject.value?.origin,
   prompts: activity.value?.prompts ?? [],
   files: files.value,
   node: detail.value?.execution?.nodeId || nodeExecution.value?.relevant ? nodeExecution.value : undefined,
@@ -1518,6 +1507,14 @@ const panelProps = computed(() => ({
   onFiles: openPanelFiles,
   onLoad: () => activity.value?.loadOlder(),
   onJump: selectPrompt,
+  onLatest: async () => {
+    if (!docked.value) {
+      closePanel()
+      await nextTick()
+    }
+
+    activity.value?.followLatest()
+  },
 }))
 
 async function action(name: 'pause' | 'stop' | 'compact', body?: { paused?: boolean }) {
@@ -2009,7 +2006,7 @@ function key(event: KeyboardEvent) {
         <aside
           v-if="panelOpen"
           v-show="!subagentTeam"
-          class="absolute right-6 top-1/2 z-10 flex max-h-[calc(100%-168px)] w-88 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-line/80 bg-raised shadow-[0_3px_8px_#10182806,0_14px_38px_#1018280d]"
+          class="absolute right-6 top-1/2 z-10 flex h-[min(41rem,calc(100%-168px))] w-88 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-line/80 bg-raised shadow-[0_3px_8px_#10182806,0_14px_38px_#1018280d]"
           aria-label="Conversation panel"
         >
           <ConversationPanel ref="overview" v-bind="panelProps" />
@@ -2191,7 +2188,7 @@ function key(event: KeyboardEvent) {
             :loading="catchingUp"
             :trimmed="0"
             :skills="skillNames"
-            :subagent-bar="panelOpen && subagentBar"
+            :subagent-bar="!!overview?.home && panelOpen && subagentBar"
             :can-ask="!readOnly && !!detail?.canAskSideQuestion"
             :fork-sources="forkSources"
             :side-questions="sideQuestionCounts"

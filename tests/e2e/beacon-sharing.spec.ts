@@ -393,7 +393,9 @@ test('owner shares an installation and member works without management controls'
 
     // Renaming stays available to members without permission to direct the agent.
     const { action } = await openChatDetails(member)
+    await action('Actions').click()
     await expect(action('Compact context')).toHaveCount(0)
+    await action('Conversation').click()
     await action('Rename conversation').click()
     const rename = member.getByRole('dialog', { name: 'Rename conversation', exact: true })
     await rename.getByRole('textbox', { name: 'Title', exact: true }).fill('Shared conversation renamed by member')
