@@ -265,7 +265,7 @@ fn conditions() -> Vec<RuleCatalogEntry> {
         entry(
             "ruleConversationWorking",
             "A conversation started by this rule is working",
-            "True while any active conversation started by this rule has a turn queued, running or waiting for a wakeup. An unanswered question alone does not count.",
+            "True while any active conversation started by this rule has a runnable queued turn, an execution, a wakeup or a pending continuation. A queue held by a pause, an unanswered question and standalone compaction do not count.",
         ),
     ]
 }

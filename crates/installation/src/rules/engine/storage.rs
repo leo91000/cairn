@@ -121,7 +121,7 @@ impl Db<'_> {
         error: Option<&str>,
     ) -> Result<()> {
         let terminal = matches!(status, "completed" | "failed" | "stopped");
-        if terminal && t.actions == t.cursor.skipped {
+        if terminal && t.actions == t.cursor.skipped && t.cursor.overlap.is_none() {
             let removed = self
                 .0
                 .execute("DELETE FROM hook_rule_triggerings WHERE id=?", [&t.id])?;
@@ -133,7 +133,10 @@ impl Db<'_> {
         }
         let finished = terminal.then(now);
         let cursor = if terminal {
-            Cursor::default()
+            Cursor {
+                overlap: t.cursor.overlap.clone(),
+                ..Cursor::default()
+            }
         } else {
             t.cursor.clone()
         };

@@ -252,8 +252,9 @@ pub enum RuleCondition {
         #[schemars(range(min = 1, max = 10080))]
         window_minutes: u32,
     },
-    /// A conversation started by this rule has a turn queued, running or waiting for a wakeup.
-    /// An unanswered question alone does not count.
+    /// A conversation started by this rule has runnable input, a queued or active
+    /// execution, a wakeup or a pending continuation. Held input, an unanswered
+    /// question and standalone context compaction alone do not count.
     RuleConversationWorking {},
 }
 
@@ -545,6 +546,16 @@ pub struct HookRuleWarning {
     pub message: String,
 }
 
+/// A conversation started by this rule was working. The reference is present
+/// only for viewers who can read the triggering details and the conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HookRuleOverlap {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub conversation_id: Option<Uuid>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HookRule {
@@ -557,6 +568,10 @@ pub struct HookRule {
     /// Empty when the rule triggers.
     pub blocks: Vec<HookRuleBlock>,
     pub allowed: HookRuleAllowed,
+    /// The same conversation still works after three consecutive overlaps. Scheduling continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub repeated_overlap: Option<HookRuleOverlap>,
     pub warnings: Vec<HookRuleWarning>,
     /// Whether this version may reach native agents and conversations.
     pub native_authority: bool,
@@ -599,6 +614,10 @@ pub struct HookRuleSummary {
     pub tool_instance_ids: Vec<PluginInstanceId>,
     pub blocks: Vec<HookRuleBlock>,
     pub allowed: HookRuleAllowed,
+    /// The same conversation still works after three consecutive overlaps. Scheduling continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub repeated_overlap: Option<HookRuleOverlap>,
     /// Next scheduled occurrence for an active clock rule, in epoch milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0, max = 9007199254740991_i64))]
@@ -1006,6 +1025,11 @@ pub struct HookRuleTriggering {
         pattern("^(running|waiting|retrying|completed|failed|stopped)$")
     )]
     pub status: HookRuleTriggeringStatus,
+    /// Last launch skipped because a rule conversation was working, or a
+    /// positive working check followed by completion without an action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub overlap: Option<HookRuleOverlap>,
     pub actions: u32,
     #[schemars(range(min = 0, max = 9007199254740991_i64))]
     #[ts(type = "number")]
@@ -1050,8 +1074,8 @@ pub struct ListHookRuleTriggeringsInput {
 pub struct ListHookRuleTriggeringsOutput {
     /// Newest first, without their details.
     pub triggerings: Vec<HookRuleTriggering>,
-    /// Triggerings that ended without any action in the last 24 hours. They are not
-    /// kept and do not count against the hourly caps.
+    /// Quiet events without an action or a recorded overlap in the last 24 hours.
+    /// These are counted only by hour and consume no hourly budget.
     pub without_effect: u32,
     /// Events refused for this rule's capacity, admission deadline or recorded-data budget in the last 24 hours. No payload is retained.
     #[serde(default, skip_serializing_if = "Option::is_none")]

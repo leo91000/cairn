@@ -683,10 +683,11 @@ async fn check_clock_overlap(handler: Option<&str>) {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // 2. Create a cron Clock rule with !ruleConversationWorking guard.
+    // Keep the next automatic occurrence clear of the manual overlap checks.
+    let hour = (now() / 3_600_000 + 6) % 24;
     let mut def = schedule_rule_definition(
         "Morning triage",
-        &json!({ "type": "clock", "cron": "*/5 * * * *", "timezone": "UTC" }),
+        &json!({ "type": "clock", "cron": format!("0 {hour} * * *"), "timezone": "UTC" }),
     );
     if let Some(code) = handler {
         app.service
@@ -709,8 +710,8 @@ async fn check_clock_overlap(handler: Option<&str>) {
     assert!(created["nextRun"].as_i64().is_some());
     assert_eq!(created["allowed"]["runNow"], true);
 
-    // 3. Rewind next_run 2 hours into the past to simulate downtime catch-up.
-    let missed = now() - 2 * 3_600_000;
+    // Simulate two missed occurrences and catch up only once.
+    let missed = created["nextRun"].as_i64().unwrap() - 2 * 86_400_000;
     let rule_id_db = rule_id.clone();
     app.service
         .store
@@ -819,9 +820,43 @@ async fn check_clock_overlap(handler: Option<&str>) {
             .count()
     };
 
-    // A pause holds queued input, so the overlap guard still sees the first chat.
-    app.service.chat_pause(&first_chat_id, true).await.unwrap();
-    assert_eq!(run_now_and_count().await, 1);
+    // Runnable input blocks overlap. Only the third consecutive skip warns.
+    let path = format!("/api/hook-rules/{rule_id}");
+    for attempt in 1..=3 {
+        assert_eq!(run_now_and_count().await, 1);
+        let (_, detail) = app.request(&app.owner, "GET", &path, Value::Null).await;
+        assert_eq!(detail["blocks"], json!([]));
+        assert!(detail["nextRun"].is_number());
+        if attempt < 3 {
+            assert!(detail.get("repeatedOverlap").is_none());
+        } else {
+            assert_eq!(detail["repeatedOverlap"]["conversationId"], first_chat_id);
+        }
+    }
+
+    let history_path = format!("{path}/triggerings");
+    for (who, visible) in [(&app.owner, true), (&app.member, false)] {
+        let (_, history) = app.request(who, "GET", &history_path, Value::Null).await;
+        let entries = history["triggerings"].as_array().unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(history["withoutEffect"], 0);
+        let expected = if visible {
+            json!({ "conversationId": first_chat_id })
+        } else {
+            json!({})
+        };
+        for entry in &entries[..3] {
+            assert_eq!(entry["overlap"], expected);
+        }
+        let detail_path = format!("/api/hook-rule-triggerings/{}", text(&entries[0], "id"));
+        let (_, detail) = app.request(who, "GET", &detail_path, Value::Null).await;
+        assert_eq!(detail["overlap"], expected);
+        if !visible {
+            assert!(!detail.to_string().contains(&first_chat_id));
+            let (_, rule) = app.request(who, "GET", &path, Value::Null).await;
+            assert_eq!(rule["repeatedOverlap"], expected);
+        }
+    }
     if handler.is_some_and(|code| code.contains("unlessRuleWorking")) {
         let rule = rule_id.clone();
         let started: String = app
@@ -838,6 +873,10 @@ async fn check_clock_overlap(handler: Option<&str>) {
             .unwrap();
         assert_eq!(started, "false", "the skipped launch continues the handler");
     }
+
+    app.service.chat_pause(&first_chat_id, true).await.unwrap();
+    let (_, paused) = app.request(&app.owner, "GET", &path, Value::Null).await;
+    assert!(paused.get("repeatedOverlap").is_none());
 
     // 6. Once the first conversation finishes its turn — even with an unanswered pending
     //    question — RuleConversationWorking is false, so run_now starts a second chat!

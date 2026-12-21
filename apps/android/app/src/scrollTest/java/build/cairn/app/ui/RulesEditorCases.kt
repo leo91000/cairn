@@ -65,6 +65,25 @@ abstract class RulesEditorCases {
     }
 
     @Test
+    fun overlapLinksOnlyVisibleConversations() {
+        var opened = ""
+        compose.setContent {
+            CairnTheme {
+                Column {
+                    RuleOverlapNotice(buildJsonObject {}, false) { fail() }
+                    RuleOverlapNotice(buildJsonObject { put("conversationId", "chat") }, true) {
+                        opened = it
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("Lancement ignoré", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("trois chevauchements", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Voir la conversation en cause").performClick()
+        assertEquals("chat", opened)
+    }
+
+    @Test
     fun versionsLoadOlderSnapshotsOnDemand() {
         compose.setContent {
             CairnTheme {

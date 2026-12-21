@@ -115,6 +115,7 @@ export type AnalyticsEventName
     | 'rule_created'
     | 'rule_updated'
     | 'rule_toggled'
+    | 'rule_overlap_opened'
     | 'rule_deleted'
     | 'node_token_created'
     | 'node_updated'

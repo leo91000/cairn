@@ -58,10 +58,12 @@ pub(crate) struct Cursor {
     /// The authors quota conditions examined, to whom the triggering counts once it acts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authors: Vec<String>,
-    /// Actions that were launches skipped by `unlessRuleWorking`. A triggering whose
-    /// actions were all skipped had no effect and is not kept, like a guarded schedule.
+    /// Number of skipped launches, including those from older checkpoints.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped: u32,
+    /// Engine-only history metadata. Never passed to a handler or step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap: Option<String>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -114,6 +116,7 @@ impl Default for Cursor {
             count: 0,
             authors: Vec::new(),
             skipped: 0,
+            overlap: None,
         }
     }
 }
