@@ -54,7 +54,7 @@ abstract class ConversationRetentionCases {
                         load = { ConversationRetention(7, 0) },
                         save = {
                             saves += it
-                            ConversationRetention(it.inactivityDays, it.nativeStartReserve ?: 0)
+                            ConversationRetention(it.inactivityDays, it.nativeReserveGiB ?: 0)
                         },
                     )
                 }
@@ -62,12 +62,12 @@ abstract class ConversationRetentionCases {
         }
         compose.onNodeWithText("Jours d’inactivité").performScrollTo().assertTextContains("7")
         compose.onNodeWithText("Jours d’inactivité").performTextReplacement("14")
-        val reserve = compose.onNodeWithText("Démarrages en réserve par nœud natif")
+        val reserve = compose.onNodeWithText("Espace libre visé par nœud natif (Gio)")
         val save = compose.onNodeWithText("Enregistrer les réglages")
         reserve.performScrollTo().assertTextContains("0")
-        reserve.performTextReplacement("5")
+        reserve.performTextReplacement("65536")
         save.performScrollTo().assertIsNotEnabled()
-        reserve.performScrollTo().performTextReplacement("3")
+        reserve.performScrollTo().performTextReplacement("97")
         save.performScrollTo().performClick()
         compose.onNodeWithText("Enregistrer les réglages ?").assertExists()
         compose
@@ -76,14 +76,14 @@ abstract class ConversationRetentionCases {
                 substring = true,
             )
             .assertExists()
-        compose.onNodeWithText("avant un nouveau démarrage", substring = true).assertExists()
+        compose.onNodeWithText("97 Gio disponibles", substring = true).assertExists()
         assertEquals(emptyList<SetConversationRetentionInput>(), saves.toList())
         compose.onNodeWithText("Annuler").performClick()
         assertEquals(emptyList<SetConversationRetentionInput>(), saves.toList())
         save.performClick()
         compose.onNodeWithText("Confirmer").performClick()
         compose.waitUntil { saves.size == 1 }
-        assertEquals(listOf(SetConversationRetentionInput(14, 3)), saves.toList())
+        assertEquals(listOf(SetConversationRetentionInput(14, 97)), saves.toList())
         compose.onNodeWithText("Réglages enregistrés").assertExists()
         compose.onNodeWithText("Jours d’inactivité").performScrollTo().performTextReplacement("-1")
         save.performScrollTo().assertIsNotEnabled()
@@ -92,7 +92,7 @@ abstract class ConversationRetentionCases {
         compose.onNodeWithText("Confirmer").performClick()
         compose.waitUntil { saves.size == 2 }
         assertEquals(
-            listOf(SetConversationRetentionInput(14, 3), SetConversationRetentionInput(0, 3)),
+            listOf(SetConversationRetentionInput(14, 97), SetConversationRetentionInput(0, 97)),
             saves.toList(),
         )
     }
@@ -111,7 +111,7 @@ abstract class ConversationRetentionCases {
                         load = { if (loads.getAndIncrement() == 0) loaded else reloaded.await() },
                         save = {
                             saves += it
-                            ConversationRetention(it.inactivityDays, it.nativeStartReserve)
+                            ConversationRetention(it.inactivityDays, it.nativeReserveGiB)
                         },
                     )
                 }
@@ -119,7 +119,7 @@ abstract class ConversationRetentionCases {
         }
         compose.onNodeWithText("Jours d’inactivité").performScrollTo().performTextReplacement("7")
         compose
-            .onNodeWithText("Démarrages en réserve par nœud natif")
+            .onNodeWithText("Espace libre visé par nœud natif (Gio)")
             .performScrollTo()
             .performTextReplacement("0")
         compose.onNodeWithText("Enregistrer les réglages").performScrollTo().performClick()
@@ -134,7 +134,7 @@ abstract class ConversationRetentionCases {
         reloaded.complete(loaded)
         compose.onNodeWithText("Jours d’inactivité").performScrollTo().assertTextContains("0")
         compose
-            .onNodeWithText("Démarrages en réserve par nœud natif")
+            .onNodeWithText("Espace libre visé par nœud natif (Gio)")
             .performScrollTo()
             .assertTextContains("3")
     }
@@ -155,7 +155,7 @@ abstract class ConversationRetentionCases {
                 }
             }
         }
-        compose.onNodeWithText("Démarrages en réserve par nœud natif").assertDoesNotExist()
+        compose.onNodeWithText("Espace libre visé par nœud natif (Gio)").assertDoesNotExist()
         compose.onNodeWithText("Jours d’inactivité").performScrollTo().performTextReplacement("5")
         compose.onNodeWithText("Enregistrer les réglages").performScrollTo().performClick()
         compose.onNodeWithText("Confirmer").performClick()
@@ -174,7 +174,7 @@ abstract class ConversationRetentionCases {
                         save = {
                             attempts++
                             if (attempts == 1) error("Enregistrement impossible")
-                            ConversationRetention(it.inactivityDays, it.nativeStartReserve ?: 0)
+                            ConversationRetention(it.inactivityDays, it.nativeReserveGiB ?: 0)
                         },
                     )
                 }

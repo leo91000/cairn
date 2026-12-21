@@ -282,7 +282,9 @@ impl Service {
         authorize.recheck().await?;
         let input: cairn_contracts::SetConversationRetentionInput = serde_json::from_value(input)
             .map_err(|_| {
-            Error::bad("Specify whole numbers for inactivity days and reserved starts.")
+            Error::bad(
+                "Specify whole numbers for inactivity days and the disk reserve (0 to 65535 GiB).",
+            )
         })?;
         input.validate().map_err(Error::bad)?;
         let result = self
@@ -291,8 +293,12 @@ impl Service {
                 authorize.authorize(db)?;
                 let mut policy = retention(db)?;
                 policy.inactivity_days = input.inactivity_days;
-                if let Some(starts) = input.native_start_reserve {
-                    policy.native_start_reserve = Some(starts);
+                if let Some(gib) = input.native_reserve_gi_b.or_else(|| {
+                    input
+                        .native_start_reserve
+                        .map(|starts| u16::from(starts) * 8)
+                }) {
+                    policy.native_reserve_gi_b = Some(gib);
                 }
                 db.save_conversation_retention(&policy)?;
                 let value = serde_json::to_value(&policy)?;
@@ -510,7 +516,7 @@ impl Service {
                 let policy = retention(db)?;
                 let cutoff = cutoff(&policy);
                 let reserve =
-                    cutoff.is_some() && policy.native_start_reserve.unwrap_or_default() > 0;
+                    cutoff.is_some() && policy.native_reserve_gi_b.unwrap_or_default() > 0;
                 let mut due = Vec::new();
                 for chat in db.conversations()? {
                     if purge_due(&chat) || inactive_due(&chat, cutoff) {

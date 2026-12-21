@@ -221,25 +221,31 @@ fn decode_enum(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<Conve
         .transpose()
 }
 
+const NATIVE_RESERVE_GIB: &str = "conversation-retention:native-reserve-gib";
 const NATIVE_START_RESERVE: &str = "conversation-retention:native-start-reserve";
 
 impl Db<'_> {
     pub fn conversation_retention(&self) -> Result<cairn_contracts::ConversationRetention> {
-        let (days, starts): (Option<u32>, Option<String>) = self
+        // Read both settings in one snapshot, including before the first GiB save.
+        let (days, gib, starts): (Option<u32>, Option<String>, Option<String>) = self
             .0
             .prepare_cached(
                 "SELECT (SELECT inactivity_days FROM conversation_retention WHERE singleton=1),
-                    (SELECT data FROM kv WHERE key=?1)",
+                    (SELECT data FROM kv WHERE key=?1),
+                    (SELECT data FROM kv WHERE key=?2)",
             )?
-            .query_row([NATIVE_START_RESERVE], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            .query_row([NATIVE_RESERVE_GIB, NATIVE_START_RESERVE], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
         let defaults = cairn_contracts::ConversationRetention::default();
+        let reserve = match (gib, starts) {
+            (Some(value), _) => Some(serde_json::from_str(&value)?),
+            (None, Some(value)) => Some(u16::from(serde_json::from_str::<u8>(&value)?) * 8),
+            (None, None) => defaults.native_reserve_gi_b,
+        };
         Ok(cairn_contracts::ConversationRetention {
             inactivity_days: days.unwrap_or(defaults.inactivity_days),
-            native_start_reserve: starts
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?
-                .or(defaults.native_start_reserve),
+            native_reserve_gi_b: reserve,
         })
     }
 
@@ -250,14 +256,12 @@ impl Db<'_> {
         if policy.inactivity_days > 36500 {
             return Err(Error::bad("Choose a whole number of days from 0 to 36500."));
         }
-        let starts = policy.native_start_reserve.unwrap_or_default();
-        if starts > 4 {
-            return Err(Error::bad(
-                "Choose a whole number of reserved starts from 0 to 4.",
-            ));
-        }
         self.0.prepare_cached("INSERT INTO conversation_retention VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET inactivity_days=excluded.inactivity_days")?.execute([policy.inactivity_days])?;
-        self.set_as(NATIVE_START_RESERVE, &starts, None)
+        self.set_as(
+            NATIVE_RESERVE_GIB,
+            &policy.native_reserve_gi_b.unwrap_or_default(),
+            None,
+        )
     }
 
     pub fn conversation(&self, id: &str) -> Result<Option<Conversation>> {

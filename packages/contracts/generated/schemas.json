@@ -3390,9 +3390,9 @@
           "minimum": 0,
           "type": "integer"
         },
-        "nativeStartReserve": {
-          "format": "uint8",
-          "maximum": 4,
+        "nativeReserveGiB": {
+          "format": "uint16",
+          "maximum": 65535,
           "minimum": 0,
           "type": [
             "integer",
@@ -10027,7 +10027,17 @@
           "minimum": 0,
           "type": "integer"
         },
+        "nativeReserveGiB": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "nativeStartReserve": {
+          "description": "Compatibility with clients that reserved 8 GiB per standard start.",
           "format": "uint8",
           "maximum": 4,
           "minimum": 0,

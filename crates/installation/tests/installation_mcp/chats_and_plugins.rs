@@ -609,23 +609,23 @@ async fn both_mcp_endpoints_manage_chat_queues_and_lifecycle() {
         let invoke = client.caller(internal, &["read", "manage", "run"]);
         let retention = invoke("get_conversation_retention", json!({})).await;
         assert_eq!(result(&retention)["inactivityDays"], 7);
-        assert_eq!(result(&retention)["nativeStartReserve"], 2);
+        assert_eq!(result(&retention)["nativeReserveGiB"], 64);
         let retention = invoke(
             "set_conversation_retention",
-            json!({ "inactivityDays": 14, "nativeStartReserve": 4 }),
+            json!({ "inactivityDays": 14, "nativeReserveGiB": 97 }),
         )
         .await;
         assert_eq!(result(&retention)["inactivityDays"], 14);
-        assert_eq!(result(&retention)["nativeStartReserve"], 4);
+        assert_eq!(result(&retention)["nativeReserveGiB"], 97);
         let legacy = invoke(
             "set_conversation_retention",
             json!({ "inactivityDays": 14 }),
         )
         .await;
-        assert_eq!(result(&legacy)["nativeStartReserve"], 4);
+        assert_eq!(result(&legacy)["nativeReserveGiB"], 97);
         let invalid = invoke(
             "set_conversation_retention",
-            json!({ "inactivityDays": 14, "nativeStartReserve": 5 }),
+            json!({ "inactivityDays": 14, "nativeReserveGiB": 65536 }),
         )
         .await;
         assert_eq!(invalid["result"]["isError"], true);
@@ -649,13 +649,13 @@ async fn both_mcp_endpoints_manage_chat_queues_and_lifecycle() {
             &s,
             &["read"],
             "set_conversation_retention",
-            json!({ "inactivityDays": 0, "nativeStartReserve": 0 }),
+            json!({ "inactivityDays": 0, "nativeReserveGiB": 0 }),
         )
         .await;
         assert_eq!(denied["result"]["isError"], true);
         assert_eq!(
             s.conversation_retention().await.unwrap(),
-            json!({ "inactivityDays": 14, "nativeStartReserve": 4 })
+            json!({ "inactivityDays": 14, "nativeReserveGiB": 97 })
         );
         let created = invoke("create_chat", json!({})).await;
         let chat_id = result(&created)["id"].as_str().unwrap();

@@ -2115,7 +2115,10 @@ fn disk_growth_reply(
     if let Some(record) = requested.as_ref() {
         for (requester, request) in measurement_requests(record) {
             if !request.paused_for_account
-                && at.saturating_sub(request.refreshed_at) < MEASUREMENT_WAIT_MS
+                // A fresh self proof can keep placement from requesting another
+                // scan. Maintain the hint for the same queued admission only.
+                && (requester.starts_with("resume:")
+                    || at.saturating_sub(request.refreshed_at) < MEASUREMENT_WAIT_MS)
                 && request.still_waiting(db)?
             {
                 requests.push((requester, request));
@@ -2134,7 +2137,7 @@ fn disk_growth_reply(
         .filter(|run| seen.insert(*run))
         .take(4096)
         .collect();
-    let headroom = if runs.is_empty() {
+    let headroom = if requests.iter().all(|(key, _)| key.starts_with("resume:")) {
         db.get(
             HEADROOM_MEASUREMENTS,
             &format!("{HEADROOM_MEASUREMENTS}:{node}"),
@@ -2149,7 +2152,13 @@ fn disk_growth_reply(
         .as_ref()
         .and_then(|record| record["runs"].as_array())
     {
-        runs.extend(hint.iter().filter_map(Value::as_str).take(4096));
+        let room = 4096 - runs.len();
+        runs.extend(
+            hint.iter()
+                .filter_map(Value::as_str)
+                .filter(|run| seen.insert(*run))
+                .take(room),
+        );
     }
     Ok(json!({
         "measureReclaimable": !runs.is_empty(),
@@ -2298,6 +2307,38 @@ mod tests {
                 assert_eq!(
                     growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
                     json!(["background"])
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_resume_keeps_refreshing_its_footprint_after_the_wait_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let node = "node";
+                db.add_run_fixture(&json!({
+                    "id": "queued", "taskId": crate::config::id(), "status": "queued",
+                }))?;
+                wait_for_measurement(db, node, "queued", true, &["queued"], 1)?;
+                let key = measurement_key(node);
+                let mut record = db.get(PRESSURE_MEASUREMENTS, &key)?.unwrap();
+                record["requests"]["resume:queued"]["refreshedAt"] =
+                    (now() - 2 * MEASUREMENT_WAIT_MS).into();
+                db.put(PRESSURE_MEASUREMENTS, &record)?;
+                request_headroom_measurement(db, node, &["oldest".into()])?;
+                assert_eq!(
+                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
+                    json!(["queued", "oldest"])
+                );
+                pause_reclamation_measurement_for_account(db, "queued")?;
+                assert_eq!(
+                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
+                    json!(["oldest"])
                 );
                 Ok(())
             })

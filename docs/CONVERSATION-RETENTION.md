@@ -11,7 +11,7 @@ irreversible loss of working files before saving.
 Cairn also removes old disks left by deleted conversations and confirmed
 moves. This continues with inactivity expiration disabled. Cleanup runs in
 the background and before reclaiming a usable environment for admission or
-the native start reserve. Offline nodes catch up after reconnecting.
+the native disk reserve. Offline nodes catch up after reconnecting.
 With **Free old disks** on web or **Libérer** on Android, one confirmation
 queues the whole batch. Closing the dialog or disconnecting does not cancel
 cleanup. The dialog shows progress, released MiB, refusals and any disks queued
@@ -40,17 +40,23 @@ that decision and verifies the conversation's own disk and inode allowances.
 When the source is still being prepared, it uses the transfer limits. A shortfall on a separate staging filesystem cannot be covered by
 reclaiming the work volume.
 
-Set **Reserved starts per native node** in the same section on web or
-**Démarrages en réserve par nœud natif** on Android. The default is 2. Use 0
-to disable the reserve. Values from 1 to 4 reclaim space in the background for
-that many standard conversation disk allowances per eligible native node, even
-when no conversation is waiting.
-The target is limited by the node's available slots and applies to nodes where
-a currently authorized account can start a conversation with an eligible agent.
-It covers standard native starts of up to 8 GiB each. Project and home staging
-still need their own space. The storage panel estimates how many free slots
-fit that disk budget before staging. Project size, inode availability and
-authorization can reduce the actual count.
+Set **Free space target per native node (GiB)** on web or **Espace libre visé
+par nœud natif (Gio)** on Android. The default is **64 GiB**. Enter a whole
+number from 0 to 65535. Zero turns off preventive cleanup. The target is
+available disk space after active reservations and a minimum preparation.
+It is independent of the number of free execution slots and never blocks
+work that can already fit. Cairn can expire inactive workspaces in the
+background, even without queued work, on nodes where a currently authorized
+account has an eligible agent. If eligible measured disks cannot cover the
+shortfall, the target alone does not justify deleting them. The storage panel
+still estimates how many standard 8 GiB starts fit before project staging.
+
+A blocked resume keeps its own workspace in the focused scan while waiting
+for disk capacity. Each reuse credit still needs fresh proof of the same
+generation. A background scan can run alongside that refresh. If XFS counters
+change during inventory, the controller retries the dedicated pool reading
+up to twice without walking unrelated control files again. Reservation-based
+expiration still requires a single consistent measurement.
 
 Measured fresh native workspaces use the smallest of 4, 8 or 16 GiB that
 leaves at least half the byte and inode allowances free, falling back to
@@ -164,9 +170,11 @@ preview reports `environmentExpired`. Current management, destination and native
 provenance grants still apply. No old disk is read, transferred or converted.
 
 `GET /api/settings/conversations` returns
-`{ "inactivityDays": 7, "nativeStartReserve": 2 }` by default.
+`{ "inactivityDays": 7, "nativeReserveGiB": 64 }` by default.
 `PUT` accepts the same shape and records an audit entry. A request that omits
-`nativeStartReserve` keeps the saved reserve. Existing owner-only HTTP
+`nativeReserveGiB` keeps the saved reserve. Previously saved counts and legacy
+`nativeStartReserve` writes convert at 8 GiB per start, including zero. Supplying
+both fields is rejected. Existing owner-only HTTP
 authorization is unchanged. Public MCP and `cairn_installation` expose
 `get_conversation_retention` (`read`) and `set_conversation_retention` (`manage`),
 with revocable installation grants rechecked at the database boundary.

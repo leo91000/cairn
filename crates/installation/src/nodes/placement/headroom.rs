@@ -1,4 +1,4 @@
-//! Background native disk reclamation for future conversation starts.
+//! Background native disk reclamation for the configured free-space target.
 use super::{Attempt, Db, FRESH_HEARTBEAT_MS, Result, Service, Value, native_default_disk_mib};
 use crate::{
     environment_expiration::{
@@ -17,7 +17,7 @@ fn target(db: &Db<'_>) -> Result<u64> {
         return Ok(0);
     }
 
-    Ok(u64::from(policy.native_start_reserve.unwrap_or_default()))
+    Ok(u64::from(policy.native_reserve_gi_b.unwrap_or_default()))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -54,7 +54,7 @@ fn select(
     db: &Db<'_>,
     node: &Value,
     attempts: &[Attempt],
-    starts: u64,
+    reserve_gib: u64,
     excluded: &HashSet<String>,
 ) -> Result<Option<Plan>> {
     let id = text(node, "id");
@@ -78,16 +78,16 @@ fn select(
             .iter()
             .filter(|attempt| attempt.node_id == id && nodes::is_active_attempt(attempt))
     };
-    let slots = nodes::slots(node).min(node["runtimeSlots"].as_u64().unwrap_or(u64::MAX));
     let limit_mib = node["limits"]["diskMiB"].as_u64().unwrap_or(0);
     let allowance_mib = native_default_disk_mib(limit_mib).min(super::STANDARD_NATIVE_MIB);
     if allowance_mib == 0 {
         return Ok(None);
     }
-    let starts = starts
-        .min(slots.saturating_sub(active().count() as u64))
-        .min(limit_mib / allowance_mib);
-    if starts == 0 || scheduled_retirement(db, id)? != ScheduledRetirement::Clear {
+    let allowance = reserve_gib.saturating_mul(1024 * disk_capacity::MIB);
+    if allowance == 0
+        || allowance > limit_mib.saturating_mul(disk_capacity::MIB)
+        || scheduled_retirement(db, id)? != ScheduledRetirement::Clear
+    {
         return Ok(None);
     }
 
@@ -121,13 +121,14 @@ fn select(
     };
     let work_starts =
         staging.work_pool_free_inodes.saturating_sub(work_inodes) / minimum_work_inodes;
-    let starts = starts.min(staging_starts).min(work_starts);
+
     if !pressure.supports_retirement()
         || !pressure.staging_policy_is_current(db, id)?
         || pressure.waiting_for_retained_inventory()
         || staging.allocation_unit == 0
         || staging.work_quota.allocation_unit == 0
-        || starts == 0
+        || staging_starts == 0
+        || work_starts == 0
         || staging
             .work_quota
             .inode_limit(allowance_mib * disk_capacity::MIB)
@@ -141,36 +142,33 @@ fn select(
         return Ok(None);
     }
 
-    let model = pressure.model(node, attempts);
+    // The target is a disk budget, independent of how many slots are free.
+    // Keep the staging and inode checks for a single minimum preparation.
+    let staging_shortfall = staging.shortfall(minimum_staging_bytes, pending);
+    if !staging.shares_pool && staging_shortfall > 0 {
+        return Ok(None);
+    }
+    let model = pressure.admission_model(node, attempts, &sample, "", allowance);
     let work_free = free.saturating_sub(crate::native::disk::METADATA_RESERVE);
     let proof = model.reserve_pressure_floor(work_free, pressure.reflink_pool_verified);
-    // Work towards the next attainable start. A small pool may be unable to
-    // reach the whole requested reserve even after reclaiming every idle disk.
-    let required = (1..=starts).find_map(|count| {
-        let allowance = count * allowance_mib * disk_capacity::MIB;
-        let bytes = count.saturating_mul(minimum_staging_bytes);
-        let staging_shortfall = staging.shortfall(bytes, pending);
-        if !staging.shares_pool && staging_shortfall > 0 {
-            return None;
-        }
-        let shortfall = |model: disk_capacity::Model| {
-            disk_capacity::admission_shortfall(
-                node,
-                attempts,
-                &sample,
-                "",
-                allowance,
-                false,
-                model.with_initial_staging(bytes, staging.shares_pool),
-            )
-        };
-        let proven = shortfall(proof).max(staging.proven_staging_shortfall(bytes, free));
-        let expected = shortfall(model).max(staging_shortfall);
-        (proven > 0 && expected > 0).then_some(proven.max(expected))
-    });
-    let Some(required) = required else {
-        return Ok(None);
+    let shortfall = |model: disk_capacity::Model| {
+        disk_capacity::admission_shortfall(
+            node,
+            attempts,
+            &sample,
+            "",
+            allowance,
+            false,
+            model.with_initial_staging(minimum_staging_bytes, staging.shares_pool),
+        )
     };
+    let proven =
+        shortfall(proof).max(staging.proven_staging_shortfall(minimum_staging_bytes, free));
+    let expected = shortfall(model).max(staging_shortfall);
+    if proven == 0 || expected == 0 {
+        return Ok(None);
+    }
+    let required = proven.max(expected);
 
     if !has_eligible_agent(db, node)? {
         return Ok(None);
@@ -252,14 +250,14 @@ pub(crate) async fn maintain(s: &Service) -> Result<bool> {
     let selected = s
         .store
         .transaction(move |db| {
-            let starts = target(db)?;
-            if starts == 0 {
+            let reserve_gib = target(db)?;
+            if reserve_gib == 0 {
                 return Ok(None);
             }
             let attempts = db.attempts()?;
             for node in db.nodes_boundary()? {
                 let id = text(&node, "id");
-                match select(db, &node, &attempts, starts, &excluded)? {
+                match select(db, &node, &attempts, reserve_gib, &excluded)? {
                     Some(Plan::Measure(runs)) => {
                         disk_capacity::request_headroom_measurement(db, id, &runs)?;
                     }
@@ -283,15 +281,15 @@ pub(crate) async fn maintain(s: &Service) -> Result<bool> {
     let claimed = s
         .store
         .transaction(move |db| {
-            let starts = target(db)?;
-            if starts == 0 {
+            let reserve_gib = target(db)?;
+            if reserve_gib == 0 {
                 return Ok(false);
             }
             let Some(current) = db.node_boundary(&node)? else {
                 return Ok(false);
             };
             let attempts = db.attempts()?;
-            if select(db, &current, &attempts, starts, &excluded)?
+            if select(db, &current, &attempts, reserve_gib, &excluded)?
                 != Some(Plan::Expire(run.clone()))
             {
                 return Ok(false);
@@ -456,8 +454,8 @@ mod tests {
                 assert_eq!(request.sized_resources(&node, Some(&pressure)).unwrap().disk_mi_b, native_size);
                 assert_eq!(request.sized_resources(&vm, None).unwrap().disk_mi_b, vm_size);
             }
-            assert_eq!(select(db, &node, &attempts, 2, &excluded)?, None);
-            assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None, "no live native authority");
+            assert_eq!(select(db, &node, &attempts, 16, &excluded)?, None);
+            assert_eq!(select(db, &node, &attempts, 24, &excluded)?, None, "no live native authority");
             let mut agent = db.agent(MAIN_AGENT_ID)?.unwrap();
             agent.settings.access.backend = "native".into();
             agent.settings.access.nodes = Some(vec![node_id.clone()]);
@@ -465,14 +463,14 @@ mod tests {
             db.set("native-authority", &json!({
                 "observedAt": at, "accounts": { (&account): { "accessId": id() } },
             }), None)?;
-            assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None, "no matching member grant");
+            assert_eq!(select(db, &node, &attempts, 24, &excluded)?, None, "no matching member grant");
             db.set("native-authority", &json!({
                 "observedAt": at, "accounts": { (&account): { "accessId": format!("owner:{}:{account}", id()) } },
             }), None)?;
             node["nativeAccounts"] = json!([]);
-            assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None, "no trusted native account");
+            assert_eq!(select(db, &node, &attempts, 24, &excluded)?, None, "no trusted native account");
             node["nativeAccounts"] = json!([account]);
-            assert_eq!(select(db, &node, &attempts, 3, &excluded)?, Some(Plan::Measure(vec![victim.clone()])));
+            assert_eq!(select(db, &node, &attempts, 24, &excluded)?, Some(Plan::Measure(vec![victim.clone()])));
             disk_capacity::request_headroom_measurement(db, &node_id, std::slice::from_ref(&victim))?;
             assert_eq!(
                 disk_capacity::growth_reply_without_grants(db, &node_id)?["reclaimableMeasurementRuns"],
@@ -480,25 +478,25 @@ mod tests {
             );
 
             publish(&mut node, report(18, json!(gib)))?;
-            assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None);
+            assert_eq!(select(db, &node, &attempts, 24, &excluded)?, None);
             publish(&mut node, report(18, json!(20 * gib)))?;
-            assert_eq!(select(db, &node, &attempts, 3, &HashSet::from([victim.clone()]))?, None);
-            assert_eq!(select(db, &node, &attempts, 3, &excluded)?, Some(Plan::Expire(victim.clone())));
+            assert_eq!(select(db, &node, &attempts, 24, &HashSet::from([victim.clone()]))?, None);
+            assert_eq!(select(db, &node, &attempts, 24, &excluded)?, Some(Plan::Expire(victim.clone())));
 
             let mut starved = report(18, json!(20 * gib));
             starved["staging"]["freeInodes"] = 1.into();
             publish(&mut node, starved)?;
-            assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None, "a separate staging volume must hold the minimum seed");
+            assert_eq!(select(db, &node, &attempts, 24, &excluded)?, None, "a separate staging volume must hold the minimum seed");
             let mut starved = report(18, json!(20 * gib));
             starved["staging"]["headroomBytes"] = 1.into();
             publish(&mut node, starved)?;
-            assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None);
+            assert_eq!(select(db, &node, &attempts, 24, &excluded)?, None);
 
             let mut margin = report(24, json!(20 * gib));
             margin["freeBytes"] = (24 * gib - crate::native::disk::METADATA_RESERVE).into();
             publish(&mut node, margin)?;
             assert_eq!(
-                select(db, &node, &attempts, 3, &excluded)?,
+                select(db, &node, &attempts, 24, &excluded)?,
                 Some(Plan::Expire(victim.clone())),
                 "the fixed work-pool metadata margin also applies with separate staging",
             );
@@ -508,9 +506,9 @@ mod tests {
             shared["staging"]["headroomBytes"] = (24 * gib).into();
             publish(&mut node, shared)?;
             assert_eq!(
-                select(db, &node, &attempts, 3, &excluded)?,
+                select(db, &node, &attempts, 24, &excluded)?,
                 Some(Plan::Expire(victim.clone())),
-                "minimum staging exceeds three allowances on an exactly sized shared pool",
+                "minimum staging needs space on an exactly sized shared pool",
             );
             let mut shared = report(18, json!(20 * gib));
             shared["staging"]["sharesPool"] = true.into();
@@ -519,7 +517,7 @@ mod tests {
             shared["staging"]["operatingReserveBytes"] = (48 * gib).into();
             publish(&mut node, shared)?;
             assert_eq!(
-                select(db, &node, &attempts, 3, &excluded)?,
+                select(db, &node, &attempts, 24, &excluded)?,
                 None,
                 "reclaimable bytes must cover the shared staging floor too",
             );
@@ -543,26 +541,29 @@ mod tests {
             });
             publish(&mut distinct, sample.clone())?;
             assert_eq!(
-                select(db, &distinct, &db.attempts()?, 3, &excluded)?,
+                select(db, &distinct, &db.attempts()?, 24, &excluded)?,
                 None,
                 "a manager-side allocation still approaching controller startup protects the node",
             );
             sample["preparedWorkAttempts"] = json!([active]);
             publish(&mut distinct, sample)?;
             assert_eq!(
-                select(db, &distinct, &db.attempts()?, 3, &excluded)?,
+                select(db, &distinct, &db.attempts()?, 24, &excluded)?,
                 Some(Plan::Expire(victim.clone())),
-                "measured ext4 ownership leaves room for three starts after expiration",
+                "measured ext4 ownership leaves a 24 GiB margin after expiration",
             );
             db.0.execute_batch("ROLLBACK TO distinct_pool; RELEASE distinct_pool")?;
 
-            node["runtimeSlots"] = 2.into();
-            assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None);
+            node["runtimeSlots"] = 1.into();
+            assert_eq!(select(db, &node, &attempts, 17, &excluded)?, None);
+            assert_eq!(select(db, &node, &attempts, 19, &excluded)?, Some(Plan::Expire(victim.clone())));
+            assert_eq!(select(db, &node, &attempts, 0, &excluded)?, None);
+            assert_eq!(select(db, &node, &attempts, 201, &excluded)?, None);
             node["runtimeSlots"] = 4.into();
             db.put_node_fixture(&node)?;
             db.save_conversation_retention(&cairn_contracts::ConversationRetention {
                 inactivity_days: 0,
-                native_start_reserve: Some(3),
+                native_reserve_gi_b: Some(24),
             })?;
             Ok((node_id, victim, busy, due))
         }).await.unwrap();
@@ -574,7 +575,7 @@ mod tests {
             .store
             .transaction(|db| {
                 db.save_conversation_retention(&cairn_contracts::ConversationRetention {
-                    native_start_reserve: Some(3),
+                    native_reserve_gi_b: Some(24),
                     ..Default::default()
                 })
             })
@@ -656,7 +657,7 @@ mod tests {
                 );
                 let node = db.node_boundary(&node_id)?.unwrap();
                 assert_eq!(
-                    select(db, &node, &db.attempts()?, 3, &HashSet::new())?,
+                    select(db, &node, &db.attempts()?, 24, &HashSet::new())?,
                     None
                 );
                 Ok(())

@@ -4,7 +4,8 @@ use crate::{
     background_jobs::{Outcome, Receipt},
     error::{Error, Result},
     nodes::disk_capacity::{
-        GrowthRequest, MIB, Observation, RECLAIMABLE_FRESH_MS, ReclaimableFootprint, RetainedQuota,
+        ExclusivePoolUsage, GrowthRequest, MIB, Observation, RECLAIMABLE_FRESH_MS,
+        ReclaimableFootprint, RetainedQuota,
     },
 };
 use serde_json::{Value, json};
@@ -810,56 +811,84 @@ impl Capacity {
             // A copy can advance its preparation receipt while usage is read.
             // Sample its commitment first so materialized bytes are never omitted.
             let usage = measure_usage()?;
-            let used_bytes = usage.total;
-            let mut stable = true;
-            let exclusive_pool_usage = if active_only && reflink.is_some() && !attempts.is_empty() {
-                usage.dedicated_pool.and_then(|pool_used| {
-                    let owners = attempts
-                        .iter()
-                        .map(|(id, attempt)| (id.clone(), attempt.run.clone()));
-                    super::quota::exclusive_usage(&state, owners, pool_used, |id, bytes| {
-                        stable &= owned_bytes.get(id) == Some(&bytes);
-                    })
-                    .ok()
-                    .flatten()
-                    .map(|mut basis| {
-                        basis.outside_pool_bytes = used_bytes.saturating_sub(pool_used);
-                        basis
-                    })
-                })
-            } else {
-                None
-            };
-            let observed_free_bytes = if active_only {
-                Some(crate::storage::policy::physical_space(filesystem)?.1)
-            } else {
-                None
-            };
-            let free_bytes = if let Some(free) = observed_free_bytes {
-                free.min(free_before)
-                    .saturating_sub(super::disk::METADATA_RESERVE)
-            } else {
-                crate::storage::policy::space(filesystem)?.1
-            };
-            if bracket_ownership {
-                // A workload can free its allocation while the pool is sampled.
-                // Retain only the lower quota attribution around that reading.
-                bound_owned_bytes(&mut owned_bytes, |id| {
-                    owned_backing(&state, &attempts[id]).unwrap_or(0)
-                });
-            }
-            if reflink_pool && !attempts.is_empty() {
-                // Metadata and shared extents can mask late writes entirely in
-                // the physical credit. Require matching counters at inventory
-                // and after the free-space read for reservation-based expiry.
-                stable &= exclusive_pool_usage.as_ref().is_some_and(|basis| {
-                    basis.consistent_reads(used_bytes, free_bytes)
-                        && basis.matched_attempts.len() == attempts.len()
-                        && attempts.iter().all(|(id, attempt)| {
-                            owned_backing(&state, attempt).ok().as_ref() == owned_bytes.get(id)
+            let PoolRead {
+                used_bytes,
+                observed_free_bytes,
+                free_bytes,
+                exclusive_pool_usage,
+                stable,
+            } = read_pool(|retry| {
+                let mut used_bytes = usage.total;
+                let mut dedicated_pool = usage.dedicated_pool;
+                if retry {
+                    // Resample only the dedicated filesystem, not the control trees.
+                    // All quota reads and both filesystem reads belong to this pass.
+                    for (id, attempt) in &attempts {
+                        owned_bytes.insert(id.clone(), owned_backing(&state, attempt)?);
+                    }
+                    let previous = usage.dedicated_pool.expect("only dedicated pools retry");
+                    let current = super::disk::pool_usage(filesystem)?;
+                    used_bytes = used_bytes.saturating_sub(previous).saturating_add(current);
+                    dedicated_pool = Some(current);
+                }
+                let mut stable = true;
+                let exclusive_pool_usage =
+                    if active_only && reflink.is_some() && !attempts.is_empty() {
+                        dedicated_pool.and_then(|pool_used| {
+                            let owners = attempts
+                                .iter()
+                                .map(|(id, attempt)| (id.clone(), attempt.run.clone()));
+                            super::quota::exclusive_usage(&state, owners, pool_used, |id, bytes| {
+                                stable &= !reflink_pool || owned_bytes.get(id) == Some(&bytes);
+                            })
+                            .ok()
+                            .flatten()
+                            .map(|mut basis| {
+                                basis.outside_pool_bytes = used_bytes.saturating_sub(pool_used);
+                                basis
+                            })
                         })
-                });
-            }
+                    } else {
+                        None
+                    };
+                let observed_free_bytes = if active_only {
+                    Some(crate::storage::policy::physical_space(filesystem)?.1)
+                } else {
+                    None
+                };
+                let free_bytes = if let Some(free) = observed_free_bytes {
+                    free.min(free_before)
+                        .saturating_sub(super::disk::METADATA_RESERVE)
+                } else {
+                    crate::storage::policy::space(filesystem)?.1
+                };
+                if bracket_ownership {
+                    // A workload can free its allocation while the pool is sampled.
+                    // Retain only the lower quota attribution around that reading.
+                    bound_owned_bytes(&mut owned_bytes, |id| {
+                        owned_backing(&state, &attempts[id]).unwrap_or(0)
+                    });
+                }
+                if reflink_pool && !attempts.is_empty() {
+                    // Metadata and shared extents can mask late writes entirely in
+                    // the physical credit. Require matching counters at inventory
+                    // and after the free-space read for reservation-based expiry.
+                    stable &= exclusive_pool_usage.as_ref().is_some_and(|basis| {
+                        basis.consistent_reads(used_bytes, free_bytes)
+                            && basis.matched_attempts.len() == attempts.len()
+                            && attempts.iter().all(|(id, attempt)| {
+                                owned_backing(&state, attempt).ok().as_ref() == owned_bytes.get(id)
+                            })
+                    });
+                }
+                Ok(PoolRead {
+                    used_bytes,
+                    observed_free_bytes,
+                    free_bytes,
+                    exclusive_pool_usage,
+                    stable,
+                })
+            })?;
             let max_retained = targets
                 .values()
                 .map(|(_, _, allowance)| *allowance)
@@ -925,6 +954,27 @@ impl Capacity {
         .await
         .map_err(crate::error::Error::internal)?
     }
+}
+
+struct PoolRead {
+    used_bytes: u64,
+    observed_free_bytes: Option<u64>,
+    free_bytes: u64,
+    exclusive_pool_usage: Option<ExclusivePoolUsage>,
+    stable: bool,
+}
+
+/// A busy workspace can change during the control-tree walk. Give XFS two
+/// short, independent retries, without relaxing the proof needed for expiry.
+fn read_pool(mut sample: impl FnMut(bool) -> Result<PoolRead>) -> Result<PoolRead> {
+    let mut reading = sample(false)?;
+    for _ in 0..2 {
+        if reading.stable || reading.exclusive_pool_usage.is_none() {
+            break;
+        }
+        reading = sample(true)?;
+    }
+    Ok(reading)
 }
 
 fn owned_backing(state: &Path, attempt: &Allowance) -> Result<u64> {
@@ -1104,6 +1154,39 @@ fn retained_credits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drifting_xfs_inventory_retries_without_combining_observations() {
+        for stable_at in [1, 2, 3, 4] {
+            let mut reads = 0;
+            let result = read_pool(|retry| {
+                assert_eq!(retry, reads > 0);
+                reads += 1;
+                Ok(PoolRead {
+                    used_bytes: reads,
+                    observed_free_bytes: Some(100 - reads),
+                    free_bytes: 99 - reads,
+                    exclusive_pool_usage: Some(ExclusivePoolUsage {
+                        unowned_pool_bytes: reads,
+                        outside_pool_bytes: 0,
+                        usable_pool_bytes: 99,
+                        matched_attempts: HashSet::new(),
+                        xfs_start: None,
+                    }),
+                    stable: reads == stable_at,
+                })
+            })
+            .unwrap();
+            assert_eq!(reads, stable_at.min(3));
+            assert_eq!(result.stable, stable_at <= 3);
+            assert_eq!(result.used_bytes, reads);
+            assert_eq!(result.free_bytes, 99 - reads);
+            assert_eq!(
+                result.exclusive_pool_usage.unwrap().unowned_pool_bytes,
+                reads
+            );
+        }
+    }
 
     #[test]
     fn exited_process_diagnoses_late_output_and_strips_cached_reactive_growth() {
