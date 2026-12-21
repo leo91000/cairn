@@ -939,6 +939,94 @@ async fn clock_rules_run_now_through_public_and_eligible_installation_tools() {
 }
 
 #[tokio::test]
+async fn both_tools_show_guarded_launches_without_disclosing_the_chat_to_handler_code() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let public = common::relay_fixture::grant(&f.s, &["read", "manage", "run"]).await;
+    let created = f.mcp("/mcp", &public, "create_hook_rule", json!({
+        "definition": {
+            "name": "Daily review",
+            "trigger": { "type": "clock", "cron": "0 9 * * *", "timezone": "Europe/Paris" },
+            "executionAgentId": MAIN_AGENT_ID,
+            "limits": { "triggeringsPerHour": 2, "conversationsPerHour": 2 },
+            "steps": [],
+            "handler": { "tools": [] },
+            "code": "const r = await cairn.startAgent({prompt: 'Review', unlessRuleWorking: true}); if (r.skipped && r.conversationId) throw new Error('unexpected chat')"
+        }
+    })).await;
+    assert!(!refused(&created), "{created}");
+    let rule = text(mcp_result(&created), "id");
+    let input = json!({ "ruleId": rule });
+    for _ in 0..4 {
+        let run = f.mcp("/mcp", &public, "run_hook_rule", input.clone()).await;
+        assert!(!refused(&run), "{run}");
+        cairn_installation::rules::engine::tick(&f.s).await.unwrap();
+    }
+    let (_, chats) = f.get(OWNER, "/api/chats").await;
+    let chat = chats
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["originRule"]["ruleId"] == rule)
+        .unwrap();
+    let overlap = json!({ "conversationId": chat["id"] });
+    for (endpoint, bearer) in [("/mcp", &public), ("/mcp-installation", &f.bearer)] {
+        let history = f
+            .mcp(
+                endpoint,
+                bearer,
+                "list_hook_rule_triggerings",
+                input.clone(),
+            )
+            .await;
+        let entries = mcp_result(&history)["triggerings"].as_array().unwrap();
+        assert_eq!(entries.len(), 4);
+        for entry in &entries[..3] {
+            assert_eq!(entry["status"], "completed");
+            assert_eq!(entry["overlap"], overlap);
+        }
+        let detail = f
+            .mcp(
+                endpoint,
+                bearer,
+                "get_hook_rule_triggering",
+                json!({
+                    "triggeringId": entries[0]["id"]
+                }),
+            )
+            .await;
+        assert_eq!(mcp_result(&detail)["overlap"], overlap);
+        assert_eq!(
+            mcp_result(&detail)["steps"][0]["result"],
+            json!({ "started": false, "skipped": true })
+        );
+        let list = f.mcp(endpoint, bearer, "list_hook_rules", json!({})).await;
+        assert_eq!(mcp_result(&list)["rules"][0]["repeatedOverlap"], overlap);
+        let detail = f
+            .mcp(endpoint, bearer, "get_hook_rule", input.clone())
+            .await;
+        assert_eq!(mcp_result(&detail)["repeatedOverlap"], overlap);
+        assert_eq!(mcp_result(&detail)["blocks"], json!([]));
+    }
+
+    // Holding the queue releases the slot without deleting the pending input.
+    f.s.chat_pause(text(chat, "id"), true).await.unwrap();
+    let run = f.mcp("/mcp", &public, "run_hook_rule", input).await;
+    assert!(!refused(&run), "{run}");
+    cairn_installation::rules::engine::tick(&f.s).await.unwrap();
+    let (_, chats) = f.get(OWNER, "/api/chats").await;
+    assert_eq!(
+        chats
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["originRule"]["ruleId"] == rule)
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn the_catalog_offers_what_usable_agents_hold() {
     let f = granted().await;
     common::relay_fixture::add_member(&f.s, MEMBER, "membership-member").await;

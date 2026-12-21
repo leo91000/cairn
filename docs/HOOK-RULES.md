@@ -182,10 +182,8 @@ skipped by `unlessRuleWorking` does not count. Beyond the
 cap, that triggering fails, the rule becomes `budgetExhausted` and its creator receives
 an ordinary push notification; the triggerings already counted finish. Push delivery
 respects device preferences and the usual delivery window. The lasting signal is the
-`budgetExhausted` block, exposed by list/get until the creator or owner lifts it. A triggering that ends without
-any action is not kept, including failures and stops before the first action and
-triggerings whose only actions were skipped launches: the history only counts them by
-hour. Each triggering runs at
+`budgetExhausted` block, exposed by list/get until the creator or owner lifts it. History counts quiet events by hour, including failures and stops before
+the first action. It keeps overlaps individually even when no launch took place. Each triggering runs at
 most 500 control steps and 50 tool calls (retries included). Each `if` or `forEach`
 block counts once, and each loop iteration also counts once, including the first;
 actions do not count as control steps. A loop with only actions can therefore run
@@ -222,20 +220,33 @@ actual emission time. **Run now** triggers the same version immediately.
 
 **Schedule an agent** creates a Clock rule with the project, agent and brief.
 New turns start in fresh conversations. The overlap condition can skip the
-triggering while a conversation from the same rule is queued, working or waiting
-for a wakeup. A pending question leaves the next slot available. The complete
-editor can change that condition.
+triggering while a conversation from the same rule has runnable input, a queued or
+active execution, a wakeup or a pending continuation after an environment or engine
+change. Pausing the queue releases the slot for held messages, even after expiry.
+New answers can still run during a pause. Stop holds answers already queued until
+resume. A pending question or standalone context compaction leaves the slot available.
+The complete editor can change that condition.
 
 ### History
 
 Every member sees the state of every triggering of every rule
 (`list_hook_rule_triggerings`, newest first, 50 per page, with the number of
-triggerings without effect in the last 24 hours). The event payload, each action's
+quiet events in the last 24 hours). The event payload, each action's
 input, result and error (`get_hook_rule_triggering`) are visible to the creator, the
 owner and members with access to the execution agent of the version that triggering
 ran with. Cairn keeps the 200 newest triggerings of each rule, and every one still
 running, waiting or retrying. Hourly accounting is retained independently of this
 history, and lifting an exhausted budget gives subsequent triggerings a fresh window.
+
+Both history operations include `overlap` for the last launch skipped by
+`unlessRuleWorking` or when a positive working check ends without any action.
+The check alone cannot tell why arbitrary JavaScript returned. Only viewers who
+can see the triggering details and the conversation get `overlap.conversationId`.
+The handler still receives only the ordinary boolean or skipped result.
+After three consecutive retained, finished triggerings of the current version
+report the same conversation, rule list and detail include `repeatedOverlap`
+while that conversation still works. Manual runs count. This warning leaves
+the next occurrence and the rule's blocks unchanged.
 
 ## Conversation keys
 

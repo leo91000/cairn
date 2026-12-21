@@ -34,6 +34,7 @@ import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import RuleHistory from './RuleHistory.vue'
+import RuleOverlapNotice from './RuleOverlapNotice.vue'
 import SavedRuleCode from './SavedRuleCode.vue'
 import UiButton from './UiButton.vue'
 import UiSegments from './UiSegments.vue'
@@ -184,6 +185,7 @@ const sources: Record<string, string> = {
       </div>
     </div>
 
+    <RuleOverlapNotice v-if="rule.repeatedOverlap" :overlap="rule.repeatedOverlap" repeated />
     <div
       v-for="block in rule.blocks"
       :key="block.kind"

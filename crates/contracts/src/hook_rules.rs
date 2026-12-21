@@ -545,6 +545,16 @@ pub struct HookRuleWarning {
     pub message: String,
 }
 
+/// A conversation started by this rule was working. The reference is present
+/// only for viewers who can read the triggering details and the conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HookRuleOverlap {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub conversation_id: Option<Uuid>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HookRule {
@@ -557,6 +567,10 @@ pub struct HookRule {
     /// Empty when the rule triggers.
     pub blocks: Vec<HookRuleBlock>,
     pub allowed: HookRuleAllowed,
+    /// The same conversation still works after three consecutive overlaps. Scheduling continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub repeated_overlap: Option<HookRuleOverlap>,
     pub warnings: Vec<HookRuleWarning>,
     /// Whether this version may reach native agents and conversations.
     pub native_authority: bool,
@@ -599,6 +613,10 @@ pub struct HookRuleSummary {
     pub tool_instance_ids: Vec<PluginInstanceId>,
     pub blocks: Vec<HookRuleBlock>,
     pub allowed: HookRuleAllowed,
+    /// The same conversation still works after three consecutive overlaps. Scheduling continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub repeated_overlap: Option<HookRuleOverlap>,
     /// Next scheduled occurrence for an active clock rule, in epoch milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0, max = 9007199254740991_i64))]
@@ -1006,6 +1024,11 @@ pub struct HookRuleTriggering {
         pattern("^(running|waiting|retrying|completed|failed|stopped)$")
     )]
     pub status: HookRuleTriggeringStatus,
+    /// Last launch skipped because a rule conversation was working, or a
+    /// positive working check followed by completion without an action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub overlap: Option<HookRuleOverlap>,
     pub actions: u32,
     #[schemars(range(min = 0, max = 9007199254740991_i64))]
     #[ts(type = "number")]

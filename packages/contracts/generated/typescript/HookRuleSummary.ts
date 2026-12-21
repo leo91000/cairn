@@ -3,6 +3,7 @@ import type { AgentId } from './AgentId'
 import type { HookRuleAllowed } from './HookRuleAllowed'
 import type { HookRuleBlock } from './HookRuleBlock'
 import type { HookRuleId } from './HookRuleId'
+import type { HookRuleOverlap } from './HookRuleOverlap'
 import type { HookRuleTrigger } from './HookRuleTrigger'
 import type { PluginInstanceId } from './PluginInstanceId'
 
@@ -25,6 +26,10 @@ export interface HookRuleSummary {
   toolInstanceIds: Array<PluginInstanceId>
   blocks: Array<HookRuleBlock>
   allowed: HookRuleAllowed
+  /**
+   * The same conversation still works after three consecutive overlaps. Scheduling continues.
+   */
+  repeatedOverlap?: HookRuleOverlap | null
   /**
    * Next scheduled occurrence for an active clock rule, in epoch milliseconds.
    */

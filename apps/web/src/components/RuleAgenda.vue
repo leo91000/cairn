@@ -143,6 +143,7 @@ function triggerLabel(rule: HookRuleSummary) {
           />
           <span class="min-w-0 flex-1">
             <b>{{ rule.name }}</b>
+            <span v-if="rule.repeatedOverlap" class="block text-xs font-semibold text-danger">Repeated overlaps</span>
             <span v-if="rule.trigger.type === 'clock'" :id="`when-${rule.id}`" class="meta">
               <Icon :name="rule.trigger.cron ? Repeat : Clock" :size="15" />
               {{ recurrence(rule.trigger.cron) }}
@@ -184,6 +185,7 @@ function triggerLabel(rule: HookRuleSummary) {
               </span>
               <span class="min-w-0">
                 <b>{{ rule.name }}</b>
+                <span v-if="rule.repeatedOverlap" class="block text-xs font-semibold text-danger">Repeated overlaps</span>
                 <span :id="`state-${rule.id}`" class="meta">
                   <span v-if="rule.blocks.length" :class="{ 'font-semibold text-danger': rule.blocks[0].kind !== 'disabled' }">{{ blockTitles[rule.blocks[0].kind] }}</span>
                   <template v-else>

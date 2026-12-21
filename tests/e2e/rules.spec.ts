@@ -8,7 +8,7 @@ import {
   workspacePath,
 } from './fixtures'
 import { rulesFixture } from './rules-fixture'
-import { scheduleDefinition } from './schedule-fixture'
+import { runSchedule, scheduleDefinition } from './schedule-fixture'
 
 for (const selection of ['manual', 'automatic'] as const) {
   test(`the ${selection} rule selection preserves an expanded version and its disclosure focus across layouts`, async ({ page, workspace }) => {
@@ -177,6 +177,28 @@ test('active and stopped rule labels meet AA contrast in both themes', async ({ 
       }
     }
   }
+})
+
+test('a clock overlap links the working conversation in history and warns after three skips', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  await workspace.api('/api/chats')
+  const agent = workspace.service.agent({ name: 'Scheduler' })
+  const definition = scheduleDefinition('Daily review', agent.id, 'Review work. fixture:chat-hang')
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition })
+  const chat = await runSchedule(workspace, rule)
+  for (let i = 0; i < 3; i++)
+    await workspace.api(`/api/hook-rules/${rule.id}/run`, 'POST', { ruleId: rule.id })
+  await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).repeatedOverlap?.conversationId).toBe(chat.id)
+
+  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
+  await signIn(page)
+  await expect(page.getByText('Repeated overlaps')).toBeVisible()
+  await expect(page.getByText(/same conversation is still working/)).toBeVisible()
+  await page.getByRole('button', { name: 'History', exact: true }).click()
+  const history = page.getByRole('region', { name: 'History', exact: true })
+  await expect(history.getByText(/No launch. A conversation/)).toHaveCount(3)
+  await history.getByRole('link', { name: 'View working conversation' }).first().click()
+  await expect(page).toHaveURL(workspacePath(`/chats/${chat.slug}`))
 })
 
 test('rules show the actual saved code, creator controls and real triggering history', async ({ page, workspace }, testInfo) => {

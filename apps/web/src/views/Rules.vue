@@ -270,6 +270,7 @@ async function changed(rule: HookRule | null) {
           revision: rule.revision,
           version: rule.version,
           blocks: rule.blocks,
+          repeatedOverlap: rule.repeatedOverlap,
           allowed: rule.allowed,
           updatedAt: rule.updatedAt,
           nextRun: rule.nextRun,
