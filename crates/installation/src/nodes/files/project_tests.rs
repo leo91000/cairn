@@ -100,11 +100,17 @@ async fn project_child() {
     let app = Router::new().route(
         "/internal/node-workspace/{attempt}/seed",
         post(|| async {
-            concat!(
-                "{\"kind\":\"file\",\"path\":\"one\",\"size\":3}\n{\"data\":\"YWJj\"}\n",
-                "{\"kind\":\"file\",\"path\":\"two\",\"size\":0}\n",
+            let mut frames = String::new();
+            for index in 0..super::FileSyncs::LIMIT {
+                frames.push_str(&format!(
+                    "{{\"kind\":\"file\",\"path\":\"empty-{index}\",\"size\":0}}\n"
+                ));
+            }
+            frames.push_str(concat!(
+                "{\"kind\":\"file\",\"path\":\"last\",\"size\":3}\n{\"data\":\"YWJj\"}\n",
                 "{\"complete\":true}\n"
-            )
+            ));
+            frames
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -131,16 +137,23 @@ async fn project_child() {
                 .map(|_| ())
         });
 
-        let first = timeout(WAIT, syncs.recv()).await.unwrap().unwrap();
-        let last = timeout(WAIT, syncs.recv()).await.unwrap().unwrap();
-        assert!(!request.is_finished());
-        first
-            .send(if outcome == "sync_error" {
-                Err(std::io::Error::other("writeback failed"))
-            } else {
-                Ok(())
-            })
+        let mut pending = Vec::new();
+        for _ in 0..super::FileSyncs::LIMIT {
+            pending.push(timeout(WAIT, syncs.recv()).await.unwrap().unwrap());
+        }
+        let staging = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path != &target)
             .unwrap();
+        assert!(!staging.join("last").exists());
+        pending.pop().unwrap().send(Ok(())).unwrap();
+        let last = timeout(WAIT, syncs.recv()).await.unwrap().unwrap();
+        assert_eq!(fs::read(staging.join("last")).unwrap(), b"abc");
+
+        for sync in pending {
+            sync.send(Ok(())).unwrap();
+        }
 
         if outcome == "cancel" {
             request.abort();
@@ -167,14 +180,19 @@ async fn project_child() {
         if outcome == "cancel" {
             assert!(futures_util::poll!(&mut close).is_pending());
         }
-        last.send(Ok(())).unwrap();
+        let completion = if outcome == "sync_error" {
+            Err(std::io::Error::other("writeback failed"))
+        } else {
+            Ok(())
+        };
+        last.send(completion).unwrap();
         timeout(WAIT, close).await.unwrap();
         if outcome != "cancel" {
             let result = timeout(WAIT, request).await.unwrap().unwrap();
             if outcome == "success" {
                 result.unwrap();
-                assert_eq!(fs::read(target.join("one")).unwrap(), b"abc");
-                assert_eq!(fs::metadata(target.join("two")).unwrap().len(), 0);
+                assert_eq!(fs::read(target.join("last")).unwrap(), b"abc");
+                assert_eq!(fs::metadata(target.join("empty-0")).unwrap().len(), 0);
                 assert!(!target.join("old").exists());
                 continue;
             }
