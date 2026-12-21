@@ -2137,7 +2137,9 @@ fn disk_growth_reply(
         .filter(|run| seen.insert(*run))
         .take(4096)
         .collect();
-    let headroom = if requests.iter().all(|(key, _)| key.starts_with("resume:")) {
+    // First measurements run before refreshes on the node. Optional scans
+    // must not push a queued resume past its proof lifetime.
+    let headroom = if runs.is_empty() {
         db.get(
             HEADROOM_MEASUREMENTS,
             &format!("{HEADROOM_MEASUREMENTS}:{node}"),
@@ -2152,13 +2154,7 @@ fn disk_growth_reply(
         .as_ref()
         .and_then(|record| record["runs"].as_array())
     {
-        let room = 4096 - runs.len();
-        runs.extend(
-            hint.iter()
-                .filter_map(Value::as_str)
-                .filter(|run| seen.insert(*run))
-                .take(room),
-        );
+        runs.extend(hint.iter().filter_map(Value::as_str).take(4096));
     }
     Ok(json!({
         "measureReclaimable": !runs.is_empty(),
@@ -2333,7 +2329,7 @@ mod tests {
                 request_headroom_measurement(db, node, &["oldest".into()])?;
                 assert_eq!(
                     growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
-                    json!(["queued", "oldest"])
+                    json!(["queued"])
                 );
                 pause_reclamation_measurement_for_account(db, "queued")?;
                 assert_eq!(

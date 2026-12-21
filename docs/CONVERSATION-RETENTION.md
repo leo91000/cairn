@@ -53,7 +53,7 @@ still estimates how many standard 8 GiB starts fit before project staging.
 
 A blocked resume keeps its own workspace in the focused scan while waiting
 for disk capacity. Each reuse credit still needs fresh proof of the same
-generation. A background scan can run alongside that refresh. If XFS counters
+generation. That refresh takes priority over preventive scans. If XFS counters
 change during inventory, the controller retries the dedicated pool reading
 up to twice without walking unrelated control files again. Reservation-based
 expiration still requires a single consistent measurement.

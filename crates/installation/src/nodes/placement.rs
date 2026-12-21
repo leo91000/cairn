@@ -1758,28 +1758,28 @@ impl Snapshot {
                 }
                 _ => needed,
             };
+            // A regular scan may already have measured this workspace. Keep its
+            // proof in the focused scan before requesting any victims, including
+            // after an account pause. Only missing proofs can delay placement.
+            let run = request.run_id();
+            let retained = sample.retained_bytes.get(run).copied().unwrap_or_default();
+            let proof = pressure.reclaimable.get(run);
+            let refresh = ready.is_none() && proof.is_some_and(|proof| proof.bytes > 0);
+            let missing = proof.is_none()
+                && (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
+                && (retained >= resume_needed || blocked_xfs_start && retained > 0);
             if resume_needed > 0
                 && matches!(model, DiskModel::Reflink { .. })
-                && (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
-                && !pressure.reclaimable.contains_key(request.run_id())
-                && let Some(&retained) = sample.retained_bytes.get(request.run_id())
-                && (retained >= resume_needed || blocked_xfs_start && retained > 0)
+                && (refresh || missing)
             {
-                // Refreshing this proof must leave the victim prefix requested
-                // if a previous resume measurement could not cover admission.
-                if super::disk_capacity::wait_for_measurement(
-                    db,
-                    id,
-                    request.run_id(),
-                    true,
-                    &[request.run_id()],
-                    1,
-                )? {
+                let waiting =
+                    super::disk_capacity::wait_for_measurement(db, id, run, true, &[run], 1)?;
+                if missing && waiting {
                     return Ok(Some(Pressure::Measuring(node.into())));
                 }
-                // Once the bounded wait ends, keep refreshing the hint without
-                // blocking independent pressure that even full reuse cannot fix.
-                if retained >= resume_needed {
+                // Independent pressure can still justify expiry after the
+                // deadline if even full reuse could not cover the shortfall.
+                if missing && retained >= resume_needed {
                     continue;
                 }
             }
@@ -3435,6 +3435,34 @@ mod tests {
                 let mut seed = super::super::workspace::empty_preparation_bound();
                 seed.staging_bytes = 3 * gib;
                 seed.required_staging_bytes = 3 * gib;
+
+                // Start with ordinary scan credit and a missing victim proof.
+                // Neither the focused victim scan nor an account pause should
+                // lose this workspace or reset its bounded wait.
+                db.0.execute_batch("SAVEPOINT fresh_resume")?;
+                let mut fresh = sample.clone();
+                let mut blocked = record.clone();
+                blocked["limits"]["diskMiB"] = (106 * 1024).into();
+                fresh["stamp"]["bootMs"] = 11.into();
+                fresh["reclaimable"] = json!({
+                    (&waiting): { "bytes": gib, "attemptId": retained },
+                });
+                report(db, &mut blocked, &fresh)?;
+                db.put_node_fixture(&blocked)?;
+                let mut deadline = None;
+                for _ in 0..2 {
+                    let (ready, pressure) = check_in(db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed))?;
+                    assert!(ready.is_err());
+                    assert_eq!(pressure, Some(Pressure::Measuring(node.clone().into())));
+                    let reply = super::super::disk_capacity::growth_reply_without_grants(db, &node)?;
+                    let runs = reply["reclaimableMeasurementRuns"].as_array().unwrap();
+                    assert!(runs.contains(&json!(waiting)) && runs.contains(&json!(victim)));
+                    let current = db.run(&waiting)?.unwrap()[MEASUREMENT_ADMISSION]["waitUntil"].as_i64().unwrap();
+                    assert_eq!(current, *deadline.get_or_insert(current));
+                    super::super::disk_capacity::pause_reclamation_measurement_for_account(db, &waiting)?;
+                }
+                db.0.execute_batch("ROLLBACK TO fresh_resume; RELEASE fresh_resume")?;
+
                 let (ready, pressure) = check_in(db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed))?;
                 assert!(ready.is_err());
                 assert_eq!(pressure, Some(Pressure::Measuring(node.clone().into())));
