@@ -1387,8 +1387,8 @@ impl Controller {
                             .recovery
                             .wait_result(&controller.state, &id, value)
                             .await
-                            .map(Ok),
-                        Err(error) => Some(Err(error)),
+                            .transpose(),
+                        Err(error) => Some(Err(std::io::Error::other(error))),
                     };
                     if let Some(result) = observed {
                         let result = match result {
@@ -1399,7 +1399,7 @@ impl Controller {
                                     .to_string(),
                             )),
                             Ok(value) => Ok(Bytes::from(value.to_string())),
-                            Err(error) => Err(std::io::Error::other(error)),
+                            Err(error) => Err(error),
                         };
                         return Some((result, (controller, id, true)));
                     }

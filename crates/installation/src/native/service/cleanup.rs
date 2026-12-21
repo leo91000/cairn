@@ -204,7 +204,7 @@ impl Controller {
             } else {
                 result.clone()
             };
-            if let Some(observed) = self.recovery.wait_result(&self.state, id, code).await
+            if let Ok(Some(observed)) = self.recovery.wait_result(&self.state, id, code).await
                 && crate::runner::native_cleanup_failure(&observed, id).is_some()
             {
                 return observed;
@@ -299,7 +299,7 @@ impl Controller {
         // The completion file is written before final suspension accounting
         // and quarantine retirement. Require both durable markers to be gone.
         uuid(run).is_ok()
-            && self.recovery.retired(run)
+            && self.recovery.retired(&self.state, id).await
             && matches!(
                 tokio::fs::symlink_metadata(self.file(id, "active")).await,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -331,7 +331,6 @@ impl RecoveryTicket {
 #[derive(Clone, Default)]
 pub(super) struct RecoveryTickets {
     attempts: Arc<HashMap<String, Arc<RecoveryTicket>>>,
-    runs: Arc<HashMap<String, Arc<RecoveryTicket>>>,
 }
 
 impl RecoveryTickets {
@@ -346,13 +345,8 @@ impl RecoveryTickets {
             let ticket = tickets[&pending[&run]].clone();
             tickets.insert(attempt, ticket);
         }
-        let runs = pending
-            .iter()
-            .map(|(run, attempt)| (run.clone(), tickets[attempt].clone()))
-            .collect();
         Self {
             attempts: Arc::new(tickets),
-            runs: Arc::new(runs),
         }
     }
 
@@ -360,60 +354,81 @@ impl RecoveryTickets {
         self.attempts[attempt].clone()
     }
 
-    fn retired(&self, run: &str) -> bool {
-        self.runs.get(run).is_none_or(|recovery| {
-            recovery.registered.get().is_some_and(|(ticket, _)| {
-                matches!(ticket.current(), super::super::cleanup::Outcome::Complete)
-            })
-        })
-    }
-
-    pub async fn wait_result(&self, state: &Path, id: &str, result: Value) -> Option<Value> {
-        // Only preserve_interrupted_exit publishes an unfinalized interruption.
-        // A crash between a final write and unlink must not hide that verdict.
-        if self.runs.is_empty() || !interrupted_exit(&result) {
-            return Some(result);
+    async fn lookup(&self, state: &Path, id: &str) -> std::io::Result<Option<&RecoveryTicket>> {
+        if self.attempts.is_empty() || self.attempts.contains_key(id) {
+            return Ok(self.attempts.get(id).map(Arc::as_ref));
         }
 
-        let recovery = if let Some(recovery) = self.attempts.get(id) {
-            recovery
-        } else {
-            // A second crash can leave only the quarantine owner in the
-            // startup inventory after its sibling's active marker was removed.
-            let path = state.join(format!("{id}.run"));
-            let owner = tokio::time::timeout(
-                WAIT_RETIREMENT_PROBE,
-                read_attempt_evidence(&path, 36, false),
-            )
-            .await
-            .ok()?
-            .ok()?;
-            let Some(owner) = owner else {
-                return Some(result);
-            };
-            let Some(recovery) = self.runs.get(std::str::from_utf8(&owner).ok()?) else {
-                return Some(result);
-            };
-            recovery
+        // After another crash only the quarantine owner may still be in the
+        // startup inventory. A later recovery of the same run is unrelated.
+        let path = state.join(format!("{id}.recovery-owner"));
+        let Some(owner) = tokio::time::timeout(
+            WAIT_RETIREMENT_PROBE,
+            read_attempt_evidence(&path, 36, false),
+        )
+        .await
+        .map_err(std::io::Error::other)??
+        else {
+            return Ok(None);
         };
+        let owner = std::str::from_utf8(&owner).map_err(std::io::Error::other)?;
+        if uuid(owner).is_err() {
+            return Err(std::io::Error::other("Invalid native recovery owner."));
+        }
+        Ok(self.attempts.get(owner).map(Arc::as_ref))
+    }
 
-        let (ticket, started) = recovery.registered.get()?;
+    async fn retired(&self, state: &Path, id: &str) -> bool {
+        match self.lookup(state, id).await {
+            Ok(None) => true,
+            Ok(Some(recovery)) => recovery.registered.get().is_some_and(|(ticket, _)| {
+                matches!(ticket.current(), super::super::cleanup::Outcome::Complete)
+            }),
+            Err(_) => false,
+        }
+    }
+
+    pub async fn wait_result(
+        &self,
+        state: &Path,
+        id: &str,
+        result: Value,
+    ) -> std::io::Result<Option<Value>> {
+        // A crash between a final write and unlink must not hide that verdict.
+        if !interrupted_exit(&result) {
+            return Ok(Some(result));
+        }
+        let Some(recovery) = self.lookup(state, id).await? else {
+            return Ok(Some(result));
+        };
+        let Some((ticket, started)) = recovery.registered.get() else {
+            return Ok(None);
+        };
         // A failure requires a pending observation *after* the deadline and fence.
         let can_report = started.elapsed() >= super::super::cleanup::WAIT
             && recovery.fenced.load(std::sync::atomic::Ordering::Acquire);
         let super::super::cleanup::Outcome::Pending(message) = ticket.current() else {
-            return Some(result);
+            return Ok(Some(result));
         };
 
         // Retirement can stall after the ordinary exit is committed, even
         // while clearing quarantine. Preserve that exit on disk and report a
         // bounded failure without taking the worker's completion lock.
         if !can_report {
-            return None;
+            return Ok(None);
         }
         let reason = serde_json::from_value(result["TerminalReason"].clone()).ok();
-        Some(pending_result(id, &message, reason))
+        Ok(Some(pending_result(id, &message, reason)))
     }
+}
+
+pub(super) async fn preserve_recovery_exit(path: &Path, attempt: &str, owner: &str) -> Result<()> {
+    // The association must survive removal of this sibling's active marker.
+    // It only selects an existing wait ticket, never a workload to stop.
+    if attempt != owner {
+        atomic_write(&path.with_extension("recovery-owner"), owner.as_bytes()).await?;
+    }
+    preserve_interrupted_exit(path).await
 }
 
 pub(super) struct RecoveryWork {
@@ -549,7 +564,7 @@ impl super::super::cleanup::Work for RecoveryWork {
         let mut progress = self.progress.lock().await;
         for (attempt, path) in self.fenced.as_ref().unwrap() {
             super::super::suspension::recover(&self.state, attempt).await?;
-            preserve_interrupted_exit(path).await?;
+            preserve_recovery_exit(path, attempt, &self.attempt).await?;
             match tokio::fs::remove_file(self.state.join("native-preparations").join(attempt)).await
             {
                 Ok(()) => {}
@@ -829,6 +844,11 @@ mod tests {
 
         let later_attempt = crate::config::id();
         super::super::super::cleanup::quarantine(&controller.state, &run, &later_attempt).unwrap();
+        let mut controller = controller;
+        controller.recovery = RecoveryTickets::new(
+            &HashMap::from([(run.clone(), later_attempt.clone())]),
+            Vec::new(),
+        );
         let historical_result =
             axum::body::to_bytes(controller.wait(&attempt, true).into_body(), 4096)
                 .await

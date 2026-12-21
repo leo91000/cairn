@@ -2701,7 +2701,9 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
     );
 
     // Pause startup recovery between publishing the exit and removing the active marker.
-    preserve_interrupted_exit(&marker).await.unwrap();
+    cleanup::preserve_recovery_exit(&marker, &attempt, &owner)
+        .await
+        .unwrap();
     let response = handler(
         State(controller.clone()),
         request(&format!("/runs/{attempt}/wait"), &json!({})),
@@ -2749,6 +2751,7 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
         unfenced
             .wait_result(&controller.state, &attempt, interrupted)
             .await
+            .unwrap()
             .is_none()
     );
     for record in [
@@ -2761,7 +2764,8 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
             controller
                 .recovery
                 .wait_result(&controller.state, &attempt, value.clone())
-                .await,
+                .await
+                .unwrap(),
             Some(value)
         );
     }
@@ -2783,7 +2787,7 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
     let mut restarted = controller.clone();
     let run = std::fs::read_to_string(controller.file(&attempt, "run")).unwrap();
     restarted.recovery =
-        cleanup::RecoveryTickets::new(&HashMap::from([(run, owner.clone())]), Vec::new());
+        cleanup::RecoveryTickets::new(&HashMap::from([(run.clone(), owner.clone())]), Vec::new());
     let restarted_worker = restarted.recovery.worker(&owner);
     restarted_worker.register(ticket.clone());
     restarted_worker.confirm_fence();
@@ -2841,6 +2845,23 @@ async fn native_wait_during_crash_recovery_respects_retirement() {
         assert_eq!(reconciled["NativeCleanup"]["retired"], true);
         controller.recovery = cleanup::RecoveryTickets::default();
     }
+
+    // A genuinely later recovery must not adopt a historical interruption.
+    controller.recovery =
+        cleanup::RecoveryTickets::new(&HashMap::from([(run, crate::config::id())]), Vec::new());
+    let historical = tokio::time::timeout(
+        Duration::from_secs(3),
+        axum::body::to_bytes(controller.wait(&attempt, false).into_body(), 4096),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&historical).unwrap(),
+        json!({
+            "StatusCode": crate::runner::CONTROLLER_INTERRUPTED
+        })
+    );
 
     let result = tokio::time::timeout(Duration::from_secs(3), body.next())
         .await
