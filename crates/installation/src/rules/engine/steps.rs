@@ -1508,22 +1508,33 @@ mod tests {
 
     #[tokio::test]
     async fn a_guarded_clock_launch_skips_work_queued_after_planning() {
-        launch_after_work_queued_after_planning(false, false).await;
+        launch_after_work_queued_after_planning(false, End::Complete).await;
     }
 
     #[tokio::test]
     async fn an_unless_rule_working_launch_skips_work_queued_after_planning() {
-        launch_after_work_queued_after_planning(true, false).await;
+        launch_after_work_queued_after_planning(true, End::Complete).await;
     }
 
     #[tokio::test]
     async fn a_rule_stopped_after_a_skipped_launch_keeps_the_overlap() {
-        launch_after_work_queued_after_planning(true, true).await;
+        launch_after_work_queued_after_planning(true, End::Stop).await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_tool_after_a_skipped_launch_keeps_the_overlap() {
+        launch_after_work_queued_after_planning(true, End::InterruptedTool).await;
+    }
+
+    enum End {
+        Complete,
+        Stop,
+        InterruptedTool,
     }
 
     /// The quick schedule's guard finishes the triggering. `unlessRuleWorking`
     /// continues it with a skipped result. Neither uses an hourly cap.
-    async fn launch_after_work_queued_after_planning(unless_rule_working: bool, stop: bool) {
+    async fn launch_after_work_queued_after_planning(unless_rule_working: bool, end: End) {
         use crate::run_fixture::DbRunFixture;
 
         let root = tempfile::tempdir().unwrap();
@@ -1681,26 +1692,46 @@ mod tests {
             .await
             .unwrap();
 
-        // A triggering whose only action was a skipped launch had no effect,
-        // whether it finishes or its rule stops it.
         if let Some(current) = triggering {
             let id = current.id.clone();
-            if stop {
-                let rule = rule.clone();
-                service
-                    .store
-                    .transaction(move |db| super::super::stop_rule(db, &rule, "Disabled."))
-                    .await
-                    .unwrap();
-            } else {
-                finish(&service, current, "completed", None).await.unwrap();
-            }
+            let overlap = current.cursor.overlap.clone().unwrap();
+            let expected = match end {
+                End::Complete => {
+                    finish(&service, current, "completed", None).await.unwrap();
+                    "completed"
+                }
+                End::Stop => {
+                    let rule = rule.clone();
+                    service
+                        .store
+                        .transaction(move |db| super::super::stop_rule(db, &rule, "Disabled."))
+                        .await
+                        .unwrap();
+                    "stopped"
+                }
+                End::InterruptedTool => {
+                    service.store.transaction(move |db| {
+                        db.0.execute(
+                            "UPDATE hook_rule_triggerings SET in_flight=1,lease_until=1,actions=2,tool_calls=1 WHERE id=?",
+                            [&current.id],
+                        )?;
+                        Ok(())
+                    }).await.unwrap();
+                    assert!(
+                        intake::claim(&service, 1, &HashSet::new())
+                            .await
+                            .unwrap()
+                            .is_empty()
+                    );
+                    "failed"
+                }
+            };
             service
                 .store
                 .read(move |db| {
                     let saved = db.hook_triggering(&id)?.unwrap();
-                    assert!(saved.cursor.overlap.is_some());
-                    assert_eq!(saved.status, if stop { "stopped" } else { "completed" });
+                    assert_eq!(saved.cursor.overlap, Some(overlap));
+                    assert_eq!(saved.status, expected);
                     let quiet: i64 = db.0.query_row(
                         "SELECT coalesce(sum(count),0) FROM hook_rule_quiet_hours WHERE rule_id=?",
                         [&rule],

@@ -1554,6 +1554,7 @@ fn held_answers(db: &Db<'_>, id: &str, paused: bool) -> Result<HashSet<String>> 
 pub(crate) fn paused_answer_runnable(db: &Db<'_>, id: &str) -> Result<bool> {
     let chat = conversation(db, id)?;
     if let Some(run) = db.run(id)?
+        && !run_is_active(&run)
         && needs_attention(&chat, Some(&run))
         && !continuation::preserves_queue(db, &chat, &run)?
     {

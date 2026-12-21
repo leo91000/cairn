@@ -1360,6 +1360,11 @@ mod tests {
                 "createdAt": now(), "status": "queued", "mode": "queue",
             }))?)?;
             assert!(working_conversation(db, &rule)?.is_some());
+
+            db.0.execute("UPDATE conversations SET paused=1,environment_expired=0 WHERE id=?", [&chat])?;
+            assert!(working_conversation(db, &rule)?.is_none());
+            db.0.execute("UPDATE chat_messages SET question_id='fresh' WHERE chat_id=?", [&chat])?;
+            assert_eq!(working_conversation(db, &rule)?, Some(chat));
             Ok(())
         }).await.unwrap();
         service.shutdown.cancel();

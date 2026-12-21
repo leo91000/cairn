@@ -224,7 +224,8 @@ triggering while a conversation from the same rule has runnable input, a queued 
 active execution, a wakeup or a pending continuation after an environment or engine
 change. Pausing the queue releases the slot for held messages, even after expiry.
 New answers can still run during an ordinary pause. Stop holds answers already
-queued until resume. A pause after a failed turn also holds undelivered answers. A pending question or standalone context compaction leaves the slot available.
+queued until resume. A pause after a failed turn also holds undelivered answers.
+A pending question or standalone context compaction leaves the slot available.
 The complete editor can change that condition.
 
 ### History
