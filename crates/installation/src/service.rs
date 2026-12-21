@@ -448,20 +448,34 @@ impl Service {
     }
 
     pub async fn agent_skills(&self, agent: &Value) -> Result<Vec<Value>> {
+        self.agent_skills_in_scope(agent, None).await
+    }
+
+    async fn agent_skills_in_scope(
+        &self,
+        agent: &Value,
+        selected_project: Option<&str>,
+    ) -> Result<Vec<Value>> {
         let access = policy(agent);
         let mut available = self.skills.list("global", None).await?;
+
+        // Read current paths after global discovery. Listing creates skill roots
+        // and can fail, so only visit projects in the requested scope.
         for project in self.store.projects().await? {
-            if allowed(&access["projects"], &project.id.to_string()) {
-                available.extend(
-                    self.skills
-                        .list(
-                            &project.id.to_string(),
-                            Some(Path::new(&project.settings.path)),
-                        )
-                        .await?,
-                );
+            let id = project.id.to_string();
+            if selected_project.is_some_and(|selected| selected != id)
+                || !allowed(&access["projects"], &id)
+            {
+                continue;
             }
+
+            available.extend(
+                self.skills
+                    .list(&id, Some(Path::new(&project.settings.path)))
+                    .await?,
+            );
         }
+
         available.retain(|s| allowed(&access["skills"], &skill_key(s)));
         Ok(available)
     }
@@ -478,7 +492,7 @@ impl Service {
             None
         };
         let available = self
-            .agent_skills(&agent)
+            .agent_skills_in_scope(&agent, chat["projectId"].as_str())
             .await?
             .into_iter()
             .filter(|s| s["valid"] == true)
