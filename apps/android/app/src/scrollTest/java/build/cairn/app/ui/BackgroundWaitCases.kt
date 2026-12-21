@@ -4,6 +4,8 @@ import android.app.Application
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -12,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
@@ -1115,13 +1118,21 @@ abstract class BackgroundWaitCases {
         compose.setContent {
             CairnTheme {
                 CompositionLocalProvider(LocalLiveWait provides LiveWait(wakeup, paused = false)) {
-                    WaitCard(ActivityWait(wakeup))
+                    // On a compact phone the expanded reason can fill the conversation viewport.
+                    Box(
+                        Modifier.safeDrawingPadding()
+                            .sizeIn(maxWidth = 360.dp, maxHeight = 640.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        WaitCard(ActivityWait(wakeup))
+                    }
                 }
             }
         }
-        compose.onNodeWithText("Voir plus").assertExists().performClick()
-        compose.onNodeWithText("Voir moins").assertExists().performClick()
-        compose.onNodeWithText("Voir plus").assertExists()
+
+        compose.onNodeWithText("Voir plus").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Voir moins").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("Voir plus").assertIsDisplayed()
     }
 
     @Test
@@ -1147,7 +1158,7 @@ abstract class BackgroundWaitCases {
                 CompositionLocalProvider(LocalLiveWait provides live) {
                     // The conversation scrolls: a long explanation never hides the action.
                     androidx.compose.foundation.layout.Column(
-                        Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())
+                        Modifier.verticalScroll(rememberScrollState())
                     ) {
                         WaitCard(recorded)
                     }
