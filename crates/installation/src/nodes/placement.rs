@@ -876,11 +876,13 @@ impl Snapshot {
         let mut refused = None;
         let mut provisional: Option<Candidate> = None;
         let mut full = Vec::new();
+        let mut candidate_ids = Vec::new();
         for node in &self.nodes {
             if !request.available(node, configured) {
                 continue;
             }
             let name = node["name"].as_str().unwrap_or_else(|| text(node, "id"));
+            candidate_ids.push(text(node, "id"));
             if request.waits_for_fresh_sample(node) {
                 full.push(format!(
                     "{name} is awaiting a fresh capacity measurement after refusing preparation"
@@ -1165,9 +1167,14 @@ impl Snapshot {
                 best = Some(candidate);
             }
         }
-        best.or(refused)
-            .or(provisional)
-            .ok_or_else(|| Error::unavailable(shortage(&full)))
+        best.or(refused).or(provisional).ok_or_else(|| {
+            // In the absence of a viable candidate, each available node
+            // contributed exactly one reason in this order.
+            debug_assert_eq!(candidate_ids.len(), full.len());
+            let mut error = Error::unavailable(shortage(&full));
+            error.capacity_nodes = Some(candidate_ids.into_iter().map(str::to_owned).collect());
+            error
+        })
     }
 }
 
@@ -1318,11 +1325,36 @@ impl PreparationCapacity {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct WaitNode {
+    id: String,
+    name: String,
+}
+
+impl From<&Value> for WaitNode {
+    fn from(node: &Value) -> Self {
+        Self {
+            id: text(node, "id").into(),
+            name: text(node, "name").into(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<String> for WaitNode {
+    fn from(id: String) -> Self {
+        Self {
+            name: id.clone(),
+            id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Pressure {
     InspectPreparation,
-    Waiting(String),
-    Inventory(String),
-    Measuring(String),
+    Waiting(WaitNode),
+    Inventory(WaitNode),
+    Measuring(WaitNode),
     Reclaim {
         node: String,
         name: String,
@@ -1332,14 +1364,16 @@ enum Pressure {
 
 impl Pressure {
     fn wait(&self, selection: Result<()>) -> Error {
-        let (node, activity) = match self {
-            Self::Inventory(name) | Self::Measuring(name) => {
-                (name, "measures disk space in inactive environments")
-            }
-            Self::Waiting(name) | Self::Reclaim { name, .. } => (
-                name,
-                "awaits confirmation of background disk retirement or a fresh capacity report",
+        let retiring =
+            "awaits confirmation of background disk retirement or a fresh capacity report";
+        let (id, name, activity) = match self {
+            Self::Inventory(node) | Self::Measuring(node) => (
+                &node.id,
+                &node.name,
+                "measures disk space in inactive environments",
             ),
+            Self::Waiting(node) => (&node.id, &node.name, retiring),
+            Self::Reclaim { node, name, .. } => (node, name, retiring),
             Self::InspectPreparation => {
                 return Error::unavailable(format!(
                     "{NO_CAPACITY} can take this work before its preparation is measured."
@@ -1349,17 +1383,20 @@ impl Pressure {
         // Retirement or inventory on one candidate must not hide a measured
         // shortfall on another. Only use the current authorized selection.
         // The pressure state still controls retry timing.
-        let message = match selection {
-            Err(error) if crate::worker::disk_wait_detail(&error.message).is_some() => {
-                error.message
+        let mut error = match selection {
+            Err(error) if crate::worker::disk_wait_detail(&error.message).is_some() => error,
+            _ => {
+                let mut error = Error::unavailable(format!(
+                    "{NO_CAPACITY} can take this work while {name} {activity}."
+                ));
+                error.capacity_nodes = Some(Box::new([id.clone()]));
+                error
             }
-            _ => format!("{NO_CAPACITY} can take this work while {node} {activity}."),
         };
         if matches!(self, Self::Measuring(_)) {
-            Error::coded(503, RECLAMATION_MEASUREMENT_PENDING, message)
-        } else {
-            Error::unavailable(message)
+            error.code = Some(RECLAMATION_MEASUREMENT_PENDING.into());
         }
+        error
     }
 }
 
@@ -1501,7 +1538,10 @@ impl Snapshot {
             });
             if ready.is_none() || still_preferred {
                 let name = node.map_or(id.as_str(), |node| text(node, "name"));
-                return Ok(Some(Pressure::Waiting(name.to_owned())));
+                return Ok(Some(Pressure::Waiting(WaitNode {
+                    name: name.into(),
+                    id,
+                })));
             }
             return Ok(None);
         }
@@ -1611,7 +1651,7 @@ impl Snapshot {
                 sample.as_ref().map_or(0, |sample| sample.captured_at),
             )? {
                 ReclaimState::Waiting(before) => {
-                    let wait = || Pressure::Waiting(text(node, "name").to_owned());
+                    let wait = || Pressure::Waiting(node.into());
                     if before.belongs_to(request.run)
                         || preserve_cleanup_wait
                             && (before.holds_fallback()
@@ -1630,13 +1670,13 @@ impl Snapshot {
             }
             if scheduled == ScheduledRetirement::Background {
                 if ready.is_none() {
-                    pending.get_or_insert_with(|| Pressure::Waiting(text(node, "name").to_owned()));
+                    pending.get_or_insert_with(|| Pressure::Waiting(node.into()));
                 }
                 continue;
             }
             let Some((sample, pressure)) = sample.as_ref().zip(pressure.as_ref()) else {
                 if preserve_cleanup_wait && (scheduled == ScheduledRetirement::Pending) {
-                    return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+                    return Ok(Some(Pressure::Waiting(node.into())));
                 }
                 continue;
             };
@@ -1650,7 +1690,7 @@ impl Snapshot {
                 // reclamation. The already-started cleanup still gets its
                 // bounded window if ordinary admission did not fit.
                 if preserve_cleanup_wait && scheduled == ScheduledRetirement::Pending {
-                    return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
+                    return Ok(Some(Pressure::Waiting(node.into())));
                 }
                 continue;
             }
@@ -1680,7 +1720,7 @@ impl Snapshot {
                     || request.checkpoint["nodeId"] == id
                     || request.run["nodeId"] == id)
             {
-                return Ok(Some(Pressure::Inventory(text(node, "name").to_owned())));
+                return Ok(Some(Pressure::Inventory(node.into())));
             }
             // Even when this workspace alone cannot close the gap, its proof
             // can change the oldest prefix needed for a blocked XFS start.
@@ -1717,7 +1757,7 @@ impl Snapshot {
                     &[request.run_id()],
                     1,
                 )? {
-                    return Ok(Some(Pressure::Measuring(text(node, "name").to_owned())));
+                    return Ok(Some(Pressure::Measuring(node.into())));
                 }
                 // Once the bounded wait ends, keep refreshing the hint without
                 // blocking independent pressure that even full reuse cannot fix.
@@ -1768,7 +1808,7 @@ impl Snapshot {
             if reclaim_shortfall == 0 && !inspect_source {
                 continue;
             }
-            let waiting = || Pressure::Waiting(text(node, "name").to_owned());
+            let waiting = || Pressure::Waiting(node.into());
             match (scheduled, inspect_source) {
                 // Measure the real seed before waiting, since it may still fit
                 // on the original verified budget independently of cleanup.
@@ -1891,7 +1931,7 @@ impl Snapshot {
                         &runs,
                         needed,
                     )? {
-                        return Ok(Some(Pressure::Measuring(text(node, "name").to_owned())));
+                        return Ok(Some(Pressure::Measuring(node.into())));
                     }
                 }
                 continue;
@@ -1909,7 +1949,7 @@ impl Snapshot {
                                 destination,
                             )?
                         {
-                            return Ok(Some(Pressure::Waiting(text(other, "name").to_owned())));
+                            return Ok(Some(Pressure::Waiting(other.into())));
                         }
                     }
                 }
@@ -2729,8 +2769,8 @@ mod tests {
                 "Vega is retiring a disk in the background".into(),
             ]))
         };
-        let waiting = Pressure::Waiting("Vega".into());
-        let measuring = Pressure::Measuring("Vega".into());
+        let waiting = Pressure::Waiting("Vega".to_owned().into());
+        let measuring = Pressure::Measuring("Vega".to_owned().into());
 
         let shortage = selection().message;
         assert_eq!(waiting.wait(Err(selection())).message, shortage);
@@ -3378,7 +3418,7 @@ mod tests {
                 seed.required_staging_bytes = 3 * gib;
                 let (ready, pressure) = check_in(db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed))?;
                 assert!(ready.is_err());
-                assert_eq!(pressure, Some(Pressure::Measuring(node.clone())));
+                assert_eq!(pressure, Some(Pressure::Measuring(node.clone().into())));
                 let mut admission = db.run(&waiting)?.unwrap()[MEASUREMENT_ADMISSION].clone();
                 admission["waitUntil"] = 0.into();
                 db.update_run_boundary(&waiting, &json!({(MEASUREMENT_ADMISSION): admission}))?;
@@ -3416,7 +3456,7 @@ mod tests {
                 "materialized": true, "diskMiB": 32 * 1024,
             }))?;
             let (_, pressure) = check_in(db, &incoming, false, &HashSet::new(), PreparationProof::PrepareLocally)?;
-            assert_eq!(pressure, Some(Pressure::Waiting(node.clone())));
+            assert_eq!(pressure, Some(Pressure::Waiting(node.clone().into())));
             assert_eq!(
                 crate::environment_expiration::retiring_nodes(db, &old)?,
                 std::slice::from_ref(&node),
@@ -3678,12 +3718,12 @@ mod tests {
             let ready = snapshot.select(db, &request, true)?;
             assert_eq!(ready.node["id"], fallback);
             assert_eq!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
-                Some(Pressure::Waiting(primary.clone())));
+                Some(Pressure::Waiting(primary.clone().into())));
 
             let disk_report = snapshot.nodes[0]["diskCapacity"].take();
             assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
             assert_eq!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
-                Some(Pressure::Waiting(primary.clone())));
+                Some(Pressure::Waiting(primary.clone().into())));
             snapshot.nodes[0]["diskCapacity"] = disk_report;
 
             retirement["expiredAt"] = (at - 60_001).into();
@@ -3875,7 +3915,7 @@ mod tests {
                 let retirement = crate::environment_expiration::queue_stale_disk(db, &old, &fallback)?.unwrap();
                 assert_eq!(
                     snapshot.pressure(db, &request, true, None, &HashSet::new())?,
-                    Some(Pressure::Waiting(fallback.clone())),
+                    Some(Pressure::Waiting(fallback.clone().into())),
                 );
                 let refused = json!({
                     "nativePreparationRefusedNode": fallback,
@@ -3894,7 +3934,7 @@ mod tests {
                 assert!(retry.waits_for_fresh_sample(&snapshot.nodes[1]));
                 assert_eq!(
                     snapshot.pressure(db, &retry, true, None, &HashSet::new())?,
-                    Some(Pressure::Waiting(fallback.clone())),
+                    Some(Pressure::Waiting(fallback.clone().into())),
                 );
                 let mut deferred = db.get("environment-retirements", &retirement)?.unwrap();
                 deferred["error"] = "offline".into();
@@ -3940,7 +3980,7 @@ mod tests {
                 publish(&mut snapshot.nodes[0], &mut partial)?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Measuring(primary.clone())),
+                    Some(Pressure::Measuring(primary.clone().into())),
                 );
                 let reply = super::super::disk_capacity::growth_reply_without_grants(db, &primary)?;
                 assert_eq!(reply["reclaimableMeasurementRuns"], json!([oldest, newer]));
@@ -3957,7 +3997,7 @@ mod tests {
                 publish(&mut snapshot.nodes[0], &mut partial)?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Measuring(primary.clone())),
+                    Some(Pressure::Measuring(primary.clone().into())),
                 );
                 let reply = super::super::disk_capacity::growth_reply_without_grants(db, &primary)?;
                 assert_eq!(reply["reclaimableMeasurementRuns"], json!([oldest]));
@@ -3975,7 +4015,7 @@ mod tests {
                 publish(&mut snapshot.nodes[0], &mut partial)?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Measuring(primary.clone())),
+                    Some(Pressure::Measuring(primary.clone().into())),
                 );
                 assert_eq!(db.run(&queued)?.unwrap()[super::super::disk_capacity::MEASUREMENT_ADMISSION]["waitUntil"], deadline);
                 let reply = super::super::disk_capacity::growth_reply_without_grants(db, &primary)?;
@@ -4014,7 +4054,7 @@ mod tests {
                 publish(&mut snapshot.nodes[0], &mut partial)?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Measuring(primary.clone())),
+                    Some(Pressure::Measuring(primary.clone().into())),
                     "aged estimates guide scanning but cannot claim a victim",
                 );
                 let reply = super::super::disk_capacity::growth_reply_without_grants(db, &primary)?;
@@ -4259,7 +4299,7 @@ mod tests {
                 assert_eq!(snapshot.select(db, &measured_request, true)?.node["id"], fallback);
                 assert_eq!(
                     snapshot.pressure(db, &measured_request, true, None, &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone())),
+                    Some(Pressure::Waiting(primary.clone().into())),
                     "an aged, unconfirmed erasure should still block another reclamation",
                 );
                 db.put("environment-retirements", &json!({
@@ -4275,7 +4315,7 @@ mod tests {
                 );
                 assert_eq!(
                     snapshot.pressure(db, &measured_request, true, Some(&ready), &no_other_victims)?,
-                    Some(Pressure::Waiting(primary.clone())),
+                    Some(Pressure::Waiting(primary.clone().into())),
                     "the preferred node gets its bounded cleanup window after the seed is measured",
                 );
                 db.remove("environment-retirements", "routine-on-primary")?;
@@ -4537,7 +4577,7 @@ mod tests {
                 publish(&mut snapshot.nodes[0], &mut shared_sample)?;
                 assert_eq!(
                     snapshot.pressure(db, &peak_request, true, Some(&ready_for_peak), &HashSet::new())?,
-                    Some(Pressure::Measuring(primary.clone())),
+                    Some(Pressure::Measuring(primary.clone().into())),
                     "the unknown footprint is inside the measured peak prefix",
                 );
 
@@ -4689,7 +4729,7 @@ mod tests {
                 publish(&mut reporting, &mut observation)?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Measuring(primary.clone()))
+                    Some(Pressure::Measuring(primary.clone().into()))
                 );
                 observation.stamp = Some(pressure_sample.stamp.clone());
                 observation.staging = Some(staging);
@@ -4755,7 +4795,7 @@ mod tests {
                 publish(&mut node, &mut result)?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Inventory(primary.clone()))
+                    Some(Pressure::Inventory(primary.clone().into()))
                 );
                 result.staging = Some(staging);
                 result.stamp = Some(pressure_sample.stamp.clone());
@@ -4765,7 +4805,7 @@ mod tests {
                 publish(&mut node, &mut result)?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Measuring(primary.clone()))
+                    Some(Pressure::Measuring(primary.clone().into()))
                 );
                 let policy = db.conversation_retention()?;
                 db.save_conversation_retention(&cairn_contracts::ConversationRetention {
@@ -4789,7 +4829,7 @@ mod tests {
                 publish(&mut node, &mut result)?;
                 assert_eq!(
                     snapshot.pressure(db, &resume, true, None, &HashSet::new())?,
-                    Some(Pressure::Measuring(primary.clone()))
+                    Some(Pressure::Measuring(primary.clone().into()))
                 );
                 db.save_conversation_retention(&policy)?;
                 result.reflink_pool = false;
@@ -4980,7 +5020,7 @@ mod tests {
                 }))?;
                 assert_eq!(
                     snapshot.pressure(db, &prefers_backup, true, Some(&available), &HashSet::new())?,
-                    Some(Pressure::Waiting(fallback.clone())),
+                    Some(Pressure::Waiting(fallback.clone().into())),
                     "ordinary pending retirement retains its fallback window",
                 );
                 db.0.execute_batch("ROLLBACK TO background_retirement; RELEASE background_retirement")?;
@@ -5004,7 +5044,7 @@ mod tests {
                 );
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone()))
+                    Some(Pressure::Waiting(primary.clone().into()))
                 );
                 let mut unresolved = run.clone();
                 unresolved["resources"] = json!({"diskMiB": 32 * 1024});
@@ -5012,13 +5052,13 @@ mod tests {
                 unresolved.preparation = PreparationProof::InspectSource;
                 assert_eq!(
                     snapshot.pressure(db, &unresolved, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone())),
+                    Some(Pressure::Waiting(primary.clone().into())),
                     "the initiating request waits while its preferred node can reclaim",
                 );
                 let disk_report = snapshot.nodes[0]["diskCapacity"].take();
                 assert_eq!(
                     snapshot.pressure(db, &unresolved, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone())),
+                    Some(Pressure::Waiting(primary.clone().into())),
                     "renegotiation preserves the ongoing retirement's fallback window",
                 );
                 assert_eq!(snapshot.select(db, &unresolved, true)?.node["id"], fallback);
@@ -5032,7 +5072,7 @@ mod tests {
                 assert_eq!(snapshot.select(db, &unresolved, true)?.node["id"], fallback);
                 assert_eq!(
                     snapshot.pressure(db, &unresolved, true, None, &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone())),
+                    Some(Pressure::Waiting(primary.clone().into())),
                 );
                 db.put("native-capacity-reclaims", &reclaim)?;
                 snapshot.nodes[0]["pressure"] = "separate controller staging is full".into();
@@ -5041,7 +5081,7 @@ mod tests {
                 snapshot.nodes[0]["accepting"] = false.into();
                 assert_eq!(
                     snapshot.pressure(db, &unresolved, true, None, &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone())),
+                    Some(Pressure::Waiting(primary.clone().into())),
                     "another node cannot expire a second victim while this one's receipt is pending",
                 );
                 assert!(
@@ -5054,7 +5094,7 @@ mod tests {
                 let next_turn = Request::new(&next_turn, &snapshot.access, &snapshot.checkpoint);
                 assert_eq!(
                     snapshot.pressure(db, &next_turn, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone()))
+                    Some(Pressure::Waiting(primary.clone().into()))
                 );
                 let mut unrelated = run.clone();
                 unrelated["chatId"] = id().into();
@@ -5062,13 +5102,13 @@ mod tests {
                 assert_eq!(snapshot.select(db, &unrelated, true)?.node["id"], fallback);
                 assert_eq!(
                     snapshot.pressure(db, &unrelated, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone())),
+                    Some(Pressure::Waiting(primary.clone().into())),
                     "another request with the same preferred node gives existing cleanup its window"
                 );
                 let disk_report = snapshot.nodes[0]["diskCapacity"].take();
                 assert_eq!(
                     snapshot.pressure(db, &unrelated, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone()))
+                    Some(Pressure::Waiting(primary.clone().into()))
                 );
                 snapshot.nodes[0]["diskCapacity"] = disk_report;
                 db.put("native-capacity-reclaims", &overdue)?;
@@ -5082,7 +5122,7 @@ mod tests {
                 assert!(snapshot.pressure(db, &fallback_request, true, Some(&solely_ready), &HashSet::new())?.is_none());
                 assert_eq!(
                     snapshot.pressure(db, &unrelated, true, None, &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone()))
+                    Some(Pressure::Waiting(primary.clone().into()))
                 );
                 let mut small = run.clone();
                 small["chatId"] = id().into();
@@ -5158,7 +5198,7 @@ mod tests {
                 snapshot.attempts = db.attempts()?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, None, &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone())),
+                    Some(Pressure::Waiting(primary.clone().into())),
                 );
                 crate::environment_expiration::abandon_revoked_reclaim(db, &primary)?;
                 assert_eq!(

@@ -1351,6 +1351,7 @@ internal fun ChatPage(
                         Text(
                             if (chat?.paused == true) "En pause"
                             else if (chat?.exclusiveSuspended == true) "Suspendue (exclusivité)"
+                            else if (diskWait != null) conversation.status
                             else if (chat?.execution?.status == "queued") "En attente"
                             else if (waitingTasks != null) {
                                 val now = rememberNow(waitingTasks.since)

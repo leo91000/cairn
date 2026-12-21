@@ -113,8 +113,20 @@ pub(crate) struct RunRecord {
 }
 
 impl RunRecord {
+    pub(crate) fn capacity_nodes(&self) -> Vec<String> {
+        self.boundary["capacityNodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    }
+
     pub fn wire(self) -> Result<Value> {
         let mut value = self.boundary;
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("capacityNodes");
+        }
         // An unavailable environment takes precedence over its retained
         // capacity reason until recovery can contact the node again.
         let waiting_for_node = self.state.status == RunStatus::Queued
@@ -600,6 +612,20 @@ impl Db<'_> {
                 // indexes or wake every live subscriber. Other domain changes below
                 // still commit independently of whether lifecycle fields changed.
                 if state != previous_state {
+                    if previous_state
+                        .account_wait_reason
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with(crate::worker::CAPACITY_WAIT_REASON))
+                        && previous_state.account_wait_reason != state.account_wait_reason
+                        && !boundary
+                            .as_ref()
+                            .is_some_and(|patch| patch.get("capacityNodes").is_some())
+                    {
+                        db.write_run_boundary(
+                            chat_id,
+                            &serde_json::json!({ "capacityNodes": null }),
+                        )?;
+                    }
                     db.write_run_state(&state)?;
                 }
                 let retirement_changed = boundary.as_ref().is_some_and(|patch| {

@@ -553,10 +553,11 @@ async fn record_failure_for_revision(
     let shutdown = s.shutdown.clone();
     let paused_before_dispatch = error.code.as_deref() == Some(super::held::PAUSE_DURING_ADMISSION);
     let capacity_detail = error.message.clone();
+    let capacity_nodes = error.capacity_nodes.clone();
     // A recovered attempt can fail during staging while the checkpoint
     // still records a previous launch. Its selected node is already known.
     let staging_refused = error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL);
-    let capacity_wait = checkpoint
+    checkpoint
         .decide(move |saved, db| {
             let run = db
                 .run_record(&id)?
@@ -585,12 +586,16 @@ async fn record_failure_for_revision(
                 )?;
                 let detail = if selection_replaced {
                     "The destination or backend changed during preparation. Retrying its first admission.".to_owned()
-                } else if staging_refused || saved.start_rejected == Some(true) {
+                } else if capacity_nodes.is_none() && (staging_refused || saved.start_rejected == Some(true)) {
                     super::schedule::controller_wait_detail(db, saved, &capacity_detail)?
                 } else {
                     capacity_detail
                 };
-                return Ok(Some(detail));
+                let nodes = capacity_nodes.map_or_else(
+                    || saved.node_id.clone().flatten().into_iter().collect(),
+                    Vec::from,
+                );
+                return super::schedule::report_capacity_wait_in(db, &id, &detail, nodes);
             }
             let switch_account = !cancelled
                 && !expired
@@ -610,7 +615,7 @@ async fn record_failure_for_revision(
                     ..Default::default()
                 })?;
                 db.event(&id, &EventKind::Status, reason, None)?;
-                return Ok(None);
+                return Ok(());
             }
             let recover_controller = can_recover_controller(
                 saved,
@@ -699,14 +704,9 @@ async fn record_failure_for_revision(
                 let payload = crate::chats::continuation::stop_event_payload(db, &run)?;
                 db.event(&id, &EventKind::Status, RunStatus::Cancelled.as_str(), payload.as_ref())?;
             }
-            Ok(None)
+            Ok(())
         })
-        .await?;
-    if let Some(detail) = capacity_wait {
-        let run = s.store.run_state(run_id).await?;
-        super::schedule::report_capacity_wait(s, &run, &detail).await?;
-    }
-    Ok(())
+        .await
 }
 
 /// Apply the same bounded recovery policy at the durable decision point.

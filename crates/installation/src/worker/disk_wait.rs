@@ -9,108 +9,135 @@ use cairn_contracts::DiskWait;
 
 const FRESH_SAMPLE: &str = " is awaiting a fresh capacity measurement after refusing preparation";
 
-/// Recovery and ordinary scheduling must agree on when a measurement
-/// supersedes the last shortage for this node.
-pub(super) fn capacity_reason(previous: Option<&str>, detail: &str) -> String {
+/// IDs travel with the corresponding entries in the persisted reason. They
+/// stay inside the installation. Legacy rows have only their display names.
+pub(super) fn capacity_update(
+    previous: Option<&str>,
+    old_nodes: &[String],
+    detail: &str,
+    mut ids: Vec<String>,
+) -> (String, Vec<String>) {
     let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
     let Some(previous) = previous.filter(|s| s.starts_with(CAPACITY_WAIT_REASON)) else {
-        return reason;
+        return (reason, ids);
     };
-
     let last = disk_wait(previous);
-    let Some(nodes) = detail
-        .strip_prefix(NO_CAPACITY)
-        .and_then(|s| s.strip_prefix(CAPACITY_DETAILS))
-    else {
-        // A controller may describe a single node without a placement list.
-        let Some(next) = disk_wait(&reason).filter(|wait| wait.checking) else {
-            return reason;
-        };
-        let name = next
-            .node_name
-            .as_deref()
-            .or_else(|| last.as_ref()?.node_name.as_deref());
-        if let Some(name) = name
-            && let Some(measured) = measurements(previous, last.as_ref()).get(name)
-        {
-            return placement_reason(&[measured]);
-        }
-        return reason;
-    };
-
-    // Inventory order changes with heartbeats. Keep the displayed candidate
-    // first while it is still eligible. Only carry a figure over a check for
-    // that same candidate, never over a different refusal or a removed node.
-    let mut retained = measurements(previous, last.as_ref());
-    let displayed = last.as_ref().and_then(|wait| wait.node_name.as_deref());
     let selected = previous
         .split_once(" Selected node: ")
         .and_then(|(_, s)| s.strip_suffix('.'));
-    if let Some(name) = displayed
-        && selected.is_none()
-    {
-        retained
-            .entry(name.to_owned())
-            .or_insert_with(|| format!("{name} is measuring disk capacity"));
-    }
-    let mut reports = Vec::new();
-    let mut first = None;
-    for report in candidates(nodes) {
-        let fresh = report.strip_suffix(FRESH_SAMPLE);
-        let checking = checking_node(report).or(fresh);
-        let node = measured_node(report).or(checking);
-        if node.is_some() && node == displayed {
-            first = Some(reports.len());
-        }
-
-        let report = if let Some(saved) = checking.and_then(|name| retained.get(name)) {
-            saved.as_str()
-        } else if fresh.is_some() && fresh == selected && disk_wait(&reason).is_none() {
-            // A slot or workspace refusal also waits for a new sample.
-            return previous.to_owned();
-        } else {
-            report
-        };
-        reports.push(report);
-    }
-
-    if let Some(index) = first {
-        reports[..=index].rotate_right(1);
-    }
-    placement_reason(&reports)
-}
-
-fn placement_reason(reports: &[&str]) -> String {
-    format!(
-        "{CAPACITY_WAIT_REASON} {NO_CAPACITY}{CAPACITY_DETAILS}\n{}. The existing environment is preserved.",
-        reports.join(";\n")
-    )
-}
-
-fn measurements(
-    previous: &str,
-    last: Option<&DiskWait>,
-) -> std::collections::HashMap<String, String> {
     let mut measured = std::collections::HashMap::new();
+    let mut displayed = None;
+    let by_id = !old_nodes.is_empty() && !ids.is_empty();
+    let key = |nodes: &[String], index: usize, name: &str| {
+        if by_id {
+            nodes.get(index).cloned().unwrap_or_default()
+        } else {
+            name.to_owned()
+        }
+    };
     if let Some(nodes) = previous
         .strip_prefix(CAPACITY_WAIT_REASON)
         .and_then(|s| s.trim_start().strip_prefix(NO_CAPACITY))
         .and_then(|s| s.strip_prefix(CAPACITY_DETAILS))
     {
-        for report in candidates(nodes) {
+        for (index, report) in candidates(nodes).enumerate() {
             if let Some(name) = measured_node(report) {
-                measured.insert(name.to_owned(), report.to_owned());
+                let identity = key(old_nodes, index, name);
+                if measured.is_empty() {
+                    displayed = Some(identity.clone());
+                }
+                measured.insert(identity, report[name.len()..].to_owned());
+            } else if let Some(name) = checking_node(report) {
+                displayed.get_or_insert_with(|| key(old_nodes, index, name));
             }
         }
-    } else if let Some(wait) = last
-        && let (Some(name), Some(gb)) = (&wait.node_name, &wait.shortfall_gb)
+    } else if let Some(wait) = &last
+        && let Some(name) = &wait.node_name
     {
-        measured.insert(
-            name.clone(),
-            format!("{name} needs {gb} GB more disk space (last measurement)"),
-        );
+        let identity = key(old_nodes, 0, name);
+        displayed = Some(identity.clone());
+        if let Some(gb) = &wait.shortfall_gb {
+            measured.insert(
+                identity,
+                format!(" needs {gb} GB more disk space (last measurement)"),
+            );
+        }
     }
-    measured
+
+    let Some(nodes) = detail
+        .strip_prefix(NO_CAPACITY)
+        .and_then(|s| s.strip_prefix(CAPACITY_DETAILS))
+    else {
+        // A controller can report activity for just one current candidate.
+        if let Some(next) = disk_wait(&reason).filter(|wait| wait.checking)
+            && let Some(name) = next
+                .node_name
+                .as_deref()
+                .or_else(|| last.as_ref()?.node_name.as_deref())
+            && let Some(suffix) = measured.get(&key(&ids, 0, name))
+        {
+            return (placement_reason(&[format!("{name}{suffix}")]), ids);
+        }
+        return (reason, ids);
+    };
+
+    // Inventory order changes with heartbeats. Refresh all current reports,
+    // keeping the displayed candidate first while it is still eligible.
+    let mut reports = Vec::new();
+    let mut first = None;
+    for (index, report) in candidates(nodes).enumerate() {
+        let fresh = report.strip_suffix(FRESH_SAMPLE);
+        let checking = checking_node(report).or(fresh);
+        let Some(name) = measured_node(report).or(checking) else {
+            reports.push(report.to_owned());
+            continue;
+        };
+        let identity = key(&ids, index, name);
+        if Some(&identity) == displayed.as_ref() {
+            first = Some(index);
+        }
+        if checking.is_some()
+            && let Some(suffix) = measured.get(&identity)
+        {
+            reports.push(format!("{name}{suffix}"));
+        } else if fresh.is_some() && Some(&identity) == displayed.as_ref() && last.is_some() {
+            reports.push(format!("{name} is measuring disk capacity"));
+        } else if fresh.is_some()
+            && last.is_none()
+            && let Some(selected) = selected
+            && identity == key(old_nodes, 0, selected)
+            && disk_wait(&reason).is_none()
+        {
+            // Occupied slots and busy workspaces also require a fresh sample.
+            let (cause, _) = previous.split_once(" Selected node: ").unwrap();
+            return (
+                format!("{cause} Selected node: {name}."),
+                ids.get(index).cloned().into_iter().collect(),
+            );
+        } else {
+            reports.push(report.to_owned());
+        }
+    }
+
+    if let Some(index) = first {
+        reports[..=index].rotate_right(1);
+        if ids.len() == reports.len() {
+            ids[..=index].rotate_right(1);
+        }
+    }
+    (placement_reason(&reports), ids)
+}
+
+#[cfg(test)]
+pub(super) fn capacity_reason(previous: Option<&str>, detail: &str) -> String {
+    capacity_update(previous, &[], detail, Vec::new()).0
+}
+
+fn placement_reason(reports: &[String]) -> String {
+    format!(
+        "{CAPACITY_WAIT_REASON} {NO_CAPACITY}{CAPACITY_DETAILS}\n{}. The existing environment is preserved.",
+        reports.join(";\n")
+    )
 }
 
 fn measured_node(report: &str) -> Option<&str> {
@@ -178,29 +205,37 @@ pub(crate) fn disk_wait_detail(detail: &str) -> Option<DiskWait> {
         let (name, _) = activity.rsplit_once(" measures disk space in inactive environments.")
             .or_else(|| activity.rsplit_once(" awaits confirmation of background disk retirement or a fresh capacity report."))?;
         wait.node_name = Some(name.to_owned());
-    } else if detail.contains(disk_capacity::NATIVE_PREPARATION_HEADROOM)
-        || detail.contains(disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET)
-        || detail.contains(disk_capacity::NATIVE_DISK_RETIRING_MESSAGE)
-        || detail.starts_with(" can stage this native workspace yet.")
-    {
-        wait.checking = detail.contains(disk_capacity::NATIVE_DISK_RETIRING_MESSAGE)
-            || detail.starts_with(" can stage this native workspace yet.");
-        wait.shortfall_gb = detail
-            .split_once(" GB more disk space")
-            .and_then(|(prefix, _)| prefix.split_whitespace().next_back())
-            .map(str::to_owned);
-        wait.node_name = detail
-            .rsplit_once(" Selected node: ")
-            .and_then(|(_, name)| name.strip_suffix('.'))
-            .map(str::to_owned);
-    } else if detail != " can take this work before its preparation is measured." {
-        return None;
+    } else {
+        let (cause, selected) = detail
+            .split_once(" Selected node: ")
+            .map_or((detail, None), |(cause, name)| {
+                (cause, name.strip_suffix('.'))
+            });
+        wait.node_name = selected.map(str::to_owned);
+        if cause.contains(disk_capacity::NATIVE_PREPARATION_HEADROOM)
+            || cause.contains(disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET)
+        {
+            wait.checking = false;
+            wait.shortfall_gb = cause
+                .split_once(" GB more disk space")
+                .and_then(|(prefix, _)| prefix.split_whitespace().next_back())
+                .map(str::to_owned);
+        } else if !cause.contains(disk_capacity::NATIVE_DISK_RETIRING_MESSAGE)
+            && !cause.starts_with(" can stage this native workspace yet.")
+            && cause != " can take this work before its preparation is measured."
+        {
+            return None;
+        }
     }
     Some(wait)
 }
 
 fn shortfall_gb(deficit: &str) -> Option<String> {
-    let (amount, _) = deficit.split_once(" GB more disk space")?;
+    let (amount, reason) = deficit.split_once(" GB more disk space (")?;
+    let reason = reason.strip_suffix(')')?;
+    if reason.is_empty() || reason.contains(['(', ')']) {
+        return None;
+    }
     amount
         .parse::<f64>()
         .ok()

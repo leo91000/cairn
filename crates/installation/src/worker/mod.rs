@@ -16,7 +16,7 @@ pub(crate) mod progress;
 mod retry;
 mod schedule;
 
-pub(crate) use schedule::finish_native_cleanup_before_detach;
+pub(crate) use schedule::{CAPACITY_WAIT_REASON, finish_native_cleanup_before_detach};
 
 use crate::{
     config::now,

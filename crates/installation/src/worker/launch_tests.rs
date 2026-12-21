@@ -55,7 +55,7 @@ async fn disk_wait_survives_remeasurement_and_preparation_until_controller_start
 
     for (reason, checking) in [(measuring, true), (full, false), (measuring, false)] {
         let state = service.store.run_state(&id).await.unwrap();
-        report_capacity_wait(&service, &state, reason)
+        report_capacity_wait(&service, &state, reason, Vec::new())
             .await
             .unwrap();
         let wait = &service.store.run(&id).await.unwrap()["diskWait"];
@@ -126,7 +126,7 @@ async fn disk_wait_survives_remeasurement_and_preparation_until_controller_start
         .await
         .unwrap();
     let state = service.store.run_state(&id).await.unwrap();
-    report_capacity_wait(&service, &state, measuring)
+    report_capacity_wait(&service, &state, measuring, Vec::new())
         .await
         .unwrap();
     assert_eq!(

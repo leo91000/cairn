@@ -141,7 +141,7 @@ async fn disk_wait_keeps_a_measurement_through_candidate_checks_and_native_recov
     );
     for detail in [measured.as_str(), &checking, decorated, &pending] {
         let state = service.store.run_state(&id).await.unwrap();
-        report_capacity_wait(&service, &state, detail)
+        report_capacity_wait(&service, &state, detail, Vec::new())
             .await
             .unwrap();
         let wait = &service.store.run(&id).await.unwrap()["diskWait"];
@@ -157,7 +157,7 @@ async fn disk_wait_keeps_a_measurement_through_candidate_checks_and_native_recov
             ..Default::default()
         })?;
         let mut saved = RunCheckpoint::fresh(None);
-        saved.node_id = Some(Some(node));
+        saved.node_id = Some(Some(node.clone()));
         saved.start_rejected = Some(true);
         saved.native_preparation_refused_at = Some(now());
         saved.native_resume = Some(NativeResume::Preparing { deadline: now() + 60_000 });
@@ -167,8 +167,108 @@ async fn disk_wait_keeps_a_measurement_through_candidate_checks_and_native_recov
         let run = db.run(&id)?.unwrap();
         assert_eq!(run["recoveryPending"], false);
         assert_eq!(run["diskWait"]["shortfallGb"], "2.15");
+
+        // A later refusal before binding the replacement still has the old
+        // controller error, but its new placement report is already durable.
+        saved.capacity_retry_at = Some(now() + 30_000);
+        saved.last_error = Some(Some("No authorized node can accept this execution right now. The native execution slot is occupied.".into()));
+        db.change_run(&id, crate::runs::RunChanges {
+            recovery_pending: Some(true),
+            ..Default::default()
+        })?;
+        let detail = format!("{prefix}\nTitan needs 1.25 GB more disk space (staging reserve). The existing environment is preserved.");
+        report_capacity_wait_in(db, &id, &detail, vec![node])?;
+        assert!(!finish_recovery(db, &id, Some(&saved))?);
+        assert_eq!(db.run(&id)?.unwrap()["diskWait"]["shortfallGb"], "1.25");
         Ok(())
     }).await.unwrap();
+}
+
+#[test]
+fn disk_wait_does_not_read_a_slot_refusals_node_name_as_a_diagnosis() {
+    let slot = format!(
+        "{CAPACITY_WAIT_REASON} No authorized node has a free execution slot and enough shared headroom.\nTitan needs 2.15 GB more disk space has 0 free slots. The existing environment is preserved."
+    );
+    let controller = format!(
+        "{CAPACITY_WAIT_REASON} No authorized node can accept this execution right now. The native execution slot is occupied. Selected node: {}.",
+        crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM
+    );
+    for reason in [slot, controller] {
+        assert!(super::super::disk_wait(&reason).is_none());
+    }
+}
+
+#[tokio::test]
+async fn disk_wait_follows_identity_through_renames_and_duplicate_names() {
+    let (_root, service, id, _, _) = fixture().await;
+    let a = crate::config::id();
+    let b = crate::config::id();
+    let prefix = "No authorized node has a free execution slot and enough shared headroom.";
+    let report = |nodes: &str| format!("{prefix}\n{nodes}. The existing environment is preserved.");
+    for (detail, ids, expected_name, expected_gb) in [
+        (
+            report("Titan needs 2.15 GB more disk space (staging reserve)"),
+            vec![a.clone()],
+            "Titan",
+            Some("2.15"),
+        ),
+        (
+            report("Atlas is measuring disk capacity"),
+            vec![a.clone()],
+            "Atlas",
+            Some("2.15"),
+        ),
+        (
+            report(
+                "Atlas needs 1.50 GB more disk space (pool quota);\nAtlas is measuring disk capacity",
+            ),
+            vec![b.clone(), a.clone()],
+            "Atlas",
+            Some("2.15"),
+        ),
+        (
+            report("Atlas is measuring disk capacity"),
+            vec![b.clone()],
+            "Atlas",
+            Some("1.50"),
+        ),
+        (
+            report("Atlas is measuring disk capacity"),
+            vec![a.clone()],
+            "Atlas",
+            None,
+        ),
+    ] {
+        let state = service.store.run_state(&id).await.unwrap();
+        report_capacity_wait(&service, &state, &detail, ids)
+            .await
+            .unwrap();
+        let run = service.store.run(&id).await.unwrap();
+        assert!(run.get("capacityNodes").is_none());
+        assert!(!run.to_string().contains(&a) && !run.to_string().contains(&b));
+        assert_eq!(run["diskWait"]["nodeName"], expected_name);
+        assert_eq!(run["diskWait"]["shortfallGb"].as_str(), expected_gb);
+    }
+    service
+        .store
+        .change_run(
+            &id,
+            crate::runs::RunChanges {
+                account_wait_reason: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        service
+            .store
+            .run_record(&id)
+            .await
+            .unwrap()
+            .capacity_nodes()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -360,9 +460,14 @@ async fn delegated_resume_replaces_a_stale_disk_wait_when_siblings_take_the_slot
 
     let worker = &service.worker;
     let state = service.store.run_state(&queued).await.unwrap();
-    report_capacity_wait(&service, &state, "Native node is measuring disk capacity.")
-        .await
-        .unwrap();
+    report_capacity_wait(
+        &service,
+        &state,
+        "Native node is measuring disk capacity.",
+        Vec::new(),
+    )
+    .await
+    .unwrap();
     for id in &siblings {
         worker
             .active

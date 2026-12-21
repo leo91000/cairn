@@ -16,6 +16,8 @@ pub struct Error {
     /// Measured at native startup. Keep the canonical refusal string stable
     /// so that an older runner can still recognize a safe retry.
     pub disk_shortfall_bytes: Option<u64>,
+    /// Internal identities in the order of the placement report. Never sent to a client.
+    pub(crate) capacity_nodes: Option<Box<[String]>>,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -31,6 +33,7 @@ impl Error {
             code: None,
             stale_agent_revision: false,
             disk_shortfall_bytes: None,
+            capacity_nodes: None,
         }
     }
 
