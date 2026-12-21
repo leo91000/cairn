@@ -455,7 +455,9 @@ async function jumpToPrompt(key: string) {
   const item = conversation.value?.querySelector<HTMLElement>(`[data-prompt="${CSS.escape(key)}"]`)
   if (item) {
     item.focus({ preventScroll: true })
-    item.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
+    // The panel stays interactive. A later selection or Latest messages must
+    // take effect immediately without competing with a pending scroll animation.
+    item.scrollIntoView({ block: 'start', behavior: 'instant' })
   }
 }
 

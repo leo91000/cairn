@@ -2,7 +2,9 @@
 import type { Provider } from '../../../../packages/contracts/accounts'
 import type { ContextSummary } from '../context-usage'
 import { providers } from '../../../../packages/contracts/accounts'
+import { ChevronRight } from '../icons'
 import AgentAvatar from './AgentAvatar.vue'
+import Icon from './Icon.vue'
 
 // The top of the conversation panel: who works here and how full its context is, which the
 // header leaves out until something needs a look.
@@ -21,6 +23,7 @@ defineProps<{
   loading?: boolean
   context?: ContextSummary
 }>()
+defineEmits<{ context: [event: MouseEvent] }>()
 </script>
 
 <template>
@@ -51,16 +54,19 @@ defineProps<{
         </p>
       </div>
     </div>
-    <div v-if="context" class="mx-1 mb-3 pt-1 text-xs" data-testid="context-usage">
-      <div class="flex items-baseline justify-between gap-3">
-        <span>Context</span><span class="tabular-nums text-muted">{{ context.short }}</span>
-      </div>
-      <div v-if="context.percent !== null" class="mt-2 h-1 overflow-hidden rounded-full bg-inset" aria-hidden="true">
+    <button
+      v-if="context"
+      class="mb-3 block w-full rounded-lg px-1 py-2 text-left text-xs hover:bg-hover"
+      data-testid="context-usage"
+      @click="$emit('context', $event)"
+    >
+      <span class="flex items-center gap-2">
+        <span class="mr-auto">Context</span><span class="tabular-nums text-muted">{{ context.short }}</span>
+        <Icon :name="ChevronRight" :size="14" />
+      </span>
+      <span v-if="context.percent !== null" class="mt-2 block h-1 overflow-hidden rounded-full bg-inset" aria-hidden="true">
         <span class="block h-full rounded-full" :class="context.percent >= 85 ? 'bg-coral' : 'bg-accent'" :style="{ width: `${context.percent}%` }" />
-      </div>
-      <p class="m-0! mt-2! text-2xs leading-relaxed text-muted">
-        {{ [context.label, ...context.details].join(' · ') }}
-      </p>
-    </div>
+      </span>
+    </button>
   </div>
 </template>
