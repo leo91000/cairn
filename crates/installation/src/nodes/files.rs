@@ -8,10 +8,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    os::unix::fs::PermissionsExt,
+    collections::VecDeque,
+    io::Read,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
-use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncWriteExt};
 
 const CHUNK: usize = 65536;
 pub(super) const MAX_ENTRIES: u64 = 1_000_000;
@@ -120,12 +122,7 @@ enum Entry<'a> {
     File { path: &'a str, size: u64, mode: u32 },
 }
 
-async fn write_frame(
-    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
-    frame: &impl Serialize,
-) -> Result<()> {
-    wire::write(writer, &serde_json::to_value(frame)?).await
-}
+const BATCH_ENTRIES: usize = 32;
 
 pub async fn send(root: &Path, writer: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<()> {
     send_filtered(root, writer, |_| true).await
@@ -140,6 +137,9 @@ pub async fn send_filtered(
         .await
         .map_err(Error::io_at("resolve seed root", root))?;
     let mut directories = vec![root.clone()];
+    let mut reader = SeedReader::default();
+    let _cancel_on_drop = reader.stop.clone().drop_guard();
+
     while let Some(directory) = directories.pop() {
         let mut entries = tokio::fs::read_dir(&directory)
             .await
@@ -157,76 +157,145 @@ pub async fn send_filtered(
             let Some(relative) = seed_path(relative)? else {
                 continue;
             };
-            let metadata = tokio::fs::symlink_metadata(&path)
-                .await
-                .map_err(Error::io_at("inspect seed entry", &path))?;
-            let kind = metadata.file_type();
-            let mode = metadata.permissions().mode() & 0o777;
-            if kind.is_symlink() {
-                let target = seed_link(
-                    tokio::fs::read_link(&path)
-                        .await
-                        .map_err(Error::io_at("read seed link", &path))?,
-                )?;
-                let link = Entry::Link {
-                    path: relative,
-                    target,
-                };
-                write_frame(writer, &link).await?;
-            } else if kind.is_dir() {
-                let directory = Entry::Directory {
-                    path: relative,
-                    mode,
-                };
-                write_frame(writer, &directory).await?;
-                directories.push(path);
-            } else if kind.is_file() {
-                send_file(writer, &path, relative, mode).await?;
+            let name = relative.to_owned();
+            reader.paths.push_back((path, name));
+            if reader.paths.len() == BATCH_ENTRIES {
+                reader = reader.send(writer, &mut directories).await?;
             }
         }
+        reader = reader.send(writer, &mut directories).await?;
     }
     wire::write(writer, &json!({ "complete": true })).await
 }
 
-async fn send_file(
-    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
-    path: &Path,
-    relative: &str,
-    mode: u32,
-) -> Result<()> {
-    let mut file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .await
-        .map_err(Error::io_at("open seed file", path))?;
-    let size = file
-        .metadata()
-        .await
-        .map_err(Error::io_at("inspect seed file", path))?
-        .len();
-    let header = Entry::File {
-        path: relative,
-        size,
-        mode,
-    };
-    write_frame(writer, &header).await?;
-    let mut left = size;
-    let mut buffer = vec![0; CHUNK];
-    while left > 0 {
-        let limit = left.min(buffer.len() as u64) as usize;
-        let count = file
-            .read(&mut buffer[..limit])
-            .await
-            .map_err(Error::io_at("read seed file", path))?;
-        if count == 0 {
-            return Err(Error::conflict("Workspace changed during transfer."));
+#[derive(Default)]
+struct SeedReader {
+    stop: tokio_util::sync::CancellationToken,
+    paths: VecDeque<(PathBuf, String)>,
+    file: Option<SeedFile>,
+    directories: Vec<PathBuf>,
+    buffer: Vec<u8>,
+}
+
+struct SeedFile {
+    input: std::fs::File,
+    path: PathBuf,
+    left: u64,
+}
+
+impl SeedReader {
+    // Keep at most one file open. Never wait for the network on a blocking
+    // worker, or read another batch while the writer is backpressured.
+    async fn send(
+        mut self,
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        directories: &mut Vec<PathBuf>,
+    ) -> Result<Self> {
+        while self.file.is_some() || !self.paths.is_empty() {
+            let (mut reader, frames) = tokio::task::spawn_blocking(move || self.read_batch())
+                .await
+                .map_err(Error::internal)??;
+            for mut frame in frames {
+                wire::write_frame(writer, &mut frame).await?;
+            }
+            directories.append(&mut reader.directories);
+            self = reader;
         }
-        let data = STANDARD.encode(&buffer[..count]);
-        wire::write(writer, &json!({ "data": data })).await?;
-        left -= count as u64;
+        Ok(self)
     }
-    Ok(())
+
+    fn read_batch(mut self) -> Result<(Self, Vec<bytes::Bytes>)> {
+        let mut frames = Vec::new();
+        let mut encoded = 0;
+        // Stop at a frame boundary, including in the middle of a large file.
+        while encoded < 2 * CHUNK && frames.len() < 2 * BATCH_ENTRIES {
+            if self.stop.is_cancelled() {
+                break;
+            }
+
+            let frame = if let Some(file) = &mut self.file {
+                self.buffer.resize(CHUNK, 0);
+                let limit = file.left.min(CHUNK as u64) as usize;
+                let count = match file.input.read(&mut self.buffer[..limit]) {
+                    Ok(0) => return Err(Error::conflict("Workspace changed during transfer.")),
+                    Ok(count) => count,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(Error::io_at("read seed file", &file.path)(error)),
+                };
+                file.left -= count as u64;
+                if file.left == 0 {
+                    self.file = None;
+                }
+                data_frame(&self.buffer[..count])
+            } else if let Some((path, name)) = self.paths.pop_front() {
+                let Some(entry) = self.open_entry(path, &name)? else {
+                    continue;
+                };
+                wire::encode(&serde_json::to_value(entry)?)?
+            } else {
+                break;
+            };
+            encoded += frame.len();
+            frames.push(frame);
+        }
+        Ok((self, frames))
+    }
+
+    fn open_entry<'a>(&mut self, path: PathBuf, name: &'a str) -> Result<Option<Entry<'a>>> {
+        let metadata =
+            std::fs::symlink_metadata(&path).map_err(Error::io_at("inspect seed entry", &path))?;
+        let mode = metadata.permissions().mode() & 0o777;
+
+        if metadata.is_symlink() {
+            let target =
+                std::fs::read_link(&path).map_err(Error::io_at("read seed link", &path))?;
+            return Ok(Some(Entry::Link {
+                path: name,
+                target: seed_link(target)?,
+            }));
+        }
+        if metadata.is_dir() {
+            self.directories.push(path);
+            return Ok(Some(Entry::Directory { path: name, mode }));
+        }
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+
+        let input = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(Error::io_at("open seed file", &path))?;
+        let size = input
+            .metadata()
+            .map_err(Error::io_at("inspect seed file", &path))?
+            .len();
+        if size > 0 {
+            self.file = Some(SeedFile {
+                input,
+                path,
+                left: size,
+            });
+        }
+        Ok(Some(Entry::File {
+            path: name,
+            size,
+            mode,
+        }))
+    }
+}
+
+fn data_frame(payload: &[u8]) -> bytes::Bytes {
+    // Standard base64 has no JSON escapes. Encode directly into the same
+    // newline-delimited frame as wire::write without scanning the data again.
+    const OVERHEAD: usize = "{\"data\":\"\"}\n".len();
+    const _: () = assert!(OVERHEAD + CHUNK.div_ceil(3) * 4 <= wire::MAX_MESSAGE);
+    let mut frame = String::with_capacity(OVERHEAD + payload.len().div_ceil(3) * 4);
+    frame.push_str("{\"data\":\"");
+    STANDARD.encode_string(payload, &mut frame);
+    frame.push_str("\"}\n");
+    frame.into()
 }
 
 /// The entry's path, relative and free of `..`, root or prefix components.
@@ -556,6 +625,95 @@ mod tests {
 
         fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             self.poll_flush(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn seed_batches_preserve_wire_bytes_across_files_and_chunks() {
+        let root = tempfile::tempdir().unwrap();
+        let data = (0..(5 * CHUNK + 2)).map(|i| i as u8).collect::<Vec<_>>();
+        let name = "nested\n\"name";
+        let path = root.path().join(name);
+        std::fs::write(&path, &data).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o751)).unwrap();
+
+        let mut expected = Vec::new();
+        wire::write(
+            &mut expected,
+            &json!({
+                "kind": "file",
+                "path": name,
+                "size": data.len(),
+                "mode": 0o751,
+            }),
+        )
+        .await
+        .unwrap();
+        for chunk in data.chunks(CHUNK) {
+            wire::write(&mut expected, &json!({ "data": STANDARD.encode(chunk) }))
+                .await
+                .unwrap();
+        }
+        wire::write(&mut expected, &json!({ "complete": true }))
+            .await
+            .unwrap();
+        let mut actual = Vec::new();
+        send(root.path(), &mut actual).await.unwrap();
+        assert_eq!(actual, expected);
+
+        let count = BATCH_ENTRIES * 2 + 3;
+        for i in 0..count {
+            std::fs::write(root.path().join(i.to_string()), &data[..i]).unwrap();
+        }
+        std::fs::create_dir(root.path().join(".codex")).unwrap();
+        std::fs::write(root.path().join(".codex/auth.json"), "private").unwrap();
+        std::fs::write(root.path().join("skip"), "excluded").unwrap();
+        let mut frames = Vec::new();
+        send_filtered(root.path(), &mut frames, |p| p != Path::new("skip"))
+            .await
+            .unwrap();
+
+        let output = tempfile::tempdir().unwrap();
+        let budget = data.len() + count * (count - 1) / 2;
+        receive(&mut frames.as_slice(), output.path(), budget as u64)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(output.path().join(name)).unwrap(), data);
+        for i in 0..count {
+            assert_eq!(
+                std::fs::read(output.path().join(i.to_string())).unwrap(),
+                &data[..i]
+            );
+        }
+        assert!(!output.path().join(".codex/auth.json").exists());
+        assert!(!output.path().join("skip").exists());
+    }
+
+    #[tokio::test]
+    async fn stalled_writer_bounds_read_ahead_and_truncation_prevents_completion() {
+        use tokio::io::AsyncReadExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("payload");
+        std::fs::write(&path, vec![1; 8 * CHUNK]).unwrap();
+
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        let transfer = async {
+            let result = send(root.path(), &mut writer).await;
+            drop(writer);
+            result
+        };
+        let truncate = async {
+            let mut bytes = vec![reader.read_u8().await.unwrap()];
+            std::fs::write(&path, []).unwrap();
+            reader.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        };
+        let (result, bytes) = tokio::join!(transfer, truncate);
+        assert!(result.unwrap_err().is_conflict());
+        let mut frames = bytes.as_slice();
+        while let Some(frame) = wire::read(&mut frames).await.unwrap() {
+            assert_ne!(frame["complete"], true);
         }
     }
 
