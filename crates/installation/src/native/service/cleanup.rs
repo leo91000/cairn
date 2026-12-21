@@ -268,6 +268,42 @@ impl Controller {
     }
 }
 
+// A restarted controller has no in-memory Attempt. Index its startup inventory
+// before serving waits, including the interval before the worker gets a ticket.
+type RecoveryTicket = Arc<std::sync::OnceLock<super::super::cleanup::Ticket>>;
+
+#[derive(Clone, Default)]
+pub(super) struct RecoveryTickets(Arc<HashMap<String, RecoveryTicket>>);
+
+impl RecoveryTickets {
+    pub fn new(pending: &HashMap<String, String>, interrupted: Vec<(String, String)>) -> Self {
+        let mut tickets: HashMap<String, RecoveryTicket> = pending
+            .values()
+            .map(|attempt| (attempt.clone(), Arc::default()))
+            .collect();
+
+        // One worker retires every interrupted attempt for the same run.
+        for (attempt, run) in interrupted {
+            let ticket = tickets[&pending[&run]].clone();
+            tickets.insert(attempt, ticket);
+        }
+        Self(Arc::new(tickets))
+    }
+
+    pub fn register(&self, attempt: &str, ticket: super::super::cleanup::Ticket) {
+        self.0[attempt].get_or_init(|| ticket);
+    }
+
+    pub fn pending(&self, attempt: &str) -> bool {
+        self.0.get(attempt).is_some_and(|ticket| {
+            !matches!(
+                ticket.get().map(|ticket| ticket.current()),
+                Some(super::super::cleanup::Outcome::Complete)
+            )
+        })
+    }
+}
+
 pub(super) struct RecoveryWork {
     pub state: PathBuf,
     pub run: String,

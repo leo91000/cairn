@@ -743,6 +743,7 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
         telemetry: health::Telemetry::default(),
         stop: CancellationToken::new(),
         cleanup: crate::native::cleanup::Registry::default(),
+        recovery: cleanup::RecoveryTickets::default(),
         environments: Arc::default(),
         identity: Arc::new(systemd::Identity {
             user: "synthetic-workload".into(),
@@ -2668,6 +2669,119 @@ async fn close_drains_admitted_mutations_then_allows_policy_changes_and_refuses_
         directory::Completion::Flushed
     );
     result.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn native_wait_during_crash_recovery_respects_retirement() {
+    use futures_util::StreamExt;
+
+    struct Retire(tokio::sync::oneshot::Receiver<()>);
+
+    #[async_trait::async_trait]
+    impl super::super::cleanup::Work for Retire {
+        async fn run(&mut self) -> Result<()> {
+            (&mut self.0).await.unwrap();
+            Ok(())
+        }
+    }
+
+    let (_fixture, mut controller) = fixture().await;
+    let attempt = crate::config::id();
+    let run = crate::config::id();
+    let marker = controller.file(&attempt, "active");
+    atomic_write(&controller.file(&attempt, "run"), run.as_bytes())
+        .await
+        .unwrap();
+    atomic_write(&marker, run.as_bytes()).await.unwrap();
+    super::super::cleanup::quarantine(&controller.state, &run, &attempt).unwrap();
+    controller.recovery = cleanup::RecoveryTickets::new(
+        &HashMap::from([(run.clone(), attempt.clone())]),
+        vec![(attempt.clone(), run.clone())],
+    );
+
+    // Pause startup recovery between publishing the exit and removing the active marker.
+    preserve_interrupted_exit(&marker).await.unwrap();
+    let response = handler(
+        State(controller.clone()),
+        request(&format!("/runs/{attempt}/wait"), &json!({})),
+    )
+    .await
+    .unwrap();
+    let mut body = response.into_body().into_data_stream();
+    let heartbeat = tokio::time::timeout(Duration::from_secs(3), body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        heartbeat.iter().all(u8::is_ascii_whitespace),
+        "Native active marker survived wait: {}",
+        std::fs::read_to_string(controller.file(&attempt, "exit")).unwrap()
+    );
+
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let mut ticket = controller
+        .cleanup
+        .start(&controller.state, &run, &attempt, Retire(blocked))
+        .unwrap();
+    controller.recovery.register(&attempt, ticket.clone());
+    std::fs::remove_file(marker).unwrap();
+    let heartbeat = tokio::time::timeout(Duration::from_secs(3), body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(heartbeat.iter().all(u8::is_ascii_whitespace));
+    release.send(()).unwrap();
+    assert!(matches!(
+        ticket.wait(Duration::from_secs(3)).await,
+        super::super::cleanup::Outcome::Complete
+    ));
+
+    let result = tokio::time::timeout(Duration::from_secs(3), body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result).unwrap(),
+        json!({
+            "StatusCode": crate::runner::CONTROLLER_INTERRUPTED
+        })
+    );
+}
+
+#[tokio::test]
+async fn native_wait_returns_fenced_cleanup_during_shared_recovery() {
+    let (_fixture, mut controller) = fixture().await;
+    let run = crate::config::id();
+    let owner = crate::config::id();
+    let attempt = crate::config::id();
+    controller.recovery = cleanup::RecoveryTickets::new(
+        &HashMap::from([(run.clone(), owner.clone())]),
+        vec![(attempt.clone(), run)],
+    );
+    assert!(controller.recovery.pending(&owner));
+    assert!(controller.recovery.pending(&attempt));
+    controller
+        .record_cleanup_pending(&attempt, "disk busy")
+        .await
+        .unwrap();
+
+    for observe in [false, true] {
+        let response = controller.wait(&attempt, observe);
+        let body = tokio::time::timeout(
+            Duration::from_secs(3),
+            axum::body::to_bytes(response.into_body(), 4096),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let result = crate::runner::native_cleanup_failure(&value, &attempt).unwrap();
+        assert_eq!(result.native_cleanup.as_deref(), Some("disk busy"));
+        assert!(!result.physical_finalized);
+    }
 }
 
 #[tokio::test]

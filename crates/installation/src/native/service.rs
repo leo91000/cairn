@@ -515,6 +515,7 @@ struct Controller {
     stop: CancellationToken,
     identity: Arc<systemd::Identity>,
     cleanup: super::cleanup::Registry,
+    recovery: cleanup::RecoveryTickets,
     environments: Arc<Mutex<HashMap<String, crate::background_jobs::controller::Control>>>,
 }
 
@@ -2999,7 +3000,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
             uuid(&attempt)?;
             let run = tokio::fs::read_to_string(entry.path()).await?;
             uuid(&run)?;
-            interrupted.push((attempt, run, entry.path()));
+            interrupted.push((attempt, run));
         }
     }
     // Per-run workers own physical retirement so startup can serve other runs.
@@ -3008,13 +3009,15 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         .into_iter()
         .map(|record| (record.run, record.attempt))
         .collect::<HashMap<_, _>>();
-    for (attempt, run, _) in interrupted {
-        interrupted_attempt(&mut pending, run, attempt);
+    for (attempt, run) in &interrupted {
+        interrupted_attempt(&mut pending, run.clone(), attempt.clone());
     }
     disk::recover_preparations(&data, &state, &pending)?;
     for (run, attempt) in &pending {
         super::cleanup::quarantine(&state, run, attempt)?;
     }
+    let recovery = cleanup::RecoveryTickets::new(&pending, interrupted);
+    let recovery_tickets = recovery.clone();
     let recovery_state = state.clone();
     let recovery_cleanup = cleanup.clone();
     std::thread::Builder::new()
@@ -3042,6 +3045,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
                     };
                     match recovery_cleanup.start(&recovery_state, &run, &attempt, work) {
                         Ok(ticket) => {
+                            recovery_tickets.register(&attempt, ticket.clone());
                             if let Err(error) = cleanup::observe_recovery(recovery_state.clone(), attempt, progress, ticket) {
                                 tracing::error!(%error, %run, "Native recovery observer could not start");
                             }
@@ -3106,6 +3110,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         stop: stop.clone(),
         identity,
         cleanup,
+        recovery,
         environments: Arc::default(),
     };
     controller.recover_exclusive().await?;

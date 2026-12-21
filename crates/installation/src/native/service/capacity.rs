@@ -1382,19 +1382,27 @@ impl Controller {
                         .parse::<i32>()
                         .map(|code| json!({ "StatusCode": code }))
                         .or_else(|_| serde_json::from_str::<Value>(&code));
-                    let result = match result {
-                        Ok(value) if observe_retirement => Ok(Bytes::from(
-                            controller
-                                .reconcile_wait_result(&id, value)
-                                .await
-                                .to_string(),
-                        )),
-                        Ok(value) => Ok(Bytes::from(value.to_string())),
-                        Err(error) => Err(std::io::Error::other(error)),
-                    };
-                    return Some((result, (controller, id, true)));
-                }
-                if released && let Some(receipt) = controller.native_start_refusal(&id).await {
+                    // A fenced cleanup failure is itself the bounded response
+                    // while the physical worker still owns the directory.
+                    let recovering = controller.recovery.pending(&id)
+                        && result.as_ref().is_ok_and(|value| {
+                            crate::runner::native_cleanup_failure(value, &id).is_none()
+                        });
+                    if !recovering {
+                        let result = match result {
+                            Ok(value) if observe_retirement => Ok(Bytes::from(
+                                controller
+                                    .reconcile_wait_result(&id, value)
+                                    .await
+                                    .to_string(),
+                            )),
+                            Ok(value) => Ok(Bytes::from(value.to_string())),
+                            Err(error) => Err(std::io::Error::other(error)),
+                        };
+                        return Some((result, (controller, id, true)));
+                    }
+                } else if released && let Some(receipt) = controller.native_start_refusal(&id).await
+                {
                     return Some((Ok(Bytes::from(receipt.to_string())), (controller, id, true)));
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
