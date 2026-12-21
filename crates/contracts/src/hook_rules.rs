@@ -1073,8 +1073,8 @@ pub struct ListHookRuleTriggeringsInput {
 pub struct ListHookRuleTriggeringsOutput {
     /// Newest first, without their details.
     pub triggerings: Vec<HookRuleTriggering>,
-    /// Triggerings that ended without any action in the last 24 hours. They are not
-    /// kept and do not count against the hourly caps.
+    /// Quiet events without an action or a recorded overlap in the last 24 hours.
+    /// These are counted only by hour and consume no hourly budget.
     pub without_effect: u32,
     /// Events refused for this rule's capacity, admission deadline or recorded-data budget in the last 24 hours. No payload is retained.
     #[serde(default, skip_serializing_if = "Option::is_none")]

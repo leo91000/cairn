@@ -318,17 +318,12 @@ pub(super) fn find_working(
     rule_id: &str,
     chat: Option<&str>,
 ) -> Result<Option<String>> {
-    let sql = "SELECT c.id FROM hook_rule_conversations h
-         JOIN conversations c ON c.id = h.chat_id
-         WHERE h.rule_id=?1 AND (?3 IS NULL OR c.id=?3) AND c.lifecycle='active' AND (
+    let sql = "SELECT c.id, (
             EXISTS(SELECT 1 FROM conversation_executions r WHERE r.chat_id = c.id
                 AND r.status IN ('queued','running','waiting')
                 AND json_extract(r.boundary,'$.chatExecution.operation') IS NOT 'compact')
-            OR EXISTS(SELECT 1 FROM chat_messages m WHERE m.chat_id = c.id
-                AND m.status IN ('queued','sending')
-                AND (c.paused=0 OR (m.question_id IS NOT NULL AND NOT EXISTS(
-                    SELECT 1 FROM kv k, json_each(k.data) held
-                    WHERE k.key='stopped-answers:'||c.id AND held.value=m.id))))
+            OR (c.paused=0 AND EXISTS(SELECT 1 FROM chat_messages m WHERE m.chat_id=c.id
+                AND m.status IN ('queued','sending')))
             OR EXISTS(SELECT 1 FROM durable_wakeups w WHERE w.chat_id = c.id)
             OR EXISTS(SELECT 1 FROM conversation_engine_switches s WHERE s.chat_id=c.id
                 AND s.is_current=1 AND s.pending=1
@@ -337,12 +332,21 @@ pub(super) fn find_working(
                 AND json_extract(p.data,'$.continueTurn')=1
                 AND coalesce(json_extract(p.data,'$.cancelled'),0)=0
                 AND json_extract(p.data,'$.environment.chatExecution.operation') IS NOT 'compact')
-         ) ORDER BY h.created_at,h.chat_id LIMIT 1";
-    Ok(db
-        .0
-        .prepare_cached(sql)?
-        .query_row(params![rule_id, now(), chat], |row| row.get(0))
-        .optional()?)
+         ) AS working
+         FROM hook_rule_conversations h JOIN conversations c ON c.id=h.chat_id
+         WHERE h.rule_id=?1 AND (?3 IS NULL OR c.id=?3) AND c.lifecycle='active'
+           AND (working OR (c.paused=1 AND EXISTS(SELECT 1 FROM chat_messages m
+                WHERE m.chat_id=c.id AND m.status IN ('queued','sending') AND m.question_id IS NOT NULL)))
+         ORDER BY h.created_at,h.chat_id";
+    let mut statement = db.0.prepare_cached(sql)?;
+    let mut rows = statement.query(params![rule_id, now(), chat])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if row.get::<_, bool>(1)? || crate::chats::paused_answer_runnable(db, &id)? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// The rule that started this conversation, if any (ADR-0094).
@@ -1242,6 +1246,39 @@ pub(super) async fn prepare(
 mod tests {
     use super::*;
     use crate::run_fixture::DbRunFixture;
+
+    #[tokio::test]
+    async fn a_failed_answer_held_by_settlement_only_blocks_again_after_resume() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        service.store.transaction(|db| {
+            let (chat, rule, answer) = (id(), id(), id());
+            db.save_conversation_boundary(&json!({ "id": chat }))?;
+            db.0.execute(
+                "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,created_at)
+                 VALUES(?1,'fixture-owner',?2,?3,'{}',1)",
+                params![chat, crate::config::MAIN_AGENT_ID, rule],
+            )?;
+            let run = db.add_run_fixture(&json!({
+                "chatId": chat, "status": "failed", "createdAt": 1, "finishedAt": 3,
+                "chatExecution": { "messageId": answer, "text": "Answer", "attachments": [], "recovery": false },
+            }))?;
+            db.save_message(&serde_json::from_value(json!({
+                "id": answer, "chatId": chat, "text": "Answer", "questionId": "question",
+                "createdAt": 2, "status": "sending", "mode": "queue",
+            }))?)?;
+            crate::chats::settle_turn(db, &chat, &run)?;
+            assert!(crate::chats::conversation(db, &chat)?.paused);
+            assert!(working_conversation(db, &rule)?.is_none());
+
+            crate::chats::pause_in(db, &chat, false)?;
+            assert_eq!(working_conversation(db, &rule)?, Some(chat));
+            Ok(())
+        }).await.unwrap();
+        service.shutdown.cancel();
+    }
 
     #[tokio::test]
     async fn overlap_counts_real_turns_and_retirements_but_not_standalone_compaction() {

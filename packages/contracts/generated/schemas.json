@@ -16074,7 +16074,7 @@
           "type": "array"
         },
         "withoutEffect": {
-          "description": "Triggerings that ended without any action in the last 24 hours. They are not\nkept and do not count against the hourly caps.",
+          "description": "Quiet events without an action or a recorded overlap in the last 24 hours.\nThese are counted only by hour and consume no hourly budget.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"

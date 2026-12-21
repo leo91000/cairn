@@ -7,8 +7,8 @@ export interface ListHookRuleTriggeringsOutput {
  */
   triggerings: Array<HookRuleTriggering>
   /**
-   * Triggerings that ended without any action in the last 24 hours. They are not
-   * kept and do not count against the hourly caps.
+   * Quiet events without an action or a recorded overlap in the last 24 hours.
+   * These are counted only by hour and consume no hourly budget.
    */
   withoutEffect: number
   /**

@@ -11,7 +11,7 @@ crate::capabilities::operations! {
     "list_hook_rule_versions", "read", ListHookRuleVersionsInput => ListHookRuleVersionsOutput,
         "List a rule's immutable versions, newest first, with who saved each one, from where, in which conversation and with which native authority. Pass nextCursor as cursor to read older versions. For a very large single version, return nextCursor and just the fields you need from execute.";
     "list_hook_rule_triggerings", "read", ListHookRuleTriggeringsInput => ListHookRuleTriggeringsOutput,
-        "List a rule's triggerings, newest first, with how many ended without any action in the last day. overlap marks a skipped launch or a working check followed by no action. Its conversationId requires access to both history details and the conversation. Every member sees their state; the event, actions and errors only its creator, the owner and members with access to its execution agent.";
+        "List a rule's triggerings, newest first, with a daily count of quiet events without actions or recorded overlaps. The overlap field marks a skipped launch or a working check followed by no action. Its conversationId requires access to both history details and the conversation. Every member sees their state; the event, actions and errors only its creator, the owner and members with access to its execution agent.";
     "get_hook_rule_triggering", "read", HookRuleTriggeringInput => HookRuleTriggering,
         "Read one triggering including its overlap with a working conversation and, for those who may see them, its event payload, each action's input, result and error.";
     "get_hook_rule_catalog", "read", GetHookRuleCatalogInput => HookRuleCatalog,
