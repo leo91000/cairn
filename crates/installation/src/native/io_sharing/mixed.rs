@@ -7,12 +7,25 @@ pub(super) const WATCH: Duration = Duration::from_millis(4);
 
 #[derive(Default)]
 pub(super) struct Capacity {
+    pub(super) pair: pair::Capacity,
     samples: [[u64; 3]; 2],
     seen: [Option<(Instant, u64)>; 2],
     calm: u8,
 }
 
 impl Capacity {
+    pub(super) fn reset_split(&mut self) {
+        self.calm = 0;
+    }
+
+    pub(super) fn interrupt(&mut self) {
+        let pair = self.pair.interrupted();
+        *self = Self {
+            pair,
+            ..Self::default()
+        };
+    }
+
     pub(super) fn observe(
         &mut self,
         busy: &[ActiveAttempt],
@@ -271,7 +284,23 @@ impl Watch {
         let now = Instant::now();
         if governor.loans.len() > 1 {
             let stats = governor.pool.stats()?;
+            let timely = self
+                .previous
+                .is_some_and(|(_, time)| now.duration_since(time) < Duration::from_millis(25));
             if let Some(delay) = self.sample(stats, now) {
+                // Drop all evidence even on a transient alert. A recently
+                // qualified pair can retry the ordinary split after a second.
+                // A missed deadline or another alert without new evidence keeps the full pause.
+                let delay = if policy
+                    .capacity
+                    .pair
+                    .recently_qualified(&governor.loans, now)
+                    && timely
+                {
+                    delay.min(Duration::from_secs(1))
+                } else {
+                    delay
+                };
                 policy.retry = policy.retry.max(Some(now + delay));
                 policy.discard_samples();
                 self.previous = None;
@@ -302,6 +331,7 @@ mod tests {
         let old = [Stats::default(); 2];
         let small = Stats {
             busy: 4,
+            read_bytes: 0,
             operations: 128,
             bytes: 128 * 4096,
             millis: 4,
@@ -329,6 +359,7 @@ mod tests {
         let spike = [
             Stats {
                 busy: 5,
+                read_bytes: 0,
                 bytes: 1_052_672,
                 millis: 2,
                 operations: 3,
@@ -336,6 +367,7 @@ mod tests {
             },
             Stats {
                 busy: 0,
+                read_bytes: 0,
                 bytes: 1_056_768,
                 millis: 1,
                 operations: 4,
@@ -349,6 +381,7 @@ mod tests {
         assert_eq!(watch.sample(spike, start + interval * 2), None);
         let next = Stats {
             busy: 10,
+            read_bytes: 0,
             bytes: 2_105_344,
             millis: 4,
             operations: 6,
@@ -357,6 +390,7 @@ mod tests {
         assert_eq!(watch.sample([next, spike[1]], start + interval * 3), None);
         let repeated = Stats {
             busy: 15,
+            read_bytes: 0,
             bytes: 3_158_016,
             millis: 6,
             operations: 9,

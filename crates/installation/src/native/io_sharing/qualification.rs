@@ -52,6 +52,10 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
             .split_whitespace()
             .any(|arg| arg == "cairnlab=1")
     );
+    let fast = fs::read_to_string("/proc/cmdline")
+        .unwrap()
+        .split_whitespace()
+        .any(|arg| arg == "cairnfast=1");
     let mount = fs::File::open("/pool").unwrap();
     let dev = mount.metadata().unwrap().dev();
     let id = device(dev);
@@ -154,6 +158,10 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     wait_for(Duration::from_millis(500), defaults);
     wait_for(Duration::from_secs(5), boosted);
 
+    if fast {
+        wait_for(Duration::from_secs(5), || limits(&reader)[0] >= 4096 * MIB);
+        thread::sleep(Duration::from_millis(300));
+    }
     let read = Command::new("/bin/bash")
         .args([
             "-ec",
@@ -166,13 +174,31 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
         .status()
         .unwrap();
     assert!(read.success());
-    wait_for(Duration::from_millis(500), defaults);
+    wait_for(Duration::from_millis(500), || {
+        limits(&reader)[0] <= 512 * MIB
+            && limits(slice)[0] <= 576 * MIB
+            && limits(&peer) == [ATTEMPT; 2]
+    });
+    if !fast {
+        wait_for(Duration::from_millis(500), defaults);
+    }
     wait_for(Duration::from_secs(5), boosted);
     fixture.loads.push(load(&peer));
     let shared = [SLICE / 2, ATTEMPT];
     wait_for(Duration::from_secs(5), || {
         limits(&reader) == shared && limits(&peer) == shared && limits(slice) == [SLICE; 2]
     });
+    if fast {
+        wait_for(Duration::from_secs(5), || {
+            let a = limits(&reader);
+            let b = limits(&peer);
+            a == b
+                && a[0] > SLICE
+                && a[0] <= 1024 * MIB
+                && a[1] == ATTEMPT
+                && limits(slice) == [2 * a[0], SLICE]
+        });
+    }
     drop(governor);
     assert_eq!(limits(&peer), [ATTEMPT; 2]);
     assert!(defaults());

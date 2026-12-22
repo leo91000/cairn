@@ -4,7 +4,8 @@ Cette décision remplace uniquement les débits fixes de
 [l’ADR-0088 sur les répertoires natifs](0088-native-directories-and-direct-vm-images.md).
 Une exécution seule sur un pool rapide peut utiliser le débit libre. Plusieurs transferts soutenus
 peuvent se partager le plafond collectif de systemd. Une petite lecture
-interactive d’une autre exécution rétablit les plafonds individuels.
+interactive d’une autre exécution rétablit les plafonds individuels sauf si
+le contrôleur a déjà mesuré un débit suffisant pour un partage à deux.
 
 ## Choix
 
@@ -12,14 +13,31 @@ Le contrôleur observe les services des exécutions et la charge du disque
 ainsi que celle du loop en accès direct le cas échéant. Il relève progressivement les limites de débit sollicitées
 dans les cgroups du service et de sa slice. Une limite par service couvre tous
 ses descendants, même si une exécution lance plusieurs dizaines de lecteurs.
-Pendant la concurrence, la slice reste à son plafond de protection. Pour
+Pour le partage ordinaire, la slice reste à son plafond de protection. Pour
 deux ou trois exécutions, le contrôleur divise ce plafond à parts égales
 si chacune utilise durablement au moins 60 % de son débit de protection
 sur deux intervalles consécutifs. La part dépend du nombre de services,
 indépendamment du nombre de processus et de sous-groupes. À partir de quatre
 exécutions, cette part ne dépasse plus la protection individuelle.
 
-### Lectures et écritures simultanées
+### Deux exécutions sur un disque rapide
+
+Deux conversations actives qui lisent régulièrement quelques fichiers peuvent
+empêcher un transfert de profiter du débit libre. Quand le pool et son support
+ont déjà servi le sens demandé à débit élevé, nous autorisons deux services
+à dépasser progressivement le plafond collectif. Un petit lecteur conserve
+sa limite et réduit le plafond du gros transfert. Deux gros transferts se
+partagent le débit à parts égales. Un service qui lit et écrit divise sa part
+entre ces deux usages. Le nombre de processus ne donne aucune part supplémentaire.
+
+L’estimation expire par sens. Une part importante effectivement consommée
+sur une file calme la renouvelle pour éviter une chute arbitraire au bout
+d’une minute. La pression retire le supplément et invalide l’estimation.
+L’absence de preuve conserve le partage ordinaire, même si les deux services
+démarrent ensemble. Les seuils et limites sont décrits dans le
+[guide des nodes natives](../NATIVE-NODES.md#pool-de-répertoires-locaux).
+
+### Lectures et écritures simultanées au partage ordinaire
 
 Les plafonds de lecture et d’écriture sont indépendants. Si un service lit
 et que l’autre écrit, ils peuvent emprunter davantage dans leur sens actif.

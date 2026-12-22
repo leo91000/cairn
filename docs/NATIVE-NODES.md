@@ -436,20 +436,44 @@ débit le plus faible et partage le reste entre les deux services si cela
 améliore leur part. Sans historique, chaque service garde au plus 128 MiB/s
 pendant ce partage. La limite collective reste à 256 MiB/s par sens.
 
+Deux exécutions peuvent dépasser ce partage si le contrôleur a vu le pool
+et son support transférer en solo au moins 1 600 MiB/s dans chaque sens demandé
+pendant deux intervalles consécutifs. La mesure vaut une minute par sens.
+Sur une file calme, les services qui utilisent leur part peuvent la doubler
+par paliers jusqu’à 1 GiB/s chacun, à répartir entre leurs sens soutenus.
+Avec un seul transfert soutenu et un pair qui échange moins de 1 MiB par
+sens et par intervalle, le transfert peut atteindre 512 MiB/s. Le pair
+conserve ses limites de 64 MiB/s. Un lot tamponné en attente face à ce pair
+peut emprunter 192 MiB/s dans la limite collective ordinaire.
+
+Le contrôleur ajuste la slice commune pour couvrir les parts accordées.
+Quand le total des parts relevées atteint 512 MiB/s et que la file reste
+calme, le contrôleur peut renouveler l’estimation des sens utilisés.
+Il exige au moins 80 % d’utilisation par emprunteur dans chaque sens relevé
+et la même proportion de transferts terminés sur le pool et son support.
+Une copie répartie entre lecture et écriture doit satisfaire les deux critères
+dans les deux sens.
+Sans preuve récente, y compris au démarrage simultané de deux transferts,
+le partage ordinaire s’applique.
+
 Pendant le partage, un contrôle de pression toutes les 4 ms environ permet
 de réagir avant la prochaine décision de répartition. Le contrôleur confirme
 la pression sur deux mesures consécutives, sauf si la file atteint déjà
-quatre requêtes ou que la mesure a pris au moins 25 ms. Au débit maximal,
-le contrôleur réapplique la limite du sens actif pour lisser les rafales.
+quatre requêtes ou que la mesure a pris au moins 25 ms. À 256 MiB/s par service dans
+deux sens opposés, le contrôleur réapplique la limite du sens actif pour lisser les rafales.
 Une slice systemd propre à chaque exécution maintient la protection du sens
 opposé pour le service et tous ses conteneurs. Elle se situe sous la slice
 commune et disparaît après arrêt de l’exécution. Le contrôleur vérifie les
 limites avant chaque réapplication et renonce au lissage si elles changent.
 
-Un pair peu actif, y compris une seule lecture de
-4 Kio dans les 300 dernières ms, quatre exécutions actives ou plus, du trafic
-extérieur important, une file chargée ou la perte des observations ramènent
-les limites à leur valeur de protection. Une saturation à faible débit suspend les essais pendant 30 s.
+Une seule lecture de 4 Kio dans les 300 dernières ms suffit à compter
+une exécution comme active. Hors du cas rapide à deux, un pair peu actif
+rétablit les limites de protection. Il en va de même avec quatre exécutions
+actives ou plus, du trafic extérieur important, une file chargée ou la perte
+des observations. Une saturation à faible débit suspend les essais pendant 30 s.
+Après une alerte du contrôle court à deux, une estimation de moins de 12 s
+dans chaque sens relevé permet de retenter le partage ordinaire après une seconde si le contrôle
+est arrivé à temps. L’alerte efface les estimations de débit.
 Si le disque traite de nombreuses petites requêtes avec une faible latence,
 le contrôleur réévalue le débit après 300 ms sans raccourcir une pause en cours.
 Ce mécanisme réactif peut occasionner des pointes transitoires de latence.
@@ -666,8 +690,11 @@ Préparer dans la VM Bash, GNU dd, un noyau avec `cgroup.kill`, les contrôleurs
 entier ou loop direct monté en
 `/pool` avec une borne stricte de pages sales de 256 MiB. Le disque non rotatif
 doit pouvoir dépasser 256 MiB/s. Le test exige une hausse effective des deux
-plafonds de lecture, puis leur retour aux valeurs de protection après une
-réapplication du budget, une lecture concurrente de 4 KiB et l’arrêt du
-contrôleur. Il vérifie aussi que deux lecteurs soutenus obtiennent chacun
-128 MiB/s sous le plafond collectif de 256 MiB/s. La qualification systemd séparée vérifie aussi la reprise après
+plafonds de lecture, leur retour aux valeurs de protection après réapplication
+du budget et à l’arrêt du contrôleur, et le repli lors d’une lecture concurrente
+de 4 KiB. Vérifier le partage initial de 128 MiB/s par lecteur sur le profil
+768 MiB/s. Sur le profil rapide (3 584 MiB/s), ajouter `cairnfast=1` à la ligne
+de commande du noyau invité pour exiger aussi une hausse symétrique au-delà
+de 256 MiB/s par lecteur et vérifier le plafond collectif correspondant.
+La qualification systemd séparée vérifie aussi la reprise après
 perte du superviseur et la conservation des réglages de file.
