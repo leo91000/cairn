@@ -717,6 +717,7 @@ async fn native_codex_plan_turn_blocks_writes_network_and_subagent_effects() {
         Act::Pause(8000),
     ];
     let mut planning = turn("plan", PLAN_REQUEST);
+    planning["backend"] = "native".into();
     planning["planning"] = true.into();
     planning["sandbox"] = "read-only".into();
     planning["sessionId"] = session.clone();

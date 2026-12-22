@@ -41,6 +41,66 @@ fn prepare(root: &TempDir) -> PathBuf {
 }
 
 #[tokio::test]
+async fn native_sandbox_failures_stop_before_delivery_and_preserve_startup_diagnostics() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new().unwrap();
+    let home = prepare(&root);
+    let mut config = config(&root);
+    let binary = root.path().join("codex-wrapper");
+    std::fs::write(
+        &binary,
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+    *" sandbox "*)
+        if test -f "$CODEX_HOME/full"; then
+            echo "PRIVATE STDERR EDQUOT" >&2
+        else
+            echo "bubblewrap is unavailable" >&2
+        fi
+        exit 101 ;;
+esac
+exec "{}" "$@"
+"#,
+            config.codex_bin
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    config.codex_bin = binary.to_string_lossy().into_owned();
+
+    let run = async |sandbox: &str| {
+        let mut turn = plan(&root, "hello");
+        turn["backend"] = "native".into();
+        turn["sandbox"] = sandbox.into();
+        let (tx, mut rx) = mpsc::channel(64);
+        let result = chat_process::run(&config, &home, turn, tx, CancellationToken::new()).await;
+        if result.is_err() {
+            assert!(rx.try_recv().is_err());
+        }
+        result
+    };
+
+    for sandbox in ["workspace-write", "read-only"] {
+        let error = run(sandbox).await.unwrap_err();
+        assert_eq!(error.status, 503);
+        assert!(error.message.contains("bubblewrap"));
+    }
+    run("yolo").await.unwrap();
+
+    std::fs::write(home.join("full"), "").unwrap();
+    let error = run("workspace-write").await.unwrap_err();
+    assert!(error.message.contains("EDQUOT"));
+    assert!(!error.message.contains("PRIVATE STDERR"));
+
+    std::fs::remove_file(binary).unwrap();
+    let error = run("read-only").await.unwrap_err();
+    assert!(error.message.contains("executable"));
+    assert!(!error.message.contains("bubblewrap"));
+}
+
+#[tokio::test]
 async fn replaying_a_turn_start_does_not_open_a_new_activity_boundary() {
     let root = TempDir::new().unwrap();
     let home = prepare(&root);
