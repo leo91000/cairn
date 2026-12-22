@@ -200,9 +200,28 @@ async fn repository_skills_follow_only_the_base_ref_and_freeze_one_granted_tree(
     assert!(!frozen.join("scripts/.secret").exists());
     assert_eq!(mode(&frozen.join("scripts/check")), 0o700);
 
-    let chat = Box::pin(queue_project_chat(&s, id)).await;
+    let chat = Box::pin(queue_project_chat(&s, id, MAIN_AGENT_ID)).await;
     let original = s.store.run(&chat).await.unwrap();
     assert_eq!(original["snapshot"]["skills"], run["snapshot"]["skills"]);
+
+    // A grant can name a skill that exists only in the old checkout.
+    write("skills/legacy/SKILL.md", &SKILL.replace("review", "legacy"));
+    let legacy = s
+        .agent_fixture(
+            json!({
+                "name": "Legacy",
+                "access": { "projects": [id], "skills": [format!("{id}/legacy")] },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let empty_chat = Box::pin(queue_project_chat(&s, id, text(&legacy, "id"))).await;
+    let empty = s.store.run(&empty_chat).await.unwrap();
+    assert_eq!(empty["snapshot"]["skills"], json!([]));
+    std::fs::remove_file(&policy).unwrap();
+    Box::pin(resume_without_origin(&s, &empty_chat, &empty)).await;
+    approve("stable", &wrapper["revision"]);
 
     git(&["switch", "stable"]);
     write("references/guide.md", "new");
@@ -315,10 +334,10 @@ async fn repository_skills_follow_only_the_base_ref_and_freeze_one_granted_tree(
     }
 }
 
-async fn queue_project_chat(s: &Arc<Service>, project: &str) -> String {
+async fn queue_project_chat(s: &Arc<Service>, project: &str, agent: &str) -> String {
     use std::{collections::HashSet, time::Duration};
     let chat = s
-        .chat_create(json!({ "agentId": MAIN_AGENT_ID, "projectId": project }))
+        .chat_create(json!({ "agentId": agent, "projectId": project }))
         .await
         .unwrap();
     let chat = text(&chat, "id").to_owned();
@@ -331,7 +350,7 @@ async fn queue_project_chat(s: &Arc<Service>, project: &str) -> String {
     let unrelated = s
         .agent_fixture(
             json!({
-                "name": "Unrelated",
+                "name": format!("Unrelated {agent}"),
                 "access": { "projects": [], "skills": [] },
             }),
             None,

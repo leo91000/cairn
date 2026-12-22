@@ -34,7 +34,7 @@ struct Policy {
     local: BTreeMap<String, String>,
 }
 
-pub(super) fn policy_path(s: &Service, project: &Project) -> PathBuf {
+pub(crate) fn policy_path(s: &Service, project: &Project) -> PathBuf {
     s.config
         .data_dir
         .join("project-skills")
@@ -186,6 +186,12 @@ pub(crate) async fn prior(
     run: &Value,
 ) -> Result<Option<Vec<Value>>> {
     let scope = project.id.to_string();
+    if run["emptyRepositorySkills"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|id| id == scope.as_str()))
+    {
+        return Ok(Some(Vec::new()));
+    }
     let prefix = format!("repository:{scope}/");
     let skills = run["snapshot"]["skills"].as_array().into_iter().flatten();
     let mut previous: Vec<_> = skills

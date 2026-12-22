@@ -48,6 +48,11 @@ pub struct Service {
     pub shutdown: CancellationToken,
 }
 
+struct SkillSelection {
+    items: Vec<Value>,
+    empty_repositories: Vec<String>,
+}
+
 impl Service {
     pub async fn new(config: Config) -> Result<Arc<Self>> {
         if config.worker_enabled && config.runner_url.is_empty() && !cfg!(debug_assertions) {
@@ -453,7 +458,8 @@ impl Service {
         Ok(self
             .agent_skills_in_scope(agent, None, false, None, None)
             .await?
-            .expect("direct discovery waits for Git"))
+            .expect("direct discovery waits for Git")
+            .items)
     }
 
     async fn agent_skills_in_scope(
@@ -463,8 +469,9 @@ impl Service {
         freeze: bool,
         tick: Option<&str>,
         previous: Option<&Value>,
-    ) -> Result<Option<Vec<Value>>> {
+    ) -> Result<Option<SkillSelection>> {
         let access = policy(agent);
+        let mut empty_repositories = Vec::new();
         let mut available = self.skills.list("global", None).await?;
         available.retain(|skill| allowed(&access["skills"], &skill_key(skill)));
 
@@ -485,6 +492,9 @@ impl Service {
                     .iter()
                     .any(|key| key.as_str().is_some_and(|key| key.starts_with(&prefix)))
             }) {
+                if freeze && tokio::fs::try_exists(repository::policy_path(self, &project)).await? {
+                    empty_repositories.push(id);
+                }
                 continue;
             }
 
@@ -503,12 +513,18 @@ impl Service {
             let mut items = catalog.list(&id).await?;
             items.retain(|skill| allowed(&access["skills"], &skill_key(skill)));
             if freeze {
+                if items.is_empty() && catalog.tracked() {
+                    empty_repositories.push(id);
+                }
                 catalog.freeze(&mut items).await?;
             }
             available.extend(items);
         }
 
-        Ok((!pending).then_some(available))
+        Ok((!pending).then_some(SkillSelection {
+            items: available,
+            empty_repositories,
+        }))
     }
 
     pub async fn snapshot(&self, chat: Value) -> Result<Value> {
@@ -537,13 +553,14 @@ impl Service {
         } else {
             None
         };
-        let Some(available) = self
+        let Some(selection) = self
             .agent_skills_in_scope(&agent, chat["projectId"].as_str(), true, tick, previous)
             .await?
         else {
             return Ok(None);
         };
-        let available = available
+        let available = selection
+            .items
             .into_iter()
             .filter(|s| s["valid"] == true)
             .filter(|s| {
@@ -587,7 +604,7 @@ impl Service {
             skills,
             delegation: None,
         };
-        let run = json!({
+        let mut run = json!({
             "chatId": chat_id,
             "projectId": project_id,
             "status": RunStatus::Queued,
@@ -600,6 +617,11 @@ impl Service {
             "usage": null,
             "snapshot": snapshot,
         });
+        // An empty selection has no skill path to identify its project.
+        // Persist it on admission so rollback cannot resurrect local copies.
+        if !selection.empty_repositories.is_empty() {
+            run["emptyRepositorySkills"] = selection.empty_repositories.into();
+        }
         Ok(Some(run))
     }
 }
