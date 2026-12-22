@@ -71,10 +71,13 @@ fn cpath(path: &Path) -> Result<CString> {
     CString::new(path.as_os_str().as_bytes()).map_err(Error::internal)
 }
 
-fn attribute(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+// Linux permits up to 64 KiB per attribute. Reuse that space across the
+// ownership walk and keep only the returned bytes in each journal entry.
+const ATTRIBUTE_BYTES: usize = 65536;
+
+fn attribute(path: &Path, name: &str, bytes: &mut [u8]) -> Result<Option<Vec<u8>>> {
     let path = cpath(path)?;
     let name = CString::new(name).map_err(Error::internal)?;
-    let mut bytes = vec![0; 65536];
     let size = unsafe {
         libc::lgetxattr(
             path.as_ptr(),
@@ -90,8 +93,7 @@ fn attribute(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
         }
         return Err(error.into());
     }
-    bytes.truncate(size as usize);
-    Ok(Some(bytes))
+    Ok(Some(bytes[..size as usize].to_vec()))
 }
 
 fn mapped(id: u32, group: bool, previous: Option<&Identity>, target: &Identity) -> u32 {
@@ -151,13 +153,13 @@ fn remap_attribute(
     Ok(())
 }
 
-fn capture(data: &Path, path: &Path, transition: &Transition) -> Result<Entry> {
+fn capture(data: &Path, path: &Path, transition: &Transition, scratch: &mut [u8]) -> Result<Entry> {
     let metadata = std::fs::symlink_metadata(path)?;
     let mut attributes = Vec::new();
     let mut changed = false;
     if !metadata.file_type().is_symlink() {
         for name in ATTRIBUTES {
-            if let Some(mut bytes) = attribute(path, name)? {
+            if let Some(mut bytes) = attribute(path, name, scratch)? {
                 let original = bytes.clone();
                 remap_attribute(
                     name,
@@ -313,12 +315,13 @@ pub(in crate::native) fn assign_seed(
         previous: None,
         target: target.clone(),
     };
+    let mut scratch = vec![0; ATTRIBUTE_BYTES];
     let mut pending = vec![staged.to_owned()];
     while let Some(path) = pending.pop() {
         if stop.is_cancelled() {
             return Err(Error::unavailable("Native preparation stopped."));
         }
-        let entry = capture(staged, &path, &transition)?;
+        let entry = capture(staged, &path, &transition, &mut scratch)?;
         if entry.mode & libc::S_IFMT == libc::S_IFDIR {
             for child in std::fs::read_dir(&path)? {
                 pending.push(child?.path());
@@ -334,6 +337,7 @@ pub(in crate::native) fn assign_seed(
 
 async fn migrate(data: &Path, transition: &Transition, observation: &Trace) -> Result<()> {
     replay(data, observation).await?;
+    let mut scratch = vec![0; ATTRIBUTE_BYTES];
     let mut pending = vec![data.to_owned()];
     let mut batch = Vec::new();
     while let Some(path) = pending.pop() {
@@ -357,7 +361,7 @@ async fn migrate(data: &Path, transition: &Transition, observation: &Trace) -> R
         observation.add(Counter::EntriesSeen, 1);
         let entry = {
             let _operation = observation.operation(Cost::Capture);
-            capture(data, &path, transition)?
+            capture(data, &path, transition, &mut scratch)?
         };
         // On retries an already migrated inode needs no new transaction. The
         // durable pending batch has already restored its original mode/xattrs.
@@ -586,6 +590,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn captured_attributes_keep_only_their_own_bytes_across_buffer_reuse() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("entry");
+        std::fs::write(&file, b"").unwrap();
+        let mut scratch = vec![0; ATTRIBUTE_BYTES];
+
+        set_attribute(&file, "user.first", &[42; 256]).unwrap();
+        set_attribute(&file, "user.second", b"acl").unwrap();
+        let first = attribute(&file, "user.first", &mut scratch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            attribute(&file, "user.second", &mut scratch)
+                .unwrap()
+                .unwrap(),
+            b"acl"
+        );
+        assert!(
+            attribute(&file, "user.absent", &mut scratch)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(first, [42; 256]);
+    }
+
     #[tokio::test]
     async fn observation_counts_real_batches_and_preserves_the_identity_fast_path() {
         let directory = tempfile::tempdir().unwrap();
@@ -651,9 +681,13 @@ mod tests {
             std::fs::read(data.join("entry-0")).unwrap(),
             b"unchanged payload"
         );
-        let migrated_acl = attribute(&data.join("entry-0"), "system.posix_acl_access")
-            .unwrap()
-            .unwrap();
+        let migrated_acl = attribute(
+            &data.join("entry-0"),
+            "system.posix_acl_access",
+            &mut vec![0; ATTRIBUTE_BYTES],
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             u32::from_le_bytes(migrated_acl[16..20].try_into().unwrap()),
             200010
@@ -843,7 +877,7 @@ mod tests {
             previous: Some(identity.clone()),
             target: identity.clone(),
         };
-        let entry = capture(&data, &target, &transition).unwrap();
+        let entry = capture(&data, &target, &transition, &mut vec![0; ATTRIBUTE_BYTES]).unwrap();
         // An already matching marker must not skip a still-pending transition.
         atomic_write(&data.join(MARKER), &serde_json::to_vec(&identity).unwrap())
             .await
@@ -920,6 +954,7 @@ mod tests {
                 previous: Some(identity.clone()),
                 target: identity,
             },
+            &mut vec![0; ATTRIBUTE_BYTES],
         )
         .unwrap();
         atomic_write(
