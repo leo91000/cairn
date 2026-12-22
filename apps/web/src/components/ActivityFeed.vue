@@ -1215,6 +1215,7 @@ function updateFollowing(el: HTMLElement) {
     // and the reply shrank together. A height comparison could hide an upward scroll.
     const movedUp = top < lastTop - 1
 
+    // A smooth jump to an older reply starts near the end and moves away from it.
     const returned = !follow.value && reachedPausedEnd(el, top, height, nearEnd ? 1 : followThreshold)
     if (inputDirection !== 'up' && ((nearEnd && movedTowardEnd(top)) || returned)) {
       pausePending.value = false
@@ -1319,13 +1320,15 @@ function reveal(reference: { itemId: string, replyEventId: number | null }) {
   // The closing drawer restores its opener first. Focus the linked reply afterwards.
   void nextTick(() => {
     reply.focus({ preventScroll: true })
-    // A final layout adjustment as the drawer closes can cancel a smooth
-    // scroll in WebKit. Bring the focused reply into view in the same frame.
-    reply.scrollIntoView({ block: 'center', behavior: 'instant' })
+    // Measuring deferred replies can shorten the conversation. Release the old
+    // range before jumping so a later clamp cannot cancel WebKit's smooth scroll.
     if (scroller.value) {
+      measureScrollExtent(scroller.value)
       assigned = scroller.value.scrollTop
       lastTop = assigned
     }
+
+    reply.scrollIntoView({ block: 'center', behavior: 'smooth' })
   })
   reply.classList.add('side-question-target')
   setTimeout(() => reply.classList.remove('side-question-target'), 1600)
