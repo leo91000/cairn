@@ -41,6 +41,47 @@ fn prepare(root: &TempDir) -> PathBuf {
 }
 
 #[tokio::test]
+async fn native_restricted_turns_fail_before_delivery_when_codex_cannot_use_bubblewrap() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new().unwrap();
+    let home = prepare(&root);
+    let mut config = config(&root);
+    let binary = root.path().join("codex-wrapper");
+    std::fs::write(
+        &binary,
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+    *" sandbox "*) echo "bubblewrap is unavailable" >&2; exit 101 ;;
+esac
+exec "{}" "$@"
+"#,
+            config.codex_bin
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    config.codex_bin = binary.to_string_lossy().into_owned();
+
+    for sandbox in ["workspace-write", "read-only", "yolo"] {
+        let mut turn = plan(&root, "hello");
+        turn["backend"] = "native".into();
+        turn["sandbox"] = sandbox.into();
+        let (tx, mut rx) = mpsc::channel(64);
+        let result = chat_process::run(&config, &home, turn, tx, CancellationToken::new()).await;
+        if sandbox == "yolo" {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.status, 503);
+            assert!(error.message.contains("bubblewrap"));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test]
 async fn replaying_a_turn_start_does_not_open_a_new_activity_boundary() {
     let root = TempDir::new().unwrap();
     let home = prepare(&root);

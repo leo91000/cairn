@@ -3,6 +3,7 @@ use crate::{
     config::Config,
     context_usage::ContextUsage,
     error::{Error, Result},
+    process::{bounded_output, codex_environment, command},
     rpc::{Incoming, Session},
     skills::atomic_write,
     validation::text,
@@ -1912,6 +1913,39 @@ fn keep_item(turn: &mut Value, item: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Exercise the installed Codex launcher in the actual native environment. It
+/// can use a bundled bwrap, and a system bwrap on PATH may still be unusable.
+async fn check_native_sandbox(config: &Config, home: &Path, plan: &Value) -> Result<()> {
+    let sandbox = text(plan, "sandbox");
+    if plan["backend"] != "native"
+        || !matches!(sandbox, "workspace-write" | "read-only")
+        || compacting(plan)
+    {
+        return Ok(());
+    }
+
+    let args = [
+        "-c".into(),
+        format!("sandbox_mode=\"{sandbox}\""),
+        "sandbox".into(),
+        "--".into(),
+        "/bin/true".into(),
+    ];
+    let probe = command(
+        &config.codex_bin,
+        &args,
+        &codex_environment(config, home),
+        Some(Path::new(text(plan, "cwd"))),
+    );
+    let result = bounded_output(probe, Duration::from_secs(10), 8192).await;
+    if !result.is_ok_and(|output| output.success) {
+        return Err(Error::unavailable(
+            "Codex could not run a sandboxed command on this native node. Check that bubblewrap (bwrap) is available and usable. The turn was not started.",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn run(
     config: &Config,
     home: &Path,
@@ -1919,6 +1953,8 @@ pub async fn run(
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    check_native_sandbox(config, home, &plan).await?;
+
     let mut args = plan["args"]
         .as_array()
         .into_iter()
