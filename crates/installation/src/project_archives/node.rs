@@ -7,7 +7,15 @@ use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
-const ARCHIVE_STAGING_OVERHEAD: u64 = 2 * 5120;
+const ENTRY_OVERHEAD: u64 = 5120;
+const ARCHIVE_STAGING_OVERHEAD: u64 = 2 * ENTRY_OVERHEAD;
+
+// The first entry allowance includes the private directory. statvfs
+// already excludes its allocated blocks, unlike the file-only tree walk.
+// Never credit the payload or the allowance for the ZIP's own entry.
+fn archive_directory_credit(blocks: u64) -> u64 {
+    blocks.saturating_mul(512).min(ENTRY_OVERHEAD)
+}
 
 async fn download(
     root: &Path,
@@ -427,7 +435,9 @@ async fn stage_files(
         .tempdir_in(data.join("runs"))?;
     let admission =
         crate::native::ingress::Admission::archive_staging(&data, &state, staging.path(), active)?;
-    if peak <= available && admission.reserve_staging(peak)? {
+    use std::os::unix::fs::MetadataExt;
+    let directory_credit = archive_directory_credit(staging.path().metadata()?.blocks());
+    if peak <= available && admission.reserve_staging(peak - directory_credit)? {
         // Only ordinary placements have an existing manager-side promise
         // for encoded objects. A private tree keeps partials out of cache
         // cleanup and binds crash recovery to this receipt's inode.
@@ -440,15 +450,20 @@ async fn stage_files(
             (!archive_only && active).then_some(session.attempt.as_str()),
         )
         .await?;
+        if directory_credit > 0 {
+            reservation.credit_completed(directory_credit)?;
+        }
         let mut admission = admission.with_new_reservation(&reservation)?;
         let staging = staging.keep();
 
         // Peer admission scans the receipt before the whole data tree,
         // deduplicating by inode. Keep every filename stable between scans,
         // even while another ZIP in this batch is still downloading.
+        let mut first_credit = directory_credit;
         for descriptor in &downloads {
             check_preparing(stop)?;
-            admission.admit_archive(ARCHIVE_STAGING_OVERHEAD)?;
+            admission
+                .admit_archive(ARCHIVE_STAGING_OVERHEAD - std::mem::take(&mut first_credit))?;
             tokio::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -460,7 +475,7 @@ async fn stage_files(
         drop(archive_guard);
         drop(storage_guard);
 
-        let mut completed = 0;
+        let mut completed = directory_credit;
         for descriptor in &downloads {
             let response = fetch_archive(session, descriptor, stop).await?;
             let file = tokio::fs::OpenOptions::new()
@@ -696,6 +711,22 @@ mod stage_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_peak_credits_the_directory_once_and_preserves_zip_overhead() {
+        let payload = 2048;
+        let peak = payload + ARCHIVE_STAGING_OVERHEAD;
+        // An ext4 directory and a receipt each consumed one 4 KiB block.
+        let free = 16 * 1024 - 2 * 4096;
+        let remaining = peak - archive_directory_credit(8);
+        assert_eq!(remaining, free);
+        assert!(remaining > free - 4096);
+        assert_eq!(archive_directory_credit(0), 0);
+        assert_eq!(
+            peak - archive_directory_credit(128),
+            payload + ENTRY_OVERHEAD
+        );
+    }
 
     #[test]
     fn negotiated_archive_staging_only_charges_missing_encoded_bytes() {
