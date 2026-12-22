@@ -3274,10 +3274,24 @@ async fn only_person_steering_can_invoke_the_installed_manual_skill() {
         }
         let early = steering_candidates(db, "chat", false, &run)?;
         assert!(early.iter().all(|message| message["id"] != "person"));
+        let mut stale = skill.clone();
+        stale["path"] = "/shared/0/release/SKILL.md".into();
+        db.save_checkpoint_boundary("chat", &json!({
+            "prepared": { "isolated": false, "skills": [stale] },
+        }))?;
+        run["snapshot"]["skills"] = json!([ordinary, skill]);
+        let refreshing = steering_candidates(db, "chat", false, &run)?;
+        assert!(refreshing.iter().all(|message| message["id"] != "person"));
+        db.save_checkpoint_boundary("chat", &json!({
+            "prepared": { "isolated": false, "skills": [ordinary, skill] },
+        }))?;
+        let refreshed = steering_candidates(db, "chat", false, &run)?;
+        assert!(refreshed.iter().any(|message| text(message, "text").contains(path)));
+
         // An unrelated global and project copy can share a revision even
         // after one of those two entries leaves the current selection.
         db.save_checkpoint_boundary("chat", &json!({
-            "prepared": { "skills": [ordinary, skill, ordinary] },
+            "prepared": { "isolated": true, "skills": [ordinary, skill, ordinary] },
         }))?;
 
         for (comment, invoked) in [("No", false), ("Yes, $release", true)] {

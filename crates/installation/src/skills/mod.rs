@@ -65,6 +65,18 @@ pub fn mentions(text: &str, names: &[&str]) -> Vec<String> {
     found
 }
 
+/// Shared workspaces use the selection order to number their skill directories.
+pub(crate) fn same_selection(selected: &Value, installed: &Value) -> bool {
+    let (Some(selected), Some(installed)) = (selected.as_array(), installed.as_array()) else {
+        return false;
+    };
+    selected.len() == installed.len()
+        && selected
+            .iter()
+            .zip(installed)
+            .all(|(a, b)| a["name"] == b["name"] && a["bundle"] == b["bundle"])
+}
+
 /// An isolated runner can retain its original skill mount. Match on the frozen
 /// revision as well as the name to avoid advertising an obsolete version.
 pub(crate) fn retain_matching(skills: &mut Value, available: &Value) {

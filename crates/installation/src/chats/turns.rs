@@ -129,13 +129,19 @@ pub(super) fn steering_candidates(
                     if checkpoint.is_none() {
                         checkpoint = RunCheckpoint::load_in(db, chat_id)?;
                     }
-                    // Keep the entire message queued until the workspace has
-                    // every requested revision, including during early steering.
-                    let Some(annotated) = checkpoint
-                        .as_ref()
-                        .and_then(|saved| saved.prepared())
-                        .and_then(|p| manual_invocation(&input, &requested, &p["skills"]))
+                    let Some(prepared) = checkpoint.as_ref().and_then(|saved| saved.prepared())
                     else {
+                        break;
+                    };
+                    // A shared refresh can move even an unchanged revision to a
+                    // different slot. Wait for the new layout to be published.
+                    let installed = &prepared["skills"];
+                    if prepared["isolated"] == false
+                        && !crate::skills::same_selection(selected, installed)
+                    {
+                        break;
+                    }
+                    let Some(annotated) = manual_invocation(&input, &requested, installed) else {
                         break;
                     };
                     input = annotated;
