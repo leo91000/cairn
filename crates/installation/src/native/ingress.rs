@@ -100,7 +100,7 @@ pub(crate) struct Admission {
     progress: Option<disk::PreparationProgress>,
     credit_progress: bool,
     staging_reservation: bool,
-    negotiated_archive: bool,
+    archive_budget: Option<std::fs::File>,
     submitted: u64,
     observation: Observation,
 }
@@ -151,7 +151,11 @@ impl Admission {
             None
         };
         let mut admission = Self::staging_with_sample(data, state, target, sample)?;
-        admission.negotiated_archive = negotiated;
+        if negotiated {
+            admission.archive_budget = Some(std::fs::File::open(
+                state.join(crate::microvm::budget::FILE),
+            )?);
+        }
         Ok(admission)
     }
 
@@ -249,7 +253,7 @@ impl Admission {
             progress: None,
             credit_progress: false,
             staging_reservation: false,
-            negotiated_archive: false,
+            archive_budget: None,
             submitted: 0,
             observation: Observation {
                 at: measured,
@@ -310,8 +314,12 @@ impl Admission {
     /// Physical free space already reflects our blocks, so only peer claims
     /// can still consume it before we retire the receipt.
     pub(crate) fn for_staging_commit(self, target: &Path) -> Result<Self> {
-        let mut current =
-            Self::archive_staging(&self.data, &self.state, target, self.negotiated_archive)?;
+        let mut current = Self::archive_staging(
+            &self.data,
+            &self.state,
+            target,
+            self.archive_budget.is_some(),
+        )?;
 
         self.check_archive_limit(current.limit)?;
         current.progress = self.progress;
@@ -328,9 +336,21 @@ impl Admission {
     // The negotiated controller's original headroom included outstanding
     // workload grants. Raw usage cannot re-prove that bound after a cut.
     fn check_archive_limit(&self, limit: u64) -> Result<()> {
-        if limit < self.limit
-            && (self.negotiated_archive || disk::active_allowances_only(&self.state))
-        {
+        use std::os::unix::fs::MetadataExt;
+
+        if let Some(budget) = &self.archive_budget {
+            // The controller atomically replaces its record. Pin the old
+            // inode so a raise, another grant and a return to the original
+            // limit cannot make the old proof look current again.
+            let admitted = budget.metadata()?;
+            let current = std::fs::metadata(self.state.join(crate::microvm::budget::FILE))?;
+            if limit < self.limit
+                || admitted.dev() != current.dev()
+                || admitted.ino() != current.ino()
+            {
+                return Err(capacity_refusal());
+            }
+        } else if limit < self.limit && disk::active_allowances_only(&self.state) {
             return Err(capacity_refusal());
         }
         Ok(())
@@ -372,7 +392,7 @@ impl Admission {
 
         if self.observation.at.elapsed() >= Duration::from_millis(250) {
             let started = Instant::now();
-            let used = if self.negotiated_archive {
+            let used = if self.archive_budget.is_some() {
                 disk::actual_usage_sync(&self.data, &self.state)?
             } else if self.staging_reservation {
                 let progress = self
@@ -539,6 +559,46 @@ mod tests {
         admission.admit_archive(disk::MIB)?;
         assert_eq!(admission.admit_archive(1).unwrap_err().status, 507);
         admission.for_staging_commit(&target)?.admit(0)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restored_limit_does_not_restore_archive_admission() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("data");
+        let state = temp.path().join("state");
+        let target = data.join("runs/.cairn-seed-archive");
+        std::fs::create_dir_all(&target)?;
+        std::fs::create_dir(&state)?;
+        std::fs::write(
+            state.join("storage-policy.json"),
+            br#"{"reserveMiB":64,"reservePercent":1}"#,
+        )?;
+        let budget = state.join(crate::microvm::budget::FILE);
+        let original = br#"{"slots":4,"limits":{"cpu":2,"diskMiB":128,"memoryMiB":1024},"nativeModeProtocol":1}"#;
+        std::fs::write(&budget, original)?;
+        let admission = Admission::archive_staging(&data, &state, &target, true)?;
+        let archive = disk::Preparation::reserve_staging(
+            &state,
+            &crate::config::id(),
+            disk::MIB,
+            &data,
+            &target,
+            None,
+        )
+        .await?;
+        let mut admission = admission.with_new_reservation(&archive)?;
+
+        crate::native::atomic_write(
+            &budget,
+            br#"{"slots":4,"limits":{"cpu":2,"diskMiB":256,"memoryMiB":1024},"nativeModeProtocol":1}"#,
+        ).await?;
+        let _peer =
+            disk::Preparation::reserve_on(&state, &crate::config::id(), 128 * disk::MIB, &data)
+                .await?;
+        crate::native::atomic_write(&budget, original).await?;
+        assert_eq!(admission.admit_archive(1).unwrap_err().status, 507);
+        assert!(matches!(admission.for_staging_commit(&target), Err(error) if error.status == 507));
         Ok(())
     }
 
