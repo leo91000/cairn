@@ -31,7 +31,7 @@ acknowledgement measurements. Host and guest run the same application build.
 
 ## Timings
 
-The native controller also exposes [bootstrap phases and bounded costs](NATIVE-BOOTSTRAP-OBSERVATION.md)
+The native controller also exposes bootstrap phases and bounded costs
 before systemd receives a workload. Its memory lookup does not inspect the
 conversation's volume. Optional native journal export honors `cairn_performance`
 at startup, but uses a separate non-blocking transport rather than the agent's

@@ -1,30 +1,29 @@
-# Un seul processus officiel de relais avant coordination distribuée
+# Single official relay process before distributed coordination
 
-Date : 2026-10-06. Complément de l’ADR-0028 et restriction explicite de la
-spec #43 (« plusieurs processus possibles ») pour la première livraison de #59.
+Date: 2026-10-06. Addendum to ADR-0028 and explicit restriction of spec #43
+("multiple processes possible") for the initial delivery of #59.
 
-Le déploiement supporté utilise un seul processus officiel pour les mutations de
-compte et d’accès, les requêtes d’installation et les WebSockets du relais. Les
-connexions et leurs notifications de révocation vivent dans ce processus. Cette
-restriction permet de couper immédiatement les flux concernés à la déconnexion,
-au retrait, au détachement, à la rotation ou à la révocation définitive d’une
-installation. La vérification persistée ne remplace pas cette garantie locale.
+The supported deployment uses a single official process for account and access
+mutations, installation requests, and relay WebSockets. Connections and their
+revocation notifications live inside this process. This restriction allows
+immediately cutting the affected streams on sign-out, removal, detach,
+rotation, or permanent revocation of an installation. Persisted verification
+does not replace this local guarantee.
 
-Des réplicas avec affinité par installation ont été écartés : une déconnexion
-sur un processus ne notifierait pas les flux de cette session sur les autres.
-Une coordination distribuée demanderait un routage commun des connexions et des
-notifications de révocation avec récupération des notifications manquées. Cette
-mise en œuvre est différée ; ajouter des réplicas exige de réviser cette décision
-et de tester les révocations entre processus, y compris après reconnexion.
+Replicas with per-installation affinity were rejected: a sign-out on one
+process would not notify that session's streams on the others. Distributed
+coordination would require shared connection routing and revocation
+notifications with recovery of missed notifications. That implementation is
+deferred; adding replicas requires revising this decision and testing
+cross-process revocations, including after reconnection.
 
-Pour les modifications externes à ce processus (par exemple une suppression
-opérateur en base), un tunnel établi vérifie son identité toutes les 30 secondes,
-avec un délai maximal de cinq secondes par vérification. Une révocation confirmée
-ferme le tunnel ; une erreur temporaire ne le ferme qu’après trois échecs
-consécutifs, avec remise à zéro après une réussite. La fermeture peut donc prendre
-environ 95 secondes après la dernière vérification réussie si chaque requête
-expire. Ce compromis réduit les lectures Postgres par tunnel et évite qu’une
-panne brève coupe toutes les installations. L’ouverture d’un tunnel reste refusée
-en cas d’erreur. Les expirations de session et les annulations de flux sont
-traitées indépendamment des attentes en base. Les exécutions déjà admises sur
-l’installation continuent pendant une coupure du relais.
+For mutations made outside this process (for example, an operator deletion in
+the database), an established tunnel verifies its identity every 30 seconds,
+with a five-second timeout per check. A confirmed revocation closes the
+tunnel; a temporary error closes it only after three consecutive failures,
+resetting on success. Closing can therefore take about 95 seconds after the
+last successful check if every request times out. This trade-off reduces
+Postgres reads per tunnel and prevents a brief outage from disconnecting every
+installation. Opening a tunnel remains rejected on error. Session expirations
+and stream cancellations are handled independently of database waits. Runs
+already admitted on the installation continue during a relay outage.

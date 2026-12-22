@@ -1,6 +1,6 @@
-> Statut : Remplacée par [ADR-0060](0060-grouped-wait-conditions.md) pour la limite de profondeur des dépendances et [ADR-0053](0053-github-as-a-bundled-plugin.md) pour les identifiants GitHub et leur observation, désormais assurés par une instance de plugin accordée et son gestionnaire de conditions ; les conditions durables restent applicables. Mise à jour par [ADR-0083](0083-local-conversation-disks-without-s3.md) : après un changement de node, une attente conditionnelle est conservée et reprend sur la destination dès que sa condition est remplie ou à son échéance, dans un environnement vide et une nouvelle session.
+> Status: Superseded by [ADR-0060](0060-grouped-wait-conditions.md) for the dependency depth limit and [ADR-0053](0053-github-as-a-bundled-plugin.md) for GitHub credentials and observation, now handled by a granted plugin instance and its condition handler; durable conditions remain applicable. Updated by [ADR-0083](0083-local-conversation-disks-without-s3.md): after a node move, a conditional wait is preserved and resumes on the destination as soon as its condition is met or at its deadline, in an empty environment and a new session.
 >
-> Statut : Mise à jour par [ADR-0091](0091-failed-turns-return-unsent-messages.md) : `run_finished` reste aussi en attente après un tour échoué ou arrêté quand la conversation, non mise en pause, a des messages à traiter, puisque le tour suivant continue la même exécution.
+> Status: Updated by [ADR-0091](0091-failed-turns-return-unsent-messages.md): `run_finished` also remains pending after a failed or stopped turn when the unpaused conversation has messages to process, since the next turn continues the same run.
 
 # Durable conditions for conversation continuation
 

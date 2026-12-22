@@ -1,87 +1,84 @@
-> Statut : remplacée en partie par [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md) pour le rôle de membre : un membre ne fait travailler, ne lance à la main, ne poursuit, n’oriente, ne répond aux questions et ne crée ou modifie de tâche que pour les agents auxquels le propriétaire lui donne accès ; mettre en pause, archiver ou arrêter une conversation ou une tâche reste permis à tous, alors que supprimer une conversation exige l’accès à son agent ; l’accès à l’agent de la conversation demandeuse suffit pour poursuivre ou orienter une tâche déléguée ou répondre à ses questions, tant que cette conversation existe ; ses tâches planifiées sur un agent auquel il n’a pas ou plus accès sont suspendues ; ses règles de hook appartiennent à son adhésion comme ses tâches. Cairn enregistre désormais qui écrit chaque entrée d’une conversation, sans la rendre privée.
+> Status: Partially superseded by [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md) for the member role: a member can only run, manually trigger, continue, steer, answer questions for, and create or edit tasks for agents to which the owner grants them access; pausing, archiving, or stopping a conversation or task remains allowed for everyone, whereas deleting a conversation requires access to its agent; access to the requesting conversation's agent suffices to continue or steer a delegated task or answer its questions, as long as that conversation exists; a member's scheduled tasks on an agent they do not (or no longer) have access to are suspended; their hook rules belong to their membership like their tasks. Cairn now records who wrote each entry in a conversation without making it private.
 
-# Partage d’une installation entière, sans conversations privées
+# Sharing a whole installation, without private conversations
 
-Date : 2026-10-03.
+Date: 2026-10-03.
 
-Le propriétaire partage une installation entière en invitant d’autres comptes Leo par e-mail. Il n’existe que deux rôles : le propriétaire, qui gère les nodes, les comptes d’agent de code, les secrets et le partage, et le membre, qui fait travailler les agents. Chaque membre voit toutes les conversations de l’installation. L’interface montre une seule installation courante à la fois.
+The owner shares an entire installation by inviting other Leo accounts by email. There are only two roles: the owner, who manages nodes, coding-agent accounts, secrets, and sharing, and the member, who runs agents. Every member sees every conversation on the installation. The UI shows one current installation at a time.
 
-Les autres options étaient un rôle administrateur ou lecteur supplémentaire, et des conversations privées à leur auteur. Les conversations privées auraient exigé un auteur sur chaque donnée de l’installation et un contrôle d’accès dans chaque requête, alors qu’aucune donnée de l’installation n’a aujourd’hui de propriétaire. Un membre fait déjà travailler les agents avec les abonnements et les secrets du propriétaire : le partage exprime une confiance de même niveau que celle accordée aux nodes.
+The other options were an additional administrator or viewer role, and conversations private to their author. Private conversations would have required an author on every piece of installation data and an access check on every query, whereas no installation data currently has an owner. A member already runs agents with the owner's subscriptions and secrets: sharing expresses a level of trust similar to that granted to nodes.
 
-Conséquences difficiles à inverser :
+Hard-to-reverse consequences:
 
-- Les données d’une installation restent sans auteur. Ajouter plus tard des conversations privées demandera d’attribuer les conversations existantes.
-- Retirer un membre lui retire l’accès, mais ne masque pas ce qu’il a déjà vu ni les conversations qu’il a créées.
+- Installation data remains authorless. Adding private conversations later will require assigning ownership to existing conversations.
+- Removing a member revokes their access, but does not hide what they already saw or the conversations they created.
 
-## Complément : tâches et retrait d'un membre (2026-10-05, #59)
+## Addendum: tasks and member removal (2026-10-05, #59)
 
-Les conversations restent communes à toute l'installation. En revanche, chaque
-nouvelle tâche devra conserver le compte Leo de son auteur pour identifier les
-engagements récurrents pris avec les comptes d'agent de code du propriétaire.
-Les tâches existantes sans auteur seront considérées comme celles du propriétaire.
+Conversations remain shared across the whole installation. However, each new
+task must record its author's Leo account to identify recurring commitments
+made with the owner's coding-agent accounts. Existing tasks without an author
+will be treated as belonging to the owner.
 
-Le retrait ou le départ d'un membre devra désactiver les tâches planifiées dont
-il est l'auteur avant de terminer le retrait. Les exécutions déjà admises pourront
-finir ; le retrait ne supprime ni les tâches ni leur travail. La suppression des
-tâches sera réservée au propriétaire, y compris pour les tâches d'un membre.
+Removing or having a member leave must disable the scheduled tasks they
+authored before completing the removal. Already-admitted runs may finish;
+removal deletes neither the tasks nor their work. Deleting tasks will be
+reserved for the owner, including tasks authored by a member.
 
-L'autre option consistait à laisser tourner tous les engagements planifiés
-après le retrait. Elle ne permettrait pas au propriétaire de mettre fin à la
-consommation future de ses abonnements en retirant un membre. L'auteur des tâches
-sert uniquement à cette gestion des engagements ; il n'introduit ni conversations
-privées ni nouveau rôle. La mise en œuvre de ce complément appartient à la suite
-de #59 après les bloquants de déploiement public.
+The other option was to let all scheduled commitments keep running after
+removal. It would not allow the owner to stop future consumption of their
+subscriptions by removing a member. Task authorship serves solely for this
+commitment management; it introduces neither private conversations nor a new
+role. Implementing this addendum belongs to the follow-up of #59 after the
+public deployment blockers.
 
-## Complément : engagements et liens publics (2026-10-07, #59)
+## Addendum: commitments and public links (2026-10-07, #59)
 
-L'auteur d'une tâche est le compte vérifié à sa création et reste inchangé quand
-un autre membre ou le propriétaire la modifie. Les tâches anciennes sans auteur,
-et celles créées par un agent avec ses droits internes, sont attribuées au
-propriétaire. L'auteur ne rend aucune conversation privée.
+A task's author is the verified account at creation and remains unchanged when
+another member or the owner edits it. Older tasks without an author, and those
+created by an agent with its internal rights, are attributed to the owner.
+Authorship does not make any conversation private.
 
-Un engagement appartient à une adhésion précise : retirer, faire partir ou
-supprimer le compte d'un membre met fin à ses engagements planifiés. Le compte
-reste enregistré comme auteur. Réinviter le même compte ne relance pas ses anciens
-engagements. Pour reprendre une planification, un compte autorisé duplique la tâche ;
-il devient l'auteur de cette nouvelle tâche. Les anciennes tâches restent visibles,
-modifiables et exécutables manuellement. Seul le propriétaire peut supprimer une
-tâche, quel que soit son auteur.
+A commitment belongs to a specific membership: removing, having leave, or
+deleting a member's account ends their scheduled commitments. The account
+remains recorded as author. Re-inviting the same account does not restart its
+old commitments. To resume a schedule, an authorized account duplicates the
+task and becomes the author of that new task. The old tasks remain visible,
+editable, and manually runnable. Only the owner can delete a task, regardless
+of its author.
 
-L'installation consulte l'autorité officielle avant de créer ou modifier une tâche,
-avant une admission planifiée et avant de reconnecter son relais. Elle ne conserve
-pas une liste de membres faisant autorité. Le retrait demande aussi une réconciliation
-immédiate à l'installation en ligne. Si l'installation est hors ligne ou si cette
-demande échoue, le prochain contrôle précède toute nouvelle admission planifiée.
-Une indisponibilité temporaire reporte les nouvelles admissions, sans désactiver
-définitivement les engagements encore valides. Les exécutions admises avant le
-retrait continuent. Cela préfère une planification retardée à une consommation
-future impossible à révoquer pendant une partition réseau.
+The installation consults the official authority before creating or editing a
+task, before a scheduled admission, and before reconnecting its relay. It does
+not keep an authoritative member list. Removal also requests an immediate
+reconciliation from the online installation. If the installation is offline or
+that request fails, the next check precedes any new scheduled admission. A
+temporary outage defers new admissions without permanently disabling still-valid
+commitments. Runs admitted before removal continue. This prefers delayed
+scheduling over future consumption that cannot be revoked during a network
+partition.
 
-Le propriétaire contrôle la création et la révocation des liens publics dans
-l'interface partagée, y compris pour les livrables des membres et les liens anciens.
-Les membres peuvent consulter et copier un lien déjà publié. Le retrait d'un membre
-ne révoque pas automatiquement ces liens : le propriétaire conserve la publication
-et peut la révoquer explicitement. Les liens existants n'ont pas d'auteur fiable ;
-les supprimer en masse au retrait ferait perdre des publications légitimes. Les
-autorisations explicites des agents, limitées à leur exécution, restent applicables.
-Les copies déjà téléchargées restent évidemment chez leurs destinataires.
+The owner controls the creation and revocation of public links in the shared
+UI, including for members' deliverables and older links. Members can view and
+copy an already-published link. Removing a member does not automatically revoke
+these links: the owner retains the publication and can revoke it explicitly.
+Existing links have no reliable author; deleting them in bulk on removal would
+lose legitimate publications. Explicit agent grants, scoped to their execution,
+still apply. Already-downloaded copies obviously remain with their recipients.
 
-## Complément : modification et indisponibilité (2026-10-08, revue #116)
+## Addendum: editing and unavailability (2026-10-08, review #116)
 
-L'auteur reste immuable. Seul cet auteur ou le propriétaire peut modifier le
-contenu d'une tâche ou la remettre en marche. Un membre peut seulement mettre
-en pause ou archiver la tâche d'un autre auteur, sans changer ses autres champs.
-Cela inclut les tâches anciennes attribuées au propriétaire. Pour prendre un
-engagement différent, le membre duplique la tâche et devient auteur de la copie.
-Réattribuer l'auteur à chaque modification a été écarté : une simple correction
-par le propriétaire pourrait autrement faire survivre l'engagement d'un membre
-à son retrait.
+The author remains immutable. Only that author or the owner can edit a task's
+content or re-enable it. A member can only pause or archive another author's
+task without changing its other fields. This includes older tasks attributed to
+the owner. To make a different commitment, the member duplicates the task and
+becomes the author of the copy. Reassigning authorship on every edit was
+rejected: a simple correction by the owner could otherwise allow a member's
+commitment to survive their removal.
 
-La pause et l'archivage seuls ne demandent pas de contrôle de l'autorité officielle :
-ils réduisent le travail futur et restent possibles pendant son indisponibilité.
-Les nouvelles admissions planifiées attendent toujours un contrôle courant,
-y compris après leur préparation. Leur boucle est indépendante du lancement et
-de la reprise des travaux déjà admis : une attente officielle ne les retarde pas.
-Le refus d'une admission pour défaut d'autorité est indiqué sur la tâche ; une
-erreur de préparation propre à une tâche est journalisée et avance son échéance,
-sans empêcher les autres tâches de passer.
+Pausing and archiving alone do not require a check with the official authority:
+they reduce future work and remain possible during an outage. New scheduled
+admissions always wait for a current check, including after their preparation.
+Their loop is independent of launching and resuming already-admitted work: an
+official-authority wait does not delay them. Refusal of an admission for lack
+of authority is recorded on the task; a preparation error specific to one task
+is logged and advances its next run time without blocking other tasks.

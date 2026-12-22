@@ -1,31 +1,13 @@
-> Statut : Précisée par [ADR-0099](0099-implicit-completion.md) pour la fin de tour : un tour qui finit sans résultat ni attente programmée retire les questionnaires des tours précédents, et `completed` ne sert plus qu’à lever un blocage du même tour.
+> Status: Clarified by [ADR-0099](0099-implicit-completion.md) for turn end: a turn that finishes with no outcome and no scheduled wait withdraws questionnaires from earlier turns, and `completed` is now used only to clear a block from the same turn.
 
-# Un outil Cairn commun pour les questions des agents
+# A common Cairn tool for agent questions
 
-Cairn définit un outil de questionnement commun à Codex, Claude Code et OpenCode,
-plutôt que de faire dépendre les possibilités offertes de leurs outils natifs,
-dont les contrats diffèrent et ne sont pas définis dans ce dépôt. Le même contrat
-porte les choix uniques ou multiples, les bornes facultatives, les recommandations
-sans présélection et un commentaire distinct des choix ; les interfaces web,
-Android, MCP public et `cairn_installation` partagent ces règles et conservent leurs
-contrôles d’autorisation. Le propriétaire accepte de rompre les anciens contrats
-de cet outil et préfère une conception cohérente à une couche de compatibilité,
-en l’absence de clients à préserver.
+Cairn defines a common questioning tool shared across Codex, Claude Code, and OpenCode, rather than letting available capabilities depend on their native tools, whose contracts differ and are not defined in this repository. The same contract carries single or multiple choice, optional bounds, recommendations without preselection, and a comment separate from the choices; the web, Android, public MCP, and `cairn_installation` interfaces share these rules and retain their authorization checks. The owner accepts breaking the old contracts of this tool and prefers a coherent design over a compatibility layer, since there are no clients to preserve.
 
-L’outil Cairn est le seul chemin de questionnement : les outils natifs sont
-désactivés lorsque c’est possible et les appels résiduels sont refusés avec une
-indication d’utiliser Cairn. Ce choix évite de maintenir deux contrats concurrents.
+The Cairn tool is the only questioning path: native tools are disabled where possible and residual calls are refused with guidance to use Cairn. This avoids maintaining two competing contracts.
 
-L’outil retourne immédiatement l’identifiant du questionnaire ; les réponses sont
-livrées ensuite dans la conversation, qui peut reprendre après une attente. Cette
-approche évite de maintenir un appel MCP ouvert pendant une attente humaine. Les
-questionnaires Cairn doivent donc avoir un cycle de vie distinct des requêtes
-natives des agents de code. L’historique reste lisible, mais les anciens
-questionnaires en attente sont retirés plutôt que convertis.
+The tool immediately returns the questionnaire's identifier; answers are delivered later into the conversation, which can resume after a wait. This avoids keeping an MCP call open during a human wait. Cairn questionnaires must therefore have a lifecycle distinct from coding agents' native requests. History remains readable, but old pending questionnaires are withdrawn rather than converted.
 
-Une fin de tour conserve les questionnaires en attente ; un résultat `completed`
-les retire, tandis que `needs_input` les conserve. Un retrait ne vaut jamais
-réponse ni autorisation.
+A turn end preserves pending questionnaires; a `completed` outcome withdraws them, whereas `needs_input` preserves them. A withdrawal never counts as an answer or authorization.
 
-Le [cadrage](../USER-QUESTIONS.md) détaille les règles et les exemples d’acceptation.
-La synthèse a été confirmée par le propriétaire le 27 octobre 2026.
+The [scoping document](../USER-QUESTIONS.md) details the rules and acceptance examples. The summary was confirmed by the owner on October 27, 2026.

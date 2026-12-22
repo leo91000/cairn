@@ -1,9 +1,9 @@
-> Statut : Remplacée par [ADR-0008](0008-current-disk-publication-without-archives.md) pour l’archivage ; les livrables partagés restent applicables.
+> Status: Superseded by [ADR-0008](0008-current-disk-publication-without-archives.md) for archiving; shared deliverables remain applicable.
 
-# Préserver la reprise et les livrables partagés lors de l’archivage
+# Preserve resume and shared deliverables during archiving
 
-L’archivage des conversations vise à libérer le stockage principal tout en permettant de reprendre le travail : il conserve donc la session agent et l’environnement de travail, en plus de l’historique et des fichiers. Ce choix augmente le volume archivé par rapport à un simple export de messages ; si une ancienne session native devient incompatible, une nouvelle session ne sera proposée qu’en conservant l’historique et les fichiers et en demandant l’accord de l’utilisateur.
+Archiving conversations aims to free primary storage while allowing work to resume: it therefore retains the agent session and working environment, in addition to the history and files. This choice increases the archived volume compared to a simple message export; if an old native session becomes incompatible, a new session will only be offered while keeping the history and files and asking the user for consent.
 
-Les livrables disposant d’un lien public doivent rester immédiatement accessibles même lorsque la conversation passe en stockage froid : leur disponibilité ne peut donc pas dépendre de la restauration de l’archive. Cette exception réduit les économies de stockage possibles, mais évite qu’un archivage automatique rende les liens partagés indisponibles pendant plusieurs heures. La mise en corbeille révoque ces liens immédiatement ; récupérer la conversation ne les republie pas.
+Deliverables with a public link must remain immediately accessible even when the conversation moves to cold storage: their availability therefore cannot depend on restoring the archive. This exception reduces possible storage savings, but prevents automatic archiving from making shared links unavailable for several hours. Moving a conversation to the trash revokes these links immediately; recovering the conversation does not republish them.
 
-Décisions confirmées pendant l’entretien de conception.
+Decisions confirmed during the design interview.

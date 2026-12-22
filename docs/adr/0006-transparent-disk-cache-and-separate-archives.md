@@ -1,7 +1,7 @@
-> Statut : Remplacée par [ADR-0008](0008-current-disk-publication-without-archives.md) pour l’archivage et [ADR-0009](0009-s3-backed-disks-required-on-every-node.md) pour l’activation et la migration par node ; [ADR-0083](0083-local-conversation-disks-without-s3.md) retire le cache évinçable et la reprise à la demande.
+> Status: Superseded by [ADR-0008](0008-current-disk-publication-without-archives.md) for archiving and [ADR-0009](0009-s3-backed-disks-required-on-every-node.md) for per-node enablement and migration; [ADR-0083](0083-local-conversation-disks-without-s3.md) removes the evictable cache and on-demand resume.
 
-# Cache disque transparent et archivage distinct
+# Transparent disk cache and separate archiving
 
-Pour libérer le disque sans imposer une restauration complète avant chaque reprise, la copie locale de l'environnement devient un cache dont l'éviction laisse la conversation active et reprenable à la demande.
-L'archivage reste une action distincte pouvant conduire au stockage froid, afin de conserver cette possibilité sans en imposer la latence aux conversations actives.
-L'activation se fait par node avec migration progressive des environnements arrêtés et vérification de la copie distante avant libération locale.
+To free disk space without requiring a full restore before every resume, the local copy of the environment becomes a cache whose eviction leaves the conversation active and resumable on demand.
+Archiving remains a separate action that can lead to cold storage, in order to retain that option without imposing its latency on active conversations.
+Enablement is done per node with progressive migration of stopped environments and verification of the remote copy before freeing local space.

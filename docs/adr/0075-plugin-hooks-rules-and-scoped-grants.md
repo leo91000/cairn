@@ -1,433 +1,414 @@
-# Hooks de plugins, règles sans code et droits restreints par ressource
+# Plugin hooks, no-code rules, and resource-scoped grants
 
-Date : 2026-10-28.
+Date: 2026-10-28.
 
-Cette décision remplace la délégation externe
-d’[ADR-0038](0038-luau-installation-plugins-and-external-bot-delegation.md),
-d’[ADR-0045](0045-declarative-plugin-contributions.md),
-d’[ADR-0046](0046-plugin-transports-and-forms-in-luau.md),
-d’[ADR-0051](0051-agent-centric-permissions.md),
-d’[ADR-0057](0057-guided-plugin-setup.md), d’[ADR-0059](0059-delegated-tasks.md) et
-d’[ADR-0068](0068-owner-chosen-agents-for-bot-delegation.md) ; remplace en partie les
-droits par instance d’[ADR-0045](0045-declarative-plugin-contributions.md) et
-d’[ADR-0051](0051-agent-centric-permissions.md), l’édition des droits
-d’[ADR-0056](0056-plugin-oauth-file-transfers-and-gmail.md), la couverture des tâches
-déléguées d’[ADR-0059](0059-delegated-tasks.md), la règle d’une instance par package
-d’[ADR-0053](0053-github-as-a-bundled-plugin.md), la réutilisation des étapes
-partagées d’[ADR-0057](0057-guided-plugin-setup.md) et le rôle de membre
-d’[ADR-0029](0029-sharing-whole-installations.md) ; précise
+This decision supersedes external delegation in
+[ADR-0038](0038-luau-installation-plugins-and-external-bot-delegation.md),
+[ADR-0045](0045-declarative-plugin-contributions.md),
+[ADR-0046](0046-plugin-transports-and-forms-in-luau.md),
+[ADR-0051](0051-agent-centric-permissions.md),
+[ADR-0057](0057-guided-plugin-setup.md), [ADR-0059](0059-delegated-tasks.md), and
+[ADR-0068](0068-owner-chosen-agents-for-bot-delegation.md); partially supersedes
+per-instance grants in [ADR-0045](0045-declarative-plugin-contributions.md) and
+[ADR-0051](0051-agent-centric-permissions.md), grant editing in
+[ADR-0056](0056-plugin-oauth-file-transfers-and-gmail.md), delegated-task coverage in
+[ADR-0059](0059-delegated-tasks.md), the one-instance-per-package rule in
+[ADR-0053](0053-github-as-a-bundled-plugin.md), shared-step reuse in
+[ADR-0057](0057-guided-plugin-setup.md), and the member role in
+[ADR-0029](0029-sharing-whole-installations.md); and clarifies
 [ADR-0050](0050-trusted-native-execution.md),
-[ADR-0073](0073-automatic-agent-placement.md) et
+[ADR-0073](0073-automatic-agent-placement.md), and
 [ADR-0064](0064-opt-in-installation-tools-for-agents.md).
 
-## Amendement du 17 décembre 2026
+## Amendment of December 17, 2026
 
-L’édition des règles sur le Web et Android se fait en JavaScript. Cette décision
-remplace les passages sur l’édition sans code. Le service évalue le code isolément
-à la validation et à l’enregistrement, sans accès aux opérations de l’installation.
-Chaque version conserve le code et l’arbre validé. Seul cet arbre est exécuté
-lors d’un événement. Les droits, les budgets et les contrôles de provenance
-restent applicables. Les anciennes versions restent lisibles et exécutables.
-Voir le [guide](../HOOK-RULES.md#writing-a-rule-in-javascript).
+Rule editing on web and Android is done in JavaScript. This decision supersedes
+the passages on no-code editing. The service evaluates the code in isolation during
+validation and saving, with no access to installation operations. Each version
+retains both the code and the validated tree. Only that tree is executed when an
+event fires. Grants, budgets, and provenance checks remain applicable. Old versions
+remain readable and executable. See the
+[guide](../HOOK-RULES.md#writing-a-rule-in-javascript).
 
-## Constat
+## Context
 
-Un plugin de bot comme Discord est aujourd’hui un front-end de conversation Cairn : il
-admet les messages, démarre ou reprend une conversation pour leur auteur, puis
-redessine dans Discord la progression, les questions, le bouton Stop et la réponse
-(`plugins/discord/conversation.luau`). L’agent ne voit pas Discord : il ne peut ni
-lire un fil, ni réagir, ni poster ailleurs. Ce mécanisme ne sert qu’au bot
-conversationnel et ne se réutilise pas pour « quand X arrive, fais Y » (une pull
-request ouverte, un e-mail reçu). L’instance choisit enfin l’agent qui répond et les
-personnes autorisées, à l’inverse d’[ADR-0051](0051-agent-centric-permissions.md) où
-l’agent porte ses droits ; un plugin est accordé à un agent en entier.
+A bot plugin such as Discord is currently a Cairn conversation front-end: it admits
+messages, starts or resumes a conversation for their author, and then redraws
+progress, questions, the Stop button, and the reply inside Discord
+(`plugins/discord/conversation.luau`). The agent cannot see Discord: it can neither
+read a thread, nor react, nor post elsewhere. This mechanism only serves a
+conversational bot and cannot be reused for "when X happens, do Y" (an opened pull
+request, a received email). Finally, the instance chooses which agent replies and
+which people are authorized, inverting [ADR-0051](0051-agent-centric-permissions.md)
+where the agent carries its grants; a plugin is granted to an agent as a whole.
 
-## Décision
+## Decision
 
-Un plugin ne fait que déclarer ; le propriétaire et les membres décident du reste.
+A plugin only declares; the owner and members decide the rest.
 
-### Ce qu’un plugin déclare
+### What a plugin declares
 
-- **Hooks** : les événements qu’il émet et leur payload (par exemple `message` avec
-  auteur, salon et fil). Son transport émet ces hooks ; les capacités `inbound`,
-  `conversations.submit` et `conversations.control` disparaissent : les règles
-  répondent aux questions et arrêtent les conversations. Cairn garde une file bornée
-  par instance et déduplique les événements, comme pour l’admission qu’il remplace.
-- **Outils et commandes** : leur schéma d’entrée, comme aujourd’hui.
-- **Ressources** : ce sur quoi portent ses hooks et ses outils (serveurs, salons,
-  fils, personnes, dépôts…), de quoi les lister, leur hiérarchie (un fil appartient à
-  un salon, qui appartient à un serveur) et les entrées d’outil, arguments de commande
-  et champs de payload qui les désignent.
-- **Modèles de règles** : des ensembles de règles prêts à l’emploi (« Bot
-  conversationnel », « Support »). Installer un modèle de règles demande ses
-  paramètres (agent, salon…) puis crée des règles ordinaires appartenant à celui qui
-  l’installe, sans lien avec ce modèle : une mise à jour du plugin ne les modifie pas.
+- **Hooks**: the events it emits and their payload (for example `message` with
+  author, channel, and thread). Its transport emits these hooks; the `inbound`,
+  `conversations.submit`, and `conversations.control` capabilities disappear: rules
+  answer questions and stop conversations. Cairn keeps a bounded per-instance queue
+  and deduplicates events, just as for the admission it replaces.
+- **Tools and commands**: their input schema, as today.
+- **Resources**: what its hooks and tools operate on (servers, channels, threads,
+  people, repositories, etc.), how to list them, their hierarchy (a thread belongs
+  to a channel, which belongs to a server), and which tool inputs, command arguments,
+  and payload fields identify them.
+- **Rule templates**: ready-to-use sets of rules ("Conversational bot", "Support").
+  Installing a rule template asks for its parameters (agent, channel, etc.) and then
+  creates ordinary rules owned by whoever installs it, with no link to the template:
+  a plugin update does not modify them.
 
-Les obligations du protocole d’un service (accuser réception d’un clic Discord en
-moins de 3 secondes, heartbeats, reconnexions) restent au transport, qui répond
-d’abord puis émet le hook ; les règles, asynchrones, modifient ensuite ce qu’il faut.
+Service protocol obligations (acknowledging a Discord click in under 3 seconds,
+heartbeats, reconnections) remain with the transport, which responds first and then
+emits the hook; the asynchronous rules subsequently update whatever is needed.
 
-### Droits des agents
+### Agent grants
 
-Le propriétaire accorde à un agent, pour une instance, soit l’accès complet, y compris
-ce qu’une version suivante du plugin ajoutera, dans la seule limite des identifiants
-de run ci-dessous, soit ses contributions une par une. Pour un package qui déclare des
-identifiants de run, l’agent les reçoit d’une seule instance, que le propriétaire
-choisit explicitement et que Cairn retient ; un accès complet aux autres instances ne
-les comprend pas. Retirer le droit sur cette instance laisse l’agent sans identifiants
-de run pour ce package jusqu’à un nouveau choix du propriétaire : une réduction
-n’élargit jamais un autre droit. Les outils, commandes et hooks accordés un par un
-peuvent être restreints à des ressources : `discord.post` seulement dans `#support`,
-le hook `message` seulement pour `#support`. Un droit sur une ressource couvre ses
-descendants (un salon couvre ses fils). Cairn applique la restriction avant le plugin,
-à chaque appel d’outil ou de commande, et ne livre pas à une règle un événement dont
-la payload désigne une autre ressource. Une restriction porte sur un type de ressource
-et sur ses descendants : chaque ressource de ce type, ou d’un type descendant, que
-désigne l’entrée ou la payload doit se trouver sous une ressource couverte, d’après la
-hiérarchie que Cairn résout lui-même (un fil de `#general` est refusé quand seul
-`#support` est accordé). Les autres types restent libres : restreindre le hook
-`message` à `#support` n’empêche pas son auteur d’être n’importe qui. Une entrée ou
-une payload qui ne désigne aucune ressource identifiable d’un type restreint ou d’un
-de ses types descendants, ou des ressources contradictoires, ou dont Cairn ne peut pas
-résoudre la hiérarchie, est refusée.
+For an instance, the owner grants an agent either full access—including anything a
+future version of the plugin adds, subject only to the run-credentials limit
+below—or its contributions one by one. For a package that declares run credentials,
+the agent receives them from a single instance, explicitly chosen by the owner and
+recorded by Cairn; full access to other instances does not include them. Revoking
+the grant on that instance leaves the agent without run credentials for that package
+until the owner makes a new choice: a reduction never widens another grant. Tools,
+commands, and hooks granted individually may be restricted to specific resources:
+`discord.post` only in `#support`, the `message` hook only for `#support`. A grant
+on a resource covers its descendants (a channel covers its threads). Cairn enforces
+the restriction before the plugin, on every tool or command call, and does not
+deliver to a rule an event whose payload names another resource. A restriction
+applies to a resource type and its descendants: every resource of that type, or of a
+descendant type, named by the input or payload must fall under a covered resource,
+according to the hierarchy that Cairn itself resolves (a thread in `#general` is
+refused when only `#support` is granted). Other types remain unrestricted:
+restricting the `message` hook to `#support` does not prevent its author from being
+anyone. An input or payload that names no identifiable resource of a restricted type
+or of one of its descendant types, names contradictory resources, or whose hierarchy
+Cairn cannot resolve, is refused.
 
-Les identifiants de run, les instructions ajoutées au prompt et les conditions
-d’attente s’accordent aussi un par un, sans restriction de ressource ; les conditions
-restent bornées par l’accès aux projets, et les sources de projets et de skills
-s’accordent de même. Des identifiants de run permettent à l’agent, chez le service,
-tout ce que permet le compte de l’instance : les accorder rend vaines les restrictions
-de ressource de ses outils. Un agent reçoit ses identifiants de run d’au plus une
-instance par package, qu’il les reçoive seuls ou par un accès complet
-([ADR-0053](0053-github-as-a-bundled-plugin.md)) ; ses autres contributions peuvent
-venir de plusieurs instances, et seule une instance accordée en accès complet compte
-comme accordée pour réutiliser ses étapes partagées de configuration
-([ADR-0057](0057-guided-plugin-setup.md)). Rien n’est accordé par défaut. Accorder une
-instance à la dernière étape de l’assistant de configuration donne l’accès complet, et
-vaut choix de l’instance qui fournit les identifiants de run si l’agent n’en a pas
-encore. Le web, Android et le MCP public, avec l’autorisation de gestion des agents
-que le propriétaire lui a donnée, accordent et retirent tous ces droits, choix des
-identifiants de run compris. `cairn_installation` peut lire et réduire ces droits,
-dans les limites ci-dessous, jamais les accorder. Un agent délégué
-([ADR-0059](0059-delegated-tasks.md)) doit être couvert par son demandeur contribution
-par contribution et ressource par ressource, pas seulement instance par instance ; la
-couverture est revérifiée à chaque action de la tâche, pas seulement à sa création.
-Supprimer la conversation demandeuse révoque le tour délégué en cours, y compris
-s’il attend une reprise automatique, et laisse en pause les demandes déjà en file.
-Une fois cette conversation supprimée, toute
-nouvelle reprise de la tâche déléguée exige l’accès à son propre agent.
+Run credentials, prompt instructions, and wait conditions are also granted
+individually, without resource restrictions; conditions remain bounded by project
+access, and project and skill sources are granted the same way. Run credentials let
+the agent do, on the service, anything the instance's account allows: granting them
+renders its tools' resource restrictions moot. An agent receives run credentials from
+at most one instance per package, whether granted alone or through full access
+([ADR-0053](0053-github-as-a-bundled-plugin.md)); its other contributions may come
+from multiple instances, and only an instance granted with full access counts as
+granted for reusing its shared setup steps
+([ADR-0057](0057-guided-plugin-setup.md)). Nothing is granted by default. Granting
+an instance on the final step of the setup assistant gives full access, and counts
+as choosing the instance providing run credentials if the agent does not have one
+yet. Web, Android, and public MCP—with the agent-management authorization given to
+it by the owner—grant and revoke all of these rights, including selecting run
+credentials. `cairn_installation` may read and reduce these rights, within the
+limits below, never grant them. A delegated agent
+([ADR-0059](0059-delegated-tasks.md)) must be covered by its requester
+contribution by contribution and resource by resource, not merely instance by
+instance; coverage is rechecked on every task action, not only at creation.
+Deleting the requesting conversation revokes the in-progress delegated turn,
+including if it is waiting for an automatic retry, and leaves already-queued
+requests paused. Once that conversation is deleted, any further resumption of the
+delegated task requires access to its own agent.
 
-Un traitement de gestion déjà accepté à la demande d’un agent (portrait, migration
-de backend…) peut continuer après la fin normale de son tour. Il conserve les
-droits limités de l’agent initiateur et le plafond de son demandeur capturés lors de
-l’acceptation, revérifiés avant chaque nouvel effet et chaque publication. La fin
-normale du tour seule ne le révoque pas. L’annulation, la suppression de la
-conversation initiatrice ou demandeuse, et le retrait ou la réduction des droits
-restent révocatoires, y compris après une attente asynchrone ou un changement de
-hiérarchie chez le service. Ce traitement n’acquiert ni les droits d’un autre agent,
-ni un pouvoir de gestion plus large ou irrévocable. Cette autorisation interne ne
-prolonge pas les lectures différées de ressources, qui gardent leurs propres
-bornes et contrôles d’origine.
+A management operation already accepted at an agent's request (portrait, backend
+migration, etc.) may continue after the normal end of its turn. It retains the
+initiating agent's bounded grants and its requester's ceiling captured at
+acceptance, rechecked before each new effect and each publication. Normal turn end
+alone does not revoke it. Cancellation, deletion of the initiating or requesting
+conversation, and revocation or reduction of grants remain revocatory, including
+after an asynchronous wait or a hierarchy change at the service. Such an operation
+acquires neither another agent's grants nor broader or irrevocable management
+power. This internal authorization does not extend deferred resource reads, which
+keep their own bounds and origin checks.
 
-### Accès des comptes aux agents
+### Account access to agents
 
-Un membre ne démarre, ne poursuit, n’oriente, ne lance à la main, ne répond aux
-questions et n’utilise comme agent d’exécution d’une règle que les agents auxquels il
-a accès, ni ne crée ou ne modifie de tâche sur un autre agent ; mettre en pause,
-archiver ou arrêter une conversation ou une tâche reste permis à tous (une règle ne se
-met en pause que comme le décrit le tableau ci-dessous), alors que supprimer une
-conversation exige l’accès à son agent ; il continue de voir toutes les conversations
-([ADR-0029](0029-sharing-whole-installations.md)). Ses tâches planifiées sur un agent
-auquel il n’a pas ou plus accès, y compris après une modification par le propriétaire,
-sont suspendues comme ses règles. L’agent agit comme un rôle : y avoir accès, c’est
-pouvoir obtenir tout ce qu’il peut faire. Pour une tâche déléguée, l’accès à l’agent
-de sa conversation demandeuse suffit à la poursuivre, à l’orienter ou à répondre à ses
-questions : la couverture par ce demandeur borne ses droits. Un agent qui a l’accès à
-l’installation la gère entière, avec l’autorité de gestion du propriétaire
-([ADR-0064](0064-opt-in-installation-tools-for-agents.md)) : avoir accès à cet agent
-revient, par ce qu’il peut faire, à avoir accès à tous les agents (les vérifications
-d’accès restent celles des accès accordés), et ce qu’un membre lui fait créer, hors
-ses règles, survit à son départ (une mission a le propriétaire pour auteur).
+A member may start, continue, steer, manually launch, answer questions for, and use
+as a rule's execution agent only those agents they have access to, and may not
+create or modify tasks on another agent; pausing, archiving, or stopping a
+conversation or task remains permitted to everyone (a rule is paused only as
+described in the table below), while deleting a conversation requires access to its
+agent; members continue to see all conversations
+([ADR-0029](0029-sharing-whole-installations.md)). A member's scheduled tasks on an
+agent they do not have or no longer have access to, including after an owner edit,
+are suspended like their rules. The agent acts as a role: having access to it means
+being able to obtain everything it can do. For a delegated task, access to its
+requesting conversation's agent suffices to continue it, steer it, or answer its
+questions: coverage by that requester bounds its grants. An agent with installation
+access manages the whole installation with the owner's management authority
+([ADR-0064](0064-opt-in-installation-tools-for-agents.md)): having access to that
+agent is equivalent, through what it can do, to having access to all agents (access
+checks remain those of granted accesses), and what a member has it create, aside
+from their rules, survives the member's departure (a mission has the owner as its
+author).
 
-Seul le propriétaire donne ou retire ces accès, et seulement depuis le web et
-Android ; l’interface le prévient quand l’agent a l’accès à l’installation. Comme la
-gestion des membres, les donner ou les retirer est exclu du MCP public et de
-`cairn_installation`, pour qu’aucun agent ni client externe ne puisse le faire ; les
-lire reste possible. Le propriétaire a accès à tous les agents ; un nouvel agent n’est
-accessible qu’à lui. À la mise en place, le premier instantané autoritaire des
-adhésions choisit les membres qui gardent l’accès aux agents existants. Si le premier
-instantané est retardé par une panne du Beacon, tous les membres présents à sa reprise
-sont inclus, y compris ceux invités ou réinvités pendant l’interruption. Les membres
-arrivés après cet instantané et les réinvités suivants ne reçoivent aucun accès
-automatique. Ces accès appartiennent à une adhésion : réinviter un membre ne les rend
-pas.
+Only the owner grants or revokes these accesses, and only from web and Android; the
+UI warns the owner when the agent has installation access. Like member management,
+granting or revoking them is excluded from public MCP and `cairn_installation`, so
+that no agent or external client can do so; reading them remains possible. The owner
+has access to all agents; a new agent is accessible only to the owner. At rollout,
+the first authoritative membership snapshot determines which members retain access
+to existing agents. If the first snapshot is delayed by a Beacon outage, all members
+present when it recovers are included, including those invited or reinvited during
+the outage. Members arriving after that snapshot and subsequent reinvitations receive
+no automatic access. These accesses belong to a membership: reinviting a member does
+not restore them.
 
-L’accès est vérifié à l’acceptation d’un message : retirer l’accès à un agent
-n’annule pas les messages déjà en attente, qui restent livrés.
+Access is checked when a message is accepted: revoking access to an agent does not
+cancel already-queued messages, which remain delivered.
 
-Les personnes externes (un auteur Discord) n’ont ni identité ni droit dans Cairn :
-elles ne sont qu’une donnée de la payload, que les conditions d’une règle examinent.
+External people (a Discord author) have neither identity nor rights in Cairn: they
+are merely payload data examined by a rule's conditions.
 
-### Règles de hook
+### Hook rules
 
-Une règle associe à un hook un arbre appliqué à chaque événement. Le créateur choisit
-ainsi, pour chaque hook, qui peut déclencher quoi : un bot ouvert à tous est une règle
-qui ne teste pas l’auteur. Il n’y a pas de filtre séparé de l’arbre.
+A rule binds a hook to a tree applied to each event. For each hook, the creator
+thus chooses who can trigger what: a bot open to everyone is a rule that does not
+test the author. There is no filter separate from the tree.
 
-- **Agent d’exécution** : la règle désigne l’agent dont les droits encadrent le hook
-  de plugin qu’elle écoute et les outils qu’elle appelle elle-même ; son créateur doit
-  y avoir accès. Le désigner ne le fait pas travailler : cela n’exige pas d’autorité
-  native, même si sa politique autorise l’exécution native. Un membre ne peut donc pas
-  écouter une instance que ses agents n’ont pas le droit d’écouter. Les droits sur les
-  hooks de plugin et les outils n’existent que sur les agents.
-- **Blocs** : si / sinon imbriqués et boucles.
-- **Conditions** : un éditeur structuré de groupes ET / OU imbriqués, d’opérateurs sur
-  tout champ de la payload (égal, contient, expression régulière, dans une liste,
-  présent) et de prédicats de Cairn (l’auteur fait partie de personnes choisies,
-  l’auteur a démarré la conversation d’une clé, une conversation existe pour une clé,
-  quota par auteur).
-- **Formules** : toute valeur d’une action ou d’une condition peut être une formule en
-  [CEL](https://cel.dev) (Common Expression Language), complétée par des fonctions de
-  Cairn (tronquer, découper en morceaux, formater une date…). Une formule est pure,
-  sans effet de bord ni boucle non bornée, et son coût d’évaluation est borné. Une
-  valeur textuelle peut aussi être un texte où `{{…}}` insère le résultat d’une
-  expression CEL (`discord:{{threadId}}`). L’agent qu’une action démarre, et l’outil
-  et l’instance qu’elle appelle, sont choisis dans la règle, jamais calculés par une
-  formule.
-- **Actions** : démarrer un agent, orienter une conversation, appeler un outil de
-  plugin (jamais un outil de Cairn comme `cairn_installation` ou la délégation),
-  annuler la conversation d’une clé, répondre à la question d’un agent, mémoriser une
-  valeur, attendre puis reprendre (sept jours au plus, avec un nombre borné de
-  déclenchements en attente par règle). Chaque action peut utiliser la payload et le
-  résultat des actions précédentes (`{{steps.post.messageId}}`) et ne fait qu’une
-  chose : démarrer un agent avec une clé déjà liée échoue, et c’est l’arbre qui
-  choisit d’orienter la conversation existante.
-- **Clé de conversation** : les actions d’une règle n’atteignent une conversation
-  existante que par sa clé. Démarrer un agent peut rattacher la conversation à une clé
-  tirée de la payload (`discord:{{threadId}}`). Les clés appartiennent au créateur de
-  la règle : deux membres qui utilisent la même clé désignent deux conversations
-  différentes, et une règle n’atteint que les clés de son créateur. Une clé se libère
-  quand sa conversation est supprimée ; une conversation terminée garde la sienne et
-  peut être orientée de nouveau, mais orienter une conversation en pause ou archivée,
-  ou répondre à ses questions, échoue tant qu’une personne ne l’a pas reprise.
-  Orienter, annuler, répondre à une question ou mémoriser une valeur sur la
-  conversation d’une clé exige en plus que le créateur ait accès à l’agent de cette
-  conversation.
-- **Valeurs mémorisées** : soit sur une conversation, par sa clé, partagées par les
-  règles qui la touchent et supprimées avec elle, soit propres à la règle.
-- **Hooks de Cairn** : Cairn émet quatre hooks pour les conversations rattachées à une
-  clé : réponse prête (texte et livrables), question posée, progression (environ
-  toutes les 8 secondes, une étape courte sans détail, une seule en attente par
-  conversation) et fin (terminée, échouée ou annulée). Une règle ne les reçoit que
-  pour les clés de son créateur, et tant qu’il a accès à l’agent de la conversation.
-  Leur payload indique l’origine du tour : une personne et son compte, une règle, un
-  agent ou `cairn_installation`, ou une reprise sans nouvelle entrée (réveil, fin
-  d’attente).
-- **Conversations démarrées** : une conversation démarrée par une règle a son créateur
-  pour auteur, qui ne la rend pas privée
-  ([ADR-0029](0029-sharing-whole-installations.md)) ; elle note l’auteur externe comme
-  origine.
-- **Versions** : un déclenchement garde la version de la règle avec laquelle il a
-  commencé ; une modification ne vaut que pour les événements suivants.
-- **Historique** : chaque membre voit l’état des déclenchements de toutes les règles ;
-  leur détail (payload et résultats des actions) n’est visible que du créateur, du
-  propriétaire et des membres qui ont accès à l’agent d’exécution. Une conversation
-  démarrée par une règle reste visible de tous les membres, avec ce qu’elle contient.
-- **Échecs** : une erreur dont le service confirme que rien n’a été fait (limite de
-  débit, refus avant traitement) fait réessayer l’action en échec seule, avec un délai
-  croissant qui respecte celui que demande le service ; les actions déjà faites ne
-  sont pas rejouées. Une mutation interrompue ou sans réponse reste ambiguë et n’est
-  jamais rejouée ([ADR-0056](0056-plugin-oauth-file-transfers-and-gmail.md)) : elle
-  arrête le déclenchement. Une erreur définitive, ou des essais épuisés, arrête le
-  déclenchement, avec le détail de l’erreur dans l’historique.
+- **Execution agent**: the rule names the agent whose grants govern the plugin hook
+  it listens to and the tools it calls itself; its creator must have access to it.
+  Naming it does not make it run work: doing so does not require native authority,
+  even if its policy permits native execution. A member therefore cannot listen to an
+  instance that their agents are not authorized to listen to. Grants on plugin hooks
+  and tools exist only on agents.
+- **Blocks**: nested if / else and loops.
+- **Conditions**: a structured editor of nested AND / OR groups, operators on any
+  payload field (equals, contains, regular expression, in list, present), and Cairn
+  predicates (author is among chosen people, author started the conversation for a
+  key, a conversation exists for a key, per-author quota).
+- **Formulas**: any action or condition value may be a
+  [CEL](https://cel.dev) (Common Expression Language) formula, extended with Cairn
+  functions (truncate, split into chunks, format a date, etc.). A formula is pure,
+  with no side effects or unbounded loops, and its evaluation cost is bounded. A
+  text value may also be text where `{{…}}` inserts the result of a CEL expression
+  (`discord:{{threadId}}`). The agent an action starts, and the tool and instance it
+  calls, are chosen in the rule, never computed by a formula.
+- **Actions**: start an agent, steer a conversation, call a plugin tool (never a
+  Cairn tool such as `cairn_installation` or delegation), cancel the conversation for
+  a key, answer an agent's question, store a value, wait and then resume (at most
+  seven days, with a bounded number of pending triggers per rule). Each action may
+  use the payload and the result of previous actions (`{{steps.post.messageId}}`)
+  and does only one thing: starting an agent with an already-bound key fails, and
+  the tree chooses whether to steer the existing conversation.
+- **Conversation key**: a rule's actions reach an existing conversation only through
+  its key. Starting an agent may bind the conversation to a key derived from the
+  payload (`discord:{{threadId}}`). Keys belong to the rule's creator: two members
+  using the same key designate two different conversations, and a rule reaches only
+  its creator's keys. A key is freed when its conversation is deleted; a completed
+  conversation keeps its key and may be steered again, but steering a paused or
+  archived conversation, or answering its questions, fails until a person resumes
+  it. Steering, cancelling, answering a question, or storing a value on a key's
+  conversation additionally requires the creator to have access to that
+  conversation's agent.
+- **Stored values**: either on a conversation, by its key, shared by the rules that
+  touch it and deleted with it, or scoped to the rule itself.
+- **Cairn hooks**: Cairn emits four hooks for conversations bound to a key: reply
+  ready (text and deliverables), question asked, progress (roughly every 8 seconds,
+  a short step without detail, only one pending per conversation), and ended
+  (completed, failed, or cancelled). A rule receives them only for its creator's
+  keys, and only while the creator has access to the conversation's agent. Their
+  payload indicates the turn's origin: a person and their account, a rule, an agent
+  or `cairn_installation`, or a resumption with no new input (wakeup, completed
+  wait).
+- **Started conversations**: a conversation started by a rule has its creator as its
+  author, which does not make it private
+  ([ADR-0029](0029-sharing-whole-installations.md)); it records the external author
+  as its origin.
+- **Versions**: a trigger keeps the rule version with which it started; an edit
+  applies only to subsequent events.
+- **History**: every member sees the status of all rules' triggers; their details
+  (payload and action results) are visible only to the creator, the owner, and
+  members with access to the execution agent. A conversation started by a rule
+  remains visible to all members, along with its contents.
+- **Failures**: an error for which the service confirms nothing happened (rate
+  limit, refusal before processing) retries the failed action alone, with an
+  increasing delay respecting the delay requested by the service; already-completed
+  actions are not replayed. An interrupted or unanswered mutation remains ambiguous
+  and is never replayed ([ADR-0056](0056-plugin-oauth-file-transfers-and-gmail.md)):
+  it stops the trigger. A terminal error, or exhausted retries, stops the trigger
+  with error details in history.
 
-Un bot Discord devient un agent qui a le hook `message` et les outils `read`, `post`
-et `react` limités à un salon, accompagné des règles du modèle « Bot
-conversationnel », dont les conditions choisissent les auteurs Discord auxquels il
-répond. Le plugin garde son transport, ses hooks, ses outils et ses ressources ; le
-rendu des conversations Cairn dans Discord disparaît.
+A Discord bot becomes an agent with the `message` hook and the `read`, `post`, and
+`react` tools restricted to a channel, accompanied by rules from the "Conversational
+bot" template whose conditions choose which Discord authors it replies to. The plugin
+keeps its transport, hooks, tools, and resources; rendering Cairn conversations in
+Discord disappears.
 
-### Autorité des règles
+### Rule authority
 
-Une règle agit avec l’autorité de son créateur, revérifiée à chaque action : un droit
-manquant pour une action la fait échouer. Seul le créateur modifie sa règle. Les
-autres membres la voient sans pouvoir la modifier ; ils peuvent la dupliquer s’ils ont
-tous les droits qu’elle utilise, le duplicata leur appartenant. Le créateur peut
-supprimer sa règle, et le propriétaire n’importe laquelle ; supprimer une règle arrête
-ses déclenchements en cours. Comme les tâches
-([ADR-0029](0029-sharing-whole-installations.md)), une règle appartient à une
-adhésion, et, pour un membre, un déclenchement exige une adhésion vérifiée récemment,
-de nouveau avant toute action qui suit une attente. Si elle ne peut pas être vérifiée,
-le déclenchement attend, et échoue au bout de sept jours sans vérification.
+A rule acts with its creator's authority, rechecked on every action: a missing right
+for an action causes it to fail. Only the creator edits their rule. Other members
+see it without being able to edit it; they may duplicate it if they have all the
+grants it uses, with the duplicate belonging to them. The creator may delete their
+rule, and the owner may delete any rule; deleting a rule stops its in-progress
+triggers. Like tasks ([ADR-0029](0029-sharing-whole-installations.md)), a rule
+belongs to a membership, and, for a member, a trigger requires a recently verified
+membership, rechecked again before any action following a wait. If it cannot be
+verified, the trigger waits, and fails after seven days without verification.
 
-Une règle ne se déclenche que si rien ne l’en empêche. Chaque empêchement se lève
-indépendamment des autres :
+A rule triggers only if nothing prevents it. Each blocker is lifted independently
+of the others:
 
-| Empêchement | Cause | Levé par |
+| Blocker | Cause | Lifted by |
 | --- | --- | --- |
-| Désactivée | son créateur, ou une duplication (le duplicata démarre ainsi) ; arrête les déclenchements en cours | son créateur |
-| Pause d’urgence | le propriétaire ; arrête aussi les déclenchements en cours | le propriétaire |
-| Budget épuisé | un plafond horaire dépassé ; le créateur est prévenu | son créateur ou le propriétaire |
-| Droits perdus | le créateur perd l’accès à l’agent d’exécution ou à un agent que la règle démarre, ou l’agent d’exécution perd le hook de plugin écouté | le retour du droit, de lui-même, ou le créateur qui modifie la règle (autre agent d’exécution ou autre agent démarré) ; arrête les déclenchements en cours |
-| Adhésion terminée | le créateur est retiré, part ou est supprimé ; le réinviter n’y change rien | jamais : il reste à dupliquer ; arrête les déclenchements en cours |
+| Disabled | its creator, or a duplication (the duplicate starts disabled); stops in-progress triggers | its creator |
+| Emergency pause | the owner; also stops in-progress triggers | the owner |
+| Budget exhausted | an hourly cap exceeded; the creator is notified | its creator or the owner |
+| Permissions lost | the creator loses access to the execution agent or to an agent the rule starts, or the execution agent loses the plugin hook being listened to | the grant returning, on its own, or the creator editing the rule (another execution agent or another started agent); stops in-progress triggers |
+| Membership ended | the creator is removed, leaves, or is deleted; reinviting them does not change this | never: only duplication remains; stops in-progress triggers |
 
-Un agent qui a l’accès à l’installation n’écrit des règles que pour une personne qui
-reste, au moment où il écrit, propriétaire ou membre ayant accès à l’agent de la
-conversation. Le tour doit avoir été lancé par une entrée de cette personne, et toutes
-les entrées de la conversation, depuis la création de celle-ci, doivent avoir été
-écrites par elle sur le web, Android ou le MCP public : messages, orientations,
-réponses aux questions, et modifications d’un message en attente, qui comptent comme
-une entrée de celui qui modifie. Une conversation qu’une règle, un agent,
-`cairn_installation` ou une autre personne a atteinte (lire le rapport d’une tâche
-déléguée compte comme une entrée d’agent), une tâche (planifiée, lancée à la main ou
-déléguée) et une mission ne le permettent jamais, même plus tard ; pas plus qu’une
-conversation dont l’agent a vu ses instructions ou ses skills modifiées, depuis la
-création de la conversation, par un autre que cette personne (une skill importée d’une
-source compte comme écrite par celui qui l’importe, risque résiduel accepté comme
-ci-dessous), ou dont l’agent suit des instructions ou des skills qu’un agent a
-écrites, à quelque moment que ce soit (les instructions d’un plugin comptent comme
-écrites par le propriétaire qui l’a accordé, y compris pour les droits antérieurs à
-cette décision, que seul le propriétaire pouvait donner). Il écrit au nom de cette
-personne : il crée des règles à son nom, et ne modifie, désactive, réactive ou
-supprime que les règles de ce compte. Tant qu’une règle de cette personne est en pause
-d’urgence ou au budget épuisé, il n’écrit aucune de ses règles : ni création, ni
-duplication, ni modification, ni réactivation, ni suppression, seule la désactivation
-restant permise ; il ne lève jamais ces empêchements et ne duplique la règle en pause
-ou au budget épuisé de personne. Il n’accorde de droits à aucun agent ni à aucun
-compte, et ne touche pas à la règle d’un autre compte. Enfin, dans toute conversation,
-il ne réduit pas un droit sur un hook ou un outil qu’utilise, sur son agent
-d’exécution, la règle d’un autre compte que cette personne (le propriétaire, ou un
-membre dont l’adhésion dure), ressources comprises et quel que soit l’état de la
-règle ; hors d’une conversation qui remplit ces conditions, cela vaut pour les règles
-de tous les comptes. Une conversation, des instructions ou des skills dont Cairn n’a
-pas enregistré qui les a écrits, comme tout ce qui précède cette décision hors
-instructions de plugin, ne permettent jamais d’écrire des règles. Une règle créée par
-le MCP public a pour créateur le propriétaire qui a autorisé ce client.
+An agent with installation access only writes rules for a person who remains, at
+the time it writes, owner or a member with access to the conversation's agent. The
+turn must have been started by an input from that person, and every input to the
+conversation, since its creation, must have been written by them on web, Android,
+or public MCP: messages, steering, question answers, and edits to a pending message,
+which count as an input by whoever edits. A conversation that a rule, an agent,
+`cairn_installation`, or another person has touched (reading a delegated task's
+report counts as an agent input), a task (scheduled, manually launched, or
+delegated), and a mission never qualify, even later; nor does a conversation whose
+agent has had its instructions or skills modified, since the conversation's
+creation, by anyone other than that person (a skill imported from a source counts as
+written by whoever imports it, an accepted residual risk as below), or whose agent
+follows instructions or skills written by an agent, at any time (a plugin's
+instructions count as written by the owner who granted it, including for grants
+predating this decision, which only the owner could give). It writes on that
+person's behalf: it creates rules under their name, and only edits, disables,
+re-enables, or deletes that account's rules. While any rule of that person is in
+emergency pause or budget exhausted, it writes none of their rules: no creation,
+duplication, editing, re-enabling, or deletion—only disabling remains permitted; it
+never lifts those blockers and never duplicates anyone's paused or budget-exhausted
+rule. It grants no permissions to any agent or account, and never touches another
+account's rule. Finally, in any conversation, it never reduces a grant on a hook or
+tool used, on its execution agent, by a rule of an account other than that person
+(the owner, or a member whose membership continues), including resources and
+regardless of the rule's state; outside a conversation meeting these conditions,
+this applies to rules of all accounts. A conversation, instructions, or skills for
+which Cairn has not recorded who wrote them—such as everything predating this
+decision except plugin instructions—never qualify for writing rules. A rule created
+through public MCP has as its creator the owner who authorized that client.
 
-Une règle n’atteint un agent dont la politique autorise l’exécution native, ou une
-conversation qui s’exécute en natif, que si son créateur détenait l’autorité native
-([ADR-0050](0050-trusted-native-execution.md)) dans la requête authentifiée qui a
-enregistré cette version de la règle. Une requête de `cairn_installation`, ou du MCP
-public sans autorité native, ne peut pas l’accorder, comme pour les tâches déléguées
-([ADR-0059](0059-delegated-tasks.md)). L’autorité est conservée avec la version, et
-une conversation qu’une règle démarre ou oriente la porte pour tout ce qu’elle lance
-ensuite (tâches déléguées, missions, migrations, tours repris) : l’autorité native
-retenue est l’intersection de cette autorité conservée et de l’autorité actuelle du
-créateur, et sans elle ce travail échoue
-([ADR-0050](0050-trusted-native-execution.md)). À chaque action qui résout, au moment
-du déclenchement, un agent ou une conversation natifs, Cairn vérifie à la fois cette
-autorité conservée et l’autorité native actuelle du créateur ; sans elles, l’action
-échoue. Le travail natif qu’une règle démarre garde les limites de node et le
-renouvellement de bail de tout travail natif.
+A rule reaches an agent whose policy allows native execution, or a conversation
+running natively, only if its creator held native authority
+([ADR-0050](0050-trusted-native-execution.md)) in the authenticated request that
+saved that version of the rule. A request from `cairn_installation`, or from public
+MCP without native authority, cannot grant it, as with delegated tasks
+([ADR-0059](0059-delegated-tasks.md)). That authority is retained with the version,
+and a conversation started or steered by a rule carries it for everything it
+subsequently launches (delegated tasks, missions, migrations, resumed turns): the
+retained native authority is the intersection of that stored authority and the
+creator's current authority, and without it that work fails
+([ADR-0050](0050-trusted-native-execution.md)). On every action that resolves, at
+trigger time, a native agent or conversation, Cairn checks both this retained
+authority and the creator's current native authority; without them, the action
+fails. Native work started by a rule keeps the node limits and lease renewal of all
+native work.
 
-Fusionner ou supprimer des agents ([guide](../AGENT-MERGE.md)) met les règles dont
-l’agent d’exécution, ou un agent qu’elles démarrent, disparaît en « Droits perdus »
-jusqu’à ce que leur créateur les modifie. La fusion détache aussi les clés des
-conversations qu’elle déplace : aucune règle ne peut plus les orienter ni répondre à
-leurs questions, et un agent qui reçoit des conversations ne reçoit pas ainsi les
-inconnus qui les orientaient ; une conversation déplacée vers un autre agent ne permet
-plus d’écrire de règles. Les accès des comptes à l’agent fusionné ne passent pas à
-l’agent qui le reçoit : seul le propriétaire les accorde.
+Merging or deleting agents ([guide](../AGENT-MERGE.md)) puts rules whose execution
+agent, or an agent they start, disappears into "Permissions lost" until their
+creator edits them. Merging also detaches the keys of the conversations it moves: no
+rule can steer them or answer their questions anymore, and an agent receiving
+conversations does not thereby inherit the strangers steering them; a conversation
+moved to another agent no longer qualifies for writing rules. Account accesses to the
+merged agent do not transfer to the receiving agent: only the owner grants them.
 
-### Budget du moteur de règles
+### Rule engine budget
 
-Le moteur de règles est borné pour qu’une boucle (une action qui déclenche le hook qui
-l’a lancée) s’arrête d’elle-même. Cairn ne peut pas toujours relier un appel d’outil à
-l’événement qu’il provoque en retour chez le service ; le budget est donc porté par
-chaque règle : un plafond de déclenchements et un plafond de conversations démarrées
-ou orientées par heure, avec des valeurs par défaut que le créateur peut changer sous
-un maximum fixé par Cairn. Au dépassement, la règle est suspendue jusqu’à ce que son
-créateur ou le propriétaire la relance, et son créateur est prévenu ; cette suspension
-laisse finir les déclenchements en cours, que bornent leurs propres limites. Les
-chaînes que Cairn sait suivre, quand une action provoque un hook de Cairn, ont en plus
-une profondeur maximale. Chaque déclenchement est limité en nombre de pas (blocs et
-itérations) et d’appels d’outils, sans compter les attentes ; au dépassement, il
-s’arrête en erreur.
+The rule engine is bounded so that a loop (an action triggering the hook that
+launched it) stops on its own. Cairn cannot always link a tool call to the event
+it causes back on the service; the budget is therefore carried by each rule: a cap
+on triggers and a cap on conversations started or steered per hour, with default
+values that the creator can change below a maximum fixed by Cairn. On overflow, the
+rule is suspended until its creator or the owner restarts it, and its creator is
+notified; this suspension lets in-progress triggers finish, bounded by their own
+limits. Chains that Cairn can track, when an action causes a Cairn hook, also have a
+maximum depth. Each trigger is bounded in step count (blocks and iterations) and
+tool-call count, excluding waits; on overflow, it stops in error.
 
-Un déclenchement qui se termine sans effet (aucune action exécutée en dehors des blocs
-et des conditions) ne compte pas dans les plafonds horaires et n’est pas gardé dans
-l’historique, qui n’en garde que le nombre : un salon actif n’épuise pas le budget de
-la règle. Les déclenchements par la progression, déjà cadencée par Cairn, ne comptent
-pas dans le plafond de déclenchements ; les conversations qu’ils démarrent ou
-orientent comptent toujours.
+A trigger that finishes with no effect (no action executed outside blocks and
+conditions) does not count toward the hourly caps and is not stored in history,
+which keeps only the count: an active channel does not exhaust the rule's budget.
+Progress triggers, already rate-limited by Cairn, do not count toward the trigger
+cap; conversations they start or steer still count.
 
-### Sans migration
+### No migration
 
-Les bots et délégations existants sont supprimés plutôt que convertis : la seule
-installation qui les utilise est celle du propriétaire du projet. Leur suppression
-révoque leur travail en cours et ses descendants. Les droits existants d’un agent sur
-une instance deviennent un accès complet à cette instance, qui comprend désormais ses
-hooks : par choix du propriétaire, les membres peuvent donc écouter dès la mise en
-place les instances que leurs agents utilisent, jusqu’à ce qu’il réduise ces droits.
-L’instance qui fournit aujourd’hui les identifiants de run d’un agent devient
-l’instance choisie pour eux. Cairn enregistre désormais qui écrit chaque entrée d’une
-conversation, ainsi que les instructions et les skills des agents ; ce qui existait
-avant n’a pas cette trace.
+Existing bots and delegations are deleted rather than converted: the only
+installation using them is the project owner's. Their deletion revokes their
+in-progress work and its descendants. An agent's existing grants on an instance
+become full access to that instance, which now includes its hooks: by the owner's
+choice, members can therefore listen immediately upon rollout to the instances
+their agents use, until the owner reduces those grants. The instance currently
+providing an agent's run credentials becomes the chosen instance for them. Cairn
+now records who writes each conversation input, as well as agent instructions and
+skills; what existed before lacks that trace.
 
-## Options écartées
+## Rejected options
 
-- **Garder la délégation par instance** : spécifique au bot conversationnel et
-  contraire au modèle où l’agent porte ses droits.
-- **Donner des droits à des identités externes** : inutile dès qu’une règle agit avec
-  l’autorité de son créateur ; examiner l’auteur suffit.
-- **Donner aux comptes des droits directs sur les outils** : un second système de
-  permissions à côté de celui des agents.
-- **Seulement des droits sur l’instance entière** : impossible alors de donner un
-  salon sans donner tout le serveur.
-- **Un langage de formules propre à Cairn, ou des expressions Luau** : le premier
-  serait à écrire et maintenir, les secondes rapprochent les règles du code et
-  alourdissent chaque évaluation. CEL est standard, borné et a une implémentation Rust
-  (`cel-interpreter`).
-- **Des filtres séparés de l’arbre** : écartés au profit d’un seul arbre par règle.
-- **Une suite d’actions linéaire** : il aurait fallu doubler les règles avec des
-  conditions opposées pour chaque alternative.
-- **Seulement des hooks et des outils, sans règles** : chaque message déclencherait un
-  agent, sans moyen de répondre de façon fiable.
+- **Keeping per-instance delegation**: specific to the conversational bot and
+  contrary to the model where the agent carries its grants.
+- **Granting rights to external identities**: unnecessary once a rule acts with its
+  creator's authority; checking the author suffices.
+- **Giving accounts direct grants on tools**: a second permission system alongside
+  the agent permission system.
+- **Whole-instance grants only**: makes it impossible to grant a single channel
+  without granting the entire server.
+- **A Cairn-specific formula language, or Luau expressions**: the former would have
+  to be written and maintained, while the latter pull rules closer to code and
+  weigh down every evaluation. CEL is standard, bounded, and has a Rust
+  implementation (`cel-interpreter`).
+- **Filters separate from the tree**: rejected in favor of a single tree per rule.
+- **A linear sequence of actions**: would have required duplicating rules with
+  opposite conditions for each branch.
+- **Hooks and tools only, without rules**: every message would trigger an agent,
+  with no way to respond reliably.
 
-## Conséquences
+## Consequences
 
-Les restrictions de ressource reposent sur ce que le package déclare : les champs qui
-désignent des ressources et la liste qui fournit leur hiérarchie. Un package approuvé
-reste donc de confiance pour ces déclarations, comme il l’était pour l’admission.
+Resource restrictions rely on what the package declares: the fields identifying
+resources and the list providing their hierarchy. An approved package therefore
+remains trusted for those declarations, just as it was for admission.
 
-Une règle qui ne teste pas l’auteur ouvre son agent à n’importe qui : l’éditeur, le
-MCP public, `cairn_installation` (par une notification à la personne pour qui l’agent
-écrit) et l’installation d’un modèle de règles préviennent son créateur quand l’agent
-démarré, ou l’agent d’une conversation que ses clés rattachent et qu’une règle sans
-test de l’auteur oriente ou à laquelle elle répond, a des droits de plugin, des
-connexions MCP, plusieurs projets, l’écriture de fichiers ou l’exécution de commandes,
-le pouvoir de déléguer, l’exécution native ou l’accès à l’installation, comme le
-faisait l’assistant des bots
+A rule that does not test the author opens its agent to anyone: the editor, public
+MCP, `cairn_installation` (via a notification to the person the agent writes for),
+and installing a rule template warn the creator when the started agent—or the agent
+of a conversation bound by its keys that a rule without an author test steers or
+answers—has plugin grants, MCP connections, multiple projects, file-writing or
+command-execution permissions, delegation power, native execution, or installation
+access, just as the bot assistant did
 ([ADR-0068](0068-owner-chosen-agents-for-bot-delegation.md)).
 
-Avant qu’un droit élargisse un agent (des droits de plugin, des connexions MCP,
-plusieurs projets, l’écriture de fichiers ou l’exécution de commandes, le pouvoir de
-déléguer, l’exécution native ou l’accès à l’installation), la revue du propriétaire,
-sur le web, Android et le MCP public, liste les comptes qui ont accès à cet agent et
-les règles de tous les comptes qui le démarrent, l’utilisent comme agent d’exécution
-ou, quand leur créateur a des clés rattachées à ses conversations, orientent des
-conversations ou répondent à leurs questions par une clé ; l’approbation d’une mise à
-jour de plugin montre de même les agents en accès complet, leurs comptes et leurs
-règles qui reçoivent ses nouvelles contributions ; ce que l’agent peut alors faire
-pour des inconnus est ainsi visible au moment de l’accorder.
+Before a grant widens an agent (plugin grants, MCP connections, multiple projects,
+file-writing or command-execution permissions, delegation power, native execution,
+or installation access), the owner review—on web, Android, and public MCP—lists the
+accounts that have access to that agent and the rules of all accounts that start
+it, use it as their execution agent, or (when their creator has keys bound to its
+conversations) steer conversations or answer their questions by key; approving a
+plugin update likewise shows full-access agents, their accounts, and their rules
+that receive its new contributions, so what the agent can then do for strangers is
+visible when granting it.
 
-Les risques d’un droit trop large relèvent du propriétaire ; Cairn doit en revanche
-rendre ces droits lisibles et n’en accorder aucun par défaut. Les capacités d’un
-plugin qui ne passent pas par des entrées d’outil ne peuvent pas être restreintes : un
-outil doit recevoir en entrée ce qu’il touche.
+The risks of an overly broad grant lie with the owner; Cairn must instead make those
+grants readable and grant none by default. Plugin capabilities that do not pass
+through tool inputs cannot be restricted: a tool must receive as input what it
+touches.
 
-Un agent démarré par une règle agit pour son créateur, à partir d’un contenu écrit par
-des inconnus. Il ne peut pas écrire de règles, mais s’il a l’accès à l’installation,
-un auteur externe peut tenter de lui faire faire tout le reste de ce que permet cet
-accès, y compris supprimer l’agent ou l’instance dont dépendent les règles d’autres
-comptes : un agent qui répond à un salon public ne devrait pas l’avoir. De même, dans
-un tour qu’une personne a lancé, un agent qui lit un contenu externe par un outil (un
-salon, une issue), ou les fichiers d’instructions d’un dépôt (`AGENTS.md`, skills d’un
-projet, qui sont du contenu de projet et non des instructions de Cairn), peut être
-poussé à écrire une règle durable au nom de cette personne ; il en va de même des
-descriptions d’outils d’une connexion MCP ; ce risque résiduel est accepté, et les
-versions d’une règle montrent dans quelle conversation chacune a été écrite.
+An agent started by a rule acts for its creator on content written by strangers. It
+cannot write rules, but if it has installation access, an external author can try to
+make it do everything else that access allows, including deleting the agent or
+instance that other accounts' rules depend on: an agent answering a public channel
+should not have it. Likewise, in a turn started by a person, an agent reading
+external content through a tool (a channel, an issue), or a repository's instruction
+files (`AGENTS.md`, project skills, which are project content and not Cairn
+instructions), can be pushed to write a durable rule on that person's behalf; the
+same applies to tool descriptions of an MCP connection. This residual risk is
+accepted, and a rule's versions show which conversation each one was written in.
 
-Comme toute capacité de l’interface, les règles (éditeur compris) et les droits par
-ressource arrivent sur le web, Android, le MCP public et `cairn_installation` en même
-temps, avec les limites ci-dessus : `cairn_installation` n’accorde aucun droit, et
-l’accès des comptes aux agents reste au web et à Android.
+Like every UI capability, rules (including the editor) and resource-scoped grants
+ship on web, Android, public MCP, and `cairn_installation` at the same time, with
+the limits above: `cairn_installation` grants no permissions, and account access to
+agents remains web- and Android-only.

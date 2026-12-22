@@ -1,4 +1,4 @@
-> Statut : Le support du layout paired est abandonné. Remplacée par [ADR-0083](0083-local-conversation-disks-without-s3.md) : migrer une conversation entre VM et natif fait expirer son environnement de travail, sans conversion ni réutilisation du disque. `get_chat_backend_migration` et `migrate_chat_backend` restent ses points d’entrée, avec confirmation ; les vérifications d’autorisation et d’autorité native restent applicables.
+> Status: Support for the paired layout is abandoned. Superseded by [ADR-0083](0083-local-conversation-disks-without-s3.md): migrating a conversation between VM and native expires its working environment, without conversion or disk reuse. `get_chat_backend_migration` and `migrate_chat_backend` remain its entry points, with confirmation; authorization and native-authority checks remain applicable.
 
 > Update 2026-11-07: [ADR-0082](0082-move-vm-disks-between-execution-backends.md) permits explicit cross-backend node moves. VM-created disks are mounted directly by authorized native controllers; only native-created disks need physical conversion before VM execution. Automatic placement and priorities remain as defined in ADR-0073.
 

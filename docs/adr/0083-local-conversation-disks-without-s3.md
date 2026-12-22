@@ -1,266 +1,251 @@
-> Statut : Format et transport remplacés par l’[ADR-0088](0088-native-directories-and-direct-vm-images.md). La migration du stockage des conversations existantes et sa cause d’expiration, le journal, sa consolidation et sa facturation ont été retirés par [#913](https://github.com/leo91000/cairn/pull/913) (`64c824567`), et le cache mémoire des nodes par [#914](https://github.com/leo91000/cairn/pull/914) (`f30a23879`). Les règles de rétention, d’autorisation, de changement de node, de placement et de révocation restent applicables.
+> Status: Format and transport superseded by [ADR-0088](0088-native-directories-and-direct-vm-images.md). The storage migration for existing conversations and its expiration cause, the journal, its consolidation, and its billing were removed by [#913](https://github.com/leo91000/cairn/pull/913) (`64c824567`), and the node memory cache by [#914](https://github.com/leo91000/cairn/pull/914) (`f30a23879`). Retention, authorization, node-move, placement, and revocation rules remain applicable.
 
-# Disques de conversation locaux à leur node, sans S3
+# Local conversation disks on their node, without S3
 
-Date : 12 novembre 2026. Statut : accepté par Léo.
+Date: November 12, 2026. Status: accepted by Léo.
 
-Cette décision remplace l’[ADR-0076](0076-direct-node-storage-transfers.md) et
-l’[ADR-0009](0009-s3-backed-disks-required-on-every-node.md) (sauf le journal local
-comme format unique du disque), ainsi que la conservation de l’environnement lors
-d’un déplacement ([ADR-0002](0002-conversation-movement-by-pause-and-resume.md)), la
-publication des disques
+This decision supersedes [ADR-0076](0076-direct-node-storage-transfers.md) and
+[ADR-0009](0009-s3-backed-disks-required-on-every-node.md) (except the local
+journal as the sole disk format), as well as preserving the environment across a
+move ([ADR-0002](0002-conversation-movement-by-pause-and-resume.md)), disk
+publication
 ([ADR-0008](0008-current-disk-publication-without-archives.md),
 [ADR-0010](0010-shared-block-incarnations.md),
 [ADR-0021](0021-final-publication-without-blocking-the-next-turn.md),
 [ADR-0023](0023-periodic-journal-capture-without-guest-freeze.md),
 [ADR-0027](0027-stopped-disk-publication-reader.md),
-[ADR-0036](0036-compressed-immutable-disk-objects.md)) et la conversion et la
-réutilisation des disques entre backends
+[ADR-0036](0036-compressed-immutable-disk-objects.md)), and disk conversion and
+reuse across backends
 ([ADR-0054](0054-explicit-conversation-backend-migration.md),
-[ADR-0082](0082-move-vm-disks-between-execution-backends.md)). Les statuts des ADR
-partiellement concernées indiquent ce qui reste applicable.
+[ADR-0082](0082-move-vm-disks-between-execution-backends.md)). The statuses of
+partially affected ADRs indicate what remains applicable.
 
-## Contexte
+## Context
 
-Depuis l’[ADR-0009](0009-s3-backed-disks-required-on-every-node.md), le disque de
-travail d’une conversation est un journal local durable dont les générations sont
-publiées sur S3. La reprise sur une autre node, l’éviction du cache, la récupération
-après la perte d’une node et la migration entre VM et natif reposent sur ces
-publications. Cela impose au manager un bucket et ses identifiants, et à Cairn un
-pipeline de publication, des manifestes, des blocs chiffrés et compressés partagés,
-leur collecte, des transferts directs et leur qualification. S3 ne sert qu’aux
-disques de travail : l’historique, les pièces jointes, les artefacts et leurs liens
-publics sont conservés par le manager sans lui. Léo juge que cette complexité
-dépasse le bénéfice d’un déplacement sans perte.
+Since [ADR-0009](0009-s3-backed-disks-required-on-every-node.md), a conversation's
+working disk has been a durable local journal whose generations are published to
+S3. Resuming on another node, cache eviction, recovery after node loss, and
+migrating between VM and native rely on these publications. This requires the
+manager to have a bucket and its credentials, and Cairn to maintain a publication
+pipeline, manifests, shared encrypted and compressed blocks, their garbage
+collection, direct transfers, and their qualification. S3 is only used for working
+disks: history, attachments, artifacts, and their public links are stored by the
+manager without it. Léo judges that this complexity outweighs the benefit of a
+lossless move.
 
-## Décision
+## Decision
 
-L’environnement de travail d’une conversation est purement local à sa node
-d’exécution. Il n’en existe aucune copie distante : la perte ou la révocation d’une
-node entraîne la perte des fichiers de travail des conversations qui s’y trouvent.
-Leur historique, leurs pièces jointes et leurs artefacts restent conservés.
+A conversation's workspace environment is purely local to its execution node. No
+remote copy exists: losing or revoking a node causes the working files of the
+conversations on it to be lost. Their history, attachments, and artifacts remain
+preserved.
 
-Le disque garde son format : le journal local durable
+The disk keeps its format: the durable local journal
 ([ADR-0007](0007-demand-paged-disks-with-durable-local-journal.md),
-[ADR-0011](0011-segmented-local-journal.md)), exposé par ublk à la VM ou au
-contrôleur natif. Jusqu’ici, seul l’acquittement d’une publication S3 libérait les
-segments du journal. La node consolide désormais elle-même le journal de chaque
-disque, afin que son volume reste borné par celui du disque. Aucune donnée d’un
-disque n’est retirée de sa node tant que l’environnement existe : la reprise sur la
-même node rouvre le journal. Arrêter une VM retenue conserve son disque sur la node,
-et aucune publication ne conditionne plus cet arrêt. Le manager ne publie, ne
-restaure et ne collecte plus aucun disque.
+[ADR-0011](0011-segmented-local-journal.md)), exposed over ublk to the VM or the
+native controller. Previously, only acknowledging an S3 publication freed journal
+segments. The node now consolidates each disk's journal itself, so that its size
+remains bounded by the disk's size. No data from a disk is removed from its node
+while the environment exists: resuming on the same node reopens the journal.
+Stopping a retained VM keeps its disk on the node, and publication no longer
+gates that stop. The manager no longer publishes, restores, or garbage-collects
+any disk.
 
-### Expiration de l’environnement
+### Environment expiration
 
-Changer de node revient à faire expirer l’environnement puis à démarrer un
-environnement vide sur la destination, comme après une expiration pour inactivité
-([rétention des conversations](../CONVERSATION-RETENTION.md)). La conversation
-conserve son historique, ses pièces jointes et ses artefacts. La session suivante
-reçoit l’historique visible, et l’agent est prévenu de la perte des fichiers et de
-la date de l’expiration. L’historique de la conversation et cet avertissement
-indiquent la cause : inactivité, changement de node, révocation de la node ou
-migration du stockage.
+Moving to another node amounts to expiring the environment and starting an empty
+environment on the destination, as after an inactivity expiration
+([conversation retention](../CONVERSATION-RETENTION.md)). The conversation keeps
+its history, attachments, and artifacts. The next session receives visible
+history, and the agent is warned about the file loss and the expiration date. The
+conversation history and this warning indicate the cause: inactivity, node move,
+node revocation, or storage migration.
 
-Quelle que soit la cause, inactivité comprise, l’expiration retire immédiatement
-l’ancien environnement de la conversation : l’état bloquant de nettoyage disparaît,
-y compris pour les environnements qui s’y trouvent déjà. La suppression de l’ancien
-disque se poursuit en arrière-plan sur sa node et ne bloque ni les messages ni un
-changement de node : la node le supprime quand elle est joignable, et il est oublié
-si elle est révoquée. Une node supprime l’ancien disque d’une conversation avant
-d’admettre son nouvel environnement. Un nouvel environnement n’est admis qu’après
-l’arrêt confirmé de l’exécution précédente de la conversation, ou l’échéance de son
-bail si sa node est injoignable. La suppression d’une conversation garde le
-comportement de l’[ADR-0041](0041-immediate-conversation-deletion.md), sans effacer
-d’objet distant ; un disque resté sur une node révoquée est oublié.
+Regardless of the cause, including inactivity, expiration immediately removes
+the conversation's old environment: the blocking cleanup state disappears,
+including for environments already in it. Deletion of the old disk continues in
+the background on its node and blocks neither messages nor a node move: the node
+deletes it when reachable, and it is forgotten if revoked. A node deletes a
+conversation's old disk before admitting its new environment. A new environment
+is admitted only after confirmed stop of the conversation's previous execution,
+or lease expiry if its node is unreachable. Deleting a conversation keeps the
+behavior of [ADR-0041](0041-immediate-conversation-deletion.md), without deleting
+any remote object; a disk left on a revoked node is forgotten.
 
-Un nouvel environnement garde le backend enregistré de la conversation. Pour un
-environnement déjà expiré, qui n’a plus de fichiers à perdre, choisir la prochaine
-node ou le prochain backend passe par les choix de placement existants ou par
-`migrate_chat_backend`, sans avertissement.
+A new environment keeps the conversation's recorded backend. For an
+already-expired environment, which has no files left to lose, choosing the next
+node or backend goes through the existing placement choices or
+`migrate_chat_backend`, without a warning.
 
-### Rattrapage des anciens disques
+### Catch-up of old disks
 
-Le manager recherche aussi les disques matérialisés restés sans demande de
-suppression. Il traite au plus un nouveau disque par node joignable et par
-passage, en commençant par la plus grande allocation enregistrée. Il le fait
-en arrière-plan avant la réserve de démarrages natifs et lors du placement
-avant d’envisager l’expiration anticipée d’un environnement inactif.
+The manager also looks for materialized disks left without a deletion request.
+It processes at most one new disk per reachable node per pass, starting with the
+largest recorded allocation. It does this in the background before the native
+startup reserve and during placement before considering early expiration of an
+idle environment.
 
-Le contrôle et l’inscription dans la file de suppression sont atomiques. La
-conversation et son exécution ont disparu, ou le point de reprise désigne
-explicitement une autre node. Un placement encore local, une tentative non
-libérée sur la node, une expiration en cours ou une identité de disque ambiguë
-interdisent de créer une nouvelle demande. La reprise reste locale et les
-anciens noms physiques restent sous la responsabilité de la migration.
-Le contrôleur local configuré peut recevoir une demande même au repos, sans
-battement périodique. Sur une node révoquée, seule la référence est oubliée,
-sans crédit d’espace physique.
+The check and insertion into the deletion queue are atomic. The conversation and
+its execution must be gone, or the checkpoint must explicitly designate another
+node. A still-local placement, an unreleased attempt on the node, an in-progress
+expiration, or an ambiguous disk identity forbid creating a new request. Resumption
+remains local and old physical names remain the migration's responsibility. The
+configured local controller may receive a request even when idle, with no
+periodic heartbeat. On a revoked node, only the reference is forgotten, with no
+physical space credit.
 
-Aucun délai supplémentaire ne s’applique aux fichiers déjà détachés. La perte
-est définitive dès la suppression ou le changement confirmé. La file empêche
-la réutilisation du disque et conserve la même demande en cas de déconnexion.
-Le manager journalise l’allocation retirée après acquittement. Seule la capacité
-observée permet de compter les gains physiques sur une node native. Ce rattrapage
-reste actif lorsque l’expiration pour inactivité est désactivée.
+No extra grace period applies to already-detached files. The loss is permanent as
+soon as deletion or the move is confirmed. The queue prevents disk reuse and keeps
+the same request across disconnects. The manager logs the removed allocation after
+acknowledgment. Only observed capacity counts toward physical gains on a native
+node. This catch-up remains active when inactivity expiration is disabled.
 
-Si aucune destination ne convient, le placement attend au plus une période
-de nouvelle tentative (60 secondes) pour une suppression récente, puis autant
-pour sa mesure, avant d’expirer une conversation sur une autre node. Une
-suppression en échec ne retarde pas ce choix. Une autre destination prête
-reste utilisable immédiatement.
+If no destination is suitable, placement waits at most one retry interval (60
+seconds) for a recent deletion, then the same amount for its measurement, before
+expiring a conversation on another node. A failed deletion does not delay this
+choice. Another ready destination remains usable immediately.
 
-Le bouton de nettoyage et les deux outils enregistrent tout le lot et ses
-demandes de suppression dans une seule transaction. Les clients choisissent
-un identifiant avant l’envoi. La perte d’une réponse impose seulement une
-lecture de progression. Pendant sept jours, le même identifiant retrouve les
-mêmes demandes sans ajouter de nouveaux disques. Une suppression acquittée
-est comptée une fois par lot, même si la conversation a recréé un autre disque.
-Les refus et les nouvelles tentatives automatiques sont distingués. Le délai
-de consultation ne limite pas la durée de la file de suppression.
+The cleanup button and both tools record the entire batch and its deletion
+requests in a single transaction. Clients choose an identifier before sending. A
+lost response only requires reading progress. For seven days, the same identifier
+retrieves the same requests without adding new disks. An acknowledged deletion is
+counted once per batch, even if the conversation created another disk. Refusals
+and automatic retries are distinguished. The lookup window does not limit the
+lifetime of the deletion queue.
 
-### Changement de node confirmé
+### Confirmed node move
 
-Avant un changement de node, le web et Android affichent, et le MCP public et
-`cairn_installation` renvoient, un avertissement du type : « Les fichiers de travail
-de cette conversation seront perdus. L’historique, les pièces jointes et les
-artefacts sont conservés. » La confirmation de cette perte est un paramètre nouveau
-et distinct, exigé par toute opération qui change la node d’un environnement
-existant : l’opération `move_to_node` du MCP public et de `cairn_installation`,
-utilisée aussi par le web et Android, l’outil `move_to_node` de l’espace de travail
-d’un agent et `migrate_chat_backend`. Le `confirm: true` existant de
-`migrate_chat_backend` ne suffit plus lorsque l’environnement existe encore. Une
-demande sans la nouvelle confirmation est refusée avec cet avertissement.
-`get_chat_backend_migration` reste un aperçu en lecture seule qui le présente.
+Before a node move, web and Android display, and public MCP and
+`cairn_installation` return, a warning such as: "The working files of this
+conversation will be lost. History, attachments, and artifacts are preserved."
+Confirming this loss is a new, separate parameter, required by every operation
+that changes the node of an existing environment: the `move_to_node` operation of
+public MCP and `cairn_installation`, also used by web and Android, an agent's
+workspace `move_to_node` tool, and `migrate_chat_backend`. The existing
+`confirm: true` of `migrate_chat_backend` is no longer enough while the
+environment still exists. A request without the new confirmation is refused with
+this warning. `get_chat_backend_migration` remains a read-only preview that
+presents it.
 
-La destination et les autorisations sont vérifiées avant l’expiration, qui est
-irréversible. Le changement interrompt ensuite le tour en cours et clôt les
-questions ouvertes. La première admission du nouvel environnement est imposée sur la
-destination et attend la capacité de cette node tant qu’elle reste autorisée et non
-révoquée ; si elle cesse de l’être, le placement automatique choisit la node. La
-conversation n’est pas fixée à cette node. Tant que cette première admission attend,
-un nouveau choix explicite (changement de node, `migrate_chat_backend` ou choix de
-placement) remplace la destination imposée, sans avertissement ; un placement fixé
-sur une autre node est retiré par le changement de node. Sauf lorsque l’agent change
-lui-même la node de sa propre conversation, celle-ci attend ensuite son prochain
-message ; les messages en file démarrent sur la destination, et les attentes
-planifiées ou conditionnelles (`wait_for`), y compris celles d’une mission, y sont
-conservées et reprennent à leur échéance ou dès que leur condition est remplie. Une
-mission active qui n’attend rien y reprend automatiquement.
+The destination and authorizations are checked before expiration, which is
+irreversible. The move then interrupts the in-progress turn and closes open
+questions. The first admission of the new environment is pinned to the
+destination and waits for capacity on that node as long as it remains authorized
+and unrevoked; if it ceases to be, automatic placement chooses the node. The
+conversation is not pinned to that node. While this first admission is waiting, a
+new explicit choice (node move, `migrate_chat_backend`, or placement choice)
+replaces the forced destination, without a warning; a placement pinned to another
+node is cleared by the node move. Except when the agent moves its own conversation
+to another node, the conversation then waits for its next message; queued messages
+start on the destination, and scheduled or conditional waits (`wait_for`),
+including those of a mission, are preserved there and resume when due or when
+their condition is met. An active mission that is not waiting resumes there
+automatically.
 
-Un agent peut aussi changer sa propre conversation de node, avec l’outil
-`move_to_node` de son espace de travail ou avec `cairn_installation`, à condition de
-confirmer explicitement la perte de ses fichiers. Son tour s’arrête, l’environnement
-expire, puis la conversation reprend automatiquement sur la destination dans un
-environnement vide, avec l’avertissement d’expiration décrit plus haut.
+An agent can also move its own conversation to another node, using its workspace
+`move_to_node` tool or `cairn_installation`, provided it explicitly confirms the
+loss of its files. Its turn stops, the environment expires, and the conversation
+then resumes automatically on the destination in an empty environment, with the
+expiration warning described above.
 
-Une node n’exécute qu’un backend : faire passer une machine de VM à natif, ou
-l’inverse, enrôle une seconde node avec son propre stockage ([exploitation des nodes
-natives](../NATIVE-NODES.md)). La migration d’une conversation entre VM et exécution
-native est donc un changement de node : même confirmation, même expiration,
-environnement vide sur le backend de destination. Ses vérifications d’autorisation
-et d’autorité native restent celles des
-[ADR-0054](0054-explicit-conversation-backend-migration.md) et
-[ADR-0082](0082-move-vm-disks-between-execution-backends.md). Le montage natif d’un
-disque créé en VM et la conversion physique d’un disque créé en natif n’ont plus de
-source à lire ; ils sont retirés.
+A node runs only one backend: switching a machine from VM to native, or vice
+versa, enrolls a second node with its own storage ([operating native
+nodes](../NATIVE-NODES.md)). Migrating a conversation between VM and native
+execution is therefore a node move: same confirmation, same expiration, empty
+environment on the destination backend. Its authorization and native authority
+checks remain those of
+[ADR-0054](0054-explicit-conversation-backend-migration.md) and
+[ADR-0082](0082-move-vm-disks-between-execution-backends.md). Native mounting of a
+VM-created disk and physical conversion of a natively created disk no longer have
+any source to read; they are removed.
 
-### Placement et révocation
+### Placement and revocation
 
-Le placement automatique ([ADR-0073](0073-automatic-agent-placement.md)) continue de
-choisir la node d’un nouvel environnement lorsqu’aucune destination n’est imposée,
-mais ne change jamais la node d’un environnement existant. La relocalisation faute
-de capacité et la reprise automatique sur une autre node après une indisponibilité
-sont supprimées. Une conversation dont la node est saturée, en maintenance ou hors
-ligne attend cette node. Une conversation dont l’agent n’a plus accès à la node de
-son environnement reste arrêtée jusqu’au retour de cet accès ou à un changement de
-node confirmé.
+Automatic placement ([ADR-0073](0073-automatic-agent-placement.md)) continues to
+choose the node for a new environment when no destination is forced, but never
+changes the node of an existing environment. Relocation due to lack of capacity
+and automatic failover to another node after an outage are removed. A conversation
+whose node is full, in maintenance, or offline waits for that node. A conversation
+whose agent no longer has access to its environment's node remains stopped until
+that access returns or a confirmed node move takes place.
 
-Révoquer une node fait expirer les environnements qu’elle contient ; l’environnement
-d’une conversation dont la node est simplement perdue expire lors de la révocation
-de cette node. Sur le web, Android, le MCP public et `cairn_installation`, la
-révocation avertit de la perte des fichiers de travail et exige la même confirmation
-distincte ; `revoke_node` refuse une demande qui n’en contient pas. Le prochain tour
-de ces conversations démarre un environnement vide par le placement automatique,
-sauf pour une conversation fixée à cette node lorsque la révocation n’a pas libéré
-les placements (`releasePlacements`) : elle attend que ce choix soit retiré ou
-remplacé.
+Revoking a node expires the environments it contains; the environment of a
+conversation whose node is simply lost expires when that node is revoked. On web,
+Android, public MCP, and `cairn_installation`, revocation warns about the loss of
+working files and requires the same separate confirmation; `revoke_node` refuses a
+request that lacks it. The next turn of those conversations starts an empty
+environment via automatic placement, except for a conversation pinned to that node
+when revocation did not release placements (`releasePlacements`): it waits for
+that choice to be removed or replaced.
 
-## Conversations existantes
+## Existing conversations
 
-Au déploiement, une migration idempotente fait expirer, avec la cause « migration du
-stockage », tout environnement dont le disque dépend d’une publication S3 ou qui se
-trouve sur une node déjà révoquée. Aucun bloc n’est rapatrié. Le travail en cours de
-ces conversations est interrompu ; leur prochain message, ou la reprise d’une
-mission active, démarre un environnement vide. Un environnement qui n’a jamais été
-publié et dont la node n’est pas révoquée est déjà entièrement local et reste
-utilisable. La migration annule aussi les changements de node, relocalisations,
-reprises et migrations de backend en attente, sans les rejouer ni en conserver la
-destination.
+At deployment, an idempotent migration expires, with the cause "storage migration",
+every environment whose disk depends on an S3 publication or that sits on an
+already-revoked node. No blocks are pulled back. The in-progress work of those
+conversations is interrupted; their next message, or the resumption of an active
+mission, starts an empty environment. An environment that was never published and
+whose node is not revoked is already entirely local and remains usable. The
+migration also cancels pending node moves, relocations, failovers, and backend
+migrations, without replaying them or keeping their destination.
 
-Cairn n’efface plus aucun objet distant, y compris les suppressions encore en
-attente : après la mise à jour, supprimer une conversation ne retire plus ses
-anciens blocs du bucket. Les installations mises à jour automatiquement perdent ces
-fichiers de travail à la mise à jour, sans autre préavis que la note de version, qui
-demande de pousser les commits et de sauvegarder les fichiers à conserver. Le retour
-à une version antérieure exige une sauvegarde de la base de données faite par
-l’exploitant avant la mise à jour, que le superviseur ne fait pas, et le bucket
-correspondant ; les fichiers ne reviennent que dans l’état de leur dernière
-génération publiée. La mise à jour n’efface ni `storage-s3.json`, ni les valeurs
-`STORAGE_S3_*` de l’environnement, ni la configuration et les données de Garage. Les
-nouvelles installations n’embarquent plus Garage ; le superviseur déjà installé ne
-retire pas ce service, que l’exploitant arrête et retire, avec le bucket et ses
-identifiants, quand aucun retour arrière n’est envisagé. Tant que ces valeurs
-peuvent subsister, les processus des agents et des moteurs continuent d’exclure les
-variables `AWS_*`, `STORAGE_S3_*` et `ARCHIVE_*`.
+Cairn no longer deletes any remote object, including still-pending deletions:
+after the upgrade, deleting a conversation no longer removes its old blocks from
+the bucket. Automatically updated installations lose these working files on
+upgrade, with no advance notice other than the release note, which asks users to
+push commits and back up files to keep. Rolling back to an earlier version
+requires a database backup made by the operator before the upgrade, which the
+supervisor does not make, and the matching bucket; files only return in the state
+of their last published generation. The upgrade deletes neither `storage-s3.json`,
+nor `STORAGE_S3_*` environment values, nor Garage's configuration and data. New
+installations no longer ship Garage; the already-installed supervisor does not
+remove this service, which the operator stops and removes, along with the bucket
+and its credentials, once no rollback is planned. As long as these values may
+remain, agent and engine processes continue to exclude `AWS_*`, `STORAGE_S3_*`,
+and `ARCHIVE_*`.
 
-## Conséquences
+## Consequences
 
-Le manager n’a plus besoin de S3 ni de ses identifiants. Les réglages S3 du web,
-d’Android, du MCP public et de `cairn_installation` disparaissent, ainsi que les
-variables `STORAGE_S3_*`, l’objectif de synchronisation et le budget de cache de
-publication de l’installation et, pour les nodes, l’intervalle de synchronisation,
-le délai de retard de synchronisation et le budget de cache propre. L’attente de
-capacité préalable à un changement de node (`waitSeconds`, son maximum et son
-annulation) disparaît également. Restent la réserve disque et le cache mémoire de
-chaque node, les délais de déconnexion et d’arrêt de l’installation, et la limite de
-stockage par tâche. Sont retirés la lecture à la demande depuis S3, le codec et le
-chiffrement des blocs distants, les manifestes publiés, le pipeline de publication,
-les transferts directs, les blocs partagés et leur collecte, l’éviction du cache
-propre, la restauration sur une autre node, ainsi que leurs tests et leur
-documentation.
+The manager no longer needs S3 or its credentials. S3 settings on web, Android,
+public MCP, and `cairn_installation` disappear, along with the `STORAGE_S3_*`
+variables, the installation's sync target and publication cache budget, and, for
+nodes, the sync interval, sync lag delay, and own-cache budget. The capacity wait
+prior to a node move (`waitSeconds`, its maximum, and its cancellation) also
+disappears. What remains are each node's disk reserve and memory cache, the
+installation's disconnect and stop timeouts, and the per-task storage limit.
+On-demand reads from S3, remote block codec and encryption, published manifests,
+the publication pipeline, direct transfers, shared blocks and their garbage
+collection, own-cache eviction, restoration on another node, and their tests and
+documentation are removed.
 
-La durabilité d’un environnement se limite désormais au disque de sa node.
-Une sauvegarde de la machine reste à la charge de son exploitant. Sur une node
-native avec négociation de croissance, l’admission compte la capacité physique
-et les promesses restantes des exécutions en cours. Elle ne retranche pas de
-réserve fixe du volume de travail.
+An environment's durability is now limited to its node's disk. Backing up the
+machine remains the operator's responsibility. On a native node with growth
+negotiation, admission counts physical capacity and the remaining promises of
+active executions. It does not subtract a fixed reserve from the working volume.
 
-Quand le volume d’une node prioritaire manque de place, le manager peut faire
-expirer un environnement inactif avant le délai normal. Il choisit le plus
-ancien sur cette node si les environnements éligibles peuvent couvrir le
-manque. Il attend la suppression physique et une nouvelle mesure avant
-d’expirer le suivant ou d’admettre la tâche qui dépend de cet espace. Si la
-node prioritaire ne peut pas libérer assez de place, le manager utilise une
-autre node déjà prête. Il envisage une expiration sur les autres nodes dans
-l’ordre de priorité seulement si aucune ne peut démarrer la tâche. Une conversation en cours, avec
-une reprise, une question ou un message en attente reste protégée. L’expiration
-garde l’historique et les artefacts et efface les fichiers de travail. Une
-politique d’expiration désactivée désactive aussi cette expiration sous pression.
+When a priority node's volume runs short of space, the manager may expire an idle
+environment earlier than the normal delay. It picks the oldest one on that node
+if eligible environments can cover the shortfall. It waits for physical deletion
+and a fresh measurement before expiring the next one or admitting the task that
+depends on that space. If the priority node cannot free enough space, the manager
+uses another ready node. It considers expiration on other nodes in priority order
+only if none can start the task. An active conversation, or one with a resumption,
+question, or pending message, stays protected. Expiration preserves history and
+artifacts and wipes working files. A disabled expiration policy also disables this
+expiration under pressure.
 
-Le plafond de stockage par tâche facture le socle actif, les journaux conservés
-et le `/tmp` géré. Seule la copie interne transitoire de consolidation en est
-exclue. Son volume logique est borné par les blocs remplacés, donc par le disque
-existant ; elle n’augmente jamais la capacité de travail accordée à l’agent. Elle
-reste intégralement comptée dans le budget de la node et chaque nouvelle admission
-de bloc respecte sa réserve courante complète. Si l’espace node manque, la
-consolidation attend. Une tentative échouée ne peut pas accumuler de nouvelles
-copies à chaque reprise.
+The per-task storage cap bills the active base, retained journals, and managed
+`/tmp`. Only the transient internal consolidation copy is excluded. Its logical
+volume is bounded by the replaced blocks, hence by the existing disk; it never
+increases the working capacity granted to the agent. It remains fully counted in
+the node budget and each new block admission honors its full current reserve. If
+node space runs short, consolidation waits. A failed attempt cannot accumulate new
+copies on each retry.
 
-Le nouveau socle est facturé à la tâche dès le swap. Le crédit transitoire porte
-alors uniquement sur les anciens fichiers encore présents à libérer, dans la
-limite de la copie remplacée ; il ne masque ni le nouveau socle, ni de nouvelles
-écritures, ni `/tmp`. Ce même contrat s’applique aux environnements VM et natifs.
+The new base is billed to the task as soon as the swap occurs. The transient
+credit then applies only to the old files still waiting to be freed, up to the
+limit of the replaced copy; it hides neither the new base, nor new writes, nor
+`/tmp`. This same contract applies to VM and native environments.
 
-Les guides d’exploitation, le code et les interfaces sont mis à jour par les
-changements qui appliquent cette décision.
+Operating guides, code, and interfaces are updated by the changes that apply this
+decision.

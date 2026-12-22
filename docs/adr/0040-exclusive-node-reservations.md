@@ -1,4 +1,4 @@
-> Statut : Les snapshots mémoire anonymes sont abandonnés ; la suspension, la pagination de VM vivantes et les réservations exclusives restent applicables.
+> Status: Anonymous memory snapshots are abandoned; suspension, paging of live VMs, and exclusive reservations remain applicable.
 
 # 0040 — Durable exclusive node reservations
 

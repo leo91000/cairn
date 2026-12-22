@@ -1,4 +1,4 @@
-> Statut : Remplacée par [ADR-0083](0083-local-conversation-disks-without-s3.md) : il n’existe plus de publication finale vers S3.
+> Status: Superseded by [ADR-0083](0083-local-conversation-disks-without-s3.md): final publication to S3 no longer exists.
 
 # Final publication without blocking the next turn
 

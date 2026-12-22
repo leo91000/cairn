@@ -1,186 +1,185 @@
-> Statut : Le transport ublk, rendu obligatoire par l’[ADR-0055](0055-ublk-only-vm-storage.md), est remplacé par les images VM directes de l’[ADR-0088](0088-native-directories-and-direct-vm-images.md) et a été retiré par [#913](https://github.com/leo91000/cairn/pull/913) (`64c824567`). Le choix VMGenID (noyau invité construit avec `CONFIG_VMGENID=y`) reste applicable.
+> Status: The ublk transport, made mandatory by [ADR-0055](0055-ublk-only-vm-storage.md), is superseded by the direct VM images of [ADR-0088](0088-native-directories-and-direct-vm-images.md) and was removed by [#913](https://github.com/leo91000/cairn/pull/913) (`64c824567`). The VMGenID choice (guest kernel built with `CONFIG_VMGENID=y`) remains applicable.
 
-# Transport ublk optionnel et VMGenID
+# Optional ublk transport and VMGenID
 
-Date : 2026-10-02. Statut : livré et vérifié dans v0.52.4 (`fa4052b`).
-Après correction du writeback, la comparaison finale en production confirme
-−32,5 % sur le fsync médian (9,29 → 6,27 ms). Les mesures ci-dessous décrivent
-les étapes de qualification précédentes ; les résultats finaux et leurs assets
-sont dans les [notes de release](https://github.com/leo91000/leo-agent-manager/releases/tag/v0.52.4).
-Les pauses de sauvegarde sont traitées dans l'[ADR 0023](0023-periodic-journal-capture-without-guest-freeze.md).
-Les snapshots restent distincts.
+Date: 2026-10-02. Status: shipped and verified in v0.52.4 (`fa4052b`). After
+the writeback fix, the final production comparison confirms −32.5% on median
+fsync (9.29 → 6.27 ms). The measurements below describe earlier qualification
+steps; final results and their assets are in the
+[release notes](https://github.com/leo91000/leo-agent-manager/releases/tag/v0.52.4).
+Backup pauses are addressed in
+[ADR 0023](0023-periodic-journal-capture-without-guest-freeze.md). Snapshots
+remain separate.
 
-## Question et mesures
+## Question and measurements
 
-Remplacer vhost-user par ublk et virtio-blk Async réduit-il le coût disque
-sans perdre le regroupement durable ? Le prototype utilise le journal LazyDisk de
-`cf7cb87`, Firecracker 1.17 et Codex 0.160.0. Aucun correctif de snapshot
-vhost-user n'est ajouté. `ublk_drv` est chargé sur les deux nœuds ; leurs noyaux
-sont Linux 7.2.6 et 6.8.0, avec io_uring autorisé.
+Does replacing vhost-user with ublk and Async virtio-blk reduce disk cost
+without losing durable grouping? The prototype uses the LazyDisk journal from
+`cf7cb87`, Firecracker 1.17, and Codex 0.160.0. No vhost-user snapshot patch is
+added. `ublk_drv` is loaded on both nodes; their kernels are Linux 7.2.6 and
+6.8.0, with io_uring allowed.
 
-Comparaison locale direct/vhost/ublk/ublk/vhost/direct : deux VM neuves par
-transport, trois répétitions par VM, même dépôt Leo de 846 fichiers suivis et
-650 paquets du lock npm. Chaque colonne donne la médiane des six médianes de
-répétition. Installation hors ligne avec dépendances de développement, sans
-scripts de cycle de vie ; démarrage, import et préparation exclus.
+Local comparison direct/vhost/ublk/ublk/vhost/direct: two fresh VMs per
+transport, three repetitions per VM, same Leo repository of 846 tracked files
+and 650 npm lock packages. Each column gives the median of the six repetition
+medians. Offline installation with dev dependencies, without lifecycle scripts;
+boot, import, and preparation excluded.
 
-| Opération, ms | Disque direct | vhost-user | ublk + Async |
+| Operation, ms | Direct disk | vhost-user | ublk + Async |
 | --- | ---: | ---: | ---: |
-| fsync | 7,35 | 10,64 | 7,40 |
-| fdatasync | 3,55 | 3,60 | 3,62 |
-| Petit fichier durable | 14,47 | 18,07 | 15,23 |
-| git status après installation | 2,01 | 2,04 | 1,98 |
-| npm ci | 2 740 | 2 765 | 2 822 |
+| fsync | 7.35 | 10.64 | 7.40 |
+| fdatasync | 3.55 | 3.60 | 3.62 |
+| Small durable file | 14.47 | 18.07 | 15.23 |
+| git status after install | 2.01 | 2.04 | 1.98 |
+| npm ci | 2,740 | 2,765 | 2,822 |
 
-Les groupes durables restent présents : maximum de 63 frames avec ublk et
-85 avec vhost, aucune erreur de lecture/écriture. Les profondeurs de file
-diffèrent : 64 pour ce prototype ublk, 128 pour vhost. Le gain local de fsync
-est de 30,5 %, celui des petits fichiers de 15,7 % ; npm ne s'améliore pas.
+Durable groups remain present: maximum of 63 frames with ublk and 85 with
+vhost, no read/write error. Queue depths differ: 64 for this ublk prototype,
+128 for vhost. The local fsync gain is 30.5%, small files 15.7%; npm does not
+improve.
 
-## Transport géré et qualification du runner
+## Managed transport and runner qualification
 
-Le runner peut maintenant sélectionner `LEO_BLOCK_TRANSPORT=ublk` ; vhost-user
-reste le choix par défaut. Le moteur Async utilise le même `Volume`, journal,
-regroupement des écritures durables et frontière de publication. La construction
-Docker et la CI compilent cette option et ses tests ; l'activation sur les nœuds
-et celle des snapshots restent séparées.
+The runner can now select `LEO_BLOCK_TRANSPORT=ublk`; vhost-user remains the
+default. The Async engine uses the same `Volume`, journal, durable write
+grouping, and publication boundary. Docker build and CI compile this option and
+its tests; enabling it on nodes and enabling snapshots remain separate.
 
-Le noyau choisit les numéros de périphériques. Une intention fsyncée précède ADD,
-puis un reçu associe le numéro à un nonce immuable du noyau, au boot, à la VM et
-à l'identité du processus backend. Cela couvre un crash avant l'enregistrement
-du numéro. Un ancien numéro réutilisé ne permet pas de retirer le nouvel
-occupant. Le nettoyage attend la mort du backend et de la VM ; STOP précède
-DEL, avec confirmation. Une fermeture normale utilise les processus déjà
-attendus, sans inspection des jails voisins. Le réveil eventfd est acquitté
-après le dernier slot d'I/O, avant de quitter le runtime de libublk.
+The kernel chooses device numbers. An fsynced intent precedes ADD, then a
+receipt binds the number to an immutable kernel nonce, the boot, the VM, and
+the backend process identity. This covers a crash before recording the number.
+A reused old number does not allow removing the new occupant. Cleanup waits for
+both the backend and the VM to exit; STOP precedes DEL, with confirmation.
+Normal shutdown uses the already-awaited processes, without inspecting
+neighboring jails. The eventfd wakeup is acknowledged after the last I/O slot,
+before exiting the libublk runtime.
 
-La qualification locale utilise le binaire Debian candidat dans l'image guest
-de v0.52.3, avec les capacités limitées du runner et les permissions des
-périphériques ublk ajoutées. Les tours, reprises, captures pendant les nouvelles
-écritures, crash/recovery, redimensionnement, renouvellement de l'entrypoint,
-sandboxes et annulation/remplissage du pool passent. La charge de 304 secondes
-effectue 27 431 écritures durables et 46 publications : p99 final 25,7 ms,
-maximum 239 ms, aucun redémarrage ni erreur de lecture/écriture. Les groupes
-durables restent présents (maximum de 7 frames sur cette charge séquentielle).
-La pause de capture médiane vaut 59 ms, au maximum 96 ms.
+Local qualification uses the candidate Debian binary inside the v0.52.3 guest
+image, with the runner's limited capabilities and added ublk device
+permissions. Turns, resumes, captures during new writes, crash/recovery,
+resizing, entrypoint renewal, sandboxes, and pool cancellation/refill pass. The
+304-second load runs 27,431 durable writes and 46 publications: final p99
+25.7 ms, maximum 239 ms, no restart or read/write error. Durable groups remain
+present (maximum of 7 frames on this sequential load). Median capture pause is
+59 ms, maximum 96 ms.
 
-Après l'arrêt gracieux du contrôleur, aucun reçu ni périphérique du banc ne
-reste. Les logs ne contiennent plus de refus de fermeture ni de slab libublk
-abandonné. Ces deux défauts ont été observés sur une première exécution,
-corrigés, puis le scénario complet a été répété. Le test des propriétaires
-vérifie aussi le refus de nettoyage avec une VM encore vivante, la récupération
-d'une intention sans numéro et l'intégrité du journal après SIGKILL.
+After graceful controller shutdown, no receipt or benchmark device remains.
+Logs no longer contain shutdown refusals or abandoned libublk slabs. Both
+defects were observed on an initial run, fixed, and then the full scenario was
+repeated. The ownership test also verifies refusing cleanup while a VM is still
+alive, recovering an intent without a number, and journal integrity after
+SIGKILL.
 
-L'origine de cette qualification est HTTP local, pas S3/WAN ; ce n'est pas une
-mesure du premier appel modèle en production, ni une activation des snapshots.
+The origin in this qualification is local HTTP, not S3/WAN; it is not a
+measurement of the first model call in production, nor an enablement of
+snapshots.
 
 ## VMGenID
 
-Le noyau livré désactive `VIRT_DRIVERS` et n'inclut pas VMGenID : un test privé
-échoue sur l'absence du pilote attaché. Le candidat active les deux options en
-built-in ; la construction vérifie `CONFIG_VMGENID=y` après `olddefconfig`.
-Avec ce noyau 6.12.109, quatre restaurations partagent le même inode mémoire,
-gardent Codex prêt et reçoivent chacune exactement une notification de fork
-qui provoque le reseed du noyau, confirmé par dmesg. Les quatre échantillons
-`getrandom` sont distincts. Entre la demande de chargement et l'observation du
-reseed par vsock, les temps valent 18,94 / 19,26 / 20,21 / 12,06 ms ; ils ne
-mesurent ni le seul interrupt ni le démarrage complet en production.
-Le prébuild de ce banc prend 8,62 s et les VM sont supprimées à la fin.
+The shipped kernel disables `VIRT_DRIVERS` and does not include VMGenID: a
+private test fails due to the missing attached driver. The candidate enables
+both options built-in; the build verifies `CONFIG_VMGENID=y` after
+`olddefconfig`. With this 6.12.109 kernel, four restores share the same memory
+inode, keep Codex ready, and each receives exactly one fork notification that
+triggers kernel reseeding, confirmed by dmesg. The four `getrandom` samples are
+distinct. Between the load request and observing the reseed over vsock, times
+are 18.94 / 19.26 / 20.21 / 12.06 ms; they measure neither the interrupt alone
+nor full production startup. Prebuilding this testbed takes 8.62 s and the VMs
+are deleted at the end.
 
-Ce résultat ne qualifie pas les caches RNG de l'espace utilisateur ni une
-barrière d'admission du premier tour. L'intégration doit encore renouveler
-l'identité réseau et qualifier l'entropie avant le travail de la conversation ;
-les threads distincts du banc ne prouvent pas à eux seuls ce point. Voir les
-[recommandations de Firecracker 1.17](https://github.com/firecracker-microvm/firecracker/blob/v1.17.0/docs/snapshotting/random-for-clones.md).
+This result does not qualify userspace RNG caches or a first-turn admission
+barrier. Integration must still renew network identity and qualify entropy
+before conversation work; the distinct threads in the testbed do not prove this
+point on their own. See the
+[Firecracker 1.17 recommendations](https://github.com/firecracker-microvm/firecracker/blob/v1.17.0/docs/snapshotting/random-for-clones.md).
 
-Les résultats et scripts détaillés restent hors Git pour les assets de release.
+Detailed results and scripts stay outside Git for release assets.
 
-## Qualification en production
+## Production qualification
 
-La PR #34 est mergée en `894ed3f`. Les mesures utilisent exactement son image
-immutable `sha256:38dd9dcf11bb22e53f7db944d05ab43d38991fafc279257d5f6f97428aa8aa93`,
-sur le même VPS, dépôt et script attachés. L'ordre vhost/ublk/ublk/vhost donne
-six répétitions par transport, avec les sauvegardes S3 périodiques activées.
-Chaque valeur est la médiane des six médianes de répétition ; démarrage, import
-et préparation sont exclus. Le transport est le seul paramètre modifié.
+PR #34 is merged as `894ed3f`. Measurements use its exact immutable image
+`sha256:38dd9dcf11bb22e53f7db944d05ab43d38991fafc279257d5f6f97428aa8aa93`, on
+the same VPS, repository, and attached script. The vhost/ublk/ublk/vhost order
+yields six repetitions per transport, with periodic S3 backups enabled. Each
+value is the median of the six repetition medians; boot, import, and
+preparation are excluded. Transport is the only modified parameter.
 
-| Opération, ms | vhost-user | ublk + Async | Variation |
+| Operation, ms | vhost-user | ublk + Async | Change |
 | --- | ---: | ---: | ---: |
-| fsync | 10,31 | 7,47 | −27,6 % |
-| fdatasync | 2,84 | 2,92 | +2,9 % |
-| Petit fichier durable | 19,66 | 17,35 | −11,7 % |
-| git status après installation | 12,19 | 13,57 | +11,3 % |
-| npm ci hors ligne | 17 876 | 17 464 | −2,3 % |
+| fsync | 10.31 | 7.47 | −27.6% |
+| fdatasync | 2.84 | 2.92 | +2.9% |
+| Small durable file | 19.66 | 17.35 | −11.7% |
+| git status after install | 12.19 | 13.57 | +11.3% |
+| npm ci offline | 17,876 | 17,464 | −2.3% |
 
-Le gain de fsync est confirmé ; aucun gain npm ni de démarrage n'est établi.
-Les quatre tours réussissent avec leur sauvegarde finale acquittée. Un cinquième
-tour ublk, exclu de la comparaison, fournit les compteurs avant déchargement du
-disque : 24 308 écritures, 3 644 lectures, aucune erreur, maximum de 63 frames par
-groupe durable et zéro octet lu depuis S3. Sa sauvegarde finale est acquittée.
-La préparation de capture dure encore 1,36 à 4,51 s sous charge, tandis que
-seal/resume dure 4 à 7 ms ; un fsync atteint 4,54 s. Cette limite de latence
-reste visible et n'est pas présentée comme résolue par le changement de transport.
+The fsync gain is confirmed; no npm or startup gain is established. All four
+turns succeed with their final backup acknowledged. A fifth ublk turn, excluded
+from the comparison, provides counters before unloading the disk: 24,308
+writes, 3,644 reads, no errors, maximum of 63 frames per durable group, and
+zero bytes read from S3. Its final backup is acknowledged. Capture preparation
+still takes 1.36 to 4.51 s under load, while seal/resume takes 4 to 7 ms; one
+fsync reaches 4.54 s. This latency limit remains visible and is not presented
+as solved by changing transports.
 
-Le scénario complet de runner passe avec cette même image et ublk : reprise,
-redimensionnement, annulation, capture pendant les écritures, crash/recovery et
-pause de sécurité lors d'une indisponibilité de stockage. Après son arrêt
-gracieux, aucun reçu ni périphérique du banc ne reste. Sur le noyau du VPS, le
-banc isolé vérifie aussi la réutilisation des numéros, le refus de retirer un
-propriétaire vivant, la récupération des intentions après SIGKILL et l'intégrité
-du journal. Ces tests ne qualifient pas un démarrage par snapshot en production.
+The full runner scenario passes with this same image and ublk: resume, resize,
+cancellation, capture during writes, crash/recovery, and safety pause during a
+storage outage. After graceful shutdown, no receipt or benchmark device
+remains. On the VPS kernel, the isolated testbed also verifies number reuse,
+refusing to remove a live owner, recovering intents after SIGKILL, and journal
+integrity. These tests do not qualify snapshot startup in production.
 
-## Périmètre de livraison
+## Delivery scope
 
-### Progression du writeback hôte
+### Host writeback progress
 
-La qualification Android a révélé un worker bloqué dans `balance_dirty_pages`.
-Le ménage disque effectué sur l'hôte entre 14 h 45 et 15 h 05 UTC augmente
-la contention de cette première exécution ; il ne suffit pas à expliquer
-le défaut. Après ce ménage, un banc sans VM, sans remplissage mémoire ni charge
-externe ajoutée reproduit le blocage avec 512 Mio d'écritures tamponnées sur
-un périphérique ublk réel, dans un conteneur limité à 1 280 Mio. Le témoin
-expire après 20 s, sans OOM. Ajouter uniquement `CAP_SYS_RESOURCE` ne le corrige
-pas : libublk marque sa file, mais le worker qui écrit le journal reste ordinaire.
+Android qualification revealed a worker blocked in `balance_dirty_pages`. Disk
+cleanup run on the host between 14:45 and 15:05 UTC increased contention on
+that first run; it is not enough to explain the defect. After that cleanup, a
+testbed with no VM, no memory filling, and no added external load reproduces
+the hang with 512 MiB of buffered writes on a real ublk device, inside a
+container limited to 1,280 MiB. The control times out after 20 s, without OOM.
+Adding only `CAP_SYS_RESOURCE` does not fix it: libublk marks its queue, but
+the worker writing the journal remains ordinary.
 
-Le backend sert le writeback d'un périphérique tout en écrivant via le page
-cache d'un autre : le throttling peut attendre les requêtes qu'il doit lui-même
-terminer. Le runner ublk active et vérifie `PR_SET_IO_FLUSHER` avant de créer
-son runtime ; ses threads de journal, capture et maintenance héritent de cette
-protection. Le worker du journal la vérifie aussi explicitement. Sans la
-capacité, le démarrage échoue avant la création d'un périphérique. Seuls les
-conteneurs configurés pour ublk reçoivent `CAP_SYS_RESOURCE` ; les plafonds
-mémoire du conteneur et la frontière durable restent en place.
+The backend serves writeback for one device while writing through the page
+cache of another: throttling can wait on the very requests it must complete.
+The ublk runner enables and verifies `PR_SET_IO_FLUSHER` before creating its
+runtime; its journal, capture, and maintenance threads inherit this protection.
+The journal worker also checks it explicitly. Without the capability, startup
+fails before creating a device. Only containers configured for ublk receive
+`CAP_SYS_RESOURCE`; container memory ceilings and the durable boundary remain
+in place.
 
-Le test noyau autonome retiré couvrait la progression
-d'un Gio, le regroupement durable, l'absence d'OOM, un SIGKILL, la relecture
-complète après réouverture du journal et le refus sans capacité. `PROBE` est
-construit comme sonde autonome (depuis retirée) pour la libc de
-l'image testée. Les détails et pressions hôte sont conservés hors Git dans
-`/var/tmp/leo-ublk-evidence-*`. L'ancien binaire échoue sur la progression après
-20 s ; le candidat réussit trois répétitions consécutives sans charge ajoutée
-en parallèle : écriture et fsync en 2,61 / 3,51 / 3,41 s, 2 052 frames durables,
-groupes de 16 frames au maximum, aucun OOM et un Gio vérifié après chaque crash.
-Ces temps portent sur le banc, pas sur une conversation. La qualification Android et l'image finale
-restent des étapes requises avant release ; les mesures ci-dessus ne les remplacent pas.
+The retired standalone kernel test covered 1 GiB progress, durable grouping, no
+OOM, a SIGKILL, full read-back after reopening the journal, and refusal without
+the capability. `PROBE` is built as a standalone probe (since retired) for the
+libc of the tested image. Details and host pressure are kept outside Git in
+`/var/tmp/leo-ublk-evidence-*`. The old binary fails on progress after 20 s;
+the candidate passes three consecutive repetitions with no added parallel
+load: write and fsync in 2.61 / 3.51 / 3.41 s, 2,052 durable frames, groups of
+at most 16 frames, no OOM, and 1 GiB verified after each crash. These times
+cover the testbed, not a conversation. Android qualification and the final
+image remain required steps before release; the measurements above do not
+replace them.
 
-Cette décision livre uniquement le transport optionnel et le pilote VMGenID.
-La séparation système/workspace, les vues de disque, le prébuild et le démarrage
-par snapshot sont conservés dans une branche distincte pour une prochaine PR.
-Le correctif des artefacts rejetés est livré séparément dans la PR #35.
-Le choix par défaut reste vhost-user. Une release du transport exige un gain
-mesuré en production, comparé à vhost-user sur le même dépôt et la même charge.
+This decision ships only the optional transport and VMGenID driver.
+System/workspace separation, disk views, prebuild, and snapshot startup are
+kept on a separate branch for a future PR. The fix for rejected artifacts ships
+separately in PR #35. The default remains vhost-user. Releasing the transport
+requires a measured gain in production, compared against vhost-user on the
+same repository and workload.
 
-Le superviseur accepte `blockTransport: "ublk"` dans sa configuration locale.
-Avant de remplacer un conteneur, il charge `ublk_drv`, vérifie le contrôle et
-io_uring, puis détecte les classes de périphériques dans `/proc/devices`.
-Il expose seulement le contrôle ublk et autorise les mineurs dynamiques de
-ces classes, sans mode privilégié ni accès global aux périphériques. Le major
-bloc `blkext` peut être partagé avec d’autres pilotes : cette permission reste
-réservée au backend de confiance, jamais exposée aux guests. La configuration
-par défaut ne charge pas ce module et n’ajoute aucune permission ublk.
+The supervisor accepts `blockTransport: "ublk"` in its local configuration.
+Before replacing a container, it loads `ublk_drv`, checks control and
+io_uring, then detects device classes in `/proc/devices`. It exposes only ublk
+control and allows dynamic minors of these classes, without privileged mode or
+global device access. The `blkext` block major may be shared with other
+drivers: this permission stays reserved for the trusted backend, never exposed
+to guests. The default configuration does not load this module and adds no ublk
+permission.
 
-Pour le runner local géré par Coolify, le choix explicite
-`LEO_BLOCK_TRANSPORT=ublk`, le montage `/dev/ublk-control` et les deux classes
-détectées doivent figurer dans la configuration du service. Le déploiement
-conserve ces paramètres et refuse une configuration ublk incomplète avant de
-modifier ou redémarrer le service. Les valeurs sont propres à chaque hôte.
+For the local runner managed by Coolify, the explicit choice
+`LEO_BLOCK_TRANSPORT=ublk`, the `/dev/ublk-control` mount, and both detected
+classes must appear in the service configuration. Deployment preserves these
+parameters and refuses an incomplete ublk configuration before modifying or
+restarting the service. Values are specific to each host.
