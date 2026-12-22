@@ -213,7 +213,8 @@ a tool call in progress on the same connection, unless OAuth credentials need re
 
 A launch requests these listings while its environment is being prepared: tools
 for every engine, prompts and resources for Claude Code, which reads them from
-every server before it opens a session. The engine joins a request in progress.
+every server before it opens a session. An engine that asks while a request is in
+progress shares its outcome, including a failure or a listing that is not kept.
 
 ## Credentials and backups
 

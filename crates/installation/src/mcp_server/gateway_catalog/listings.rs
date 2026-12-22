@@ -4,7 +4,7 @@
 //! A listing confers no grant: every read repeats the caller's authorization.
 use super::{
     Access, Arc, Authorization, CataloguePublication, Client, Duration, Error, HashMap, Identity,
-    Instant, Mutex, Ordering, Result, Service, Value, encoded_size, json,
+    Instant, Mutex, Ordering, Result, Service, Value, encoded_size, flight::Flights, json,
 };
 use futures_util::StreamExt;
 
@@ -33,22 +33,25 @@ struct State {
 }
 
 #[derive(Default)]
-pub(super) struct Listings(Mutex<State>);
+pub(super) struct Listings {
+    state: Mutex<State>,
+    requests: Flights<Arc<Value>>,
+}
 
 impl Listings {
     pub(super) fn invalidate(&self, id: &str) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         *state.changes.entry(id.to_owned()).or_default() += 1;
         state.entries.retain(|(connection, _), _| connection != id);
     }
 
-    fn changes(&self, id: &str) -> u64 {
-        let state = self.0.lock().unwrap();
+    pub(super) fn changes(&self, id: &str) -> u64 {
+        let state = self.state.lock().unwrap();
         state.changes.get(id).copied().unwrap_or_default()
     }
 
     fn get(&self, key: &Key, identity: Identity, max_age: Duration) -> Option<Arc<Value>> {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         let entry = state.entries.get(key)?;
         let current = entry.identity == identity
             && entry.listed_at.elapsed() < max_age
@@ -65,7 +68,7 @@ impl Listings {
         changes: u64,
         listing: Arc<Value>,
     ) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let changed = state
             .changes
             .get(&publication.id)
@@ -157,18 +160,27 @@ async fn read(
     max_age: Duration,
 ) -> Result<Arc<Value>> {
     let access = Access::for_grant(s, id, bearer).await?;
-    if let Some(listing) = cached(s, &access, method, max_age).await? {
+    if let (_, Some(listing)) = cached(s, &access, method, max_age).await? {
         return Ok(listing);
     }
 
-    // Concurrent launches share one request. This is not the connection's own
-    // lock, which an unrelated tool call can hold for minutes.
-    let _guard = s.mcps.lock(&format!("{id}:{method}")).await;
+    // This is not the connection's own lock, which an unrelated tool call can
+    // hold for minutes.
+    let listings = &s.mcps.gateway_catalogs.listings;
+    let request = listings.requests.join(id, method);
+    let mut turn = request.turn().await;
     let access = Access::for_grant(s, id, bearer).await?;
-    if let Some(listing) = cached(s, &access, method, max_age).await? {
+    let (identity, listing) = cached(s, &access, method, max_age).await?;
+    if let Some(listing) = listing {
         return Ok(listing);
     }
-    fetch(s, &access, method).await
+    let changes = listings.changes(id);
+    if let Some(outcome) = turn.landed(identity, changes) {
+        return outcome;
+    }
+    let outcome = fetch(s, access, bearer, method, identity.credentials).await?;
+    turn.land(identity, changes, &outcome);
+    outcome
 }
 
 async fn cached(
@@ -176,7 +188,7 @@ async fn cached(
     access: &Access,
     method: &'static str,
     max_age: Duration,
-) -> Result<Option<Arc<Value>>> {
+) -> Result<(Identity, Option<Arc<Value>>)> {
     access.authorize.recheck().await?;
     let key = (access.server.id.clone(), method);
     let revision = access.server.revision;
@@ -191,49 +203,58 @@ async fn cached(
                     .mcp_credentials(&key.0)?
                     .map(|bytes| blake3::hash(&bytes)),
             };
-            Ok(mcps.gateway_catalogs.listings.get(&key, identity, max_age))
+            let listing = mcps.gateway_catalogs.listings.get(&key, identity, max_age);
+            Ok((identity, listing))
         })
         .await
 }
 
-async fn fetch(s: &Arc<Service>, access: &Access, method: &'static str) -> Result<Arc<Value>> {
-    let server = &access.server;
-    let (_, credentials) = s.mcps.server_credentials(s, &server.id).await?;
-    let connected = Client::connect_current(s, server, access.authorize.clone()).await;
+/// The inner result is the server's answer; the outer one, this caller's authorization.
+async fn fetch(
+    s: &Arc<Service>,
+    mut access: Access,
+    bearer: &str,
+    method: &'static str,
+    credentials: Option<blake3::Hash>,
+) -> Result<Result<Arc<Value>>> {
+    let connected = Client::connect_current(s, &access.server, access.authorize.clone()).await;
     // Only renewing OAuth credentials needs the connection's lock.
     let (renewal, connected) = match connected {
         Ok(Some(client)) => (None, Ok(client)),
         Ok(None) => {
-            let guard = s.mcps.lock(&server.id).await;
-            let client = Client::connect_server_live(s, server, access.authority.clone()).await;
+            let guard = s.mcps.lock(&access.server.id).await;
+            // The previous holder may have signed in or tested the connection.
+            access = Access::for_grant(s, &access.server.id, bearer).await?;
+            let authority = access.authority.clone();
+            let client = Client::connect_server_live(s, &access.server, authority).await;
             (Some(guard), client)
         }
         Err(error) => (None, Err(error)),
     };
     let reached = connected.is_ok();
     let result = match connected {
-        Ok(client) => request(s, access, method, client).await,
+        Ok(client) => request(s, &access, method, client).await,
         Err(error) => Err(error),
     };
     access.authorize.recheck().await?;
 
     let error = match result {
-        Ok(listing) => return Ok(listing),
+        Ok(listing) => return Ok(Ok(listing)),
         Err(error) => error,
     };
     if crate::mcp_server::connection_failed(reached, &error) {
-        let authorize = access.authorize.clone();
+        let (server, authorize) = (access.server, access.authorize);
         if renewal.is_some() {
             s.mcps
-                .record_discovery_live(s, server.clone(), Err(error.clone()), authorize)
+                .record_discovery_live(s, server, Err(error.clone()), authorize)
                 .await?;
         } else {
             s.mcps
-                .record_unlocked_failure(s, server.clone(), credentials, &error, authorize)
+                .record_unlocked_failure(s, server, credentials, &error, authorize)
                 .await?;
         }
     }
-    Err(error)
+    Ok(Err(error))
 }
 
 async fn request(

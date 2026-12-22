@@ -27,6 +27,7 @@ struct Upstream {
     /// The bearer an OAuth server accepts; empty for a server without sign-in.
     accepted: std::sync::Mutex<String>,
     renewals: AtomicUsize,
+    refuses_renewal: AtomicBool,
     hold_call: AtomicBool,
     hold_prompts: AtomicBool,
     entered: Notify,
@@ -67,11 +68,11 @@ impl Upstream {
             }
             "prompts/list" => {
                 let read = self.prompts.fetch_add(1, Ordering::SeqCst) + 1;
-                if self.denied.load(Ordering::SeqCst) {
-                    return StatusCode::FORBIDDEN.into_response();
-                }
                 if self.hold_prompts.load(Ordering::SeqCst) {
                     self.hold().await;
+                }
+                if self.denied.load(Ordering::SeqCst) {
+                    return StatusCode::FORBIDDEN.into_response();
                 }
                 let mut listing = json!({ "prompts": [{ "name": format!("read-{read}") }] });
                 if self.paginated.load(Ordering::SeqCst) {
@@ -89,6 +90,9 @@ impl Upstream {
     }
 
     fn renew(&self) -> Response {
+        if self.refuses_renewal.load(Ordering::SeqCst) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
         let token = format!("token-{}", self.renewals.fetch_add(1, Ordering::SeqCst) + 1);
         self.accepted.lock().unwrap().clone_from(&token);
         Json(json!({ "access_token": token, "token_type": "Bearer", "expires_in": 3600 }))
@@ -227,8 +231,16 @@ impl Fixture {
             .unwrap();
     }
 
+    /// Whether a caller holds or awaits the shared prompt request. A prepared
+    /// request that is already held counts as one, so two mean an engine waits.
+    fn waits_for_prompts(&self) -> bool {
+        let listings = &self.s.mcps.gateway_catalogs.listings;
+        let prepared = usize::from(self.upstream.hold_prompts.load(Ordering::SeqCst));
+        listings.requests.callers(&self.id, "prompts/list") > prepared
+    }
+
     fn stored(&self, change: impl FnOnce(&mut Entry)) {
-        let mut state = self.s.mcps.gateway_catalogs.listings.0.lock().unwrap();
+        let mut state = self.s.mcps.gateway_catalogs.listings.state.lock().unwrap();
         change(
             state
                 .entries
@@ -479,4 +491,79 @@ async fn a_late_failure_does_not_replace_what_a_newer_check_recorded() {
         crate::mcps::record::ConnectionState::NeedsAuth
     );
     assert_eq!(failed.tools, tested.0.tools);
+}
+
+#[tokio::test]
+async fn an_engine_shares_a_prepared_request_that_cannot_be_stored() {
+    for denied in [false, true] {
+        let fixture = Fixture::new().await;
+        fixture.upstream.hold_prompts.store(true, Ordering::SeqCst);
+        fixture.upstream.denied.store(denied, Ordering::SeqCst);
+        fixture.upstream.paginated.store(!denied, Ordering::SeqCst);
+        prepare(&fixture.s, &fixture.bearer, true);
+        fixture.upstream.entered().await;
+        let request = fixture.request("prompts/list", json!({}));
+        let release = async {
+            // The engine's request must be waiting before the held one answers.
+            tokio::time::timeout(WAIT, async {
+                while !fixture.waits_for_prompts() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            fixture.upstream.release.notify_one();
+        };
+        let (listing, ()) = tokio::join!(request, release);
+        assert_eq!(listing.is_err(), denied);
+        assert_eq!(fixture.upstream.prompts(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_renewal_that_fails_keeps_the_tools_found_while_it_waited() {
+    let fixture = Fixture::signed_in(crate::config::now() - 1).await;
+    fixture
+        .upstream
+        .refuses_renewal
+        .store(true, Ordering::SeqCst);
+    let guard = fixture.s.mcps.lock(&fixture.id).await;
+    let request = fixture.request("prompts/list", json!({}));
+    let discovered = async {
+        tokio::time::timeout(WAIT, async {
+            while !fixture.waits_for_prompts() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Let the request reach the connection's lock.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let server = fixture
+            .s
+            .mcps
+            .server(&fixture.s, &fixture.id)
+            .await
+            .unwrap();
+        fixture
+            .s
+            .mcps
+            .record_discovery(&fixture.s, server, &Ok(vec![json!({ "name": "found" })]))
+            .await
+            .unwrap();
+        drop(guard);
+    };
+    let (listing, ()) = tokio::join!(request, discovered);
+    assert!(listing.is_err());
+    let server = fixture
+        .s
+        .mcps
+        .server(&fixture.s, &fixture.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.state,
+        crate::mcps::record::ConnectionState::NeedsAuth
+    );
+    assert_eq!(server.tools[0]["name"], "found");
 }

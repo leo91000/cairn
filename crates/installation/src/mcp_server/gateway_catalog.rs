@@ -20,6 +20,7 @@ use std::{
 };
 use tokio::time::{Instant, timeout_at};
 
+mod flight;
 pub(crate) mod listings;
 
 const REFRESH_AFTER: Duration = Duration::from_secs(60);
@@ -50,6 +51,7 @@ pub(crate) struct Catalogs {
     refreshing: Arc<Mutex<HashSet<String>>>,
     publications: Mutex<HashMap<(String, Identity), Weak<AtomicBool>>>,
     listings: listings::Listings,
+    discoveries: flight::Flights<Arc<Vec<Value>>>,
 }
 
 pub(crate) struct CataloguePublication {
@@ -338,6 +340,15 @@ pub(super) async fn list(s: &Arc<Service>, id: &str, bearer: &str) -> Result<Val
         return Ok(result);
     }
 
+    let catalogs = &s.mcps.gateway_catalogs;
+    let discovery = catalogs.discoveries.join(id, "tools/list");
+    let mut turn = discovery.turn().await;
+    let access = Access::for_grant(s, id, bearer).await?;
+    let identity = access.lookup(s).await?.identity;
+    if let Some(tools) = turn.landed(identity, catalogs.listings.changes(id)) {
+        return tools.map(|tools| access.listing(&tools));
+    }
+
     // Retain serialization for a cold discovery and reuse the result if another
     // authorized caller populated the catalogue while this one was queued.
     let _guard = s.mcps.lock(id).await;
@@ -351,8 +362,11 @@ pub(super) async fn list(s: &Arc<Service>, id: &str, bearer: &str) -> Result<Val
         return Ok(result);
     }
 
-    let tools = discover(s, &access).await?;
-    Ok(access.listing(&tools))
+    let changes = catalogs.listings.changes(id);
+    let tools = discover(s, &access).await;
+    access.authorize.recheck().await?;
+    turn.land(lookup.identity, changes, &tools);
+    tools.map(|tools| access.listing(&tools))
 }
 
 fn refresh_in_background(
