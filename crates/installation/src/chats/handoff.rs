@@ -239,14 +239,14 @@ fn mentioned<'a>(skills: &'a Value, inputs: &[&str]) -> Vec<&'a Value> {
 }
 
 pub fn with_invoked_skills(message: &str, skills: &Value) -> String {
-    let list = mentioned(skills, &[message])
+    let list: Vec<_> = mentioned(skills, &[message])
         .into_iter()
         .filter(|skill| !crate::skills::manual_only(skill))
         .map(|skill| format!("- {}", text(skill, "name")))
         .collect();
     annotate(
         message,
-        list,
+        &list,
         "listed under \"Selected skills\" in your instructions",
     )
 }
@@ -288,10 +288,10 @@ pub(crate) fn manual_invocation(
             text(skill, "name")
         ));
     }
-    Some(annotate(message, list, "at the path below"))
+    Some(annotate(message, &list, "at the path below"))
 }
 
-fn annotate(message: &str, list: Vec<String>, location: &str) -> String {
+fn annotate(message: &str, list: &[String], location: &str) -> String {
     if list.is_empty() {
         return message.to_owned();
     }
