@@ -1192,14 +1192,6 @@ jobs:
       - uses: ./.github/actions/setup-pnpm
         with:
           cache: true
-      - name: Prepare capacity for full writable VM image promises
-        if: inputs.validation-only == true && inputs.vm-storage-qualification == true
-        timeout-minutes: 3
-        env:
-          VM_STORAGE_QUALIFICATION: ${{ inputs.vm-storage-qualification }}
-          VALIDATION_ONLY: ${{ inputs.validation-only }}
-          VM_STORAGE_BUILDER: ${{ steps.vm-builder.outputs.name }}
-        run: node scripts/ci/prepare-vm-storage-capacity.mjs
       - name: Wait for the concurrent fixture build
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1218,6 +1210,15 @@ jobs:
         # afterwards so restarting Docker cannot discard a service container.
         # TCP health waits for the final server, beyond socket-only initialization.
         run: bash scripts/ci/start-smoke-postgres.sh
+      - name: Prepare capacity for full writable VM image promises
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (inputs.validation-only == true && inputs.vm-storage-qualification == true)
+        timeout-minutes: 3
+        env:
+          VM_STORAGE_QUALIFICATION: ${{ inputs.vm-storage-qualification }}
+          VALIDATION_ONLY: ${{ inputs.validation-only }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          VM_STORAGE_BUILDER: ${{ steps.vm-builder.outputs.name }}
+        run: node scripts/ci/prepare-vm-storage-capacity.mjs
       - name: Smoke-test the exact image
         env:
           GITHUB_TOKEN: ${{ github.token }}

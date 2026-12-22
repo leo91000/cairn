@@ -59,3 +59,56 @@ it('fails qualification when capacity remains missing instead of skipping the gr
 it('rejects candidate replacement during reclamation', () => {
   expect(() => prepareVmStorageCapacity(fixture([20, 60], true))).toThrow('candidate image changed')
 })
+
+const digest = `sha256:${'c'.repeat(64)}`
+const tag = {
+  ...valid,
+  GITHUB_EVENT_NAME: 'push',
+  GITHUB_REF: 'refs/tags/v0.93.0',
+  GITHUB_JOB: 'image',
+  GITHUB_REPOSITORY_OWNER: 'leo91000',
+  PUBLISH: 'true',
+  VM_STORAGE_QUALIFICATION: '',
+  VALIDATION_ONLY: '',
+  IMAGE_DIGEST: digest,
+  SMOKE_IMAGE: `ghcr.io/leo91000/cairn@${digest}`,
+}
+
+it('reclaims the tag builder on a cold build and checks the pulled digest twice', () => {
+  const state = fixture([41, 65])
+  const receipt = prepareVmStorageCapacity({ ...state, env: tag })
+  expect(receipt).toMatchObject({ reclaimed: true, imageId: identity })
+  const inspect = ['image', 'inspect', '--format', '{{.Id}}', tag.SMOKE_IMAGE]
+  expect(state.calls).toEqual([
+    inspect,
+    ['buildx', 'prune', '--builder', tag.VM_STORAGE_BUILDER, '--all', '--force'],
+    inspect,
+  ])
+})
+
+it('allows warm tag builds without reclamation and reserves guest extraction space', () => {
+  expect(prepareVmStorageCapacity({ ...fixture([52, 52]), env: tag }).reclaimed).toBe(false)
+  expect(() => prepareVmStorageCapacity({ ...fixture([48, 51]), env: tag })).toThrow('available bytes')
+  expect(() => prepareVmStorageCapacity({ ...fixture([41, 65], true), env: tag })).toThrow('candidate image changed')
+})
+
+it('refuses any other publication or mismatched tag candidate before touching Docker', () => {
+  for (const change of [
+    { RUNNER_ENVIRONMENT: 'self-hosted' },
+    { GITHUB_JOB: 'other' },
+    { GITHUB_EVENT_NAME: 'workflow_dispatch' },
+    { GITHUB_REF: 'refs/heads/main' },
+    { VM_STORAGE_QUALIFICATION: 'true' },
+    { VALIDATION_ONLY: 'true' },
+    { VM_STORAGE_BUILDER: 'default' },
+    { PUBLISH: 'false' },
+    { IMAGE_DIGEST: identity },
+    { IMAGE_DIGEST: 'latest', SMOKE_IMAGE: 'ghcr.io/leo91000/cairn@latest' },
+    { SMOKE_IMAGE: 'cairn:test' },
+    { GITHUB_REPOSITORY_OWNER: 'other' },
+  ]) {
+    const state = fixture([41, 65])
+    expect(() => prepareVmStorageCapacity({ ...state, env: { ...tag, ...change } })).toThrow()
+    expect(state.calls).toEqual([])
+  }
+})

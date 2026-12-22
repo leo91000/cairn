@@ -870,6 +870,19 @@ describe('parallel CI coverage', () => {
     expect(job['timeout-minutes'] * 60).toBeGreaterThan(requiredSeconds)
   })
 
+  it('checks capacity on tag builds and VM opt-ins after fixture setup and before any smoke', () => {
+    const steps = quality.jobs.image.steps
+    const capacity = steps.find(step => step.run === 'node scripts/ci/prepare-vm-storage-capacity.mjs')
+    expect(capacity.if).toBe('(github.event_name == \'push\' && startsWith(github.ref, \'refs/tags/v\')) || (inputs.validation-only == true && inputs.vm-storage-qualification == true)')
+    expect(capacity.env.VM_STORAGE_BUILDER).toBe(`\${{ steps.vm-builder.outputs.name }}`)
+    expect(capacity.env.IMAGE_DIGEST).toBe(`\${{ steps.build.outputs.digest }}`)
+    expect(capacity['continue-on-error']).toBeUndefined()
+    const database = steps.findIndex(step => step.run === 'bash scripts/ci/start-smoke-postgres.sh')
+    expect(database).toBeGreaterThan(-1)
+    expect(steps.indexOf(capacity)).toBeGreaterThan(database)
+    expect(steps.indexOf(capacity)).toBeLessThan(steps.findIndex(step => step.run?.includes('node tests/container-smoke.mjs')))
+  })
+
   it('downloads the published image outside the runtime smoke deadline', () => {
     const steps = quality.jobs.image.steps
     const smokeIndex = steps.findIndex(step => step.run?.includes('node tests/container-smoke.mjs'))
