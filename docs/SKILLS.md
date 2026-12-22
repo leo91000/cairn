@@ -7,6 +7,31 @@ in the directory is a supporting file: references, templates, scripts, images.
 Runs receive the whole directory. Names starting with `.` are not part of a
 skill: Cairn neither lists nor delivers them.
 
+## Manual invocation
+
+Set the YAML boolean `disable-model-invocation` to `true` for a skill that
+only a person should start.
+
+```markdown
+---
+name: release
+description: Publish a release.
+disable-model-invocation: true
+---
+Read the release checklist before publishing.
+```
+
+The skill stays in the library and in the web and Android `$` suggestions.
+Type `$release` in the first message, a follow-up or a steering message.
+Cairn gives the agent the path to the frozen `SKILL.md` for that request.
+Mentions in code, escaped mentions and messages from agents or rules do
+not invoke a manual skill. In a questionnaire reply only the comments you
+write can invoke one. With `false` or no field, the agent can still
+select the skill by its description.
+
+This controls discovery and invocation. It does not restrict filesystem
+access or erase information from earlier messages.
+
 ## Limits
 
 | Limit | Value |
@@ -235,8 +260,19 @@ automatic collection of completed bundles yet. A missing or malformed recorded
 revision stops preparation with an error. Reads and saves share a lock so an export or
 freeze sees one complete saved version.
 
-The prompt lists each selected skill by name, description and `SKILL.md` path.
-The agent reads `SKILL.md` and its supporting files when it uses the skill.
+The prompt lists automatically available skills by name, description and
+`SKILL.md` path. The agent reads the instructions and supporting files on use.
+Cairn keeps manual skills out of this list for Codex, Claude Code, OpenCode
+and Antigravity. Isolated homes keep their copies under the hidden
+`~/.agents/skills/.manual/` directory, inside the same frozen skills mount.
+OpenCode and Antigravity use private homes for native discovery.
+
+[Codex](https://developers.openai.com/codex/skills/) also supports
+`policy.allow_implicit_invocation: false` in `agents/openai.yaml`. Cairn
+leaves that file intact. It disables native discovery of manual copies
+through [Codex configuration](https://developers.openai.com/codex/config-reference/)
+so shared homes and older prepared paths are covered too. Cairn handles
+the explicit mention itself.
 
 Every coding-agent execution uses the chat protocol and receives this prompt
 once, in its instructions.

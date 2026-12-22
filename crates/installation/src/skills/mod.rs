@@ -66,7 +66,7 @@ pub fn mentions(text: &str, names: &[&str]) -> Vec<String> {
 
 pub(crate) use cairn_contracts::SkillMetadata as Metadata;
 
-pub(crate) fn metadata(content: &str) -> Result<Metadata> {
+fn frontmatter(content: &str) -> Result<Value> {
     if content.len() > 100000 {
         return Err(Error::bad("Skill is too large (maximum 100 KB)."));
     }
@@ -81,8 +81,52 @@ pub(crate) fn metadata(content: &str) -> Result<Metadata> {
         })
         .map(|(index, _)| index)
         .ok_or_else(missing)?;
-    let data: Value = serde_yaml_ng::from_str(&body[..end])
-        .map_err(|_| Error::bad("Invalid YAML frontmatter."))?;
+    serde_yaml_ng::from_str(&body[..end]).map_err(|_| Error::bad("Invalid YAML frontmatter."))
+}
+
+/// Use the frozen manifest, including for conversations saved before this flag was supported.
+pub(crate) fn manual_only(skill: &Value) -> bool {
+    let content = text(skill, "content");
+    frontmatter(content).is_ok_and(|data| data["disable-model-invocation"] == true)
+}
+
+/// Keep the entire same-name group together so a project still shadows the
+/// global entry after a library edit. Shared runs see ordinary skills live.
+pub(crate) fn execution_skills(selected: &Value, prepared: &Value) -> Value {
+    let Some(installed) = prepared["skills"].as_array() else {
+        return selected.clone();
+    };
+    if prepared["isolated"] != false {
+        return prepared["skills"].clone();
+    }
+
+    let frozen = manual_names(installed);
+    let mut shared: Vec<_> = installed
+        .iter()
+        .filter(|s| frozen.contains(text(s, "name")))
+        .cloned()
+        .collect();
+    shared.extend(
+        selected
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| !frozen.contains(text(s, "name")))
+            .cloned(),
+    );
+    Value::Array(shared)
+}
+
+pub(crate) fn manual_names(skills: &[Value]) -> std::collections::HashSet<&str> {
+    skills
+        .iter()
+        .filter(|s| manual_only(s))
+        .map(|s| text(s, "name"))
+        .collect()
+}
+
+pub(crate) fn metadata(content: &str) -> Result<Metadata> {
+    let data = frontmatter(content)?;
     let description = text(&data, "description");
     if !data["name"].is_string() || description.trim().is_empty() {
         return Err(Error::bad(

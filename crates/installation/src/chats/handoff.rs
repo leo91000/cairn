@@ -224,26 +224,64 @@ fn request_text(plan: &Value) -> String {
     )
 }
 
-// `$name` in a message invokes a skill the run already lists in its
-// instructions; spell that out so both providers apply it to this request.
+/// Implicitly available skills already have paths in the instructions.
+/// Manual paths are bound only after the actual workspace is known.
 pub fn with_invoked_skills(message: &str, skills: &Value) -> String {
-    let names = skills
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|s| text(s, "name"))
-        .collect::<Vec<_>>();
-    let invoked = crate::skills::mentions(message, &names);
-    if invoked.is_empty() {
+    invoke(message, skills, &[message], false)
+}
+
+/// Never treat a question or option label written by the model as a request.
+pub(crate) fn manual_invocation(message: &str, skills: &Value, source: &super::Message) -> String {
+    let inputs = if source.question_id.is_some() {
+        source
+            .answers
+            .iter()
+            .flat_map(|answers| answers.values())
+            .map(|answer| answer.comment.as_str())
+            .collect()
+    } else {
+        vec![source.text.as_str()]
+    };
+    invoke(message, skills, &inputs, true)
+}
+
+fn invoke(message: &str, skills: &Value, inputs: &[&str], manual: bool) -> String {
+    let skills = skills.as_array().map_or(&[][..], Vec::as_slice);
+    let names = skills.iter().map(|s| text(s, "name")).collect::<Vec<_>>();
+    let mut list = Vec::new();
+    let mut seen = HashSet::new();
+    for name in inputs
+        .iter()
+        .flat_map(|input| crate::skills::mentions(input, &names))
+    {
+        // The last matching project entry shadows the global one in both composers.
+        let Some(index) = names.iter().rposition(|candidate| *candidate == name) else {
+            continue;
+        };
+        let skill = &skills[index];
+        if manual != crate::skills::manual_only(skill) || !seen.insert(index) {
+            continue;
+        }
+        if manual {
+            list.push(format!(
+                "- {name} (manual only, for this request)\n  {}",
+                text(skill, "path")
+            ));
+        } else {
+            list.push(format!("- {name}"));
+        }
+    }
+    if list.is_empty() {
         return message.to_owned();
     }
-    let list = invoked
-        .iter()
-        .map(|name| format!("- {name}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let list = list.join("\n");
+    let location = if manual {
+        "at the path below"
+    } else {
+        "listed under \"Selected skills\" in your instructions"
+    };
     format!(
-        "{message}\n\n<invoked_skills>\nThe user invoked these skills with $name in this message. Read each one's SKILL.md, listed under \"Selected skills\" in your instructions, and apply it to this request:\n{list}\n</invoked_skills>"
+        "{message}\n\n<invoked_skills>\nThe user invoked these skills with $name in this message. Read each one's SKILL.md, {location}, and apply it to this request:\n{list}\n</invoked_skills>"
     )
 }
 
@@ -536,6 +574,33 @@ mod tests {
             "Price is $5 for $unknown"
         );
         assert_eq!(with_invoked_skills("$docs", &Value::Null), "$docs");
+    }
+
+    #[test]
+    fn manual_mentions_require_a_person_and_follow_project_shadowing() {
+        let manual = "---\r\nname: deploy\r\ndescription: Publish\r\ndisable-model-invocation: true\r\n---\r\n";
+        let skills = json!([
+            { "name": "deploy", "path": "/global" },
+            { "name": "deploy", "path": "/project", "content": manual },
+            { "name": "review" },
+        ]);
+        for message in ["Deploy now", "`$deploy`", "\\$deploy", "$deployment"] {
+            assert_eq!(invoke(message, &skills, &[message], true), message);
+        }
+        let prepared = json!({ "isolated": false, "skills": skills });
+        let mut edited = skills.clone();
+        edited[1]["content"] = manual.replace("true", "false").into();
+        edited[1]["path"] = "/editable".into();
+        edited[1]["bundle"] = "new".into();
+        let skills = crate::skills::execution_skills(&edited, &prepared);
+        assert_eq!(skills[0]["path"], "/global");
+        let request = "$deploy and $review";
+        let explicit = invoke(request, &skills, &[request], true);
+        assert!(explicit.contains("/project"));
+        assert!(!explicit.contains("/global"));
+        let agent = with_invoked_skills(request, &skills);
+        assert!(!agent.contains("/project"));
+        assert!(agent.contains("- review"));
     }
 
     #[test]

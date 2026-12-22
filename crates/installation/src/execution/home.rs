@@ -12,9 +12,6 @@ use crate::{
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 
-/// Skills are installed below this guest directory.
-pub(super) const GUEST_SKILLS: &str = "/home/node/.agents/skills";
-
 /// Plugin run credentials (see `plugins::run_credentials`) live under these paths; the
 /// record of every file written lives beside the home, outside the guest.
 pub(crate) const GIT_CREDENTIALS: &str = ".config/cairn/git-credentials";
@@ -188,13 +185,18 @@ pub(super) async fn install_skills(
 ) -> Result<Vec<Value>> {
     let mut installed = Vec::new();
     for (index, skill) in skills.as_array().into_iter().flatten().enumerate() {
-        let relative = format!("{index}/{}", text(skill, "name"));
-        let target = home.join(".agents/skills").join(&relative);
+        let root = if crate::skills::manual_only(skill) {
+            super::MANUAL_SKILLS
+        } else {
+            ".agents/skills"
+        };
+        let relative = format!("{root}/{index}/{}", text(skill, "name"));
+        let target = home.join(&relative);
         private_dir(target.parent().unwrap()).await?;
         let frozen = recorded_bundle(skill, config).await?;
         copy_tree(&frozen, &target, true).await?;
         let mut skill = skill.clone();
-        skill["path"] = format!("{GUEST_SKILLS}/{relative}/SKILL.md").into();
+        skill["path"] = format!("{}/{relative}/SKILL.md", super::GUEST_HOME).into();
         installed.push(skill);
     }
     Ok(installed)
@@ -210,19 +212,64 @@ pub(super) async fn frozen_skills(run: &Value, config: &Config) -> Result<Value>
         Err(error) => return Err(error.into()),
     }
     for (index, skill) in skills.as_array_mut().into_iter().flatten().enumerate() {
-        {
-            let source = recorded_bundle(skill, config).await?;
-            let target = root.join(index.to_string()).join(text(skill, "name"));
-            private_dir(target.parent().unwrap()).await?;
-            copy_tree(&source, &target, true).await?;
-            skill["path"] = target
-                .join("SKILL.md")
-                .to_string_lossy()
-                .into_owned()
-                .into();
-        }
+        copy_shared_skill(skill, &root, index, config).await?;
     }
     Ok(skills)
+}
+
+/// A shared follow-up can select a newly installed manual skill. Its
+/// instructions and companions must come from the queued revision too.
+pub(super) async fn extend_shared_skills(
+    run: &Value,
+    prepared: &mut Value,
+    config: &Config,
+) -> Result<()> {
+    let Some(installed) = prepared["skills"].as_array_mut() else {
+        return Ok(());
+    };
+    let Some(selected) = run["snapshot"]["skills"].as_array() else {
+        return Ok(());
+    };
+    let mut new = crate::skills::manual_names(selected);
+    let frozen = crate::skills::manual_names(installed);
+    new.retain(|name| !frozen.contains(name));
+    if new.is_empty() {
+        return Ok(());
+    }
+
+    // Replace complete same-name groups. An earlier automatic copy must no
+    // longer be advertised when a name becomes manual.
+    installed.retain(|skill| !new.contains(text(skill, "name")));
+    let root = tempfile::Builder::new()
+        .prefix("manual-")
+        .tempdir_in(super::run_directory(run, config))?;
+    for (index, skill) in selected.iter().enumerate() {
+        if new.contains(text(skill, "name")) {
+            let mut skill = skill.clone();
+            copy_shared_skill(&mut skill, root.path(), index, config).await?;
+            installed.push(skill);
+        }
+    }
+    let _ = root.keep();
+    Ok(())
+}
+
+async fn copy_shared_skill(
+    skill: &mut Value,
+    root: &Path,
+    index: usize,
+    config: &Config,
+) -> Result<()> {
+    let source = recorded_bundle(skill, config).await?;
+    let target = root.join(index.to_string()).join(text(skill, "name"));
+    private_dir(target.parent().unwrap()).await?;
+    copy_tree(&source, &target, true).await?;
+    skill["path"] = target
+        .join("SKILL.md")
+        .to_string_lossy()
+        .into_owned()
+        .into();
+    Ok(())
 }
 
 /// Every skill snapshot names its immutable bundle.

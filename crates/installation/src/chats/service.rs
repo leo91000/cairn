@@ -355,16 +355,14 @@ impl Service {
 
         // Choose the final prefix before claiming it in the database. Messages
         // omitted from this write stay queued unless an earlier write claimed them.
-        let skills = &run["snapshot"]["skills"];
         let mut steering = Vec::new();
         let mut encoded_bytes = 2;
         for (index, candidate) in candidates.iter().enumerate() {
             let mut message = candidate.clone();
-            if index < message_count {
-                message["text"] = with_invoked_skills(text(&message, "text"), skills).into();
-                if let Some(turn) = run["chatExecution"]["messageId"].as_str() {
-                    message["inboxTurn"] = turn.into();
-                }
+            if index < message_count
+                && let Some(turn) = run["chatExecution"]["messageId"].as_str()
+            {
+                message["inboxTurn"] = turn.into();
             }
             encoded_bytes += serde_json::to_vec(&message)?.len() + usize::from(index != 0);
             if encoded_bytes > crate::chat_inbox::ADAPTER_LIMIT {

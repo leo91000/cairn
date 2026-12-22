@@ -118,8 +118,27 @@ pub(super) fn steering_candidates(
             && steering_fits_turn(db, &message, run)?
         {
             message.status = MessageStatus::Sending;
-            // Common questionnaire replies are delivered as structured text;
-            // the persisted answer map is not needed by any native adapter.
+            if message.text.contains('$') {
+                let checkpoint = RunCheckpoint::load_in(db, chat_id)?;
+                let prepared = checkpoint.as_ref().and_then(|saved| saved.prepared());
+                let selected = &run["snapshot"]["skills"];
+                let skills =
+                    crate::skills::execution_skills(selected, prepared.unwrap_or(&Value::Null));
+                let mut input = with_invoked_skills(&message.text, &skills);
+                if crate::conversation_writers::person(db, chat_id, &message.id)?.is_some() {
+                    let annotated = manual_invocation(&input, &skills, &message);
+                    if annotated != input
+                        && prepared.is_none_or(|p| {
+                            manual_invocation(&input, &p["skills"], &message) != annotated
+                        })
+                    {
+                        // Keep the message queued until preparation publishes its actual copies.
+                        break;
+                    }
+                    input = annotated;
+                }
+                message.text = input;
+            }
             message.answers = None;
             steering.push(serde_json::to_value(message)?);
         }
@@ -990,7 +1009,17 @@ pub(super) fn launch_turn(
     } else {
         input.to_owned()
     };
-    let mut model_input = with_invoked_skills(&input, &snapshot["snapshot"]["skills"]);
+    let mut model_input = if input.contains('$') {
+        let checkpoint = RunCheckpoint::load_in(db, chat_id)?;
+        let prepared = checkpoint.as_ref().and_then(|saved| saved.prepared());
+        let skills = crate::skills::execution_skills(
+            &snapshot["snapshot"]["skills"],
+            prepared.unwrap_or(&Value::Null),
+        );
+        with_invoked_skills(&input, &skills)
+    } else {
+        input
+    };
     // A person's follow-up replaced the agent's own wait: the next input names it.
     if !waking
         && let Some(previous) = &current

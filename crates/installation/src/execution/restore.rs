@@ -84,6 +84,8 @@ pub(super) async fn restore(
         }
         // Helpers and identity follow the current grants too.
         configure_git(&root.join("home"), config, credentials).await?;
+    } else {
+        super::home::extend_shared_skills(run, &mut prepared, config).await?;
     }
     if let Some(authorization) = authorization {
         authorization.recheck().await?;

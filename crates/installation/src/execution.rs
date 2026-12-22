@@ -25,6 +25,9 @@ use workspace::PRIVATE_STATE;
 /// Guest home directory of an isolated execution.
 const GUEST_HOME: &str = "/home/node";
 
+/// Keep explicit-only bundles outside the coding agents' discovery trees.
+const MANUAL_SKILLS: &str = ".agents/skills/.manual";
+
 /// Explicit access to remote nodes uses private VMs even on a control-only master.
 pub fn uses_vm(run: &Value, config: &Config) -> bool {
     let access = policy(&run["snapshot"]["agent"]);

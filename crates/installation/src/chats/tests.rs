@@ -3239,3 +3239,60 @@ async fn active_ticks_reuse_only_a_private_empty_inbox_and_resume_steering() {
     service.chat_tick(&active).await.unwrap();
     assert_eq!(fs::read(&inbox).unwrap(), b"[]");
 }
+
+#[tokio::test]
+async fn only_person_steering_can_invoke_the_installed_manual_skill() {
+    use crate::conversation_writers::{EntryWriter, record_message};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store.transaction(|db| {
+        let path = "/home/node/.agents/skills/.manual/1/release/SKILL.md";
+        let skill = json!({
+            "name": "release",
+            "content": "---\nname: release\ndescription: Publish\ndisable-model-invocation: true\n---\n",
+            "path": path,
+        });
+        db.add_run_fixture(&json!({
+            "chatId": "chat",
+            "status": "running",
+            "chatExecution": { "messageId": "turn", "text": "Work", "attachments": [] },
+            "snapshot": { "agent": { "provider": "codex" } },
+        }))?;
+        let mut run = db.run("chat")?.unwrap();
+        run["snapshot"]["skills"] = json!([skill]);
+        let writers = [
+            ("person", EntryWriter::Person("alice".into())),
+            ("agent", EntryWriter::Agent),
+        ];
+        for (id, writer) in writers {
+            db.put_message(&json!({
+                "id": id, "chatId": "chat", "status": "queued", "mode": "steer", "text": "$release",
+            }))?;
+            record_message(db, "chat", id, &writer)?;
+        }
+        let early = steering_candidates(db, "chat", false, &run)?;
+        assert!(early.iter().all(|message| message["id"] != "person"));
+        db.save_checkpoint_boundary("chat", &json!({ "prepared": { "skills": [skill] } }))?;
+
+        for (comment, invoked) in [("No", false), ("Yes, $release", true)] {
+            let input = format!("Should I run $release? {comment}");
+            let source = serde_json::from_value(json!({
+                "id": "person", "chatId": "chat", "text": input, "status": "queued",
+                "questionId": "question",
+                "answers": { "choice": { "selected": ["no"], "comment": comment } },
+            }))?;
+            let annotated = manual_invocation(&input, &json!([skill]), &source);
+            assert_eq!(annotated.contains(path), invoked);
+        }
+
+        let candidates = steering_candidates(db, "chat", false, &run)?;
+        assert_eq!(candidates.len(), 2);
+        for candidate in candidates {
+            let id = text(&candidate, "id");
+            assert_eq!(text(&candidate, "text").contains(path), id == "person");
+            assert_eq!(find_message(db, "chat", id)?.unwrap().text, "$release");
+        }
+        Ok(())
+    }).await.unwrap();
+}

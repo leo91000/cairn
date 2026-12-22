@@ -2167,3 +2167,150 @@ async fn skills_written_outside_cairn_stay_editable() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn manual_skills_stay_in_the_catalog_and_out_of_agent_discovery() {
+    let api = Api::with(|config| config.runner_url = "http://localhost".into()).await;
+    std::fs::create_dir_all(api.service.config.home.join(".codex")).unwrap();
+    std::fs::write(api.service.config.home.join(".codex/auth.json"), "{}").unwrap();
+    let service = &api.service;
+    let manual = SKILL.replace("name:", "disable-model-invocation: true\nname:");
+    service.skills.save("review", &manual, None).await.unwrap();
+    let dir = api.skill_dir("review");
+    std::fs::create_dir(dir.join("agents")).unwrap();
+    let policy = "policy:\n  allow_implicit_invocation: true\n";
+    std::fs::write(dir.join("agents/openai.yaml"), policy).unwrap();
+    std::fs::write(dir.join("notes"), "frozen").unwrap();
+    for (name, field) in [
+        ("default", ""),
+        ("auto", "disable-model-invocation: false\n"),
+    ] {
+        let content = SKILL.replace("name: review", &format!("{field}name: {name}"));
+        service.skills.save(name, &content, None).await.unwrap();
+    }
+
+    let catalog = api.ok("GET", "/skills", None).await;
+    let listed = catalog.as_array().unwrap();
+    assert_eq!(listed.len(), 3);
+    assert!(listed.iter().all(|skill| skill["valid"] == true));
+
+    let mut run = service
+        .snapshot(json!({
+            "id": cairn_installation::config::id(),
+            "name": "Example",
+            "agentId": MAIN_AGENT_ID,
+            "prompt": "Hello",
+        }))
+        .await
+        .unwrap();
+    let directory = service
+        .config
+        .data_dir
+        .join("runs")
+        .join(text(&run, "chatId"));
+    std::fs::write(dir.join("notes"), "edited").unwrap();
+    let prepared = cairn_installation::execution::prepare(
+        &run,
+        &service.config,
+        &RunCredentials::default(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // A native $review lookup must not inject a different, visible, same-name skill.
+    let mut shadowed = prepared.clone();
+    shadowed["skills"].as_array_mut().unwrap().insert(
+        0,
+        json!({
+            "name": "review", "description": "Global review", "path": "/global/review/SKILL.md",
+        }),
+    );
+    let plan =
+        cairn_installation::run_output::chat_plan(&run, &shadowed, &directory, &json!({}), None)
+            .unwrap();
+    assert_eq!(
+        plan["codexConfig"]["skills"]["config"],
+        json!([
+            { "name": "review", "enabled": false },
+        ])
+    );
+
+    let installed = prepared["skills"].as_array().unwrap();
+    let skill = installed.iter().find(|s| s["name"] == "review").unwrap();
+    let guest = Path::new(text(skill, "path"));
+    for provider in ["codex", "claude", "opencode", "antigravity"] {
+        run["snapshot"]["agent"]["provider"] = provider.into();
+        let plan = cairn_installation::run_output::chat_plan(
+            &run,
+            &prepared,
+            &directory,
+            &json!({}),
+            None,
+        )
+        .unwrap();
+        if provider == "codex" {
+            assert_eq!(
+                plan["codexConfig"]["skills"]["config"],
+                json!([
+                    { "name": "review", "enabled": false }
+                ])
+            );
+        }
+        let instructions = text(&plan, "instructions");
+        assert!(!instructions.contains("review/SKILL.md"), "{provider}");
+        assert!(!instructions.contains("- review:"), "{provider}");
+        for name in ["auto", "default"] {
+            assert!(instructions.contains(&format!("/{name}/SKILL.md")));
+        }
+    }
+
+    assert!(guest.starts_with("/home/node/.agents/skills/.manual"));
+    let copy = directory
+        .join("home")
+        .join(guest.strip_prefix("/home/node").unwrap());
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), manual);
+    assert_eq!(
+        std::fs::read_to_string(copy.with_file_name("notes")).unwrap(),
+        "frozen"
+    );
+    assert_eq!(
+        std::fs::read_to_string(copy.with_file_name("agents/openai.yaml")).unwrap(),
+        policy
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("agents/openai.yaml")).unwrap(),
+        policy
+    );
+}
+
+#[tokio::test]
+async fn shared_restore_retires_an_automatic_copy_when_its_name_becomes_manual() {
+    use cairn_installation::{execution, run_output};
+    let api = Api::new().await;
+    let service = &api.service;
+    let task = json!({
+        "id": cairn_installation::config::id(),
+        "name": "Example",
+        "agentId": MAIN_AGENT_ID,
+        "prompt": "Hello",
+    });
+    service.skills.save("review", SKILL, None).await.unwrap();
+    let run = service.snapshot(task.clone()).await.unwrap();
+    let credentials = RunCredentials::default();
+    let prepared = execution::prepare(&run, &service.config, &credentials, None, None)
+        .await
+        .unwrap();
+    let manual = SKILL.replace("name:", "disable-model-invocation: true\nname:");
+    service.skills.save("review", &manual, None).await.unwrap();
+    let next = service.snapshot(task).await.unwrap();
+    let restored = execution::restore(&next, prepared, &service.config, &credentials)
+        .await
+        .unwrap();
+    assert_eq!(restored["skills"].as_array().unwrap().len(), 1);
+    let path = text(&restored["skills"][0], "path");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), manual);
+    let plan = run_output::chat_plan(&next, &restored, api._root.path(), &json!({}), None).unwrap();
+    assert!(!text(&plan, "instructions").contains("- review:"));
+}
