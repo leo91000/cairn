@@ -346,10 +346,23 @@ impl Admission {
     /// Legacy controllers require a fresh check of the full expansion.
     /// Physical free space already reflects our blocks, so only peer claims
     /// can still consume it before we retire the receipt.
-    pub(crate) fn for_staging_commit(self, target: &Path) -> Result<Self> {
-        let mut current =
-            Self::archive_staging(&self.data, &self.state, target, self.negotiated_archive)?;
+    pub(crate) fn check_archive_commit(self, target: &Path, expansion: u64) -> Result<()> {
+        let mut current = self.for_staging_commit(target)?;
+        current.admit_with_limit(0, current.limit.saturating_sub(expansion))
+    }
 
+    fn for_staging_commit(self, target: &Path) -> Result<Self> {
+        let mut current = if self.negotiated_archive {
+            Self::archive_staging(&self.data, &self.state, target, true)?
+        } else {
+            // Pool statvfs already charges the rounded allocation. Exclude
+            // this receipt's unused padding while preserving all peer claims.
+            let progress = self.progress.as_ref().expect("reserved archive");
+            let at = Instant::now();
+            let used = disk::usage_except(&self.data, &self.state, &progress.path)?;
+            Self::staging_with_sample(&self.data, &self.state, target, Some((used, at)))?
+        };
+        current.staging_reservation = true;
         self.check_archive_limit(current.limit)?;
         current.progress = self.progress;
         current.observation.peer_reservations = current.peer_reservations()?;
@@ -640,7 +653,7 @@ mod tests {
         admission.observation.at = Instant::now() - Duration::from_secs(1);
         admission.admit_archive(disk::MIB)?;
         assert_eq!(admission.admit_archive(1).unwrap_err().status, 507);
-        admission.for_staging_commit(&target)?.admit(0)?;
+        admission.check_archive_commit(&target, 0)?;
         Ok(())
     }
 
@@ -770,7 +783,14 @@ mod tests {
 
         let commit = admission.for_staging_commit(&target)?;
         assert_eq!(commit.observation.peer_reservations, disk::MIB);
-        assert_eq!(commit.sampled_usage(), disk::usage_sync(&data, &state)?);
+        assert_eq!(
+            commit.sampled_usage(),
+            disk::usage_except(&data, &state, &own.progress()?.path)?
+        );
+        assert_eq!(
+            disk::usage_sync(&data, &state)? - commit.sampled_usage(),
+            10 * 1024
+        );
         let total = 1024 * disk::MIB;
         // A 1 KiB ZIP consumed a 4 KiB block out of 12 KiB available.
         let free = commit.policy.reserve(total) + 2 * disk::MIB + 8192;

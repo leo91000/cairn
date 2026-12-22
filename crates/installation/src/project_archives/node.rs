@@ -424,37 +424,43 @@ async fn stage_files(
     } else {
         Some(crate::native::disk::begin_independent_storage_write(&state).await?)
     };
-    let mut available = await_preparation(stop, budget()).await?;
-    let staging = if downloads.is_empty() {
-        None
-    } else {
-        Some(
-            tempfile::Builder::new()
-                .prefix(crate::native::disk::SEED_TEMP_PREFIX)
-                .tempdir_in(data.join("runs"))?,
-        )
-    };
-    let per_zip = if let Some(directory) = &staging {
-        archive_overhead(crate::native::disk::archive_allocation_unit(
-            directory.path(),
-        )?)?
-    } else {
-        0
-    };
-    let peak = add_bytes(required, (downloads.len() as u64).saturating_mul(per_zip))?;
-    let minimum = if archive_only && active {
-        peak
-    } else {
-        required
-    };
-    if minimum > available {
-        reclaim(&data, minimum - available).await?;
-        // A logical eviction need not release the same physical capacity.
-        available = await_preparation(stop, budget()).await?;
-        if minimum > available {
+    let mut retried = false;
+    let (staging, per_zip, peak, available) = loop {
+        let available = await_preparation(stop, budget()).await?;
+        let staging = if downloads.is_empty() {
+            None
+        } else {
+            Some(
+                tempfile::Builder::new()
+                    .prefix(crate::native::disk::SEED_TEMP_PREFIX)
+                    .tempdir_in(data.join("runs"))?,
+            )
+        };
+        let per_zip = if let Some(directory) = &staging {
+            archive_overhead(crate::native::disk::archive_allocation_unit(
+                directory.path(),
+            )?)?
+        } else {
+            0
+        };
+        let peak = add_bytes(required, (downloads.len() as u64).saturating_mul(per_zip))?;
+        let minimum = if archive_only && active {
+            peak
+        } else {
+            required
+        };
+        if minimum <= available {
+            break (staging, per_zip, peak, available);
+        }
+        if retried {
             return Err(crate::native::ingress::capacity_refusal());
         }
-    }
+        // A logical eviction need not release the same physical capacity.
+        // Measure both times before the private directory takes any blocks.
+        drop(staging);
+        reclaim(&data, minimum - available).await?;
+        retried = true;
+    };
 
     let Some(staging) = staging else {
         return Ok(());
@@ -530,7 +536,8 @@ async fn stage_files(
         check_preparing(stop)?;
         // The controller can lower its budget while storage is unlocked.
         // Recheck actual usage, physical space and any legacy expansion.
-        admission.for_staging_commit(&staging)?.admit(0)?;
+        let expansion = archive_staging_bytes(descriptors, &[], active)?;
+        admission.check_archive_commit(&staging, expansion)?;
         reservation.publishing_links()?;
         for descriptor in downloads {
             check_preparing(stop)?;
