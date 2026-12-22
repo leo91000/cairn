@@ -28,6 +28,25 @@ async fn latest(config: &Config, project: &Value) -> Result<Option<Archive>> {
     Ok(Some(descriptor))
 }
 
+/// The index and content-addressed ZIP are published by atomic rename. If
+/// eviction wins the race to open the ZIP, retry under the writer lock. Once
+/// open, the file pins those immutable bytes even if its name disappears.
+async fn open_published(
+    config: &Config,
+    project: &Value,
+    revision: &str,
+    origin_hash: Option<&str>,
+) -> Result<Option<(Archive, std::fs::File)>> {
+    if let Some(descriptor) = latest(config, project).await?
+        && descriptor.revision == revision
+        && descriptor.origin_hash.as_deref() == origin_hash
+        && let Some(file) = cached(&config.data_dir, &descriptor).await?
+    {
+        return Ok(Some((descriptor, file)));
+    }
+    Ok(None)
+}
+
 async fn build(
     config: &Config,
     project: &Value,
@@ -54,16 +73,20 @@ async fn build_authorized(
     let origin_hash = crate::project_git::origin(source, config)
         .await
         .map(|origin| blake3::hash(origin.as_bytes()).to_hex().to_string());
+    let lookup = || open_published(config, project, revision, origin_hash.as_deref());
+    recheck().await?;
+    if let Some(hit) = lookup().await? {
+        recheck().await?;
+        return Ok(hit);
+    }
+
     let _guard = lock().lock().await;
     recheck().await?;
-    if let Some(descriptor) = latest(config, project).await?
-        && descriptor.revision == revision
-        && descriptor.origin_hash == origin_hash
-        && let Some(file) = cached(&config.data_dir, &descriptor).await?
-    {
+    if let Some(hit) = lookup().await? {
         recheck().await?;
-        return Ok((descriptor, file));
+        return Ok(hit);
     }
+
     recheck().await?;
     clean_interrupted_downloads(&config.data_dir).await?;
     recheck().await?;
@@ -147,18 +170,15 @@ pub(crate) async fn checkout_authorized(
     };
     let origin_hash = blake3::hash(origin.as_bytes()).to_hex().to_string();
     let hit = async {
-        let _guard = lock().lock().await;
-        match latest(config, project).await? {
-            Some(descriptor)
-                if descriptor.revision == revision
-                    && descriptor.origin_hash.as_ref() == Some(&origin_hash) =>
-            {
-                Ok(cached(&config.data_dir, &descriptor)
-                    .await?
-                    .map(|file| (descriptor, file)))
-            }
-            _ => Ok::<_, Error>(None),
+        let lookup = || open_published(config, project, &revision, Some(&origin_hash));
+        if let Some(hit) = lookup().await? {
+            return Ok(Some(hit));
         }
+
+        // A publisher may already be packing this revision. Give it the
+        // same chance to finish before starting a second remote clone.
+        let _guard = lock().lock().await;
+        lookup().await
     }
     .await;
     if let Ok(Some((descriptor, file))) = hit {
@@ -391,8 +411,8 @@ pub(crate) async fn serve_run(
         .find(|entry| entry["projectId"] == body["projectId"])
         .and_then(|entry| entry["revision"].as_str())
         .ok_or_else(|| Error::forbidden("Project archive outside run scope."))?;
-    // Open the requested archive under the builder's eviction lock. A concurrent
-    // cache refresh cannot invalidate this response, even after unlinking it.
+    // Keep the opened file through the response, even if a concurrent
+    // cache refresh unlinks it.
     let source = crate::execution::project_seed_source(root, plan, text(project, "id")).await?;
     let (descriptor, file) = build(&s.config, project, &source, revision).await?;
     if descriptor.hash != body["hash"] {
@@ -1111,6 +1131,110 @@ mod tests {
 
         let body = response(write_only).await.unwrap().into_body();
         assert!(axum::body::to_bytes(body, 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn warm_checkout_and_run_offer_do_not_queue_behind_archive_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let config: Config = serde_json::from_value(json!({
+            "dataDir": root.path().join("data"),
+            "home": root.path().join("home"),
+            "workspaceRoots": [root.path()],
+            "publicUrl": "http://localhost:4310",
+            "host": "127.0.0.1",
+            "port": 0,
+            "codexBin": "unused",
+            "concurrency": 1,
+            "logger": false,
+            "workerEnabled": false,
+            "runnerUrl": "",
+        }))
+        .unwrap();
+        let service = Service::new(config).await.unwrap();
+        let config = &service.config;
+        let origin = root.path().join("origin");
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(root.path())
+                    .args([
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid"
+                    ])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q", "-b", "main", "origin"]);
+        std::fs::write(origin.join("file"), b"seed").unwrap();
+        git(&["-C", "origin", "add", "file"]);
+        git(&["-C", "origin", "commit", "-qm", "seed"]);
+        git(&["init", "-q", "source"]);
+        git(&[
+            "-C",
+            "source",
+            "remote",
+            "add",
+            "origin",
+            origin.to_str().unwrap(),
+        ]);
+
+        let source = root.path().join("source");
+        let id = crate::config::id();
+        let project = json!({
+            "id": id,
+            "path": source,
+            "sourceMode": "remote",
+            "baseBranch": "main",
+        });
+        assert!(
+            checkout(&source, &root.path().join("first"), &project, config, &[])
+                .await
+                .unwrap()
+        );
+        let published = latest(config, &project).await.unwrap().unwrap();
+        let workspace = root.path().join("workspace-next");
+        std::fs::create_dir(&workspace).unwrap();
+        let target = workspace.join(&id);
+        let run = json!({
+            "snapshot": { "projects": [project] },
+            "workspaces": [{ "projectId": id, "revision": published.revision }],
+        });
+        let plan = json!({ "projectRoot": workspace });
+
+        let publication = lock().lock().await;
+        let response = tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(
+                checkout(&source, &target, &project, config, &[])
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(std::fs::read(target.join("file")).unwrap(), b"seed");
+            let archives = run_archives(&service, &run, root.path(), &plan)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(archives[0].hash, published.hash);
+            let request = json!({ "projectId": id, "hash": published.hash });
+            serve_run(&service, &run, root.path(), &plan, &request)
+                .await
+                .unwrap()
+        })
+        .await
+        .expect("a published archive should remain readable while another is built");
+
+        prune(&config.data_dir, CACHE_BYTES).await.unwrap();
+        drop(publication);
+        assert!(!published.path(&config.data_dir).exists());
+        let body = axum::body::to_bytes(response.into_body(), published.bytes as usize)
+            .await
+            .unwrap();
+        assert_eq!(blake3::hash(&body).to_hex().as_str(), published.hash);
+        service.shutdown.cancel();
     }
 
     #[tokio::test]
