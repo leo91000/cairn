@@ -8,7 +8,8 @@ import {
   expect,
   it,
 } from 'vitest'
-import { attemptOutput, inboxContains } from '../../tests/runner-probe.mjs'
+import { createInboxReader } from '../../tests/fixtures/vm-inbox.mjs'
+import { attemptOutput } from '../../tests/runner-probe.mjs'
 
 const roots = []
 
@@ -23,21 +24,45 @@ describe('vM smoke probe inbox', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cairn-inbox-probe-'))
     roots.push(root)
     const file = path.join(root, 'messages.json')
+    const readInbox = createInboxReader(() => fs.readFileSync(file, 'utf8'))
     fs.writeFileSync(file, '[{"text":"old"}]')
-    expect(inboxContains(file, 'capture-update')).toBe(false)
+    expect(readInbox()).toEqual([{ text: 'old' }])
 
     fs.unlinkSync(file)
-    expect(inboxContains(file, 'capture-update')).toBe(false)
+    expect(readInbox()).toEqual([])
     fs.writeFileSync(file, '')
-    expect(inboxContains(file, 'capture-update')).toBe(false)
+    expect(readInbox()).toEqual([])
     fs.writeFileSync(file, '[{"text":"capture-update"}]')
-    expect(inboxContains(file, 'capture-update')).toBe(true)
+    expect(readInbox()).toEqual([{ text: 'capture-update' }])
   })
 
-  it('surfaces filesystem failures other than the transient missing file', () => {
+  it('surfaces persistent read errors and resets the grace period after recovery', () => {
+    let now = 0
+    let readable = false
+    const denied = Object.assign(new Error('permission denied'), { code: 'EACCES' })
+    const readInbox = createInboxReader(() => {
+      if (!readable)
+        throw denied
+      return '[]'
+    }, () => now)
+
+    expect(readInbox()).toEqual([])
+    now = 4000
+    readable = true
+    expect(readInbox()).toEqual([])
+    readable = false
+    expect(readInbox()).toEqual([])
+    now = 6000
+    expect(readInbox()).toEqual([])
+    now = 9000
+    expect(readInbox).toThrow(denied)
+  })
+
+  it('surfaces other filesystem failures immediately', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cairn-inbox-probe-'))
     roots.push(root)
-    expect(() => inboxContains(root, 'capture-update')).toThrow()
+    const readInbox = createInboxReader(() => fs.readFileSync(root, 'utf8'))
+    expect(readInbox).toThrow('EISDIR')
   })
 })
 
