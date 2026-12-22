@@ -10,7 +10,7 @@ export function editorFocusScroll(top: number, bottom: number, visibleTop: numbe
   return Math.max(0, bottom - visibleBottom)
 }
 
-export function useStickySaveBar() {
+export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined) {
   const saveBar = ref<HTMLElement>()
 
   watchPostEffect((onCleanup) => {
@@ -63,6 +63,11 @@ export function useStickySaveBar() {
     })
     observer.observe(bar)
     observer.observe(scroller)
+
+    const content = resizingContent?.()
+    if (content)
+      observer.observe(content)
+
     scroller.addEventListener('focusin', afterFocusScroll)
     scroller.addEventListener('pointerdown', holdPointer, true)
     window.addEventListener('pointerup', releasePointer, true)
