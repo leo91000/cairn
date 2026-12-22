@@ -159,7 +159,8 @@ disabled, and Antigravity with `AGY_CLI_DISABLE_AUTO_UPDATE=true`, set in the im
 
 Installations follow approved, paired immutable images through
 `cairn-installation-update.timer`. This host updater retains the persisted
-deployment lease, runtime verification and rollback.
+deployment lease and verifies the runtime. It retries the pending candidate
+instead of restoring an older image.
 See [installation updates](INSTALLATION.md#automatic-approved-updates) and the
 [production runbook](PRODUCTION-CAIRN.md#installation-updates-and-temporary-offline-status).
 
@@ -174,9 +175,13 @@ so the same validation applies.
 
 ### Temporary Claude Code rollback
 
-If a regression reaches production, roll back to the previous validated image
-pair using the [installation runbook](INSTALLATION.md#automatic-approved-updates).
-For the next build, change `engines.claude.channel` in
+If a regression reaches production, stop the rollout and inspect the updater
+state as described in [failed releases](PRODUCTION-CAIRN.md#failed-releases).
+Session rollback tests cover CLI history only. A recovery image needs explicit
+validation against current installation data.
+
+To roll back just Claude Code, build a forward fix on current Cairn source.
+Change `engines.claude.channel` in
 `scripts/release/cli-updates.mjs` to `'stable'` or a known good exact version
 such as `'2.1.352'` in a reviewed PR. Update the policy expectations in
 `scripts/tests/cli-updates.test.mjs` and `scripts/tests/cli-watch.test.mjs`

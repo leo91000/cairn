@@ -170,9 +170,10 @@ Cairn resolves npm `@anthropic-ai/claude-code@latest` for each build so new
 models can ship without the roughly one-week wait for `stable`. The manager,
 guest and native toolkit use the same exact version, reported by `/health`.
 We accept the risk of earlier regressions. A failure in native qualification
-blocks publication. If a regression slips through, roll back the image pair
-and temporarily set `engines.claude.channel` to `'stable'` or a known good
-version, then requalify as described in the
+blocks publication. If a regression slips through, follow the
+[failed release runbook](PRODUCTION-CAIRN.md#failed-releases). Build a fix on
+current Cairn source with `engines.claude.channel` temporarily set to
+`'stable'` or a known good version, then requalify as described in the
 [rollback procedure](CLI-UPDATES.md#temporary-claude-code-rollback).
 
 A saved `claude-opus-5-5` stays pinned. The `opus` and `sonnet` aliases follow
