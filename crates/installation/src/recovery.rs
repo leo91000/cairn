@@ -367,6 +367,21 @@ async fn fence_attempt_authorized(
                 .as_ref()
                 .and_then(RunCheckpoint::prepared)
                 .is_some_and(|plan| plan["backend"] == "native");
+        // An interrupted turn may have published a cleanup failure without
+        // ever owning a deferred settlement. On an acknowledged retry the
+        // original exit still stands. Only workspace reuse remains to prove.
+        let defer_cleanup = if may_defer {
+            Some(DeferredCleanupState::Observing)
+        } else if run["status"] == RunStatus::Queued
+            && run["cancelRequestedAt"].is_null()
+            && checkpoint
+                .as_ref()
+                .is_some_and(|saved| explicit_native_cleanup_retry(saved, attempt))
+        {
+            Some(DeferredCleanupState::AwaitingRetirement)
+        } else {
+            None
+        };
         let pending = checkpoint
             .as_ref()
             .and_then(RunCheckpoint::pending_native_cleanup);
@@ -390,7 +405,7 @@ async fn fence_attempt_authorized(
                     attempt,
                     &authorize,
                     settled_status,
-                    may_defer,
+                    defer_cleanup,
                     checkpoint.as_ref(),
                 )
                 .await?
@@ -597,7 +612,7 @@ pub(crate) async fn fence_retired(
             attempt,
             &crate::authorization::Authorization::default(),
             None,
-            false,
+            None,
             None,
         )
         .await?;
@@ -736,7 +751,7 @@ async fn fence_runner(
     attempt: &str,
     authorize: &crate::authorization::Authorization,
     settled_status: Option<RunStatus>,
-    may_defer: bool,
+    defer_cleanup: Option<DeferredCleanupState>,
     checkpoint: Option<&RunCheckpoint>,
 ) -> Result<FencedCleanup> {
     authorize.recheck().await?;
@@ -780,11 +795,11 @@ async fn fence_runner(
                 .as_ref()
                 .and_then(|result| result.native_cleanup.as_ref())
             {
-                if may_defer {
+                if let Some(state) = defer_cleanup {
                     return Ok(FencedCleanup::Deferred(
                         PendingNativeCleanup {
                             attempt: attempt.to_owned(),
-                            state: DeferredCleanupState::Observing,
+                            state,
                             until: now() + NATIVE_CLEANUP_FOLLOW_UP_MS,
                             message: message.clone(),
                         },
@@ -799,7 +814,7 @@ async fn fence_runner(
                 {
                     return Ok(FencedCleanup::FlushedNative);
                 }
-            } else if may_defer
+            } else if defer_cleanup == Some(DeferredCleanupState::Observing)
                 && cleanup.is_none()
                 && confirm_native_retirement(s, &url, attempt, &credential, authorize)
                     .await
