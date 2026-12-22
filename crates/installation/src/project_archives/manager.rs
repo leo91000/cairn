@@ -407,8 +407,23 @@ async fn residents(s: &Service, capacity: u64) -> Result<(HashSet<PathBuf>, u64)
             continue;
         }
         let project = serde_json::to_value(project)?;
-        if let Some(descriptor) = latest(&s.config, &project).await?
-            && cached(&s.config.data_dir, &descriptor).await?.is_some()
+        let descriptor = match latest(&s.config, &project).await {
+            Ok(Some(descriptor)) => descriptor,
+            Ok(None) => continue,
+            // An unreadable index could reference any ZIP. Use only actual
+            // spare space until we can identify obsolete objects again.
+            Err(_) => {
+                let mut all = HashSet::new();
+                let mut remaining = capacity;
+                for (_, path, bytes) in archive_files(&s.config.data_dir).await? {
+                    all.insert(path);
+                    remaining = remaining.saturating_sub(bytes);
+                }
+                return Ok((all, remaining));
+            }
+        };
+        // Conservatively reserve the declared bytes on an open error.
+        if !matches!(cached(&s.config.data_dir, &descriptor).await, Ok(None))
             && keep.insert(descriptor.path(&s.config.data_dir))
         {
             free = free.saturating_sub(descriptor.bytes);
@@ -458,13 +473,12 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
 
     let source = Path::new(text(project, "path"));
     let mut previous = latest(&s.config, project).await?;
-    let Some((revision, origin)) =
-        crate::project_git::remote_revision(source, project, &s.config, &credentials).await?
-    else {
-        return Ok(());
-    };
-
-    let origin_hash = blake3::hash(origin.as_bytes()).to_hex().to_string();
+    let remote = crate::project_git::remote_revision(source, project, &s.config, &credentials)
+        .await?
+        .map(|(revision, origin)| {
+            let hash = blake3::hash(origin.as_bytes()).to_hex().to_string();
+            (revision, origin, hash)
+        });
     let data = &s.config.data_dir;
     let project_key = key(project);
     let index = data
@@ -472,27 +486,16 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         .join(format!("{project_key}.json"));
 
     if let Some(descriptor) = &previous {
-        if descriptor.revision == revision && descriptor.origin_hash.as_ref() == Some(&origin_hash)
-        {
-            state.oversized.remove(&project_key);
-            if cached(data, descriptor).await?.is_some() {
-                return Ok(());
+        let obsolete = match &remote {
+            Some((revision, _, hash)) => {
+                descriptor.revision != *revision || descriptor.origin_hash.as_ref() != Some(hash)
             }
-
-            // Eviction keeps the last measured size. Retry only when it
-            // could fit, even across a manager restart.
-            if state.free.is_none() {
-                state.free = Some(residents(s, capacity).await?.1);
-            }
-            if state
-                .free
-                .is_some_and(|available| descriptor.bytes > available)
-            {
-                return Ok(());
-            }
-        } else {
-            // Stop offering a known obsolete version even if cloning fails.
-            // Never invalidate a foreground publication made during lookup.
+            None => descriptor.origin_hash.is_some(),
+        };
+        if obsolete {
+            // Stop offering an obsolete version even if cloning fails. Keep
+            // originless run seeds when there is no remote, and never undo a
+            // foreground publication made during lookup.
             let _guard = lock().lock().await;
             if latest(&s.config, project).await? != previous {
                 return Ok(());
@@ -500,6 +503,28 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
             tokio::fs::remove_file(&index).await?;
             previous = None;
             state.free = None;
+        }
+    }
+
+    let Some((revision, origin, origin_hash)) = remote else {
+        return Ok(());
+    };
+    if let Some(descriptor) = &previous {
+        state.oversized.remove(&project_key);
+        if cached(data, descriptor).await?.is_some() {
+            return Ok(());
+        }
+
+        // Eviction keeps the last measured size. Retry only when it
+        // could fit, even across a manager restart.
+        if state.free.is_none() {
+            state.free = Some(residents(s, capacity).await?.1);
+        }
+        if state
+            .free
+            .is_some_and(|available| descriptor.bytes > available)
+        {
+            return Ok(());
         }
     }
 
@@ -696,6 +721,55 @@ mod tests {
             .await
             .unwrap();
         s
+    }
+
+    #[tokio::test]
+    async fn unreadable_index_preserves_residents_without_blocking_spare_capacity() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let projects = [
+            repository(&s, &root.path().join("first"), 1).await,
+            repository(&s, &root.path().join("second"), 2).await,
+            repository(&s, &root.path().join("third"), 3).await,
+        ];
+        let capacity = 640 * 1024;
+        let data = &s.config.data_dir;
+        let first = sweep(&s, &projects[..1], capacity).await;
+        let index = data
+            .join("project-archives")
+            .join(format!("{}.json", first[0].key));
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+
+        let others = sweep(&s, &projects[1..], capacity).await;
+        assert!(available(data, &first).await.unwrap());
+        assert!(available(data, &others[..1]).await.unwrap());
+        assert!(!available(data, &others[1..]).await.unwrap());
+        assert_eq!(sweep(&s, &projects[1..], capacity).await, others);
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn removed_origin_retires_remote_offer_but_preserves_originless_seed() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let project = repository(&s, &path, 1).await;
+        let mut state = Maintenance::new(CACHE_BYTES);
+        refresh(&s, &project, &mut state).await.unwrap();
+        let old = latest(&s.config, &project).await.unwrap().unwrap();
+
+        git(&path, &["remote", "remove", "origin"]);
+        refresh(&s, &project, &mut state).await.unwrap();
+        assert!(latest(&s.config, &project).await.unwrap().is_none());
+
+        let (local, _) = build(&s.config, &project, &path, &old.revision)
+            .await
+            .unwrap();
+        assert!(local.origin_hash.is_none());
+        refresh(&s, &project, &mut state).await.unwrap();
+        assert_eq!(latest(&s.config, &project).await.unwrap(), Some(local));
+        s.shutdown.cancel();
     }
 
     #[tokio::test]

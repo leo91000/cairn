@@ -243,20 +243,10 @@ async fn prune_except(
     capacity: u64,
     keep: &HashSet<PathBuf>,
 ) -> Result<()> {
-    let directory = root.join("project-archives");
-    crate::skills::private_dir(&directory).await?;
-    let mut files = Vec::new();
-    let mut bytes = reserve;
-    let mut entries = tokio::fs::read_dir(directory).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        if entry.path().extension().is_some_and(|value| value == "zip")
-            && entry.file_type().await?.is_file()
-        {
-            let metadata = entry.metadata().await?;
-            bytes = bytes.saturating_add(metadata.len());
-            files.push((metadata.modified()?, entry.path(), metadata.len()));
-        }
-    }
+    let mut files = archive_files(root).await?;
+    let mut bytes = files.iter().fold(reserve, |total, (_, _, length)| {
+        total.saturating_add(*length)
+    });
     files.sort_by_key(|(modified, _, _)| *modified);
     for (_, path, length) in files {
         if bytes <= capacity {
@@ -273,6 +263,22 @@ async fn prune_except(
         ));
     }
     Ok(())
+}
+
+async fn archive_files(root: &Path) -> Result<Vec<(std::time::SystemTime, PathBuf, u64)>> {
+    let directory = root.join("project-archives");
+    crate::skills::private_dir(&directory).await?;
+    let mut files = Vec::new();
+    let mut entries = tokio::fs::read_dir(directory).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.path().extension().is_some_and(|value| value == "zip")
+            && entry.file_type().await?.is_file()
+        {
+            let metadata = entry.metadata().await?;
+            files.push((metadata.modified()?, entry.path(), metadata.len()));
+        }
+    }
+    Ok(files)
 }
 
 /// Free unpinned disposable objects against actual shared-pool pressure, not
