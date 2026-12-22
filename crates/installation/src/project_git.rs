@@ -130,7 +130,7 @@ pub fn https_remote(raw: &str) -> Option<String> {
 }
 
 /// The remote Git uses: HTTPS when some credential serves it, the original otherwise.
-fn remote(raw: &str, credentials: &[GitAccess]) -> Result<String> {
+pub(crate) fn remote(raw: &str, credentials: &[GitAccess]) -> Result<String> {
     let https = https_remote(raw);
     if let Some(https) = &https
         && (raw.starts_with("http:")

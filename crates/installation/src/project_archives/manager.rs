@@ -473,12 +473,10 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
 
     let source = Path::new(text(project, "path"));
     let mut previous = latest(&s.config, project).await?;
-    let remote = crate::project_git::remote_revision(source, project, &s.config, &credentials)
-        .await?
-        .map(|(revision, origin)| {
-            let hash = blake3::hash(origin.as_bytes()).to_hex().to_string();
-            (revision, origin, hash)
-        });
+    let remote =
+        crate::project_git::remote_revision(source, project, &s.config, &credentials).await;
+    let hash_origin = |origin: &str| blake3::hash(origin.as_bytes()).to_hex().to_string();
+
     let data = &s.config.data_dir;
     let project_key = key(project);
     let index = data
@@ -487,10 +485,19 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
 
     if let Some(descriptor) = &previous {
         let obsolete = match &remote {
-            Some((revision, _, hash)) => {
-                descriptor.revision != *revision || descriptor.origin_hash.as_ref() != Some(hash)
+            Ok(Some((revision, origin))) => {
+                descriptor.revision != *revision
+                    || descriptor.origin_hash.as_ref() != Some(&hash_origin(origin))
             }
-            None => descriptor.origin_hash.is_some(),
+            Ok(None) => descriptor.origin_hash.is_some(),
+            // A new remote may be unreachable. Keep a matching offer on
+            // transient network failures, but retire a known origin change.
+            Err(_) => crate::project_git::origin(source, &s.config)
+                .await
+                .and_then(|raw| crate::project_git::remote(&raw, &credentials).ok())
+                .is_some_and(|origin| {
+                    descriptor.origin_hash.as_ref() != Some(&hash_origin(&origin))
+                }),
         };
         if obsolete {
             // Stop offering an obsolete version even if cloning fails. Keep
@@ -506,12 +513,13 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         }
     }
 
-    let Some((revision, origin, origin_hash)) = remote else {
+    let Some((revision, origin)) = remote? else {
         return Ok(());
     };
+    let origin_hash = hash_origin(&origin);
     if let Some(descriptor) = &previous {
-        state.oversized.remove(&project_key);
         if cached(data, descriptor).await?.is_some() {
+            state.oversized.remove(&project_key);
             return Ok(());
         }
 
@@ -585,6 +593,14 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
     if latest(&s.config, project).await? != previous {
         return Ok(());
     }
+    // Repacking an immutable run seed can restore the exact same hash
+    // without changing its descriptor while a fresh clone is being packed.
+    if let Some(descriptor) = &previous
+        && cached(data, descriptor).await?.is_some()
+    {
+        return Ok(());
+    }
+
     let (keep, available) = residents(s, capacity).await?;
     state.free = Some(available);
     if bytes <= available {
@@ -759,6 +775,29 @@ mod tests {
         refresh(&s, &project, &mut state).await.unwrap();
         let old = latest(&s.config, &project).await.unwrap().unwrap();
 
+        // An unavailable branch on the same origin is retryable. An
+        // unreachable replacement must not keep the old remote's offer.
+        git(&path, &["branch", "-m", "other"]);
+        assert!(refresh(&s, &project, &mut state).await.is_err());
+        assert_eq!(
+            latest(&s.config, &project).await.unwrap(),
+            Some(old.clone())
+        );
+        git(&path, &["branch", "-m", "main"]);
+        let missing = root.path().join("missing");
+        git(
+            &path,
+            &["remote", "set-url", "origin", missing.to_str().unwrap()],
+        );
+        assert!(refresh(&s, &project, &mut state).await.is_err());
+        assert!(latest(&s.config, &project).await.unwrap().is_none());
+
+        git(
+            &path,
+            &["remote", "set-url", "origin", path.to_str().unwrap()],
+        );
+        refresh(&s, &project, &mut state).await.unwrap();
+        assert!(latest(&s.config, &project).await.unwrap().is_some());
         git(&path, &["remote", "remove", "origin"]);
         refresh(&s, &project, &mut state).await.unwrap();
         assert!(latest(&s.config, &project).await.unwrap().is_none());
@@ -778,11 +817,25 @@ mod tests {
         let s = service(&root).await;
         let path = root.path().join("repo");
         let project = repository(&s, &path, 1).await;
-        let mut state = Maintenance::new(64 * 1024);
-        refresh(&s, &project, &mut state).await.unwrap();
-        assert!(latest(&s.config, &project).await.unwrap().is_none());
+        // An older clone of the same revision may have fit before eviction.
+        let mut hint = sweep(&s, std::slice::from_ref(&project), CACHE_BYTES)
+            .await
+            .remove(0);
+        std::fs::remove_file(hint.path(&s.config.data_dir)).unwrap();
+        hint.bytes = 32 * 1024;
+        let index = s
+            .config
+            .data_dir
+            .join("project-archives")
+            .join(format!("{}.json", hint.key));
+        std::fs::write(index, serde_json::to_vec(&hint).unwrap()).unwrap();
 
         let staging = s.config.data_dir.join("project-archive-staging");
+        std::fs::remove_dir(&staging).unwrap();
+        let mut state = Maintenance::new(64 * 1024);
+        refresh(&s, &project, &mut state).await.unwrap();
+        assert!(!available(&s.config.data_dir, &[hint]).await.unwrap());
+
         std::fs::remove_dir(&staging).unwrap();
         refresh(&s, &project, &mut state).await.unwrap();
         assert!(!staging.exists());
@@ -827,6 +880,41 @@ mod tests {
             Some(hot.clone())
         );
         assert!(available(&s.config.data_dir, &[hot]).await.unwrap());
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn restored_run_zip_wins_even_if_the_descriptor_is_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let project = repository(&s, &path, 1).await;
+        let revision = crate::project_git::revision(&path, &s.config)
+            .await
+            .unwrap();
+        let (original, _) = build(&s.config, &project, &path, &revision).await.unwrap();
+        std::fs::remove_file(original.path(&s.config.data_dir)).unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut state = Maintenance::new(384 * 1024);
+        state.packing = Some(barrier.clone());
+        let restore = async {
+            barrier.wait().await;
+            let (restored, _) = build(&s.config, &project, &path, &revision).await.unwrap();
+            assert_eq!(restored, original);
+            barrier.wait().await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(refresh(&s, &project, &mut state), restore)
+        })
+        .await
+        .expect("run archive restoration must not wait on a paused build");
+        result.unwrap();
+        assert_eq!(
+            latest(&s.config, &project).await.unwrap(),
+            Some(original.clone())
+        );
+        assert!(available(&s.config.data_dir, &[original]).await.unwrap());
         s.shutdown.cancel();
     }
 
