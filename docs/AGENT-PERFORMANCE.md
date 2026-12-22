@@ -43,9 +43,10 @@ coding-engine turn or a successful execution.
 | `agent_prepare` | Marking running, access validation, workspace setup, session lookup |
 | `workspace_prepare` | Execution restoration, account home, environment, MCP configuration |
 | `runner_prepare` | Placement, materialization, plan writing, remote preparation, placement commit |
-| `runner_entry` | Guest toolchain preparation before the chat adapter starts |
+| `runner_entry` | Guest toolchain preparation before the chat adapter starts; `started_at_ms` is wall-clock time |
+| `engine_startup` | From the adapter's start to the first `thread.started`, by phase, for every engine; see [Engine startup](#engine-startup) |
 | `account_broker` | Time to acquire managed tokens, before native account login |
-| `mcp_startup` | Manager HTTP handling of authenticated initialize/tools-list requests, including authorization and dispatch; fixed endpoint category, optional gateway connection UUID |
+| `mcp_startup` | Manager HTTP handling of authenticated initialize and listing requests, including authorization and dispatch; fixed endpoint category, optional gateway connection UUID |
 | `codex_rpc` / `mcp_rpc` | Request start and completion, method, local request ID, elapsed time, outbound queue time, deadline and success; no parameters or result |
 | `codex_transport` | Native HTTP/WebSocket request interval and status, plus selected thread startup phases; fixed endpoint category and sanitized thread UUID only |
 | `account_admission` | Manager-side account initialization, eligible-account lookup, required quota refresh, serialized selection and preparation; distinct from guest broker token acquisition |
@@ -360,6 +361,31 @@ items. Memory tracking performs no database writes; adapter stderr uses the
 existing bounded diagnostic recording path. Logs never include prompts, tool
 commands, arguments, outputs, paths, URLs, credentials, arbitrary item types or
 error text.
+
+## Engine startup
+
+`engine_startup` splits the time between the adapter's start inside the environment
+and the session its engine opens. Each phase ends with `phase_completed`; the last
+one ends with `completed`, or `incomplete` when no session opened. Records contain
+the run and attempt IDs, the engine, `phase_ms`, `total_ms` and `started_at_ms`.
+
+| Phase | Codex | Claude Code | OpenCode | Antigravity |
+| --- | --- | --- | --- | --- |
+| `adapter_prepare` | Saved state and settings | Saved state, account and settings | Saved state, account and settings | Saved state, account and private home |
+| `sandbox_check` | Native sandbox probe of a new conversation | – | – | – |
+| `engine_start` | Process start to initialization | Process start to first output | Process start, health and migration | Version check to initialization |
+| `account_login` | Managed account sign-in | – | – | – |
+| `session_open` | Model lookup and thread start | MCP connections and their listings | Session creation | Sign-in and session creation |
+
+An Antigravity launch without ACP has no `session_open`: its first event names the
+session. An engine started again within an attempt repeats its phases.
+
+To break down a first message in production, line up three records by wall-clock
+time: the controller's [bootstrap report](NATIVE-BOOTSTRAP-OBSERVATION.md) with its
+`startedAt`, then `runner_entry` and `engine_startup` with `started_at_ms`. Their
+gaps are the unit launch and the start of the adapter process. For Claude Code,
+compare `session_open` with the `mcp_startup` records of the same period, which
+name the slow connection and method.
 
 ## Reading a slow run
 

@@ -20,6 +20,8 @@ use std::{
 };
 use tokio::time::{Instant, timeout_at};
 
+pub(crate) mod listings;
+
 const REFRESH_AFTER: Duration = Duration::from_secs(60);
 const EXPIRES_AFTER: Duration = Duration::from_secs(300);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -47,6 +49,7 @@ pub(crate) struct Catalogs {
     entries: Mutex<HashMap<String, Entry>>,
     refreshing: Arc<Mutex<HashSet<String>>>,
     publications: Mutex<HashMap<(String, Identity), Weak<AtomicBool>>>,
+    listings: listings::Listings,
 }
 
 pub(crate) struct CataloguePublication {
@@ -172,6 +175,7 @@ impl Catalogs {
 
     pub(crate) fn invalidate(&self, id: &str) {
         self.entries.lock().unwrap().remove(id);
+        self.listings.invalidate(id);
     }
 
     pub(crate) fn invalidate_matching(
@@ -202,6 +206,8 @@ impl Catalogs {
         {
             entries.remove(id);
         }
+        drop(entries);
+        self.listings.invalidate(id);
     }
 
     /// Update the entry that requested refresh. A newer cold or management

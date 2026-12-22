@@ -1,0 +1,331 @@
+use super::*;
+use crate::{common::McpFixture, config::MAIN_AGENT_ID, runs::RunChanges, validation::text};
+use axum::{
+    Json, Router,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use cairn_contracts::RunStatus;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use tokio::sync::Notify;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+/// A remote server that counts what reaches it and can hold or refuse requests.
+#[derive(Default)]
+struct Upstream {
+    prompts: AtomicUsize,
+    resources: AtomicUsize,
+    tools: AtomicUsize,
+    without_prompts: AtomicBool,
+    paginated: AtomicBool,
+    denied: AtomicBool,
+    hold_call: AtomicBool,
+    hold_prompts: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+impl Upstream {
+    async fn answer(&self, request: Value) -> Response {
+        let result = match text(&request, "method") {
+            "server/discover" => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            "initialize" => {
+                let mut capabilities = json!({ "tools": {}, "resources": {}, "prompts": {} });
+                if self.without_prompts.load(Ordering::SeqCst) {
+                    capabilities.as_object_mut().unwrap().remove("prompts");
+                }
+                json!({
+                    "protocolVersion": crate::mcp_client::LEGACY,
+                    "capabilities": capabilities,
+                })
+            }
+            "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+            "tools/list" => {
+                self.tools.fetch_add(1, Ordering::SeqCst);
+                json!({ "tools": [{ "name": "act", "inputSchema": { "type": "object" } }] })
+            }
+            "tools/call" => {
+                if self.hold_call.load(Ordering::SeqCst) {
+                    self.hold().await;
+                }
+                json!({ "content": [] })
+            }
+            "prompts/list" => {
+                let read = self.prompts.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.denied.load(Ordering::SeqCst) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                if self.hold_prompts.load(Ordering::SeqCst) {
+                    self.hold().await;
+                }
+                let mut listing = json!({ "prompts": [{ "name": format!("read-{read}") }] });
+                if self.paginated.load(Ordering::SeqCst) {
+                    listing["nextCursor"] = "page-2".into();
+                }
+                listing
+            }
+            "resources/list" => {
+                self.resources.fetch_add(1, Ordering::SeqCst);
+                json!({ "resources": [] })
+            }
+            method => panic!("unexpected MCP method {method}"),
+        };
+        Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })).into_response()
+    }
+
+    async fn hold(&self) {
+        self.entered.notify_one();
+        self.release.notified().await;
+    }
+
+    async fn entered(&self) {
+        tokio::time::timeout(WAIT, self.entered.notified())
+            .await
+            .expect("the request must reach the server");
+    }
+
+    fn prompts(&self) -> usize {
+        self.prompts.load(Ordering::SeqCst)
+    }
+}
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    s: Arc<Service>,
+    upstream: Arc<Upstream>,
+    id: String,
+    run: String,
+    bearer: String,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let upstream = Arc::new(Upstream::default());
+        let server = upstream.clone();
+        let router = Router::new().route(
+            "/mcp",
+            post(move |Json(request): Json<Value>| {
+                let server = server.clone();
+                async move { server.answer(request).await }
+            }),
+        );
+        let (listener, address) = crate::common::bind().await;
+        crate::common::serve(listener, router);
+
+        let root = tempfile::tempdir().unwrap();
+        crate::common::managed_codex_home(&root.path().join("home"));
+        let s = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let connection = s
+            .mcp_fixture(
+                json!({
+                    "name": "Listing fixture",
+                    "url": format!("http://{address}/mcp"),
+                    "allowPrivateNetwork": true,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let chat = s
+            .chat_create(json!({ "agentId": MAIN_AGENT_ID }))
+            .await
+            .unwrap();
+        let run = text(&chat, "id").to_owned();
+        s.chat_send(
+            &run,
+            json!({ "id": crate::config::id(), "text": "Fixture only" }),
+        )
+        .await
+        .unwrap();
+        s.chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        s.store
+            .change_run(&run, RunChanges::status(RunStatus::Running))
+            .await
+            .unwrap();
+        let configuration = s
+            .mcps
+            .run_configuration(&s, &s.store.run(&run).await.unwrap())
+            .await
+            .unwrap();
+        Self {
+            id: text(&connection, "id").to_owned(),
+            bearer: text(&configuration["env"], crate::mcps::RUN_TOKEN_ENV).to_owned(),
+            _root: root,
+            s,
+            upstream,
+            run,
+        }
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        tokio::time::timeout(
+            WAIT,
+            crate::mcp_server::proxy(&self.s, &self.id, &self.bearer, method, params),
+        )
+        .await
+        .expect("the gateway must answer")
+    }
+
+    async fn first_prompt(&self) -> String {
+        let listing = self.request("prompts/list", json!({})).await.unwrap();
+        text(&listing["prompts"][0], "name").to_owned()
+    }
+
+    async fn call(&self) {
+        self.request("tools/call", json!({ "name": "act", "arguments": {} }))
+            .await
+            .unwrap();
+    }
+}
+
+#[test]
+fn only_a_first_page_can_be_served_from_the_gateway() {
+    for params in [
+        Value::Null,
+        json!({}),
+        json!({ "_meta": { "progressToken": 1 }, "cursor": null }),
+    ] {
+        assert_eq!(first_page("prompts/list", &params), Some("prompts/list"));
+    }
+    assert_eq!(
+        first_page("prompts/list", &json!({ "cursor": "page-2" })),
+        None
+    );
+    assert_eq!(first_page("resources/read", &json!({})), None);
+    assert_eq!(first_page("tools/list", &json!({})), None);
+}
+
+#[tokio::test]
+async fn a_listing_is_reused_until_a_tool_call_or_a_connection_change() {
+    let fixture = Fixture::new().await;
+    assert_eq!(fixture.first_prompt().await, "read-1");
+    assert_eq!(fixture.first_prompt().await, "read-1");
+    assert_eq!(fixture.upstream.prompts(), 1);
+
+    fixture.call().await;
+    assert_eq!(fixture.first_prompt().await, "read-2");
+
+    fixture.s.mcps.gateway_catalogs.invalidate(&fixture.id);
+    assert_eq!(fixture.first_prompt().await, "read-3");
+}
+
+#[tokio::test]
+async fn a_stored_listing_is_refused_once_the_grant_is_revoked() {
+    let fixture = Fixture::new().await;
+    fixture.first_prompt().await;
+    fixture
+        .s
+        .mcps
+        .revoke_run(&fixture.s, &fixture.run)
+        .await
+        .unwrap();
+    assert!(fixture.request("prompts/list", json!({})).await.is_err());
+    assert_eq!(fixture.upstream.prompts(), 1);
+}
+
+#[tokio::test]
+async fn another_agents_call_neither_delays_a_listing_nor_leaves_it_stored() {
+    let fixture = Fixture::new().await;
+    fixture.upstream.hold_call.store(true, Ordering::SeqCst);
+    let call = fixture.call();
+    let listed_during_call = async {
+        fixture.upstream.entered().await;
+        let name = fixture.first_prompt().await;
+        fixture.upstream.release.notify_one();
+        name
+    };
+    let ((), name) = tokio::join!(call, listed_during_call);
+    assert_eq!(name, "read-1");
+    // The call may have changed the prompts after they were read.
+    assert_eq!(fixture.first_prompt().await, "read-2");
+}
+
+#[tokio::test]
+async fn a_listing_read_across_a_call_is_not_stored() {
+    let fixture = Fixture::new().await;
+    fixture.upstream.hold_prompts.store(true, Ordering::SeqCst);
+    let called_during_listing = async {
+        fixture.upstream.entered().await;
+        fixture.call().await;
+        fixture.upstream.hold_prompts.store(false, Ordering::SeqCst);
+        fixture.upstream.release.notify_one();
+    };
+    let (name, ()) = tokio::join!(fixture.first_prompt(), called_during_listing);
+    assert_eq!(name, "read-1");
+    assert_eq!(fixture.first_prompt().await, "read-2");
+}
+
+#[tokio::test]
+async fn partial_and_denied_listings_are_not_stored() {
+    let fixture = Fixture::new().await;
+    fixture.upstream.paginated.store(true, Ordering::SeqCst);
+    let first = fixture.request("prompts/list", json!({})).await.unwrap();
+    assert_eq!(first["nextCursor"], "page-2");
+    assert_eq!(fixture.first_prompt().await, "read-2");
+
+    fixture.upstream.paginated.store(false, Ordering::SeqCst);
+    fixture.first_prompt().await;
+    fixture
+        .s
+        .mcps
+        .gateway_catalogs
+        .listings
+        .invalidate(&fixture.id);
+    fixture.upstream.denied.store(true, Ordering::SeqCst);
+    assert!(fixture.request("prompts/list", json!({})).await.is_err());
+    assert!(fixture.request("prompts/list", json!({})).await.is_err());
+    assert_eq!(fixture.upstream.prompts(), 5);
+}
+
+#[tokio::test]
+async fn a_server_without_prompts_lists_none() {
+    let fixture = Fixture::new().await;
+    fixture
+        .upstream
+        .without_prompts
+        .store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        let listing = fixture.request("prompts/list", json!({})).await.unwrap();
+        assert_eq!(listing, json!({ "prompts": [] }));
+    }
+    assert_eq!(fixture.upstream.prompts(), 0);
+}
+
+#[tokio::test]
+async fn an_engine_joins_the_listings_its_launch_already_requested() {
+    let fixture = Fixture::new().await;
+    fixture.upstream.hold_prompts.store(true, Ordering::SeqCst);
+    prepare(&fixture.s, &fixture.bearer, true);
+    fixture.upstream.entered().await;
+    fixture.upstream.hold_prompts.store(false, Ordering::SeqCst);
+    let release = async { fixture.upstream.release.notify_one() };
+    let (name, ()) = tokio::join!(fixture.first_prompt(), release);
+    assert_eq!(name, "read-1");
+    fixture.request("resources/list", json!({})).await.unwrap();
+    fixture.request("tools/list", json!({})).await.unwrap();
+    assert_eq!(fixture.upstream.prompts(), 1);
+    assert_eq!(fixture.upstream.resources.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.upstream.tools.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_launch_that_waits_only_for_tools_prepares_nothing_else() {
+    let fixture = Fixture::new().await;
+    prepare(&fixture.s, &fixture.bearer, false);
+    tokio::time::timeout(WAIT, async {
+        while fixture.upstream.tools.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.request("tools/list", json!({})).await.unwrap();
+    assert_eq!(fixture.upstream.prompts(), 0);
+    assert_eq!(fixture.upstream.resources.load(Ordering::SeqCst), 0);
+}
