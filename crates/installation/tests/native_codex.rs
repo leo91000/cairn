@@ -5,7 +5,12 @@ mod codex_model;
 mod common;
 
 use axum::{Json, Router, body::Bytes, http::StatusCode, response::IntoResponse, routing::post};
-use cairn_installation::{chat_process, config::Config};
+use cairn_installation::{
+    chat_process,
+    coding_agent::mcp::{Configuration, Server},
+    config::Config,
+    provider::Provider,
+};
 use codex_model::{codex_exec, codex_message, codex_model, codex_reply};
 use serde_json::{Value, json};
 use std::{
@@ -22,7 +27,7 @@ const REPLY: &str = "First check finished.";
 const RESUMED: &str = "Second check finished.";
 
 // A new endpoint and reply each turn prove the resumed thread uses its new MCP lease.
-// Both tools would succeed if called. Only the read-only one should reach the server.
+// Both servers would accept either call. Only Cairn should receive the write.
 fn mcp(echo: String, calls: Arc<Mutex<Vec<Value>>>) -> Router {
     Router::new().route(
         "/mcp",
@@ -69,6 +74,7 @@ fn mcp(echo: String, calls: Arc<Mutex<Vec<Value>>>) -> Router {
 async fn turn(
     root: &Path,
     binary: String,
+    sandbox: &str,
     session: Value,
     id: &str,
     text: &str,
@@ -83,6 +89,28 @@ async fn turn(
     let calls = Arc::new(Mutex::new(Vec::new()));
     let result_text = format!("{id}:ping");
     let (url, server) = common::serve_locally(mcp(result_text.clone(), calls.clone())).await;
+    let mut configuration = Configuration::new("fixture-token".into());
+    for name in ["cairn_workspace", "cairn_probe"] {
+        configuration.servers.insert(
+            name.into(),
+            Server::Http {
+                url: format!("{url}/mcp"),
+                timeout: None,
+                enabled_tools: None,
+            },
+        );
+    }
+    let adapter = Provider::Codex.adapter();
+    let native = adapter.mcp_configuration(&configuration).unwrap();
+    let mut chat = adapter.chat_mcp(&native);
+    for server in chat["codexConfig"]["mcp_servers"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        server["required"] = true.into();
+    }
+
     let plan = json!({
         "sessionId": session,
         "execution": { "messageId": id, "text": text, "recovery": false, "attachments": [] },
@@ -92,17 +120,10 @@ async fn turn(
         "cwd": workspace,
         "model": "",
         "reasoning": "medium",
-        "sandbox": "workspace-write",
+        "sandbox": sandbox,
         "writableRoots": [workspace],
         "args": [],
-        "codexConfig": {
-            "mcp_servers": {
-                "probe": {
-                    "url": format!("{url}/mcp"),
-                    "required": true,
-                },
-            },
-        },
+        "codexConfig": chat["codexConfig"],
     });
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(256);
@@ -130,18 +151,18 @@ async fn turn(
     let events = events.await.unwrap();
     server.abort();
 
-    assert_eq!(*calls.lock().unwrap(), ["lookup"]);
-    let completed = |tool: &str| {
+    assert_eq!(*calls.lock().unwrap(), ["lookup", "change"]);
+    let completed = |server: &str, tool: &str| {
         events
             .iter()
             .filter(|event| event["type"] == "item.completed")
             .map(|event| &event["item"])
             .find(|item| {
-                item["type"] == "mcp_tool_call" && item["server"] == "probe" && item["tool"] == tool
+                item["type"] == "mcp_tool_call" && item["server"] == server && item["tool"] == tool
             })
             .unwrap_or_else(|| panic!("missing completed MCP call for {tool}"))
     };
-    let change = completed("change");
+    let change = completed("cairn_probe", "change");
     assert_eq!(change["status"], "failed");
     assert!(
         change["error"]["message"]
@@ -149,7 +170,10 @@ async fn turn(
             .unwrap()
             .contains("approval")
     );
-    let lookup = completed("lookup");
+    let lookup = completed("cairn_probe", "lookup");
+    let internal = completed("cairn_workspace", "change");
+    assert_eq!(internal["status"], "completed");
+    assert_eq!(internal["result"]["content"][0]["text"], result_text);
     assert_eq!(lookup["status"], "completed");
     assert_eq!(lookup["result"]["content"][0]["text"], result_text);
     assert!(
@@ -170,6 +194,12 @@ async fn turn(
 #[tokio::test]
 #[ignore = "requires CODEX_NATIVE_BIN"]
 async fn native_codex_resumes_with_history_mcp_and_approval_policy() {
+    for sandbox in ["workspace-write", "read-only"] {
+        check_resume(sandbox).await;
+    }
+}
+
+async fn check_resume(sandbox: &str) {
     let first = std::env::var("CODEX_NATIVE_BIN").expect("set CODEX_NATIVE_BIN");
     let second = std::env::var("CODEX_NATIVE_RESUME_BIN").unwrap_or_else(|_| first.clone());
     let root = TempDir::new().unwrap();
@@ -186,18 +216,19 @@ async fn native_codex_resumes_with_history_mcp_and_approval_policy() {
             let request: Value = serde_json::from_slice(&body).unwrap();
             let input = request["input"].as_array().unwrap();
             let mut requests = recorded.lock().unwrap();
-            // Each turn requests escalation, a write and a lookup, then replies.
+            // Each turn requests escalation, a third-party write and lookup, and a Cairn write, then replies.
             let item = match requests.len() {
-                0 | 4 => codex_exec(
+                0 | 5 => codex_exec(
                     r#"text(await tools.exec_command({
                     cmd: "touch escalated",
                     sandbox_permissions: "require_escalated",
                     justification: "Probe approval",
                 }));"#,
                 ),
-                1 | 5 => codex_exec("text(await tools.mcp__probe__change({}));"),
-                2 | 6 => codex_exec("text(await tools.mcp__probe__lookup({}));"),
-                3 => codex_message(REPLY),
+                1 | 6 => codex_exec("text(await tools.mcp__cairn_probe__change({}));"),
+                2 | 7 => codex_exec("text(await tools.mcp__cairn_probe__lookup({}));"),
+                3 | 8 => codex_exec("text(await tools.mcp__cairn_workspace__change({}));"),
+                4 => codex_message(REPLY),
                 _ => codex_message(RESUMED),
             };
             requests.push(input.clone());
@@ -224,15 +255,24 @@ wire_api = "responses"
     )
     .unwrap();
 
-    let thread = turn(root, first, Value::Null, "first", FIRST, REPLY).await;
+    let thread = turn(root, first, sandbox, Value::Null, "first", FIRST, REPLY).await;
     assert!(!thread.as_str().unwrap().is_empty());
-    let resumed = turn(root, second, thread.clone(), "second", SECOND, RESUMED).await;
+    let resumed = turn(
+        root,
+        second,
+        sandbox,
+        thread.clone(),
+        "second",
+        SECOND,
+        RESUMED,
+    )
+    .await;
     assert_eq!(thread, resumed);
     server.abort();
 
     let inputs = inputs.lock().unwrap();
-    assert_eq!(inputs.len(), 8);
-    for (requests, expected) in inputs.chunks_exact(4).zip(["first:ping", "second:ping"]) {
+    assert_eq!(inputs.len(), 10);
+    for (requests, expected) in inputs.chunks_exact(5).zip(["first:ping", "second:ping"]) {
         for request in &requests[1..3] {
             let item = request.last().unwrap();
             assert_eq!(item["type"], "custom_tool_call_output");
@@ -249,7 +289,7 @@ wire_api = "responses"
 
     // Before the second turn calls any tool, the model must see both messages,
     // the first assistant answer and the original tool result in the same thread.
-    let resumed_input = &inputs[4];
+    let resumed_input = &inputs[5];
     for (role, text) in [("user", FIRST), ("assistant", REPLY), ("user", SECOND)] {
         assert!(
             resumed_input

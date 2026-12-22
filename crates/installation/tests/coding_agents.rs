@@ -21,6 +21,14 @@ fn adapters_preserve_native_mcp_permissions_and_thread_credentials() {
         },
     );
     configuration.servers.insert(
+        "cairn_installation".into(),
+        Server::Http {
+            url: "http://127.0.0.1:5202/mcp-installation".into(),
+            timeout: None,
+            enabled_tools: None,
+        },
+    );
+    configuration.servers.insert(
         "cairn_selected".into(),
         Server::Stdio {
             command: "fixture-tool".into(),
@@ -41,6 +49,14 @@ fn adapters_preserve_native_mcp_permissions_and_thread_credentials() {
                 assert!(native.get("claudeMcps").is_none());
                 let workspace = &chat["codexConfig"]["mcp_servers"]["cairn_workspace"];
                 assert_eq!(workspace["tool_timeout_sec"], 3660);
+                assert_eq!(workspace["default_tools_approval_mode"], "approve");
+                let installation = &chat["codexConfig"]["mcp_servers"]["cairn_installation"];
+                assert_eq!(installation["default_tools_approval_mode"], "approve");
+                assert!(
+                    chat["codexConfig"]["mcp_servers"]["cairn_selected"]
+                        .get("default_tools_approval_mode")
+                        .is_none()
+                );
                 assert_eq!(
                     workspace["http_headers"]["Authorization"],
                     "Bearer synthetic-run-token"
