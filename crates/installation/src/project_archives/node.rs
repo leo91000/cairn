@@ -425,7 +425,8 @@ async fn stage_files(
     let staging = tempfile::Builder::new()
         .prefix(crate::native::disk::SEED_TEMP_PREFIX)
         .tempdir_in(data.join("runs"))?;
-    let admission = crate::native::ingress::Admission::staging(&data, &state, staging.path())?;
+    let admission =
+        crate::native::ingress::Admission::archive_staging(&data, &state, staging.path(), active)?;
     if peak <= available && admission.reserve_staging(peak)? {
         // Only ordinary placements have an existing manager-side promise
         // for encoded objects. A private tree keeps partials out of cache
@@ -479,8 +480,7 @@ async fn stage_files(
         let _cache = await_preparation(stop, async { Ok(lock().lock().await) }).await?;
         check_preparing(stop)?;
         // The controller can lower its budget while storage is unlocked.
-        // Take a fresh sample including this receipt. Its inventory counts
-        // materialized ZIPs once and still covers any legacy expansion.
+        // Recheck actual usage, physical space and any legacy expansion.
         admission.for_staging_commit(&staging)?.admit(0)?;
         reservation.publishing_links()?;
         for descriptor in downloads {

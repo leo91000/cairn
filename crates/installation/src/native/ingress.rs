@@ -100,6 +100,7 @@ pub(crate) struct Admission {
     progress: Option<disk::PreparationProgress>,
     credit_progress: bool,
     staging_reservation: bool,
+    negotiated_archive: bool,
     submitted: u64,
     observation: Observation,
 }
@@ -131,6 +132,27 @@ impl Admission {
     /// Require persisted controller authority rather than inventing a fallback.
     pub(crate) fn staging(data: &Path, state: &Path, target: &Path) -> Result<Self> {
         Self::staging_with_sample(data, state, target, None)
+    }
+
+    /// Caller holds storage and has obtained the controller's staging budget.
+    /// A negotiated download must reserve its full bound before unlocking.
+    /// That promise already accounts for active grants. Recheck actual bytes
+    /// without also charging the startup receipts backing those grants.
+    pub(crate) fn archive_staging(
+        data: &Path,
+        state: &Path,
+        target: &Path,
+        negotiated: bool,
+    ) -> Result<Self> {
+        let sample = if negotiated {
+            let at = Instant::now();
+            Some((disk::actual_usage_sync(data, state)?, at))
+        } else {
+            None
+        };
+        let mut admission = Self::staging_with_sample(data, state, target, sample)?;
+        admission.negotiated_archive = negotiated;
+        Ok(admission)
     }
 
     pub(crate) fn staging_with_sample(
@@ -227,6 +249,7 @@ impl Admission {
             progress: None,
             credit_progress: false,
             staging_reservation: false,
+            negotiated_archive: false,
             submitted: 0,
             observation: Observation {
                 at: measured,
@@ -283,11 +306,12 @@ impl Admission {
     }
 
     /// Re-sample a completed, synced staging tree under the storage lock.
-    /// Include the full logical receipt (including legacy expansion) once.
+    /// Legacy controllers require a fresh check of the full expansion.
     /// Physical free space already reflects our blocks, so only peer claims
     /// can still consume it before we retire the receipt.
     pub(crate) fn for_staging_commit(self, target: &Path) -> Result<Self> {
-        let mut current = Self::staging(&self.data, &self.state, target)?;
+        let mut current =
+            Self::archive_staging(&self.data, &self.state, target, self.negotiated_archive)?;
 
         self.check_archive_limit(current.limit)?;
         current.progress = self.progress;
@@ -304,13 +328,18 @@ impl Admission {
     // The negotiated controller's original headroom included outstanding
     // workload grants. Raw usage cannot re-prove that bound after a cut.
     fn check_archive_limit(&self, limit: u64) -> Result<()> {
-        if limit < self.limit && disk::active_allowances_only(&self.state) {
+        if limit < self.limit
+            && (self.negotiated_archive || disk::active_allowances_only(&self.state))
+        {
             return Err(capacity_refusal());
         }
         Ok(())
     }
 
     pub(crate) fn admit_archive(&mut self, allocation: u64) -> Result<()> {
+        if allocation > self.reservation.saturating_sub(self.submitted) {
+            return Err(capacity_refusal());
+        }
         let limit = self.current_limit()?;
         self.check_archive_limit(limit)?;
         self.admit_with_limit(allocation, limit)
@@ -343,7 +372,9 @@ impl Admission {
 
         if self.observation.at.elapsed() >= Duration::from_millis(250) {
             let started = Instant::now();
-            let used = if self.staging_reservation {
+            let used = if self.negotiated_archive {
+                disk::actual_usage_sync(&self.data, &self.state)?
+            } else if self.staging_reservation {
                 let progress = self
                     .progress
                     .as_ref()
@@ -468,6 +499,48 @@ fn allocated(path: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reserved_archive_does_not_charge_a_materializing_grant_twice() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("data");
+        let state = temp.path().join("state");
+        let target = data.join("runs/.cairn-seed-archive");
+        std::fs::create_dir_all(&target)?;
+        std::fs::create_dir(&state)?;
+        std::fs::write(
+            state.join("storage-policy.json"),
+            br#"{"reserveMiB":64,"reservePercent":1}"#,
+        )?;
+        std::fs::write(
+            state.join("node-budget.json"),
+            br#"{"slots":4,"limits":{"cpu":2,"diskMiB":128,"memoryMiB":1024},"nativeModeProtocol":1}"#,
+        )?;
+        let mut admission = Admission::archive_staging(&data, &state, &target, true)?;
+        let archive = disk::Preparation::reserve_staging(
+            &state,
+            &crate::config::id(),
+            disk::MIB,
+            &data,
+            &target,
+            None,
+        )
+        .await?;
+        admission = admission.with_new_reservation(&archive)?;
+
+        // A 96 MiB grant covers this 80 MiB incoming copy. Materializing
+        // 64 MiB leaves the two independent promises well below 128 MiB.
+        let _startup =
+            disk::Preparation::reserve_on(&state, &crate::config::id(), 80 * disk::MIB, &data)
+                .await?;
+        std::fs::File::create(data.join("peer"))?.set_len(64 * disk::MIB)?;
+        assert!(disk::usage_sync(&data, &state)? > 128 * disk::MIB);
+        admission.observation.at = Instant::now() - Duration::from_secs(1);
+        admission.admit_archive(disk::MIB)?;
+        assert_eq!(admission.admit_archive(1).unwrap_err().status, 507);
+        admission.for_staging_commit(&target)?.admit(0)?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn archive_commit_counts_only_peer_physical_claims() -> Result<()> {
