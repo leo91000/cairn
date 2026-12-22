@@ -304,7 +304,7 @@ impl Admission {
     }
 
     pub(crate) fn reserve_staging(&self, bytes: u64) -> Result<bool> {
-        let peers = disk::physical_preparations(&self.state, &self.filesystem, None)?;
+        let peers = self.peer_reservations()?;
         let (total, free) = storage::policy::physical_space(&self.filesystem)?;
         let available = free
             .saturating_sub(disk::physical_reserve(

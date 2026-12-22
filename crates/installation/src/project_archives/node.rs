@@ -437,11 +437,12 @@ async fn stage_files(
         crate::native::ingress::Admission::archive_staging(&data, &state, staging.path(), active)?;
     use std::os::unix::fs::MetadataExt;
     let directory_credit = archive_directory_credit(staging.path().metadata()?.blocks());
-    if peak <= available && admission.reserve_staging(peak - directory_credit)? {
+    let unwritten = peak - directory_credit;
+    let reserved = if peak <= available && admission.reserve_staging(unwritten)? {
         // Only ordinary placements have an existing manager-side promise
         // for encoded objects. A private tree keeps partials out of cache
         // cleanup and binds crash recovery to this receipt's inode.
-        let mut reservation = Preparation::reserve_staging_with_credit(
+        let reservation = Preparation::reserve_staging_with_credit(
             &state,
             &crate::config::id(),
             peak,
@@ -451,7 +452,18 @@ async fn stage_files(
             directory_credit,
         )
         .await?;
-        let mut admission = admission.with_new_reservation(&reservation)?;
+        let admission = admission.with_new_reservation(&reservation)?;
+        // The receipt can itself allocate blocks on the control device.
+        // Recheck the remainder against peers only. If it no longer fits,
+        // retire the receipt before the ordinary serialized fallback.
+        admission
+            .reserve_staging(unwritten)?
+            .then_some((reservation, admission))
+    } else {
+        None
+    };
+
+    if let Some((mut reservation, mut admission)) = reserved {
         let staging = staging.keep();
 
         // Peer admission scans the receipt before the whole data tree,
@@ -718,7 +730,12 @@ mod tests {
         let free = 16 * 1024 - 2 * 4096;
         let remaining = peak - archive_directory_credit(8);
         assert_eq!(remaining, free);
-        assert!(remaining > free - 4096);
+        // The ordinary path can fit into 12 KiB without the receipt.
+        // Its first check fits, but the post-receipt check must fall back.
+        let ordinary = 12 * 1024;
+        assert_eq!(ordinary, peak);
+        assert_eq!(ordinary - 4096, remaining);
+        assert!(ordinary - 2 * 4096 < remaining);
         assert_eq!(archive_directory_credit(0), 0);
         assert_eq!(
             peak - archive_directory_credit(128),
