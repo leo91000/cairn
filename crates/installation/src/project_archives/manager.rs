@@ -353,12 +353,16 @@ pub(crate) async fn catalog(s: &Service, node: &str) -> Result<Vec<Archive>> {
 }
 
 async fn response(file: std::fs::File) -> Result<Response> {
+    let length = file.metadata()?.len();
+    // Amortize Tokio's blocking file reads without allocating a full buffer for tiny archives.
+    let capacity = length.clamp(1, 64 * 1024) as usize;
+
     Response::builder()
         .header("content-type", "application/zip")
-        .header("content-length", file.metadata()?.len())
-        .body(Body::from_stream(tokio_util::io::ReaderStream::new(
-            tokio::fs::File::from_std(file),
-        )))
+        .header("content-length", length)
+        .body(Body::from_stream(
+            tokio_util::io::ReaderStream::with_capacity(tokio::fs::File::from_std(file), capacity),
+        ))
         .map_err(Error::internal)
 }
 
@@ -509,6 +513,54 @@ pub(crate) async fn maintain(s: Arc<Service>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn archive_response_preserves_headers_and_bytes_across_read_boundaries() {
+        for length in [0, 17, 64 * 1024, 2 * 64 * 1024 + 19] {
+            let archive = tempfile::NamedTempFile::new().unwrap();
+            let bytes: Vec<_> = (0..length).map(|i| (i % 251) as u8).collect();
+            std::fs::write(archive.path(), &bytes).unwrap();
+
+            let reply = response(archive.reopen().unwrap()).await.unwrap();
+            assert_eq!(reply.headers()["content-type"], "application/zip");
+            assert_eq!(reply.headers()["content-length"], length.to_string());
+
+            let body = axum::body::to_bytes(reply.into_body(), length)
+                .await
+                .unwrap();
+            assert_eq!(body, bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_response_reads_one_bounded_batch_on_demand() {
+        use http_body_util::BodyExt;
+        use std::io::Seek;
+
+        let mut archive = tempfile::tempfile().unwrap();
+        archive.set_len(8 * 1024 * 1024).unwrap();
+        // The clone shares the file offset, so we can observe reads after dropping the body.
+        let mut body = response(archive.try_clone().unwrap())
+            .await
+            .unwrap()
+            .into_body();
+        assert_eq!(archive.stream_position().unwrap(), 0);
+
+        let chunk = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        drop(body);
+        assert_eq!(chunk.len(), 64 * 1024);
+        assert_eq!(archive.stream_position().unwrap(), chunk.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn archive_response_propagates_file_read_errors() {
+        let archive = tempfile::NamedTempFile::new().unwrap();
+        let write_only = std::fs::File::create(archive.path()).unwrap();
+        write_only.set_len(1).unwrap();
+
+        let body = response(write_only).await.unwrap().into_body();
+        assert!(axum::body::to_bytes(body, 1).await.is_err());
+    }
 
     #[tokio::test]
     async fn warm_checkout_and_run_offer_do_not_queue_behind_archive_publication() {
