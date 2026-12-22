@@ -16,7 +16,20 @@ struct BoundedFile {
     file: File,
     position: u64,
     limit: u64,
+    entry_limit: u64,
     exceeded: bool,
+}
+
+impl BoundedFile {
+    fn new(file: File, limit: u64) -> Self {
+        Self {
+            file,
+            position: 0,
+            limit,
+            entry_limit: u64::MAX,
+            exceeded: false,
+        }
+    }
 }
 
 impl Write for BoundedFile {
@@ -53,21 +66,37 @@ pub(super) fn pack(source: &Path, file: File) -> Result<u64> {
 }
 
 fn pack_bounded(source: &Path, file: File, limit: u64) -> Result<u64> {
+    encode(source, &mut BoundedFile::new(file, limit))
+}
+
+/// Only a confirmed format limit can suppress future speculative builds.
+/// In particular, keep filesystem errors retryable and preserve the original
+/// error for the normal foreground packer.
+pub(super) fn pack_for_refresh(source: &Path, file: File, limit: u64) -> Result<Option<u64>> {
+    // The writer uses the default non-ZIP64 file options. Detect this
+    // permanent limit before copying, instead of treating it as an I/O error.
     let mut output = BoundedFile {
-        file,
-        position: 0,
-        limit,
-        exceeded: false,
+        entry_limit: u64::from(u32::MAX),
+        ..BoundedFile::new(file, limit)
     };
+    match encode(source, &mut output) {
+        Ok(logical) => Ok(Some(logical)),
+        Err(error) if output.exceeded || error.status == 413 => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn encode(source: &Path, output: &mut BoundedFile) -> Result<u64> {
     let mut stored_pack = false;
-    let result = write_archive(source, &mut output, Some(&mut stored_pack));
+    let result = write_archive(source, output, Some(&mut stored_pack));
 
     // Samples can miss a compressible region. If the ZIP hit the hard
     // limit, give the original encoding one chance in the same temp file.
     if stored_pack && output.exceeded {
+        output.exceeded = false;
         output.file.set_len(0)?;
         output.rewind()?;
-        return write_archive(source, &mut output, None);
+        return write_archive(source, output, None);
     }
     result
 }
@@ -118,6 +147,7 @@ fn write_archive(
     mut stored_pack: Option<&mut bool>,
 ) -> Result<u64> {
     let limit = output.limit;
+    let entry_limit = output.entry_limit;
     let mut archive = ZipWriter::new(output);
     let mut pending = vec![source.to_owned()];
     let mut logical = 0u64;
@@ -167,6 +197,9 @@ fn write_archive(
                     .map_err(archive_error)?;
                 pending.push(path);
             } else if metadata.is_file() {
+                if metadata.len() > entry_limit {
+                    return Err(Error::too_large("Project file exceeds ZIP entry limit."));
+                }
                 let mut input = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW)
@@ -446,6 +479,31 @@ mod tests {
             zip.by_name(name).unwrap().compression(),
             zip::CompressionMethod::Deflated
         );
+    }
+
+    #[test]
+    fn refresh_rejects_an_oversized_zip_entry_before_copying_it() {
+        let root = tempfile::tempdir().unwrap();
+        File::create(root.path().join("sparse"))
+            .unwrap()
+            .set_len(u64::from(u32::MAX) + 1)
+            .unwrap();
+        let output = tempfile::tempfile().unwrap();
+        let result = pack_for_refresh(
+            root.path(),
+            output.try_clone().unwrap(),
+            super::super::CACHE_BYTES,
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert!(output.metadata().unwrap().len() < 1024);
+    }
+
+    #[test]
+    fn refresh_does_not_cache_io_errors_as_size_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        assert!(pack_for_refresh(&missing, tempfile::tempfile().unwrap(), 4096).is_err());
     }
 
     #[test]

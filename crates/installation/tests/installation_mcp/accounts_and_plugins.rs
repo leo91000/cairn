@@ -1910,3 +1910,74 @@ async fn installation_settings_and_audit_match_and_s3_settings_are_removed_on_ev
         "Removed settings must preserve the operator's existing storage configuration"
     );
 }
+
+#[tokio::test]
+async fn claude_aliases_use_the_new_models_efforts_across_all_transports() {
+    use cairn_installation::{accounts, claude, config::now};
+
+    let root = TempDir::new().unwrap();
+    let (s, client) = main_client(&root).await;
+    let public = common::relay_fixture::grant(&s, &["read"]).await;
+    let app = common::relay_fixture::router(s.clone()).await.unwrap();
+    let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
+
+    // Claude Code 2.1.355 aliases and levels from initialize, shared with web and Android.
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/model-contracts.json"
+    ))
+    .unwrap();
+    let mut catalog = corpus["catalogs"][4].clone();
+    catalog["checkedAt"] = now().into();
+    catalog["source"] = "fixture".into();
+    s.store.set(claude::CATALOG, catalog, None).await.unwrap();
+
+    // Neither the global nor the per-model preference for 5.5 applies to 5.6.
+    let cache = accounts::claude::account_home(&s.config, "fixture").join("cache/model-catalog");
+    std::fs::create_dir_all(&cache).unwrap();
+    let metadata = json!({
+        "fetchedAt": now(),
+        "catalog": {
+            "state": {
+                "model": "claude-opus-5-5",
+                "thinking": { "effort": "high" },
+                "thinking_by_model": [
+                    { "id": "claude-sonnet-5-5", "thinking": { "effort": "max" } }
+                ]
+            },
+            "config": {
+                "models": [
+                    { "id": "claude-opus-5-6", "runtime": { "default_effort": "medium" } },
+                    { "id": "claude-sonnet-5-6", "runtime": { "default_effort": "medium" } }
+                ]
+            }
+        }
+    });
+    std::fs::write(cache.join("fixture.json"), metadata.to_string()).unwrap();
+
+    let (status, http) = account_http(&app, &owner, "GET", "/api/claude/models", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    for alias in ["opus", "sonnet"] {
+        let row = http["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["model"] == alias)
+            .unwrap();
+        assert_eq!(row["resolvedModel"], format!("claude-{alias}-5-6"));
+        assert_eq!(row["defaultReasoningEffort"], "medium");
+        let levels: Vec<_> = row["supportedReasoningEfforts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| text(option, "reasoningEffort"))
+            .collect();
+        assert_eq!(levels, ["low", "medium", "high", "xhigh", "max"]);
+    }
+
+    for rpc in McpEndpoint::both(&app, &public, client.token()) {
+        let (_, response) = rpc
+            .call("list_models", json!({ "provider": "claude" }))
+            .await;
+        assert_eq!(result(&response), &http);
+    }
+}

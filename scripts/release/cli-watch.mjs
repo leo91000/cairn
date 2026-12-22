@@ -114,8 +114,6 @@ function engineReport({
   for (const other of others)
     lines.push(`- [${other.label}](${other.url}) **${other.version ?? 'unknown'}** (vs build — ${comparison(other.version, current)}).`)
 
-  if (id === 'claude' && engine.channel === 'stable')
-    lines.push('- Stable is intentional. Treat latest as advance notice only. See [Anthropic’s channels](https://code.claude.com/docs/en/setup#configure-release-channel).')
   if (id === 'opencode')
     lines.push('- [OpenCode v2](https://opencode.ai/docs/) uses `@opencode/cli`. The legacy `opencode-ai` tag tracks a different package.')
 
