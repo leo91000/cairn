@@ -97,9 +97,13 @@ fn vanished(error: &io::Error) -> bool {
 // Preserve errno for callers handling concurrent exits. Host paths belong
 // in the node log, never in the durable cleanup message sent to the manager.
 fn log_io(operation: &'static str, path: &Path) -> impl FnOnce(&io::Error) {
+    move |error| tracing::error!(operation, path = %path.display(), %error, "Native consumer inventory failed")
+}
+
+fn log_scan_error(operation: &'static str, path: &Path) -> impl FnOnce(&io::Error) {
     move |error| {
         if !vanished(error) {
-            tracing::error!(operation, path = %path.display(), %error, "Native consumer inventory failed");
+            log_io(operation, path)(error);
         }
     }
 }
@@ -109,7 +113,7 @@ fn directory(path: &Path) -> io::Result<File> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)
-        .inspect_err(log_io("open directory", path))
+        .inspect_err(log_scan_error("open directory", path))
 }
 
 fn descriptor(file: &File) -> PathBuf {
@@ -117,7 +121,7 @@ fn descriptor(file: &File) -> PathBuf {
 }
 
 fn read(path: &Path) -> io::Result<String> {
-    let file = File::open(path).inspect_err(log_io("open", path))?;
+    let file = File::open(path).inspect_err(log_scan_error("open", path))?;
     read_inventory(file, path)
 }
 
@@ -125,7 +129,7 @@ fn read_inventory(file: File, path: &Path) -> io::Result<String> {
     let mut value = String::new();
     file.take(16 * 1024 * 1024 + 1)
         .read_to_string(&mut value)
-        .inspect_err(log_io("read", path))?;
+        .inspect_err(log_scan_error("read", path))?;
     if value.len() > 16 * 1024 * 1024 {
         return Err(io::Error::other("Consumer inventory exceeded its bound"));
     }
@@ -267,7 +271,7 @@ fn docker_mounts(process: &Path) -> io::Result<Option<String>> {
             // through the same pinned proc directory and skip only this member.
             if error.raw_os_error() == Some(libc::EINVAL) {
                 let stat = process.join("stat");
-                let bytes = fs::read(&stat).inspect_err(log_io("read", &stat))?;
+                let bytes = fs::read(&stat).inspect_err(log_scan_error("read", &stat))?;
                 // comm may contain ')' or arbitrary non-UTF-8 bytes.
                 if bytes
                     .rsplit(|byte| *byte == b')')
@@ -277,7 +281,7 @@ fn docker_mounts(process: &Path) -> io::Result<Option<String>> {
                     return Ok(None);
                 }
             }
-            log_io("open", &path)(&error);
+            log_scan_error("open", &path)(&error);
             return Err(error);
         }
     };
@@ -286,7 +290,7 @@ fn docker_mounts(process: &Path) -> io::Result<Option<String>> {
 
 fn owned_scopes(source: &Source) -> io::Result<BTreeMap<String, Scope>> {
     let mut scopes: BTreeMap<String, Scope> = BTreeMap::new();
-    for process in fs::read_dir("/proc")? {
+    for process in fs::read_dir("/proc").inspect_err(log_io("read_dir", Path::new("/proc")))? {
         let process = process?;
         if !process
             .file_name()
@@ -317,7 +321,7 @@ fn owned_scopes(source: &Source) -> io::Result<BTreeMap<String, Scope>> {
                 },
             )
         };
-        match inspect() {
+        match inspect().inspect_err(log_scan_error("inspect Docker membership", &process.path())) {
             Ok(Some(scope)) => {
                 if let Some(previous) = scopes.get(&scope.name) {
                     let old = previous.file.metadata()?;
@@ -406,7 +410,8 @@ fn inspect_namespace(namespace: File, device: String, root: PathBuf) -> io::Resu
     // mountinfo through pinned host procfs after setns, not through target /proc.
     std::thread::spawn(move || -> io::Result<bool> {
         if unsafe { libc::unshare(libc::CLONE_FS) } != 0 {
-            return Err(io::Error::last_os_error());
+            return Err(io::Error::last_os_error())
+                .inspect_err(log_io("unshare CLONE_FS", Path::new("/proc/thread-self")));
         }
         let mut pending = vec![namespace];
         let mut visited = std::collections::HashSet::new();
@@ -418,7 +423,10 @@ fn inspect_namespace(namespace: File, device: String, root: PathBuf) -> io::Resu
                     "Namespace graph inspection exceeded its bound",
                 ));
             }
-            if !visited.insert((namespace.metadata()?.dev(), namespace.metadata()?.ino())) {
+            let metadata = namespace
+                .metadata()
+                .inspect_err(log_io("fstat", &descriptor(&namespace)))?;
+            if !visited.insert((metadata.dev(), metadata.ino())) {
                 continue;
             }
             if unsafe { libc::ioctl(namespace.as_raw_fd(), 0xb703) } != libc::CLONE_NEWNS {
@@ -427,7 +435,8 @@ fn inspect_namespace(namespace: File, device: String, root: PathBuf) -> io::Resu
                 ));
             }
             if unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNS) } != 0 {
-                return Err(io::Error::last_os_error());
+                return Err(io::Error::last_os_error())
+                    .inspect_err(log_io("setns", &descriptor(&namespace)));
             }
             let fd = unsafe {
                 libc::openat(
@@ -436,18 +445,11 @@ fn inspect_namespace(namespace: File, device: String, root: PathBuf) -> io::Resu
                     libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
                 )
             };
+            let path = Path::new("/proc/thread-self/mountinfo");
             if fd < 0 {
-                return Err(io::Error::last_os_error());
+                return Err(io::Error::last_os_error()).inspect_err(log_io("openat", path));
             }
-            let mut mounts = String::new();
-            unsafe { File::from_raw_fd(fd) }
-                .take(16 * 1024 * 1024 + 1)
-                .read_to_string(&mut mounts)?;
-            if mounts.len() > 16 * 1024 * 1024 {
-                return Err(io::Error::other(
-                    "Namespace mount inventory exceeded its bound",
-                ));
-            }
+            let mounts = read_inventory(unsafe { File::from_raw_fd(fd) }, path)?;
             for line in mounts.lines() {
                 let fields: Vec<_> = line.split_whitespace().collect();
                 if fields.len() < 5 {
@@ -471,7 +473,9 @@ fn inspect_namespace(namespace: File, device: String, root: PathBuf) -> io::Resu
 // Keep its proc directory pinned until every returned path has been inspected.
 fn task_descriptors(task: &File) -> io::Result<Vec<(PathBuf, bool)>> {
     let task = descriptor(task);
-    let mut descriptors = fs::read_dir(task.join("fd"))?
+    let fds = task.join("fd");
+    let mut descriptors = fs::read_dir(&fds)
+        .inspect_err(log_scan_error("read_dir", &fds))?
         .map(|entry| entry.map(|entry| (entry.path(), false)))
         .collect::<io::Result<Vec<_>>>()?;
     descriptors.extend([
@@ -533,7 +537,8 @@ impl<'a> Inventory<'a> {
     // Inspect each task while only its own proc directory is pinned. Holding
     // every task until the end would scale open descriptors with its threads.
     fn tasks(&mut self) -> io::Result<()> {
-        for task in fs::read_dir(self.process.join("task"))? {
+        let tasks = self.process.join("task");
+        for task in fs::read_dir(&tasks).inspect_err(log_scan_error("read_dir", &tasks))? {
             let task = task?;
             let task = match directory(&task.path()) {
                 Ok(task) => task,
@@ -546,7 +551,8 @@ impl<'a> Inventory<'a> {
                 Err(error) => return Err(error),
             };
             self.mounts = None;
-            match File::open(descriptor(&task).join("ns/mnt")) {
+            let path = descriptor(&task).join("ns/mnt");
+            match File::open(&path).inspect_err(log_scan_error("open", &path)) {
                 Ok(namespace) => retain_namespace(namespace, self.known, &mut self.held)?,
                 Err(error) if vanished(&error) => {}
                 Err(error) => return Err(error),
@@ -561,7 +567,9 @@ impl<'a> Inventory<'a> {
     // Include task-less namespaces pinned only by an FD, even those
     // held by the controller. Snapshot names before opening duplicates.
     fn mappings(&mut self) -> io::Result<()> {
-        let mappings = fs::read_dir(self.process.join("map_files"))?
+        let path = self.process.join("map_files");
+        let mappings = fs::read_dir(&path)
+            .inspect_err(log_scan_error("read_dir", &path))?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<io::Result<Vec<_>>>()?;
         self.mounts = None;
@@ -572,13 +580,13 @@ impl<'a> Inventory<'a> {
     }
 
     fn consume(&mut self, path: PathBuf, filesystem_reference: bool) -> io::Result<()> {
-        let target = match fs::read_link(&path) {
+        let target = match fs::read_link(&path).inspect_err(log_scan_error("readlink", &path)) {
             Ok(target) => target,
             Err(error) if vanished(&error) => return Ok(()),
             Err(error) => return Err(error),
         };
         if target.as_os_str().as_encoded_bytes().starts_with(b"mnt:[") {
-            match File::open(&path) {
+            match File::open(&path).inspect_err(log_scan_error("open", &path)) {
                 Ok(namespace) => retain_namespace(namespace, self.known, &mut self.held)?,
                 Err(error) if vanished(&error) => {}
                 Err(error) => return Err(error),
@@ -589,7 +597,7 @@ impl<'a> Inventory<'a> {
         if self.controller && !filesystem_reference || source.project == Some(0) {
             return Ok(());
         }
-        let metadata = match fs::metadata(&path) {
+        let metadata = match fs::metadata(&path).inspect_err(log_scan_error("stat", &path)) {
             Ok(value) => value,
             Err(error) if vanished(&error) => return Ok(()),
             Err(error) => return Err(error),
@@ -602,14 +610,19 @@ impl<'a> Inventory<'a> {
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
-            .open(path)
+            .open(&path)
+            .inspect_err(log_scan_error("open", &path))
         {
             Ok(file) => file,
             Err(error) if vanished(&error) => return Ok(()),
             Err(error) => return Err(error),
         };
         let owned = match source.project {
-            Some(project) => crate::native::quota::project_io(&file)? == project,
+            Some(project) => {
+                crate::native::quota::project_io(&file)
+                    .inspect_err(log_scan_error("FS_IOC_FSGETXATTR", &path))?
+                    == project
+            }
             None => {
                 if self.mounts.is_none() {
                     self.mounts = Some(read(&self.process.join("mountinfo"))?);
@@ -632,7 +645,7 @@ fn remaining(source: &Source) -> io::Result<usize> {
         let metadata = namespace.metadata()?;
         namespaces.insert((metadata.dev(), metadata.ino()), namespace);
     }
-    for process in fs::read_dir("/proc")? {
+    for process in fs::read_dir("/proc").inspect_err(log_io("read_dir", Path::new("/proc")))? {
         let process = process?;
         let name = process.file_name();
         if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
@@ -647,7 +660,7 @@ fn remaining(source: &Source) -> io::Result<usize> {
             inventory.mappings()?;
             Ok((inventory.held, inventory.files))
         };
-        match inspect() {
+        match inspect().inspect_err(log_scan_error("inspect process consumers", &process.path())) {
             Ok((held, files)) => {
                 remaining += usize::from(files);
                 namespaces.extend(held);
