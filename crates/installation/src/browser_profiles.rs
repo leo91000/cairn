@@ -83,9 +83,14 @@ pub const INSTRUCTIONS: &str = "Browser (Patchright Chromium): cairn_browser is 
     browser_fill secret (a 1Password op:// reference, such as op://vault/item/one-time password?attribute=otp for \
     the current TOTP code, or a file path with an optional .env key) instead of reading the value yourself to pass \
     as value; Cairn types it without showing it to you. Never repeat credentials in prompts or output. A two-factor \
-    code prompt is not a CAPTCHA. If a site presents a CAPTCHA, human verification challenge, or passkey prompt, stop \
-    immediately without attempting to solve or bypass it, ask the user via cairn_workspace.ask_questions, and report \
-    blocked with cairn_workspace.report_outcome. Patchright intentionally disables console log capture; verify page \
+    code prompt is not a CAPTCHA. If a site presents a CAPTCHA or human-verification challenge, including inside an \
+    iframe, attempt to solve it autonomously with the normal browser tools: browser_snapshot includes light-DOM \
+    interactive elements from visible child frames (open shadow roots are not traversed), browser_screenshot saves \
+    a PNG you can inspect for visual challenges, and \
+    browser_click, browser_fill, browser_press and browser_wait work on the page and its frames. Wait or retry when \
+    the challenge is still loading. Only ask the user via cairn_workspace.ask_questions and report blocked with \
+    cairn_workspace.report_outcome if the challenge remains genuinely blocked after you try, or if a passkey prompt \
+    appears. Patchright intentionally disables console log capture; verify page \
     behavior via browser_snapshot (DOM), browser_evaluate (JavaScript in the page), browser_network (redacted \
     requests), and browser_page_errors. browser_evaluate can read page cookies and Web Storage: use it only for the \
     task and never return cookie, storage, or token values in your output. Files your actions download (invoices, \

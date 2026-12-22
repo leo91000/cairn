@@ -28,12 +28,18 @@ import { createInterface } from 'node:readline'
 // 7. Downloads (link, attachment, new tab, direct navigation, PDF, duplicate name,
 //    failure) saved with sanitized names, and uploads through a file input and a
 //    button that opens the file chooser.
-// 8. CAPTCHA gate detection blocks mutations (including browser_press) before interacting,
-//    while a two-factor code page is not a verification gate: browser_fill and
-//    browser_press type one-time codes (single field and six one-character fields),
+// 8. CAPTCHA gate detection reports humanVerification without blocking interactions or
+//    CAPTCHA controls (including inside child frames), while a two-factor code page is not
+//    a verification gate: browser_fill and browser_press type one-time codes (single field
+//    and six one-character fields),
 //    plain text goes into any field, and browser_fill secret reads a 1Password
 //    reference (TOTP ?attribute=otp included, account chosen implicitly) or a .env key.
-// 9. SIGTERM persists cookies + localStorage via /browser-profile, and a second fresh
+// 9. Cross-origin child frames work across fill/select/upload/click/wait/secret refs;
+//    secret selectors stay on the main page, frame navigation aborts secret fills,
+//    stale tab refs are refused, waits ignore hidden/detached frames and fail fast on
+//    invalid selectors, dense snapshots reserve frame quota, and hidden iframes obey
+//    includeHidden.
+// 10. SIGTERM persists cookies + localStorage via /browser-profile, and a second fresh
 //    process restores the persisted session cleanly.
 async function main() {
   const runToken = `smoke-token-${randomUUID()}`
@@ -47,6 +53,9 @@ async function main() {
   let heartbeats = 0
   const secretReads = []
   const totpReference = 'op://Smoke/Portal/one-time password?attribute=otp'
+  const slowSecretReference = 'op://Smoke/Portal/slow-secret'
+  let crossOriginUrl = ''
+  let widgetNavigationRequested = false
 
   const server = createServer(async (req, res) => {
     if (req.url === '/browser-profile' && req.method === 'POST') {
@@ -135,6 +144,11 @@ async function main() {
 
       secretReads.push(command.args)
       const value = command.args?.[2] === totpReference ? '654321' : smokeSecret
+      if (command.args?.[2] === slowSecretReference) {
+        widgetNavigationRequested = true
+        await new Promise(resolve => setTimeout(resolve, 700))
+      }
+
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ output: 'secret', value }))
       return
     }
@@ -245,7 +259,7 @@ async function main() {
 
     if (req.url === '/iframe-challenge') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Check</title><p>Verify that you are human</p>')
+      res.end('<!doctype html><title>Check</title><p>Verify that you are human</p><button id="challenge-continue" onclick="document.getElementById(\'challenge-status\').textContent=\'Challenge solved\'">Continue</button><p id="challenge-status">Pending</p>')
       return
     }
 
@@ -270,7 +284,56 @@ async function main() {
 
     if (req.url === '/captcha') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Just a moment...</title><div class="cf-turnstile" data-sitekey="smoke-key">Verify you are human</div>')
+      res.end('<!doctype html><title>Just a moment...</title><div class="cf-turnstile" data-sitekey="smoke-key">Verify you are human<input id="captcha-answer" name="captcha"><button id="captcha-submit">Verify</button></div>')
+      return
+    }
+
+    if (req.url === '/frame-operations') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><title>Frame Ops</title><h1>Frame Ops</h1><iframe id="cross" src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe>`)
+      return
+    }
+
+    if (req.url === '/delayed-main') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><title>Delayed Main</title><h1>Delayed Main</h1><iframe src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe><script>setTimeout(() => { const input = document.createElement('input'); input.id = 'delayed-main-password'; input.type = 'password'; document.body.appendChild(input) }, 300)</script>`)
+      return
+    }
+
+    if (req.url === '/navigating-frame') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><title>Navigating Frame</title><h1>Navigating Frame</h1><iframe src="${crossOriginUrl}/navigating-widget" style="width:420px;height:320px"></iframe>`)
+      return
+    }
+
+    if (req.url === '/wait-hidden-frame') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><title>Wait Hidden Frame</title><p id="wait-status">Waiting</p><iframe src="${crossOriginUrl}/hidden-only" style="display:none"></iframe><script>setTimeout(() => { document.getElementById('wait-status').textContent = 'Success' }, 300)</script>`)
+      return
+    }
+
+    if (req.url === '/wait-detached-frame') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><title>Wait Detached Frame</title><p id="wait-status">Waiting</p><iframe id="doomed" src="${crossOriginUrl}/deferred-widget" style="width:300px;height:120px"></iframe><script>setTimeout(() => { document.getElementById('doomed').remove() }, 100); setTimeout(() => { document.getElementById('wait-status').textContent = 'hidden-frame-only-word' }, 250)</script>`)
+      return
+    }
+
+    if (req.url === '/dense') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      const links = Array.from({ length: 210 }, (_, index) => `<a href="#link-${index}">Dense link ${index}</a>`).join('')
+      res.end(`<!doctype html><title>Dense</title><h1>Dense</h1>${links}<iframe src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe>`)
+      return
+    }
+
+    if (req.url === '/late-frame') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><title>Late Frame</title><h1>Late Frame</h1><div id="slot"></div><script>setTimeout(() => { const frame = document.createElement('iframe'); frame.src = '${crossOriginUrl}/widget'; frame.style = 'width:420px;height:320px'; document.getElementById('slot').appendChild(frame) }, 350)</script>`)
+      return
+    }
+
+    if (req.url === '/hidden-frame') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><title>Hidden Frame</title><h1>Hidden Frame</h1><iframe src="${crossOriginUrl}/hidden-only" style="display:none"></iframe>`)
       return
     }
 
@@ -279,6 +342,42 @@ async function main() {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   const port = server.address().port
   const baseUrl = `http://127.0.0.1:${port}`
+
+  const crossOrigin = createServer((req, res) => {
+    if (req.url === '/widget-state') {
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end(widgetNavigationRequested ? 'go' : 'wait')
+      return
+    }
+
+    if (req.url === '/navigating-widget') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Cross Widget A</title><p>Origin A</p><input id="widget-nav-secret" name="widget_nav_secret" type="password"><script>setInterval(async () => { const response = await fetch("/widget-state"); if ((await response.text()) === "go") location.href = "/widget" }, 25)</script>')
+      return
+    }
+
+    if (req.url === '/hidden-only') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Hidden Only</title><p>hidden-frame-only-word</p><button id="hidden-widget-button">Hidden</button>')
+      return
+    }
+
+    if (req.url === '/deferred-widget') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Deferred Widget</title><p style="display:none">hidden-frame-only-word</p>')
+      return
+    }
+
+    if (req.url === '/widget') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Cross Widget</title><input id="widget-text" name="widget_text"><select id="widget-select" name="widget_select"><option value="a">A</option><option value="b">B</option></select><input id="widget-password" name="widget_password" type="password"><input id="widget-file" name="widget_file" type="file"><button id="widget-button" onclick="document.getElementById(\'widget-status\').textContent=\'widget-clicked\'">Click me</button><p id="widget-status">idle</p>')
+      return
+    }
+
+    res.writeHead(404).end('not found')
+  })
+  await new Promise(resolve => crossOrigin.listen(0, '127.0.0.2', resolve))
+  crossOriginUrl = `http://127.0.0.2:${crossOrigin.address().port}`
   const binary = process.env.CAIRN_BIN || 'cairn'
 
   function spawnMcp(extraEnv = {}) {
@@ -361,7 +460,7 @@ async function main() {
     ungranted.rl.close()
     assert.notEqual(ungrantedCode, 0, 'cairn browser-mcp must refuse startup without run token')
 
-    // 2. First authorized session: login cookie, strict-CSP query, CAPTCHA press refusal, SIGTERM persist.
+    // 2. First authorized session: login cookie, strict-CSP query, CAPTCHA interactions, SIGTERM persist.
     const session1 = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken, CAIRN_BROWSER_DOWNLOAD_DIR: downloadDir })
     try {
       const init = await session1.rpc('initialize', { protocolVersion: '2025-03-26' })
@@ -507,7 +606,7 @@ async function main() {
       const restoredTabs = (await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })).result?.structuredContent?.tabs ?? []
       assert.deepEqual(restoredTabs.map(tab => [tab.url, tab.active]), [[`${baseUrl}/app?signed=1`, false], [`${baseUrl}/docs`, true]], `tabs restored after save: ${JSON.stringify(restoredTabs)}`)
 
-      // Child-frame human verification wording ("Verify that you are human") must be detected and block mutations.
+      // Child-frame human verification wording ("Verify that you are human") must be detected and reported.
       // A two-factor page is not a human-verification gate: codes are typed.
       const otpNav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/otp` } })
       assert.equal(otpNav.result?.structuredContent?.humanVerification, undefined, `2FA page is not a CAPTCHA: ${JSON.stringify(otpNav)}`)
@@ -547,14 +646,141 @@ async function main() {
 
       const frameCaptcha = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/captcha-frame` } })
       assert.equal(frameCaptcha.result?.structuredContent?.humanVerification?.humanVerificationRequired, true, 'child-frame verification challenge detected')
-      const blockedFramePress = await session1.rpc('tools/call', { name: 'browser_press', arguments: { key: 'Enter' } })
-      assert.equal(blockedFramePress.result?.isError, true, 'browser_press must stop on child-frame verification gate')
+      // Interactive child-frame controls are exposed in snapshots and clickable by ref, like page controls.
+      const frameSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      const frameButton = frameSnap.result?.structuredContent?.elements?.find(element => element.label === 'Continue')
+      assert.ok(frameButton?.ref, `child-frame button appears in snapshot: ${JSON.stringify(frameSnap)}`)
+      const frameClick = await session1.rpc('tools/call', { name: 'browser_click', arguments: { ref: frameButton.ref } })
+      assert.equal(frameClick.result?.isError, undefined, `child-frame CAPTCHA button clicks: ${JSON.stringify(frameClick)}`)
+      const frameAfter = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      assert.ok(frameAfter.result?.structuredContent?.text?.includes('Challenge solved'), `child-frame interaction took effect: ${JSON.stringify(frameAfter)}`)
+      // A selector matching inside a child frame resolves there too.
+      const frameSelectorClick = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#challenge-continue' } })
+      assert.equal(frameSelectorClick.result?.isError, undefined, `child-frame selector click succeeds: ${JSON.stringify(frameSelectorClick)}`)
+      const framePress = await session1.rpc('tools/call', { name: 'browser_press', arguments: { key: 'Enter' } })
+      assert.equal(framePress.result?.isError, undefined, `browser_press works on child-frame verification gate: ${JSON.stringify(framePress)}`)
 
-      // CAPTCHA / human verification gate must be detected AND block browser_press before interacting.
+      // CAPTCHA / human verification gate is detected and reported while interactions remain allowed.
       const captcha = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/captcha` } })
       assert.equal(captcha.result?.structuredContent?.humanVerification?.humanVerificationRequired, true, 'CAPTCHA gate detected')
-      const blockedPress = await session1.rpc('tools/call', { name: 'browser_press', arguments: { key: 'Enter' } })
-      assert.equal(blockedPress.result?.isError, true, 'browser_press must stop on CAPTCHA gate')
+      const captchaFill = await session1.rpc('tools/call', { name: 'browser_fill', arguments: { selector: '#captcha-answer', value: 'smoke-answer' } })
+      assert.equal(captchaFill.result?.isError, undefined, `browser_fill works on CAPTCHA widget: ${JSON.stringify(captchaFill)}`)
+      const captchaPress = await session1.rpc('tools/call', { name: 'browser_press', arguments: { key: 'Enter' } })
+      assert.equal(captchaPress.result?.isError, undefined, `browser_press works on CAPTCHA gate: ${JSON.stringify(captchaPress)}`)
+      const captchaClick = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#captcha-submit' } })
+      assert.equal(captchaClick.result?.isError, undefined, `browser_click works on CAPTCHA control: ${JSON.stringify(captchaClick)}`)
+      const captchaAnswer = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.querySelector("#captcha-answer").value' } })
+      assert.equal(captchaAnswer.result?.structuredContent?.result, 'smoke-answer', `CAPTCHA answer typed: ${JSON.stringify(captchaAnswer)}`)
+
+      // Review regressions: cross-origin child frames, secret target safety, waits, quotas and hidden frames.
+      const crossNav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/frame-operations` } })
+      assert.equal(crossNav.result?.isError, undefined, `cross-origin frame page navigated: ${JSON.stringify(crossNav)}`)
+      const crossSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      const crossElements = crossSnap.result?.structuredContent?.elements ?? []
+      const crossButton = crossElements.find(element => element.label === 'Click me')
+      assert.ok(crossButton?.ref, `cross-origin child-frame button appears in snapshot: ${JSON.stringify(crossSnap)}`)
+      assert.equal(crossButton.frameUrl, `${crossOriginUrl}/widget`, 'child-frame elements include their sanitized origin URL')
+      assert.ok(crossSnap.result?.structuredContent?.text?.includes(`[frame ${crossOriginUrl}/widget]`), `child-frame text is delimited and labelled: ${JSON.stringify(crossSnap)}`)
+      const crossText = await session1.rpc('tools/call', { name: 'browser_fill', arguments: { selector: '#widget-text', value: 'cross-value' } })
+      assert.equal(crossText.result?.isError, undefined, `cross-origin frame fill works: ${JSON.stringify(crossText)}`)
+      const crossSelect = await session1.rpc('tools/call', { name: 'browser_select', arguments: { selector: '#widget-select', value: 'b' } })
+      assert.equal(crossSelect.result?.isError, undefined, `cross-origin frame select works: ${JSON.stringify(crossSelect)}`)
+      const crossUploadFile = path.join(uploadDir, 'cross.txt')
+      await writeFile(crossUploadFile, 'cross')
+      const crossUpload = await session1.rpc('tools/call', { name: 'browser_upload', arguments: { selector: '#widget-file', paths: [crossUploadFile] } })
+      assert.equal(crossUpload.result?.isError, undefined, `cross-origin frame upload works: ${JSON.stringify(crossUpload)}`)
+      assert.equal(crossUpload.result?.structuredContent?.files?.[0]?.fileName, 'cross.txt')
+      const crossClick = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#widget-button' } })
+      assert.equal(crossClick.result?.isError, undefined, `cross-origin frame click works: ${JSON.stringify(crossClick)}`)
+      const crossWidened = await session1.rpc('tools/call', { name: 'browser_wait', arguments: { text: 'widget-clicked', timeoutMs: 3000 } })
+      assert.equal(crossWidened.result?.isError, undefined, `cross-origin frame text wait works: ${JSON.stringify(crossWidened)}`)
+      const crossSnap2 = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      assert.ok(crossSnap2.result?.structuredContent?.text?.includes('widget-clicked'), 'cross-origin frame text reflects interactions')
+      const crossPassword = crossSnap2.result?.structuredContent?.elements?.find(element => element.name === 'widget_password')
+      assert.ok(crossPassword?.ref, 'cross-origin password field appears in snapshot')
+      const crossSecret = await session1.rpc('tools/call', { name: 'browser_fill', arguments: { ref: crossPassword.ref, secret: { reference: 'op://Smoke/Cross/widget-password' } } })
+      assert.equal(crossSecret.result?.isError, undefined, `cross-origin frame secret fill by ref works: ${JSON.stringify(crossSecret)}`)
+      const crossSnap3 = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      assert.equal(crossSnap3.result?.structuredContent?.elements?.find(element => element.name === 'widget_password')?.value, '[REDACTED]', 'cross-origin secret field value is masked')
+      assert.ok(!JSON.stringify(crossSnap3).includes('4242'), 'cross-origin secret never appears in snapshot output')
+
+      // A secret selector must never fall back into a child frame while the main-page field is delayed.
+      const delayedNav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/delayed-main` } })
+      assert.equal(delayedNav.result?.isError, undefined, 'delayed main page navigated')
+      const delayedSecret = await session1.rpc('tools/call', { name: 'browser_fill', arguments: { selector: 'input[type="password"]', secret: { reference: 'op://Smoke/Delayed/main-password' } } })
+      assert.equal(delayedSecret.result?.isError, undefined, `delayed main-field secret fill succeeds: ${JSON.stringify(delayedSecret)}`)
+      const delayedLength = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.querySelector("#delayed-main-password")?.value.length || 0' } })
+      assert.equal(delayedLength.result?.structuredContent?.result, smokeSecret.length, 'secret filled the delayed main-page field')
+      const delayedSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      assert.equal(delayedSnap.result?.structuredContent?.elements?.find(element => element.name === 'widget_password')?.value, '', 'secret selector did not fall back into the child-frame password field')
+
+      // A child-frame navigation during secret retrieval cancels the fill without typing the secret.
+      const navigatingNav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/navigating-frame` } })
+      assert.equal(navigatingNav.result?.isError, undefined, 'navigating frame page navigated')
+      const navigatingSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      const navigatingInput = navigatingSnap.result?.structuredContent?.elements?.find(element => element.name === 'widget_nav_secret')
+      assert.ok(navigatingInput?.ref, 'navigating frame input appears in snapshot')
+      const navigatingSecret = await session1.rpc('tools/call', { name: 'browser_fill', arguments: { ref: navigatingInput.ref, secret: { reference: slowSecretReference } } })
+      widgetNavigationRequested = false
+      assert.equal(navigatingSecret.result?.isError, true, `secret fill fails when its frame navigates: ${JSON.stringify(navigatingSecret)}`)
+      assert.match(navigatingSecret.result?.content?.[0]?.text ?? '', /page changed/i)
+      const navigatedWait = await session1.rpc('tools/call', { name: 'browser_wait', arguments: { selector: '#widget-password', timeoutMs: 3000 } })
+      assert.equal(navigatedWait.result?.isError, undefined, 'child frame navigated to its replacement document')
+      const navigatedSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      assert.equal(navigatedSnap.result?.structuredContent?.elements?.find(element => element.name === 'widget_password')?.value, '', 'secret was not typed into the replacement frame document')
+      assert.ok(!JSON.stringify(navigatedSnap).includes('4242'), 'aborted secret is absent from snapshot')
+
+      // Snapshot refs do not act on an inactive tab.
+      const beforeTabs = (await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })).result?.structuredContent?.tabs ?? []
+      const activeTabIndex = beforeTabs.findIndex(tab => tab.active)
+      const otherTabIndex = beforeTabs.findIndex(tab => !tab.active)
+      assert.ok(activeTabIndex >= 0 && otherTabIndex >= 0, 'two tabs are available for inactive-ref test')
+      const staleSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      const staleRef = staleSnap.result?.structuredContent?.elements?.[0]?.ref
+      assert.ok(staleRef, 'snapshot exposes a ref for stale-tab test')
+      await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: otherTabIndex } })
+      const staleClick = await session1.rpc('tools/call', { name: 'browser_click', arguments: { ref: staleRef } })
+      assert.equal(staleClick.result?.isError, true, `stale tab ref click is refused: ${JSON.stringify(staleClick)}`)
+      assert.match(staleClick.result?.content?.[0]?.text ?? '', /snapshot|inactive tab/i)
+      await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: activeTabIndex } })
+
+      // browser_wait ignores hidden child text and keeps waiting while a child frame detaches.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/wait-hidden-frame` } })
+      const hiddenWait = await session1.rpc('tools/call', { name: 'browser_wait', arguments: { text: 'Success', timeoutMs: 3000 } })
+      assert.equal(hiddenWait.result?.isError, undefined, `wait ignores hidden frame text and sees main text: ${JSON.stringify(hiddenWait)}`)
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/wait-detached-frame` } })
+      const detachedWait = await session1.rpc('tools/call', { name: 'browser_wait', arguments: { text: 'hidden-frame-only-word', timeoutMs: 3000 } })
+      assert.equal(detachedWait.result?.isError, undefined, `wait survives a detaching child frame: ${JSON.stringify(detachedWait)}`)
+
+      // A selector targeting a late child frame waits for the frame and resolves it.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/late-frame` } })
+      const lateFrameClick = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#widget-button', timeoutMs: 3000 } })
+      assert.equal(lateFrameClick.result?.isError, undefined, `late child-frame selector waits and clicks: ${JSON.stringify(lateFrameClick)}`)
+      const lateFrameSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      assert.ok(lateFrameSnap.result?.structuredContent?.text?.includes('widget-clicked'), 'late child-frame click took effect')
+
+      // Invalid selectors fail immediately instead of spinning until the wait timeout.
+      const invalidStarted = Date.now()
+      const invalidWait = await session1.rpc('tools/call', { name: 'browser_wait', arguments: { selector: 'input[[', timeoutMs: 4000 } })
+      assert.equal(invalidWait.result?.isError, true, `invalid selector wait errors: ${JSON.stringify(invalidWait)}`)
+      assert.ok(Date.now() - invalidStarted < 2000, `invalid selector failed immediately (${Date.now() - invalidStarted}ms)`)
+
+      // Dense main pages still reserve snapshot quota for child frames and flag truncation.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/dense` } })
+      const denseSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: { maxLength: 500 } })
+      assert.equal(denseSnap.result?.structuredContent?.truncated, true, 'dense snapshot reports truncation')
+      assert.ok((denseSnap.result?.structuredContent?.elements?.length ?? 0) <= 200, 'snapshot respects global element cap')
+      assert.ok(denseSnap.result?.structuredContent?.elements?.some(element => element.frameUrl === `${crossOriginUrl}/widget` && element.label === 'Click me'), `dense page snapshot reserves child-frame elements: ${JSON.stringify(denseSnap)}`)
+      assert.ok(denseSnap.result?.structuredContent?.text?.includes(`[frame ${crossOriginUrl}/widget]`), `dense page snapshot reserves child-frame text: ${JSON.stringify(denseSnap)}`)
+
+      // Hidden iframes are omitted by default and included with includeHidden.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/hidden-frame` } })
+      const hiddenFrameSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      assert.ok(!JSON.stringify(hiddenFrameSnap.result?.structuredContent).includes('hidden-frame-only-word'), 'hidden iframe content is omitted by default')
+      assert.ok(!hiddenFrameSnap.result?.structuredContent?.elements?.some(element => element.frameUrl), 'hidden iframe elements are omitted by default')
+      const hiddenIncludedSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: { includeHidden: true } })
+      assert.ok(hiddenIncludedSnap.result?.structuredContent?.text?.includes('hidden-frame-only-word'), 'includeHidden includes hidden iframe text')
+      assert.ok(hiddenIncludedSnap.result?.structuredContent?.elements?.some(element => element.frameUrl === `${crossOriginUrl}/hidden-only`), 'includeHidden includes hidden iframe elements')
 
       // Downloads and uploads.
       const filesNav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/files` } })
@@ -636,10 +862,11 @@ async function main() {
         await new Promise(resolve => session2.child.once('exit', resolve))
     }
 
-    process.stdout.write('Patchright offline MCP smoke passed (run-token guard, snapshot masking, strict-CSP browser_evaluate in both worlds, popup/new-tab reporting, multi-tab save restore, downloads and uploads, one-time codes and secret fills, CAPTCHA press stop, SIGTERM persist + cross-session cookie restore).\n')
+    process.stdout.write('Patchright offline MCP smoke passed (run-token guard, snapshot masking, strict-CSP browser_evaluate in both worlds, popup/new-tab reporting, multi-tab save restore, downloads and uploads, one-time codes and secret fills, CAPTCHA and cross-origin child-frame solving regressions, SIGTERM persist + cross-session cookie restore).\n')
   }
   finally {
     server.close()
+    crossOrigin.close()
     await rm(downloadDir, { recursive: true, force: true })
     await rm(uploadDir, { recursive: true, force: true })
   }

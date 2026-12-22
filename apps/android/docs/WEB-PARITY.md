@@ -15,7 +15,9 @@ l’aperçu. Sur le web et sur Android, la même section affiche l’état du pr
 persistant chiffré de l’agent (présence, taille de l’archive, utilisation en
 cours) et permet de le supprimer après confirmation lorsqu’aucune conversation
 active ne l’utilise. La suppression émet `agent_browser_profile_deleted` avec
-le seul booléen `had_profile`, sans identifiant ni donnée de navigation.
+le seul booléen `had_profile`, sans identifiant ni donnée de navigation. Les deux
+interfaces décrivent le navigateur comme permettant à l’agent de tenter de
+résoudre lui-même les CAPTCHA avec ses outils.
 
 Le MCP public et `cairn_installation` exposent les mêmes opérations
 (`get_agent_browser_profile`, `delete_agent_browser_profile`, et le champ

@@ -1,7 +1,7 @@
 // Patchright Chromium session manager for Cairn's cairn_browser MCP server.
 // - Persistent encrypted profile synced via Cairn's private run channel.
 // - No console log capture (Patchright disables Console.enable).
-// - Automatic CAPTCHA / human-verification detection and click refusal.
+// - Automatic CAPTCHA / human-verification detection reported to the agent so it can solve challenges.
 // - browser_fill types plain text, or a secret (1Password reference or local file)
 //   read and typed without exposing it to the model.
 
@@ -22,7 +22,7 @@ import {
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
-import { inspectPageCaptcha, isCaptchaSelector } from './captcha.mjs'
+import { inspectPageCaptcha } from './captcha.mjs'
 import {
   createDownloadStaging,
   MAX_DOWNLOAD_BYTES,
@@ -55,6 +55,10 @@ import { readSecretReference } from './secret-bridge.mjs'
 
 const MAX_NETWORK_ENTRIES = 200
 const MAX_PAGE_ERRORS = 100
+const MAX_SNAPSHOT_ELEMENTS = 200
+const MAX_SNAPSHOT_FRAMES = 20
+const FRAME_FALLBACK_GRACE_MS = 250
+const FRAME_DETACHED_ERROR_RE = /frame was detached|frame has been detached|frame got detached|execution context was destroyed|cannot find context with specified id|target page, context or browser has been closed|target closed/i
 const DEFAULT_TIMEOUT_MS = 15000
 const DEFAULT_EVALUATE_TIMEOUT_MS = 10000
 const MAX_EVALUATE_TIMEOUT_MS = 60000
@@ -213,6 +217,207 @@ async function restoreSessionCookies(context, userDataDir) {
   const valid = cookies.filter(cookie => cookie && typeof cookie.name === 'string' && typeof cookie.value === 'string' && typeof cookie.domain === 'string' && typeof cookie.path === 'string').slice(0, MAX_SESSION_COOKIES)
   for (const cookie of valid)
     await context.addCookies([{ ...cookie, expires: -1 }]).catch(() => {})
+}
+
+function isDetachedFrameError(error) {
+  return FRAME_DETACHED_ERROR_RE.test(String(error?.message || error || ''))
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, Math.max(1, ms)))
+}
+
+function snapshotFrame(target, {
+  maxLength,
+  includeHidden,
+  knownSecrets,
+  refStart,
+  maxElements,
+}) {
+  return target.evaluate(({
+    maxLength: textLimit,
+    includeHidden: showHidden,
+    knownSecrets: secrets,
+    refStart: firstRef,
+    maxElements: elementLimit,
+  }) => {
+    let truncated = false
+    const captchaWords = ['captcha', 'turnstile', 'recaptcha', 'hcaptcha', 'altcha', 'arkose']
+    const splitWords = input => String(input || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_.]+/g, ' ')
+    const redactFull = (input) => {
+      let out = String(input || '')
+      for (const secret of secrets) {
+        if (secret && secret.length >= 3 && out.includes(secret))
+          out = out.split(secret).join('[REDACTED]')
+      }
+
+      return out
+    }
+
+    for (const old of document.querySelectorAll('[data-cairn-ref]'))
+      old.removeAttribute('data-cairn-ref')
+
+    const interactiveSelector = 'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [contenteditable="true"]'
+    const nodes = [...document.querySelectorAll(interactiveSelector)]
+    const elements = []
+    let index = firstRef
+
+    for (const el of nodes) {
+      const style = window.getComputedStyle(el)
+      const rect = el.getBoundingClientRect()
+      const visible = style.display !== 'none' && style.visibility !== 'hidden' && (rect.width > 0 || rect.height > 0)
+      if (!showHidden && !visible)
+        continue
+      if (elements.length >= elementLimit) {
+        truncated = true
+        break
+      }
+
+      index += 1
+      const ref = `@e${index}`
+      el.setAttribute('data-cairn-ref', ref)
+
+      const tag = el.tagName.toLowerCase()
+      const type = (el.getAttribute('type') || '').toLowerCase()
+      const id = el.getAttribute('id') || ''
+      const name = el.getAttribute('name') || ''
+      const className = typeof el.className === 'string' ? el.className : ''
+      const labelText = el.getAttribute('aria-label')
+        || (id ? document.querySelector(`label[for="${CSS.escape(id)}"]`)?.textContent?.trim() : '')
+        || el.getAttribute('placeholder')
+        || el.textContent?.trim()
+        || el.getAttribute('title')
+        || ''
+
+      // Split snake_case and camelCase so "otp_code" or "otpCode" match word boundaries.
+      const signature = splitWords(`${id} ${name} ${className} ${labelText}`).toLowerCase()
+      const isCaptcha = captchaWords.some(word => signature.includes(word))
+
+      const isSensitiveInput = (() => {
+        if (el.getAttribute('data-cairn-secret') === '1')
+          return true
+        if (tag !== 'input' && tag !== 'textarea')
+          return false
+        // Hidden inputs commonly carry session identifiers and anti-forgery tokens.
+        if (type === 'password' || type === 'hidden')
+          return true
+        const ac = (el.getAttribute('autocomplete') || '').toLowerCase()
+        if (
+          ac.includes('one-time-code')
+          || ac.includes('password')
+          || ac.includes('cc-csc')
+          || ac.includes('cc-number')
+        ) {
+          return true
+        }
+
+        const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token|sid|sessid|session(?:id)?|phpsessid|jsessionid|csrf|xsrf)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
+        if (sensitiveRe.test(signature))
+          return true
+        const maxLenAttr = el.getAttribute('maxlength')
+        if (maxLenAttr === '1') {
+          const inputMode = (el.getAttribute('inputmode') || '').toLowerCase()
+          const pattern = el.getAttribute('pattern') || ''
+          if (inputMode === 'numeric' || type === 'tel' || type === 'number' || /0-9|\\d/.test(pattern))
+            return true
+          const group = el.closest('fieldset, [role="group"], form, div, section')
+          if (group) {
+            const singleInputs = group.querySelectorAll('input[maxlength="1"]').length
+            if (singleInputs >= 4)
+              return true
+            const groupMeta = splitWords(`${group.id || ''} ${typeof group.className === 'string' ? group.className : ''} ${group.getAttribute('aria-label') || ''}`)
+            if (sensitiveRe.test(groupMeta) || /\b(?:code|verif|auth|digit)\b/i.test(groupMeta))
+              return true
+          }
+        }
+
+        return false
+      })()
+
+      const entry = {
+        ref,
+        tag,
+        role: el.getAttribute('role') || undefined,
+        type: type || undefined,
+        name: name || undefined,
+        label: redactFull(labelText).slice(0, 160) || undefined,
+        disabled: Boolean(el.disabled) || undefined,
+        isCaptcha: isCaptcha || undefined,
+        isSensitive: isSensitiveInput || undefined,
+      }
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+        if (isSensitiveInput)
+          entry.value = el.value ? '[REDACTED]' : ''
+        else if (type === 'checkbox' || type === 'radio')
+          entry.checked = Boolean(el.checked)
+        else
+          entry.value = redactFull(el.value || '').slice(0, 200)
+      }
+
+      if (tag === 'a')
+        entry.href = el.getAttribute('href')?.slice(0, 1000) || undefined
+      elements.push(entry)
+    }
+
+    // Collect ONLY visible text nodes, excluding scripts, styles, hidden subtrees, and secret fields.
+    const ignoredTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'])
+    const chunks = []
+    let collected = 0
+    const cap = Math.max(textLimit * 2, 16000)
+    if (document.body && typeof document.createTreeWalker === 'function') {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+      while (collected < cap) {
+        const textNode = walker.nextNode()
+        if (!textNode)
+          break
+        let ancestor = textNode.parentElement
+        let skip = !ancestor
+        while (ancestor && !skip) {
+          if (
+            ignoredTags.has(ancestor.tagName)
+            || ancestor.hidden
+            || ancestor.getAttribute?.('data-cairn-secret') === '1'
+            || ancestor.tagName === 'TEXTAREA'
+          ) {
+            skip = true
+            break
+          }
+
+          const aStyle = window.getComputedStyle(ancestor)
+          if (aStyle.display === 'none' || aStyle.visibility === 'hidden') {
+            skip = true
+            break
+          }
+
+          ancestor = ancestor.parentElement
+        }
+
+        if (skip)
+          continue
+        const piece = (textNode.textContent || '').trim()
+        if (!piece)
+          continue
+        chunks.push(piece)
+        collected += piece.length + 1
+      }
+    }
+
+    const fullText = redactFull(chunks.join('\n')).replace(/\n{3,}/g, '\n\n')
+    if (fullText.length > textLimit || (textLimit > 0 && collected >= cap))
+      truncated = true
+    return {
+      title: redactFull(document.title || ''),
+      elements,
+      text: fullText.slice(0, textLimit),
+      truncated,
+    }
+  }, {
+    maxLength,
+    includeHidden,
+    knownSecrets,
+    refStart,
+    maxElements,
+  })
 }
 
 // browser_fill secret: exactly one source, either a 1Password reference
@@ -530,12 +735,14 @@ export class BrowserSession {
     timeoutMs = DEFAULT_TIMEOUT_MS,
   }) {
     const page = await this.ensureOpen()
-    await this.requireNoCaptchaGate(page)
     const files = await validateUploadPaths(paths, { forbiddenRoots: [this.tempBase, this.downloadStaging, this.uploadStaging] })
-    const locator = this.resolveLocator(page, { ref, selector })
+    const { locator } = await this.resolveLocator(page, {
+      ref,
+      selector,
+      requireVisible: false,
+      timeoutMs,
+    })
     const targetInfo = await this.inspectTarget(locator, timeoutMs)
-    if (targetInfo.isCaptcha)
-      throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
     this.dirty = true
     if (files.some(file => file.fileName !== path.basename(file.path)) && !this.uploadStaging)
       this.uploadStaging = await createDownloadStaging(path.join(os.tmpdir(), 'cairn-browser-uploads'))
@@ -617,12 +824,6 @@ export class BrowserSession {
       await this.terminateRevokedSession()
       throw error
     }
-  }
-
-  async requireNoCaptchaGate(page) {
-    const captcha = await inspectPageCaptcha(page, { failClosed: true })
-    if (captcha)
-      throw new Error(`${captcha.reason} ${captcha.directive}`)
   }
 
   async ensureOpen() {
@@ -1046,23 +1247,263 @@ export class BrowserSession {
     return this.activePage
   }
 
-  resolveLocator(page, { ref, selector }) {
+  async resolveLocator(page, {
+    ref,
+    selector,
+    allowFrames = true,
+    requireVisible = true,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+  }) {
     if (ref && selector)
       throw new Error('Provide either ref or selector, not both.')
     if (!ref && !selector)
       throw new Error('Provide a snapshot ref (e.g. "@e1") or a CSS selector.')
-    if (selector) {
-      if (isCaptchaSelector(selector))
-        throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
-      return page.locator(selector).first()
-    }
+    if (ref)
+      return this.resolveRefLocator(page, ref)
+    if (!allowFrames)
+      return { locator: page.locator(selector).first(), frame: page }
+    return this.waitForSelectorLocator(page, selector, { requireVisible, timeoutMs })
+  }
 
+  async resolveRefLocator(page, ref) {
     const target = this.snapshotRefs.get(ref)
     if (!target)
       throw new Error(`Unknown snapshot reference ${ref}. Call browser_snapshot first.`)
-    if (target.isCaptcha)
-      throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
-    return page.locator(`[data-cairn-ref="${ref}"]`).first()
+    if (target.page !== page || page !== this.activePage)
+      throw new Error(`Snapshot reference ${ref} belongs to an inactive tab. Take a new snapshot on the active tab first.`)
+    const frame = target.frame || page
+    if (frame !== page) {
+      if (typeof frame.isDetached === 'function' && frame.isDetached())
+        throw new Error(`The frame for snapshot reference ${ref} is detached. Take a new snapshot on the active tab.`)
+      if (typeof frame.page === 'function' && frame.page() !== page)
+        throw new Error(`The frame for snapshot reference ${ref} belongs to another tab. Take a new snapshot on the active tab.`)
+    }
+
+    const locator = frame.locator(`[data-cairn-ref="${ref}"]`).first()
+    if (typeof locator.count === 'function') {
+      let count
+      try {
+        count = await locator.count()
+      }
+      catch (error) {
+        if (isDetachedFrameError(error))
+          throw new Error(`Snapshot reference ${ref} is no longer available; take a new snapshot.`)
+        throw error
+      }
+
+      if (count === 0)
+        throw new Error(`Snapshot reference ${ref} is no longer present on the active tab; take a new snapshot.`)
+    }
+
+    return { locator, frame }
+  }
+
+  frameTargets(page) {
+    const candidates = [page]
+    const mainFrame = typeof page.mainFrame === 'function' ? page.mainFrame() : null
+    const frames = typeof page.frames === 'function' ? page.frames() : []
+    for (const frame of frames) {
+      if (candidates.length > MAX_SNAPSHOT_FRAMES)
+        break
+      if (!frame || frame === mainFrame || frame === page)
+        continue
+      if (typeof frame.isDetached === 'function' && frame.isDetached())
+        continue
+      if (typeof frame.page === 'function' && frame.page() !== page)
+        continue
+      if (typeof frame.locator !== 'function')
+        continue
+      candidates.push(frame)
+    }
+
+    return candidates
+  }
+
+  async isFrameVisible(frame) {
+    if (typeof frame.frameElement !== 'function')
+      return true
+    let element = null
+    try {
+      element = await frame.frameElement()
+      if (!element)
+        return false
+      return await element.evaluate((el) => {
+        let node = el
+        while (node) {
+          if (node.hidden)
+            return false
+          const style = window.getComputedStyle(node)
+          if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')
+            return false
+          node = node.parentElement
+        }
+
+        const rect = el.getBoundingClientRect()
+        return rect.width > 0 && rect.height > 0
+      })
+    }
+    catch {
+      return false
+    }
+    finally {
+      await element?.dispose?.().catch?.(() => {})
+    }
+  }
+
+  async waitForSelectorLocator(page, selector, {
+    requireVisible = true,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+  } = {}) {
+    const deadline = Date.now() + timeoutMs
+    let fallback = null
+    let fallbackAt = 0
+    while (true) {
+      if (page.isClosed())
+        throw new Error('Active tab was closed while resolving the selector.')
+      const frameMatches = []
+      let mainPresent = false
+      let mainVisible = false
+      let mainLocator = null
+      for (const candidate of this.frameTargets(page)) {
+        if (candidate !== page) {
+          if (candidate.isDetached?.() || (typeof candidate.page === 'function' && candidate.page() !== page))
+            continue
+          if (!(await this.isFrameVisible(candidate)))
+            continue
+        }
+
+        if (typeof candidate.locator !== 'function')
+          continue
+        const locator = candidate.locator(selector).first()
+        if (typeof locator.count !== 'function')
+          return { locator, frame: candidate }
+        let count
+        try {
+          count = await locator.count()
+        }
+        catch (error) {
+          if (isDetachedFrameError(error))
+            continue
+          throw error
+        }
+
+        if (count === 0)
+          continue
+        let visible = true
+        if (requireVisible && typeof locator.isVisible === 'function') {
+          try {
+            visible = await locator.isVisible()
+          }
+          catch (error) {
+            if (isDetachedFrameError(error))
+              continue
+            throw error
+          }
+        }
+
+        if (candidate === page) {
+          mainPresent = true
+          mainVisible = visible
+          mainLocator = locator
+        }
+        else if (visible) {
+          frameMatches.push({ locator, frame: candidate })
+        }
+      }
+
+      if (mainVisible)
+        return { locator: mainLocator, frame: page }
+      if (mainPresent) {
+        // Wait for the main-page match instead of falling into a child frame.
+        fallback = null
+      }
+      else if (frameMatches.length > 1) {
+        throw new Error(`Selector ${selector} matches elements in ${frameMatches.length} child frames. Take a snapshot and use a ref or a more specific selector.`)
+      }
+      else if (frameMatches.length === 1) {
+        if (!fallback) {
+          fallback = frameMatches[0]
+          fallbackAt = Date.now()
+        }
+        else {
+          fallback = frameMatches[0]
+        }
+
+        if (Date.now() - fallbackAt >= Math.min(FRAME_FALLBACK_GRACE_MS, timeoutMs))
+          return fallback
+      }
+      else {
+        fallback = null
+      }
+
+      if (Date.now() >= deadline)
+        break
+      await sleep(Math.min(100, Math.max(1, deadline - Date.now())))
+    }
+
+    throw new Error(`Timeout ${timeoutMs}ms exceeded waiting for selector ${selector}.`)
+  }
+
+  async findVisibleSelectorLocator(page, selector) {
+    for (const candidate of this.frameTargets(page)) {
+      if (candidate !== page) {
+        if (candidate.isDetached?.() || (typeof candidate.page === 'function' && candidate.page() !== page))
+          continue
+        if (!(await this.isFrameVisible(candidate)))
+          continue
+      }
+
+      if (typeof candidate.locator !== 'function')
+        continue
+      const locator = candidate.locator(selector).first()
+      if (typeof locator.count !== 'function')
+        return locator
+      try {
+        if (await locator.count() === 0)
+          continue
+        if (typeof locator.isVisible === 'function' && !(await locator.isVisible()))
+          continue
+        return locator
+      }
+      catch (error) {
+        if (isDetachedFrameError(error))
+          continue
+        throw error
+      }
+    }
+
+    return null
+  }
+
+  async findVisibleTextLocator(page, text) {
+    for (const candidate of this.frameTargets(page)) {
+      if (candidate !== page) {
+        if (candidate.isDetached?.() || (typeof candidate.page === 'function' && candidate.page() !== page))
+          continue
+        if (!(await this.isFrameVisible(candidate)))
+          continue
+      }
+
+      if (typeof candidate.getByText !== 'function')
+        continue
+      const locator = candidate.getByText(text).first()
+      if (typeof locator.count !== 'function')
+        return locator
+      try {
+        if (await locator.count() === 0)
+          continue
+        if (typeof locator.isVisible === 'function' && !(await locator.isVisible()))
+          continue
+        return locator
+      }
+      catch (error) {
+        if (isDetachedFrameError(error))
+          continue
+        throw error
+      }
+    }
+
+    return null
   }
 
   async navigate({ url, waitUntil = 'domcontentloaded', timeoutMs = 30000 }) {
@@ -1083,192 +1524,108 @@ export class BrowserSession {
     const page = await this.ensureOpen()
     const captcha = await inspectPageCaptcha(page)
     const knownSecrets = [...this.redactor.secrets]
-    const raw = await page.evaluate(({
-      maxLength: textLimit,
-      includeHidden: showHidden,
-      knownSecrets: secrets,
-    }) => {
-      const captchaWords = ['captcha', 'turnstile', 'recaptcha', 'hcaptcha', 'altcha', 'arkose']
-      const splitWords = input => String(input || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_.]+/g, ' ')
-      const redactFull = (input) => {
-        let out = String(input || '')
-        for (const secret of secrets) {
-          if (secret && secret.length >= 3 && out.includes(secret))
-            out = out.split(secret).join('[REDACTED]')
-        }
-
-        return out
-      }
-
-      for (const old of document.querySelectorAll('[data-cairn-ref]'))
-        old.removeAttribute('data-cairn-ref')
-
-      const interactiveSelector = 'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [contenteditable="true"]'
-      const nodes = [...document.querySelectorAll(interactiveSelector)]
-      const elements = []
-      let index = 0
-
-      for (const el of nodes) {
-        if (elements.length >= 200)
-          break
-        const style = window.getComputedStyle(el)
-        const rect = el.getBoundingClientRect()
-        const visible = style.display !== 'none' && style.visibility !== 'hidden' && (rect.width > 0 || rect.height > 0)
-        if (!showHidden && !visible)
-          continue
-
-        index += 1
-        const ref = `@e${index}`
-        el.setAttribute('data-cairn-ref', ref)
-
-        const tag = el.tagName.toLowerCase()
-        const type = (el.getAttribute('type') || '').toLowerCase()
-        const id = el.getAttribute('id') || ''
-        const name = el.getAttribute('name') || ''
-        const className = typeof el.className === 'string' ? el.className : ''
-        const labelText = el.getAttribute('aria-label')
-          || (id ? document.querySelector(`label[for="${CSS.escape(id)}"]`)?.textContent?.trim() : '')
-          || el.getAttribute('placeholder')
-          || el.textContent?.trim()
-          || el.getAttribute('title')
-          || ''
-
-        // Split snake_case and camelCase so "otp_code" or "otpCode" match word boundaries.
-        const signature = splitWords(`${id} ${name} ${className} ${labelText}`).toLowerCase()
-        const isCaptcha = captchaWords.some(word => signature.includes(word))
-
-        const isSensitiveInput = (() => {
-          if (el.getAttribute('data-cairn-secret') === '1')
-            return true
-          if (tag !== 'input' && tag !== 'textarea')
-            return false
-          // Hidden inputs commonly carry session identifiers and anti-forgery tokens.
-          if (type === 'password' || type === 'hidden')
-            return true
-          const ac = (el.getAttribute('autocomplete') || '').toLowerCase()
-          if (
-            ac.includes('one-time-code')
-            || ac.includes('password')
-            || ac.includes('cc-csc')
-            || ac.includes('cc-number')
-          ) {
-            return true
-          }
-
-          const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token|sid|sessid|session(?:id)?|phpsessid|jsessionid|csrf|xsrf)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
-          if (sensitiveRe.test(signature))
-            return true
-          const maxLenAttr = el.getAttribute('maxlength')
-          if (maxLenAttr === '1') {
-            const inputMode = (el.getAttribute('inputmode') || '').toLowerCase()
-            const pattern = el.getAttribute('pattern') || ''
-            if (inputMode === 'numeric' || type === 'tel' || type === 'number' || /0-9|\\d/.test(pattern))
-              return true
-            const group = el.closest('fieldset, [role="group"], form, div, section')
-            if (group) {
-              const singleInputs = group.querySelectorAll('input[maxlength="1"]').length
-              if (singleInputs >= 4)
-                return true
-              const groupMeta = splitWords(`${group.id || ''} ${typeof group.className === 'string' ? group.className : ''} ${group.getAttribute('aria-label') || ''}`)
-              if (sensitiveRe.test(groupMeta) || /\b(?:code|verif|auth|digit)\b/i.test(groupMeta))
-                return true
-            }
-          }
-
-          return false
-        })()
-
-        const entry = {
-          ref,
-          tag,
-          role: el.getAttribute('role') || undefined,
-          type: type || undefined,
-          name: name || undefined,
-          label: redactFull(labelText).slice(0, 160) || undefined,
-          disabled: Boolean(el.disabled) || undefined,
-          isCaptcha: isCaptcha || undefined,
-          isSensitive: isSensitiveInput || undefined,
-        }
-        if (tag === 'input' || tag === 'textarea' || tag === 'select') {
-          if (isSensitiveInput)
-            entry.value = el.value ? '[REDACTED]' : ''
-          else if (type === 'checkbox' || type === 'radio')
-            entry.checked = Boolean(el.checked)
-          else
-            entry.value = redactFull(el.value || '').slice(0, 200)
-        }
-
-        if (tag === 'a')
-          entry.href = el.getAttribute('href')?.slice(0, 1000) || undefined
-        elements.push(entry)
-      }
-
-      // Collect ONLY visible text nodes, excluding scripts, styles, hidden subtrees, and secret fields.
-      const ignoredTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'])
-      const chunks = []
-      let collected = 0
-      const cap = Math.max(textLimit * 2, 16000)
-      if (document.body && typeof document.createTreeWalker === 'function') {
-        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
-        while (collected < cap) {
-          const textNode = walker.nextNode()
-          if (!textNode)
-            break
-          let ancestor = textNode.parentElement
-          let skip = !ancestor
-          while (ancestor && !skip) {
-            if (
-              ignoredTags.has(ancestor.tagName)
-              || ancestor.hidden
-              || ancestor.getAttribute?.('data-cairn-secret') === '1'
-              || ancestor.tagName === 'TEXTAREA'
-            ) {
-              skip = true
-              break
-            }
-
-            const aStyle = window.getComputedStyle(ancestor)
-            if (aStyle.display === 'none' || aStyle.visibility === 'hidden') {
-              skip = true
-              break
-            }
-
-            ancestor = ancestor.parentElement
-          }
-
-          if (skip)
-            continue
-          const piece = (textNode.textContent || '').trim()
-          if (!piece)
-            continue
-          chunks.push(piece)
-          collected += piece.length + 1
-        }
-      }
-
-      const text = redactFull(chunks.join('\n')).replace(/\n{3,}/g, '\n\n').slice(0, textLimit)
-      return {
-        title: redactFull(document.title || ''),
-        elements,
-        text,
-      }
-    }, { maxLength, includeHidden, knownSecrets })
-
-    const pageUrl = page.url()
-    for (const element of raw.elements) {
-      if (element.href)
-        element.href = sanitizeHref(element.href, pageUrl).slice(0, 300)
+    const candidates = this.frameTargets(page).filter(target => typeof target.evaluate === 'function')
+    const targets = [page]
+    for (const frame of candidates.slice(1)) {
+      if (targets.length > MAX_SNAPSHOT_FRAMES)
+        break
+      if (!includeHidden && !(await this.isFrameVisible(frame)))
+        continue
+      targets.push(frame)
     }
 
+    const hasFrames = targets.length > 1
+    const frameElementReserve = hasFrames
+      ? Math.min(50, Math.max(1, Math.floor(MAX_SNAPSHOT_ELEMENTS / 4)))
+      : 0
+    const frameTextReserve = hasFrames
+      ? Math.min(4000, Math.max(250, Math.floor(maxLength / 3)))
+      : 0
+
+    const raw = { title: '', elements: [], text: '' }
+    const textParts = []
+    const refFrames = new Map()
+    let refStart = 0
+    let usedText = 0
+    let truncated = false
+    for (const target of targets) {
+      const isMain = target === page
+      const remainingElements = MAX_SNAPSHOT_ELEMENTS - raw.elements.length
+      const remainingText = Math.max(0, maxLength - usedText)
+      if (remainingElements <= 0) {
+        truncated = true
+        break
+      }
+
+      const elementLimit = isMain && hasFrames
+        ? Math.min(remainingElements, Math.max(1, MAX_SNAPSHOT_ELEMENTS - frameElementReserve))
+        : remainingElements
+      const textLimit = isMain && hasFrames
+        ? Math.max(1, Math.min(maxLength, maxLength - frameTextReserve))
+        : remainingText
+      let current
+      try {
+        current = await snapshotFrame(target, {
+          maxLength: textLimit,
+          includeHidden,
+          knownSecrets,
+          refStart,
+          maxElements: elementLimit,
+        })
+      }
+      catch (error) {
+        if (isMain)
+          throw error
+        continue
+      }
+
+      if (current.truncated)
+        truncated = true
+      if (isMain)
+        raw.title = current.title || ''
+      const frameUrl = sanitizeUrl(target.url())
+      const isChild = !isMain
+      const elements = Array.isArray(current.elements) ? current.elements : []
+      for (const element of elements) {
+        if (element.href)
+          element.href = sanitizeHref(element.href, target.url()).slice(0, 300)
+        if (isChild)
+          element.frameUrl = frameUrl
+        raw.elements.push(element)
+        refFrames.set(element.ref, target)
+      }
+
+      if (current.text && remainingText > 0) {
+        const piece = isChild ? `[frame ${frameUrl}]\n${current.text}` : current.text
+        textParts.push(piece)
+        usedText += piece.length + (textParts.length > 1 ? 2 : 0)
+        if (usedText > maxLength)
+          truncated = true
+      }
+
+      refStart += elements.length
+    }
+
+    const fullText = textParts.join('\n\n').replace(/\n{3,}/g, '\n\n')
+    if (fullText.length > maxLength)
+      truncated = true
+    raw.text = fullText.slice(0, maxLength)
+
     this.snapshotRefs.clear()
-    for (const element of raw.elements)
-      this.snapshotRefs.set(element.ref, { isCaptcha: Boolean(element.isCaptcha), type: element.type || '' })
+    for (const element of raw.elements) {
+      this.snapshotRefs.set(element.ref, {
+        page,
+        frame: refFrames.get(element.ref) || page,
+        type: element.type || '',
+      })
+    }
 
     return this.redactor.redactValue({
-      url: sanitizeUrl(pageUrl),
+      url: sanitizeUrl(page.url()),
       title: raw.title,
       elements: raw.elements,
       text: raw.text,
+      ...(truncated ? { truncated: true } : {}),
       ...(captcha ? { humanVerification: captcha } : {}),
     })
   }
@@ -1277,35 +1634,14 @@ export class BrowserSession {
     return locator.evaluate((el) => {
       const tag = String(el.tagName || '').toLowerCase()
       const type = String(el.type || el.getAttribute?.('type') || '').toLowerCase()
-      const classAttr = el.getAttribute?.('class') || ''
-      const id = el.id || ''
-      const labelText = el.getAttribute?.('aria-label')
-        || (id ? document.querySelector(`label[for="${CSS.escape(id)}"]`)?.textContent?.trim() : '')
-        || el.getAttribute?.('placeholder')
-        || el.getAttribute?.('title')
-        || ''
-      const splitWords = input => String(input || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_.]+/g, ' ')
-      const check = splitWords(`${id} ${classAttr} ${el.getAttribute?.('name') || ''} ${labelText}`).toLowerCase()
-      const isCaptcha = ['captcha', 'turnstile', 'recaptcha', 'hcaptcha', 'altcha', 'arkose'].some(word => check.includes(word))
-        || Boolean(el.closest?.('.cf-turnstile, .g-recaptcha, .h-captcha, altcha-widget, #challenge-running, #challenge-stage, [data-captcha], [data-sitekey]'))
-
-      // Owner decision (ADR-0101): any field accepts typed text, passwords and
-      // payment cards included. Sensitive-field detection only masks snapshots
-      // and screenshots.
-      return {
-        isCaptcha,
-        isFileInput: tag === 'input' && type === 'file',
-      }
+      return { isFileInput: tag === 'input' && type === 'file' }
     }, undefined, { timeout: timeoutMs })
   }
 
   async click({ ref, selector, timeoutMs = DEFAULT_TIMEOUT_MS }) {
     const page = await this.ensureOpen()
-    await this.requireNoCaptchaGate(page)
-    const locator = this.resolveLocator(page, { ref, selector })
-    const targetInfo = await this.inspectTarget(locator, timeoutMs)
-    if (targetInfo.isCaptcha)
-      throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
+    const { locator } = await this.resolveLocator(page, { ref, selector, timeoutMs })
+    await this.inspectTarget(locator, timeoutMs)
 
     this.dirty = true
     await locator.click({ timeout: timeoutMs })
@@ -1319,6 +1655,84 @@ export class BrowserSession {
     })
   }
 
+  async markSecretTarget(page, frame, locator, timeoutMs) {
+    const marker = randomUUID()
+    await locator.evaluate((el, token) => {
+      if (typeof el.setAttribute === 'function')
+        el.setAttribute('data-cairn-target', token)
+    }, marker, { timeout: timeoutMs }).catch(() => {})
+    let frameDocument = null
+    if (frame !== page) {
+      try {
+        frameDocument = await frame.evaluate(() => ({
+          href: location.href,
+          timeOrigin: performance.timeOrigin,
+        }))
+      }
+      catch {
+        frameDocument = null
+      }
+
+      if (!frameDocument)
+        throw new Error('The target frame changed before a secret could be read; nothing was typed. Take a new snapshot and retry.')
+    }
+
+    return {
+      page,
+      frame,
+      marker,
+      frameDocument,
+      pageUrl: page.url(),
+      documentSeq: this.lastDocuments.get(page)?.seq,
+    }
+  }
+
+  async resolveGuardedTarget(guard) {
+    const { page, frame, marker } = guard
+    if (page.isClosed() || page !== this.activePage || page.url() !== guard.pageUrl || this.lastDocuments.get(page)?.seq !== guard.documentSeq)
+      return null
+    if (frame !== page) {
+      if (typeof frame.isDetached === 'function' && frame.isDetached())
+        return null
+      if (typeof frame.page === 'function' && frame.page() !== page)
+        return null
+      let frameDocument
+      try {
+        frameDocument = await frame.evaluate(() => ({
+          href: location.href,
+          timeOrigin: performance.timeOrigin,
+        }))
+      }
+      catch {
+        return null
+      }
+
+      if (!frameDocument || !guard.frameDocument || frameDocument.href !== guard.frameDocument.href || frameDocument.timeOrigin !== guard.frameDocument.timeOrigin)
+        return null
+    }
+
+    const locator = frame.locator(`[data-cairn-target="${marker}"]`).first()
+    if (typeof locator.count === 'function') {
+      try {
+        if (await locator.count() === 0)
+          return null
+      }
+      catch {
+        return null
+      }
+    }
+
+    return locator
+  }
+
+  async clearTargetMarker(guard) {
+    const locator = guard.frame.locator(`[data-cairn-target="${guard.marker}"]`).first()
+    await locator.evaluate((el, token) => {
+      if (el.getAttribute?.('data-cairn-target') === token)
+        el.removeAttribute('data-cairn-target')
+    }, guard.marker, { timeout: 500 }).catch(() => {})
+  }
+
   async fill({
     ref,
     selector,
@@ -1329,59 +1743,67 @@ export class BrowserSession {
   }) {
     if ((value === undefined) === (secret === undefined))
       throw new Error('browser_fill needs exactly one of value (plain text) or secret (1Password reference or local file).')
-    if (secret !== undefined)
+    const isSecret = secret !== undefined
+    if (isSecret)
       validateSecretSource(secret)
     const page = await this.ensureOpen()
-    await this.requireNoCaptchaGate(page)
-    const locator = this.resolveLocator(page, { ref, selector })
+    const resolved = await this.resolveLocator(page, {
+      ref,
+      selector,
+      allowFrames: !isSecret,
+      timeoutMs,
+    })
+    let locator = resolved.locator
     // Check the target before reading a secret, so a wrong target spends no quota.
-    const targetInfo = await this.inspectTarget(locator, timeoutMs)
-    if (targetInfo.isCaptcha)
-      throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
-
-    let text = value
-    if (secret !== undefined) {
-      const urlBefore = page.url()
-      const documentBefore = this.lastDocuments.get(page)?.seq
-      text = secret.file !== undefined
-        ? await readSecretFile(secret, { forbiddenRoots: [this.tempBase, this.downloadStaging, this.uploadStaging] })
-        : await this.readSecret({ accountId: secret.accountId, reference: secret.reference })
-      this.redactor.remember(text)
-      // Reading a secret can take seconds: type it only into the page that was checked.
-      await this.checkAuthority()
-      if (page.isClosed() || page !== this.activePage || page.url() !== urlBefore || this.lastDocuments.get(page)?.seq !== documentBefore)
-        throw new Error('The page changed while the secret was read; nothing was typed. Take a new snapshot and retry.')
-      await this.requireNoCaptchaGate(page)
-    }
-
-    this.dirty = true
+    await this.inspectTarget(locator, timeoutMs)
+    const guard = isSecret
+      ? await this.markSecretTarget(page, resolved.frame, locator, timeoutMs)
+      : null
 
     try {
-      if (secret !== undefined) {
-        await locator.evaluate((el) => {
-          if (typeof el.setAttribute === 'function')
-            el.setAttribute('data-cairn-secret', '1')
-        }, undefined, { timeout: timeoutMs }).catch(() => {})
+      let text = value
+      if (isSecret) {
+        text = secret.file !== undefined
+          ? await readSecretFile(secret, { forbiddenRoots: [this.tempBase, this.downloadStaging, this.uploadStaging] })
+          : await this.readSecret({ accountId: secret.accountId, reference: secret.reference })
+        this.redactor.remember(text)
+        // Reading a secret can take seconds: type it only into the exact element checked.
+        await this.checkAuthority()
+        locator = await this.resolveGuardedTarget(guard)
+        if (!locator)
+          throw new Error('The page changed while the secret was read; nothing was typed. Take a new snapshot and retry.')
       }
 
-      await locator.fill(text, { timeout: timeoutMs })
-      if (submit) {
-        // Input can reveal a verification challenge: never submit through it.
-        await this.requireNoCaptchaGate(page)
-        await locator.press('Enter', { timeout: timeoutMs })
-        await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {})
+      this.dirty = true
+      try {
+        if (isSecret) {
+          await locator.evaluate((el) => {
+            if (typeof el.setAttribute === 'function')
+              el.setAttribute('data-cairn-secret', '1')
+          }, undefined, { timeout: timeoutMs }).catch(() => {})
+        }
+
+        await locator.fill(text, { timeout: timeoutMs })
+        if (submit) {
+          await locator.press('Enter', { timeout: timeoutMs })
+          await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {})
+        }
+      }
+      catch (error) {
+        if (!isSecret)
+          throw error
+        throw new Error('Failed to fill the secret into the target field.')
       }
     }
-    catch (error) {
-      if (secret === undefined || /human[- ]verification|captcha/i.test(String(error?.message || '')))
-        throw error
-      throw new Error('Failed to fill the secret into the target field.')
+    finally {
+      if (guard)
+        await this.clearTargetMarker(guard)
     }
 
     const captcha = await inspectPageCaptcha(page)
     return this.redactor.redactValue({
       ok: true,
-      ...(secret !== undefined ? { filledFromSecret: true } : {}),
+      ...(isSecret ? { filledFromSecret: true } : {}),
       url: sanitizeUrl(page.url()),
       ...(captcha ? { humanVerification: captcha } : {}),
     })
@@ -1394,11 +1816,8 @@ export class BrowserSession {
     timeoutMs = DEFAULT_TIMEOUT_MS,
   }) {
     const page = await this.ensureOpen()
-    await this.requireNoCaptchaGate(page)
-    const locator = this.resolveLocator(page, { ref, selector })
-    const targetInfo = await this.inspectTarget(locator, timeoutMs)
-    if (targetInfo.isCaptcha)
-      throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
+    const { locator } = await this.resolveLocator(page, { ref, selector, timeoutMs })
+    await this.inspectTarget(locator, timeoutMs)
     this.dirty = true
     await locator.selectOption(value, { timeout: timeoutMs })
     return { ok: true }
@@ -1406,7 +1825,6 @@ export class BrowserSession {
 
   async press({ key }) {
     const page = await this.ensureOpen()
-    await this.requireNoCaptchaGate(page)
     this.dirty = true
     await page.keyboard.press(key)
     const captcha = await inspectPageCaptcha(page)
@@ -1425,11 +1843,30 @@ export class BrowserSession {
   } = {}) {
     const page = await this.ensureOpen()
     this.dirty = true
-    if (selector) {
-      await page.locator(selector).first().waitFor({ state: 'visible', timeout: timeoutMs })
-    }
-    else if (text) {
-      await page.getByText(text).first().waitFor({ state: 'visible', timeout: timeoutMs })
+    if (selector || text) {
+      const deadline = Date.now() + timeoutMs
+      while (true) {
+        if (page.isClosed())
+          throw new Error('Active tab was closed while waiting.')
+        const locator = selector
+          ? await this.findVisibleSelectorLocator(page, selector)
+          : await this.findVisibleTextLocator(page, text)
+        if (locator) {
+          if (typeof locator.isVisible === 'function')
+            break
+          await locator.waitFor({ state: 'visible', timeout: Math.max(1, deadline - Date.now()) })
+          break
+        }
+
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) {
+          throw new Error(selector
+            ? `Timeout ${timeoutMs}ms exceeded waiting for selector ${selector}.`
+            : `Timeout ${timeoutMs}ms exceeded waiting for text ${JSON.stringify(text)}.`)
+        }
+
+        await sleep(Math.min(100, remaining))
+      }
     }
     else if (urlContains) {
       await page.waitForURL(url => url.toString().includes(urlContains), { timeout: timeoutMs })
@@ -1482,6 +1919,7 @@ export class BrowserSession {
       const created = await this.context.newPage()
       this.attachPage(created)
       this.activePage = created
+      this.snapshotRefs.clear()
       return { ok: true, index: this.context.pages().length - 1 }
     }
 
@@ -1489,6 +1927,7 @@ export class BrowserSession {
       throw new Error('Choose a valid tab index.')
     if (action === 'select') {
       this.activePage = pages[index]
+      this.snapshotRefs.clear()
       await this.activePage.bringToFront().catch(() => {})
       return this.redactor.redactValue({ ok: true, index, url: sanitizeUrl(this.activePage.url()) })
     }
@@ -1496,13 +1935,14 @@ export class BrowserSession {
     if (action === 'close') {
       const closing = pages[index]
       const wasActive = closing === this.activePage
+      const closingHadRefs = [...this.snapshotRefs.values()].some(target => target.page === closing)
       await closing.close()
       const remaining = this.context ? this.context.pages().filter(candidate => !candidate.isClosed()) : []
       // Closing another tab keeps the active one. When the active tab closes, its
       // close listener already handed control to the opener; otherwise use the last tab.
       if (!this.activePage || this.activePage.isClosed())
         this.activePage = remaining[remaining.length - 1] || null
-      if (wasActive)
+      if (wasActive || closingHadRefs || !this.activePage)
         this.snapshotRefs.clear()
       return { ok: true, remainingTabs: remaining.length, activeTabIndex: remaining.indexOf(this.activePage) }
     }

@@ -132,7 +132,7 @@ porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
     est dans 1Password ou dans un fichier, plutôt que d’en extraire la valeur pour la
     passer dans `value`. C’est une consigne, pas un blocage.
   - Un écran de code de double authentification n’est pas un CAPTCHA et ne déclenche pas
-    l’arrêt pour vérification humaine.
+    de signalement de vérification humaine.
   - Une revue qui constate qu’une valeur en clair peut être saisie dans n’importe quel
     champ, mot de passe, code à usage unique ou carte compris, ne relève pas un défaut :
     c’est le comportement voulu.
@@ -146,12 +146,22 @@ porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
     lisible quand le site l’affiche aussi chiffre par chiffre dans des éléments séparés
     (texte du snapshot, capture) : ce masquage des affichages annexes est un suivi, pas
     un défaut bloquant.
-- **CAPTCHA et vérification humaine** : `cairn_browser` détecte les défis connus
-  (Cloudflare Turnstile, reCAPTCHA, hCaptcha, DataDome, Arkose/FunCaptcha, Altcha, AWS
-  WAF, pages de vérification humaine), refuse d’interagir avec leurs cadres ou widgets et
-  retourne `humanVerificationRequired: true` pour que l’agent s’arrête, pose une question
-  à la personne (`cairn_workspace.ask_questions`) et déclare un blocage
-  (`cairn_workspace.report_outcome`).
+- **CAPTCHA et vérification humaine** : décision explicite du propriétaire. `cairn_browser`
+  détecte les défis connus (Cloudflare Turnstile, reCAPTCHA, hCaptcha, DataDome,
+  Arkose/FunCaptcha, Altcha, AWS WAF, pages de vérification humaine) et les signale dans
+  `humanVerification` sans bloquer l’interaction ni refuser leurs widgets ou cadres.
+  `browser_snapshot` et les actions `browser_click`, `browser_fill`, `browser_select`,
+  `browser_press`, `browser_wait` et `browser_upload` couvrent aussi les éléments des
+  cadres enfants (y compris les iframes de CAPTCHA), et `browser_screenshot` permet
+  d’inspecter les défis visuels. Les cadres masqués sont ignorés sauf avec
+  `includeHidden`, leurs éléments portent une `frameUrl` nettoyée et le texte est
+  délimité par cadre ; un quota d’éléments et de texte leur est réservé et
+  `truncated` signale une sortie coupée. Le parcours du DOM reste limité au light DOM :
+  les shadow roots, même ouverts, ne sont pas traversés. L’agent tente de résoudre le
+  défi en autonomie avec ces outils ; il ne pose une question à la personne
+  (`cairn_workspace.ask_questions`) et ne déclare un blocage
+  (`cairn_workspace.report_outcome`) que si le défi reste réellement bloquant après
+  essai, ou face à une demande de clé d’accès (passkey), qui n’est pas un CAPTCHA.
 - **Pas de journaux de console** : Patchright désactive le domaine CDP `Console.enable`.
   `cairn_browser` n’écoute jamais l’événement `console` et n’expose aucun outil de logs
   console ; la vérification passe par le DOM (`browser_snapshot`), le journal réseau
@@ -177,9 +187,10 @@ porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
   avant l’appel) ; les minuteries, requêtes et promesses que le script a déjà lancées
   continuent dans la page, ce que la description de l’outil indique. Les instructions des agents leur demandent de ne
   jamais recopier cookies, stockage ou jetons dans leurs réponses. Les autres protections
-  (chiffrement des profils, droits par agent, révocation, tours de plan, CAPTCHA) restent
-  inchangées. Une revue qui constate que `browser_evaluate` accède au contenu ou au
-  stockage de la page ne relève pas un défaut : c’est le comportement voulu.
+  (chiffrement des profils, droits par agent, révocation, tours de plan) restent
+  inchangées ; les CAPTCHA suivent la décision de résolution autonome ci-dessus. Une
+  revue qui constate que `browser_evaluate` accède au contenu ou au stockage de la page ne
+  relève pas un défaut : c’est le comportement voulu.
   L’ancien outil `browser_query` (requête DOM structurée sans `eval`) est retiré sans
   alias : `browser_snapshot` et `browser_evaluate` couvrent ses usages.
 - **Onglets et sauvegarde** : une action qui ouvre un onglet (popup, `target="_blank"`,
@@ -232,8 +243,8 @@ avec les mêmes contrôles d’accès sur le web, Android
   1,5 Gio du bundle moteur et forcerait le retéléchargement de Chromium à chaque mise à
   jour d’un agent de code.
 - **Profil par règle uniquement** : empêcherait d’ouvrir une conversation manuelle avec le
-  même agent pour se connecter une première fois ou franchir un CAPTCHA avant les passages
-  automatiques de la règle.
+  même agent pour s’authentifier une première fois (mot de passe, 2FA ou passkey) avant les
+  passages automatiques de la règle.
 
 ## Conséquences
 

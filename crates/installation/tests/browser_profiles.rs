@@ -395,6 +395,11 @@ async fn run_configuration_and_prompt_inject_cairn_browser_for_all_providers_and
             "{provider}: {prompt}"
         );
         assert!(prompt.contains("CAPTCHA"), "{provider}: {prompt}");
+        assert!(
+            prompt.contains("solve it autonomously"),
+            "{provider}: {prompt}"
+        );
+        assert!(prompt.contains("iframe"), "{provider}: {prompt}");
         s.mcps.revoke_run(&s, &chat_id).await.unwrap();
         s.store
             .change_run(

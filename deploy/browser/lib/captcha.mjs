@@ -1,5 +1,5 @@
-// Detects CAPTCHA and human-verification gates and refuses interacting with them.
-// Cairn agents must stop and ask the user via cairn_workspace.ask_questions instead.
+// Detects CAPTCHA and human-verification gates so agents can recognize and solve them
+// with the normal browser tools (including widgets inside child frames).
 
 const CAPTCHA_URL_PATTERNS = [
   { kind: 'cloudflare_turnstile', pattern: /challenges\.cloudflare\.com|\/cdn-cgi\/challenge-platform/i },
@@ -183,8 +183,7 @@ async function evaluateFrameCaptchaSignals(target) {
   })
 }
 
-export async function inspectPageCaptcha(page, options = {}) {
-  const failClosed = Boolean(options.failClosed)
+export async function inspectPageCaptcha(page) {
   const url = page.url()
   let title = ''
   try {
@@ -199,7 +198,6 @@ export async function inspectPageCaptcha(page, options = {}) {
 
   const allSelectors = []
   const allTexts = []
-  let domInspectionError = null
 
   // Inspect the main document first, then every non-detached child frame that exposes evaluate().
   try {
@@ -209,8 +207,8 @@ export async function inspectPageCaptcha(page, options = {}) {
     if (typeof mainSignals?.text === 'string' && mainSignals.text)
       allTexts.push(mainSignals.text)
   }
-  catch (error) {
-    domInspectionError = error
+  catch {
+    // A page can navigate or detach while inspected; continue without page signals.
   }
 
   const mainFrame = typeof page.mainFrame === 'function' ? page.mainFrame() : null
@@ -229,9 +227,8 @@ export async function inspectPageCaptcha(page, options = {}) {
       if (typeof childSignals?.text === 'string' && childSignals.text)
         allTexts.push(childSignals.text)
     }
-    catch (error) {
-      if (!domInspectionError)
-        domInspectionError = error
+    catch {
+      // A frame can navigate or detach while inspected.
     }
   }
 
@@ -248,14 +245,8 @@ export async function inspectPageCaptcha(page, options = {}) {
       humanVerificationRequired: true,
       kind: result.kind,
       reason: result.reason,
-      directive: 'Stop interacting with this verification gate. Ask the user via cairn_workspace.ask_questions and report blocked via cairn_workspace.report_outcome.',
+      directive: 'Solve this verification challenge with the normal browser tools (browser_snapshot, browser_screenshot, browser_click, browser_fill, browser_press, browser_wait, browser_evaluate). Ask the user via cairn_workspace.ask_questions only if you cannot complete it autonomously.',
     }
-  }
-
-  if (domInspectionError && failClosed) {
-    throw new Error(
-      'Could not verify whether this page displays a CAPTCHA or human-verification challenge; refusing to interact.',
-    )
   }
 
   return null

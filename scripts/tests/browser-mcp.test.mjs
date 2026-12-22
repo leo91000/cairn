@@ -136,6 +136,7 @@ class FakePage extends EventEmitter {
     this.filledValues = []
     this.clickedSelectors = []
     this.listenedEvents = []
+    this.keyboard = { press: async () => {} }
   }
 
   on(event, listener) {
@@ -346,7 +347,7 @@ describe('patchright browser MCP helpers', () => {
     expect(isIncludedProfilePath('/etc/passwd')).toBe(false)
   })
 
-  it('detects CAPTCHA and human-verification gates and blocks CAPTCHA selectors', () => {
+  it('detects CAPTCHA and human-verification gates and selectors', () => {
     expect(detectCaptchaFromMetadata({ frameUrls: ['https://challenges.cloudflare.com/turnstile'] }).required).toBe(true)
     expect(detectCaptchaFromMetadata({ frameUrls: ['https://www.google.com/recaptcha/api2/anchor'] }).required).toBe(true)
     expect(detectCaptchaFromMetadata({ selectors: ['[data-sitekey]'] }).required).toBe(true)
@@ -410,7 +411,7 @@ describe('patchright browser MCP helpers', () => {
     expect(secret).toBe('my-secret-value')
   })
 
-  it('enforces no console capture, password protection, secret redaction, CAPTCHA refusal, and profile sync', async () => {
+  it('enforces no console capture, password protection and secret redaction, allows CAPTCHA interactions, and syncs the profile', async () => {
     const page = new FakePage()
     const context = new FakeContext(page)
     let pushed = null
@@ -527,7 +528,10 @@ describe('patchright browser MCP helpers', () => {
     expect(secFill.result.isError).toBeUndefined()
     expect(secFill.result.structuredContent.filledFromSecret).toBe(true)
     expect(JSON.stringify(secFill)).not.toContain('TopSecretPass!42')
-    expect(page.filledValues).toEqual([{ selector: '[data-cairn-ref="@e2"]', value: 'TopSecretPass!42' }])
+    expect(page.filledValues).toHaveLength(1)
+    expect(page.filledValues[0].selector).toMatch(/^\[data-cairn-target="[0-9a-f-]+"\]$/)
+    expect(page.filledValues[0].value).toBe('TopSecretPass!42')
+    page.filledValues.length = 0
 
     // If the page somehow echoes the secret, snapshot redacts it
     page._secretLeak = 'TopSecretPass!42'
@@ -540,17 +544,25 @@ describe('patchright browser MCP helpers', () => {
     expect(JSON.stringify(redactedSnap)).not.toContain('TopSecretPass!42')
     expect(redactedSnap.result.structuredContent.text).toContain('[REDACTED]')
 
-    // Refuses clicking a CAPTCHA element
+    // Owner decision (ADR-0101): clicking CAPTCHA / human-verification controls is allowed.
     const captchaClick = await handler.dispatch({
       jsonrpc: '2.0',
       id: 9,
       method: 'tools/call',
       params: { name: 'browser_click', arguments: { ref: '@e3' } },
     })
-    expect(captchaClick.result.isError).toBe(true)
-    expect(captchaClick.result.content[0].text).toContain('ask_questions')
+    expect(captchaClick.result.isError).toBeUndefined()
+    expect(page.clickedSelectors).toContain('[data-cairn-ref="@e3"]')
+    const captchaSelectorClick = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 90,
+      method: 'tools/call',
+      params: { name: 'browser_click', arguments: { selector: '.cf-turnstile input[name="captcha"]' } },
+    })
+    expect(captchaSelectorClick.result.isError).toBeUndefined()
+    expect(page.clickedSelectors).toContain('.cf-turnstile input[name="captcha"]')
 
-    // Navigating to a CAPTCHA page reports humanVerification
+    // Navigating to a CAPTCHA page still reports humanVerification for the agent to solve it.
     const captchaNav = await handler.dispatch({
       jsonrpc: '2.0',
       id: 10,
@@ -558,6 +570,20 @@ describe('patchright browser MCP helpers', () => {
       params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/captcha' } },
     })
     expect(captchaNav.result.structuredContent.humanVerification.humanVerificationRequired).toBe(true)
+    const captchaFill = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 100,
+      method: 'tools/call',
+      params: { name: 'browser_fill', arguments: { selector: '#captcha-answer', value: 'answer' } },
+    })
+    expect(captchaFill.result.isError).toBeUndefined()
+    const captchaPress = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 101,
+      method: 'tools/call',
+      params: { name: 'browser_press', arguments: { key: 'Enter' } },
+    })
+    expect(captchaPress.result.isError).toBeUndefined()
 
     // Closing persists encrypted profile and deletes temp directory
     const closed = await handler.dispatch({
@@ -764,14 +790,14 @@ describe('patchright browser MCP helpers', () => {
     expect(evaluated.result.structuredContent.result).toEqual({ status: 'Portal ready [REDACTED]', nested: ['x [REDACTED]'] })
     expect(JSON.stringify(evaluated.result)).not.toContain('TopSecretPass!42')
 
-    // browser_fill refuses CAPTCHA elements as well as password inputs.
+    // Owner decision (ADR-0101): browser_fill accepts CAPTCHA answer fields too.
     const captchaFill = await handler.dispatch({
       jsonrpc: '2.0',
       id: 4,
       method: 'tools/call',
       params: { name: 'browser_fill', arguments: { selector: '.cf-turnstile input[name="captcha"]', value: 'abc' } },
     })
-    expect(captchaFill.result.isError).toBe(true)
+    expect(captchaFill.result.isError).toBeUndefined()
 
     // When close fails during pushProfile, it must release the manager lease and wipe tempDir.
     const failedClose = await handler.dispatch({
@@ -1257,7 +1283,7 @@ describe('patchright browser MCP helpers', () => {
     })).rejects.toThrow(/relay interrupted/)
     expect(calls).toEqual(['pull_start', 'pull_chunk', 'release'])
 
-    // 2. click/fill fail closed when target inspection throws, and a secret fill rejects CAPTCHA before reading secrets.
+    // 2. CAPTCHA widgets accept fills/secrets, while target inspection still fails closed before filling.
     const page = new FakePage()
     const context = new FakeContext(page)
     const readSecret = vi.fn(async () => 'NeverShouldBeFetched')
@@ -1278,21 +1304,48 @@ describe('patchright browser MCP helpers', () => {
       params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/login' } },
     })
 
-    // A secret fill against a CAPTCHA element must refuse BEFORE calling readSecret.
-    const captchaSecret = await handler.dispatch({
+    const captchaFill = await handler.dispatch({
       jsonrpc: '2.0',
       id: 2,
+      method: 'tools/call',
+      params: { name: 'browser_fill', arguments: { selector: '.cf-turnstile input[name="captcha"]', value: 'abc' } },
+    })
+    expect(captchaFill.result.isError).toBeUndefined()
+    expect(page.filledValues).toEqual([{ selector: '.cf-turnstile input[name="captcha"]', value: 'abc' }])
+    page.filledValues.length = 0
+
+    // CAPTCHA widgets receive secrets too once the target is inspected.
+    const captchaSecret = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 20,
       method: 'tools/call',
       params: {
         name: 'browser_fill',
         arguments: { selector: '.cf-turnstile input[name="captcha"]', secret: { accountId: 'acc-1', reference: 'op://Work/Portal/pw' } },
       },
     })
-    expect(captchaSecret.result.isError).toBe(true)
-    expect(readSecret).not.toHaveBeenCalled()
+    expect(captchaSecret.result.isError).toBeUndefined()
+    expect(readSecret).toHaveBeenCalledTimes(1)
+    expect(page.filledValues).toHaveLength(1)
+    expect(page.filledValues[0].selector).toMatch(/^\[data-cairn-target="[0-9a-f-]+"\]$/)
+    expect(page.filledValues[0].value).toBe('NeverShouldBeFetched')
+    page.filledValues.length = 0
 
-    // Failing target inspection must fail closed (never proceed to fill or click).
+    // Failing target inspection must fail closed before reading a secret or performing the action.
     page._failEvaluate = true
+    const failedSecretFill = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 21,
+      method: 'tools/call',
+      params: {
+        name: 'browser_fill',
+        arguments: { selector: 'input[type="password"]', secret: { accountId: 'acc-1', reference: 'op://Work/Portal/pw' }, timeoutMs: 25000 },
+      },
+    })
+    expect(failedSecretFill.result.isError).toBe(true)
+    expect(readSecret).toHaveBeenCalledTimes(1)
+    expect(page.filledValues).toEqual([])
+
     const failedFill = await handler.dispatch({
       jsonrpc: '2.0',
       id: 3,
@@ -1313,7 +1366,7 @@ describe('patchright browser MCP helpers', () => {
     await session.close()
   })
 
-  it('redacts 3-char PINs and page-error URLs, enforces mid-session revocation and CAPTCHA press stop, and produces deterministic native archives', async () => {
+  it('redacts 3-char PINs and page-error URLs, enforces mid-session revocation, allows CAPTCHA keyboard input, and produces deterministic native archives', async () => {
     // 1. SecretRedactor redacts 3-character PINs/CVVs as well as longer secrets.
     const redactor = new SecretRedactor()
     redactor.remember('739')
@@ -1332,7 +1385,7 @@ describe('patchright browser MCP helpers', () => {
     })).rejects.toThrow(/missing leaseId/)
 
     // 3. Mid-session heartbeat revocation closes Chromium immediately, wipes tempBase, and blocks further ops;
-    //    CAPTCHA page blocks browser_press BEFORE keyboard input; page-error URLs are redacted.
+    //    A CAPTCHA page allows browser_press keyboard input; page-error URLs are redacted.
     const page = new FakePage()
     const keysPressed = []
     page.keyboard = {
@@ -1392,21 +1445,21 @@ describe('patchright browser MCP helpers', () => {
     expect(errs.result.structuredContent.errors[0].url).not.toContain('739')
     expect(errs.result.structuredContent.errors[0].url).toContain('[REDACTED]')
 
-    // On a CAPTCHA page, browser_press must stop BEFORE pressing any key.
+    // On a CAPTCHA page, browser_press works like on any other page.
     await handler.dispatch({
       jsonrpc: '2.0',
       id: 4,
       method: 'tools/call',
       params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/captcha' } },
     })
-    const blockedPress = await handler.dispatch({
+    const allowedPress = await handler.dispatch({
       jsonrpc: '2.0',
       id: 5,
       method: 'tools/call',
       params: { name: 'browser_press', arguments: { key: 'Enter' } },
     })
-    expect(blockedPress.result.isError).toBe(true)
-    expect(keysPressed).toEqual([])
+    expect(allowedPress.result.isError).toBeUndefined()
+    expect(keysPressed).toEqual(['Enter'])
 
     // Revoking mid-session must fail the next call, close context, and wipe temp dir immediately.
     revoked = true
@@ -1444,7 +1497,7 @@ describe('patchright browser MCP helpers', () => {
     }
   })
 
-  it('enforces authority on network/page-errors/saveSession, redacts split OTPs, requires tmpfs, and fails closed on CAPTCHA inspection', async () => {
+  it('enforces authority on network/page-errors/saveSession, redacts split OTPs, requires tmpfs, and reports CAPTCHA inspection errors without blocking', async () => {
     const { BrowserSession, resolveVolatileProfileRoot } = await import('../../deploy/browser/lib/session.mjs')
     const { inspectPageCaptcha } = await import('../../deploy/browser/lib/captcha.mjs')
 
@@ -1580,7 +1633,7 @@ describe('patchright browser MCP helpers', () => {
     expect(saveNavs.length).toBe(1)
     await expect(stat(saveDir)).rejects.toThrow()
 
-    // 3. CAPTCHA inspection fails closed on DOM inspection error and scans past 4,000 chars.
+    // 3. A CAPTCHA inspection error does not block interaction, and detection scans past 4,000 chars.
     const brokenPage = {
       url: () => 'https://portal.example.test/login',
       title: async () => 'Login',
@@ -1589,7 +1642,7 @@ describe('patchright browser MCP helpers', () => {
         throw new Error('Execution context destroyed')
       },
     }
-    await expect(inspectPageCaptcha(brokenPage, { failClosed: true })).rejects.toThrow(/refusing to interact/i)
+    await expect(inspectPageCaptcha(brokenPage)).resolves.toBeNull()
 
     const longPrefixPage = {
       url: () => 'https://portal.example.test/login',
@@ -1600,7 +1653,7 @@ describe('patchright browser MCP helpers', () => {
         text: `${'a'.repeat(5000)} Please verify you are human to continue`,
       }),
     }
-    const detectedLong = await inspectPageCaptcha(longPrefixPage, { failClosed: true })
+    const detectedLong = await inspectPageCaptcha(longPrefixPage)
     expect(detectedLong?.humanVerificationRequired).toBe(true)
 
     // 4. Owner decision: browser_fill types one-time codes, and refuses only password and card fields.
@@ -1675,7 +1728,7 @@ describe('patchright browser MCP helpers', () => {
       frames: () => [{ url: () => 'https://portal.example.test/login' }, childFrame],
       evaluate: async () => ({ selectors: [], text: 'Sign in' }),
     }
-    const childHit = await inspectPageCaptcha(pageWithChildChallenge, { failClosed: true })
+    const childHit = await inspectPageCaptcha(pageWithChildChallenge)
     expect(childHit?.humanVerificationRequired).toBe(true)
 
     // 3. Screenshot fails closed when masking throws (never calls page.screenshot).
@@ -2003,6 +2056,119 @@ describe('patchright browser MCP helpers', () => {
       await session.close()
       await rm(downloadDir, { recursive: true, force: true })
     }
+  })
+
+  it('never falls back into child frames for secrets, rejects ambiguous frame matches, and fails waits fast on invalid selectors or closed tabs', async () => {
+    const session = new BrowserSession({ syncEnabled: false, readSecret: async () => 'Frame-Secret-77' })
+    const filled = []
+    const makeFrame = (origin, selectorCounts) => {
+      const frame = {
+        url: () => `https://${origin}.test/widget`,
+        isDetached: () => false,
+        page: () => frame._owner,
+        evaluate: async () => ({ href: `https://${origin}.test/widget`, timeOrigin: 1 }),
+        locator: selector => ({
+          first: () => ({
+            count: async () => selectorCounts(selector),
+            isVisible: async () => true,
+            evaluate: async (fn) => {
+              const source = String(fn)
+              if (source.includes('isFileInput'))
+                return { isFileInput: false }
+              return true
+            },
+            fill: async (value) => {
+              filled.push({ origin, value })
+            },
+            press: async () => {},
+          }),
+        }),
+      }
+      return frame
+    }
+
+    const child = makeFrame('third-party', selector => selector.includes('password') ? 1 : 0)
+    const page = {
+      isClosed: () => false,
+      url: () => 'https://portal.test/login',
+      title: async () => 'Portal',
+      frames: () => [{ url: () => 'https://portal.test/login' }, child],
+      mainFrame: () => null,
+      evaluate: async () => ({ selectors: [], text: 'Portal home' }),
+      locator: selector => ({
+        first: () => ({
+          count: async () => selector.startsWith('[data-cairn-target') ? 1 : 0,
+          isVisible: async () => true,
+          evaluate: async (fn) => {
+            if (String(fn).includes('isFileInput'))
+              return { isFileInput: false }
+            return true
+          },
+          fill: async (value) => {
+            filled.push({ origin: 'main', value })
+          },
+          press: async () => {},
+        }),
+      }),
+      waitForTimeout: async () => {},
+    }
+    child._owner = page
+    session.context = { pages: () => [page] }
+    session.activePage = page
+
+    const secretFill = await session.fill({
+      selector: 'input[type="password"]',
+      secret: { accountId: 'acc-1', reference: 'op://Work/Portal/password' },
+    })
+    expect(secretFill.filledFromSecret).toBe(true)
+    expect(filled).toEqual([{ origin: 'main', value: 'Frame-Secret-77' }])
+
+    const ambiguous = makeFrame('other-party', selector => selector === 'button' ? 1 : 0)
+    const ambiguousChild = makeFrame('third-party', selector => selector === 'button' ? 1 : 0)
+    const ambiguousPage = {
+      isClosed: () => false,
+      url: () => 'https://portal.test/login',
+      frames: () => [ambiguous, ambiguousChild],
+      mainFrame: () => null,
+      locator: () => ({ first: () => ({ count: async () => 0, isVisible: async () => false }) }),
+    }
+    ambiguous._owner = ambiguousPage
+    ambiguousChild._owner = ambiguousPage
+    await expect(session.resolveLocator(ambiguousPage, { selector: 'button', timeoutMs: 500 })).rejects.toThrow(/matches elements in 2 child frames/)
+
+    const invalidPage = {
+      isClosed: () => false,
+      url: () => 'https://portal.test/login',
+      title: async () => 'Portal',
+      frames: () => [],
+      mainFrame: () => null,
+      evaluate: async () => ({ selectors: [], text: '' }),
+      locator: () => {
+        throw new Error('Unexpected token "[" while parsing css selector')
+      },
+      waitForTimeout: async () => {},
+    }
+    session.context = { pages: () => [invalidPage] }
+    session.activePage = invalidPage
+    await expect(session.wait({ selector: 'input[[', timeoutMs: 4000 })).rejects.toThrow(/Unexpected token/)
+
+    let polls = 0
+    const closingPage = {
+      isClosed: () => polls > 0,
+      url: () => 'https://portal.test/login',
+      title: async () => 'Portal',
+      frames: () => [],
+      mainFrame: () => null,
+      evaluate: async () => ({ selectors: [], text: '' }),
+      locator: () => ({ first: () => ({ count: async () => ++polls, isVisible: async () => false }) }),
+      getByText: () => ({ first: () => ({ count: async () => ++polls, isVisible: async () => false }) }),
+      waitForTimeout: async () => {},
+    }
+    session.context = { pages: () => [closingPage] }
+    session.activePage = closingPage
+    const started = Date.now()
+    await expect(session.wait({ text: 'never', timeoutMs: 2000 })).rejects.toThrow(/Active tab was closed/)
+    expect(Date.now() - started).toBeLessThan(1000)
   })
 
   it('masks session identifiers in URLs, keeps the active tab when closing another, refuses saving mid-download and reports a skipped secret fill', async () => {
