@@ -460,7 +460,7 @@ async fn resume_without_origin(s: &Arc<Service>, chat: &str, original: &Value) {
 async fn cold_listing_can_finish_after_the_library_timeout_without_accessing_the_checkout() {
     let temp = TempDir::new().unwrap();
     let (s, client) = Box::pin(main_client(&temp)).await;
-    let origin = "https://example.invalid/team/slow.git";
+    let origin = "https://github.com/fixture/slow.git";
     let upstream = temp.path().join("upstream");
     let checkout = temp.path().join("checkout");
     std::fs::create_dir_all(upstream.join(".agents/skills/review")).unwrap();
@@ -501,7 +501,7 @@ async fn cold_listing_can_finish_after_the_library_timeout_without_accessing_the
         &server,
         r#"#!/bin/sh
 echo call >> "$HOME/calls"
-if [ "$(wc -l < "$HOME/calls")" = 2 ]; then
+if [ "$(wc -l < "$HOME/calls")" = 2 ] || [ -e "$HOME/revoke" ]; then
   for i in $(seq 1 200); do
     [ -e "$HOME/release" ] && break
     sleep 0.1
@@ -515,6 +515,8 @@ exec git-upload-pack "$HOME/../upstream"
     std::fs::write(s.config.home.join(".gitconfig"), format!(
         "[url \"ssh://git@example.invalid/project\"]\n insteadOf = {origin}\n[core]\n sshCommand = '{}'\n[ssh]\n variant = ssh\n", server.display()
     )).unwrap();
+    Box::pin(revoke_during_lookup(&s, id, temp.path())).await;
+
     let first = common::owner_api_route(&s, "GET", "/api/skills", Value::Null).await;
     std::fs::write(s.config.home.join("release"), "").unwrap();
     assert_eq!(first.unwrap()[0]["valid"], false);
@@ -545,6 +547,44 @@ exec git-upload-pack "$HOME/../upstream"
             .unwrap()
             .is_symlink()
     );
+}
+
+async fn revoke_during_lookup(s: &Arc<Service>, id: &str, root: &Path) {
+    use common::{PluginStoreFixture, github};
+    let github = github::Github::start(root).await;
+    github.attach(s);
+    let instance = github::instance(s, "Skills", "synthetic-project-secret", &[]).await;
+    let home = &s.config.home;
+    std::fs::write(home.join("revoke"), "").unwrap();
+    let task = json!({
+        "id": cairn_installation::config::id(),
+        "name": "Revoked",
+        "agentId": MAIN_AGENT_ID,
+        "projectId": id,
+        "prompt": "Review",
+    });
+    let service = s.clone();
+    let snapshot = tokio::spawn(async move { service.snapshot(task).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !home.join("calls").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut supplier = s.store.instance_fixture(&instance).await.unwrap().unwrap();
+    supplier["enabled"] = false.into();
+    s.store.put_instance_fixture(supplier).await.unwrap();
+    std::fs::write(home.join("release"), "").unwrap();
+    let error = snapshot.await.unwrap().unwrap_err();
+    assert_eq!(error.status, 409, "{error}");
+    assert_eq!(
+        std::fs::read_to_string(home.join("calls")).unwrap(),
+        "call\n"
+    );
+    for name in ["revoke", "calls", "release"] {
+        std::fs::remove_file(home.join(name)).unwrap();
+    }
 }
 
 async fn restore_with_local_changes(

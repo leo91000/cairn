@@ -57,7 +57,7 @@ pub(crate) async fn git(
     git_authorized(config, credentials, args, || std::future::ready(Ok(()))).await
 }
 
-async fn git_authorized<F, Fut>(
+pub(crate) async fn git_authorized<F, Fut>(
     config: &Config,
     credentials: &[GitAccess],
     args: &[&str],

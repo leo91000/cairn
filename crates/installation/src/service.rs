@@ -51,6 +51,7 @@ pub struct Service {
 struct SkillSelection {
     items: Vec<Value>,
     empty_repositories: Vec<String>,
+    proofs: Vec<crate::capabilities::plugin_packages::Authority>,
 }
 
 impl Service {
@@ -472,6 +473,7 @@ impl Service {
     ) -> Result<Option<SkillSelection>> {
         let access = policy(agent);
         let mut empty_repositories = Vec::new();
+        let mut proofs = Vec::new();
         let mut available = self.skills.list("global", None).await?;
         available.retain(|skill| allowed(&access["skills"], &skill_key(skill)));
 
@@ -518,12 +520,24 @@ impl Service {
                 }
                 catalog.freeze(&mut items).await?;
             }
+            if let Some(authority) = catalog.authority() {
+                proofs.push(authority);
+            }
             available.extend(items);
         }
 
-        Ok((!pending).then_some(SkillSelection {
+        if pending {
+            return Ok(None);
+        }
+        if !freeze {
+            for proof in &proofs {
+                proof.recheck(self).await?;
+            }
+        }
+        Ok(Some(SkillSelection {
             items: available,
             empty_repositories,
+            proofs,
         }))
     }
 
@@ -531,7 +545,8 @@ impl Service {
         Ok(self
             .turn_snapshot(chat, None, None)
             .await?
-            .expect("direct snapshots wait for Git"))
+            .expect("direct snapshots wait for Git")
+            .0)
     }
 
     pub(crate) async fn turn_snapshot(
@@ -539,7 +554,7 @@ impl Service {
         chat: Value,
         tick: Option<&str>,
         previous: Option<&Value>,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<(Value, Vec<crate::capabilities::plugin_packages::Authority>)>> {
         let agent = self.agent_snapshot(text(&chat, "agentId")).await?;
         if let Some(run) = previous {
             crate::chats::require_workspace_access(run, &agent)?;
@@ -622,7 +637,10 @@ impl Service {
         if !selection.empty_repositories.is_empty() {
             run["emptyRepositorySkills"] = selection.empty_repositories.into();
         }
-        Ok(Some(run))
+        for proof in &selection.proofs {
+            proof.recheck(self).await?;
+        }
+        Ok(Some((run, selection.proofs)))
     }
 }
 

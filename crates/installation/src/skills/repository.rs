@@ -2,9 +2,10 @@
 //! checkout. Only a freshly advertised base ref can select a cached tree.
 use super::{Skills, bundle};
 use crate::{
+    capabilities::plugin_packages::Authority,
     error::{Error, Result},
     plugins::run_credentials::{self, GitAccess},
-    project_git::git,
+    project_git::{git, git_authorized},
     service::Service,
     validation::text,
 };
@@ -79,7 +80,8 @@ pub(crate) fn unavailable(scope: &str) -> Value {
 }
 
 struct Tree {
-    directory: TempDir,
+    directory: Arc<TempDir>,
+    authority: Authority,
     policy: Policy,
     commit: String,
 }
@@ -261,9 +263,7 @@ impl Catalog {
             } else {
                 refresh(s, project, policy).await?
             };
-            if s.get_project(&project.id.to_string()).await?.revision != project.revision {
-                return Err(Error::conflict("Project changed while refreshing skills."));
-            }
+            tree.authority.recheck(s).await?;
             // Reuse the directory reader with a private root, never the editable checkout.
             catalog.skills.config.home = tree.directory.path().to_owned();
             catalog.project = None;
@@ -276,6 +276,10 @@ impl Catalog {
         self.tree
             .as_ref()
             .map(|tree| format!("repository:{scope}/{}/skills", tree.commit))
+    }
+
+    pub fn authority(&self) -> Option<Authority> {
+        self.tree.as_ref().map(|tree| tree.authority.clone())
     }
 
     pub fn tracked(&self) -> bool {
@@ -333,15 +337,17 @@ async fn load(
     policy: Policy,
     mut cached: tokio::sync::OwnedMutexGuard<Option<Arc<Tree>>>,
 ) -> Result<Arc<Tree>> {
-    let credentials = run_credentials::fetch(s, None, &serde_json::to_value(project)?).await?;
+    let (credentials, authority) = run_credentials::skill_fetch(s, project).await?;
     let branch = format!("refs/heads/{}", policy.base_branch);
     git(&s.config, &[], &["check-ref-format", &branch]).await?;
-    let refs = git(
+    let refs = git_authorized(
         &s.config,
         &credentials,
         &["ls-remote", "--refs", "--", &policy.origin, &branch],
+        || authority.recheck(s),
     )
     .await?;
+    authority.recheck(s).await?;
     let commit = refs
         .lines()
         .filter_map(|line| line.split_once('\t'))
@@ -352,7 +358,12 @@ async fn load(
         && tree.commit == commit
         && tree.policy == policy
     {
-        return Ok(tree.clone());
+        return Ok(Arc::new(Tree {
+            directory: tree.directory.clone(),
+            authority,
+            policy,
+            commit,
+        }));
     }
 
     let directory = tempfile::Builder::new()
@@ -360,7 +371,7 @@ async fn load(
         .tempdir_in(&s.config.data_dir)?;
     let root = directory.path().join(".agents");
     super::private_dir(&root).await?;
-    extract(s, &credentials, &policy.origin, &commit, &root).await?;
+    extract(s, &credentials, &authority, &policy.origin, &commit, &root).await?;
 
     // A project-local extension must match the exact operator-approved bundle.
     // Never use an untracked or PR-edited file just because the name matches.
@@ -399,8 +410,10 @@ async fn load(
     }
     let entries = bundle::scan(&root).await?;
     super::check_sizes(entries.iter().map(|entry| entry.size))?;
+    authority.recheck(s).await?;
     let tree = Arc::new(Tree {
-        directory,
+        directory: Arc::new(directory),
+        authority,
         policy,
         commit,
     });
@@ -430,6 +443,7 @@ async fn write(root: &Path, path: &str, bytes: &[u8], executable: bool) -> Resul
 async fn extract(
     s: &Service,
     credentials: &[GitAccess],
+    authority: &Authority,
     origin: &str,
     commit: &str,
     root: &Path,
@@ -441,7 +455,7 @@ async fn extract(
         .ok_or_else(|| Error::bad("Invalid Git directory."))?;
     let config = &s.config;
     git(config, &[], &["init", "--bare", dir]).await?;
-    git(
+    git_authorized(
         config,
         credentials,
         &[
@@ -455,6 +469,7 @@ async fn extract(
             origin,
             commit,
         ],
+        || authority.recheck(s),
     )
     .await?;
     // Bound the listing independently of the size of unrelated .agents data.
@@ -521,7 +536,8 @@ async fn extract(
     if !files.iter().any(|(path, _, _)| path.ends_with("/SKILL.md")) {
         return Err(Error::bad("The base branch has no project skills."));
     }
-    git(config, credentials, &fetch).await?;
+    git_authorized(config, credentials, &fetch, || authority.recheck(s)).await?;
+    authority.recheck(s).await?;
     let mut total = 0;
     for (path, executable, hash) in files {
         let mut child = tokio::process::Command::new("git")

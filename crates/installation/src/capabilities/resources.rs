@@ -192,18 +192,25 @@ impl ResourceOperation {
                         open.await.map(Some)
                     }))
                     .await;
+                let mut proofs = Vec::new();
                 for (project, catalog) in projects.iter().zip(catalogs) {
                     let scope = project.id.to_string();
                     let Some(catalog) = catalog? else {
                         items.push(skills::repository::unavailable(&scope));
                         continue;
                     };
+                    if let Some(proof) = catalog.authority() {
+                        proofs.push(proof);
+                    }
                     items.extend(
                         list_skills(s, &scope, reader.as_deref(), &catalog, unscoped).await?,
                     );
                 }
                 sources::attach(s, &mut items).await?;
                 s.attach_skill_usage(&mut items).await?;
+                for proof in proofs {
+                    proof.recheck(s).await?;
+                }
                 authority.recheck(s).await?;
                 return output::<Vec<Skill>>(items.into());
             }
@@ -318,6 +325,9 @@ impl ResourceOperation {
                     )
                     .await?;
                 }
+                if let Some(proof) = catalog.authority() {
+                    proof.recheck(s).await?;
+                }
                 return Ok(result);
             }
             "save_skill" => {
@@ -419,6 +429,9 @@ impl ResourceOperation {
                         &catalog,
                     )
                     .await?;
+                }
+                if let Some(proof) = catalog.authority() {
+                    proof.recheck(s).await?;
                 }
                 return output::<SkillArchiveChunk>(result);
             }

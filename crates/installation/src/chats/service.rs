@@ -435,7 +435,7 @@ impl Service {
             return Ok(());
         }
         self.skill_repositories.finish(&request).await;
-        let mut snapshot = result?.expect("pending refresh returned above");
+        let (mut snapshot, proofs) = result?.expect("pending refresh returned above");
         snapshot["snapshot"]["delegation"] = crate::delegation::role(
             &serde_json::to_value(&chat)?,
             &snapshot["snapshot"]["agent"],
@@ -461,7 +461,12 @@ impl Service {
             None
         };
         self.store
-            .transaction(move |db| launch_turn(db, &chat_id, run, message, snapshot))
+            .transaction(move |db| {
+                for proof in proofs {
+                    proof.authorize(db)?;
+                }
+                launch_turn(db, &chat_id, run, message, snapshot)
+            })
             .await
     }
 }
