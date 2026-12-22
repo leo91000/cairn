@@ -718,6 +718,14 @@ fn project_line(run: &Value, project: &Value) -> String {
     }
 }
 
+pub(crate) fn prepared_skills(run: &Value, prepared: &Value) -> Value {
+    let mut installed = prepared["skills"].clone();
+    if run["snapshot"]["skills"].is_array() {
+        crate::skills::retain_matching(&mut installed, &run["snapshot"]["skills"]);
+    }
+    installed
+}
+
 pub fn chat_plan(
     run: &Value,
     prepared: &Value,
@@ -727,11 +735,10 @@ pub fn chat_plan(
 ) -> crate::error::Result<Value> {
     let mut context = run.clone();
     context["snapshot"]["task"]["prompt"] = "".into();
+    context["snapshot"]["skills"] = prepared_skills(run, prepared);
     if prepared["isolated"] == true {
         context["isolated"] = true.into();
     }
-    context["snapshot"]["skills"] =
-        crate::skills::execution_skills(&run["snapshot"]["skills"], prepared);
     let mut roots = vec![
         Path::new(text(prepared, "output"))
             .parent()
@@ -774,7 +781,7 @@ pub fn chat_plan(
     crate::store::merge(&mut plan, &provider.adapter().chat_mcp(mcp));
     crate::coding_agent_configuration::apply(&mut plan, &run["snapshot"]["nativeConfiguration"])?;
     if provider == crate::provider::Provider::Codex {
-        disable_manual_codex_skills(&mut plan, &context["snapshot"]["skills"])?;
+        disable_manual_codex_skills(&mut plan, &run["snapshot"]["skills"], &prepared["skills"])?;
     }
     // The engine sandbox of a plan turn is read-only whatever the agent's access.
     if crate::chats::planning(run) {
@@ -805,10 +812,14 @@ pub fn chat_plan(
 
 /// A visible same-name skill can otherwise be injected by Codex when the
 /// person mentions a hidden project skill. Cairn resolves the scoped path.
-fn disable_manual_codex_skills(plan: &mut Value, skills: &Value) -> crate::error::Result<()> {
-    let disabled = skills
-        .as_array()
+fn disable_manual_codex_skills(
+    plan: &mut Value,
+    selected: &Value,
+    installed: &Value,
+) -> crate::error::Result<()> {
+    let disabled = [selected, installed]
         .into_iter()
+        .filter_map(Value::as_array)
         .flatten()
         .filter(|s| crate::skills::manual_only(s))
         .map(|s| text(s, "name"))
@@ -863,8 +874,14 @@ fn skill_index(skills: &Value) -> String {
 
 /// Chat runners consume their chat payload instead of RunnerPlan.prompt. Both
 /// fresh instructions and the actual turn carry the confirmed mode on resumption.
-pub(crate) fn native_chat_privileges(chat: &mut Value, run: &Value, mode: &Value) {
+pub(crate) fn native_chat_privileges(
+    chat: &mut Value,
+    run: &Value,
+    mode: &Value,
+    prepared: &Value,
+) {
     let mut context = run.clone();
+    context["snapshot"]["skills"] = prepared_skills(run, prepared);
     context["nativeMode"] = mode.clone();
     context["snapshot"]["task"]["prompt"] = "".into();
     let notice = native_privileges(mode);
@@ -940,6 +957,18 @@ mod tests {
                     &mut chat,
                     &run,
                     &serde_json::json!({ "mode": mode }),
+                    &serde_json::json!({
+                        "skills": [{
+                            "name": "review",
+                            "path": "/home/node/.agents/skills/0/skills/review/SKILL.md",
+                        }],
+                    }),
+                );
+                assert!(
+                    chat["instructions"]
+                        .as_str()
+                        .unwrap()
+                        .contains("/home/node/.agents/skills/0/skills/review/SKILL.md")
                 );
                 let expected = if mode == "administrator" {
                     "Effective node mode: Native administrator."
@@ -1040,7 +1069,10 @@ mod tests {
         let prepared = json!({
             "isolated": false,
             "output": "/run/output/result.md",
-            "skills": [manual("old")],
+            "skills": [
+                manual("old"),
+                { "name": "review", "description": "Review changes", "path": "/review/SKILL.md" },
+            ],
         });
         let plan = chat_plan(
             &run,
@@ -1097,6 +1129,37 @@ mod tests {
     }
 
     #[test]
+    fn retained_instructions_only_name_selected_installed_revisions() {
+        let run = json!({
+            "snapshot": {
+                "task": {},
+                "agent": { "provider": "codex" },
+                "skills": [
+                    { "name": "review", "bundle": "pinned" },
+                    { "name": "changed", "bundle": "new" },
+                    { "name": "added", "bundle": "new" },
+                ],
+            },
+        });
+        let prepared = json!({
+            "skills": [
+                { "name": "removed", "bundle": "old", "path": "/removed" },
+                { "name": "changed", "bundle": "old", "path": "/changed" },
+                { "name": "review", "bundle": "pinned", "path": "/installed/review" },
+            ],
+        });
+        let mut selected = run["snapshot"]["skills"].clone();
+        crate::skills::retain_matching(&mut selected, &prepared["skills"]);
+        assert_eq!(selected, json!([{ "name": "review", "bundle": "pinned" }]));
+        let mut chat = json!({ "execution": { "text": "continue" } });
+        native_chat_privileges(&mut chat, &run, &json!({ "mode": "protected" }), &prepared);
+        let instructions = text(&chat, "instructions");
+        assert!(instructions.contains("/installed/review"));
+        assert!(!instructions.contains("/removed"));
+        assert!(!instructions.contains("/changed"));
+    }
+
+    #[test]
     fn native_conversations_preserve_the_interactive_frame() {
         for provider in ["codex", "claude", "opencode"] {
             let run = json!({
@@ -1113,7 +1176,7 @@ mod tests {
             let mut chat = json!({
                 "execution": { "text": "Task brief:\nCheck the deployment." },
             });
-            native_chat_privileges(&mut chat, &run, &mode);
+            native_chat_privileges(&mut chat, &run, &mode, &json!({}));
             let instructions = text(&chat, "instructions");
             assert!(instructions.contains("Mail: never print credentials."));
             assert!(

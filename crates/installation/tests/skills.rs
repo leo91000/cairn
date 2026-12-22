@@ -2314,3 +2314,72 @@ async fn shared_restore_retires_an_automatic_copy_when_its_name_becomes_manual()
     let plan = run_output::chat_plan(&next, &restored, api._root.path(), &json!({}), None).unwrap();
     assert!(!text(&plan, "instructions").contains("- review:"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tracking_activation_fences_an_in_flight_plugin_import() {
+    let (api, github) = with_github().await;
+    let root = api._root.path();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let saved = api
+        .service
+        .project_fixture(json!({ "name": "Project", "path": project }), None)
+        .await
+        .unwrap();
+    let id = text(&saved, "id").to_owned();
+    let manifest = sha('c');
+    let revision = sha('a');
+    let started = root.join("started");
+    let released = root.join("released");
+    github.state(&json!({
+        "gate": {
+            "path": format!("repos/fixture/skills/git/blobs/{manifest}"),
+            "started": started,
+            "released": released,
+        },
+    }));
+    blob(&github, &manifest, SKILL);
+    commit(
+        &github,
+        &revision,
+        '3',
+        &[("SKILL.md", "100644", &manifest)],
+    );
+    let request = import(
+        &json!({ "repository": "fixture/skills", "ref": revision }),
+        Some("skills/review"),
+    );
+    let service = api.service.clone();
+    let scope = id.clone();
+    let pending =
+        tokio::spawn(async move { import_source(&service, &scope, &request, None).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let policies = api.service.config.data_dir.join("project-skills");
+    std::fs::create_dir_all(&policies).unwrap();
+    std::fs::write(
+        policies.join(format!("{id}.json")),
+        json!({
+            "origin": "https://example.invalid/team/project.git",
+            "baseBranch": "main",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(released, "release").unwrap();
+    assert_eq!(pending.await.unwrap().unwrap_err().status, 409);
+    assert!(!project.join(".agents/skills/review").exists());
+    assert!(
+        api.service
+            .store
+            .skill_source(&id, "review")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

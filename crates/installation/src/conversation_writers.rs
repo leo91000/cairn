@@ -431,9 +431,21 @@ pub(crate) async fn record_skill_read(
     scope: &str,
     name: &str,
     revision: &str,
-    project: Option<&Path>,
+    catalog: &crate::skills::repository::Catalog,
 ) -> Result<()> {
-    let root = s.skills.root(project).await?.to_string_lossy().into_owned();
+    // A Git commit has no attested Cairn writer, even if a local bundle
+    // once had identical bytes. Never resolve a checkout for a Git read.
+    let (root, revision) = match catalog.repository_root(scope) {
+        Some(root) => (root, ""),
+        None => (
+            s.skills
+                .root(catalog.project.as_deref())
+                .await?
+                .to_string_lossy()
+                .into_owned(),
+            revision,
+        ),
+    };
     let path = Path::new(&root)
         .join(name)
         .join("SKILL.md")

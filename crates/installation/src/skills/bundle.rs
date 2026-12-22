@@ -131,10 +131,17 @@ pub async fn read_all(directory: &Path) -> Result<(String, Vec<(Entry, Vec<u8>)>
 }
 
 pub(super) async fn read_all_locked(directory: &Path) -> Result<(String, Vec<(Entry, Vec<u8>)>)> {
+    read_filtered(directory, |_| true).await
+}
+
+pub(super) async fn read_filtered(
+    directory: &Path,
+    include: impl Fn(&str) -> bool,
+) -> Result<(String, Vec<(Entry, Vec<u8>)>)> {
     let entries = scan(directory).await?;
     let mut hasher = blake3::Hasher::new();
     let mut files = Vec::with_capacity(entries.len());
-    for mut entry in entries {
+    for mut entry in entries.into_iter().filter(|entry| include(&entry.path)) {
         let bytes = fs::read(directory.join(&entry.path)).await?;
         entry.size = bytes.len() as u64;
         hasher.update(entry.path.as_bytes());

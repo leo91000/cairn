@@ -119,23 +119,23 @@ pub(super) fn steering_candidates(
         {
             message.status = MessageStatus::Sending;
             if message.text.contains('$') {
-                let checkpoint = RunCheckpoint::load_in(db, chat_id)?;
-                let prepared = checkpoint.as_ref().and_then(|saved| saved.prepared());
                 let selected = &run["snapshot"]["skills"];
-                let skills =
-                    crate::skills::execution_skills(selected, prepared.unwrap_or(&Value::Null));
-                let mut input = with_invoked_skills(&message.text, &skills);
-                if crate::conversation_writers::person(db, chat_id, &message.id)?.is_some() {
-                    let annotated = manual_invocation(&input, &skills, &message);
-                    if annotated != input
-                        && prepared.is_none_or(|p| {
-                            manual_invocation(&input, &p["skills"], &message) != annotated
-                        })
-                    {
-                        // Keep the message queued until preparation publishes its actual copies.
+                let mut input = with_invoked_skills(&message.text, selected);
+                if crate::conversation_writers::person(db, chat_id, &message.id)?.is_some()
+                    && manual_invocation(&input, selected, &message) != input
+                {
+                    // A checkout or shared refresh may still be in flight. Never
+                    // publish a library path or a partial set of manual mentions.
+                    let checkpoint = RunCheckpoint::load_in(db, chat_id)?;
+                    let Some(prepared) = checkpoint.as_ref().and_then(|saved| saved.prepared())
+                    else {
+                        break;
+                    };
+                    let skills = crate::run_output::prepared_skills(run, prepared);
+                    if skills.as_array().map(Vec::len) != selected.as_array().map(Vec::len) {
                         break;
                     }
-                    input = annotated;
+                    input = manual_invocation(&input, &skills, &message);
                 }
                 message.text = input;
             }
@@ -1009,17 +1009,16 @@ pub(super) fn launch_turn(
     } else {
         input.to_owned()
     };
-    let mut model_input = if input.contains('$') {
-        let checkpoint = RunCheckpoint::load_in(db, chat_id)?;
-        let prepared = checkpoint.as_ref().and_then(|saved| saved.prepared());
-        let skills = crate::skills::execution_skills(
-            &snapshot["snapshot"]["skills"],
-            prepared.unwrap_or(&Value::Null),
-        );
-        with_invoked_skills(&input, &skills)
-    } else {
-        input
-    };
+    // An isolated workspace retains its mounted skills across turns, even
+    // when an initialized Firecracker disk resumes without a live runner.
+    if run.is_some()
+        && let Some(checkpoint) = RunCheckpoint::load_in(db, chat_id)?
+        && let Some(prepared) = checkpoint.prepared()
+        && prepared["isolated"] == true
+    {
+        crate::skills::retain_matching(&mut snapshot["snapshot"]["skills"], &prepared["skills"]);
+    }
+    let mut model_input = with_invoked_skills(&input, &snapshot["snapshot"]["skills"]);
     // A person's follow-up replaced the agent's own wait: the next input names it.
     if !waking
         && let Some(previous) = &current

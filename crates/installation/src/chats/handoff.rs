@@ -587,13 +587,6 @@ mod tests {
         for message in ["Deploy now", "`$deploy`", "\\$deploy", "$deployment"] {
             assert_eq!(invoke(message, &skills, &[message], true), message);
         }
-        let prepared = json!({ "isolated": false, "skills": skills });
-        let mut edited = skills.clone();
-        edited[1]["content"] = manual.replace("true", "false").into();
-        edited[1]["path"] = "/editable".into();
-        edited[1]["bundle"] = "new".into();
-        let skills = crate::skills::execution_skills(&edited, &prepared);
-        assert_eq!(skills[0]["path"], "/global");
         let request = "$deploy and $review";
         let explicit = invoke(request, &skills, &[request], true);
         assert!(explicit.contains("/project"));

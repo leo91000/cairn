@@ -12,6 +12,9 @@ use crate::{
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 
+/// Skills are installed below this guest directory.
+pub(super) const GUEST_SKILLS: &str = "/home/node/.agents/skills";
+
 /// Plugin run credentials (see `plugins::run_credentials`) live under these paths; the
 /// record of every file written lives beside the home, outside the guest.
 pub(crate) const GIT_CREDENTIALS: &str = ".config/cairn/git-credentials";
@@ -183,92 +186,92 @@ pub(super) async fn install_skills(
     skills: &Value,
     config: &Config,
 ) -> Result<Vec<Value>> {
-    let mut installed = Vec::new();
-    for (index, skill) in skills.as_array().into_iter().flatten().enumerate() {
-        let root = if crate::skills::manual_only(skill) {
-            super::MANUAL_SKILLS
-        } else {
-            ".agents/skills"
-        };
-        let relative = format!("{root}/{index}/{}", text(skill, "name"));
-        let target = home.join(&relative);
-        private_dir(target.parent().unwrap()).await?;
-        let frozen = recorded_bundle(skill, config).await?;
-        copy_tree(&frozen, &target, true).await?;
-        let mut skill = skill.clone();
-        skill["path"] = format!("{}/{relative}/SKILL.md", super::GUEST_HOME).into();
-        installed.push(skill);
+    let agents = home.join(".agents");
+    match tokio::fs::symlink_metadata(&agents).await {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(Error::bad("Run skill parent was redirected.")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
-    Ok(installed)
+    let root = agents.join("skills");
+    clear_skills(&root).await?;
+    let mut installed = skills.clone();
+    copy_skills(&mut installed, &root, Path::new(GUEST_SKILLS), config).await?;
+    Ok(installed
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default())
+}
+
+async fn copy_skills(
+    skills: &mut Value,
+    root: &Path,
+    visible: &Path,
+    config: &Config,
+) -> Result<()> {
+    // Hide the entire linked tree if it contains a manual skill. Splitting
+    // siblings across roots would break relative paths to skills and scripts.
+    let mut hidden = std::collections::HashSet::new();
+    if visible == Path::new(GUEST_SKILLS) {
+        for skill in skills.as_array().into_iter().flatten() {
+            if crate::skills::manual_only(skill) {
+                hidden.insert(text(skill, "bundle").to_owned());
+            }
+        }
+    }
+
+    let mut groups = std::collections::HashMap::new();
+    for (index, skill) in skills.as_array_mut().into_iter().flatten().enumerate() {
+        let source = recorded_bundle(skill, config).await?;
+        let name = text(skill, "name");
+        crate::skills::name(name)?;
+        let prefix = if hidden.contains(text(skill, "bundle")) {
+            ".manual/"
+        } else {
+            ""
+        };
+        let relative = if let Some(repository) = text(skill, "path").strip_prefix("repository:") {
+            let group = repository
+                .split_once('/')
+                .ok_or_else(|| Error::bad("Missing skill project."))?
+                .0;
+            let key = (group.to_owned(), source.clone());
+            let first = *groups.entry(key).or_insert(index);
+            if first == index {
+                copy_tree(&source, &root.join(format!("{prefix}{index}")), true).await?;
+            }
+            format!("{prefix}{first}/skills/{name}")
+        } else {
+            let relative = format!("{prefix}{index}/{name}");
+            copy_tree(&source, &root.join(&relative), true).await?;
+            relative
+        };
+        skill["path"] = visible
+            .join(relative)
+            .join("SKILL.md")
+            .to_string_lossy()
+            .into_owned()
+            .into();
+    }
+    Ok(())
 }
 
 /// Shared runs receive writable working copies, leaving canonical frozen revisions intact.
 pub(super) async fn frozen_skills(run: &Value, config: &Config) -> Result<Value> {
     let mut skills = run["snapshot"]["skills"].clone();
     let root = super::run_directory(run, config).join("skills");
-    match tokio::fs::symlink_metadata(&root).await {
-        Ok(metadata) => super::workspace::remove(&root, metadata.is_dir()).await?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    for (index, skill) in skills.as_array_mut().into_iter().flatten().enumerate() {
-        copy_shared_skill(skill, &root, index, config).await?;
-    }
+    clear_skills(&root).await?;
+    copy_skills(&mut skills, &root, &root, config).await?;
     Ok(skills)
 }
 
-/// A shared follow-up can select a newly installed manual skill. Its
-/// instructions and companions must come from the queued revision too.
-pub(super) async fn extend_shared_skills(
-    run: &Value,
-    prepared: &mut Value,
-    config: &Config,
-) -> Result<()> {
-    let Some(installed) = prepared["skills"].as_array_mut() else {
-        return Ok(());
-    };
-    let Some(selected) = run["snapshot"]["skills"].as_array() else {
-        return Ok(());
-    };
-    let mut new = crate::skills::manual_names(selected);
-    let frozen = crate::skills::manual_names(installed);
-    new.retain(|name| !frozen.contains(name));
-    if new.is_empty() {
-        return Ok(());
+// A failed admission can leave an earlier selection in the same home.
+async fn clear_skills(root: &Path) -> Result<()> {
+    match tokio::fs::symlink_metadata(root).await {
+        Ok(metadata) => super::workspace::remove(root, metadata.is_dir()).await?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
-
-    // Replace complete same-name groups. An earlier automatic copy must no
-    // longer be advertised when a name becomes manual.
-    installed.retain(|skill| !new.contains(text(skill, "name")));
-    let root = tempfile::Builder::new()
-        .prefix("manual-")
-        .tempdir_in(super::run_directory(run, config))?;
-    for (index, skill) in selected.iter().enumerate() {
-        if new.contains(text(skill, "name")) {
-            let mut skill = skill.clone();
-            copy_shared_skill(&mut skill, root.path(), index, config).await?;
-            installed.push(skill);
-        }
-    }
-    let _ = root.keep();
-    Ok(())
-}
-
-async fn copy_shared_skill(
-    skill: &mut Value,
-    root: &Path,
-    index: usize,
-    config: &Config,
-) -> Result<()> {
-    let source = recorded_bundle(skill, config).await?;
-    let target = root.join(index.to_string()).join(text(skill, "name"));
-    private_dir(target.parent().unwrap()).await?;
-    copy_tree(&source, &target, true).await?;
-    skill["path"] = target
-        .join("SKILL.md")
-        .to_string_lossy()
-        .into_owned()
-        .into();
     Ok(())
 }
 

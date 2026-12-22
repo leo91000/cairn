@@ -235,6 +235,84 @@ update.
   its files were downloading, the update returns `409` before replacing files.
 - `DELETE /skills/:scope/:name/source` keeps the files and forgets the source.
 
+## Follow a project's base branch
+
+For remote projects with interdependent skills, an installation operator can
+opt the whole project into a read-only catalog from Git. Without this setting
+Cairn keeps reading the registered directory. That checkout can age even when
+new runs clone fresh code. A plugin source suits an independently updated,
+editable folder. It excludes hidden folders and cannot reproduce an entire
+`.agents` tree across separate imports.
+
+Only opt in if everyone who can land changes on the base branch is trusted to
+change agent instructions and executable scripts. Review the shared resources
+as well. All members who can read the skill catalog will see these instructions.
+An agent with access to all skills receives new names automatically. Agents with
+an explicit list keep that list, so grant the siblings a skill needs.
+
+1. From `list_projects`, verify the project UUID, `sourceMode: remote`, HTTPS
+   `origin` and protected `baseBranch`. Ensure the installation can fetch that
+   private repository using its existing project credentials. Git must support
+   shallow fetches by object ID. Blob filtering avoids downloading unrelated files.
+2. Inventory `list_skills` with that UUID as `scope`. Review local changes and
+   export anything to keep. For each Cairn-only extension, review all its files
+   and take the exact `revision` from `read_skill` without a path. Migrate
+   same-name changes upstream first. In a wrapper, use sibling paths such as
+   `../release/SKILL.md` and grant both names. Check for bundled duplicates
+   before pinning. Installed copies remain intact but hidden.
+3. As the installation user, place the following JSON under
+   `DATA_DIR/project-skills/<project UUID>.json` using a private directory
+   (0700), file (0600) and atomic rename. Keep this directory outside all
+   workspaces. Replace the example values. Omit `local` for a pure Git catalog.
+
+   ```json
+   {
+     "origin": "https://github.com/owner/project.git",
+     "baseBranch": "main",
+     "local": { "release-wrapper": "<approved bundle revision>" }
+   }
+   ```
+
+4. Verify `list_skills` shows `repository:<UUID>/<commit>/skills/<name>/SKILL.md`
+   for the expected names. Compare the commit with the remote base ref. Start
+   a fresh conversation and check sibling and shared links. Existing runs and
+   conversations retain their snapshots. To roll back, move the policy file
+   outside the directory and check the reactivated local versions before use.
+
+Each catalog read and new snapshot resolves the exact remote
+`refs/heads/<baseBranch>` via the installation's project fetch credentials.
+Cairn reuses a private tree for the same commit and policy. A refresh reads
+raw Git blobs without checking out files, executing filters or consulting the
+run's branch. It verifies local extensions against their pins when building the
+tree. The project id, origin and branch must match the operator's policy.
+A failed lookup, missing branch, invalid policy, local collision or failed
+refresh stops a scoped read or new snapshot that needs this project. There
+is no fallback to previous copies. Refresh has a 60-second timeout and runs
+outside the scheduler tick. An unscoped listing allows five seconds for
+remote refresh and reports unavailable catalogs as invalid entries with no
+content. A fetch already in progress can finish warming the private tree.
+A retry still verifies the remote commit. Follow-ups and wakeups reuse the
+original repository selection, even if it was empty. Restoring a shared
+workspace refreshes the installed tree if local skill revisions changed.
+A manual skill keeps its frozen revision while its original source remains
+selected. A refresh can move the copy when the order of skills changes.
+An isolated workspace retains its original paths. Cairn lists and invokes
+only selected revisions already installed there. Start a fresh conversation
+to use a newly added skill immediately.
+
+One frozen bundle per project and selection contains the granted
+`skills/<name>/` directories and shared `references/`, `scripts/` and `lib/`
+under a common root. Each selected skill grants **all** shared resources.
+Keep private files out of these directories. Bundle limits apply to the
+whole tree with paths relative to `.agents/`. Use regular files and keep
+manifests directly under `skills/<name>/`. Hidden entries are skipped.
+Per-skill reads and ZIP exports still cover only that skill directory.
+The plugin `source` stays null. Writes, imports and plugin updates for that
+project are refused on HTTP and both MCP interfaces. To update a pinned
+extension, temporarily disable tracking during maintenance, save and review
+the extension, then update the pin and restore the policy. Global skills
+are independent.
+
 ## MCP tools
 
 The owner's MCP clients (management scopes, see [MCP](MCP.md)) use the same
@@ -265,7 +343,10 @@ The prompt lists automatically available skills by name, description and
 Cairn keeps manual skills out of this list for Codex, Claude Code, OpenCode
 and Antigravity. Isolated homes keep their copies under the hidden
 `~/.agents/skills/.manual/` directory, inside the same frozen skills mount.
-OpenCode and Antigravity use private homes for native discovery.
+A linked repository bundle with a manual skill moves there as a unit so
+sibling references still work. Cairn continues to list its automatic skills
+with their installed paths. OpenCode and Antigravity use private homes for
+native discovery.
 
 [Codex](https://developers.openai.com/codex/skills/) also supports
 `policy.allow_implicit_invocation: false` in `agents/openai.yaml`. Cairn

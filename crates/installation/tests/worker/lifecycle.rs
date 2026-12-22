@@ -1318,11 +1318,17 @@ async fn manual_skills_use_the_frozen_copy_on_first_and_later_messages() {
             "before"
         );
         std::fs::write(&source, "after").unwrap();
+        // Adding aaa shifts deploy's slot. The copied contents stay pinned.
+        let current = fixture
+            .run_directory(&run_id)
+            .join("skills/1/deploy/SKILL.md");
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), skill);
         assert_eq!(
-            execution.contains(path.to_str().unwrap()),
+            execution.contains(current.to_str().unwrap()),
             invoked,
             "{execution}"
         );
+        assert!(!execution.contains(path.to_str().unwrap()));
     }
     fixture.stop(false).await;
 }
