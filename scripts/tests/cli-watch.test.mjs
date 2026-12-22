@@ -194,9 +194,9 @@ describe('engine watch', () => {
   })
 })
 
-it('only reads on schedule or dispatch, preserving a partial summary and failed status for upload', () => {
+it('runs only on manual dispatch with read access and preserves partial reports on failure', () => {
   const workflow = parse(readFileSync('.github/workflows/cli-watch.yaml', 'utf8'))
-  expect(workflow.on).toEqual({ schedule: [{ cron: '37 6 * * *' }], workflow_dispatch: null })
+  expect(workflow.on).toEqual({ workflow_dispatch: null })
   expect(workflow.permissions).toEqual({ contents: 'read' })
   const { steps } = workflow.jobs.watch
   expect(steps[0].with['persist-credentials']).toBe(false)

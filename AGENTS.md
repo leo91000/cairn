@@ -67,7 +67,7 @@
 - **Keep PR validation local.** Never add automatic CI for pull requests,
   branch pushes or scheduled test runs, or require GitHub checks for merge.
   Reserve hosted validation for version tags and explicitly requested manual
-  qualifications. Scheduled maintenance such as the daily engine watch can continue.
+  qualifications. Keep the engine watch manual.
 - Before every PR and merge, read [PR validation](docs/agents/pr-validation.md).
   Map the changed behavior, indirect dependants and shared contracts to tests.
   Run every affected suite locally, choosing broader coverage when uncertain.
