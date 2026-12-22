@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import process from 'node:process'
 import { setTimeout } from 'node:timers/promises'
+import { createInboxReader } from './vm-inbox.mjs'
 
 export async function awaitProjectImport({
   project,
@@ -25,7 +26,8 @@ export async function awaitProjectImport({
   report('parallel.imported')
   // Publication makes files visible before sync and the host acknowledgement.
   // Keep the probe alive until its caller has received the import response.
-  while (!fs.readFileSync(inbox, 'utf8').includes('"import-confirmed"')) {
+  const readInbox = createInboxReader(() => fs.readFileSync(inbox, 'utf8'))
+  while (!readInbox().some(message => message?.text === 'import-confirmed')) {
     assert.ok(Date.now() < deadline, 'lazy policy acknowledgement timeout')
     await setTimeout(100)
   }
