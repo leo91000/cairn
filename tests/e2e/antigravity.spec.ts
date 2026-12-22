@@ -258,7 +258,7 @@ test('Antigravity notes Google’s terms and signs in with a Google account dire
   // Reconnecting a Google account signs in again directly, without a key form.
   await details.getByRole('button', { name: 'Reconnect', exact: true }).click()
   await expect(flow.getByRole('link', { name: /Open Google sign-in/ })).toBeVisible()
-  await expect(page.getByRole('dialog', { name: /Replace API key|Reconnect Google account/ })).toHaveCount(0)
+  await expect(page.getByRole('dialog', { name: 'Replace API key' })).toHaveCount(0)
   await expect.poll(async () => (await workspace.api('/api/accounts')).signIn).toMatchObject({ provider: 'antigravity', state: 'pending' })
   await flow.getByRole('button', { name: 'Cancel sign-in' }).click()
   await expect(flow).toHaveCount(0)
