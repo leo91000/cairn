@@ -407,6 +407,11 @@ test('searches connected agents and keeps model settings outside the filtered li
     stale: false,
     error: '',
   }
+  const claudeModel = {
+    ...model,
+    defaultReasoningEffort: 'medium',
+    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'].map(reasoningEffort => ({ reasoningEffort, description: '' })),
+  }
   await page.route('**/claude/model-availability', route => route.fulfill({ json: catalog }))
   await page.route('**/claude/models', route => route.fulfill({
     json: {
@@ -415,28 +420,30 @@ test('searches connected agents and keeps model settings outside the filtered li
       error: 'One connection could not be refreshed',
       models: [
         {
-          ...model,
+          ...claudeModel,
           model: 'default',
           displayName: 'Opus',
-          resolvedModel: 'claude-opus-5-5[1m]',
+          resolvedModel: 'claude-opus-5-6[1m]',
           isDefault: true,
         },
         {
-          ...model,
+          ...claudeModel,
           model: 'opus[1m]',
           displayName: 'Opus',
-          resolvedModel: 'claude-opus-5-5[1m]',
+          resolvedModel: 'claude-opus-5-6[1m]',
           isDefault: false,
         },
         {
-          ...model,
+          ...claudeModel,
           model: 'sonnet',
+          resolvedModel: 'claude-sonnet-5-6',
           displayName: 'Sonnet',
           isDefault: false,
         },
         {
           ...model,
           model: 'sonnet-hidden',
+          resolvedModel: 'claude-sonnet-5-6',
           displayName: 'Sonnet hidden',
           isDefault: false,
           hidden: true,
@@ -502,7 +509,7 @@ test('searches connected agents and keeps model settings outside the filtered li
   await expect(menu.getByRole('radio', { name: 'Quick' })).toBeInViewport()
   await search.press('Enter')
   await expect(ultra).toHaveAttribute('aria-checked', 'true')
-  await search.fill('claude sonnet')
+  await search.fill('claude sonnet-5-6')
   await expect(menu.getByRole('radio', { name: 'Quick' })).toHaveCount(0)
   await expect(ultra).toBeInViewport()
   await expect(menu.getByText('Some model results may be missing.')).toBeVisible()
@@ -511,8 +518,8 @@ test('searches connected agents and keeps model settings outside the filtered li
   await expect(menu.getByRole('radio', { name: 'Sonnet', exact: true })).toHaveAttribute('aria-checked', 'true')
   await expect(speeds).toHaveCount(0)
   await menu.getByRole('button', { name: 'Search models' }).click()
-  await search.fill('opus[1m]')
+  await search.fill('opus[1m] opus-5-6')
   await expect(menu.getByRole('radio', { name: 'Opus', exact: true })).toHaveCount(1)
   await menu.getByRole('button', { name: 'Close', exact: true }).click()
-  await expect(picker).toHaveAccessibleName(/Claude Code · Sonnet · High reasoning/)
+  await expect(picker).toHaveAccessibleName(/Claude Code · Sonnet · Medium reasoning/)
 })
