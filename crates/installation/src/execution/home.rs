@@ -186,14 +186,17 @@ pub(super) async fn install_skills(
     skills: &Value,
     config: &Config,
 ) -> Result<Vec<Value>> {
+    let agents = home.join(".agents");
+    match tokio::fs::symlink_metadata(&agents).await {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(Error::bad("Run skill parent was redirected.")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let root = agents.join("skills");
+    clear_skills(&root).await?;
     let mut installed = skills.clone();
-    copy_skills(
-        &mut installed,
-        &home.join(".agents/skills"),
-        Path::new(GUEST_SKILLS),
-        config,
-    )
-    .await?;
+    copy_skills(&mut installed, &root, Path::new(GUEST_SKILLS), config).await?;
     Ok(installed
         .as_array_mut()
         .map(std::mem::take)
@@ -241,13 +244,19 @@ async fn copy_skills(
 pub(super) async fn frozen_skills(run: &Value, config: &Config) -> Result<Value> {
     let mut skills = run["snapshot"]["skills"].clone();
     let root = super::run_directory(run, config).join("skills");
-    match tokio::fs::symlink_metadata(&root).await {
-        Ok(metadata) => super::workspace::remove(&root, metadata.is_dir()).await?,
+    clear_skills(&root).await?;
+    copy_skills(&mut skills, &root, &root, config).await?;
+    Ok(skills)
+}
+
+// A failed admission can leave an earlier selection in the same home.
+async fn clear_skills(root: &Path) -> Result<()> {
+    match tokio::fs::symlink_metadata(root).await {
+        Ok(metadata) => super::workspace::remove(root, metadata.is_dir()).await?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    copy_skills(&mut skills, &root, &root, config).await?;
-    Ok(skills)
+    Ok(())
 }
 
 /// Every skill snapshot names its immutable bundle.

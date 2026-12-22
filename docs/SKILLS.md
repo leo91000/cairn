@@ -259,9 +259,11 @@ raw Git blobs without checking out files, executing filters or consulting the
 run's branch. It verifies local extensions against their pins when building the
 tree. The project id, origin and branch must match the operator's policy.
 A failed lookup, missing branch, invalid policy, local collision or failed
-refresh stops the request, including an unscoped listing or snapshot that
-needs this project. There is no fallback to previous copies. Refresh has a
-60-second timeout.
+refresh stops a scoped read or new snapshot that needs this project. There
+is no fallback to previous copies. Refresh has a 60-second timeout and runs
+outside the scheduler tick. An unscoped listing allows five seconds for
+remote refresh and reports unavailable catalogs as invalid entries with no
+content. Follow-ups and wakeups reuse the original repository selection.
 
 One frozen bundle per project and selection contains the granted
 `skills/<name>/` directories and shared `references/`, `scripts/` and `lib/`

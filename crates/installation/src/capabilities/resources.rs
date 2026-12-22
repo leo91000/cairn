@@ -158,20 +158,55 @@ impl ResourceOperation {
                 let input: ListSkillsInput = decode(input)?;
                 let mut items = Vec::new();
                 if input.scope.as_deref().is_none_or(|scope| scope == "global") {
-                    items.extend(list_skills(s, "global", None, reader.as_deref()).await?);
+                    items.extend(
+                        list_skills(
+                            s,
+                            "global",
+                            None,
+                            reader.as_deref(),
+                            &Catalog::open(s, None).await?,
+                            false,
+                        )
+                        .await?,
+                    );
                 }
                 let projects = match input.scope.as_deref() {
                     None => s.store.projects().await?,
                     Some("global") => Vec::new(),
                     Some(scope) => vec![s.get_project(scope).await?],
                 };
-                for project in projects {
+                let unscoped = input.scope.is_none();
+                // Resolve independent projects concurrently so a remote outage
+                // costs one bounded wait during workspace startup.
+                let catalogs =
+                    futures_util::future::join_all(projects.iter().map(|project| async move {
+                        let open = Catalog::open(s, Some(project));
+                        if unscoped {
+                            return Ok(tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                open,
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok));
+                        }
+                        open.await.map(Some)
+                    }))
+                    .await;
+                for (project, catalog) in projects.iter().zip(catalogs) {
+                    let scope = project.id.to_string();
+                    let Some(catalog) = catalog? else {
+                        items.push(skills::repository::unavailable(&scope));
+                        continue;
+                    };
                     items.extend(
                         list_skills(
                             s,
-                            &project.id.to_string(),
-                            Some(&project),
+                            &scope,
+                            Some(project),
                             reader.as_deref(),
+                            &catalog,
+                            unscoped,
                         )
                         .await?,
                     );
@@ -495,11 +530,16 @@ async fn list_skills(
     scope: &str,
     project: Option<&Project>,
     reader: Option<&str>,
+    catalog: &Catalog,
+    unscoped: bool,
 ) -> Result<Vec<Value>> {
-    let catalog = Catalog::open(s, project).await?;
     let project = project.map(|project| std::path::Path::new(&project.settings.path));
     if catalog.tracked() {
-        let items = catalog.list(scope).await?;
+        let items = match catalog.list(scope).await {
+            Ok(items) => items,
+            Err(_) if unscoped => return Ok(vec![skills::repository::unavailable(scope)]),
+            Err(error) => return Err(error),
+        };
         if let Some(reader) = reader {
             for skill in &items {
                 crate::conversation_writers::record_skill_read(

@@ -450,7 +450,10 @@ impl Service {
     }
 
     pub async fn agent_skills(&self, agent: &Value) -> Result<Vec<Value>> {
-        self.agent_skills_in_scope(agent, None, false).await
+        Ok(self
+            .agent_skills_in_scope(agent, None, false, None, None)
+            .await?
+            .expect("direct discovery waits for Git"))
     }
 
     async fn agent_skills_in_scope(
@@ -458,13 +461,16 @@ impl Service {
         agent: &Value,
         selected_project: Option<&str>,
         freeze: bool,
-    ) -> Result<Vec<Value>> {
+        tick: Option<&str>,
+        previous: Option<&Value>,
+    ) -> Result<Option<Vec<Value>>> {
         let access = policy(agent);
         let mut available = self.skills.list("global", None).await?;
         available.retain(|skill| allowed(&access["skills"], &skill_key(skill)));
 
         // Read current paths after global discovery. Listing creates skill roots
         // and can fail, so only visit projects in the requested scope.
+        let mut pending = false;
         for project in self.store.projects().await? {
             let id = project.id.to_string();
             if selected_project.is_some_and(|selected| selected != id)
@@ -482,7 +488,18 @@ impl Service {
                 continue;
             }
 
-            let catalog = repository::Catalog::open(self, Some(&project)).await?;
+            if let Some(run) = previous
+                && let Some(skills) = repository::prior(self, &project, run).await?
+            {
+                available.extend(skills);
+                continue;
+            }
+
+            let Some(catalog) = repository::Catalog::resolve(self, Some(&project), tick).await?
+            else {
+                pending = true;
+                continue;
+            };
             let mut items = catalog.list(&id).await?;
             items.retain(|skill| allowed(&access["skills"], &skill_key(skill)));
             if freeze {
@@ -491,11 +508,26 @@ impl Service {
             available.extend(items);
         }
 
-        Ok(available)
+        Ok((!pending).then_some(available))
     }
 
     pub async fn snapshot(&self, chat: Value) -> Result<Value> {
+        Ok(self
+            .turn_snapshot(chat, None, None)
+            .await?
+            .expect("direct snapshots wait for Git"))
+    }
+
+    pub(crate) async fn turn_snapshot(
+        &self,
+        chat: Value,
+        tick: Option<&str>,
+        previous: Option<&Value>,
+    ) -> Result<Option<Value>> {
         let agent = self.agent_snapshot(text(&chat, "agentId")).await?;
+        if let Some(run) = previous {
+            crate::chats::require_workspace_access(run, &agent)?;
+        }
         let all_projects = self.store.projects().await?;
         let projects = chat_projects(&agent, &chat, &all_projects)?;
         let available_projects =
@@ -505,9 +537,13 @@ impl Service {
         } else {
             None
         };
-        let available = self
-            .agent_skills_in_scope(&agent, chat["projectId"].as_str(), true)
+        let Some(available) = self
+            .agent_skills_in_scope(&agent, chat["projectId"].as_str(), true, tick, previous)
             .await?
+        else {
+            return Ok(None);
+        };
+        let available = available
             .into_iter()
             .filter(|s| s["valid"] == true)
             .filter(|s| {
@@ -564,7 +600,7 @@ impl Service {
             "usage": null,
             "snapshot": snapshot,
         });
-        Ok(run)
+        Ok(Some(run))
     }
 }
 

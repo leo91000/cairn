@@ -69,6 +69,10 @@ async fn repository_skills_follow_only_the_base_ref_and_freeze_one_granted_tree(
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
+    // Unrelated files alone exceed the generic Git command output limit.
+    for index in 0..420 {
+        write(&format!("other/{index}-{}", "x".repeat(200)), "ignored");
+    }
     git(&["add", ".agents"]);
     git(&["commit", "-m", "stable"]);
     let first = git(&["rev-parse", "HEAD"]);
@@ -196,6 +200,10 @@ async fn repository_skills_follow_only_the_base_ref_and_freeze_one_granted_tree(
     assert!(!frozen.join("scripts/.secret").exists());
     assert_eq!(mode(&frozen.join("scripts/check")), 0o700);
 
+    let chat = Box::pin(queue_project_chat(&s, id)).await;
+    let original = s.store.run(&chat).await.unwrap();
+    assert_eq!(original["snapshot"]["skills"], run["snapshot"]["skills"]);
+
     git(&["switch", "stable"]);
     write("references/guide.md", "new");
     write("skills/added/SKILL.md", &SKILL.replace("review", "added"));
@@ -223,6 +231,20 @@ async fn repository_skills_follow_only_the_base_ref_and_freeze_one_granted_tree(
             .message
             .contains("missing")
     );
+
+    Box::pin(resume_without_origin(&s, &chat, &original)).await;
+    s.skills
+        .save("healthy", &SKILL.replace("review", "healthy"), None)
+        .await
+        .unwrap();
+    let mixed = common::owner_api_route(&s, "GET", "/api/skills", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(mixed[0]["name"], "healthy");
+    assert_eq!(mixed[1]["scope"], id);
+    assert_eq!(mixed[1]["valid"], false);
+    assert_eq!(mixed[1]["content"], "");
+    assert_eq!(mixed.as_array().unwrap().len(), 2);
 
     // Prepare without opening a project. No Git operation can supply these files now.
     for isolated in [false, true] {
@@ -265,5 +287,140 @@ async fn repository_skills_follow_only_the_base_ref_and_freeze_one_granted_tree(
         assert_eq!(mode(&dir.join("../../scripts/check")), 0o700);
         assert!(dir.join("../../lib/helper").exists());
         assert!(!dir.join("../review/repository").exists());
+
+        let sibling = dir.parent().unwrap().join("test");
+        assert!(sibling.is_dir());
+        queued["snapshot"]["skills"] = restricted["snapshot"]["skills"].clone();
+        Box::pin(cairn_installation::execution::prepare(
+            &queued,
+            &config,
+            &RunCredentials::default(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+        assert!(!installed.exists());
+        assert!(!sibling.exists());
+    }
+}
+
+async fn queue_project_chat(s: &Arc<Service>, project: &str) -> String {
+    use std::{collections::HashSet, time::Duration};
+    let chat = s
+        .chat_create(json!({ "agentId": MAIN_AGENT_ID, "projectId": project }))
+        .await
+        .unwrap();
+    let chat = text(&chat, "id").to_owned();
+    s.chat_send(
+        &chat,
+        json!({ "id": cairn_installation::config::id(), "text": "First" }),
+    )
+    .await
+    .unwrap();
+    let unrelated = s
+        .agent_fixture(
+            json!({
+                "name": "Unrelated",
+                "access": { "projects": [], "skills": [] },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let other = s
+        .chat_create(json!({ "agentId": unrelated["id"] }))
+        .await
+        .unwrap();
+    let other = text(&other, "id");
+    s.chat_send(
+        other,
+        json!({ "id": cairn_installation::config::id(), "text": "Independent" }),
+    )
+    .await
+    .unwrap();
+
+    // Dispatch unrelated work in the same tick even while Git is outstanding.
+    s.chat_tick(&HashSet::new()).await.unwrap();
+    assert_eq!(s.store.run(other).await.unwrap()["status"], "queued");
+    assert!(s.store.run(&chat).await.is_err());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while s.store.run(&chat).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            s.chat_tick(&HashSet::new()).await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    chat
+}
+
+async fn resume_without_origin(s: &Arc<Service>, chat: &str, original: &Value) {
+    use cairn_installation::runs::RunChanges;
+    for wake in [false, true] {
+        s.store
+            .change_run(chat, RunChanges::status(RunStatus::Running))
+            .await
+            .unwrap();
+        let run = s.store.run(chat).await.unwrap();
+        s.chat_acknowledge(chat, text(&run["chatExecution"], "messageId"))
+            .await
+            .unwrap();
+        common::set_checkpoint(
+            &s.store,
+            chat,
+            json!({ "completed": true, "launched": true }),
+        )
+        .await;
+        if wake {
+            let client = RunClient::new(s, &run).await;
+            cairn_installation::waits::schedule(
+                s,
+                client.token(),
+                &json!({
+                    "conditions": [{ "type": "delay", "seconds": 420 }],
+                    "reason": "Wait",
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        s.store
+            .change_run(
+                chat,
+                RunChanges {
+                    status: Some(RunStatus::Succeeded),
+                    recovery_pending: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        if wake {
+            let mut due = s.conversation_boundary(chat).await.unwrap();
+            due["wakeup"]["wakeAt"] = (cairn_installation::config::now() - 1000).into();
+            s.store.save_conversation_boundary(due).await.unwrap();
+        } else {
+            s.chat_send(
+                chat,
+                json!({ "id": cairn_installation::config::id(), "text": "$review again" }),
+            )
+            .await
+            .unwrap();
+        }
+        s.chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        let resumed = s.store.run(chat).await.unwrap();
+        assert_eq!(
+            resumed["status"],
+            "queued",
+            "{:?}",
+            s.chat_detail(chat).await.unwrap()["error"]
+        );
+        assert_eq!(
+            resumed["snapshot"]["skills"],
+            original["snapshot"]["skills"]
+        );
     }
 }
