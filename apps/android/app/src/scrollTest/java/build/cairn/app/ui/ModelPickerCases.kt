@@ -87,26 +87,39 @@ abstract class ModelPickerCases {
     fun searchSwitchesToAMatchingConnectedAgentAndKeepsSettingsVisible() {
         var provider by mutableStateOf("codex")
         var model by mutableStateOf("")
+        val claudeModel =
+            CodingAgentModel(
+                defaultReasoningEffort = "medium",
+                supportedReasoningEfforts =
+                    listOf("low", "medium", "high", "xhigh", "max").map {
+                        ReasoningOption(reasoningEffort = it)
+                    },
+            )
         val claude =
             ModelCatalog(
                 connected = true,
                 error = "Un compte est indisponible.",
                 models =
                     listOf(
-                        CodingAgentModel(
+                        claudeModel.copy(
                             model = "default",
                             displayName = "Opus",
-                            resolvedModel = "claude-opus-5-5[1m]",
+                            resolvedModel = "claude-opus-5-6[1m]",
                             isDefault = true,
                         ),
-                        CodingAgentModel(
+                        claudeModel.copy(
                             model = "opus[1m]",
                             displayName = "Opus",
-                            resolvedModel = "claude-opus-5-5[1m]",
+                            resolvedModel = "claude-opus-5-6[1m]",
                         ),
-                        CodingAgentModel(model = "sonnet", displayName = "Sonnet"),
-                        CodingAgentModel(
+                        claudeModel.copy(
+                            model = "sonnet",
+                            displayName = "Sonnet",
+                            resolvedModel = "claude-sonnet-5-6",
+                        ),
+                        claudeModel.copy(
                             model = "sonnet-old",
+                            resolvedModel = "claude-sonnet-5-6",
                             displayName = "Sonnet masqué",
                             hidden = true,
                         ),
@@ -131,18 +144,21 @@ abstract class ModelPickerCases {
             }
         }
         compose.onNodeWithTag("model-picker").performClick()
-        compose.onNodeWithText("Rechercher un modèle").performTextInput("claude sonnet")
+        compose.onNodeWithText("Rechercher un modèle").performTextInput("claude sonnet-5-6")
         compose.onNodeWithTag("reasoning-slider").assertExists()
         compose.onNodeWithText("Certains résultats peuvent manquer.").assertExists()
         compose.onNodeWithText("Sonnet masqué").assertDoesNotExist()
         compose.onNodeWithText("Sonnet").performScrollTo().performClick()
         compose.onNode(hasText("Sonnet") and isSelectable()).assertIsSelected()
+        compose
+            .onNodeWithTag("reasoning-slider")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Moyen"))
         compose.runOnIdle {
             assertEquals("claude", provider)
             assertEquals("sonnet", model)
         }
         compose.onNodeWithContentDescription("Rechercher un modèle").performClick()
-        compose.onNodeWithText("Rechercher un modèle").performTextInput("opus[1m]")
+        compose.onNodeWithText("Rechercher un modèle").performTextInput("opus[1m] opus-5-6")
         compose.onAllNodes(hasText("Opus") and isSelectable()).assertCountEquals(1)
         compose.runOnIdle {
             catalogs = catalogs + ("claude" to claude.copy(models = claude.models.take(1)))

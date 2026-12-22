@@ -24,7 +24,7 @@ and queries current vendor metadata. A channel can move backwards.
 
 | Engine | Comparison and release evidence |
 | --- | --- |
-| Claude Code | Compare npm stable with latest. The [stable delay](https://code.claude.com/docs/en/setup#configure-release-channel) is intentional. Read the newest [changelog](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md) entry and the selected version if among the first 32. |
+| Claude Code | Track npm `latest` for builds and compare `stable` as a potential rollback target. Read the newest [changelog](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md) entry and the selected version if among the first 32. |
 | Codex | Compare the npm channel with the latest stable [GitHub release](https://github.com/openai/codex/releases/latest) tagged `rust-v…`. |
 | OpenCode | Check both legacy `opencode-ai` and the [v2 package](https://opencode.ai/docs/) `@opencode/cli`. Compare the latter with the newest stable [GitHub release](https://github.com/anomalyco/opencode/releases/latest). |
 | Antigravity | Compare Google’s current Linux AMD64 manifest with the latest numbered entry in the CLI section of [Google’s changelog](https://antigravity.google/docs/changelog/?tab=cli). |

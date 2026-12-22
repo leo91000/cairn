@@ -10,7 +10,7 @@ before deciding whether to reuse an image. It prints JSON and, when
 | Tool | Official source | Channel | Native check in CI |
 | --- | --- | --- | --- |
 | Codex | npm `@openai/codex` | dist-tag `latest` | turn, resumption, MCP, approval policy, context and compaction settings, plan-turn boundary, side questions |
-| Claude Code | npm `@anthropic-ai/claude-code` | dist-tag `stable` | catalog, usage, turn, resumption, plan-turn boundary, side questions |
+| Claude Code | npm `@anthropic-ai/claude-code` | dist-tag `latest` | catalog, usage, turn, resumption, plan-turn boundary, side questions |
 | OpenCode | npm `@opencode/cli` | dist-tag `latest` | catalog, turn, resumption |
 | Antigravity | Google updater manifest `linux_amd64.json` | current release only | `tests/antigravity.rs` |
 | GitHub CLI | GitHub `cli/cli` latest release | not draft or prerelease | none |
@@ -18,15 +18,13 @@ before deciding whether to reuse an image. It prints JSON and, when
 Tools configured with a dist-tag follow it into new minor and major releases.
 A release that breaks its adapter fails CI.
 
-Claude Code follows Anthropic's
-[stable release channel](https://code.claude.com/docs/en/setup#configure-release-channel):
-a version "typically about one week old, skipping releases with major
-regressions", published as the npm `stable` dist-tag. Its `latest` channel is
-never used, even when it names a newer release. Anthropic notes that a newly
-launched model can require a version newer than the stable channel serves. Such
-a model becomes available to Cairn when it ships in a qualified stable release.
-The adapter supports Claude Code 2.1.280 and later (its `minimum`); a channel
-release older than that fails resolution.
+Cairn follows Anthropic's [latest channel](https://code.claude.com/docs/en/setup#configure-release-channel)
+so new models can ship in the next qualified image without waiting roughly a
+week for `stable`. For example, [Claude Code 2.1.354](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21354)
+added Opus and Sonnet 5.6 while `stable` still served 2.1.352. We accept the
+higher risk of regressions. Native qualification gates publication and tests
+session rollback to the served version. A failed check blocks the release.
+The adapter minimum remains 2.1.280.
 
 OpenCode 2 [uses `@opencode/cli`](https://opencode.ai/docs/migrate-v1).
 The previous package, `opencode-ai`, tracks only the 1.x line. The image and
@@ -95,7 +93,7 @@ production, the CLIs may still contact their vendors' public endpoints:
   `get_usage` control requests that model
   discovery and account usage use, with synthetic credentials, and lists a catalog
   with its `default` alias, offering exactly the effort levels agents may save
-  (`EFFORTS` in `claude.rs`). An account refresh reads its `auth status` JSON. It
+  (`EFFORTS` in `claude_session.rs`). An account refresh reads its `auth status` JSON. It
   executes a turn through the adapter against a local Messages API with a
   synthetic API key, and its session resumes with its history. Sessions created by
   the oldest supported release resume on the resolved one.
@@ -174,8 +172,22 @@ sets the engine's `channel` in `scripts/release/cli-updates.mjs` to the last wor
 version until it does. npm serves an exact version at the same URL as a dist-tag,
 so the same validation applies.
 
-Claude Code behavior those checks do not reach relies on Anthropic's stable
-channel between qualifications:
+### Temporary Claude Code rollback
+
+If a regression reaches production, roll back to the previous validated image
+pair using the [installation runbook](INSTALLATION.md#automatic-approved-updates).
+For the next build, change `engines.claude.channel` in
+`scripts/release/cli-updates.mjs` to `'stable'` or a known good exact version
+such as `'2.1.352'` in a reviewed PR. Update the policy expectations in
+`scripts/tests/cli-updates.test.mjs` and `scripts/tests/cli-watch.test.mjs`
+for the temporary selection. Run `node scripts/release/cli-updates.mjs build-versions`,
+verify the resolved version, and repeat the full native qualification including
+two-way resume. Keep the minimum and publication gates in place. Restore
+`'latest'` and its tests by reviewed PR once the fix passes those checks.
+
+### Remaining qualification gaps
+
+The native tests leave some Claude Code behavior unverified.
 
 - Without a subscription: the `auth login --claudeai` flow, quota values from
   `get_usage`, token rotation against the endpoint, and subscription inference.
