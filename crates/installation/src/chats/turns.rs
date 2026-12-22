@@ -990,6 +990,15 @@ pub(super) fn launch_turn(
     } else {
         input.to_owned()
     };
+    // An isolated workspace retains its mounted skills across turns, even
+    // when an initialized Firecracker disk resumes without a live runner.
+    if run.is_some()
+        && let Some(checkpoint) = RunCheckpoint::load_in(db, chat_id)?
+        && let Some(prepared) = checkpoint.prepared()
+        && prepared["isolated"] == true
+    {
+        crate::skills::retain_matching(&mut snapshot["snapshot"]["skills"], &prepared["skills"]);
+    }
     let mut model_input = with_invoked_skills(&input, &snapshot["snapshot"]["skills"]);
     // A person's follow-up replaced the agent's own wait: the next input names it.
     if !waking

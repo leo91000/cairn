@@ -88,7 +88,27 @@ pub(super) async fn restore(
     if let Some(authorization) = authorization {
         authorization.recheck().await?;
     }
+    // A shared workspace can refresh its local copies. An initialized VM
+    // keeps the original skill tree even when credentials are reimported.
+    let selected = &run["snapshot"]["skills"];
+    if !is_isolated && selected.is_array() && !same_skills(selected, &prepared["skills"]) {
+        prepared["skills"] = super::home::frozen_skills(run, config).await?;
+        if let Some(authorization) = authorization {
+            authorization.recheck().await?;
+        }
+    }
     Ok(prepared)
+}
+
+fn same_skills(selected: &Value, installed: &Value) -> bool {
+    let (Some(selected), Some(installed)) = (selected.as_array(), installed.as_array()) else {
+        return false;
+    };
+    selected.len() == installed.len()
+        && selected
+            .iter()
+            .zip(installed)
+            .all(|(a, b)| a["name"] == b["name"] && a["bundle"] == b["bundle"])
 }
 
 /// Adds projects opened during the run (`run.workspaces`) to the descriptor.

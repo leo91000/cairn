@@ -1,6 +1,7 @@
 pub mod bundle;
 pub mod diff;
 pub(crate) mod lifecycle;
+pub(crate) mod repository;
 pub mod sources;
 pub mod sql;
 mod usage;
@@ -62,6 +63,20 @@ pub fn mentions(text: &str, names: &[&str]) -> Vec<String> {
         found.push(name.to_owned());
     }
     found
+}
+
+/// An isolated runner can retain its original skill mount. Match on the frozen
+/// revision as well as the name to avoid advertising an obsolete version.
+pub(crate) fn retain_matching(skills: &mut Value, available: &Value) {
+    if let Some(items) = skills.as_array_mut() {
+        items.retain(|skill| {
+            available
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|other| skill["name"] == other["name"] && skill["bundle"] == other["bundle"])
+        });
+    }
 }
 
 pub(crate) use cairn_contracts::SkillMetadata as Metadata;

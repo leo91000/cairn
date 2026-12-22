@@ -233,7 +233,12 @@ impl Execution<'_> {
             let mut context = crate::plugins::agents::with_instructions(self.s, self.run).await;
             context["nativeMode"] = plan["nativeMode"].clone();
             let mut native_chat = chat;
-            run_output::native_chat_privileges(&mut native_chat, &context, &plan["nativeMode"]);
+            run_output::native_chat_privileges(
+                &mut native_chat,
+                &context,
+                &plan["nativeMode"],
+                &workspace.prepared,
+            );
             plan["chat"] = native_chat;
             plan["nativeResumeQuotaRequired"] =
                 (saved.native_resume_quota_required == Some(true)).into();
@@ -1010,10 +1015,15 @@ impl Execution<'_> {
             "readOnly": true,
         }));
         let mut context = crate::plugins::agents::with_instructions(s, self.run).await;
-        context["snapshot"]["skills"] = prepared["skills"].clone();
+        context["snapshot"]["skills"] = run_output::prepared_skills(self.run, prepared);
         context["nativeMode"] = placement["nativeMode"].clone();
         if prepared["backend"] == "native" {
-            run_output::native_chat_privileges(&mut chat, &context, &placement["nativeMode"]);
+            run_output::native_chat_privileges(
+                &mut chat,
+                &context,
+                &placement["nativeMode"],
+                prepared,
+            );
             let id = self.id.clone();
             let reports = s
                 .store

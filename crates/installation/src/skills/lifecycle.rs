@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Authority {
     preparation: plugin_packages::Authority,
     project: Option<Project>,
+    write_policy: Option<PathBuf>,
     instance: Option<Connection>,
     package: Option<(String, String, String)>,
     management: Option<crate::plugins::management::Authority>,
@@ -106,16 +107,37 @@ impl Authority {
     }
 
     pub(crate) async fn project(&mut self, s: &Service, scope: &str) -> Result<Option<PathBuf>> {
+        self.bind_project(s, scope).await?;
+        if let Some(project) = &self.project {
+            self.write_policy = Some(super::repository::policy_path(s, project));
+            self.check_local(s).await?;
+            self.record_result_authority();
+        }
+        Ok(self
+            .project
+            .as_ref()
+            .map(|project| PathBuf::from(&project.settings.path)))
+    }
+
+    pub(crate) async fn catalog(
+        &mut self,
+        s: &Service,
+        scope: &str,
+    ) -> Result<super::repository::Catalog> {
+        self.bind_project(s, scope).await?;
+        super::repository::Catalog::open(s, self.project.as_ref()).await
+    }
+
+    async fn bind_project(&mut self, s: &Service, scope: &str) -> Result<()> {
         if scope == "global" {
-            return Ok(None);
+            return Ok(());
         }
         crate::validation::uuid(scope)?;
         let project = s.get_project(scope).await?;
-        let path = PathBuf::from(&project.settings.path);
         self.project = Some(project);
         self.recheck(s).await?;
         self.record_result_authority();
-        Ok(Some(path))
+        Ok(())
     }
 
     pub(crate) async fn instance(
@@ -178,6 +200,15 @@ impl Authority {
 
     pub(crate) fn authorize(&self, db: &Db<'_>) -> Result<()> {
         self.preparation.authorize(db)?;
+        // Also checked by the final publication transaction after downloads
+        // and lock waits. Enabling tracking preserves the rollback copies.
+        if let Some(path) = &self.write_policy
+            && !matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(Error::conflict(
+                "Repository skills are read-only. Edit the project base branch or update the operator policy.",
+            ));
+        }
         if let Some(management) = &self.management {
             management.authorize(db)?;
         }

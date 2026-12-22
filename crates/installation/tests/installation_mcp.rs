@@ -469,5 +469,7 @@ mod chats_and_plugins;
 mod code_mode_and_missions;
 #[path = "installation_mcp/nodes_and_agents.rs"]
 mod nodes_and_agents;
+#[path = "installation_mcp/repository_skills.rs"]
+mod repository_skills;
 #[path = "installation_mcp/skills_and_resources.rs"]
 mod skills_and_resources;
