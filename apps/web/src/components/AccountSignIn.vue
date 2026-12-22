@@ -33,8 +33,8 @@ const emit = defineEmits<{ close: [] }>()
 const chosen = ref<Provider>(props.provider ?? 'codex')
 const name = ref(props.account?.name ?? '')
 const apiKey = ref('')
-// An Antigravity account whose sign-in never finished reconnects by signing in.
-const modelProvider = ref(props.account?.modelProvider ?? (props.account?.provider === 'antigravity' ? googleAccount : 'opencode'))
+// Only key and credential accounts open this sheet to reconnect; sign-in accounts reconnect directly.
+const modelProvider = ref(props.account?.modelProvider ?? 'opencode')
 const keyProviders = ref<ApiKeyProvider[]>([])
 const providerError = ref('')
 const loadingProviders = ref(false)
@@ -69,7 +69,7 @@ const title = computed(() => {
   if (!flow.value) {
     if (!props.account)
       return 'Add an account'
-    return signsInWithGoogle.value ? 'Reconnect Google account' : usesCredentials.value ? 'Replace credentials' : 'Replace API key'
+    return usesCredentials.value ? 'Replace credentials' : 'Replace API key'
   }
 
   if (flow.value.state === 'failed')
@@ -161,9 +161,6 @@ async function add() {
       notify(`${saved.name} ${usesCredentials.value ? 'credentials' : 'API key'} saved`)
       emit('close')
     }
-  }
-  else if (props.account) {
-    await props.accounts.reconnect(props.account.id)
   }
   else {
     await props.accounts.add(chosen.value, accountName)
