@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -24,7 +25,7 @@ use std::{
 pub(crate) const CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const LOGICAL_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Archive {
     pub project_id: String,
@@ -233,29 +234,51 @@ async fn clean_interrupted_downloads(root: &Path) -> Result<u64> {
 /// Cache objects are disposable and pinned by an open descriptor or a run's hard
 /// link. Eviction never traverses conversation files or follows symlinks.
 async fn prune(root: &Path, reserve: u64) -> Result<()> {
+    prune_except(root, reserve, CACHE_BYTES, &HashSet::new()).await
+}
+
+async fn prune_except(
+    root: &Path,
+    reserve: u64,
+    capacity: u64,
+    keep: &HashSet<PathBuf>,
+) -> Result<()> {
+    let mut files = archive_files(root).await?;
+    let mut bytes = files.iter().fold(reserve, |total, (_, _, length)| {
+        total.saturating_add(*length)
+    });
+    files.sort_by_key(|(modified, _, _)| *modified);
+    for (_, path, length) in files {
+        if bytes <= capacity {
+            break;
+        }
+        if !keep.contains(&path) {
+            tokio::fs::remove_file(path).await?;
+            bytes = bytes.saturating_sub(length);
+        }
+    }
+    if bytes > capacity {
+        return Err(Error::too_large(
+            "Project archive exceeds remaining cache space.",
+        ));
+    }
+    Ok(())
+}
+
+async fn archive_files(root: &Path) -> Result<Vec<(std::time::SystemTime, PathBuf, u64)>> {
     let directory = root.join("project-archives");
     crate::skills::private_dir(&directory).await?;
     let mut files = Vec::new();
-    let mut bytes = reserve;
     let mut entries = tokio::fs::read_dir(directory).await?;
     while let Some(entry) = entries.next_entry().await? {
         if entry.path().extension().is_some_and(|value| value == "zip")
             && entry.file_type().await?.is_file()
         {
             let metadata = entry.metadata().await?;
-            bytes = bytes.saturating_add(metadata.len());
             files.push((metadata.modified()?, entry.path(), metadata.len()));
         }
     }
-    files.sort_by_key(|(modified, _, _)| *modified);
-    for (_, path, length) in files {
-        if bytes <= CACHE_BYTES {
-            break;
-        }
-        tokio::fs::remove_file(path).await?;
-        bytes = bytes.saturating_sub(length);
-    }
-    Ok(())
+    Ok(files)
 }
 
 /// Free unpinned disposable objects against actual shared-pool pressure, not
