@@ -80,9 +80,13 @@ async fn cold_archive_child() -> Result<()> {
         )
         .route(
             "/internal/node-workspace/{attempt}/archive",
-            post(move || {
+            post(move |axum::Json(selection): axum::Json<Value>| {
                 let send = send.clone();
                 async move {
+                    if selection["hash"] == blake3::hash(b"extra").to_hex().as_str() {
+                        return Body::from("extra");
+                    }
+
                     let first = futures_util::stream::once(async {
                         Ok::<_, std::io::Error>(Bytes::from_static(b"part"))
                     });
@@ -114,9 +118,15 @@ async fn cold_archive_child() -> Result<()> {
         origin_hash: None,
         hash: blake3::hash(b"partrest").to_hex().to_string(),
         bytes: 8,
-        logical_bytes: 4 * disk::MIB,
+        logical_bytes: 64 * disk::MIB,
     };
 
+    let extra = Archive {
+        project_id: crate::config::id(),
+        hash: blake3::hash(b"extra").to_hex().to_string(),
+        bytes: 5,
+        ..descriptor.clone()
+    };
     let run = || data.join("runs").join(crate::config::id());
     for (active, archive_only, cancel) in [
         (false, false, true),
@@ -132,6 +142,7 @@ async fn cold_archive_child() -> Result<()> {
         let root = run();
         let other = run();
         let descriptors = [
+            extra.clone(),
             descriptor.clone(),
             Archive {
                 project_id: crate::config::id(),
@@ -140,16 +151,17 @@ async fn cold_archive_child() -> Result<()> {
         ];
         let stop = CancellationToken::new();
         let reserved = descriptor.bytes
-            + ARCHIVE_STAGING_OVERHEAD
+            + extra.bytes
+            + 2 * ARCHIVE_STAGING_OVERHEAD
             + if active {
                 0
             } else {
-                2 * descriptor.logical_bytes
+                3 * descriptor.logical_bytes
             };
         let minimum = if archive_only {
             reserved
         } else {
-            reserved - ARCHIVE_STAGING_OVERHEAD
+            reserved - 2 * ARCHIVE_STAGING_OVERHEAD
         };
         available.store(minimum - 1, Ordering::Relaxed);
         let refused = tokio::time::timeout(
@@ -161,7 +173,66 @@ async fn cold_archive_child() -> Result<()> {
         assert_eq!(refused.unwrap_err().status, 507);
         assert!(requests.try_recv().is_err());
 
+        // The serialized fallback still works without space for the
+        // concurrent path's per-object overhead.
+        if !archive_only {
+            available.store(minimum, Ordering::Relaxed);
+            let tight = run();
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(
+                    stage(&session, &tight, &descriptors, None, false, &stop),
+                    async {
+                        requests.recv().await.unwrap().cancel();
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            result?;
+            assert_eq!(
+                fs::read(pin(&tight.join("project-archives"), &extra))?,
+                b"extra"
+            );
+            abandon_stage(&tight, true, &session.attempt).await?;
+        }
+
         available.store(reserved, Ordering::Relaxed);
+        if !active {
+            // Lower the budget below the legacy expansion after the final file sync. Publication
+            // has to reacquire storage and revalidate before exposing any ZIP.
+            let interrupted = run();
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(
+                    stage(&session, &interrupted, &descriptors, None, false, &stop),
+                    async {
+                        let resume = requests.recv().await.unwrap();
+                        let _storage = disk::lock(&state).await.unwrap();
+                        resume.cancel();
+                        while !fs::read_dir(data.join("runs"))
+                            .unwrap()
+                            .any(|entry| entry.unwrap().path().join(&descriptor.hash).exists())
+                        {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        fs::write(
+                            state.join("node-budget.json"),
+                            br#"{"slots":4,"limits":{"cpu":2,"diskMiB":128,"memoryMiB":1024},"nativeModeProtocol":1}"#,
+                        )
+                        .unwrap();
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap_err().status, 507);
+            assert!(!extra.path(&data).exists());
+            assert!(!descriptor.path(&data).exists());
+            fs::write(
+                state.join("node-budget.json"),
+                br#"{"slots":4,"limits":{"cpu":2,"diskMiB":1024,"memoryMiB":1024},"nativeModeProtocol":1}"#,
+            )?;
+        }
+
         let stage_first = stage(&session, &root, &descriptors, None, archive_only, &stop);
         let compete = async {
             let resume = requests.recv().await.unwrap();
@@ -182,6 +253,7 @@ async fn cold_archive_child() -> Result<()> {
                 let _storage = disk::lock(&state).await?;
                 assert_eq!(reclaim_for_foreground(&data, u64::MAX, &[]).await?, 0);
                 assert!(!descriptor.path(&data).exists());
+                assert!(!extra.path(&data).exists());
                 let used = disk::usage_sync(&data, &state)?;
                 assert!(
                     (reserved..reserved + 1024).contains(&used),
@@ -245,7 +317,11 @@ async fn cold_archive_child() -> Result<()> {
                 for archive in &descriptors {
                     assert_eq!(
                         fs::read(pin(&run.join("project-archives"), archive))?,
-                        b"partrest"
+                        if archive.hash == extra.hash {
+                            b"extra".as_slice()
+                        } else {
+                            b"partrest".as_slice()
+                        }
                     );
                 }
             }
