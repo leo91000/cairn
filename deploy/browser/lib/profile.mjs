@@ -189,6 +189,38 @@ export async function unpackProfileArchive(compressed, userDataDir) {
   return restored
 }
 
+// Wait briefly after context.close() for Chromium and its NetworkService utility process
+// to remove SingletonLock and commit SQLite cookie/storage journals before packing.
+export async function waitForProfileFlush(userDataDir, timeoutMs = 1500) {
+  if (!userDataDir)
+    return
+  const watched = [
+    path.join(userDataDir, 'SingletonLock'),
+    path.join(userDataDir, 'Default', 'Cookies-journal'),
+    path.join(userDataDir, 'Default', 'Cookies-wal'),
+    path.join(userDataDir, 'Default', 'Network', 'Cookies-journal'),
+    path.join(userDataDir, 'Default', 'Network', 'Cookies-wal'),
+  ]
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    let busy = false
+    for (const candidate of watched) {
+      try {
+        await lstat(candidate)
+        busy = true
+        break
+      }
+      catch {
+        // File absent -> flushed.
+      }
+    }
+
+    if (!busy)
+      return
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+}
+
 async function channelRequest({
   body,
   origin,

@@ -24,6 +24,7 @@ import {
   pushProfile,
   releaseProfileLease,
   unpackProfileArchive,
+  waitForProfileFlush,
   wipeProfileDirectory,
 } from './profile.mjs'
 import {
@@ -36,6 +37,34 @@ import { readSecretReference } from './secret-bridge.mjs'
 const MAX_NETWORK_ENTRIES = 200
 const MAX_PAGE_ERRORS = 100
 const DEFAULT_TIMEOUT_MS = 15000
+const SAFE_SENSITIVE_KEYS = new Set([
+  'Enter',
+  'Tab',
+  'Shift+Tab',
+  'Escape',
+  'Backspace',
+  'Delete',
+  'ArrowLeft',
+  'ArrowRight',
+  'ArrowUp',
+  'ArrowDown',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+])
+
+function sanitizeHref(rawHref, baseUrl) {
+  if (typeof rawHref !== 'string' || !rawHref)
+    return rawHref
+  try {
+    const resolved = new URL(rawHref, baseUrl)
+    return sanitizeUrl(resolved.toString())
+  }
+  catch {
+    return rawHref.split(/[?#]/)[0]
+  }
+}
 
 async function loadPatchright() {
   const mod = await import('patchright')
@@ -159,6 +188,7 @@ export class BrowserSession {
   async terminateRevokedSession() {
     const context = this.context
     const tempBase = this.tempBase
+    const leaseId = this.leaseId
     this.context = null
     this.activePage = null
     this.userDataDir = null
@@ -170,6 +200,8 @@ export class BrowserSession {
     this.snapshotRefs.clear()
     if (context)
       await context.close().catch(() => {})
+    if (this.syncEnabled && leaseId && typeof this.profileOps.releaseProfileLease === 'function')
+      await this.profileOps.releaseProfileLease({ leaseId }).catch(() => {})
     await wipeProfileDirectory(tempBase)
   }
 
@@ -436,8 +468,23 @@ export class BrowserSession {
   async snapshot({ maxLength = 12000, includeHidden = false } = {}) {
     const page = await this.ensureOpen()
     const captcha = await inspectPageCaptcha(page)
-    const raw = await page.evaluate(({ maxLength: textLimit, includeHidden: showHidden }) => {
+    const knownSecrets = [...this.redactor.secrets]
+    const raw = await page.evaluate(({
+      maxLength: textLimit,
+      includeHidden: showHidden,
+      knownSecrets: secrets,
+    }) => {
       const captchaWords = ['captcha', 'turnstile', 'recaptcha', 'hcaptcha', 'altcha', 'arkose']
+      const redactFull = (input) => {
+        let out = String(input || '')
+        for (const secret of secrets) {
+          if (secret && secret.length >= 3 && out.includes(secret))
+            out = out.split(secret).join('[REDACTED]')
+        }
+
+        return out
+      }
+
       for (const old of document.querySelectorAll('[data-cairn-ref]'))
         old.removeAttribute('data-cairn-ref')
 
@@ -475,6 +522,8 @@ export class BrowserSession {
         const isCaptcha = captchaWords.some(word => signature.includes(word))
 
         const isSensitiveInput = (() => {
+          if (el.getAttribute('data-cairn-secret') === '1')
+            return true
           if (tag !== 'input' && tag !== 'textarea')
             return false
           if (type === 'password')
@@ -518,7 +567,7 @@ export class BrowserSession {
           role: el.getAttribute('role') || undefined,
           type: type || undefined,
           name: name || undefined,
-          label: labelText.slice(0, 160) || undefined,
+          label: redactFull(labelText).slice(0, 160) || undefined,
           disabled: Boolean(el.disabled) || undefined,
           isCaptcha: isCaptcha || undefined,
           isSensitive: isSensitiveInput || undefined,
@@ -529,28 +578,77 @@ export class BrowserSession {
           else if (type === 'checkbox' || type === 'radio')
             entry.checked = Boolean(el.checked)
           else
-            entry.value = String(el.value || '').slice(0, 200)
+            entry.value = redactFull(el.value || '').slice(0, 200)
         }
 
         if (tag === 'a')
-          entry.href = el.getAttribute('href')?.slice(0, 300) || undefined
+          entry.href = el.getAttribute('href')?.slice(0, 1000) || undefined
         elements.push(entry)
       }
 
-      const text = (document.body?.textContent || '').replace(/\n{3,}/g, '\n\n').slice(0, textLimit)
+      // Collect ONLY visible text nodes, excluding scripts, styles, hidden subtrees, and secret fields.
+      const ignoredTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'])
+      const chunks = []
+      let collected = 0
+      const cap = Math.max(textLimit * 2, 16000)
+      if (document.body && typeof document.createTreeWalker === 'function') {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+        while (collected < cap) {
+          const textNode = walker.nextNode()
+          if (!textNode)
+            break
+          let ancestor = textNode.parentElement
+          let skip = !ancestor
+          while (ancestor && !skip) {
+            if (
+              ignoredTags.has(ancestor.tagName)
+              || ancestor.hidden
+              || ancestor.getAttribute?.('data-cairn-secret') === '1'
+              || ancestor.tagName === 'TEXTAREA'
+            ) {
+              skip = true
+              break
+            }
+
+            const aStyle = window.getComputedStyle(ancestor)
+            if (aStyle.display === 'none' || aStyle.visibility === 'hidden') {
+              skip = true
+              break
+            }
+
+            ancestor = ancestor.parentElement
+          }
+
+          if (skip)
+            continue
+          const piece = (textNode.textContent || '').trim()
+          if (!piece)
+            continue
+          chunks.push(piece)
+          collected += piece.length + 1
+        }
+      }
+
+      const text = redactFull(chunks.join('\n')).replace(/\n{3,}/g, '\n\n').slice(0, textLimit)
       return {
-        title: document.title || '',
+        title: redactFull(document.title || ''),
         elements,
         text,
       }
-    }, { maxLength, includeHidden })
+    }, { maxLength, includeHidden, knownSecrets })
+
+    const pageUrl = page.url()
+    for (const element of raw.elements) {
+      if (element.href)
+        element.href = sanitizeHref(element.href, pageUrl).slice(0, 300)
+    }
 
     this.snapshotRefs.clear()
     for (const element of raw.elements)
       this.snapshotRefs.set(element.ref, { isCaptcha: Boolean(element.isCaptcha), type: element.type || '' })
 
     return this.redactor.redactValue({
-      url: sanitizeUrl(page.url()),
+      url: sanitizeUrl(pageUrl),
       title: raw.title,
       elements: raw.elements,
       text: raw.text,
@@ -573,7 +671,7 @@ export class BrowserSession {
       const isCaptcha = ['captcha', 'turnstile', 'recaptcha', 'hcaptcha', 'altcha', 'arkose'].some(word => check.includes(word))
         || Boolean(el.closest?.('.cf-turnstile, .g-recaptcha, .h-captcha, altcha-widget, #challenge-running, #challenge-stage, [data-captcha], [data-sitekey]'))
 
-      let isSensitive = type === 'password'
+      let isSensitive = type === 'password' || el.getAttribute?.('data-cairn-secret') === '1'
       if (!isSensitive && (tag === 'input' || tag === 'textarea')) {
         const ac = String(el.getAttribute?.('autocomplete') || '').toLowerCase()
         const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
@@ -678,6 +776,10 @@ export class BrowserSession {
     this.dirty = true
 
     try {
+      await locator.evaluate((el) => {
+        if (typeof el.setAttribute === 'function')
+          el.setAttribute('data-cairn-secret', '1')
+      }, undefined, { timeout: timeoutMs }).catch(() => {})
       await locator.fill(secretValue, { timeout: timeoutMs })
       if (submit) {
         await locator.press('Enter', { timeout: timeoutMs })
@@ -718,6 +820,71 @@ export class BrowserSession {
   async press({ key }) {
     const page = await this.ensureOpen()
     await this.requireNoCaptchaGate(page)
+    if (!SAFE_SENSITIVE_KEYS.has(key) && typeof page.evaluate === 'function') {
+      const focusedSensitive = await page.evaluate(() => {
+        let active = document.activeElement
+        while (active && active.tagName === 'IFRAME') {
+          try {
+            const inner = active.contentDocument?.activeElement
+            if (!inner || inner === active)
+              break
+            active = inner
+          }
+          catch {
+            // Cross-origin iframe focus cannot be confirmed non-sensitive; fail closed.
+            return true
+          }
+        }
+
+        if (!active)
+          return false
+        if (active.getAttribute?.('data-cairn-secret') === '1')
+          return true
+        const tag = String(active.tagName || '').toLowerCase()
+        if (tag !== 'input' && tag !== 'textarea')
+          return false
+        const type = String(active.type || active.getAttribute?.('type') || '').toLowerCase()
+        if (type === 'password')
+          return true
+        const ac = String(active.getAttribute?.('autocomplete') || '').toLowerCase()
+        if (
+          ac.includes('one-time-code')
+          || ac.includes('password')
+          || ac.includes('cc-csc')
+          || ac.includes('cc-number')
+        ) {
+          return true
+        }
+
+        const id = active.id || ''
+        const label = id ? (document.querySelector(`label[for="${CSS.escape(id)}"]`)?.textContent?.trim() || '') : ''
+        const meta = `${id} ${active.getAttribute?.('name') || ''} ${typeof active.className === 'string' ? active.className : ''} ${active.getAttribute?.('aria-label') || ''} ${active.getAttribute?.('placeholder') || ''} ${active.getAttribute?.('title') || ''} ${label}`
+        const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
+        if (sensitiveRe.test(meta))
+          return true
+        if (active.getAttribute?.('maxlength') === '1') {
+          const inputMode = String(active.getAttribute?.('inputmode') || '').toLowerCase()
+          const pattern = active.getAttribute?.('pattern') || ''
+          if (inputMode === 'numeric' || type === 'tel' || type === 'number' || /0-9|\\d/.test(pattern))
+            return true
+          const group = active.closest?.('fieldset, [role="group"], form, div, section')
+          if (group) {
+            const singleInputs = group.querySelectorAll('input[maxlength="1"]').length
+            const groupMeta = `${group.id || ''} ${typeof group.className === 'string' ? group.className : ''} ${group.getAttribute?.('aria-label') || ''}`
+            if (singleInputs >= 4 || sensitiveRe.test(groupMeta) || /\b(?:code|verif|auth|digit)\b/i.test(groupMeta))
+              return true
+          }
+        }
+
+        return false
+      })
+      if (focusedSensitive) {
+        throw new Error(
+          'Keyboard text input into password, OTP, PIN, or secret fields is forbidden. Use browser_fill_secret with a Cairn secret reference.',
+        )
+      }
+    }
+
     this.dirty = true
     await page.keyboard.press(key)
     const captcha = await inspectPageCaptcha(page)
@@ -887,13 +1054,36 @@ export class BrowserSession {
       ? path.resolve(targetPath)
       : path.join(os.tmpdir(), `cairn-screenshot-${Date.now()}-${randomUUID().slice(0, 8)}.png`)
     await mkdir(path.dirname(destination), { recursive: true })
-    // Temporarily mask password, OTP, PIN, and remembered-secret inputs while capturing PNGs.
+
+    // Mask password, OTP, PIN, secret-filled, and remembered-secret inputs across the main
+    // document and every active frame. Fail closed if masking cannot be verified.
     const secrets = [...this.redactor.secrets]
-    const masked = typeof page.evaluate === 'function'
-      ? await page.evaluate((knownSecrets) => {
+    const rawFrames = typeof page.frames === 'function' ? page.frames() : []
+    const targets = []
+    const mainFrame = typeof page.mainFrame === 'function' ? page.mainFrame() : null
+    if (typeof page.evaluate === 'function')
+      targets.push(page)
+    for (const frame of rawFrames) {
+      if (!frame || frame === mainFrame || frame === page)
+        continue
+      if (typeof frame.isDetached === 'function' && frame.isDetached())
+        continue
+      if (typeof frame.evaluate !== 'function')
+        continue
+      const frameUrl = typeof frame.url === 'function' ? frame.url() : ''
+      if (!frameUrl || frameUrl === 'about:blank')
+        continue
+      targets.push(frame)
+    }
+
+    const maskedTargets = []
+    const maskLocators = []
+    try {
+      for (const target of targets) {
+        const count = await target.evaluate((knownSecrets) => {
           const restored = []
           const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
-          for (const el of document.querySelectorAll('input, textarea')) {
+          for (const el of document.querySelectorAll('input, textarea, [data-cairn-secret="1"]')) {
             const type = String(el.type || el.getAttribute('type') || '').toLowerCase()
             const ac = String(el.getAttribute('autocomplete') || '').toLowerCase()
             const id = el.id || ''
@@ -912,7 +1102,8 @@ export class BrowserSession {
             }
 
             if (
-              type === 'password'
+              el.getAttribute('data-cairn-secret') === '1'
+              || type === 'password'
               || ac.includes('one-time-code')
               || ac.includes('password')
               || ac.includes('cc-csc')
@@ -923,6 +1114,7 @@ export class BrowserSession {
             ) {
               const prevColor = el.style.color
               const prevBg = el.style.backgroundColor
+              el.setAttribute('data-cairn-mask', '1')
               el.style.color = 'transparent'
               el.style.backgroundColor = '#111111'
               restored.push([el, prevColor, prevBg])
@@ -931,20 +1123,30 @@ export class BrowserSession {
 
           window.__cairnScreenshotRestore = () => {
             for (const [el, prevColor, prevBg] of restored) {
+              el.removeAttribute('data-cairn-mask')
               el.style.color = prevColor
               el.style.backgroundColor = prevBg
             }
           }
 
           return restored.length
-        }, secrets).catch(() => 0)
-      : 0
-    try {
-      await page.screenshot({ path: destination, fullPage, type: 'png' })
+        }, secrets)
+
+        if (count > 0) {
+          maskedTargets.push(target)
+          if (typeof target.locator === 'function')
+            maskLocators.push(target.locator('[data-cairn-mask="1"]'))
+        }
+      }
+
+      const screenshotOptions = { path: destination, fullPage, type: 'png' }
+      if (maskLocators.length > 0)
+        screenshotOptions.mask = maskLocators
+      await page.screenshot(screenshotOptions)
     }
     finally {
-      if (masked > 0 && typeof page.evaluate === 'function') {
-        await page.evaluate(() => {
+      for (const target of maskedTargets) {
+        await target.evaluate(() => {
           if (typeof window.__cairnScreenshotRestore === 'function') {
             window.__cairnScreenshotRestore()
             delete window.__cairnScreenshotRestore
@@ -975,13 +1177,25 @@ export class BrowserSession {
       ? attributes.filter(name => typeof name === 'string' && name.trim()).slice(0, 20)
       : []
     const page = await this.ensureOpen()
+    const knownSecrets = [...this.redactor.secrets]
     const raw = await page.evaluate(({
       selector: sel,
       all: matchAll,
       limit: max,
       attributes: attrNames,
       includeHtml: withHtml,
+      knownSecrets: secrets,
     }) => {
+      const redactFull = (input) => {
+        let out = String(input || '')
+        for (const secret of secrets) {
+          if (secret && secret.length >= 3 && out.includes(secret))
+            out = out.split(secret).join('[REDACTED]')
+        }
+
+        return out
+      }
+
       const nodes = matchAll
         ? Array.from(document.querySelectorAll(sel))
         : (() => {
@@ -990,6 +1204,8 @@ export class BrowserSession {
           })()
       const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
       const isSensitiveNode = (node) => {
+        if (node.getAttribute?.('data-cairn-secret') === '1')
+          return true
         const nodeTag = (node.tagName || '').toLowerCase()
         if (nodeTag !== 'input' && nodeTag !== 'textarea')
           return false
@@ -1028,6 +1244,48 @@ export class BrowserSession {
         return false
       }
 
+      const ignoredTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'])
+      const collectVisibleText = (rootEl) => {
+        if (typeof document.createTreeWalker !== 'function')
+          return rootEl.textContent || ''
+        const chunks = []
+        let collected = 0
+        const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT)
+        while (collected < 8000) {
+          const textNode = walker.nextNode()
+          if (!textNode)
+            break
+          let ancestor = textNode.parentElement
+          let skip = !ancestor
+          while (ancestor && !skip) {
+            if (ignoredTags.has(ancestor.tagName) || ancestor.hidden || isSensitiveNode(ancestor)) {
+              skip = true
+              break
+            }
+
+            const aStyle = window.getComputedStyle ? window.getComputedStyle(ancestor) : null
+            if (aStyle?.display === 'none' || aStyle?.visibility === 'hidden') {
+              skip = true
+              break
+            }
+
+            if (ancestor === rootEl)
+              break
+            ancestor = ancestor.parentElement
+          }
+
+          if (skip)
+            continue
+          const piece = (textNode.textContent || '').trim()
+          if (!piece)
+            continue
+          chunks.push(piece)
+          collected += piece.length + 1
+        }
+
+        return chunks.join(' ')
+      }
+
       const matches = nodes.slice(0, max).map((el) => {
         const tag = (el.tagName || '').toLowerCase()
         const type = String(el.type || el.getAttribute?.('type') || '').toLowerCase()
@@ -1046,22 +1304,22 @@ export class BrowserSession {
             continue
           const val = el.getAttribute?.(attr)
           if (val !== null && val !== undefined)
-            attrs[attr] = String(val).slice(0, 500)
+            attrs[attr] = redactFull(val).slice(0, 500)
         }
 
         const item = {
           tag,
           id: el.id || '',
           role: el.getAttribute?.('role') || '',
-          name: (el.getAttribute?.('aria-label') || el.getAttribute?.('name') || '').slice(0, 200),
-          text: isSensitive ? '' : (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 2000),
+          name: redactFull(el.getAttribute?.('aria-label') || el.getAttribute?.('name') || '').slice(0, 200),
+          text: isSensitive ? '' : redactFull(collectVisibleText(el)).replace(/\s+/g, ' ').trim().slice(0, 2000),
           visible,
           ...(Object.keys(attrs).length ? { attributes: attrs } : {}),
         }
         if (el.getAttribute?.('href'))
-          item.href = el.getAttribute('href').slice(0, 500)
+          item.href = el.getAttribute('href').slice(0, 1000)
         if ('value' in el && typeof el.value === 'string' && el.value.length > 0)
-          item.value = isSensitive ? '[REDACTED]' : el.value.slice(0, 500)
+          item.value = isSensitive ? '[REDACTED]' : redactFull(el.value).slice(0, 500)
         if (typeof el.checked === 'boolean' && (type === 'checkbox' || type === 'radio'))
           item.checked = el.checked
         if (typeof el.disabled === 'boolean' && el.disabled)
@@ -1069,8 +1327,10 @@ export class BrowserSession {
         if (withHtml) {
           const clone = el.cloneNode(true)
           if (clone instanceof Element) {
-            const origList = [el, ...el.querySelectorAll('input, textarea')]
-            const cloneList = [clone, ...clone.querySelectorAll('input, textarea')]
+            for (const script of clone.querySelectorAll('script, style, noscript, template'))
+              script.remove()
+            const origList = [el, ...el.querySelectorAll('input, textarea, [data-cairn-secret="1"]')]
+            const cloneList = [clone, ...clone.querySelectorAll('input, textarea, [data-cairn-secret="1"]')]
             for (let idx = 0; idx < origList.length && idx < cloneList.length; idx++) {
               if (isSensitiveNode(origList[idx])) {
                 cloneList[idx].removeAttribute('value')
@@ -1081,7 +1341,7 @@ export class BrowserSession {
               }
             }
 
-            item.html = (clone.outerHTML || '').slice(0, 2000)
+            item.html = redactFull(clone.outerHTML || '').slice(0, 2000)
           }
         }
 
@@ -1098,10 +1358,23 @@ export class BrowserSession {
       limit: cappedLimit,
       attributes: requestedAttributes,
       includeHtml: Boolean(includeHtml),
+      knownSecrets,
     })
 
+    const pageUrl = page.url()
+    for (const item of raw.matches) {
+      if (item.href)
+        item.href = sanitizeHref(item.href, pageUrl).slice(0, 500)
+      if (item.attributes) {
+        for (const attr of Object.keys(item.attributes)) {
+          if (['href', 'src', 'action', 'formaction'].includes(attr.toLowerCase()))
+            item.attributes[attr] = sanitizeHref(item.attributes[attr], pageUrl).slice(0, 500)
+        }
+      }
+    }
+
     return this.redactor.redactValue({
-      url: sanitizeUrl(page.url()),
+      url: sanitizeUrl(pageUrl),
       title: await page.title().catch(() => ''),
       totalCount: raw.totalCount,
       truncated: raw.truncated,
@@ -1114,9 +1387,15 @@ export class BrowserSession {
       return { ok: true, saved: false, reason: 'No active browser session.' }
     await this.checkAuthority()
     const currentUrl = this.activePage && !this.activePage.isClosed() ? this.activePage.url() : null
-    // Flush Chromium SQLite cookie/storage WAL cleanly by closing the context,
-    // packing and uploading, then reopening on the same page.
+    // Flush Chromium SQLite cookie/storage WAL cleanly by closing pages and context,
+    // waiting for NetworkService journals to commit, packing/uploading, then reopening.
+    for (const openPage of this.context.pages()) {
+      if (typeof openPage.isClosed === 'function' && !openPage.isClosed() && typeof openPage.close === 'function')
+        await openPage.close().catch(() => {})
+    }
+
     await this.context.close().catch(() => {})
+    await waitForProfileFlush(this.userDataDir)
     this.context = null
     this.activePage = null
     this.snapshotRefs.clear()
@@ -1198,12 +1477,23 @@ export class BrowserSession {
       this.userDataDir = null
       this.tempBase = null
       this.leaseId = null
+      this.dirty = false
+      this.network = []
+      this.pageErrors = []
       this.snapshotRefs.clear()
 
       let saved = false
       try {
-        if (context)
+        if (context) {
+          for (const openPage of context.pages()) {
+            if (typeof openPage.isClosed === 'function' && !openPage.isClosed() && typeof openPage.close === 'function')
+              await openPage.close().catch(() => {})
+          }
+
           await context.close().catch(() => {})
+          await waitForProfileFlush(userDataDir)
+        }
+
         if (this.syncEnabled && leaseId) {
           if (dirty && userDataDir) {
             try {

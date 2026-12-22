@@ -1067,4 +1067,121 @@ describe('patchright browser MCP helpers', () => {
     ).rejects.toThrow(/browser_fill_secret/i)
     await otpSession.close()
   })
+
+  it('catches common human-verification wording + child frames, refuses unmasked screenshots, blocks keyboard text in sensitive fields, and clears diagnostics on close', async () => {
+    const { BrowserSession } = await import('../../deploy/browser/lib/session.mjs')
+    const { detectCaptchaFromMetadata, inspectPageCaptcha } = await import('../../deploy/browser/lib/captcha.mjs')
+
+    // 1. Common human-verification phrases must all trigger detection.
+    for (const phrase of [
+      'Verify that you are human',
+      'Verify you are a human',
+      'I am not a robot',
+      'Confirm that you are a human',
+    ]) {
+      const detected = detectCaptchaFromMetadata({ url: 'https://portal.example.test', text: phrase })
+      expect(detected.required, `expected CAPTCHA detection for "${phrase}"`).toBe(true)
+    }
+
+    // 2. Child frame verification text is inspected and detected.
+    const childFrame = {
+      url: () => 'https://challenge.example.test/frame',
+      isDetached: () => false,
+      evaluate: async () => ({ selectors: [], text: 'Please verify that you are human to proceed.' }),
+    }
+    const pageWithChildChallenge = {
+      url: () => 'https://portal.example.test/login',
+      title: async () => 'Login',
+      mainFrame: () => null,
+      frames: () => [{ url: () => 'https://portal.example.test/login' }, childFrame],
+      evaluate: async () => ({ selectors: [], text: 'Sign in' }),
+    }
+    const childHit = await inspectPageCaptcha(pageWithChildChallenge, { failClosed: true })
+    expect(childHit?.humanVerificationRequired).toBe(true)
+
+    // 3. Screenshot fails closed when masking throws (never calls page.screenshot).
+    let screenshotCalled = false
+    const failingMaskSession = new BrowserSession({
+      syncEnabled: false,
+      loadChromium: async () => ({
+        launchPersistentContext: async () => {
+          const page = {
+            url: () => 'https://portal.example.test/account',
+            title: async () => 'Account',
+            isClosed: () => false,
+            frames: () => [{ url: () => 'https://portal.example.test/account' }],
+            on: () => {},
+            evaluate: async () => {
+              throw new Error('Frame navigated during masking')
+            },
+            screenshot: async () => {
+              screenshotCalled = true
+            },
+          }
+          return {
+            setDefaultTimeout: () => {},
+            addInitScript: async () => {},
+            on: () => {},
+            pages: () => [page],
+            newPage: async () => page,
+            close: async () => {},
+          }
+        },
+      }),
+    })
+    await expect(failingMaskSession.screenshot()).rejects.toThrow(/Frame navigated/i)
+    expect(screenshotCalled).toBe(false)
+    await failingMaskSession.close()
+
+    // 4. browser_press refuses printable key on focused sensitive input, permits Enter,
+    // and close() clears captured network/page-error diagnostics.
+    const pressedKeys = []
+    const pressSession = new BrowserSession({
+      syncEnabled: false,
+      loadChromium: async () => ({
+        launchPersistentContext: async () => {
+          const page = {
+            url: () => 'https://portal.example.test/login',
+            title: async () => 'Login',
+            isClosed: () => false,
+            frames: () => [{ url: () => 'https://portal.example.test/login' }],
+            on: () => {},
+            evaluate: async (fn) => {
+              const src = String(fn)
+              if (src.includes('document.activeElement'))
+                return true
+              return { selectors: [], text: '' }
+            },
+            keyboard: {
+              press: async (k) => {
+                pressedKeys.push(k)
+              },
+            },
+          }
+          return {
+            setDefaultTimeout: () => {},
+            addInitScript: async () => {},
+            on: () => {},
+            pages: () => [page],
+            newPage: async () => page,
+            close: async () => {},
+          }
+        },
+      }),
+    })
+    await pressSession.ensureOpen()
+    pressSession.network.push({ method: 'GET', url: 'https://portal.example.test/api', status: 200 })
+    pressSession.pageErrors.push({ timestamp: Date.now(), url: 'https://portal.example.test', message: 'boom' })
+    await expect(pressSession.press({ key: 'a' })).rejects.toThrow(/browser_fill_secret/i)
+    expect(pressedKeys).toEqual([])
+    const enterRes = await pressSession.press({ key: 'Enter' })
+    expect(enterRes.ok).toBe(true)
+    expect(pressedKeys).toEqual(['Enter'])
+
+    await pressSession.close()
+    const netAfterClose = await pressSession.getNetwork()
+    const errAfterClose = await pressSession.getPageErrors()
+    expect(netAfterClose.entries).toEqual([])
+    expect(errAfterClose.errors).toEqual([])
+  })
 })

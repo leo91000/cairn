@@ -94,10 +94,22 @@ async function main() {
     if (req.url === '/login') {
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
-        'content-security-policy': 'default-src \'self\'; script-src \'none\'',
+        'content-security-policy': 'default-src \'self\'; script-src \'none\'; style-src \'unsafe-inline\'',
         'set-cookie': 'cairn_smoke_session=authenticated-ok; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax',
       })
-      res.end('<!doctype html><title>Cairn Patchright Smoke</title><h1>Portal Ready</h1><input id="pw" type="password" value="never-leak"><div class="otp-group"><input id="otp1" maxlength="1" inputmode="numeric" value="4"><input id="otp2" maxlength="1" inputmode="numeric" value="2"></div>')
+      res.end('<!doctype html><title>Cairn Patchright Smoke</title><h1>Portal Ready</h1><script>window.__INIT__={sessionToken:"inline-script-secret-xyz"}</script><div style="display:none">hidden-dom-secret-xyz</div><div hidden>hidden-attr-secret-xyz</div><a id="next-link" href="/whoami?token=link-query-secret-xyz">Continue</a><input id="pw" type="password" value="never-leak"><div class="otp-group"><input id="otp1" maxlength="1" inputmode="numeric" value="4"><input id="otp2" maxlength="1" inputmode="numeric" value="2"></div>')
+      return
+    }
+
+    if (req.url === '/iframe-challenge') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Check</title><p>Verify that you are human</p>')
+      return
+    }
+
+    if (req.url === '/captcha-frame') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Portal</title><h1>Sign in</h1><iframe src="/iframe-challenge"></iframe>')
       return
     }
 
@@ -219,22 +231,45 @@ async function main() {
       const nav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/login` } })
       assert.equal(nav.result?.isError, undefined, `browser_navigate succeeded: ${JSON.stringify(nav)}`)
 
+      const snap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      assert.equal(snap.result?.isError, undefined, `browser_snapshot succeeded: ${JSON.stringify(snap)}`)
+      const snapJson = JSON.stringify(snap.result?.structuredContent)
+      assert.ok(!snapJson.includes('inline-script-secret-xyz'), 'snapshot must not expose inline script content')
+      assert.ok(!snapJson.includes('hidden-dom-secret-xyz'), 'snapshot must not expose hidden DOM content')
+      assert.ok(!snapJson.includes('hidden-attr-secret-xyz'), 'snapshot must not expose [hidden] DOM content')
+      assert.ok(!snapJson.includes('link-query-secret-xyz'), 'snapshot must sanitize href query parameters')
+
       const queried = await session1.rpc('tools/call', {
         name: 'browser_query',
-        arguments: { selector: 'h1, #pw, #otp1, #otp2', all: true },
+        arguments: { selector: 'h1, #pw, #otp1, #otp2, #next-link', all: true },
       })
       assert.equal(queried.result?.isError, undefined, `browser_query succeeded: ${JSON.stringify(queried)}`)
       const matches = queried.result?.structuredContent?.matches ?? []
-      assert.equal(matches[0]?.text, 'Portal Ready')
-      assert.equal(matches[1]?.value, '[REDACTED]')
-      assert.equal(matches[2]?.value, '[REDACTED]', 'split OTP digit 1 must be redacted')
-      assert.equal(matches[3]?.value, '[REDACTED]', 'split OTP digit 2 must be redacted')
+      const byId = Object.fromEntries(matches.map(m => [m.id || m.tag, m]))
+      assert.equal(byId.h1?.text, 'Portal Ready')
+      assert.equal(byId.pw?.value, '[REDACTED]')
+      assert.equal(byId.otp1?.value, '[REDACTED]', 'split OTP digit 1 must be redacted')
+      assert.equal(byId.otp2?.value, '[REDACTED]', 'split OTP digit 2 must be redacted')
+      assert.ok(!String(byId['next-link']?.href || '').includes('link-query-secret-xyz'), 'browser_query must sanitize href query parameters')
+
+      // Focusing a real password input must block printable browser_press characters while allowing Enter.
+      await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#pw' } })
+      const blockedKey = await session1.rpc('tools/call', { name: 'browser_press', arguments: { key: 'a' } })
+      assert.equal(blockedKey.result?.isError, true, 'browser_press must refuse typing characters into focused password field')
+      const allowedEnter = await session1.rpc('tools/call', { name: 'browser_press', arguments: { key: 'Enter' } })
+      assert.equal(allowedEnter.result?.isError, undefined, 'browser_press must allow Enter key on focused password field')
 
       // Persist a localStorage entry on the same origin to verify cross-session storage restore.
       const storageNav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/storage` } })
       assert.equal(storageNav.result?.isError, undefined, `storage navigate succeeded: ${JSON.stringify(storageNav)}`)
       const storageCheck = await session1.rpc('tools/call', { name: 'browser_query', arguments: { selector: '#ls' } })
       assert.equal(storageCheck.result?.structuredContent?.matches?.[0]?.text, 'persisted-ls-ok')
+
+      // Child-frame human verification wording ("Verify that you are human") must be detected and block mutations.
+      const frameCaptcha = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/captcha-frame` } })
+      assert.equal(frameCaptcha.result?.structuredContent?.humanVerification?.humanVerificationRequired, true, 'child-frame verification challenge detected')
+      const blockedFramePress = await session1.rpc('tools/call', { name: 'browser_press', arguments: { key: 'Enter' } })
+      assert.equal(blockedFramePress.result?.isError, true, 'browser_press must stop on child-frame verification gate')
 
       // CAPTCHA / human verification gate must be detected AND block browser_press before interacting.
       const captcha = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/captcha` } })

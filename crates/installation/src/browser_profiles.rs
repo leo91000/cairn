@@ -100,14 +100,14 @@ struct LeaseState {
     committing: HashSet<String>,
 }
 
-struct DeleteGuard<'a> {
-    state: &'a Mutex<LeaseState>,
+struct DeleteGuard {
+    profiles: Arc<BrowserProfiles>,
     agent_id: String,
 }
 
-impl Drop for DeleteGuard<'_> {
+impl Drop for DeleteGuard {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.state.lock() {
+        if let Ok(mut state) = self.profiles.state.lock() {
             state.deleting.remove(&self.agent_id);
         }
     }
@@ -303,19 +303,43 @@ fn prune_expired(leases: &mut HashMap<String, ProfileLease>, timestamp: i64) {
     leases.retain(|_, lease| lease.expires_at > timestamp);
 }
 
-fn lease_is_live(db: &Db<'_>, chat_id: &str, timestamp: i64) -> Result<bool> {
+fn lease_run_if_live(
+    db: &Db<'_>,
+    agent_id: &str,
+    chat_id: &str,
+    timestamp: i64,
+) -> Result<Option<Value>> {
     let Some(run) = db.run(chat_id)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    if RunStatus::parse(text(&run, "status")) != Some(RunStatus::Running) {
-        return Ok(false);
+    if RunStatus::parse(text(&run, "status")) != Some(RunStatus::Running)
+        || !run["cancelRequestedAt"].is_null()
+        || crate::chats::planning(&run)
+    {
+        return Ok(None);
     }
     let has_grant: bool = db.0.query_row(
         "SELECT EXISTS(SELECT 1 FROM mcp_chat_grants WHERE chat_id=?1 AND (expires_at IS NULL OR expires_at>?2))",
         params![chat_id, timestamp],
         |row| row.get(0),
     )?;
-    Ok(has_grant)
+    if !has_grant {
+        return Ok(None);
+    }
+    let agent = &run["snapshot"]["agent"];
+    if text(agent, "id") != agent_id || policy(agent)["browser"] != true {
+        return Ok(None);
+    }
+    let Some(current) = db.agent_snapshot(agent_id)? else {
+        return Ok(None);
+    };
+    if policy(&current)["browser"] != true || !covers(&current, agent) {
+        return Ok(None);
+    }
+    if crate::delegation::authorize_run(db, &run).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(run))
 }
 
 impl BrowserProfiles {
@@ -331,7 +355,7 @@ impl BrowserProfiles {
     }
 
     /// Drops an agent's active lease immediately if its owning run has stopped, been
-    /// deleted, or had its MCP run grants revoked directly in SQLite.
+    /// deleted, had its MCP run grants revoked, or lost live browser/delegation authority.
     async fn prune_stale_lease(&self, s: &Service, agent_id: &str) -> Result<()> {
         let holder = {
             let mut state = self.state.lock().unwrap();
@@ -348,10 +372,21 @@ impl BrowserProfiles {
             return Ok(());
         };
         let timestamp = now();
-        let live = s
+        let agent_for_db = agent_id.to_owned();
+        let live_run = s
             .store
-            .read(move |db| lease_is_live(db, &chat_id, timestamp))
+            .read(move |db| lease_run_if_live(db, &agent_for_db, &chat_id, timestamp))
             .await?;
+        let live = match live_run {
+            Some(run) => {
+                let authority =
+                    crate::capabilities::plugin_packages::Authority::for_execution(&run);
+                crate::delegation::authorize_async_with(s, &run, authority)
+                    .await
+                    .is_ok()
+            }
+            None => false,
+        };
         if !live {
             let mut state = self.state.lock().unwrap();
             if !state.committing.contains(agent_id)
@@ -418,7 +453,7 @@ impl BrowserProfiles {
 
         self.prune_stale_lease(s, &id_str).await?;
 
-        let _delete_guard = {
+        let delete_guard = {
             let mut state = self.state.lock().unwrap();
             prune_expired(&mut state.leases, now());
             if state.leases.contains_key(&id_str)
@@ -431,69 +466,76 @@ impl BrowserProfiles {
             }
             state.deleting.insert(id_str.clone());
             DeleteGuard {
-                state: &self.state,
+                profiles: Arc::clone(&s.browser_profiles),
                 agent_id: id_str.clone(),
             }
         };
 
-        // Stage disk removal before touching SQLite so permission/IO failures fail
-        // cleanly without deleting metadata; if the SQLite transaction fails, restore
-        // the staged files immediately.
-        let data_dir = s.config.data_dir.clone();
-        let id_for_stage = id_str.clone();
-        let staged = tokio::task::spawn_blocking(move || {
-            stage_delete_profile_files_sync(&data_dir, &id_for_stage)
+        // Run staging, SQLite deletion, restoration on failure, and final unlink in a
+        // detached task so HTTP request cancellation cannot leave `.deleting` orphaned
+        // while SQLite still points at the committed revision.
+        let service = s.clone();
+        let id_owned = id_str.clone();
+        tokio::spawn(async move {
+            let _delete_guard = delete_guard;
+            let data_dir = service.config.data_dir.clone();
+            let id_for_stage = id_owned.clone();
+            let staged = tokio::task::spawn_blocking(move || {
+                stage_delete_profile_files_sync(&data_dir, &id_for_stage)
+            })
+            .await
+            .map_err(Error::internal)?
+            .map_err(|error| {
+                Error::internal(format!(
+                    "Failed to remove encrypted browser profile files from disk: {error}"
+                ))
+            })?;
+
+            let id_for_tx = id_owned.clone();
+            let had_files = !staged.is_empty();
+            let tx_result = service
+                .store
+                .transaction(move |db| {
+                    authorize.authorize(db)?;
+                    required(db.agent(&id_for_tx)?, "Agent not found")?;
+                    let removed = db.delete_browser_profile_row(&id_for_tx)?;
+                    db.audit(
+                        "agent.browser_profile_deleted",
+                        &json!({ "id": id_for_tx, "hadProfile": removed || had_files }),
+                    )?;
+                    Ok(removed)
+                })
+                .await;
+
+            let had_row = match tx_result {
+                Ok(had_row) => had_row,
+                Err(error) => {
+                    let staged_restore = staged;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        restore_staged_profile_files_sync(&staged_restore);
+                    })
+                    .await;
+                    return Err(error);
+                }
+            };
+
+            let removed_files =
+                tokio::task::spawn_blocking(move || finalize_delete_profile_files_sync(&staged))
+                    .await
+                    .map_err(Error::internal)?
+                    .map_err(|error| {
+                        Error::internal(format!(
+                            "Failed to finalize encrypted browser profile deletion on disk; retry after fixing storage permissions: {error}"
+                        ))
+                    })?;
+
+            Ok(DeleteAgentBrowserProfileOutput {
+                agent_id,
+                deleted: had_row || removed_files,
+            })
         })
         .await
         .map_err(Error::internal)?
-        .map_err(|error| {
-            Error::internal(format!(
-                "Failed to remove encrypted browser profile files from disk: {error}"
-            ))
-        })?;
-
-        let id_for_tx = id_str.clone();
-        let had_files = !staged.is_empty();
-        let tx_result = s
-            .store
-            .transaction(move |db| {
-                authorize.authorize(db)?;
-                required(db.agent(&id_for_tx)?, "Agent not found")?;
-                let removed = db.delete_browser_profile_row(&id_for_tx)?;
-                db.audit(
-                    "agent.browser_profile_deleted",
-                    &json!({ "id": id_for_tx, "hadProfile": removed || had_files }),
-                )?;
-                Ok(removed)
-            })
-            .await;
-
-        let had_row = match tx_result {
-            Ok(had_row) => had_row,
-            Err(error) => {
-                let staged_restore = staged;
-                let _ = tokio::task::spawn_blocking(move || {
-                    restore_staged_profile_files_sync(&staged_restore);
-                })
-                .await;
-                return Err(error);
-            }
-        };
-
-        let removed_files =
-            tokio::task::spawn_blocking(move || finalize_delete_profile_files_sync(&staged))
-                .await
-                .map_err(Error::internal)?
-                .map_err(|error| {
-                    Error::internal(format!(
-                        "Failed to finalize encrypted browser profile deletion on disk; retry after fixing storage permissions: {error}"
-                    ))
-                })?;
-
-        Ok(DeleteAgentBrowserProfileOutput {
-            agent_id,
-            deleted: had_row || removed_files,
-        })
     }
 
     pub fn remove_file_sync(data_dir: &Path, agent_id: &str) {
@@ -509,10 +551,57 @@ impl BrowserProfiles {
         Ok((run, agent_id))
     }
 
+    async fn identify_run_for_release(
+        &self,
+        s: &Service,
+        bearer: &str,
+    ) -> Result<(String, String)> {
+        let token = bearer.to_owned();
+        s.store
+            .read(move |db| {
+                let denied =
+                    || Error::unauthorized("Browser profile access expired or was revoked.");
+                let grant = db.mcp_run_grant(&grant_key(&token))?.ok_or_else(denied)?;
+                let run = db.run(&grant.run_id)?.ok_or_else(denied)?;
+                if grant.message_id.as_deref() != crate::waits::execution_id(&run).as_str() {
+                    return Err(denied());
+                }
+                let agent_id = text(&run["snapshot"]["agent"], "id").to_owned();
+                let chat_id = text(&run, "chatId").to_owned();
+                Ok((agent_id, chat_id))
+            })
+            .await
+    }
+
     pub async fn handle_channel(&self, s: &Service, bearer: &str, body: &Value) -> Result<Value> {
-        let (run, agent_id) = self.authorize_run(s, bearer).await?;
-        let chat_id = text(&run, "chatId").to_owned();
         let action = text(body, "action");
+        if action == "release" {
+            // Permit a run whose browser access was just revoked to surrender its own
+            // existing lease cleanly without granting any profile read or write access.
+            let (agent_id, chat_id) = self.identify_run_for_release(s, bearer).await?;
+            return self.release(&agent_id, &chat_id, body);
+        }
+
+        let (run, agent_id) = match self.authorize_run(s, bearer).await {
+            Ok(authorized) => authorized,
+            Err(error) => {
+                if let Ok((revoked_agent, revoked_chat)) =
+                    self.identify_run_for_release(s, bearer).await
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if !state.committing.contains(&revoked_agent)
+                        && state
+                            .leases
+                            .get(&revoked_agent)
+                            .is_some_and(|lease| lease.chat_id == revoked_chat)
+                    {
+                        state.leases.remove(&revoked_agent);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let chat_id = text(&run, "chatId").to_owned();
         match action {
             "pull_start" => self.pull_start(s, &agent_id, &chat_id).await,
             "pull_chunk" => self.pull_chunk(&agent_id, &chat_id, body),
@@ -520,7 +609,6 @@ impl BrowserProfiles {
             "push_chunk" => self.push_chunk(&agent_id, &chat_id, body),
             "push_commit" => self.push_commit(s, bearer, &agent_id, &chat_id, body).await,
             "heartbeat" => self.heartbeat(&agent_id, &chat_id, body),
-            "release" => self.release(&agent_id, &chat_id, body),
             _ => Err(Error::bad("Unknown browser profile action.")),
         }
     }
@@ -531,8 +619,9 @@ impl BrowserProfiles {
         let timestamp = now();
         let lease_id = id();
 
-        // Reserve the exclusive lease before touching disk so concurrent pulls and deletes
-        // cannot race with decryption or read stale bytes.
+        // Reserve the exclusive lease before touching disk so concurrent pulls (even
+        // overlapping MCP processes in the same conversation) and deletes cannot race
+        // with decryption or silently invalidate an active session's unsaved state.
         {
             let mut state = self.state.lock().unwrap();
             prune_expired(&mut state.leases, timestamp);
@@ -541,11 +630,9 @@ impl BrowserProfiles {
                     "This agent's browser profile is currently busy.",
                 ));
             }
-            if let Some(existing) = state.leases.get(agent_id)
-                && existing.chat_id != chat_id
-            {
+            if state.leases.contains_key(agent_id) {
                 return Err(Error::conflict(
-                    "This agent's browser profile is already in use by another active conversation.",
+                    "This agent's browser profile is already in use by an active browser session.",
                 ));
             }
             state.leases.insert(
@@ -568,9 +655,29 @@ impl BrowserProfiles {
                 .await?;
             let plain = if let Some(ref existing) = row {
                 let rev_path = revision_profile_path(&s.config.data_dir, agent_id, &existing.revision)?;
+                let rev_deleting = PathBuf::from(format!("{}.deleting", rev_path.display()));
+                let legacy_deleting = PathBuf::from(format!("{}.deleting", path.display()));
                 let chosen = if tokio::fs::try_exists(&rev_path).await? {
                     rev_path
+                } else if tokio::fs::try_exists(&rev_deleting).await? {
+                    // Recover from a crash/restart that occurred between staging `.deleting`
+                    // and committing the SQLite row deletion.
+                    tokio::fs::rename(&rev_deleting, &rev_path)
+                        .await
+                        .map_err(Error::io_at(
+                            "recover staged browser profile ciphertext",
+                            &rev_path,
+                        ))?;
+                    rev_path
                 } else if tokio::fs::try_exists(&path).await? {
+                    path.clone()
+                } else if tokio::fs::try_exists(&legacy_deleting).await? {
+                    tokio::fs::rename(&legacy_deleting, &path)
+                        .await
+                        .map_err(Error::io_at(
+                            "recover legacy staged browser profile ciphertext",
+                            &path,
+                        ))?;
                     path.clone()
                 } else {
                     return Err(Error::internal(

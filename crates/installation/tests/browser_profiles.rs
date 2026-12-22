@@ -1587,3 +1587,152 @@ async fn preview_hook_rules_includes_directs_by_key_and_preserves_distinct_same_
         "preview.hookRules must include directs_by_key rules and preserve distinct identically named rules: {prev_body}"
     );
 }
+
+#[tokio::test]
+async fn same_conversation_lease_exclusivity_deleting_recovery_and_browser_only_revocation_unlock()
+{
+    let root = tempfile::tempdir().unwrap();
+    let s = service(root.path()).await;
+    let app = relay_fixture::router(s.clone()).await.unwrap();
+
+    let agent = s
+        .agent_fixture(
+            json!({ "name": "Lease & Recovery Agent", "access": { "browser": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let agent_id = agent["id"].as_str().unwrap().to_owned();
+
+    // 1. Seed a profile and keep its lease active.
+    let (chat1, _, token1) = start_active_run(&s, &agent_id, "codex", false).await;
+    let (p1_status, p1_out) =
+        profile_channel(&app, &token1, json!({ "action": "pull_start" })).await;
+    assert_eq!(p1_status, StatusCode::OK, "{p1_out}");
+    let lease1 = p1_out["leaseId"].as_str().unwrap().to_owned();
+
+    // 2. A second pull_start from the SAME conversation MUST be rejected 409 (never hijack lease1).
+    let (same_chat_status, same_chat_out) =
+        profile_channel(&app, &token1, json!({ "action": "pull_start" })).await;
+    assert_eq!(
+        same_chat_status,
+        StatusCode::CONFLICT,
+        "overlapping MCP process in same conversation must not hijack active lease: {same_chat_out}"
+    );
+
+    // Commit revision 1 and release lease1.
+    let v1 = b"recoverable-profile-bytes";
+    let (c1_status, c1_out) = profile_channel(
+        &app,
+        &token1,
+        json!({
+            "action": "push_commit",
+            "leaseId": lease1,
+            "release": true,
+            "totalBytes": v1.len(),
+            "sha256": sha256_hex(v1),
+            "data": STANDARD.encode(v1),
+        }),
+    )
+    .await;
+    assert_eq!(c1_status, StatusCode::OK, "{c1_out}");
+    let rev1 = c1_out["revision"].as_str().unwrap().to_owned();
+
+    // 3. Simulate a crash right after staging `.deleting` before SQLite committed the delete:
+    // next pull_start must auto-recover the `.deleting` file back to `.enc` and decrypt cleanly!
+    let enc_path = s
+        .config
+        .data_dir
+        .join("browser-profiles")
+        .join(format!("{agent_id}.{rev1}.enc"));
+    let deleting_path = s
+        .config
+        .data_dir
+        .join("browser-profiles")
+        .join(format!("{agent_id}.{rev1}.enc.deleting"));
+    std::fs::rename(&enc_path, &deleting_path).unwrap();
+    assert!(!enc_path.exists());
+
+    let (p2_status, p2_out) =
+        profile_channel(&app, &token1, json!({ "action": "pull_start" })).await;
+    assert_eq!(
+        p2_status,
+        StatusCode::OK,
+        "pull_start must recover interrupted .deleting ciphertext: {p2_out}"
+    );
+    assert_eq!(
+        STANDARD.decode(p2_out["data"].as_str().unwrap()).unwrap(),
+        v1
+    );
+    assert!(
+        enc_path.exists(),
+        "recovered ciphertext must be restored at .enc"
+    );
+    let lease2 = p2_out["leaseId"].as_str().unwrap().to_owned();
+
+    // 4. Disable ONLY access.browser while chat1 is STILL RUNNING (run is NOT revoked/stopped!).
+    // Status must prune the stale lease immediately (inUse: false), revoked run can still
+    // surrender via `release`, and DELETE succeeds 200 OK without waiting for chat1 to finish!
+    let current = s.store.agent(&agent_id).await.unwrap().unwrap();
+    let mut updated = serde_json::to_value(&current.settings).unwrap();
+    updated["access"]["browser"] = json!(false);
+    let (put_status, put_body) = http_call(
+        &app,
+        None,
+        "PUT",
+        &format!("/api/agents/{agent_id}"),
+        json!({
+            "agentId": agent_id,
+            "revision": current.revision,
+            "settings": updated,
+            "review": {},
+        }),
+    )
+    .await;
+    assert_eq!(put_status, StatusCode::OK, "{put_body}");
+
+    // Revoked run's heartbeat is rejected 403, while explicit surrender (`release`) is permitted.
+    let (hb_status, _) = profile_channel(
+        &app,
+        &token1,
+        json!({ "action": "heartbeat", "leaseId": lease2 }),
+    )
+    .await;
+    assert_eq!(hb_status, StatusCode::FORBIDDEN);
+    let (rel_status, rel_body) = profile_channel(
+        &app,
+        &token1,
+        json!({ "action": "release", "leaseId": lease2 }),
+    )
+    .await;
+    assert_eq!(rel_status, StatusCode::OK, "{rel_body}");
+
+    // Even if the client never called release, status + DELETE prune the revoked lease immediately
+    // while chat1 is still Running.
+    let (st_status, st_body) = http_call(
+        &app,
+        None,
+        "GET",
+        &format!("/api/agents/{agent_id}/browser-profile"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st_status, StatusCode::OK, "{st_body}");
+    assert_eq!(st_body["inUse"], false, "{st_body}");
+
+    let (del_status, del_body) = http_call(
+        &app,
+        None,
+        "DELETE",
+        &format!("/api/agents/{agent_id}/browser-profile"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        del_status,
+        StatusCode::OK,
+        "DELETE must succeed after access.browser is revoked even while chat1 is still running: {del_body}"
+    );
+    assert_eq!(del_body["deleted"], true);
+    let _ = chat1;
+}
