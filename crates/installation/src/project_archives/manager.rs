@@ -496,12 +496,13 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
             Ok(None) => descriptor.origin_hash.is_some(),
             // A new remote may be unreachable. Keep a matching offer on
             // transient network failures, but retire a known origin change.
-            Err(_) => crate::project_git::origin(source, &s.config)
-                .await
-                .and_then(|raw| crate::project_git::remote(&raw, &credentials).ok())
-                .is_some_and(|origin| {
-                    descriptor.origin_hash.as_ref() != Some(&hash_origin(&origin))
-                }),
+            Err(_) => {
+                let current = crate::project_git::origin(source, &s.config)
+                    .await
+                    .and_then(|raw| crate::project_git::remote(&raw, &credentials).ok())
+                    .map(|origin| hash_origin(&origin));
+                current != descriptor.origin_hash
+            }
         };
         if obsolete {
             // Stop offering an obsolete version even if cloning fails. Keep
@@ -597,6 +598,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
     if latest(&s.config, project).await? != previous {
         return Ok(());
     }
+
     // Repacking an immutable run seed can restore the exact same hash
     // without changing its descriptor while a fresh clone is being packed.
     if let Some(descriptor) = &previous
@@ -802,6 +804,17 @@ mod tests {
         );
         refresh(&s, &project, &mut state).await.unwrap();
         assert!(latest(&s.config, &project).await.unwrap().is_some());
+        // An invalid HTTPS URL is rejected before contacting a provider.
+        git(&path, &["remote", "set-url", "origin", "https://["]);
+        assert!(refresh(&s, &project, &mut state).await.is_err());
+        assert!(latest(&s.config, &project).await.unwrap().is_none());
+
+        git(
+            &path,
+            &["remote", "set-url", "origin", path.to_str().unwrap()],
+        );
+        refresh(&s, &project, &mut state).await.unwrap();
+        assert!(latest(&s.config, &project).await.unwrap().is_some());
         git(&path, &["remote", "remove", "origin"]);
         refresh(&s, &project, &mut state).await.unwrap();
         assert!(latest(&s.config, &project).await.unwrap().is_none());
@@ -821,6 +834,7 @@ mod tests {
         let s = service(&root).await;
         let path = root.path().join("repo");
         let project = repository(&s, &path, 1).await;
+
         // An older clone of the same revision may have fit before eviction.
         let mut hint = sweep(&s, std::slice::from_ref(&project), CACHE_BYTES)
             .await
