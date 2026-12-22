@@ -180,6 +180,11 @@ export async function collect({ fetch = globalThis.fetch, timeout = 15000 } = {}
       : npmSource(engine.package, engine.channel)
     const sources = new Map([[selected.label, selected]])
     if (engine.package) {
+      if (id === 'claude') {
+        const stable = npmSource(engine.package, 'stable')
+        sources.set(stable.label, stable)
+      }
+
       const packages = id === 'opencode' ? ['@opencode/cli', 'opencode-ai'] : [engine.package]
       for (const pkg of packages) {
         const source = npmSource(pkg, 'latest')
