@@ -967,11 +967,21 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
 
 #[tokio::test]
 async fn fresh_input_waits_for_reuse_after_interrupted_native_cleanup() {
-    check_interrupted_cleanup_retry(false).await;
-    check_interrupted_cleanup_retry(true).await;
+    for status in [
+        RunStatus::Failed,
+        RunStatus::Cancelled,
+        RunStatus::Interrupted,
+    ] {
+        check_interrupted_cleanup_retry(status, false).await;
+    }
 }
 
-async fn check_interrupted_cleanup_retry(resume: bool) {
+#[tokio::test]
+async fn explicit_resume_waits_for_reuse_after_interrupted_native_cleanup() {
+    check_interrupted_cleanup_retry(RunStatus::Failed, true).await;
+}
+
+async fn check_interrupted_cleanup_retry(status: RunStatus, resume: bool) {
     use axum::{Json, Router, routing::get};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -1030,7 +1040,8 @@ async fn check_interrupted_cleanup_retry(resume: bool) {
                     db,
                     &id,
                     &json!({
-                        "status": RunStatus::Failed,
+                        "status": status,
+                        "cancelRequestedAt": (status == RunStatus::Cancelled).then_some(41),
                         "sessionId": "saved-session",
                         "workspace": workspace,
                         "resumeAvailable": true,
@@ -1089,7 +1100,7 @@ async fn check_interrupted_cleanup_retry(resume: bool) {
         assert_eq!(waiting["recoveryPending"], true);
         assert!(recover(&service, &waiting).await.is_err());
     } else {
-        assert_eq!(RunStatus::of(&waiting), Some(RunStatus::Failed));
+        assert_eq!(RunStatus::of(&waiting), Some(status));
         let messages = service
             .store
             .read({
