@@ -1055,27 +1055,22 @@ async fn check_interrupted_cleanup_retry(resume: bool) {
         .unwrap();
     if resume {
         service.worker.resume(&service, &run).await.unwrap();
+        let queued = service.store.run(&run).await.unwrap();
+        assert_eq!(RunStatus::of(&queued), Some(RunStatus::Queued));
+        assert!(!recover(&service, &queued).await.unwrap());
     } else {
-        service
-            .chat_send(
-                &chat,
-                json!({ "id": crate::config::id(), "text": "Next turn" }),
-            )
-            .await
-            .unwrap();
+        for text in ["Withdraw", "Next turn"] {
+            service
+                .chat_send(&chat, json!({ "id": crate::config::id(), "text": text }))
+                .await
+                .unwrap();
+        }
         for _ in 0..2 {
             service.chat_tick(&HashSet::new()).await.unwrap();
         }
     }
-    let queued = service.store.run(&run).await.unwrap();
-    assert_eq!(RunStatus::of(&queued), Some(RunStatus::Queued));
-    assert!(!recover(&service, &queued).await.unwrap());
 
     let waiting = service.store.run(&run).await.unwrap();
-    assert_eq!(RunStatus::of(&waiting), Some(RunStatus::Queued));
-    assert_eq!(waiting["recoveryPending"], true);
-    assert_eq!(waiting["sessionId"], "saved-session");
-    assert_eq!(waiting["workspace"], workspace.to_string_lossy().as_ref());
     let saved = RunCheckpoint::load(&service.store, &run)
         .await
         .unwrap()
@@ -1089,18 +1084,54 @@ async fn check_interrupted_cleanup_retry(resume: bool) {
     crate::recovery::observe_pending_native_cleanup(&service, &run, saved.clone())
         .await
         .unwrap();
-    assert!(recover(&service, &waiting).await.is_err());
+    if resume {
+        assert_eq!(RunStatus::of(&waiting), Some(RunStatus::Queued));
+        assert_eq!(waiting["recoveryPending"], true);
+        assert!(recover(&service, &waiting).await.is_err());
+    } else {
+        assert_eq!(RunStatus::of(&waiting), Some(RunStatus::Failed));
+        let messages = service
+            .store
+            .read({
+                let chat = chat.clone();
+                move |db| db.messages(&chat)
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages[0]["status"], "queued");
+        assert_eq!(messages[1]["status"], "queued");
+        service
+            .chat_edit(&chat, text(&messages[0], "id"), None)
+            .await
+            .unwrap();
+        service
+            .chat_edit(
+                &chat,
+                text(&messages[1], "id"),
+                Some(json!({ "text": "Updated" })),
+            )
+            .await
+            .unwrap();
+    }
 
     reusable.store(true, Ordering::Release);
     crate::recovery::observe_pending_native_cleanup(&service, &run, saved)
         .await
         .unwrap();
-    assert!(recover(&service, &waiting).await.unwrap());
+    if !resume {
+        service.chat_tick(&HashSet::new()).await.unwrap();
+    }
+    let queued = service.store.run(&run).await.unwrap();
+    assert_eq!(RunStatus::of(&queued), Some(RunStatus::Queued));
+    if !resume {
+        assert_eq!(queued["chatExecution"]["text"], "Updated");
+    }
+    assert!(recover(&service, &queued).await.unwrap());
     let ready = service.store.run(&run).await.unwrap();
     assert_eq!(ready["recoveryPending"], false);
     assert_eq!(ready["sessionId"], "saved-session");
     assert_eq!(ready["workspace"], workspace.to_string_lossy().as_ref());
-    assert_eq!(stops.load(Ordering::Relaxed), 1);
+    assert_eq!(stops.load(Ordering::Relaxed), usize::from(resume));
     server.abort();
 }
 

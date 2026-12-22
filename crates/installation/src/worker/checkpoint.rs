@@ -1885,6 +1885,28 @@ impl RunCheckpoint {
         self.pending_native_cleanup = prior_cleanup;
     }
 
+    /// Before dispatch freezes a follow-up, resume observation of an interrupted
+    /// close that failed without going through deferred successful-turn settlement.
+    pub(crate) fn hold_for_failed_native_cleanup_in(db: &Db<'_>, run_id: &str) -> Result<bool> {
+        let Some(mut saved) = Self::load_in(db, run_id)? else {
+            return Ok(false);
+        };
+        if !saved.native_cleanup_failure() || saved.pending_native_cleanup().is_some() {
+            return Ok(false);
+        }
+        let Some(attempt) = saved.runner_id() else {
+            return Ok(false);
+        };
+
+        saved.pending_native_cleanup = Some(crate::recovery::PendingNativeCleanup::new(
+            attempt,
+            crate::recovery::DeferredCleanupState::AwaitingRetirement,
+            saved.last_error(),
+        ));
+        saved.store_in(db, run_id)?;
+        Ok(true)
+    }
+
     pub(crate) fn awaiting_native_retirement_in(db: &Db<'_>, run_id: &str) -> Result<bool> {
         Ok(db.0.prepare_cached(
             "SELECT 1 FROM conversation_checkpoints WHERE chat_id=?

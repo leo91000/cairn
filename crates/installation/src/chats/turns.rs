@@ -938,6 +938,9 @@ pub(super) fn launch_turn(
         // this conversation again. Its poll may be behind the scheduler.
         if crate::environment_expiration::pending(db, run_id)?
             || RunCheckpoint::awaiting_native_retirement_in(db, run_id)?
+            || (!waking
+                && run["status"] == RunStatus::Failed
+                && RunCheckpoint::hold_for_failed_native_cleanup_in(db, run_id)?)
             || (run["status"] == RunStatus::Succeeded
                 && RunCheckpoint::held_deadline_elapsed_in(db, run_id, now())?)
         {

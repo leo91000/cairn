@@ -646,6 +646,15 @@ pub(crate) struct PendingNativeCleanup {
 }
 
 impl PendingNativeCleanup {
+    pub(crate) fn new(attempt: &str, state: DeferredCleanupState, message: &str) -> Self {
+        Self {
+            attempt: attempt.to_owned(),
+            state,
+            until: now() + NATIVE_CLEANUP_FOLLOW_UP_MS,
+            message: message.to_owned(),
+        }
+    }
+
     pub(crate) fn needs_observation(&self) -> bool {
         self.state == DeferredCleanupState::Observing && now() < self.until
     }
@@ -797,12 +806,7 @@ async fn fence_runner(
             {
                 if let Some(state) = defer_cleanup {
                     return Ok(FencedCleanup::Deferred(
-                        PendingNativeCleanup {
-                            attempt: attempt.to_owned(),
-                            state,
-                            until: now() + NATIVE_CLEANUP_FOLLOW_UP_MS,
-                            message: message.clone(),
-                        },
+                        PendingNativeCleanup::new(attempt, state, message),
                         cleanup.as_ref().and_then(|result| result.terminal_reason),
                     ));
                 }
