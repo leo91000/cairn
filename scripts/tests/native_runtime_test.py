@@ -295,6 +295,19 @@ SPEC.loader.exec_module(host)
 SECRET = 'synthetic-generated-secret-never-persist'
 
 
+class FixtureControllerConnection(host.UnixControllerConnection):
+    """Send a small fixture API request before a header-only rejection can close the socket."""
+
+    def request(self, method, url, body, headers):
+        # Let http.client frame the request, then send its headers and JSON together.
+        self.request_bytes = bytearray()
+        super().request(method, url, body=body, headers=headers)
+        super().send(self.request_bytes)
+
+    def send(self, data):
+        self.request_bytes.extend(data)
+
+
 class FixtureDiskReservations:
     """Remember the manager's accepted allowances across turns and restarts."""
 
@@ -567,9 +580,8 @@ def main():
         metrics['filesystem'] = command('stat', '-f', '-c', '%T', str(root)).stdout.strip()
 
         def api(path, body=None, method='POST', raw=False, timeout=120):
-            connection = host.UnixControllerConnection(state / 'controller.sock', timeout=timeout)
+            connection = FixtureControllerConnection(state / 'controller.sock', timeout=timeout)
             try:
-                # A bodyless handler can reply and close before a second write of synthetic JSON.
                 request_body = None if body is None or method == 'GET' else json.dumps(body).encode()
                 connection.request(method, path, body=request_body,
                     headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})

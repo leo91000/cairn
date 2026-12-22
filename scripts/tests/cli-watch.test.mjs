@@ -74,16 +74,16 @@ function fixture(changes = {}) {
 }
 
 describe('engine watch', () => {
-  it('distinguishes production, build policy, intentional stable lag and both package lines', async () => {
+  it('distinguishes production, build policy, the stable comparison and both package lines', async () => {
     const { fetch, calls } = fixture()
     const { markdown, incomplete } = await watch({ fetch })
     expect(incomplete).toBe(false)
     expect(markdown).toContain('Served **0.179.0**. Build policy [@openai/codex@latest]')
     expect(markdown).toContain('**0.180.0** (vs served — newer)')
-    expect(markdown).toContain('Build policy [@anthropic-ai/claude-code@stable]')
-    expect(markdown).toContain('Stable is intentional')
-    expect(markdown).toContain('**2.1.352** (vs build — newer)')
-    expect(markdown).toContain('Fixed headless resume')
+    expect(markdown).toContain('Build policy [@anthropic-ai/claude-code@latest]')
+    expect(markdown).toContain('[@anthropic-ai/claude-code@stable]')
+    expect(markdown).toContain('**2.1.345** (vs build — older)')
+    expect(markdown).toContain('**2.1.352** (vs served — newer)')
     expect(markdown).toContain('Added MCP permission filters')
     expect(markdown).toContain('**Coverage gap** — published notes 1.5.30 are older')
     expect(markdown).not.toMatch(/app models|older models|IDE models|GUI support/)
@@ -100,6 +100,21 @@ describe('engine watch', () => {
       expect(options.signal).toBeInstanceOf(AbortSignal)
       if (!url.startsWith(registry))
         expect(options.headers?.Authorization).toBeUndefined()
+    }
+  })
+
+  it('keeps latest visible during a temporary Claude rollback', async () => {
+    const original = engines.claude
+    try {
+      engines.claude = { ...original, channel: 'stable' }
+      const { markdown } = await watch(fixture())
+      expect(markdown).toContain('Build policy [@anthropic-ai/claude-code@stable]')
+      expect(markdown).toContain('**2.1.352** (vs build — newer)')
+      expect(markdown).toContain('Fixed headless resume')
+      expect(markdown).toContain('Added MCP permission filters')
+    }
+    finally {
+      engines.claude = original
     }
   })
 
@@ -121,7 +136,7 @@ describe('engine watch', () => {
   it('reports a withdrawal and distinguishes a channel below the minimum', async () => {
     const { markdown } = await watch(fixture({
       [codex]: { name: '@openai/codex', version: '0.99.0' },
-      [stable]: { name: '@anthropic-ai/claude-code', version: '2.1.1' },
+      [latest]: { name: '@anthropic-ai/claude-code', version: '2.1.1' },
     }))
     expect(markdown).toContain('**0.99.0** (vs served — older)')
     expect(markdown).toContain('**P1** [**Codex**](#codex) — Qualify 0.179.0 → 0.99.0')
@@ -179,9 +194,9 @@ describe('engine watch', () => {
   })
 })
 
-it('only reads on schedule or dispatch, preserving a partial summary and failed status for upload', () => {
+it('runs only on manual dispatch with read access and preserves partial reports on failure', () => {
   const workflow = parse(readFileSync('.github/workflows/cli-watch.yaml', 'utf8'))
-  expect(workflow.on).toEqual({ schedule: [{ cron: '37 6 * * *' }], workflow_dispatch: null })
+  expect(workflow.on).toEqual({ workflow_dispatch: null })
   expect(workflow.permissions).toEqual({ contents: 'read' })
   const { steps } = workflow.jobs.watch
   expect(steps[0].with['persist-credentials']).toBe(false)

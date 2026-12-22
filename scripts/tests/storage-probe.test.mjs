@@ -73,14 +73,14 @@ function probe({
   inbox,
   bin,
   syncRelease,
-}) {
+}, setup = '') {
   const command = storageProbeCommand({
     workspace,
     inbox,
     first: false,
     benchmark: true,
   })
-  const child = spawn(process.execPath, ['-e', command], {
+  const child = spawn(process.execPath, ['-e', command + setup], {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, PATH: bin },
   })
@@ -204,4 +204,19 @@ it('fails completion when the synchronization subprocess fails', async () => {
   expect(guest.errors()).toContain('Command failed: sync')
   expect(guest.output()).not.toContain('storage.finished')
   expect(await readFile(files.syncCalls, 'utf8')).toBe('[]\n')
+})
+
+it('waits for the guest to restore read permission after extracting a private inbox', async () => {
+  const files = await fixture()
+  await writeFile(files.inbox, '[{"text":"measure"}]')
+  const guest = probe(files, `
+    const original = fs.readFileSync;
+    let denied = 0;
+    fs.readFileSync = (file, ...args) => {
+      if (file === ${JSON.stringify(files.inbox)} && denied++ < 2)
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      return original(file, ...args);
+    };`)
+  await guest.waitFor('storage.metrics ')
+  expect(guest.child.exitCode).toBeNull()
 })

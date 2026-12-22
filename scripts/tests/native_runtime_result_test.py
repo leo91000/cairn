@@ -6,6 +6,7 @@ from contextlib import redirect_stderr
 import importlib.util
 import io
 import json
+import socket
 import subprocess
 from pathlib import Path
 import sys
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import types
 import unittest
+import urllib.error
 from unittest.mock import Mock, call, patch
 
 # No privileged fixture is started for these observation and parsing checks.
@@ -504,13 +506,45 @@ class RetainedHealthTest(unittest.TestCase):
 
 
 class ControllerRequestTest(unittest.TestCase):
-    def test_only_explicit_payloads_write_after_the_headers(self):
+    def setUp(self):
         # Exercise the fixture's nested API and HTTP framing without starting systemd.
         api = next(node for node in ast.walk(ast.parse(path.read_text()))
                    if isinstance(node, ast.FunctionDef) and node.name == 'api')
-        scope = dict(state=Path('/fixture'), token='fixture', host=runtime.host, json=json)
+        scope = dict(vars(runtime), state=Path('/fixture'), token='fixture')
         exec(compile(ast.Module(body=[api], type_ignores=[]), str(path), 'exec'), scope)
 
+        self.api = scope['api']
+
+    def test_eviction_receipt_reaches_a_peer_that_rejects_after_headers(self):
+        client, peer = socket.socketpair()
+        send = runtime.host.UnixControllerConnection.send
+        received = []
+
+        def send_and_reject(connection, data):
+            # Have the peer finish before http.client can make a second write.
+            connection.sock = client
+            send(connection, data)
+            with peer:
+                received.append(peer.recv(len(data), socket.MSG_WAITALL))
+                peer.sendall(b'HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+
+        with client, peer, patch.object(runtime.host.UnixControllerConnection, 'send', send_and_reject):
+            client.settimeout(3)
+            peer.settimeout(3)
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.api('/disks/run/evict', {'attempt': 'first'})
+
+        self.assertEqual(caught.exception.code, 409)
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0].split(b'\r\n\r\n', 1)[1], b'{"attempt": "first"}')
+
+    def test_transport_failure_propagates_without_replaying_eviction(self):
+        with patch.object(runtime.host.UnixControllerConnection, 'send', side_effect=BrokenPipeError) as send:
+            with self.assertRaises(BrokenPipeError):
+                self.api('/disks/run/evict', {'attempt': 'first'})
+        send.assert_called_once()
+
+    def test_only_explicit_payloads_include_json_in_the_single_write(self):
         for method, route, args, expected in (
             ('POST', '/disks/run/storage-status', (), None),
             ('POST', '/runs/attempt', (), None),
@@ -525,12 +559,14 @@ class ControllerRequestTest(unittest.TestCase):
                 with patch.object(connection, 'send') as send, patch.object(connection, 'getresponse') as response:
                     response.return_value.status = 200
                     response.return_value.read.return_value = b'{}'
-                    scope['api'](route, *args, method=method)
+                    self.api(route, *args, method=method)
 
-                headers, *body = [write.args[0] for write in send.call_args_list]
+                send.assert_called_once()
+                headers, body = send.call_args.args[0].split(b'\r\n\r\n', 1)
                 self.assertTrue(headers.startswith(f'{method} {route} HTTP/1.1\r\n'.encode()))
-                self.assertTrue(headers.endswith(b'\r\n\r\n'))
-                self.assertEqual(body, [] if expected is None else [expected])
+                self.assertEqual(body, expected or b'')
+                if expected is not None:
+                    self.assertIn(f'Content-Length: {len(expected)}'.encode(), headers.split(b'\r\n'))
 
 
 class CompletedLocalDiskTest(unittest.TestCase):
