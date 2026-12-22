@@ -1,8 +1,11 @@
 use super::*;
-use crate::{common::McpFixture, config::MAIN_AGENT_ID, runs::RunChanges, validation::text};
+use crate::{
+    common::McpFixture, config::MAIN_AGENT_ID, mcps::record::McpServer, runs::RunChanges,
+    validation::text,
+};
 use axum::{
     Json, Router,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -21,6 +24,9 @@ struct Upstream {
     without_prompts: AtomicBool,
     paginated: AtomicBool,
     denied: AtomicBool,
+    /// The bearer an OAuth server accepts; empty for a server without sign-in.
+    accepted: std::sync::Mutex<String>,
+    renewals: AtomicUsize,
     hold_call: AtomicBool,
     hold_prompts: AtomicBool,
     entered: Notify,
@@ -28,7 +34,14 @@ struct Upstream {
 }
 
 impl Upstream {
-    async fn answer(&self, request: Value) -> Response {
+    async fn answer(&self, headers: HeaderMap, request: Value) -> Response {
+        let accepted = self.accepted.lock().unwrap().clone();
+        let bearer = headers
+            .get("authorization")
+            .map(|value| value.to_str().unwrap());
+        if !accepted.is_empty() && bearer != Some(&format!("Bearer {accepted}")) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         let result = match text(&request, "method") {
             "server/discover" => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
             "initialize" => {
@@ -75,6 +88,13 @@ impl Upstream {
         Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })).into_response()
     }
 
+    fn renew(&self) -> Response {
+        let token = format!("token-{}", self.renewals.fetch_add(1, Ordering::SeqCst) + 1);
+        self.accepted.lock().unwrap().clone_from(&token);
+        Json(json!({ "access_token": token, "token_type": "Bearer", "expires_in": 3600 }))
+            .into_response()
+    }
+
     async fn hold(&self) {
         self.entered.notify_one();
         self.release.notified().await;
@@ -93,6 +113,7 @@ impl Upstream {
 
 struct Fixture {
     _root: tempfile::TempDir,
+    origin: String,
     s: Arc<Service>,
     upstream: Arc<Upstream>,
     id: String,
@@ -102,15 +123,49 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with(json!({})).await
+    }
+
+    /// Signed in with a token the server no longer accepts, and can renew it.
+    async fn signed_in(expires_at: i64) -> Self {
+        let fixture = Self::with(json!({ "auth": "oauth", "clientId": "fixture-client" })).await;
+        *fixture.upstream.accepted.lock().unwrap() = "unknown".into();
+        let origin = fixture.origin.clone();
+        fixture
+            .change_credentials(move |secrets| {
+                secrets.tokens = Some(json!({
+                    "access_token": "outdated",
+                    "refresh_token": "refresh",
+                    "token_type": "Bearer",
+                }));
+                secrets.token_expires_at = Some(expires_at);
+                secrets.discovery = Some(crate::mcps::record::OAuthDiscovery {
+                    authorization_server_url: origin.clone(),
+                    resource_metadata_url: String::new(),
+                    resource_metadata: json!({ "resource": format!("{origin}/mcp") }),
+                    authorization_server_metadata: json!({
+                        "issuer": origin,
+                        "token_endpoint": format!("{origin}/token"),
+                    }),
+                });
+            })
+            .await;
+        fixture
+    }
+
+    async fn with(settings: Value) -> Self {
         let upstream = Arc::new(Upstream::default());
         let server = upstream.clone();
-        let router = Router::new().route(
-            "/mcp",
-            post(move |Json(request): Json<Value>| {
-                let server = server.clone();
-                async move { server.answer(request).await }
-            }),
-        );
+        let issuer = upstream.clone();
+        let router = Router::new()
+            .route(
+                "/mcp",
+                post(move |headers: HeaderMap, Json(request): Json<Value>| {
+                    let server = server.clone();
+                    async move { server.answer(headers, request).await }
+                }),
+            )
+            .route("/token", post(move || async move { issuer.renew() }));
         let (listener, address) = crate::common::bind().await;
         crate::common::serve(listener, router);
 
@@ -119,17 +174,17 @@ impl Fixture {
         let s = Service::new(crate::common::config(root.path()))
             .await
             .unwrap();
-        let connection = s
-            .mcp_fixture(
-                json!({
-                    "name": "Listing fixture",
-                    "url": format!("http://{address}/mcp"),
-                    "allowPrivateNetwork": true,
-                }),
-                None,
-            )
-            .await
-            .unwrap();
+        let origin = format!("http://{address}");
+        let mut input = json!({
+            "name": "Listing fixture",
+            "url": format!("{origin}/mcp"),
+            "allowPrivateNetwork": true,
+        });
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(settings.as_object().unwrap().clone());
+        let connection = s.mcp_fixture(input, None).await.unwrap();
         let chat = s
             .chat_create(json!({ "agentId": MAIN_AGENT_ID }))
             .await
@@ -157,10 +212,29 @@ impl Fixture {
             id: text(&connection, "id").to_owned(),
             bearer: text(&configuration["env"], crate::mcps::RUN_TOKEN_ENV).to_owned(),
             _root: root,
+            origin,
             s,
             upstream,
             run,
         }
+    }
+
+    async fn change_credentials(&self, change: impl FnOnce(&mut crate::mcps::record::McpSecrets)) {
+        self.s
+            .mcps
+            .update_secrets(&self.s, &self.id, change)
+            .await
+            .unwrap();
+    }
+
+    fn stored(&self, change: impl FnOnce(&mut Entry)) {
+        let mut state = self.s.mcps.gateway_catalogs.listings.0.lock().unwrap();
+        change(
+            state
+                .entries
+                .get_mut(&(self.id.clone(), "prompts/list"))
+                .expect("the listing must be stored"),
+        );
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
@@ -328,4 +402,81 @@ async fn a_launch_that_waits_only_for_tools_prepares_nothing_else() {
     fixture.request("tools/list", json!({})).await.unwrap();
     assert_eq!(fixture.upstream.prompts(), 0);
     assert_eq!(fixture.upstream.resources.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_stored_listing_expires_with_its_age_credential_or_revision() {
+    let fixture = Fixture::new().await;
+    assert_eq!(fixture.first_prompt().await, "read-1");
+    fixture.stored(|entry| entry.listed_at -= SERVED_FOR);
+    assert_eq!(fixture.first_prompt().await, "read-2");
+    fixture.stored(|entry| entry.credential_expires_at = Some(crate::config::now() - 1));
+    assert_eq!(fixture.first_prompt().await, "read-3");
+    fixture.stored(|entry| entry.identity.revision += 1);
+    assert_eq!(fixture.first_prompt().await, "read-4");
+    fixture
+        .change_credentials(|secrets| secrets.token = Some("replaced".into()))
+        .await;
+    assert_eq!(fixture.first_prompt().await, "read-5");
+    assert_eq!(fixture.first_prompt().await, "read-5");
+}
+
+#[tokio::test]
+async fn a_listing_renews_an_outdated_sign_in_once_and_is_stored() {
+    let now = crate::config::now();
+    // One token is known to have expired; the other is refused by the server.
+    for expires_at in [now - 1, now + 3_600_000] {
+        let fixture = Fixture::signed_in(expires_at).await;
+        assert_eq!(fixture.first_prompt().await, "read-1");
+        assert_eq!(fixture.first_prompt().await, "read-1");
+        assert_eq!(fixture.upstream.renewals.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_late_failure_does_not_replace_what_a_newer_check_recorded() {
+    let fixture = Fixture::new().await;
+    let read = async || {
+        let server = fixture.s.mcps.server(&fixture.s, &fixture.id).await;
+        let credentials = fixture
+            .s
+            .mcps
+            .server_credentials(&fixture.s, &fixture.id)
+            .await;
+        (server.unwrap(), credentials.unwrap().1)
+    };
+    let fail = async |(server, credentials): (McpServer, Option<blake3::Hash>)| {
+        fixture
+            .s
+            .mcps
+            .record_unlocked_failure(
+                &fixture.s,
+                server,
+                credentials,
+                &Error::unauthorized("Sign in to connect this server."),
+                Authorization::new(&fixture.s, |_| Ok(())),
+            )
+            .await
+            .unwrap();
+    };
+
+    let outdated = read().await;
+    fixture.s.mcps.test(&fixture.s, &fixture.id).await.unwrap();
+    let tested = read().await;
+    fail(outdated).await;
+    assert_eq!(read().await.0, tested.0);
+
+    fixture
+        .change_credentials(|secrets| secrets.token = Some("replaced".into()))
+        .await;
+    fail(tested.clone()).await;
+    assert_eq!(read().await.0, tested.0);
+
+    fail(read().await).await;
+    let failed = read().await.0;
+    assert_eq!(
+        failed.state,
+        crate::mcps::record::ConnectionState::NeedsAuth
+    );
+    assert_eq!(failed.tools, tested.0.tools);
 }

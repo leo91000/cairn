@@ -46,7 +46,7 @@ coding-engine turn or a successful execution.
 | `runner_entry` | Guest toolchain preparation before the chat adapter starts; `started_at_ms` is wall-clock time |
 | `engine_startup` | From the adapter's start to the first `thread.started`, by phase, for every engine; see [Engine startup](#engine-startup) |
 | `account_broker` | Time to acquire managed tokens, before native account login |
-| `mcp_startup` | Manager HTTP handling of authenticated initialize and listing requests, including authorization and dispatch; fixed endpoint category, optional gateway connection UUID |
+| `mcp_startup` | Manager HTTP handling of authenticated initialize, discovery and listing requests, including authorization and dispatch; fixed endpoint category, optional gateway connection UUID |
 | `codex_rpc` / `mcp_rpc` | Request start and completion, method, local request ID, elapsed time, outbound queue time, deadline and success; no parameters or result |
 | `codex_transport` | Native HTTP/WebSocket request interval and status, plus selected thread startup phases; fixed endpoint category and sanitized thread UUID only |
 | `account_admission` | Manager-side account initialization, eligible-account lookup, required quota refresh, serialized selection and preparation; distinct from guest broker token acquisition |

@@ -80,8 +80,15 @@ impl Listings {
             .entries
             .retain(|_, entry| entry.listed_at.elapsed() < SERVED_FOR);
         let key = (publication.id, method);
-        if state.entries.len() >= MAX_ENTRIES && !state.entries.contains_key(&key) {
-            return;
+        if state.entries.len() >= MAX_ENTRIES
+            && !state.entries.contains_key(&key)
+            && let Some(oldest) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.listed_at)
+                .map(|(key, _)| key.clone())
+        {
+            state.entries.remove(&oldest);
         }
         state.entries.insert(
             key,
@@ -191,55 +198,69 @@ async fn cached(
 
 async fn fetch(s: &Arc<Service>, access: &Access, method: &'static str) -> Result<Arc<Value>> {
     let server = &access.server;
-    let changes = s.mcps.gateway_catalogs.listings.changes(&server.id);
-    let mut connected = false;
-    let result = async {
-        // Only renewing OAuth credentials needs the connection's lock.
-        let mut renewal = None;
-        let current = Client::connect_current(s, server, access.authorize.clone()).await?;
-        let mut client = match current {
-            Some(client) => client,
-            None => {
-                renewal = Some(s.mcps.lock(&server.id).await);
-                Client::connect_server_live(s, server, access.authority.clone()).await?
-            }
-        };
-        connected = true;
-        let publication = client.catalogue_publication(s, server);
-        let capability = if method == "prompts/list" {
-            "prompts"
-        } else {
-            "resources"
-        };
-        let listing = if client.capabilities.get(capability).is_some() {
-            client.request(method, json!({})).await
-        } else {
-            Ok(crate::mcp_server::empty_listing(method).unwrap_or_default())
-        };
-        client.close().await;
-        drop(renewal);
-        listing.map(|listing| (Arc::new(listing), publication))
-    }
-    .await;
+    let (_, credentials) = s.mcps.server_credentials(s, &server.id).await?;
+    let connected = Client::connect_current(s, server, access.authorize.clone()).await;
+    // Only renewing OAuth credentials needs the connection's lock.
+    let (renewal, connected) = match connected {
+        Ok(Some(client)) => (None, Ok(client)),
+        Ok(None) => {
+            let guard = s.mcps.lock(&server.id).await;
+            let client = Client::connect_server_live(s, server, access.authority.clone()).await;
+            (Some(guard), client)
+        }
+        Err(error) => (None, Err(error)),
+    };
+    let reached = connected.is_ok();
+    let result = match connected {
+        Ok(client) => request(s, access, method, client).await,
+        Err(error) => Err(error),
+    };
     access.authorize.recheck().await?;
 
-    let (listing, publication) = match result {
-        Ok(result) => result,
-        Err(error) => {
-            if crate::mcp_server::connection_failed(connected, &error) {
-                s.mcps
-                    .record_discovery_live(
-                        s,
-                        server.clone(),
-                        Err(error.clone()),
-                        access.authorize.clone(),
-                    )
-                    .await?;
-            }
-            return Err(error);
-        }
+    let error = match result {
+        Ok(listing) => return Ok(listing),
+        Err(error) => error,
     };
-    let complete = listing["nextCursor"].is_null()
+    if crate::mcp_server::connection_failed(reached, &error) {
+        let authorize = access.authorize.clone();
+        if renewal.is_some() {
+            s.mcps
+                .record_discovery_live(s, server.clone(), Err(error.clone()), authorize)
+                .await?;
+        } else {
+            s.mcps
+                .record_unlocked_failure(s, server.clone(), credentials, &error, authorize)
+                .await?;
+        }
+    }
+    Err(error)
+}
+
+async fn request(
+    s: &Arc<Service>,
+    access: &Access,
+    method: &'static str,
+    mut client: Client,
+) -> Result<Arc<Value>> {
+    let server = &access.server;
+    // Connecting can renew credentials, which itself invalidates listings.
+    let changes = s.mcps.gateway_catalogs.listings.changes(&server.id);
+    let publication = client.catalogue_publication(s, server);
+    let capability = if method == "prompts/list" {
+        "prompts"
+    } else {
+        "resources"
+    };
+    let listing = if client.capabilities.get(capability).is_some() {
+        client.request(method, json!({})).await
+    } else {
+        Ok(crate::mcp_server::empty_listing(method).unwrap_or_default())
+    };
+    client.close().await;
+
+    let listing = Arc::new(listing?);
+    let complete = listing.is_object()
+        && listing["nextCursor"].is_null()
         && encoded_size(listing.as_ref()).is_ok_and(|bytes| bytes <= MAX_LISTING_BYTES);
     if let Some(publication) = publication.filter(|_| complete) {
         publish(s, &access.authorize, method, publication, changes, &listing).await?;
@@ -272,7 +293,7 @@ async fn publish(
 }
 
 /// Reads what the engine will list while its environment is still being
-/// prepared. Failures are left to the engine's own requests, which report them.
+/// prepared. The engine's own requests report failures to it.
 pub(crate) fn prepare(s: &Arc<Service>, bearer: &str, prompts_and_resources: bool) {
     let (s, bearer) = (s.clone(), bearer.to_owned());
     tokio::spawn(async move {
