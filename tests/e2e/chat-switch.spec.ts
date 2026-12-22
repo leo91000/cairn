@@ -546,6 +546,12 @@ for (const movement of ['already at the end', 'scrolling back down', 'scrolling 
       const paragraphs = movement === 'already at the end' ? 'A paragraph of streaming output.\n\n'.repeat(26) : ''
       stream(paragraphs ? `${table}\n{"passed":true}\n\n${paragraphs}` : table)
       await expect(scroller.getByRole('table')).toBeAttached()
+      // The old scroll range survives until ResizeObserver measures the shorter
+      // table. Wait for the actual content to meet the viewport before scrolling.
+      await expect.poll(() => scroller.evaluate((el) => {
+        const content = el.querySelector<HTMLElement>('.activity-conversation')!
+        return Math.abs(content.offsetHeight - el.clientHeight - el.scrollTop)
+      })).toBeLessThan(2)
       await expect.poll(gap).toBeLessThan(2)
 
       if (movement === 'already at the end') {
@@ -859,6 +865,7 @@ for (const motion of [
   'paused as the queue clears',
   'up as the queue clears',
   'to the end by wheel',
+  'to the end by wheel in a delayed frame',
   'to the end as the preview shrinks',
   'paused during late metadata',
   'to the end',
@@ -900,7 +907,8 @@ for (const motion of [
       return
     }
 
-    if (motion === 'to the end by wheel' || motion === 'to the end as the preview shrinks') {
+    const delayedWheel = motion === 'to the end by wheel in a delayed frame'
+    if (delayedWheel || motion === 'to the end by wheel' || motion === 'to the end as the preview shrinks') {
       await scroller.hover()
       await scroller.evaluate((el, shrink) => {
         const video = el.querySelector('video')!
@@ -917,8 +925,21 @@ for (const motion of [
           video.dispatchEvent(new Event('loadedmetadata'))
         }, { capture: true })
       }, motion === 'to the end as the preview shrinks')
-      await page.mouse.wheel(0, 350)
+      if (delayedWheel) {
+        // A busy renderer can deliver the whole wheel movement in one frame,
+        // after timers have already run but before the next animation frame.
+        await page.clock.pauseAt(Date.now())
+        await scroller.dispatchEvent('wheel', { deltaY: 350 })
+        await page.clock.fastForward(250)
+        await scroller.evaluate(el => el.scrollTop = el.scrollHeight)
+      }
+      else {
+        await page.mouse.wheel(0, 350)
+      }
+
       await expect.poll(() => scroller.evaluate(el => el.style.maxHeight)).not.toBe('')
+      if (delayedWheel)
+        await page.clock.resume()
       await expect.poll(gap).toBeLessThan(2)
       await expect(latest).toHaveCount(0)
       return
