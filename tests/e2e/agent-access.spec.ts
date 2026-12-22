@@ -715,7 +715,7 @@ test('installation management is a reviewed power, and the main agent keeps its 
   await workspace.api(`/api/agents/${MAIN_AGENT_ID}`, 'PUT', { ...main, access: { ...main.access, installation: false } })
 })
 
-test('Patchright browser is a reviewed power and manages encrypted profile status and deletion', async ({ page, workspace }) => {
+isolatedWorkspaceTest('Patchright browser is a reviewed power and manages encrypted profile status and deletion', async ({ page, workspace }) => {
   await signIn(page)
   const agent = await workspace.api('/api/agents', 'POST', { name: 'Portal watcher' })
   await useRelayForHttpMocks(page)
