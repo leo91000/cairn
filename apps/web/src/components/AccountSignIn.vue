@@ -5,7 +5,7 @@ import { computed, ref, watch } from 'vue'
 import { providers } from '../../../../packages/contracts/accounts'
 import { listCodingAgentAccountProviders } from '../../../../packages/contracts/generated/listCodingAgentAccountProviders'
 import {
-  antigravityTermsWarning,
+  antigravityTermsNotice,
   brands,
   connectsWithKey,
   credentialsProject,
@@ -47,13 +47,12 @@ const choices = computed(() => offersChoice.value
         name: item.id === 'google-cloud' ? 'Google Cloud credentials' : item.id === 'gemini' ? 'Gemini API key' : item.name,
         description: item.id === 'google-cloud' ? 'Service account or authorized-user JSON, with a project and region.' : 'Recommended. A key from Google AI Studio.',
       })),
-      { id: googleAccount, name: 'Google account', description: 'Sign in on Google’s page. Not allowed by Google’s terms for third-party apps.' },
+      { id: googleAccount, name: 'Google account', description: 'Sign in on Google’s page. For your own use only.' },
     ]
   : [])
 const usesKey = computed(() => connectsWithKey(chosen.value, offersChoice.value ? modelProvider.value : null))
 const usesCredentials = computed(() => offersChoice.value && modelProvider.value === 'google-cloud')
-const confirmsTerms = computed(() => chosen.value === 'antigravity' && modelProvider.value === googleAccount)
-const acceptedTerms = ref(false)
+const signsInWithGoogle = computed(() => chosen.value === 'antigravity' && modelProvider.value === googleAccount)
 const credentials = ref('')
 const project = ref('')
 const location = ref('')
@@ -70,7 +69,7 @@ const title = computed(() => {
   if (!flow.value) {
     if (!props.account)
       return 'Add an account'
-    return confirmsTerms.value ? 'Reconnect Google account' : usesCredentials.value ? 'Replace credentials' : 'Replace API key'
+    return signsInWithGoogle.value ? 'Reconnect Google account' : usesCredentials.value ? 'Replace credentials' : 'Replace API key'
   }
 
   if (flow.value.state === 'failed')
@@ -117,15 +116,10 @@ watch(modelProvider, () => {
   project.value = ''
   location.value = ''
   credentialsError.value = ''
-  acceptedTerms.value = false
 })
 watch(() => props.accounts.signIn.value?.state, (state) => {
   if (state === 'complete')
     emit('close')
-  // Each Google sign-in, including a retry or one after a cancellation, needs its
-  // own confirmation.
-  if (state !== 'pending')
-    acceptedTerms.value = false
 })
 // Separate sources: each poll brings a new sign-in object, which must not reset the feedback.
 watch([() => flow.value?.code, () => flow.value?.state], () => {
@@ -134,9 +128,7 @@ watch([() => flow.value?.code, () => flow.value?.state], () => {
   submitted.value = false
 })
 
-// Each retry consumes its confirmation, even if it fails before any pending state.
 function retry(accountId: string) {
-  acceptedTerms.value = false
   void props.accounts.reconnect(accountId)
 }
 
@@ -150,8 +142,6 @@ async function readCredentials(event: Event) {
 
 async function add() {
   const accountName = name.value.trim() || `${providers[chosen.value].label} account`
-  if (confirmsTerms.value && !acceptedTerms.value)
-    return
   if (usesKey.value) {
     let key = apiKey.value
     if (usesCredentials.value) {
@@ -363,25 +353,14 @@ async function close() {
           </p>
         </template>
         <template v-else>
-          <div v-if="confirmsTerms" class="grid gap-3 rounded-xl border border-warning/40 bg-warning/8 px-3.5 py-3" role="alert">
-            <p class="text-sm text-ink">
-              {{ antigravityTermsWarning }}
-            </p>
-            <label class="flex-row items-start gap-2.5 text-sm text-ink">
-              <input
-                v-model="acceptedTerms"
-                type="checkbox"
-                class="mt-0.5"
-                :disabled="busy"
-              >
-              <span>I understand that Google may suspend this account and want to sign in anyway.</span>
-            </label>
-          </div>
+          <p v-if="signsInWithGoogle" class="text-xs text-muted">
+            {{ antigravityTermsNotice }}
+          </p>
           <p class="text-xs text-muted">
             You sign in on {{ providers[chosen].vendor }}’s page. Your password stays there.
           </p>
         </template>
-        <UiButton type="submit" variant="primary" :disabled="busy || (usesKey && (loadingProviders || !keyProviders.length || !keyReady)) || (confirmsTerms && !acceptedTerms)">
+        <UiButton type="submit" variant="primary" :disabled="busy || (usesKey && (loadingProviders || !keyProviders.length || !keyReady))">
           <template v-if="usesCredentials">
             {{ account ? 'Replace credentials' : 'Save credentials' }}
           </template>
@@ -398,23 +377,8 @@ async function close() {
         <p role="alert" class="text-sm text-danger">
           {{ flow.error || 'Sign-in did not finish.' }}
         </p>
-        <!-- Trying again starts another Google sign-in: the same warning applies. -->
-        <div v-if="flow.provider === 'antigravity'" class="grid gap-3 rounded-xl border border-warning/40 bg-warning/8 px-3.5 py-3" role="alert">
-          <p class="text-sm text-ink">
-            {{ antigravityTermsWarning }}
-          </p>
-          <label class="flex-row items-start gap-2.5 text-sm text-ink">
-            <input
-              v-model="acceptedTerms"
-              type="checkbox"
-              class="mt-0.5"
-              :disabled="busy"
-            >
-            <span>I understand that Google may suspend this account and want to sign in anyway.</span>
-          </label>
-        </div>
         <div class="flex flex-wrap gap-2">
-          <UiButton variant="primary" :disabled="busy || (flow.provider === 'antigravity' && !acceptedTerms)" @click="retry(flow.accountId)">
+          <UiButton variant="primary" :disabled="busy" @click="retry(flow.accountId)">
             Try again
           </UiButton>
           <UiButton :disabled="busy" @click="close">

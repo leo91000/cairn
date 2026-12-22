@@ -1,13 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { providers } from '../../../packages/contracts/accounts'
 import {
-  antigravityTermsWarning,
+  antigravityTermsNotice,
   brands,
   connectsWithKey,
   credentialsProject,
   googleAccount,
   googleCloudKey,
-  needsTermsConfirmation,
   reconnectLabel,
 } from '../src/accounts'
 import { BrandGemini } from '../src/icons'
@@ -37,14 +36,9 @@ describe('antigravity coding agent', () => {
     expect(connectsWithKey('claude', null)).toBe(false)
   })
 
-  it('requires the terms confirmation only before a Google account sign-in', () => {
-    expect(needsTermsConfirmation('antigravity', googleAccount)).toBe(true)
-    expect(needsTermsConfirmation('antigravity', null)).toBe(true)
-    expect(needsTermsConfirmation('antigravity', 'gemini')).toBe(false)
-    expect(needsTermsConfirmation('antigravity', 'google-cloud')).toBe(false)
-    expect(needsTermsConfirmation('claude', googleAccount)).toBe(false)
-    expect(antigravityTermsWarning).toContain('Google may suspend the account')
-    expect(antigravityTermsWarning).toContain('Prefer a Gemini API key or Google Cloud credentials')
+  it('states what Google’s terms still limit for a Google account sign-in', () => {
+    expect(antigravityTermsNotice).toContain('your own Google account')
+    expect(antigravityTermsNotice).toContain('forbid sharing one account’s access')
   })
 
   it('reconnects each account kind its own way', () => {

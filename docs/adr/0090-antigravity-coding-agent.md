@@ -38,8 +38,13 @@ Les mesures suivantes ont été faites sur 1.5.14 avec un faux serveur Gemini lo
 - Un hook `PreToolUse` reçoit le nom et les arguments de chaque outil, y compris
   `call_mcp_tool` (`ServerName`, `ToolName`). Un hook qui échoue, dépasse son délai
   ou répond un JSON invalide refuse l'outil.
-- Les conditions d'utilisation (§6) et la FAQ interdisent d'utiliser une connexion
-  Google grand public depuis une application tierce et recommandent une clé API.
+- Les conditions d'utilisation (§6) et la FAQ, révisées après la première version
+  de cette ADR, autorisent un harnais tiers à piloter le harnais Antigravity non
+  modifié, en mode headless ou par ACP, y compris comme outil ou sous-agent. Elles
+  interdisent toujours d'utiliser directement les jetons OAuth dans un logiciel
+  tiers, de relayer le modèle brut et de mettre en commun ou partager les droits
+  d'un compte entre plusieurs personnes. Une violation suspend l'accès à
+  Antigravity seulement.
 
 ## Décision
 
@@ -208,9 +213,11 @@ L'historique visible et la dernière réponse de Cairn restent inchangés.
   `authorized_user`, projet et région), installés comme fichier privé désigné par
   `GOOGLE_APPLICATION_CREDENTIALS` avec `AGY_ADC_AUTH=true` ;
 - un compte Google connecté par `agy acp --login` : Cairn affiche le lien de Google
-  et transmet le code collé, comme pour Claude Code. Les conditions d'utilisation
-  d'Antigravity interdisent cet usage depuis une application tierce ; le web et
-  Android l'affichent avant la connexion, et le propriétaire en accepte le risque.
+  et transmet le code collé, comme pour Claude Code. Cairn conserve et transmet le
+  jeton, mais seul `agy`, exécuté sans modification, s'en sert auprès de Google :
+  Cairn n'appelle pas lui-même les API de Google avec ce jeton.
+  Le web et Android rappellent, sans étape de confirmation, que le compte doit
+  rester personnel : les conditions interdisent d'en partager l'accès.
 
 Les secrets restent dans le coffre chiffré et ne passent que par le courtier
 existant du run. Les identifiants Google Cloud sont fournis tels quels au run : un
