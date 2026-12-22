@@ -12,9 +12,7 @@ export const engines = {
   claude: {
     name: 'Claude Code',
     package: '@anthropic-ai/claude-code',
-    // Anthropic's documented stable channel: about a week old, skipping releases
-    // with major regressions. Its `latest` channel is not used.
-    channel: 'stable',
+    channel: 'latest',
     // The oldest release the adapter supports (docs/CLAUDE-CODE.md).
     minimum: '2.1.280',
   },

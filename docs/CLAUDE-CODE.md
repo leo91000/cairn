@@ -166,10 +166,26 @@ No T3 Code runtime dependency or source code is included.
 
 ## Installation
 
-The manager and guest images include unmodified Claude Code from Anthropic's
-stable release channel, resolved for each image build (see
-[tool versions](CLI-UPDATES.md)); `/health` reports the exact version.
-For development, install that release and set `CLAUDE_BIN` if it is outside PATH.
+Cairn resolves npm `@anthropic-ai/claude-code@latest` for each build so new
+models can ship without the roughly one-week wait for `stable`. The manager,
+guest and native toolkit use the same exact version, reported by `/health`.
+We accept the risk of earlier regressions. A failure in native qualification
+blocks publication. If a regression slips through, follow the
+[failed release runbook](PRODUCTION-CAIRN.md#failed-releases). Build a fix on
+current Cairn source with `engines.claude.channel` temporarily set to
+`'stable'` or a known good version, then requalify as described in the
+[rollback procedure](CLI-UPDATES.md#temporary-claude-code-rollback).
+
+A saved `claude-opus-5-5` stays pinned. The `opus` and `sonnet` aliases follow
+the account's CLI catalog, which can vary by plan and administrator settings.
+[Claude Code 2.1.354](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21354)
+introduced Opus and Sonnet 5.6 with medium initial effort. Claude's per-model
+5.5 preferences do not carry over to 5.6. A blank Cairn effort leaves that
+choice to the CLI. Cairn reports the default when the account cache identifies
+it for the resolved model. An explicit Cairn effort still passes through
+`--effort`, including for an alias that now resolves to 5.6.
+
+For development, install the resolved version and set `CLAUDE_BIN` if it is outside PATH.
 The CLI owns the interactive login flow and each account’s private state. Cairn never
 exposes access/refresh tokens through its public API. Identity responses are
 restricted to connected state, email and subscription type. There is no API-key
