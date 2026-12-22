@@ -5557,7 +5557,7 @@ async fn acp_subagent_launches_become_subagents_that_settle_with_their_turn() {
         let subagents = completed(&events, "subagent");
         assert_eq!(
             subagents.len(),
-            2 + usize::from(settles),
+            3 + usize::from(settles),
             "{version}: {events:?}"
         );
 
@@ -5571,6 +5571,12 @@ async fn acp_subagent_launches_become_subagents_that_settle_with_their_turn() {
         assert_eq!(tester["name"], "Tester");
         assert_eq!(tester["status"], "failed");
         assert_eq!(tester["result"], "Model unavailable.");
+
+        // Swarm workers can outlive the prompt, so their launch never settles with it.
+        let worker = subagents[2];
+        assert_eq!(worker["name"], "@fixer");
+        assert_eq!(worker["prompt"], "Fix lint.");
+        assert_eq!(worker["status"], "in_progress");
         assert!(completed(&events, "mcp_tool_call").is_empty(), "{events:?}");
         if !settles {
             // An earlier release can end its prompt while children work: the turn's
@@ -5579,11 +5585,11 @@ async fn acp_subagent_launches_become_subagents_that_settle_with_their_turn() {
         }
 
         // The successful native turn settles the child it waited for.
-        assert_eq!(subagents[2]["id"], reviewer["id"]);
-        assert_eq!(subagents[2]["status"], "completed");
+        assert_eq!(subagents[3]["id"], reviewer["id"]);
+        assert_eq!(subagents[3]["status"], "completed");
         let settled = events
             .iter()
-            .position(|e| e["type"] == "item.completed" && e["item"] == *subagents[2])
+            .position(|e| e["type"] == "item.completed" && e["item"] == *subagents[3])
             .unwrap();
         let turn_done = events
             .iter()

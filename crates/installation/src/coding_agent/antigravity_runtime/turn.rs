@@ -207,13 +207,18 @@ pub(super) fn step_item(id: &str, step: &Value, text_so_far: &str, native: bool)
                 // The call returns once the children start; they report to the agent
                 // later. A launch stays in progress until the native turn ends.
                 let (status, result) = match status {
+                    // Only generic tool wording explains a cancelled launch.
+                    "failed" if matches!(text(step, "state"), "CANCELED" | "CANCELLED") => {
+                        ("stopped", "")
+                    }
                     "failed" => {
                         let error = info["error"]["message"]
                             .as_str()
+                            .filter(|error| !error.is_empty())
                             .or(info["output"].as_str())
+                            .or(info["output"]["output"].as_str())
                             .unwrap_or_default();
-                        let stopped = matches!(text(step, "state"), "CANCELED" | "CANCELLED");
-                        (if stopped { "stopped" } else { "failed" }, error)
+                        ("failed", error)
                     }
                     _ => ("in_progress", ""),
                 };
@@ -530,6 +535,16 @@ fn requires_headless(version: [u64; 3], plan: &Value) -> bool {
         .as_array()
         .is_some_and(|deny| !deny.is_empty());
     restricted(settings) || (denies && version < super::ACP_DENY_MINIMUM)
+}
+
+/// Native settings that kept a run on stream-json before ACP applied deny rules. With a
+/// headless receipt, they show an interrupted turn continues on that transport.
+fn native_restrictions(plan: &Value) -> bool {
+    let settings = &plan["antigravitySettings"];
+    restricted(settings)
+        || settings["permissions"]["deny"]
+            .as_array()
+            .is_some_and(|deny| !deny.is_empty())
 }
 
 /// Native settings that keep an agent on per-launch CLI overrides on every release.
@@ -1197,7 +1212,7 @@ impl Turn<'_> {
                 && !self.settled_subagents.contains(text(&item, "id"))
             {
                 if item["type"] == "subagent" {
-                    self.track_subagent(&item);
+                    self.track_subagent(&item, step["tool_name"] == "invoke_subagent");
                 }
                 emit(
                     &self.events,
@@ -1314,7 +1329,7 @@ impl Turn<'_> {
                 self.last_answer = Some(id);
             }
             if item["type"] == "subagent" {
-                self.track_subagent(&item);
+                self.track_subagent(&item, step["tool_name"] == "invoke_subagent");
             }
         } else if !started {
             emit(
@@ -1497,14 +1512,15 @@ impl Turn<'_> {
         Ok(true)
     }
 
-    /// Keeps a launched subagent working until its native turn ends.
-    fn track_subagent(&mut self, item: &Value) {
+    /// Keeps a launched subagent working until its native turn ends. Swarm workers
+    /// can outlive the prompt, so only `invoke_subagent` children settle with it.
+    fn track_subagent(&mut self, item: &Value, settles: bool) {
         let id = text(item, "id");
         self.subagents.retain(|open| text(open, "id") != id);
-        if item["status"] == "in_progress" {
-            self.subagents.push(item.clone());
-        } else {
+        if item["status"] != "in_progress" {
             self.settled_subagents.insert(id.to_owned());
+        } else if settles {
+            self.subagents.push(item.clone());
         }
     }
 
@@ -1756,12 +1772,12 @@ async fn execute(
                 .as_deref()
                 .is_some_and(|session| plan["sessionId"] == session)
     });
-    // A prior headless receipt and native settings that keep every release on
-    // stream-json distinguish a legacy recovery from a possible ACP send without
-    // a receipt. Deny rules alone no longer prove it: newer releases take ACP.
+    // A prior headless receipt and the run's explicit native restrictions
+    // distinguish a legacy recovery from a possible ACP send without a receipt.
+    // A launch that takes ACP is checked separately.
     let ambiguous_receipt = saved.as_ref().is_none_or(|receipt| {
         receipt.submissions.is_empty()
-            && !(receipt.previous_turn_headless && restricted(&plan["antigravitySettings"]))
+            && !(receipt.previous_turn_headless && native_restrictions(&plan))
     });
     if !retry_authorized
         && let Some(receipt) = saved.as_ref().filter(|receipt| {
@@ -1808,7 +1824,7 @@ async fn execute(
     // Native recovery needs the manager's exact stop proof even when
     // restrictions keep this conversation on the same headless transport.
     let restricted_headless = plan["backend"] != "native"
-        && restricted(&plan["antigravitySettings"])
+        && native_restrictions(&plan)
         && headless_receipt
         && saved.as_ref().is_some_and(|receipt| !receipt.acp);
     if unproven_recovery && (prepared_input || (headless_receipt && !restricted_headless)) {
@@ -2957,7 +2973,7 @@ mod tests {
         assert!(step_item("c", &json!({ "step_type": "checkpoint" }), "", false).is_none());
     }
 
-    fn tool(state: &str, name: &str, parameters: Value) -> Value {
+    fn tool(state: &str, name: &str, parameters: &Value) -> Value {
         json!({
             "state": state,
             "step_type": "tool",
@@ -2989,7 +3005,7 @@ mod tests {
             &tool(
                 "DONE",
                 "invoke_subagent",
-                json!({ "Role": " Reviewer ", "Prompt": "Review the diff." }),
+                &json!({ "Role": " Reviewer ", "Prompt": "Review the diff." }),
             ),
             "",
             false,
@@ -3011,7 +3027,7 @@ mod tests {
             &tool(
                 "ACTIVE",
                 "invoke_subagent",
-                json!({ "Subagents": [
+                &json!({ "Subagents": [
                     { "Role": "Researcher", "Prompt": "Read the docs." },
                     { "Role": "", "Prompt": "Check the tests." },
                 ] }),
@@ -3031,7 +3047,7 @@ mod tests {
             &tool(
                 "DONE",
                 "swarm",
-                json!({ "action": "Add", "name": "@fixer", "brief": "Fix lint.", "tasks": ["crate a", " "] }),
+                &json!({ "action": "Add", "name": "@fixer", "brief": "Fix lint.", "tasks": ["crate a", " "] }),
             ),
             "",
             false,
@@ -3044,7 +3060,7 @@ mod tests {
         let mut failed = tool(
             "ERROR",
             "invoke_subagent",
-            json!({ "Role": "Reviewer", "Prompt": "Review." }),
+            &json!({ "Role": "Reviewer", "Prompt": "Review." }),
         );
         failed["tool_info"]["error"] = json!({ "message": "quota exhausted" });
         let failed = step_item("f", &failed, "", false).unwrap();
@@ -3056,7 +3072,7 @@ mod tests {
             &tool(
                 "CANCELLED",
                 "invoke_subagent",
-                json!({ "Role": "Reviewer", "Prompt": "Review." }),
+                &json!({ "Role": "Reviewer", "Prompt": "Review." }),
             ),
             "",
             false,
@@ -3070,7 +3086,7 @@ mod tests {
             ("invoke_subagent", json!({})),
             ("manage_subagents", json!({ "action": "kill_all" })),
         ] {
-            let item = step_item("o", &tool("DONE", name, parameters), "", false).unwrap();
+            let item = step_item("o", &tool("DONE", name, &parameters), "", false).unwrap();
             assert_eq!(item["type"], "mcp_tool_call", "{name}");
         }
     }

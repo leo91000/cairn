@@ -55,9 +55,8 @@ disque, et ces agents restent en `stream-json`. La qualification native vérifie
 sur 1.6.2 qu'une commande et une écriture refusées par ces règles ne s'exécutent
 pas dans un tour ordinaire que le hook de Cairn autorise.
 Lors d'une reprise explicite, le reçu permet de conserver `stream-json` pour
-un tour interrompu même après une mise à jour d'`agy`. Pour décider qu'un reçu
-sans envoi vient d'un tour `stream-json`, seul le sandbox natif compte : des
-règles `deny` ne garantissent plus ce transport.
+un tour interrompu même après une mise à jour d'`agy`, y compris pour un agent
+dont les règles `deny` passent désormais par ACP.
 
 **Sous-agents.** ACP n'identifie pas les sessions enfants : il ne transmet que
 l'appel du parent. Un appel `invoke_subagent` (un `Role` et un `Prompt`, ou le lot
@@ -66,9 +65,11 @@ l'appel du parent. Un appel `invoke_subagent` (un `Role` et un `Prompt`, ou le l
 champ `name`, Cairn lit ces deux outils dans le titre ACP (`Run <outil>`,
 `Running <outil>`, `Run <outil>?`) ; les autres outils sans nom gardent leur titre.
 L'appel se termine quand l'enfant démarre. À partir de 1.6.2, ACP garde le tour
-ouvert tant que les enfants travaillent : sa fin réussie termine le sous-agent.
-Avant, ou en `stream-json`, il reste en cours et la fin du tour l'affiche arrêté. Un échec de l'appel donne un sous-agent en échec avec le
-message d'`agy`, une annulation un sous-agent arrêté. Les étapes internes des
+ouvert tant que les enfants d'`invoke_subagent` travaillent : sa fin réussie les
+termine. Avant, en `stream-json` ou pour les workers d'un `swarm`, qui peuvent
+survivre au tour, le sous-agent reste en cours et la fin du tour l'affiche
+arrêté. Un échec de l'appel donne un sous-agent en échec avec le message
+d'`agy`, une annulation un sous-agent arrêté. Les étapes internes des
 enfants ne sont pas affichées : elles ne vivent que dans l'état natif non
 documenté d'`agy` (`brain/<conversation>/.system_generated/logs/transcript.jsonl`).
 

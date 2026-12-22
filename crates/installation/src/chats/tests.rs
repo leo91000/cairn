@@ -2085,7 +2085,8 @@ async fn antigravity_compaction_respects_frozen_terminal_restrictions() {
                     "nativeConfiguration": {
                         "provider": "antigravity",
                         "revision": id(),
-                        "document": r#"{"permissions":{"deny":["command(*)"]}}"#,
+                        // Deny rules run through ACP from agy 1.6.2; the sandbox never does.
+                        "document": r#"{"enableTerminalSandbox":true}"#,
                     },
                 },
             }))?;

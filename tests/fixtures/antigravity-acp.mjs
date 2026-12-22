@@ -257,6 +257,15 @@ async function main() {
             status: 'failed',
             rawOutput: 'Model unavailable.',
           })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'launch-3',
+            title: 'Run swarm',
+            kind: 'other',
+            status: 'completed',
+            rawInput: { action: 'add', name: 'fixer', brief: 'Fix lint.' },
+            rawOutput: { output: 'Worker added.' },
+          })
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'The reviewer approved the diff.' } })
           respond({ stopReason: 'end_turn' })
         }
