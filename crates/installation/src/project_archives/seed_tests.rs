@@ -355,7 +355,16 @@ async fn a_pin_is_offered_served_and_expanded_after_eviction_without_the_remote(
 async fn placement_measures_a_pin_like_the_tree_it_replaces() {
     let fixture = Fixture::new().await;
     let prepared = fixture.prepare("native").await;
+    let bound = || {
+        crate::nodes::workspace::prepared_seed_bound(
+            prepared.project_root.parent().unwrap(),
+            &prepared.project_root,
+            1,
+        )
+        .unwrap()
+    };
     let pinned = pinned_payload(&prepared.project_root).unwrap();
+    let reserved = bound();
     fixture.materialize(&prepared).await.unwrap();
     assert!(pinned_payload(&prepared.project_root).unwrap().is_empty());
 
@@ -375,6 +384,7 @@ async fn placement_measures_a_pin_like_the_tree_it_replaces() {
         }
     }
     assert_eq!(pinned, vec![expanded]);
+    assert_eq!(reserved, bound());
     fixture.s.shutdown.cancel();
 }
 

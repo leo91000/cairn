@@ -1652,8 +1652,15 @@ impl Execution<'_> {
                 self.s.config.data_dir.to_string_lossy().into_owned(),
             );
         }
+        // An isolated relay works from its plan. The manager may hold the
+        // project only as an archive, without the directory the node will use.
+        let directory = if workspace.isolated() {
+            self.directory.as_path()
+        } else {
+            workspace.cwd()
+        };
         let mut child =
-            Supervised::spawn(&launch.binary, &launch.args, &relay_env, workspace.cwd()).await?;
+            Supervised::spawn(&launch.binary, &launch.args, &relay_env, directory).await?;
         let identity = recovery::process_identity(child.child.id().unwrap()).await?;
         // A retained native turn already has a remote owner. Even during
         // maintenance its relay must collect the final output and receipt.

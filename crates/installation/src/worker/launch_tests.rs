@@ -500,6 +500,31 @@ async fn an_unplaced_archive_seed_is_expanded_unless_a_remote_native_node_takes_
             )
             .await;
         assert_eq!(tree.join("file").exists(), expanded, "{backend} on {node}");
+
+        // The relay itself must start without the project directory. Stopping
+        // is only reported once its process exists.
+        cancel.cancel();
+        let launch = Launch {
+            delivery: None,
+            native: Some(NativeTurn::register(&service, &crate::config::id()).await),
+            binary: "true".into(),
+            args: vec![],
+            prompt: String::new(),
+            wait_input: None,
+        };
+        let error = execution
+            .supervise(
+                &workspace,
+                launch,
+                &mut 0,
+                &mut LaunchPhase::Preparing,
+                RelayOptions::default(),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.message, "Execution stopped before launch.");
+        assert_eq!(tree.exists(), expanded);
     }
     service.shutdown.cancel();
 }

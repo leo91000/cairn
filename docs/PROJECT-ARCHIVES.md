@@ -127,7 +127,10 @@ A manager restart can land on any step of a pin. Before `seed.json` exists,
 preparation has not been checkpointed and starts over. After that the saved
 workspace is valid with only its pin. An interrupted expansion is discarded and
 repeated from the link. A tree published before its pin was removed is complete and
-is used as is. A manager version older than pins cannot restore a conversation
+is used as is. The pin shares its bytes with the cached ZIP, so the complete file seed is
+not an independent copy: if the disk damages them after preparation, a start that has
+not reached its node fails with a checksum error instead of using them or a newer
+commit. New conversations discard the damaged cache entry and clone again. A manager version older than pins cannot restore a conversation
 prepared with one; its node files are unaffected, but do not roll back past this
 change without expanding or expiring those environments.
 

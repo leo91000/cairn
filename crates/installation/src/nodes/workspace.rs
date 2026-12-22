@@ -56,6 +56,7 @@ fn unavailable_required_archives(plan: &Value) -> Error {
 }
 
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct WorkSeed {
     pub payload_bytes: u64,
     pub inodes: u64,
@@ -74,13 +75,15 @@ impl WorkSeed {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct SeedTransfer {
     staging_bytes: u64,
     staging_inodes: u64,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct InitialPreparationBound {
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) struct InitialPreparationBound {
     pub staging_bytes: u64,
     pub staging_inodes: u64,
     /// Payload that must materialize in staging, including cached skills.
@@ -230,7 +233,7 @@ pub(super) fn empty_preparation_bound() -> InitialPreparationBound {
     preparation_bound(0, 0, 0, false, false)
 }
 
-pub(super) fn prepared_seed_bound(
+pub(crate) fn prepared_seed_bound(
     root: &Path,
     project: &Path,
     archives: u64,
