@@ -50,6 +50,15 @@ class NativeChatFixtureTests(unittest.TestCase):
                     child.wait()
                 child.stdout.close()
 
+    def test_sandbox_probe_does_not_require_a_workload(self):
+        fixture = Path(__file__).with_name('native_chat_fixture.py')
+        for mode in ('workspace-write', 'read-only'):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [sys.executable, str(fixture), '-c', f'sandbox_mode="{mode}"', 'sandbox', '--', '/bin/true'],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True)
+                self.assertEqual(result.stdout, b'')
+
     def test_success_output_does_not_corrupt_rpc_frames(self):
         turn = self.turn("print('ordinary workload output')\n")
         self.assertEqual(turn['status'], 'completed')

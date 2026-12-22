@@ -1937,8 +1937,12 @@ async fn check_native_sandbox(config: &Config, home: &Path, plan: &Value) -> Res
         &codex_environment(config, home),
         Some(Path::new(text(plan, "cwd"))),
     );
-    let result = bounded_output(probe, Duration::from_secs(10), 8192).await;
-    if !result.is_ok_and(|output| output.success) {
+    let output = bounded_output(probe, Duration::from_secs(10), 8192).await?;
+    if !output.success {
+        if crate::run_output::reports_disk_error(&output.stderr, true, true) {
+            return Err(crate::rpc::native_disk_error());
+        }
+
         return Err(Error::unavailable(
             "Codex could not run a sandboxed command on this native node. Check that bubblewrap (bwrap) is available and usable. The turn was not started.",
         ));
