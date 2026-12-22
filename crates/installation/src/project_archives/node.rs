@@ -16,14 +16,6 @@ async fn download(
     budget: u64,
     stop: &CancellationToken,
 ) -> Result<std::fs::File> {
-    let _background_write = if crate::native::enabled() {
-        Some(
-            crate::native::disk::begin_independent_storage_write(&crate::native::state_dir())
-                .await?,
-        )
-    } else {
-        None
-    };
     let mut admission = None;
     download_admitted(
         root,
@@ -404,6 +396,13 @@ async fn stage_files(
     } else {
         required
     };
+    // The generation file itself consumes headroom on the first write.
+    // Include it before deciding whether the full receipt fits.
+    let _writer = if downloads.is_empty() {
+        None
+    } else {
+        Some(crate::native::disk::begin_independent_storage_write(&state).await?)
+    };
     let mut available = await_preparation(stop, budget()).await?;
     if minimum > available {
         reclaim(&data, minimum - available).await?;
@@ -425,7 +424,6 @@ async fn stage_files(
         // Only ordinary placements have an existing manager-side promise
         // for encoded objects. A private tree keeps partials out of cache
         // cleanup and binds crash recovery to this receipt's inode.
-        let _writer = crate::native::disk::begin_independent_storage_write(&state).await?;
         let reservation = Preparation::reserve_staging(
             &state,
             &crate::config::id(),
@@ -618,6 +616,16 @@ async fn prefetch_into(
                     .map_err(|_| Error::unavailable("Project archive preload interrupted."))
             })
             .await?;
+            let _background_write = if crate::native::enabled() {
+                Some(
+                    crate::native::disk::begin_independent_storage_write(
+                        &crate::native::state_dir(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
             download(&root, &descriptor, response, budget().await?, &transfer).await?;
             Ok::<_, Error>(())
         };

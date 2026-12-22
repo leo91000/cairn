@@ -65,7 +65,17 @@ async fn cold_archive_child() -> Result<()> {
         get({
             let available = available.clone();
             move || {
-                let bytes = available.load(Ordering::Relaxed);
+                let bytes = match available.load(Ordering::Relaxed) {
+                    u64::MAX => {
+                        let used = disk::usage_sync(
+                            &crate::nodes::node_data_dir(),
+                            &crate::native::state_dir(),
+                        )
+                        .unwrap();
+                        disk::available(1024 * disk::MIB, used)
+                    }
+                    bytes => bytes,
+                };
                 async move { axum::Json(serde_json::json!({ "availableBytes": bytes })) }
             }
         }),
@@ -128,6 +138,32 @@ async fn cold_archive_child() -> Result<()> {
         ..descriptor.clone()
     };
     let run = || data.join("runs").join(crate::config::id());
+    // On the first write the generation file tips an exact legacy peak
+    // into the serialized path. Model existing logical usage with a sparse file.
+    let filler = data.join("filler");
+    let file = fs::File::create(&filler)?;
+    let free = disk::available(1024 * disk::MIB, disk::usage_sync(&data, &state)?);
+    let peak = extra.logical_bytes + extra.bytes + ARCHIVE_STAGING_OVERHEAD;
+    file.set_len(free - peak)?;
+    drop(file);
+    available.store(u64::MAX, Ordering::Relaxed);
+    let first = run();
+    stage(
+        &session,
+        &first,
+        std::slice::from_ref(&extra),
+        None,
+        false,
+        &CancellationToken::new(),
+    )
+    .await?;
+    assert_eq!(
+        fs::read(pin(&first.join("project-archives"), &extra))?,
+        b"extra"
+    );
+    abandon_stage(&first, true, &session.attempt).await?;
+    fs::remove_file(filler)?;
+
     for (active, archive_only, cancel) in [
         (false, false, true),
         (true, false, true),
@@ -238,7 +274,7 @@ async fn cold_archive_child() -> Result<()> {
         let compete = async {
             let resume = requests.recv().await.unwrap();
             let temporary = fs::read_dir(data.join("runs"))?
-                .filter_map(|entry| entry.ok())
+                .filter_map(std::result::Result::ok)
                 .find(|entry| {
                     entry
                         .file_name()
