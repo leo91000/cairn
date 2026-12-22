@@ -388,7 +388,7 @@ watch(showLatest, (shown) => {
   scroller.value?.focus({ preventScroll: true })
 })
 let inputDirection: 'up' | 'down' | undefined
-let inputExpiry: ReturnType<typeof setTimeout> | undefined
+let inputExpiry = 0
 let touchY: number | undefined
 let scrollEnd: ReturnType<typeof setTimeout> | undefined
 let pagingFrame: number | undefined
@@ -677,7 +677,7 @@ onBeforeUnmount(() => {
   arrivals?.disconnect()
   cancelIdle(settling)
   clearTimeout(scrollEnd)
-  clearTimeout(inputExpiry)
+  cancelAnimationFrame(inputExpiry)
   if (pagingFrame !== undefined)
     cancelAnimationFrame(pagingFrame)
 })
@@ -1119,11 +1119,15 @@ function reachedPausedEnd(el: HTMLElement, top: number, height: number, toleranc
 // A native adjustment and a deliberate return can both land exactly at
 // the previous end. Keep input direction through the current gesture.
 function noteDirection(direction?: 'up' | 'down') {
-  clearTimeout(inputExpiry)
+  cancelAnimationFrame(inputExpiry)
   inputDirection = follow.value ? undefined : direction
-  // Input consumed by a nested control may never start a feed scroll.
-  if (inputDirection)
-    inputExpiry = setTimeout(() => inputDirection = undefined, 150)
+  // A nested control may consume the gesture. Give the browser a rendering
+  // opportunity to deliver the feed scroll first, even on a slow frame.
+  if (inputDirection) {
+    inputExpiry = requestAnimationFrame(() => {
+      inputExpiry = requestAnimationFrame(() => inputDirection = undefined)
+    })
+  }
 }
 
 function scrollWheel(event: WheelEvent) {
@@ -1251,7 +1255,7 @@ function scrolled() {
   if (!scrolling.value)
     refreshTimeContext()
   scrolling.value = true
-  clearTimeout(inputExpiry)
+  cancelAnimationFrame(inputExpiry)
   clearTimeout(scrollEnd)
   scrollEnd = setTimeout(() => {
     scrolling.value = false
