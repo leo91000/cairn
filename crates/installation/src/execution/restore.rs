@@ -88,18 +88,11 @@ pub(super) async fn restore(
     if let Some(authorization) = authorization {
         authorization.recheck().await?;
     }
-    // A restored workspace can predate the current turn's local skills.
-    // Rebuild only on selection changes, keeping writable copies on retry.
+    // A shared workspace can refresh its local copies. An initialized VM
+    // keeps the original skill tree even when credentials are reimported.
     let selected = &run["snapshot"]["skills"];
-    if selected.is_array() && !same_skills(selected, &prepared["skills"]) {
-        prepared["skills"] = if is_isolated {
-            let home = run_directory(run, config).join("home");
-            super::home::install_skills(&home, selected, config)
-                .await?
-                .into()
-        } else {
-            super::home::frozen_skills(run, config).await?
-        };
+    if !is_isolated && selected.is_array() && !same_skills(selected, &prepared["skills"]) {
+        prepared["skills"] = super::home::frozen_skills(run, config).await?;
         if let Some(authorization) = authorization {
             authorization.recheck().await?;
         }

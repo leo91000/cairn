@@ -718,7 +718,7 @@ fn project_line(run: &Value, project: &Value) -> String {
     }
 }
 
-fn prepared_skills(run: &Value, prepared: &Value) -> Value {
+pub(crate) fn prepared_skills(run: &Value, prepared: &Value) -> Value {
     let mut installed = prepared["skills"].clone();
     if run["snapshot"]["skills"].is_array() {
         crate::skills::retain_matching(&mut installed, &run["snapshot"]["skills"]);

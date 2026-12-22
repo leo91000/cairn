@@ -1015,7 +1015,7 @@ impl Execution<'_> {
             "readOnly": true,
         }));
         let mut context = crate::plugins::agents::with_instructions(s, self.run).await;
-        context["snapshot"]["skills"] = prepared["skills"].clone();
+        context["snapshot"]["skills"] = run_output::prepared_skills(self.run, prepared);
         context["nativeMode"] = placement["nativeMode"].clone();
         if prepared["backend"] == "native" {
             run_output::native_chat_privileges(

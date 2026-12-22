@@ -65,7 +65,7 @@ pub fn mentions(text: &str, names: &[&str]) -> Vec<String> {
     found
 }
 
-/// A held runner cannot replace its skill mount. Match on the frozen
+/// An isolated runner can retain its original skill mount. Match on the frozen
 /// revision as well as the name to avoid advertising an obsolete version.
 pub(crate) fn retain_matching(skills: &mut Value, available: &Value) {
     if let Some(items) = skills.as_array_mut() {

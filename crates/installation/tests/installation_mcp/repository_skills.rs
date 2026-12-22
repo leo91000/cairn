@@ -566,6 +566,7 @@ async fn restore_with_local_changes(
         }),
     );
 
+    let seeded = prepared["skills"].clone();
     for turn in [&added, run] {
         prepared = cairn_installation::execution::restore(
             turn,
@@ -584,7 +585,16 @@ async fn restore_with_local_changes(
         )
         .unwrap();
         let instructions = text(&plan, "instructions");
-        assert_eq!(instructions.contains("/healthy/SKILL.md"), turn == &added);
+        if prepared["isolated"] == true {
+            // An initialized guest only reimports the inbox and credentials.
+            // Adding a global before the project must not shift its guest path.
+            assert_eq!(prepared["backend"], "firecracker");
+            assert_eq!(prepared["skills"], seeded);
+            assert!(instructions.contains("/0/skills/wrapper/SKILL.md"));
+            assert!(!instructions.contains("/healthy/SKILL.md"));
+        } else {
+            assert_eq!(instructions.contains("/healthy/SKILL.md"), turn == &added);
+        }
         assert!(instructions.contains("/skills/wrapper/SKILL.md"));
         for skill in prepared["skills"].as_array().unwrap() {
             let path = Path::new(text(skill, "path"));
