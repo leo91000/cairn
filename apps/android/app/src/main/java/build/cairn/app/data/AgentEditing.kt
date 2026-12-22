@@ -64,6 +64,7 @@ fun newAgent() =
                 mcps = emptyList(),
                 mcpTools = build.cairn.contracts.McpTools(emptyMap()),
                 installation = false,
+                browser = false,
                 sandbox = "yolo",
                 backend = "auto",
             ),
@@ -151,6 +152,7 @@ fun agentChanges(original: Agent, draft: AgentDraft): List<AgentSection> {
         if (after.sandbox != before.sandbox) add(AgentSection.Sandbox)
         if (after.installation != before.installation) add(AgentSection.Powers)
         if ((after.delegation == true) != (before.delegation == true)) add(AgentSection.Powers)
+        if (after.browser != before.browser) add(AgentSection.Powers)
     }
 }
 
@@ -192,7 +194,7 @@ fun sectionOfError(message: String): AgentSection? {
         "skill" in text -> AgentSection.Skills
         "project" in text -> AgentSection.Projects
         "sandbox" in text -> AgentSection.Sandbox
-        "installation" in text -> AgentSection.Powers
+        "installation" in text || "browser" in text || "navigateur" in text -> AgentSection.Powers
         "model" in text ||
             "reasoning" in text ||
             "provider" in text ||
@@ -729,6 +731,7 @@ fun agentReductions(
         .forEach { id -> add(pluginGrantLabel(id, resources.catalog)) }
     if (before.installation && !after.installation) add("gestion de l’installation")
     if (before.delegation == true && after.delegation != true) add("délégation de tâches")
+    if (before.browser && !after.browser) add("navigateur Patchright")
     if (before.backend != VM_BACKEND && after.backend == VM_BACKEND) add("exécution native")
     if ((sandboxStrictness[after.sandbox] ?: 0) > (sandboxStrictness[before.sandbox] ?: 0))
         add("mode d’exécution « ${sandboxLabel(after.sandbox)} »")
@@ -817,6 +820,13 @@ fun agentReview(
             ReviewLine(
                 ReviewKind.Power,
                 "Ajout : délégation de tâches. Cet agent pourra lancer des conversations qui lui rendent compte, sur tout agent de code et modèle, en tant que lui-même ou qu’un agent dont il couvre les accès.",
+            )
+        )
+    if (after.browser && !before.browser)
+        add(
+            ReviewLine(
+                ReviewKind.Power,
+                "Ajout : navigateur Patchright. Cet agent disposera du serveur MCP géré cairn_browser (Chromium Patchright) avec un profil persistant chiffré partagé entre ses conversations.",
             )
         )
     edited.plugins
@@ -939,6 +949,7 @@ fun rebaseAgent(
                 mcpTools = build.cairn.contracts.McpTools(tools),
                 installation = pick(a.installation, m.installation, t.installation),
                 delegation = pick(a.delegation, m.delegation, t.delegation),
+                browser = pick(a.browser, m.browser, t.browser),
                 sandbox = pick(a.sandbox, m.sandbox, t.sandbox),
                 backend = backend,
             ),

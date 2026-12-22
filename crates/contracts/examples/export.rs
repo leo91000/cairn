@@ -480,6 +480,8 @@ fn main() {
         Serialize,
         ListAgentAccountsOutput,
         UsableAgentsOutput,
+        AgentBrowserProfile,
+        DeleteAgentBrowserProfileOutput,
         HookRule,
         HookRuleSummary,
         HookRuleVersion,
@@ -755,6 +757,8 @@ fn main() {
         GET "/agent-avatars" => getAgentAvatarConfiguration(ListAgentsInput) -> AvatarConfiguration;
         POST "/agents/{agentId}/avatar/generate" => generateAgentAvatar(AgentInput) -> Agent;
         GET "/agents/{agentId}/accounts" => listAgentAccounts(AgentInput) -> ListAgentAccountsOutput;
+        GET "/agents/{agentId}/browser-profile" => getAgentBrowserProfile(AgentInput) -> AgentBrowserProfile;
+        DELETE "/agents/{agentId}/browser-profile" => deleteAgentBrowserProfile(AgentInput) -> DeleteAgentBrowserProfileOutput;
         PUT "/agents/{agentId}/accounts/{accountId}" => grantAgentAccount(AgentAccountInput) -> ListAgentAccountsOutput;
         DELETE "/agents/{agentId}/accounts/{accountId}" => revokeAgentAccount(AgentAccountInput) -> ListAgentAccountsOutput;
         GET "/usable-agents" => listUsableAgents(ListAgentsInput) -> UsableAgentsOutput;

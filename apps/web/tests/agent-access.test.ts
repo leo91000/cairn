@@ -183,6 +183,7 @@ it('starts new agents restricted until the owner widens their access', () => {
     mcpTools: {},
     installation: false,
     delegation: false,
+    browser: false,
     sandbox: 'yolo',
   })
   expect(newAgentDraft()).toMatchObject({
@@ -194,6 +195,30 @@ it('starts new agents restricted until the owner widens their access', () => {
   })
   expect(issues(newAgentDraft(), context, false)).toEqual([])
   expect(reviewLines(newAgentDraft(), newAgentDraft(), context)).toEqual([])
+})
+
+it('treats Patchright browser access as a reviewed power and preserves it on rebase', () => {
+  const base = newAgentDraft()
+  const enabled = structuredClone(base)
+  enabled.access.browser = true
+  expect(changes(base, enabled)).toEqual(['powers'])
+  const added = reviewLines(base, enabled, context)
+  expect(added).toHaveLength(1)
+  expect(added[0]!.kind).toBe('power')
+  expect(added[0]!.text).toContain('Patchright browser')
+  expect(needsReview(added, null)).toBe(true)
+
+  const removed = reviewLines(enabled, base, context)
+  expect(removed).toHaveLength(1)
+  expect(removed[0]!.kind).toBe('reduction')
+  expect(removed[0]!.text).toContain('Patchright browser')
+
+  const theirs = structuredClone(base)
+  theirs.description = 'Updated remotely'
+  expect(rebaseDraft(base, enabled, theirs)).toMatchObject({
+    description: 'Updated remotely',
+    access: { browser: true },
+  })
 })
 
 it('offers both node kinds automatically and retains the owner’s ordered preferences when rebasing', () => {

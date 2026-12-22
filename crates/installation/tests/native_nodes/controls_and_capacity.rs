@@ -2034,8 +2034,12 @@ async fn an_outdated_native_supervisor_is_reported_until_it_is_refreshed() {
     assert_eq!(heartbeat().await.status(), StatusCode::CONFLICT);
     assert_eq!(update_error().await, None);
 
-    // The deployed protocol 2 host actually sends {}. Reject before reading artifacts.
-    for body in [json!({}), json!({ "nativeHostProtocol": 2 })] {
+    // Deployed pre-v4 hosts send {}, protocol 2, or protocol 3. Reject before reading artifacts.
+    for body in [
+        json!({}),
+        json!({ "nativeHostProtocol": 2 }),
+        json!({ "nativeHostProtocol": 3 }),
+    ] {
         let response = release(body).await;
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let refusal = read_json(response).await;
@@ -2056,7 +2060,7 @@ async fn an_outdated_native_supervisor_is_reported_until_it_is_refreshed() {
         assert_eq!(stored.runtime_id, "previous-release");
         assert!(stored.last_seen.is_some_and(|seen| now() - seen < 60_000));
 
-        release(json!({ "nativeHostProtocol": 3 })).await;
+        release(json!({ "nativeHostProtocol": 4 })).await;
         assert_eq!(update_error().await, None);
         assert_eq!(heartbeat().await.status(), StatusCode::CONFLICT);
         assert!(

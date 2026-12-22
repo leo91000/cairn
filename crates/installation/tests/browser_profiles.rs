@@ -1,0 +1,737 @@
+//! Integration tests for managed Patchright browser access, encrypted persistent
+//! browser profiles, Plan-turn enforcement, delegation coverage, and UI/MCP parity
+//! (ADR-0101).
+mod common;
+
+use axum::{body::Body, http::StatusCode};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use cairn_installation::{
+    auth::{InstallationIdentity, InstallationRole},
+    plugins::agents,
+    run_output,
+    service::{self, Service},
+};
+use common::{AgentFixture, ChatRunFixture, relay_fixture};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+const MEMBER: &str = "browser-member-account";
+
+async fn service(root: &std::path::Path) -> Arc<Service> {
+    let s = Service::new(common::config(root)).await.unwrap();
+    std::fs::create_dir_all(&s.config.home).unwrap();
+    relay_fixture::claimed(&s).await.unwrap();
+    s
+}
+
+async fn http_call(
+    app: &axum::Router,
+    account: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let identity = match account {
+        Some(account) => InstallationIdentity::trusted(InstallationRole::Member, account),
+        None => InstallationIdentity::trusted(InstallationRole::Owner, "fixture-owner"),
+    };
+    let mut builder = common::request(method, path).extension(identity);
+    let request = if body.is_null() {
+        builder.body(Body::empty()).unwrap()
+    } else {
+        builder = builder.header("content-type", "application/json");
+        builder.body(Body::from(body.to_string())).unwrap()
+    };
+    let response = common::send(app, request).await;
+    (response.status(), common::read_json(response).await)
+}
+
+async fn mcp_call(
+    app: &axum::Router,
+    endpoint: &str,
+    bearer: &str,
+    name: &str,
+    args: Value,
+) -> Value {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": common::mcp_arguments(name, &args),
+    });
+    let request = common::request("POST", endpoint)
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = common::send(app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    common::read_json(response).await
+}
+
+async fn profile_channel(app: &axum::Router, bearer: &str, payload: Value) -> (StatusCode, Value) {
+    let request = common::request("POST", "/browser-profile")
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+    let response = common::send(app, request).await;
+    (response.status(), common::read_json(response).await)
+}
+
+async fn start_active_run(
+    s: &Arc<Service>,
+    agent_id: &str,
+    provider: &str,
+    plan: bool,
+) -> (String, Value, String) {
+    let (_chat, run) = s
+        .chat_run_fixture(agent_id, None, "Check portal")
+        .await
+        .unwrap();
+    let chat_id = run["chatId"].as_str().unwrap().to_owned();
+    let provider_enum: cairn_contracts::AgentProvider =
+        serde_json::from_value(json!(provider)).unwrap();
+    let mut changes =
+        cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running);
+    changes.provider = Some(Some(provider_enum));
+    if plan {
+        changes.boundary = Some(json!({ "chatExecution": { "plan": true } }));
+    }
+    s.store.change_run(&chat_id, changes).await.unwrap();
+    let stored = s.store.run(&chat_id).await.unwrap();
+    let config = s.mcps.run_configuration(s, &stored).await.unwrap();
+    let token = config["env"]["CAIRN_MCP_RUN_TOKEN"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (chat_id, config, token)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+#[tokio::test]
+async fn access_browser_parity_and_non_expansion_across_http_public_mcp_and_installation_mcp() {
+    let root = tempfile::tempdir().unwrap();
+    let s = service(root.path()).await;
+    let app = relay_fixture::router(s.clone()).await.unwrap();
+
+    // New agent defaults access.browser to false.
+    let worker = s
+        .agent_fixture(json!({ "name": "Portal Watcher" }), None)
+        .await
+        .unwrap();
+    let worker_id = worker["id"].as_str().unwrap().to_owned();
+    assert_eq!(worker["access"]["browser"], false);
+
+    // Owner enables browser on a second agent so we can also test reduction via cairn_installation.
+    let enabled_agent = s
+        .agent_fixture(
+            json!({ "name": "Browser Agent", "access": { "browser": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let enabled_id = enabled_agent["id"].as_str().unwrap().to_owned();
+    assert_eq!(enabled_agent["access"]["browser"], true);
+
+    // Manager agent with installation management (no browser).
+    let manager = s
+        .agent_fixture(
+            json!({ "name": "Installer", "access": { "installation": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let (_, _, installation_token) =
+        start_active_run(&s, manager["id"].as_str().unwrap(), "codex", false).await;
+
+    let public_read = relay_fixture::grant(&s, &["read"]).await;
+    let public_manage = relay_fixture::grant(&s, &["read", "manage"]).await;
+
+    // Status matches across HTTP owner, Public MCP (read), and cairn_installation.
+    let (status, http_profile) = http_call(
+        &app,
+        None,
+        "GET",
+        &format!("/api/agents/{worker_id}/browser-profile"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{http_profile}");
+    assert_eq!(http_profile["agentId"], worker_id);
+    assert_eq!(http_profile["enabled"], false);
+    assert_eq!(http_profile["hasProfile"], false);
+    assert_eq!(http_profile["inUse"], false);
+    assert_eq!(http_profile["sizeBytes"], 0);
+
+    for (endpoint, token) in [
+        ("/mcp", &public_read),
+        ("/mcp-installation", &installation_token),
+    ] {
+        let reply = mcp_call(
+            &app,
+            endpoint,
+            token,
+            "get_agent_browser_profile",
+            json!({ "agentId": worker_id }),
+        )
+        .await;
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(
+            reply["result"]["structuredContent"]["result"], http_profile,
+            "parity mismatch on {endpoint}"
+        );
+    }
+
+    // Member account cannot read or delete browser profile via HTTP.
+    relay_fixture::add_member(&s, MEMBER, "membership-browser").await;
+    let (member_status, _) = http_call(
+        &app,
+        Some(MEMBER),
+        "GET",
+        &format!("/api/agents/{worker_id}/browser-profile"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(member_status, StatusCode::FORBIDDEN);
+    let (member_del_status, _) = http_call(
+        &app,
+        Some(MEMBER),
+        "DELETE",
+        &format!("/api/agents/{worker_id}/browser-profile"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(member_del_status, StatusCode::FORBIDDEN);
+
+    // Public MCP read-only grant cannot delete a browser profile.
+    let read_delete = mcp_call(
+        &app,
+        "/mcp",
+        &public_read,
+        "delete_agent_browser_profile",
+        json!({ "agentId": worker_id }),
+    )
+    .await;
+    assert_eq!(read_delete["result"]["isError"], true, "{read_delete}");
+
+    // cairn_installation cannot enable access.browser (non-expansion), neither on save nor replace.
+    let expand_create = mcp_call(
+        &app,
+        "/mcp-installation",
+        &installation_token,
+        "save_agent",
+        json!({
+            "settings": {
+                "name": "Unauthorized Browser",
+                "provider": "codex",
+                "access": { "browser": true },
+            }
+        }),
+    )
+    .await;
+    assert_eq!(expand_create["result"]["isError"], true, "{expand_create}");
+
+    let mut worker_settings = worker.clone();
+    worker_settings["access"]["browser"] = json!(true);
+    let expand_replace = mcp_call(
+        &app,
+        "/mcp-installation",
+        &installation_token,
+        "replace_agent",
+        json!({
+            "agentId": worker_id,
+            "revision": worker["revision"],
+            "settings": {
+                "name": worker["name"],
+                "provider": worker["provider"],
+                "access": worker_settings["access"],
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        expand_replace["result"]["isError"], true,
+        "{expand_replace}"
+    );
+
+    // cairn_installation CAN reduce access.browser from true to false.
+    let mut reduced_access = enabled_agent["access"].clone();
+    reduced_access["browser"] = json!(false);
+    let reduce_reply = mcp_call(
+        &app,
+        "/mcp-installation",
+        &installation_token,
+        "replace_agent",
+        json!({
+            "agentId": enabled_id,
+            "revision": enabled_agent["revision"],
+            "settings": {
+                "name": enabled_agent["name"],
+                "provider": enabled_agent["provider"],
+                "access": reduced_access,
+                "exclusiveNodes": [],
+                "plugins": [],
+            },
+            "review": {
+                "nativeNodeReviews": [],
+                "reapproveDelegations": [],
+            },
+        }),
+    )
+    .await;
+    assert_ne!(reduce_reply["result"]["isError"], true, "{reduce_reply}");
+    assert_eq!(
+        reduce_reply["result"]["structuredContent"]["result"]["access"]["browser"],
+        false
+    );
+
+    // Public MCP manage scope can call delete_agent_browser_profile cleanly when empty.
+    let public_del = mcp_call(
+        &app,
+        "/mcp",
+        &public_manage,
+        "delete_agent_browser_profile",
+        json!({ "agentId": worker_id }),
+    )
+    .await;
+    assert_ne!(public_del["result"]["isError"], true, "{public_del}");
+    assert_eq!(
+        public_del["result"]["structuredContent"]["result"],
+        json!({ "agentId": worker_id, "deleted": false })
+    );
+}
+
+#[tokio::test]
+async fn run_configuration_and_prompt_inject_cairn_browser_for_all_providers_and_block_plan_turns()
+{
+    let root = tempfile::tempdir().unwrap();
+    let s = service(root.path()).await;
+
+    let enabled = s
+        .agent_fixture(
+            json!({ "name": "Browser Ready", "access": { "browser": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let enabled_id = enabled["id"].as_str().unwrap();
+
+    let disabled = s
+        .agent_fixture(
+            json!({ "name": "No Browser", "access": { "browser": false } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let disabled_id = disabled["id"].as_str().unwrap();
+
+    for provider in ["codex", "claude", "opencode", "antigravity"] {
+        let provider_agent = s
+            .agent_fixture(
+                json!({
+                    "name": format!("Browser Ready {provider}"),
+                    "provider": provider,
+                    "model": if provider == "opencode" { "openai/gpt-5" } else { "" },
+                    "access": { "browser": true },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let (chat_id, cfg, _) =
+            start_active_run(&s, provider_agent["id"].as_str().unwrap(), provider, false).await;
+        match provider {
+            "codex" => {
+                assert_eq!(
+                    cfg["codexConfig"]["cairn_browser"]["args"],
+                    json!(["browser-mcp"]),
+                    "missing cairn_browser in codexConfig: {cfg}"
+                );
+            }
+            "claude" => {
+                assert_eq!(
+                    cfg["claudeMcps"]["mcpServers"]["cairn_browser"]["args"],
+                    json!(["browser-mcp"]),
+                    "missing cairn_browser in claudeMcps: {cfg}"
+                );
+            }
+            "opencode" => {
+                assert!(
+                    cfg["opencodeConfig"]["mcp"]["cairn_browser"]["command"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|arg| arg == "browser-mcp"),
+                    "missing cairn_browser in opencodeConfig: {cfg}"
+                );
+            }
+            "antigravity" => {
+                assert_eq!(
+                    cfg["antigravityMcp"]["mcpServers"]["cairn_browser"]["args"],
+                    json!(["browser-mcp"]),
+                    "missing cairn_browser in antigravityMcp: {cfg}"
+                );
+            }
+            _ => unreachable!(),
+        }
+        let stored = s.store.run(&chat_id).await.unwrap();
+        let prompt = run_output::prompt(&agents::with_instructions(&s, &stored).await, false);
+        assert!(prompt.contains("cairn_browser"), "{provider}: {prompt}");
+        assert!(prompt.contains("Patchright"), "{provider}: {prompt}");
+        assert!(
+            prompt.contains("browser_fill_secret"),
+            "{provider}: {prompt}"
+        );
+        assert!(prompt.contains("CAPTCHA"), "{provider}: {prompt}");
+        s.mcps.revoke_run(&s, &chat_id).await.unwrap();
+    }
+
+    // Disabled agent gets neither MCP entry nor browser instructions.
+    let (disabled_chat, disabled_cfg, _) = start_active_run(&s, disabled_id, "codex", false).await;
+    assert!(disabled_cfg["codexConfig"].get("cairn_browser").is_none());
+    let disabled_run = s.store.run(&disabled_chat).await.unwrap();
+    let disabled_prompt =
+        run_output::prompt(&agents::with_instructions(&s, &disabled_run).await, false);
+    assert!(!disabled_prompt.contains("cairn_browser"));
+    s.mcps.revoke_run(&s, &disabled_chat).await.unwrap();
+
+    // Plan turns (ADR-0080) must omit cairn_browser and reject /browser-profile calls.
+    let (plan_chat, plan_cfg, plan_token) = start_active_run(&s, enabled_id, "codex", true).await;
+    assert!(plan_cfg["codexConfig"].get("cairn_browser").is_none());
+    let plan_run = s.store.run(&plan_chat).await.unwrap();
+    let plan_prompt = run_output::prompt(&agents::with_instructions(&s, &plan_run).await, false);
+    assert!(!plan_prompt.contains("cairn_browser"));
+
+    let app = relay_fixture::router(s.clone()).await.unwrap();
+    let (plan_status, _) =
+        profile_channel(&app, &plan_token, json!({ "action": "pull_start" })).await;
+    assert_eq!(plan_status, StatusCode::FORBIDDEN);
+    s.mcps.revoke_run(&s, &plan_chat).await.unwrap();
+}
+
+#[tokio::test]
+async fn encrypted_profile_chunked_roundtrip_leases_live_revocation_and_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let s = service(root.path()).await;
+    let app = relay_fixture::router(s.clone()).await.unwrap();
+
+    let agent = s
+        .agent_fixture(
+            json!({ "name": "Portal Runner", "access": { "browser": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let agent_id = agent["id"].as_str().unwrap().to_owned();
+
+    // Start Run 1 and pull initial empty profile (acquires lease).
+    let (chat1, _, token1) = start_active_run(&s, &agent_id, "codex", false).await;
+    let (status, pull1) = profile_channel(&app, &token1, json!({ "action": "pull_start" })).await;
+    assert_eq!(status, StatusCode::OK, "{pull1}");
+    assert_eq!(pull1["totalBytes"], 0);
+    let lease1 = pull1["leaseId"].as_str().unwrap().to_owned();
+
+    // Status reports inUse = true; Run 2 gets 409; DELETE gets 409.
+    let (_, in_use_status) = http_call(
+        &app,
+        None,
+        "GET",
+        &format!("/api/agents/{agent_id}/browser-profile"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(in_use_status["inUse"], true);
+
+    let (chat2, _, token2) = start_active_run(&s, &agent_id, "codex", false).await;
+    let (conflict_status, _) =
+        profile_channel(&app, &token2, json!({ "action": "pull_start" })).await;
+    assert_eq!(conflict_status, StatusCode::CONFLICT);
+
+    let (del_conflict, _) = http_call(
+        &app,
+        None,
+        "DELETE",
+        &format!("/api/agents/{agent_id}/browser-profile"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(del_conflict, StatusCode::CONFLICT);
+
+    // Push a >300 KiB payload across 2 chunks with a secret marker inside.
+    let marker = b"SUPER_SECRET_SESSION_COOKIE_VALUE_987654321";
+    let mut payload = vec![0x42u8; 310 * 1024];
+    payload[1024..1024 + marker.len()].copy_from_slice(marker);
+    let digest = sha256_hex(&payload);
+    let chunk_size = 256 * 1024;
+
+    let (start_status, start_out) = profile_channel(
+        &app,
+        &token1,
+        json!({
+            "action": "push_start",
+            "leaseId": lease1,
+            "totalBytes": payload.len(),
+            "sha256": digest,
+        }),
+    )
+    .await;
+    assert_eq!(start_status, StatusCode::OK, "{start_out}");
+    let upload_id = start_out["uploadId"].as_str().unwrap().to_owned();
+
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        let end = (offset + chunk_size).min(payload.len());
+        let (chunk_status, chunk_out) = profile_channel(
+            &app,
+            &token1,
+            json!({
+                "action": "push_chunk",
+                "leaseId": lease1,
+                "uploadId": upload_id,
+                "offset": offset,
+                "data": STANDARD.encode(&payload[offset..end]),
+            }),
+        )
+        .await;
+        assert_eq!(chunk_status, StatusCode::OK, "{chunk_out}");
+        offset = end;
+    }
+
+    let (commit_status, commit_out) = profile_channel(
+        &app,
+        &token1,
+        json!({
+            "action": "push_commit",
+            "leaseId": lease1,
+            "uploadId": upload_id,
+            "release": false,
+        }),
+    )
+    .await;
+    assert_eq!(commit_status, StatusCode::OK, "{commit_out}");
+    assert!(commit_out["sizeBytes"].as_u64().unwrap() >= payload.len() as u64);
+
+    // Ciphertext file on disk must exist and must NOT contain plaintext marker.
+    let enc_path = s
+        .config
+        .data_dir
+        .join("browser-profiles")
+        .join(format!("{agent_id}.enc"));
+    let disk_bytes = std::fs::read(&enc_path).expect("encrypted profile on disk");
+    assert_eq!(commit_out["sizeBytes"], disk_bytes.len() as u64);
+    assert!(
+        !disk_bytes
+            .windows(marker.len())
+            .any(|window| window == marker),
+        "encrypted browser profile on disk leaked plaintext session data!"
+    );
+
+    // Release Run 1 lease.
+    let (rel_status, _) = profile_channel(
+        &app,
+        &token1,
+        json!({ "action": "release", "leaseId": lease1 }),
+    )
+    .await;
+    assert_eq!(rel_status, StatusCode::OK);
+    s.mcps.revoke_run(&s, &chat1).await.unwrap();
+
+    // Run 2 now pulls the multi-chunk profile and reconstructs exact bytes.
+    let (pull2_status, pull2) =
+        profile_channel(&app, &token2, json!({ "action": "pull_start" })).await;
+    assert_eq!(pull2_status, StatusCode::OK, "{pull2}");
+    let lease2 = pull2["leaseId"].as_str().unwrap().to_owned();
+    assert_eq!(pull2["totalBytes"], payload.len() as u64);
+    assert_eq!(pull2["sha256"], digest);
+    assert!(pull2["nextOffset"].as_u64().is_some());
+
+    let mut reconstructed = STANDARD.decode(pull2["data"].as_str().unwrap()).unwrap();
+    let mut next_offset = pull2["nextOffset"].as_u64();
+    while let Some(offset) = next_offset {
+        let (chunk_status, chunk) = profile_channel(
+            &app,
+            &token2,
+            json!({
+                "action": "pull_chunk",
+                "leaseId": lease2,
+                "offset": offset,
+            }),
+        )
+        .await;
+        assert_eq!(chunk_status, StatusCode::OK, "{chunk}");
+        let bytes = STANDARD.decode(chunk["data"].as_str().unwrap()).unwrap();
+        reconstructed.extend_from_slice(&bytes);
+        next_offset = chunk["nextOffset"].as_u64();
+    }
+    assert_eq!(reconstructed, payload);
+
+    // Live revocation: owner disables access.browser -> Run 2 immediately loses channel access.
+    let mut disabled_access = agent["access"].clone();
+    disabled_access["browser"] = json!(false);
+    let (put_status, updated) = http_call(
+        &app,
+        None,
+        "PUT",
+        &format!("/api/agents/{agent_id}"),
+        json!({
+            "agentId": agent_id,
+            "revision": agent["revision"],
+            "settings": {
+                "name": agent["name"],
+                "provider": agent["provider"],
+                "access": disabled_access,
+                "exclusiveNodes": [],
+                "plugins": [],
+            },
+            "review": {
+                "nativeNodeReviews": [],
+                "reapproveDelegations": [],
+            },
+        }),
+    )
+    .await;
+    assert_eq!(put_status, StatusCode::OK, "{updated}");
+
+    let (revoked_status, _) =
+        profile_channel(&app, &token2, json!({ "action": "pull_start" })).await;
+    assert_eq!(revoked_status, StatusCode::FORBIDDEN);
+
+    // Revoking Run 2 releases the lease so deletion succeeds and wipes the file.
+    s.mcps.revoke_run(&s, &chat2).await.unwrap();
+    let (del_status, del_out) = http_call(
+        &app,
+        None,
+        "DELETE",
+        &format!("/api/agents/{agent_id}/browser-profile"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(del_status, StatusCode::OK, "{del_out}");
+    assert_eq!(del_out, json!({ "agentId": agent_id, "deleted": true }));
+    assert!(
+        !enc_path.exists(),
+        "encrypted profile file should be removed"
+    );
+}
+
+#[tokio::test]
+async fn delegation_coverage_checks_browser_and_delete_agent_cleans_up_profile_file() {
+    let root = tempfile::tempdir().unwrap();
+    let s = service(root.path()).await;
+    let app = relay_fixture::router(s.clone()).await.unwrap();
+
+    let parent_no_browser = s
+        .agent_fixture(
+            json!({ "name": "Parent No Browser", "access": { "browser": false, "delegation": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let parent_with_browser = s
+        .agent_fixture(
+            json!({ "name": "Parent With Browser", "access": { "browser": true, "delegation": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let child_browser = s
+        .agent_fixture(
+            json!({ "name": "Child Browser", "access": { "browser": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Coverage check: parent without browser cannot cover child with browser.
+    assert!(
+        !service::covers(&parent_no_browser, &child_browser),
+        "agent without browser must not cover agent with browser"
+    );
+    assert!(
+        service::covers(&parent_with_browser, &child_browser),
+        "agent with browser must cover child with browser"
+    );
+
+    // Create a profile for a disposable agent, then delete the agent -> encrypted file must be deleted.
+    let disposable = s
+        .agent_fixture(
+            json!({ "name": "Disposable Browser", "access": { "browser": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let disp_id = disposable["id"].as_str().unwrap().to_owned();
+    let (chat_id, _, token) = start_active_run(&s, &disp_id, "codex", false).await;
+    let (p_status, p_out) = profile_channel(&app, &token, json!({ "action": "pull_start" })).await;
+    assert_eq!(p_status, StatusCode::OK, "{p_out}");
+    let lease_id = p_out["leaseId"].as_str().unwrap().to_owned();
+    let small = b"small-browser-archive-bytes";
+    let (commit_status, commit_out) = profile_channel(
+        &app,
+        &token,
+        json!({
+            "action": "push_commit",
+            "leaseId": lease_id,
+            "release": true,
+            "totalBytes": small.len(),
+            "sha256": sha256_hex(small),
+            "data": STANDARD.encode(small),
+        }),
+    )
+    .await;
+    assert_eq!(commit_status, StatusCode::OK, "{commit_out}");
+    s.mcps.revoke_run(&s, &chat_id).await.unwrap();
+
+    let enc_path = s
+        .config
+        .data_dir
+        .join("browser-profiles")
+        .join(format!("{disp_id}.enc"));
+    assert!(enc_path.exists());
+
+    // Finish run and delete chat so agent is unused, then delete agent.
+    s.store
+        .change_run(
+            &chat_id,
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                1,
+            ),
+        )
+        .await
+        .unwrap();
+    let (chat_del, chat_del_body) = http_call(
+        &app,
+        None,
+        "DELETE",
+        &format!("/api/chats/{chat_id}"),
+        json!({ "confirm": true }),
+    )
+    .await;
+    assert_eq!(chat_del, StatusCode::OK, "{chat_del_body}");
+    let (agent_del, _) = http_call(
+        &app,
+        None,
+        "DELETE",
+        &format!("/api/agents/{disp_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(agent_del, StatusCode::OK);
+    assert!(
+        !enc_path.exists(),
+        "deleting agent must remove encrypted browser profile file"
+    );
+}

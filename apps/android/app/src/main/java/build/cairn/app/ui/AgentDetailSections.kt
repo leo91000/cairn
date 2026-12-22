@@ -681,11 +681,24 @@ internal fun SandboxSection(value: String, backend: String, change: (String) -> 
     }
 }
 
+private fun formatBrowserProfileBytes(bytes: Long): String =
+    when {
+        bytes < 1024L -> "$bytes o"
+        bytes < 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f Kio", bytes / 1024.0)
+        else -> String.format(java.util.Locale.US, "%.1f Mio", bytes / (1024.0 * 1024.0))
+    }
+
 @Composable
 internal fun PowersSection(
     agent: Agent,
+    creating: Boolean,
     nodes: List<ExecutionNode>,
     nodesLoaded: Boolean,
+    browserProfile: build.cairn.contracts.AgentBrowserProfile?,
+    browserProfileLoading: Boolean,
+    browserProfileError: String?,
+    deletingBrowserProfile: Boolean,
+    onDeleteBrowserProfile: () -> Unit,
     open: (AgentSection) -> Unit,
     change: ((AccessPolicy) -> AccessPolicy) -> Unit,
 ) {
@@ -714,6 +727,43 @@ internal fun PowersSection(
             power = true,
         ) { on ->
             change { it.copy(delegation = on) }
+        }
+        SwitchRow(
+            "Navigateur (Patchright)",
+            "Fournit le serveur MCP géré cairn_browser (Chromium Patchright) par défaut en VM Firecracker et sur node native, avec un profil persistant chiffré partagé entre les conversations de cet agent. Les identifiants passent par les références de secrets Cairn (comme 1Password) et les CAPTCHA s’arrêtent pour demander à une personne.",
+            access.browser,
+            power = true,
+        ) { on ->
+            change { it.copy(browser = on) }
+        }
+    }
+    if (!creating) {
+        Panel {
+            Text("Profil navigateur persistant", style = MaterialTheme.typography.titleMedium)
+            Text(
+                when {
+                    browserProfileLoading -> "Vérification du profil…"
+                    browserProfileError != null -> browserProfileError
+                    browserProfile?.hasProfile == true ->
+                        buildList {
+                                add(
+                                    "Archive chiffrée : ${formatBrowserProfileBytes(browserProfile.sizeBytes)}"
+                                )
+                                if (browserProfile.inUse) add("en cours d’utilisation")
+                            }
+                            .joinToString(" · ")
+                    else ->
+                        "Aucun profil enregistré. Les cookies et données de session sont chiffrés et sauvegardés après la première session navigateur."
+                }
+            )
+            if (browserProfile?.hasProfile == true) {
+                OutlinedButton(
+                    onClick = onDeleteBrowserProfile,
+                    enabled = !browserProfile.inUse && !deletingBrowserProfile,
+                ) {
+                    Text(if (deletingBrowserProfile) "Suppression…" else "Supprimer le profil")
+                }
+            }
         }
     }
     val exclusive = agent.effectiveExclusive(nodes)

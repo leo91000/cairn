@@ -13,5 +13,6 @@ export interface AccessPolicy {
   mcpTools: { [key in string]: Array<string> }
   installation: boolean
   delegation: boolean
+  browser: boolean
   sandbox: 'yolo' | 'workspace-write' | 'read-only'
 }

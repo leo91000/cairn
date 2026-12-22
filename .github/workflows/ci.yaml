@@ -96,6 +96,7 @@ jobs:
       antigravity: ${{ steps.tools.outputs.antigravity }}
       antigravity-url: ${{ steps.tools.outputs.antigravity-url }}
       antigravity-sha512: ${{ steps.tools.outputs.antigravity-sha512 }}
+      patchright: ${{ steps.tools.outputs.patchright }}
       served-found: ${{ steps.served.outputs.found }}
       served-codex: ${{ steps.served.outputs.codex }}
       served-claude: ${{ steps.served.outputs.claude }}
@@ -123,6 +124,7 @@ jobs:
           CLAUDE_VERSION: ${{ steps.tools.outputs.claude }}
           OPENCODE_VERSION: ${{ steps.tools.outputs.opencode }}
           ANTIGRAVITY_VERSION: ${{ steps.tools.outputs.antigravity }}
+          PATCHRIGHT_VERSION: ${{ steps.tools.outputs.patchright }}
           SERVED_FOUND: ${{ steps.served.outputs.found }}
           SERVED_CODEX: ${{ steps.served.outputs.codex }}
           SERVED_CLAUDE: ${{ steps.served.outputs.claude }}
@@ -1154,6 +1156,7 @@ jobs:
             ANTIGRAVITY_VERSION=${{ needs.resolve.outputs.antigravity }}
             ANTIGRAVITY_URL=${{ needs.resolve.outputs.antigravity-url }}
             ANTIGRAVITY_SHA512=${{ needs.resolve.outputs.antigravity-sha512 }}
+            PATCHRIGHT_VERSION=${{ needs.resolve.outputs.patchright }}
           # Main and version tags preserve compiler layers for later qualifications.
           # Pull request refs restore this cache without uploading to it.
           cache-from: |
@@ -1223,6 +1226,7 @@ jobs:
           CLAUDE_VERSION: ${{ needs.resolve.outputs.claude }}
           OPENCODE_VERSION: ${{ needs.resolve.outputs.opencode }}
           ANTIGRAVITY_VERSION: ${{ needs.resolve.outputs.antigravity }}
+          PATCHRIGHT_VERSION: ${{ needs.resolve.outputs.patchright }}
           CAIRN_BEACON_TEST_DATABASE_URL: postgres://cairn:test-only@127.0.0.1:5432/cairn_beacon_test
           CAIRN_SMOKE_BEACON_BINARY: beacon-smoke-bin/cairn-beacon
         run: |
@@ -1364,6 +1368,7 @@ jobs:
             ANTIGRAVITY_VERSION=${{ needs.resolve.outputs.antigravity }}
             ANTIGRAVITY_URL=${{ needs.resolve.outputs.antigravity-url }}
             ANTIGRAVITY_SHA512=${{ needs.resolve.outputs.antigravity-sha512 }}
+            PATCHRIGHT_VERSION=${{ needs.resolve.outputs.patchright }}
           cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/cairn:buildcache
           cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/cairn:buildcache,mode=max,compression=zstd,compression-level=3,ignore-error=true
           secrets: github_token=${{ github.token }}
@@ -1416,6 +1421,7 @@ jobs:
           CLAUDE_VERSION: ${{ needs.resolve.outputs.claude }}
           OPENCODE_VERSION: ${{ needs.resolve.outputs.opencode }}
           ANTIGRAVITY_VERSION: ${{ needs.resolve.outputs.antigravity }}
+          PATCHRIGHT_VERSION: ${{ needs.resolve.outputs.patchright }}
           SERVED_FOUND: ${{ needs.resolve.outputs.served-found }}
           SERVED_CODEX: ${{ needs.resolve.outputs.served-codex }}
           SERVED_CLAUDE: ${{ needs.resolve.outputs.served-claude }}

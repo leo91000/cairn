@@ -232,6 +232,15 @@ pub(crate) async fn run_scoped(s: &Arc<Service>, run: &str, request: Request) ->
         }
         return crate::plugins::command_response(s, request).await;
     }
+    if request.uri().path() == "/browser-profile" {
+        let granted = crate::mcps::granted_run(s, &bearer(&request)).await?;
+        if granted.as_deref() != Some(run) {
+            return Err(Error::unauthorized(
+                "Browser profile access expired or was revoked.",
+            ));
+        }
+        return crate::browser_profiles::channel_response(s, request).await;
+    }
     let endpoint = Endpoint::of(request.uri().path());
     if !matches!(
         endpoint,

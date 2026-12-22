@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { Agent } from '../../../../packages/contracts/contracts'
+import type { AgentBrowserProfile } from '../../../../packages/contracts/generated/typescript/AgentBrowserProfile'
 import type { CreateAgentInput } from '../../../../packages/contracts/generated/typescript/CreateAgentInput'
 import type { PluginResourceRef } from '../../../../packages/contracts/generated/typescript/PluginResourceRef'
 import type { ReplaceAgentInput } from '../../../../packages/contracts/generated/typescript/ReplaceAgentInput'
@@ -27,7 +28,9 @@ import { providers as codingAgents } from '../../../../packages/contracts/accoun
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { createAgent } from '../../../../packages/contracts/generated/createAgent'
 import { deleteAgent } from '../../../../packages/contracts/generated/deleteAgent'
+import { deleteAgentBrowserProfile } from '../../../../packages/contracts/generated/deleteAgentBrowserProfile'
 import { getAgent } from '../../../../packages/contracts/generated/getAgent'
+import { getAgentBrowserProfile } from '../../../../packages/contracts/generated/getAgentBrowserProfile'
 import { getAgentPluginGrants } from '../../../../packages/contracts/generated/getAgentPluginGrants'
 import { listAgents } from '../../../../packages/contracts/generated/listAgents'
 import { listPluginPackages } from '../../../../packages/contracts/generated/listPluginPackages'
@@ -172,6 +175,11 @@ const reviewError = ref('')
 const leaving = ref(false)
 const { pendingLeave, confirmLeave, resolveLeave } = useDiscardNavigation()
 const deleting = ref(false)
+const browserProfile = ref<AgentBrowserProfile | null>(null)
+const browserProfileLoading = ref(false)
+const browserProfileError = ref('')
+const deletingBrowserProfile = ref(false)
+const confirmDeleteBrowserProfile = ref(false)
 // Account access applies immediately and never joins the unsaved profile draft.
 const people = useAgentPeople(computed(() => isNew.value || notFound.value ? null : id.value))
 // Until access loads, the overview neither claims the agent is private nor shared.
@@ -255,7 +263,43 @@ const pluginSummary = computed(() => {
 
   return [...counts].map(([name, count]) => name === '1Password' ? `1Password: ${count} ${count === 1 ? 'account' : 'accounts'}` : count > 1 ? `${name} (${count})` : name).join(' · ')
 })
-const powers = computed(() => exclusiveNodes.value.length + Number(access.value.installation) + Number(access.value.delegation))
+const powers = computed(() => exclusiveNodes.value.length + Number(access.value.installation) + Number(access.value.delegation) + Number(access.value.browser))
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024)
+    return `${bytes} B`
+  if (bytes < 1024 * 1024)
+    return `${(bytes / 1024).toFixed(1)} KiB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
+}
+
+const browserProfileSummary = computed(() => {
+  if (!access.value.browser)
+    return browserProfile.value?.hasProfile ? 'Off · encrypted profile stored' : 'Cannot use the managed Patchright browser'
+  if (isNew.value)
+    return 'Managed Patchright Chromium with an encrypted persistent profile'
+  if (browserProfileLoading.value)
+    return 'Managed Patchright Chromium · checking profile…'
+  if (browserProfileError.value)
+    return 'Managed Patchright Chromium · profile status unavailable'
+  if (!browserProfile.value?.hasProfile)
+    return 'Managed Patchright Chromium · no saved session yet'
+  const parts = [`Encrypted profile (${formatBytes(browserProfile.value.sizeBytes)})`]
+  if (browserProfile.value.inUse)
+    parts.push('in use')
+  return parts.join(' · ')
+})
+
+const browserProfileDetail = computed(() => {
+  if (!browserProfile.value?.hasProfile)
+    return 'No saved profile yet. Cookies and site storage are encrypted and stored automatically after the first browser session.'
+  const parts = [`Encrypted archive: ${formatBytes(browserProfile.value.sizeBytes)}`]
+  if (browserProfile.value.updatedAt)
+    parts.push(`updated ${new Date(browserProfile.value.updatedAt).toLocaleString()}`)
+  if (browserProfile.value.inUse)
+    parts.push('currently in use by an active conversation')
+  return parts.join(' · ')
+})
 const mcpCount = computed(() => access.value.mcps === null ? state.mcps.length : access.value.mcps.length)
 // Connections whose tools are limited to a chosen few, also under "All, including future".
 const limitedMcps = computed(() => state.mcps.filter(connection => connection.id in access.value.mcpTools && (access.value.mcps === null || access.value.mcps.includes(connection.id))))
@@ -276,7 +320,7 @@ const summaries = computed<Record<SectionId, { short: string, long: string }>>((
     ? { short: 'Unavailable', long: 'Not loaded' }
     : { short: `${backend.value === 'native' ? 'Native · ' : ''}${short(access.value.nodes, availableNodes.value.length)}`, long: `${backend.value === 'native' ? 'Native process · ' : ''}${selectionSummary(access.value.nodes, availableNodes.value.length)}${exclusiveNodes.value.length ? ` · exclusive on ${exclusiveNodes.value.length}` : ''}` },
   sandbox: { short: sandbox.value.label, long: sandbox.value.label },
-  powers: { short: powers.value ? String(powers.value) : nodesError.value ? 'Unavailable' : 'None', long: [nodesError.value ? 'Exclusive reservation not loaded' : exclusiveNodes.value.length ? 'Exclusive reservation' : '', access.value.installation ? 'Installation management' : '', access.value.delegation ? 'Task delegation' : ''].filter(Boolean).join(' · ') || 'None' },
+  powers: { short: powers.value ? String(powers.value) : nodesError.value ? 'Unavailable' : 'None', long: [nodesError.value ? 'Exclusive reservation not loaded' : exclusiveNodes.value.length ? 'Exclusive reservation' : '', access.value.installation ? 'Installation management' : '', access.value.delegation ? 'Task delegation' : '', access.value.browser ? 'Patchright browser' : ''].filter(Boolean).join(' · ') || 'None' },
   advanced: { short: draft.value.timeoutMinutes ? `${draft.value.timeoutMinutes} min` : '', long: draft.value.timeoutMinutes ? `Time limit: ${draft.value.timeoutMinutes} minutes` : 'No time limit' },
 }))
 
@@ -358,6 +402,15 @@ const overview = computed(() => [
         summary: access.value.delegation ? 'On' : 'Off',
         detail: access.value.delegation ? 'Starts conversations on other coding agents and models that report back to it' : 'Cannot hand tasks to other conversations',
         chip: access.value.delegation ? { tone: 'power' as const, label: 'Power' } : undefined,
+        power: true,
+      },
+      {
+        id: 'browser',
+        section: 'powers' as const,
+        title: 'Browser (Patchright)',
+        summary: access.value.browser ? 'On' : 'Off',
+        detail: browserProfileSummary.value,
+        chip: access.value.browser ? { tone: 'power' as const, label: 'Power' } : undefined,
         power: true,
       },
       {
@@ -518,6 +571,43 @@ async function retryNodes() {
   }
 }
 
+async function loadBrowserProfile(targetId = agent.value?.id ?? id.value) {
+  if (isNew.value && !agent.value)
+    return
+  browserProfileLoading.value = true
+  browserProfileError.value = ''
+  try {
+    browserProfile.value = await getAgentBrowserProfile(api, { agentId: targetId })
+  }
+  catch (e) {
+    browserProfileError.value = (e as Error).message || 'Browser profile status could not be loaded.'
+  }
+  finally {
+    browserProfileLoading.value = false
+  }
+}
+
+async function clearBrowserProfile() {
+  if (isNew.value || deletingBrowserProfile.value)
+    return
+  deletingBrowserProfile.value = true
+  browserProfileError.value = ''
+  try {
+    const result = await deleteAgentBrowserProfile(api, { agentId: agent.value?.id ?? id.value })
+    analytics.track('agent_browser_profile_deleted', { had_profile: result.deleted })
+    confirmDeleteBrowserProfile.value = false
+    notify(result.deleted ? 'Browser profile deleted' : 'No browser profile was stored')
+    await loadBrowserProfile()
+  }
+  catch (e) {
+    browserProfileError.value = (e as Error).message || 'Could not delete browser profile.'
+    confirmDeleteBrowserProfile.value = false
+  }
+  finally {
+    deletingBrowserProfile.value = false
+  }
+}
+
 async function loadGrants(expectedAgent = agent.value): Promise<boolean> {
   if (isNew.value && !agent.value)
     return true
@@ -646,6 +736,7 @@ async function load() {
 
       apply(found)
       await loadGrants()
+      void loadBrowserProfile()
       void loadSuspension()
       void people.load()
     }
@@ -941,6 +1032,7 @@ async function commit(reapprove: string[]) {
   }
 
   suspended.value = []
+  void loadBrowserProfile(result.id)
   void loadSuspension()
 }
 
@@ -1526,6 +1618,40 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 </div>
                 <UiSwitch v-model="draft.access.delegation" power label="Task delegation" />
               </div>
+              <div class="grid gap-3 rounded-xl border border-power/30 bg-surface px-5 py-4 phone:px-4">
+                <div class="flex items-center justify-between gap-4">
+                  <div class="min-w-0">
+                    <p class="flex flex-wrap items-center gap-2 text-sm font-semibold">
+                      Browser (Patchright Chromium)<AccessChip v-if="access.browser" tone="power">
+                        Power
+                      </AccessChip>
+                    </p>
+                    <p class="mt-1 text-xs leading-relaxed text-muted">
+                      Provides the managed cairn_browser MCP server (Patchright Chromium) as the default browser in Firecracker VMs and native nodes, with an encrypted persistent profile shared across this agent’s conversations. Credentials are injected via Cairn secret references (such as 1Password) and CAPTCHA challenges stop and ask a person.
+                    </p>
+                  </div>
+                  <UiSwitch v-model="draft.access.browser" power label="Browser (Patchright)" />
+                </div>
+                <div v-if="!isNew" class="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
+                  <div class="min-w-0">
+                    <p class="text-xs font-medium text-ink">
+                      Persistent browser profile
+                    </p>
+                    <p class="mt-0.5 text-xs text-muted">
+                      {{ browserProfileLoading ? 'Checking profile…' : browserProfileError ? browserProfileError : browserProfileDetail }}
+                    </p>
+                  </div>
+                  <UiButton
+                    v-if="browserProfile?.hasProfile"
+                    size="small"
+                    variant="danger"
+                    :disabled="browserProfile.inUse || deletingBrowserProfile"
+                    @click="confirmDeleteBrowserProfile = true"
+                  >
+                    {{ deletingBrowserProfile ? 'Deleting…' : 'Delete profile' }}
+                  </UiButton>
+                </div>
+              </div>
               <div class="flex items-center justify-between gap-4 rounded-xl border border-power/30 bg-surface px-5 py-4 phone:px-4">
                 <div class="min-w-0">
                   <p class="text-sm font-semibold">
@@ -1653,6 +1779,21 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
         </UiButton>
         <UiButton variant="danger" @click="resolveLeave(true)">
           Discard changes
+        </UiButton>
+      </footer>
+    </Modal>
+    <Modal v-if="confirmDeleteBrowserProfile" title="Delete persistent browser profile?" @close="!deletingBrowserProfile && (confirmDeleteBrowserProfile = false)">
+      <div class="px-6.5 py-6 phone:p-5">
+        <p class="text-sm">
+          Delete the encrypted Chromium profile stored for “{{ saved.name }}”? All saved browser cookies, sessions and site storage for this agent will be permanently removed.
+        </p>
+      </div>
+      <footer class="modal-actions sticky bottom-0 flex justify-end gap-2.5 border-t border-line bg-surface px-6.5 py-4.5 phone:flex-wrap phone:px-5 phone:py-4">
+        <UiButton :disabled="deletingBrowserProfile" @click="confirmDeleteBrowserProfile = false">
+          Cancel
+        </UiButton>
+        <UiButton variant="danger" :disabled="deletingBrowserProfile" @click="clearBrowserProfile">
+          {{ deletingBrowserProfile ? 'Deleting…' : 'Delete profile' }}
         </UiButton>
       </footer>
     </Modal>

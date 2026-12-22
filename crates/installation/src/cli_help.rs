@@ -177,6 +177,11 @@ const RUNTIME: &[Command] = &[
         details: "Private stdin/stdout protocol. Started by Cairn; not an interactive command.",
     },
     Command {
+        usage: "browser-mcp",
+        description: "Run the managed Patchright browser MCP server for an active conversation.",
+        details: "Started by the coding agent inside a Cairn conversation when browser access is enabled.\nSpeaks MCP over stdin/stdout and synchronizes the agent's encrypted browser profile.",
+    },
+    Command {
         usage: "antigravity-hook <policy-path>",
         description: "Decide one Antigravity tool call for Cairn's hook policy.",
         details: "Run by the Antigravity CLI before each tool call; not an interactive command.",

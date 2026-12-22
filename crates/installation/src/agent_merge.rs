@@ -59,7 +59,8 @@ impl Service {
             Err(error) => return Err(error),
         };
         let held_resource_authority = resource_authority.clone();
-        self.memberships
+        let merged = self
+            .memberships
             .merge_agents_live(
                 self,
                 input,
@@ -71,7 +72,14 @@ impl Service {
                 }),
                 resource_authority.clone(),
             )
-            .await
+            .await?;
+        if merged.deleted {
+            crate::browser_profiles::BrowserProfiles::remove_file_sync(
+                &self.config.data_dir,
+                &source,
+            );
+        }
+        Ok(merged)
     }
 }
 

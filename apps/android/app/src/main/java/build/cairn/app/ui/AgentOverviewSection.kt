@@ -376,9 +376,12 @@ internal fun AgentOverview(
             AgentSection.Powers,
             when {
                 !resources.nodesLoaded -> NOT_LOADED
-                exclusive.isEmpty() && !access.installation && access.delegation != true -> "Aucun"
+                exclusive.isEmpty() &&
+                    !access.installation &&
+                    access.delegation != true &&
+                    !access.browser -> "Aucun"
                 exclusive.isEmpty() -> ""
-                access.installation || access.delegation == true -> ""
+                access.installation || access.delegation == true || access.browser -> ""
                 else -> "· gestion désactivée"
             },
             changed = AgentSection.Powers in changed,
@@ -386,6 +389,7 @@ internal fun AgentOverview(
                 if (exclusive.isNotEmpty()) PowerChip("Exclusivité")
                 if (access.installation) PowerChip("Gestion de l’installation")
                 if (access.delegation == true) PowerChip("Délégation de tâches")
+                if (access.browser) PowerChip("Navigateur (Patchright)")
             },
         ) {
             open(AgentSection.Powers)

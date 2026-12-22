@@ -631,10 +631,17 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             Python environments. Do not upgrade project pins unless the task requests \
             it."
     };
+    let browser = if !crate::chats::planning(run)
+        && crate::service::policy(&run["snapshot"]["agent"])["browser"] == true
+    {
+        crate::browser_profiles::INSTRUCTIONS
+    } else {
+        ""
+    };
     let prompt = format!(
         "{}\n\n{}\n\nAuthorized projects (open only those needed for the task; \
             unopened repositories are not on disk):\n{}\n\n{tooling}\n{storage}\n\nSelected skills (read a skill's SKILL.md before using it; its \
-            scripts and references sit beside it):\n{skills}\n\n{plugins}\n\nRun this task to completion within \
+            scripts and references sit beside it):\n{skills}\n\n{plugins}\n{browser}\n\nRun this task to completion within \
             its stated scope. Preserve unrelated files. Do not expose credentials. \
             {interaction}\n{presentation}{deliverables}{requested}\n{waiting}{delegation} All task-authorized effects such as creating \
             PRs or releasing must follow their checks. Use .agents/skills for skills. \

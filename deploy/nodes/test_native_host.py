@@ -18,12 +18,27 @@ SPEC.loader.exec_module(host)
 
 
 def release(**changes):
-    value = dict(sha256='a' * 64, toolsSha256='b' * 64, size=3, toolsSize=3,
-                 os='linux', arch='x86_64', nativeHostProtocol=3,
+    value = dict(sha256='a' * 64, toolsSha256='b' * 64, browserSha256='c' * 64,
+                 size=3, toolsSize=3, browserSize=3,
+                 os='linux', arch='x86_64', nativeHostProtocol=4,
                  runtimeId='synthetic-runtime',
-                 binaryPath='/internal/nodes/native-binary', toolsPath='/internal/nodes/native-tools')
+                 binaryPath='/internal/nodes/native-binary',
+                 toolsPath='/internal/nodes/native-tools',
+                 browserPath='/internal/nodes/native-browser')
     value.update(changes)
     return value
+
+
+def write_browser_bundle(archive, files=None, **manifest):
+    files = files or {'mcp-server.mjs': b'// mcp', 'browsers/chromium/chrome': b'bin'}
+    entries = []
+    with zipfile.ZipFile(archive, 'w') as bundle:
+        for rel, payload in files.items():
+            mode = '0555' if rel.endswith('chrome') else '0444'
+            entries.append(dict(path=rel, size=len(payload), mode=mode, sha256=hashlib.sha256(payload).hexdigest()))
+            bundle.writestr(rel, payload)
+        bundle.writestr('manifest.json', json.dumps(dict(version=1, os='linux', arch='x86_64', patchright='1.66.1', files=entries, **manifest)))
+    return entries
 
 
 def write_bundle(archive, files, **manifest):
@@ -190,10 +205,16 @@ class NativeHostTests(unittest.TestCase):
         stage.mkdir()
         binary = b'#!/bin/sh\nexit 0\n'
         write_bundle(stage / 'tools.zip', {**{name: b'tool' for name in TOOLS}, 'agy': b'antigravity'})
-        payloads = {'/internal/nodes/native-binary': binary, '/internal/nodes/native-tools': (stage / 'tools.zip').read_bytes()}
+        write_browser_bundle(stage / 'browser.zip')
+        payloads = {
+            '/internal/nodes/native-binary': binary,
+            '/internal/nodes/native-tools': (stage / 'tools.zip').read_bytes(),
+            '/internal/nodes/native-browser': (stage / 'browser.zip').read_bytes(),
+        }
         digest = lambda data: hashlib.sha256(data).hexdigest()
         metadata = release(sha256=digest(binary), size=len(binary),
-                         toolsSha256=digest(payloads['/internal/nodes/native-tools']), toolsSize=len(payloads['/internal/nodes/native-tools']))
+                         toolsSha256=digest(payloads['/internal/nodes/native-tools']), toolsSize=len(payloads['/internal/nodes/native-tools']),
+                         browserSha256=digest(payloads['/internal/nodes/native-browser']), browserSize=len(payloads['/internal/nodes/native-browser']))
         requested = []
 
         def request(_manager, endpoint, _payload=None, _token=None):
@@ -402,7 +423,7 @@ class NativeHostTests(unittest.TestCase):
         self.assertIn('restart cairn-native-node', error.exception.diagnostic)
         self.assertNotIn('synthetic-private-credential', error.exception.diagnostic)
         with self.assertRaises(host.PrerequisiteError):
-            host.validate_release(release(nativeHostProtocol=4))
+            host.validate_release(release(nativeHostProtocol=5))
         with patch.object(host.HTTP, 'open', side_effect=refusal), self.assertRaises(host.urllib.error.HTTPError):
             host.json_request('https://manager.test', '/internal/nodes/maintenance')
 
@@ -592,7 +613,7 @@ class NativeHostTests(unittest.TestCase):
 
             def open_release(request, timeout):
                 self.assertEqual(request.selector, '/internal/nodes/native-release')
-                self.assertEqual(json.loads(request.data), {'nativeHostProtocol': 3})
+                self.assertEqual(json.loads(request.data), {'nativeHostProtocol': 4})
                 if len(delays) == len(outcomes):
                     host.STOP = True
                     return io.BytesIO(json.dumps(current).encode())
@@ -669,7 +690,7 @@ class NativeHostTests(unittest.TestCase):
                     nonlocal maintenance
                     if path.endswith('/native-release'):
                         # The manager learns that this supervisor speaks the current protocol.
-                        self.assertEqual({'nativeHostProtocol': 3}, body)
+                        self.assertEqual({'nativeHostProtocol': 4}, body)
                         return candidate_release
                     self.assertEqual(token, 'synthetic-node-token')
                     if body['action'] == 'drain':

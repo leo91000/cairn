@@ -444,6 +444,34 @@ class AgentEditingTest {
     }
 
     @Test
+    fun browserIsAReviewedPower() {
+        val granted = agent.copy(access = agent.access.copy(browser = true))
+        val added =
+            agentReview(
+                agent,
+                granted,
+                resources,
+                AgentPreview(
+                    runs = AgentPreviewRuns(queued = 0, running = 0),
+                    delegations = emptyList(),
+                ),
+            )
+        assertEquals(ReviewKind.Power, added.single().kind)
+        assertTrue(added.single().text.startsWith("Ajout : navigateur Patchright."))
+        assertEquals(listOf("navigateur Patchright"), agentReductions(granted, agent, resources))
+        assertEquals(
+            JsonPrimitive(false),
+            agentSaveBody(agent)["settings"]!!.jsonObject["access"]!!.jsonObject["browser"],
+        )
+        assertEquals(
+            JsonPrimitive(true),
+            agentSaveBody(granted)["settings"]!!.jsonObject["access"]!!.jsonObject["browser"],
+        )
+        assertEquals(listOf(AgentSection.Powers), agentChanges(agent, AgentDraft(granted)))
+        assertEquals(AgentSection.Powers, sectionOfError("Browser profile is currently in use"))
+    }
+
+    @Test
     fun reviewListsAccountsAndHookRulesThatReceiveNewRights() {
         val original = agent.copy(plugins = emptyList())
         val edited = original.copy(plugins = listOf("prod"))

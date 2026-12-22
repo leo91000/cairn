@@ -38,7 +38,7 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-pub(crate) const DATABASE_VERSION: i64 = 47;
+pub(crate) const DATABASE_VERSION: i64 = 48;
 
 /// Connections that take their next job from one queue. A slow read occupies
 /// only its own connection: the next job goes to whichever is free.
@@ -146,6 +146,7 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,created_at
                 tx.execute_batch(crate::plugins::hooks::SCHEMA)?;
                 crate::plugins::registry::initialize(&Db(&tx))?;
                 tx.execute_batch(crate::agent_grants::SCHEMA)?;
+                tx.execute_batch(crate::browser_profiles::SCHEMA)?;
                 tx.execute_batch(crate::plugins::grants::SCHEMA)?;
                 tx.execute_batch(crate::rules::SCHEMA)?;
                 tx.execute_batch(crate::rules::engine::SCHEMA)?;
@@ -218,6 +219,21 @@ CREATE INDEX IF NOT EXISTS events_steps ON events(chat_id,json_extract(payload,'
                      WHERE status IN ('completed','failed','stopped') AND cursor='{}'",
                     [serde_json::to_string(&cursor)?],
                 )?;
+            }
+
+            if (39..=47).contains(&version) {
+                let has_browser: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_permissions') WHERE name='browser')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !has_browser {
+                    tx.execute(
+                        "ALTER TABLE agent_permissions ADD COLUMN browser INTEGER NOT NULL DEFAULT 0 CHECK(browser IN (0,1))",
+                        [],
+                    )?;
+                }
+                tx.execute_batch(crate::browser_profiles::SCHEMA)?;
             }
 
             tx.pragma_update(None, "user_version", DATABASE_VERSION)?;

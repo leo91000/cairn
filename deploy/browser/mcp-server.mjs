@@ -1,0 +1,211 @@
+#!/usr/bin/env node
+// Stdio JSON-RPC 2.0 MCP server for Cairn's managed Patchright Chromium browser.
+
+import process from 'node:process'
+import readline from 'node:readline'
+import { BrowserSession } from './lib/session.mjs'
+import { BROWSER_TOOL_DEFINITIONS } from './tools.mjs'
+
+const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05']
+const SERVER_INFO = {
+  name: 'cairn_browser',
+  version: process.env.APP_PATCHRIGHT_VERSION || '1.0.0',
+}
+
+function writeFrame(frame) {
+  process.stdout.write(`${JSON.stringify(frame)}\n`)
+}
+
+function successResult(structured) {
+  return {
+    content: [{ type: 'text', text: JSON.stringify(structured, null, 2) }],
+    structuredContent: structured,
+  }
+}
+
+function errorResult(message) {
+  return {
+    content: [{ type: 'text', text: message }],
+    isError: true,
+  }
+}
+
+export function createHandler(session = new BrowserSession()) {
+  let queue = Promise.resolve()
+
+  async function callTool(name, args = {}) {
+    switch (name) {
+      case 'browser_navigate':
+        return session.navigate(args)
+      case 'browser_snapshot':
+        return session.snapshot(args)
+      case 'browser_click':
+        return session.click(args)
+      case 'browser_fill':
+        return session.fill(args)
+      case 'browser_fill_secret':
+        return session.fillSecret(args)
+      case 'browser_select':
+        return session.select(args)
+      case 'browser_press':
+        return session.press(args)
+      case 'browser_wait':
+        return session.wait(args)
+      case 'browser_history':
+        return session.history(args)
+      case 'browser_tabs':
+        return session.tabs(args)
+      case 'browser_network':
+        return session.getNetwork(args)
+      case 'browser_page_errors':
+        return session.getPageErrors(args)
+      case 'browser_screenshot':
+        return session.screenshot(args)
+      case 'browser_evaluate':
+        return session.evaluate(args)
+      case 'browser_save_session':
+        return session.saveSession()
+      case 'browser_close':
+        return session.close()
+      default:
+        throw new Error(`Unknown browser tool: ${name}`)
+    }
+  }
+
+  async function handleMessage(message) {
+    if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
+      if (message && 'id' in message) {
+        return {
+          jsonrpc: '2.0',
+          id: message.id,
+          error: { code: -32600, message: 'Invalid Request' },
+        }
+      }
+
+      return null
+    }
+
+    const { id, method, params = {} } = message
+    if (id === undefined)
+      return null
+
+    try {
+      if (method === 'initialize') {
+        const requested = params?.protocolVersion
+        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
+          ? requested
+          : SUPPORTED_PROTOCOL_VERSIONS[0]
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo: SERVER_INFO,
+          },
+        }
+      }
+
+      if (method === 'ping')
+        return { jsonrpc: '2.0', id, result: {} }
+      if (method === 'tools/list')
+        return { jsonrpc: '2.0', id, result: { tools: BROWSER_TOOL_DEFINITIONS } }
+      if (method === 'resources/list')
+        return { jsonrpc: '2.0', id, result: { resources: [] } }
+      if (method === 'resources/templates/list')
+        return { jsonrpc: '2.0', id, result: { resourceTemplates: [] } }
+      if (method === 'prompts/list')
+        return { jsonrpc: '2.0', id, result: { prompts: [] } }
+      if (method === 'tools/call') {
+        const toolName = params?.name
+        const toolArgs = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {}
+        try {
+          const result = await callTool(toolName, toolArgs)
+          return { jsonrpc: '2.0', id, result: successResult(result) }
+        }
+        catch (error) {
+          const safeMessage = session.redactor.redactString(error?.message || 'Browser action failed.')
+          return { jsonrpc: '2.0', id, result: errorResult(safeMessage) }
+        }
+      }
+
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `Method not found: ${method}` },
+      }
+    }
+    catch (error) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32603,
+          message: session.redactor.redactString(error?.message || 'Internal error'),
+        },
+      }
+    }
+  }
+
+  return {
+    session,
+    dispatch(message) {
+      const next = queue.then(() => handleMessage(message))
+      queue = next.then(() => {}, () => {})
+      return next
+    },
+  }
+}
+
+async function main() {
+  const session = new BrowserSession()
+  const handler = createHandler(session)
+  let shuttingDown = false
+
+  async function shutdown(code = 0) {
+    if (shuttingDown)
+      return
+    shuttingDown = true
+    await session.close().catch(() => {})
+    process.exit(code)
+  }
+
+  process.on('SIGTERM', () => {
+    void shutdown(0)
+  })
+  process.on('SIGINT', () => {
+    void shutdown(0)
+  })
+
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+  rl.on('line', (line) => {
+    const trimmed = line.trim()
+    if (!trimmed)
+      return
+    let parsed
+    try {
+      parsed = JSON.parse(trimmed)
+    }
+    catch {
+      writeFrame({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Parse error' },
+      })
+      return
+    }
+
+    void handler.dispatch(parsed).then((response) => {
+      if (response)
+        writeFrame(response)
+    })
+  })
+
+  rl.on('close', () => {
+    void shutdown(0)
+  })
+}
+
+if (import.meta.main) {
+  void main()
+}

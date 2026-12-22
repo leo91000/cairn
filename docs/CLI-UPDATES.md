@@ -13,6 +13,7 @@ before deciding whether to reuse an image. It prints JSON and, when
 | Claude Code | npm `@anthropic-ai/claude-code` | dist-tag `stable` | catalog, usage, turn, resumption, plan-turn boundary, side questions |
 | OpenCode | npm `@opencode/cli` | dist-tag `latest` | catalog, turn, resumption |
 | Antigravity | Google updater manifest `linux_amd64.json` | current release only | `tests/antigravity.rs` |
+| Patchright | npm `patchright` | dist-tag `latest` | `scripts/tests/browser-mcp.test.mjs` and container/native browser smoke |
 | GitHub CLI | GitHub `cli/cli` latest release | not draft or prerelease | none |
 
 Tools configured with a dist-tag follow it into new minor and major releases.
@@ -58,10 +59,15 @@ CI also tests that sessions of the release production serves resume on the older
 resolved one, and back.
 
 There are no default agent tool versions in the Dockerfile. CI passes the resolved
-`CODEX_VERSION`, `GH_VERSION`, `CLAUDE_VERSION`, `OPENCODE_VERSION` and
-`ANTIGRAVITY_VERSION` build arguments, with `ANTIGRAVITY_URL` and
+`CODEX_VERSION`, `GH_VERSION`, `CLAUDE_VERSION`, `OPENCODE_VERSION`, `ANTIGRAVITY_VERSION`
+and `PATCHRIGHT_VERSION` build arguments, with `ANTIGRAVITY_URL` and
 `ANTIGRAVITY_SHA512`. The image build installs each tool at that exact version and
-fails unless its `--version` output matches. The Antigravity archive must match
+fails unless its `--version` output matches (and for Patchright, its installed npm
+package version matches and Chromium is preinstalled in `/opt/cairn-browser/browsers`).
+Native nodes also receive a separate content-addressed browser bundle
+`/opt/cairn-native-browser.zip` (within 1 GiB extracted and 512 MiB downloaded),
+cached independently of `/opt/cairn-native-tools.zip` so coding-agent updates do not
+re-download Chromium ([ADR-0101](adr/0101-patchright-browser-for-agents.md)). The Antigravity archive must match
 its SHA-512 first. The image records the versions as
 `APP_*_VERSION`. `/health` reports them under `tools`. The container smoke test
 checks that they equal the versions CI resolved. Native node bundles

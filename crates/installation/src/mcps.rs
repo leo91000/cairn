@@ -316,6 +316,34 @@ impl RunConfiguration {
             },
         );
     }
+
+    fn add_browser(&mut self, origin: &str, token: &str) {
+        let mut env = BTreeMap::from([
+            (
+                crate::plugins::cli::ORIGIN_ENV.to_owned(),
+                origin.to_owned(),
+            ),
+            (RUN_TOKEN_ENV.to_owned(), token.to_owned()),
+        ]);
+        if let Ok(dir) = std::env::var(crate::browser_profiles::BROWSER_DIR_ENV)
+            && !dir.trim().is_empty()
+        {
+            env.insert(crate::browser_profiles::BROWSER_DIR_ENV.to_owned(), dir);
+        }
+        self.native.servers.insert(
+            "cairn_browser".into(),
+            crate::coding_agent::mcp::Server::Stdio {
+                command: "cairn".into(),
+                args: vec!["browser-mcp".into()],
+                env,
+                enabled_tools: None,
+                tools: crate::browser_profiles::BROWSER_TOOLS
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect(),
+            },
+        );
+    }
 }
 
 /// Tools exposed to the agent: its per-connection selection, restricted to the
@@ -1316,6 +1344,9 @@ impl Mcps {
         if installation {
             configuration.add_internal(origin, "cairn_installation", "/mcp-installation", None);
         }
+        if access["browser"] == true && !planning {
+            configuration.add_browser(origin, &token);
+        }
         configuration.env.insert(RUN_TOKEN_ENV, token.clone());
         let grant = RunGrant {
             run_id: text(run, "chatId").to_owned(),
@@ -1378,6 +1409,7 @@ impl Mcps {
     }
 
     pub async fn revoke_run(&self, s: &Service, id: &str) -> Result<()> {
+        s.browser_profiles.release_for_run(id);
         let id = id.to_owned();
         s.store.write(move |db| db.revoke_mcp_run(&id)).await
     }

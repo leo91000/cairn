@@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class AccessPolicy(
     val backend: String = "firecracker",
+    val browser: Boolean = false,
     val delegation: Boolean = false,
     val installation: Boolean = false,
     val mcpTools: McpTools,

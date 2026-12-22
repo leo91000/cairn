@@ -137,6 +137,12 @@ async fn record_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Res
         ("GET", ["agents", id, "accounts"]) => {
             Some(("list_agent_accounts", json!({ "agentId": id })))
         }
+        ("GET", ["agents", id, "browser-profile"]) => {
+            Some(("get_agent_browser_profile", json!({ "agentId": id })))
+        }
+        ("DELETE", ["agents", id, "browser-profile"]) => {
+            Some(("delete_agent_browser_profile", json!({ "agentId": id })))
+        }
         ("POST", ["agents", id, "avatar", "upload"]) => {
             if input.body["agentId"] != *id {
                 return Err(Error::bad("Agent identity does not match the path."));

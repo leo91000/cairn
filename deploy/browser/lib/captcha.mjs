@@ -1,0 +1,159 @@
+// Detects CAPTCHA and human-verification gates and refuses interacting with them.
+// Cairn agents must stop and ask the user via cairn_workspace.ask_questions instead.
+
+const CAPTCHA_URL_PATTERNS = [
+  { kind: 'cloudflare_turnstile', pattern: /challenges\.cloudflare\.com|\/cdn-cgi\/challenge-platform/i },
+  { kind: 'recaptcha', pattern: /(?:google\.com|recaptcha\.net)\/recaptcha/i },
+  { kind: 'hcaptcha', pattern: /hcaptcha\.com\/(?:captcha|1\/api)/i },
+  { kind: 'datadome', pattern: /captcha-delivery\.com|geo\.captcha-delivery\.com/i },
+  { kind: 'arkose', pattern: /arkoselabs\.com|funcaptcha\.com/i },
+  { kind: 'aws_waf', pattern: /awswaf\.com\/.*captcha|captcha\.awswaf\.com/i },
+]
+
+const CAPTCHA_SELECTOR_PATTERNS = [
+  'cf-turnstile',
+  'challenge-running',
+  'challenge-stage',
+  'g-recaptcha',
+  'h-captcha',
+  'recaptcha',
+  'hcaptcha',
+  'altcha-widget',
+  'funcaptcha',
+  'arkose',
+  'datadome',
+  'captcha-container',
+]
+
+const CAPTCHA_TEXT_PATTERNS = [
+  /verify you are human/i,
+  /confirm you are human/i,
+  /checking if the site connection is secure/i,
+  /just a moment\.{0,3}/i,
+  /v[ée]rifiez que vous [êe]tes (?:un )?humain/i,
+  /je ne suis pas un robot/i,
+  /i['’]?m not a robot/i,
+  /complete the security check/i,
+  /please complete the captcha/i,
+  /veuillez compl[ée]ter le captcha/i,
+  /attention required!\s*\|\s*cloudflare/i,
+  /press & hold to confirm you are a human/i,
+]
+
+export function isCaptchaSelector(selector) {
+  if (typeof selector !== 'string')
+    return false
+  const lower = selector.toLowerCase()
+  return CAPTCHA_SELECTOR_PATTERNS.some(token => lower.includes(token))
+}
+
+export function detectCaptchaFromMetadata({
+  url = '',
+  title = '',
+  frameUrls = [],
+  selectors = [],
+  text = '',
+}) {
+  for (const candidate of [url, ...frameUrls]) {
+    for (const { kind, pattern } of CAPTCHA_URL_PATTERNS) {
+      if (pattern.test(candidate)) {
+        return {
+          required: true,
+          kind,
+          reason: `Human verification (${kind}) detected on this page.`,
+        }
+      }
+    }
+  }
+
+  for (const sel of selectors) {
+    if (isCaptchaSelector(sel)) {
+      return {
+        required: true,
+        kind: 'captcha_widget',
+        reason: `Human verification widget (${sel}) detected on this page.`,
+      }
+    }
+  }
+
+  const combinedText = `${title}\n${text}`
+  for (const pattern of CAPTCHA_TEXT_PATTERNS) {
+    if (pattern.test(combinedText)) {
+      return {
+        required: true,
+        kind: 'human_verification',
+        reason: 'Human verification challenge detected on this page.',
+      }
+    }
+  }
+
+  return { required: false, kind: null, reason: null }
+}
+
+export async function inspectPageCaptcha(page) {
+  const url = page.url()
+  let title = ''
+  try {
+    title = await page.title()
+  }
+  catch {
+    title = ''
+  }
+
+  const frameUrls = page.frames().map(frame => frame.url()).filter(Boolean)
+
+  let domSignals = { selectors: [], text: '' }
+  try {
+    domSignals = await page.evaluate(() => {
+      const checks = [
+        '.cf-turnstile',
+        '#challenge-running',
+        '#challenge-stage',
+        '.g-recaptcha',
+        '#g-recaptcha',
+        '.h-captcha',
+        'altcha-widget',
+        'iframe[src*="recaptcha"]',
+        'iframe[src*="hcaptcha"]',
+        'iframe[src*="challenges.cloudflare.com"]',
+        'iframe[src*="captcha-delivery.com"]',
+        'iframe[src*="arkoselabs.com"]',
+        '[data-sitekey]',
+        '[data-captcha]',
+      ]
+      const selectors = []
+      for (const selector of checks) {
+        const node = document.querySelector(selector)
+        if (!node)
+          continue
+        const style = window.getComputedStyle(node)
+        if (style.display !== 'none' && style.visibility !== 'hidden')
+          selectors.push(selector)
+      }
+
+      const text = (document.body?.textContent || '').slice(0, 4000)
+      return { selectors, text }
+    })
+  }
+  catch {
+    domSignals = { selectors: [], text: '' }
+  }
+
+  const result = detectCaptchaFromMetadata({
+    url,
+    title,
+    frameUrls,
+    selectors: domSignals.selectors,
+    text: domSignals.text,
+  })
+
+  if (!result.required)
+    return null
+
+  return {
+    humanVerificationRequired: true,
+    kind: result.kind,
+    reason: result.reason,
+    directive: 'Stop interacting with this verification gate. Ask the user via cairn_workspace.ask_questions and report blocked via cairn_workspace.report_outcome.',
+  }
+}

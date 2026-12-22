@@ -18,6 +18,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
+import build.cairn.contracts.AgentBrowserProfile
 import build.cairn.contracts.AgentInput
 import build.cairn.contracts.CreateAgentInput
 import build.cairn.contracts.ListAgentsInput
@@ -26,7 +27,9 @@ import build.cairn.contracts.ReplaceAgentInput
 import build.cairn.contracts.ReplaceAgentPluginGrantsInput
 import build.cairn.contracts.createAgent
 import build.cairn.contracts.deleteAgent
+import build.cairn.contracts.deleteAgentBrowserProfile
 import build.cairn.contracts.getAgent
+import build.cairn.contracts.getAgentBrowserProfile
 import build.cairn.contracts.getAgentPluginGrants
 import build.cairn.contracts.listAgents
 import build.cairn.contracts.previewAgent
@@ -144,6 +147,12 @@ private fun AgentPage(
     var discarding by remember { mutableStateOf(false) }
     var reloadFailed by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
+    var browserProfile by remember { mutableStateOf<AgentBrowserProfile?>(null) }
+    var browserProfileLoading by remember { mutableStateOf(false) }
+    var browserProfileError by remember { mutableStateOf<String?>(null) }
+    var browserProfileAttempt by remember { mutableIntStateOf(0) }
+    var confirmDeleteBrowserProfile by remember { mutableStateOf(false) }
+    var deletingBrowserProfile by remember { mutableStateOf(false) }
     // A new agent keeps one creation identity: retrying after a lost response never creates a
     // second agent.
     val creation = rememberResourceSave("")
@@ -155,6 +164,19 @@ private fun AgentPage(
     var peopleAttempt by remember { mutableIntStateOf(0) }
     LaunchedEffect(agentId, peopleAttempt, creating) {
         if (!creating) people.load(vm, agentId)
+    }
+    LaunchedEffect(agentId, browserProfileAttempt, creating) {
+        if (creating) return@LaunchedEffect
+        browserProfileLoading = true
+        browserProfileError = null
+        try {
+            browserProfile = vm.api.getAgentBrowserProfile(AgentInput(agentId))
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            browserProfileError = e.message ?: "Impossible de charger l’état du profil navigateur."
+        } finally {
+            browserProfileLoading = false
+        }
     }
 
     LaunchedEffect(agentId, nodesAttempt) {
@@ -439,6 +461,7 @@ private fun AgentPage(
             )
         }
         reloadFailed = false
+        if (!creating) browserProfileAttempt++
         vm.notify(if (creating) "Agent créé" else "Agent enregistré")
         if (creating) back()
     }
@@ -722,8 +745,14 @@ private fun AgentPage(
                     AgentSection.Powers ->
                         PowersSection(
                             draft.agent,
+                            creating,
                             nodes,
                             nodesLoaded,
+                            browserProfile,
+                            browserProfileLoading,
+                            browserProfileError,
+                            deletingBrowserProfile,
+                            onDeleteBrowserProfile = { confirmDeleteBrowserProfile = true },
                             { section = it.name },
                             ::access,
                         )
@@ -841,6 +870,38 @@ private fun AgentPage(
                 TextButton(onClick = { discarding = false }) { Text("Continuer") }
             },
         )
+    if (confirmDeleteBrowserProfile)
+        Confirm(
+            "Supprimer le profil navigateur ?",
+            "Les cookies, sessions et données de sites chiffrés pour « ${baseline.name} » seront définitivement supprimés.",
+            deletingBrowserProfile,
+            browserProfileError,
+            { if (!deletingBrowserProfile) confirmDeleteBrowserProfile = false },
+        ) {
+            scope.launch {
+                deletingBrowserProfile = true
+                browserProfileError = null
+                try {
+                    val result = vm.api.deleteAgentBrowserProfile(AgentInput(agentId))
+                    Analytics.track(
+                        "agent_browser_profile_deleted",
+                        mapOf("had_profile" to result.deleted),
+                    )
+                    confirmDeleteBrowserProfile = false
+                    vm.notify(
+                        if (result.deleted) "Profil navigateur supprimé"
+                        else "Aucun profil navigateur enregistré"
+                    )
+                    browserProfileAttempt++
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    browserProfileError =
+                        e.message ?: "Impossible de supprimer le profil navigateur."
+                } finally {
+                    deletingBrowserProfile = false
+                }
+            }
+        }
     if (deleting)
         Confirm(
             "Supprimer « ${baseline.name} » ?",

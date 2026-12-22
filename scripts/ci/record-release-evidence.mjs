@@ -17,6 +17,7 @@ writeFileSync('release-evidence/image.json', JSON.stringify({
     claude: process.env.CLAUDE_VERSION,
     opencode: process.env.OPENCODE_VERSION,
     antigravity: process.env.ANTIGRAVITY_VERSION,
+    patchright: process.env.PATCHRIGHT_VERSION,
   },
   served: qualifiedTargets(process.env),
 }))

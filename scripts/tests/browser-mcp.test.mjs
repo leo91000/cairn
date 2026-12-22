@@ -1,0 +1,454 @@
+import { Buffer } from 'node:buffer'
+import { EventEmitter } from 'node:events'
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { gzipSync } from 'node:zlib'
+import {
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest'
+import { detectCaptchaFromMetadata, isCaptchaSelector } from '../../deploy/browser/lib/captcha.mjs'
+import {
+  isIncludedProfilePath,
+  packProfileDirectory,
+  unpackProfileArchive,
+} from '../../deploy/browser/lib/profile.mjs'
+import {
+  assertSafeEvaluateExpression,
+  assertSafeNavigationUrl,
+  sanitizeUrl,
+  SecretRedactor,
+} from '../../deploy/browser/lib/redaction.mjs'
+import { readSecretReference, resolveChannelOrigin } from '../../deploy/browser/lib/secret-bridge.mjs'
+import { BrowserSession } from '../../deploy/browser/lib/session.mjs'
+import { createHandler } from '../../deploy/browser/mcp-server.mjs'
+import { BROWSER_TOOL_NAMES } from '../../deploy/browser/tools.mjs'
+
+class FakePage extends EventEmitter {
+  constructor() {
+    super()
+    this._url = 'about:blank'
+    this._title = ''
+    this._closed = false
+    this._evalResult = null
+    this._captcha = false
+    this.filledValues = []
+    this.clickedSelectors = []
+    this.listenedEvents = []
+  }
+
+  on(event, listener) {
+    this.listenedEvents.push(event)
+    return super.on(event, listener)
+  }
+
+  url() {
+    return this._url
+  }
+
+  async title() {
+    return this._title
+  }
+
+  isClosed() {
+    return this._closed
+  }
+
+  frames() {
+    return this._captcha ? [{ url: () => 'https://challenges.cloudflare.com/turnstile/v0' }] : [{ url: () => this._url }]
+  }
+
+  async goto(url) {
+    this._url = url
+    this._title = url.includes('captcha') ? 'Just a moment...' : 'Test Portal'
+    this._captcha = url.includes('captcha')
+    return { status: () => 200 }
+  }
+
+  async waitForLoadState() {}
+
+  async evaluate(fn, arg) {
+    if (typeof arg === 'string') {
+      if (arg === '1 + 1')
+        return 2
+      return `echo:${this._secretLeak || ''}`
+    }
+
+    if (arg && typeof arg === 'object' && 'maxLength' in arg) {
+      return {
+        title: this._title,
+        elements: [
+          {
+            ref: '@e1',
+            tag: 'input',
+            type: 'email',
+            name: 'email',
+            value: '',
+          },
+          {
+            ref: '@e2',
+            tag: 'input',
+            type: 'password',
+            name: 'password',
+            value: '[PASSWORD]',
+          },
+          {
+            ref: '@e3',
+            tag: 'button',
+            label: 'Verify human',
+            isCaptcha: true,
+          },
+        ],
+        text: `Welcome ${this._secretLeak || ''}`.trim(),
+      }
+    }
+
+    return { selectors: this._captcha ? ['.cf-turnstile'] : [], text: this._captcha ? 'Verify you are human' : 'Portal home' }
+  }
+
+  locator(selector) {
+    const page = this
+    return {
+      first() {
+        return {
+          async evaluate() {
+            if (selector.includes('password') || selector.includes('@e2'))
+              return 'password'
+            return false
+          },
+          async fill(value) {
+            page.filledValues.push({ selector, value })
+          },
+          async click() {
+            page.clickedSelectors.push(selector)
+          },
+          async press() {},
+          async selectOption() {},
+          async waitFor() {},
+        }
+      },
+    }
+  }
+
+  async close() {
+    this._closed = true
+    this.emit('close')
+  }
+}
+
+class FakeContext extends EventEmitter {
+  constructor(page) {
+    super()
+    this._pages = [page]
+    this.closed = false
+  }
+
+  setDefaultTimeout() {}
+
+  pages() {
+    return this._pages
+  }
+
+  async newPage() {
+    const page = new FakePage()
+    this._pages.push(page)
+    this.emit('page', page)
+    return page
+  }
+
+  async close() {
+    this.closed = true
+  }
+}
+
+describe('patchright browser MCP helpers', () => {
+  it('packs only persistent session files and rejects traversal or caches', async () => {
+    const source = await mkdtemp(path.join(os.tmpdir(), 'cairn-bp-src-'))
+    const target = await mkdtemp(path.join(os.tmpdir(), 'cairn-bp-dst-'))
+    try {
+      await mkdir(path.join(source, 'Default/Network'), { recursive: true })
+      await mkdir(path.join(source, 'Default/Cache'), { recursive: true })
+      await mkdir(path.join(source, 'Crashpad'), { recursive: true })
+      await writeFile(path.join(source, 'Local State'), '{"os_crypt":{}}')
+      await writeFile(path.join(source, 'Default/Network/Cookies'), 'cookie-db-bytes')
+      await writeFile(path.join(source, 'Default/Cache/data_0'), 'huge-cache')
+      await writeFile(path.join(source, 'Crashpad/dump.dmp'), 'crash')
+      await writeFile(path.join(source, 'SingletonLock'), 'lock')
+      await symlink('/etc/hosts', path.join(source, 'Default/evil-link'))
+
+      const archive = await packProfileDirectory(source)
+      const count = await unpackProfileArchive(archive, target)
+      expect(count).toBe(2)
+      expect(await readFile(path.join(target, 'Local State'), 'utf8')).toBe('{"os_crypt":{}}')
+      expect(await readFile(path.join(target, 'Default/Network/Cookies'), 'utf8')).toBe('cookie-db-bytes')
+      await expect(stat(path.join(target, 'Default/Cache/data_0'))).rejects.toThrow()
+      await expect(stat(path.join(target, 'SingletonLock'))).rejects.toThrow()
+      await expect(stat(path.join(target, 'Default/evil-link'))).rejects.toThrow()
+
+      // Reject path traversal payloads in corrupt archives
+      const badHeader = Buffer.from(JSON.stringify({ version: 1, files: [{ path: '../escape', size: 1 }] }))
+      const len = Buffer.alloc(4)
+      len.writeUInt32BE(badHeader.length, 0)
+      const badArchive = gzipSync(Buffer.concat([Buffer.from('CAIRNBP1'), len, badHeader, Buffer.from('x')]))
+      await expect(unpackProfileArchive(badArchive, target)).rejects.toThrow(/Unsafe browser profile path/)
+    }
+    finally {
+      await rm(source, { recursive: true, force: true })
+      await rm(target, { recursive: true, force: true })
+    }
+  })
+
+  it('filters excluded paths properly', () => {
+    expect(isIncludedProfilePath('Default/Network/Cookies')).toBe(true)
+    expect(isIncludedProfilePath('Default/Local Storage/leveldb/000003.log')).toBe(true)
+    expect(isIncludedProfilePath('Default/Cache/f_0001')).toBe(false)
+    expect(isIncludedProfilePath('SingletonSocket')).toBe(false)
+    expect(isIncludedProfilePath('../secret')).toBe(false)
+    expect(isIncludedProfilePath('/etc/passwd')).toBe(false)
+  })
+
+  it('detects CAPTCHA and human-verification gates and blocks CAPTCHA selectors', () => {
+    expect(detectCaptchaFromMetadata({ frameUrls: ['https://challenges.cloudflare.com/turnstile'] }).required).toBe(true)
+    expect(detectCaptchaFromMetadata({ frameUrls: ['https://www.google.com/recaptcha/api2/anchor'] }).required).toBe(true)
+    expect(detectCaptchaFromMetadata({ text: 'Veuillez compléter le CAPTCHA pour continuer.' }).required).toBe(true)
+    expect(detectCaptchaFromMetadata({ title: 'Just a moment...' }).required).toBe(true)
+    expect(detectCaptchaFromMetadata({ url: 'https://portal.example.test/dashboard', title: 'Dashboard', text: 'Invoices' }).required).toBe(false)
+    expect(isCaptchaSelector('.cf-turnstile input')).toBe(true)
+    expect(isCaptchaSelector('#g-recaptcha')).toBe(true)
+    expect(isCaptchaSelector('button.submit')).toBe(false)
+  })
+
+  it('sanitizes URLs, redacts secrets, and blocks cookie/storage evaluation', () => {
+    const redactor = new SecretRedactor()
+    redactor.remember('super-secret-password-99')
+    expect(redactor.redactString('Failed for super-secret-password-99!')).toBe('Failed for [REDACTED]!')
+
+    expect(sanitizeUrl('https://user:pass@example.test/cb?code=123&tab=home#frag'))
+      .toBe('https://redacted:redacted@example.test/cb?code=%5BREDACTED%5D&tab=home')
+
+    expect(() => assertSafeEvaluateExpression('document.cookie')).toThrow()
+    expect(() => assertSafeEvaluateExpression('window.localStorage.getItem("tok")')).toThrow()
+    expect(() => assertSafeEvaluateExpression('sessionStorage.clear()')).toThrow()
+    expect(() => assertSafeEvaluateExpression('indexedDB.databases()')).toThrow()
+    expect(() => assertSafeEvaluateExpression('document.title')).not.toThrow()
+
+    expect(() => assertSafeNavigationUrl('file:///etc/passwd')).toThrow()
+    expect(() => assertSafeNavigationUrl('https://user:pass@example.test/')).toThrow()
+    expect(assertSafeNavigationUrl('https://example.test/login')).toBe('https://example.test/login')
+  })
+
+  it('validates loopback channel origin and calls /plugin-command for 1Password references', async () => {
+    expect(resolveChannelOrigin('http://127.0.0.1:5202')).toBe('http://127.0.0.1:5202')
+    expect(() => resolveChannelOrigin('https://evil.example.com')).toThrow()
+    expect(() => resolveChannelOrigin('http://127.0.0.1:0')).toThrow()
+
+    const fetchImpl = vi.fn(async (url, init) => {
+      expect(url).toBe('http://127.0.0.1:5202/plugin-command')
+      expect(init.headers.authorization).toBe('Bearer run-tok')
+      expect(JSON.parse(init.body)).toEqual({
+        plugin: 'onepassword',
+        command: 'read',
+        args: ['--account', 'acc-1', 'op://Work/Portal/password'],
+      })
+      return {
+        ok: true,
+        async json() {
+          return { output: 'secret', value: 'my-secret-value' }
+        },
+      }
+    })
+    const secret = await readSecretReference({
+      accountId: 'acc-1',
+      reference: 'op://Work/Portal/password',
+      origin: 'http://127.0.0.1:5202',
+      token: 'run-tok',
+      fetchImpl,
+    })
+    expect(secret).toBe('my-secret-value')
+  })
+
+  it('enforces no console capture, password protection, secret redaction, CAPTCHA refusal, and profile sync', async () => {
+    const page = new FakePage()
+    const context = new FakeContext(page)
+    let pushed = null
+    let launchedDir = null
+
+    const session = new BrowserSession({
+      syncEnabled: true,
+      loadChromium: async () => ({
+        async launchPersistentContext(userDataDir) {
+          launchedDir = userDataDir
+          await writeFile(path.join(userDataDir, 'Local State'), '{"saved":true}')
+          return context
+        },
+      }),
+      profileOps: {
+        pullProfile: async () => ({ leaseId: 'lease-1', revision: 'rev-0', archive: null }),
+        pushProfile: async (payload) => {
+          pushed = payload
+          return { revision: 'rev-1' }
+        },
+        releaseProfileLease: async () => {},
+      },
+      readSecret: async () => 'TopSecretPass!42',
+    })
+
+    const handler = createHandler(session)
+    const init = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26' },
+    })
+    expect(init.result.serverInfo.name).toBe('cairn_browser')
+
+    const listed = await handler.dispatch({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
+    expect(listed.result.tools.map(t => t.name)).toEqual(BROWSER_TOOL_NAMES)
+    expect(BROWSER_TOOL_NAMES.some(name => name.includes('console'))).toBe(false)
+
+    // Navigate and verify no console listener was attached
+    const nav = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/login' } },
+    })
+    expect(nav.result.isError).toBeUndefined()
+    expect(page.listenedEvents).not.toContain('console')
+    expect(page.listenedEvents).toContain('pageerror')
+
+    // Emit page error and verify it is captured
+    page.emit('pageerror', new Error('Uncaught ReferenceError: boom'))
+    const errs = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'browser_page_errors', arguments: {} },
+    })
+    expect(errs.result.structuredContent.errors).toHaveLength(1)
+    expect(errs.result.structuredContent.errors[0].message).toContain('ReferenceError: boom')
+
+    // Snapshot to collect @e refs
+    const snap = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'browser_snapshot', arguments: {} },
+    })
+    expect(snap.result.structuredContent.elements).toHaveLength(3)
+
+    // Refuses browser_fill on password input
+    const badFill = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'browser_fill', arguments: { ref: '@e2', value: 'plaintext' } },
+    })
+    expect(badFill.result.isError).toBe(true)
+    expect(badFill.result.content[0].text).toContain('browser_fill_secret')
+
+    // Injects secret via browser_fill_secret and redacts it from future outputs
+    const secFill = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: {
+        name: 'browser_fill_secret',
+        arguments: { ref: '@e2', accountId: 'acc-1', reference: 'op://Work/Portal/password' },
+      },
+    })
+    expect(secFill.result.isError).toBeUndefined()
+    expect(JSON.stringify(secFill)).not.toContain('TopSecretPass!42')
+    expect(page.filledValues).toEqual([{ selector: '[data-cairn-ref="@e2"]', value: 'TopSecretPass!42' }])
+
+    // If the page somehow echoes the secret, snapshot redacts it
+    page._secretLeak = 'TopSecretPass!42'
+    const redactedSnap = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'tools/call',
+      params: { name: 'browser_snapshot', arguments: {} },
+    })
+    expect(JSON.stringify(redactedSnap)).not.toContain('TopSecretPass!42')
+    expect(redactedSnap.result.structuredContent.text).toContain('[REDACTED]')
+
+    // Refuses clicking a CAPTCHA element
+    const captchaClick = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: { name: 'browser_click', arguments: { ref: '@e3' } },
+    })
+    expect(captchaClick.result.isError).toBe(true)
+    expect(captchaClick.result.content[0].text).toContain('ask_questions')
+
+    // Navigating to a CAPTCHA page reports humanVerification
+    const captchaNav = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/captcha' } },
+    })
+    expect(captchaNav.result.structuredContent.humanVerification.humanVerificationRequired).toBe(true)
+
+    // Closing persists encrypted profile and deletes temp directory
+    const closed = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: { name: 'browser_close', arguments: {} },
+    })
+    expect(closed.result.structuredContent.saved).toBe(true)
+    expect(pushed.leaseId).toBe('lease-1')
+    expect(pushed.release).toBe(true)
+    expect(pushed.archive.length).toBeGreaterThan(0)
+    await expect(stat(launchedDir)).rejects.toThrow()
+  })
+
+  it('bundles the native browser archive with SHA-256 manifest', async () => {
+    const { execFileSync } = await import('node:child_process')
+    const { createNativeBrowserArchive } = await import('../../deploy/nodes/bundle-native-browser.mjs')
+    const root = await mkdtemp(path.join(os.tmpdir(), 'cairn-browser-bundle-'))
+    const src = path.join(root, 'src')
+    const outPrefix = path.join(root, 'native-browser')
+    try {
+      await mkdir(path.join(src, 'lib'), { recursive: true })
+      await mkdir(path.join(src, 'browsers/chromium-1234'), { recursive: true })
+      await writeFile(path.join(src, 'mcp-server.mjs'), 'console.log("ok")\n')
+      await writeFile(path.join(src, 'lib/session.mjs'), 'export const ok = true\n')
+      await writeFile(path.join(src, 'browsers/chromium-1234/chrome'), '#!/bin/sh\n', { mode: 0o755 })
+
+      const archive = await createNativeBrowserArchive(src, outPrefix, '1.66.1')
+
+      const manifestRaw = execFileSync(
+        'python3',
+        ['-c', 'import sys,zipfile; print(zipfile.ZipFile(sys.argv[1]).read("manifest.json").decode())', archive],
+        { encoding: 'utf8' },
+      )
+      const manifest = JSON.parse(manifestRaw)
+      expect(manifest.version).toBe(1)
+      expect(manifest.patchright).toBe('1.66.1')
+      expect(manifest.files.map(file => file.path)).toEqual([
+        'browsers/chromium-1234/chrome',
+        'lib/session.mjs',
+        'mcp-server.mjs',
+      ])
+      expect(manifest.files[0].mode).toBe('0555')
+      expect(manifest.files[0].sha256).toMatch(/^[a-f0-9]{64}$/)
+    }
+    finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})

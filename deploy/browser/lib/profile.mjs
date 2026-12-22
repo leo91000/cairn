@@ -1,0 +1,359 @@
+// Safe persistent Chromium profile packing, unpacking, and run-channel sync.
+// Archives contain only persistent session state (cookies, storage, IndexedDB,
+// preferences) and exclude caches, crashpads, lockfiles, and symlinks.
+
+import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
+import {
+  chmod,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
+import path from 'node:path'
+import { gunzipSync, gzipSync } from 'node:zlib'
+import { resolveChannelOrigin, resolveChannelToken } from './secret-bridge.mjs'
+
+const ARCHIVE_MAGIC = Buffer.from('CAIRNBP1')
+const MAX_FILES = 4096
+const MAX_UNCOMPRESSED_BYTES = 192 * 1024 * 1024
+const MAX_COMPRESSED_BYTES = 64 * 1024 * 1024
+const TRANSFER_CHUNK_BYTES = 256 * 1024
+
+// Directory names anywhere in the Chromium profile that hold disposable caches,
+// crash dumps, or runtime IPC state rather than session persistence.
+const EXCLUDED_DIR_NAMES = new Set([
+  'Cache',
+  'Code Cache',
+  'GPUCache',
+  'GrShaderCache',
+  'GraphiteDawnCache',
+  'ShaderCache',
+  'DawnGraphiteCache',
+  'DawnWebGPUCache',
+  'Crashpad',
+  'BrowserMetrics',
+  'component_crx_cache',
+  'Safe Browsing',
+  'blob_storage',
+  'CacheStorage',
+  'ScriptCache',
+  'OnDeviceHeadSuggestModel',
+  'OptimizationHints',
+  'WidevineCdm',
+  'MEIPreload',
+  'CertificateRevocation',
+  'FileTypePolicies',
+  'OriginTrials',
+  'PKIMetadata',
+  'SSLErrorAssistant',
+  'Subresource Filter',
+  'TrustTokenKeyCommitments',
+  'ZxcvbnData',
+  'hyphen-data',
+  'DeferredBrowserMetrics',
+  'VideoDecodeStats',
+])
+
+const EXCLUDED_FILE_PREFIXES = [
+  'Singleton',
+  'DevToolsActivePort',
+  '.org.chromium.Chromium',
+  'BrowserMetrics',
+]
+
+const EXCLUDED_FILE_SUFFIXES = [
+  '.lock',
+  '.tmp',
+  '-journal',
+]
+
+const EXCLUDED_EXACT_NAMES = new Set([
+  'LOCK',
+  'lockfile',
+  'RunningChromeVersion',
+  'Last Browser',
+  'Last Version',
+])
+
+export function isIncludedProfilePath(relativePath) {
+  if (!relativePath || relativePath.startsWith('/') || relativePath.includes('\0'))
+    return false
+  const segments = relativePath.split('/')
+  if (segments.some(seg => !seg || seg === '.' || seg === '..'))
+    return false
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (EXCLUDED_DIR_NAMES.has(segments[i]))
+      return false
+  }
+
+  const base = segments[segments.length - 1]
+  if (EXCLUDED_DIR_NAMES.has(base) || EXCLUDED_EXACT_NAMES.has(base))
+    return false
+  if (EXCLUDED_FILE_PREFIXES.some(prefix => base.startsWith(prefix)))
+    return false
+  if (EXCLUDED_FILE_SUFFIXES.some(suffix => base.endsWith(suffix)))
+    return false
+  return true
+}
+
+export async function packProfileDirectory(userDataDir) {
+  const entries = []
+  const chunks = []
+  let totalBytes = 0
+
+  async function walk(currentDir, prefix) {
+    const dirents = await readdir(currentDir, { withFileTypes: true })
+    dirents.sort((a, b) => a.name.localeCompare(b.name))
+    for (const dirent of dirents) {
+      const relative = prefix ? `${prefix}/${dirent.name}` : dirent.name
+      const fullPath = path.join(currentDir, dirent.name)
+      const info = await lstat(fullPath).catch(() => null)
+      if (!info || info.isSymbolicLink())
+        continue
+      if (info.isDirectory()) {
+        if (EXCLUDED_DIR_NAMES.has(dirent.name))
+          continue
+        await walk(fullPath, relative)
+        continue
+      }
+
+      if (!info.isFile() || !isIncludedProfilePath(relative))
+        continue
+      if (entries.length >= MAX_FILES)
+        throw new Error('Browser profile exceeds maximum file count.')
+      const data = await readFile(fullPath)
+      totalBytes += data.length
+      if (totalBytes > MAX_UNCOMPRESSED_BYTES)
+        throw new Error('Browser profile exceeds maximum uncompressed size.')
+      entries.push({ path: relative, size: data.length })
+      chunks.push(data)
+    }
+  }
+
+  await walk(userDataDir, '')
+  const header = Buffer.from(JSON.stringify({ version: 1, files: entries }), 'utf8')
+  const headerLength = Buffer.alloc(4)
+  headerLength.writeUInt32BE(header.length, 0)
+  const raw = Buffer.concat([ARCHIVE_MAGIC, headerLength, header, ...chunks])
+  const compressed = gzipSync(raw, { level: 6 })
+  if (compressed.length > MAX_COMPRESSED_BYTES)
+    throw new Error('Browser profile exceeds maximum compressed size.')
+  return compressed
+}
+
+export async function unpackProfileArchive(compressed, userDataDir) {
+  if (!compressed || compressed.length === 0)
+    return 0
+  if (compressed.length > MAX_COMPRESSED_BYTES)
+    throw new Error('Browser profile archive exceeds size limit.')
+  const raw = gunzipSync(compressed, { maxOutputLength: MAX_UNCOMPRESSED_BYTES + 4 * 1024 * 1024 })
+  if (raw.length < 12 || !raw.subarray(0, 8).equals(ARCHIVE_MAGIC))
+    throw new Error('Invalid browser profile archive header.')
+  const headerLength = raw.readUInt32BE(8)
+  if (headerLength === 0 || 12 + headerLength > raw.length)
+    throw new Error('Invalid browser profile metadata length.')
+  const metadata = JSON.parse(raw.subarray(12, 12 + headerLength).toString('utf8'))
+  if (metadata?.version !== 1 || !Array.isArray(metadata.files) || metadata.files.length > MAX_FILES)
+    throw new Error('Unsupported browser profile archive format.')
+
+  const rootResolved = path.resolve(userDataDir)
+  await mkdir(rootResolved, { recursive: true, mode: 0o700 })
+  await chmod(rootResolved, 0o700)
+
+  let offset = 12 + headerLength
+  let restored = 0
+  for (const entry of metadata.files) {
+    if (typeof entry?.path !== 'string' || !Number.isInteger(entry?.size) || entry.size < 0)
+      throw new Error('Corrupt browser profile entry.')
+    if (!isIncludedProfilePath(entry.path))
+      throw new Error(`Unsafe browser profile path: ${entry.path}`)
+    if (offset + entry.size > raw.length)
+      throw new Error('Truncated browser profile archive.')
+
+    const destination = path.resolve(rootResolved, entry.path)
+    if (destination !== rootResolved && !destination.startsWith(`${rootResolved}${path.sep}`))
+      throw new Error('Browser profile path escapes target directory.')
+
+    await mkdir(path.dirname(destination), { recursive: true, mode: 0o700 })
+    await writeFile(destination, raw.subarray(offset, offset + entry.size), { mode: 0o600 })
+    offset += entry.size
+    restored += 1
+  }
+
+  if (offset !== raw.length)
+    throw new Error('Unexpected trailing data in browser profile archive.')
+  return restored
+}
+
+async function channelRequest({
+  body,
+  origin,
+  token,
+  fetchImpl,
+}) {
+  const response = await fetchImpl(`${origin}/browser-profile`, {
+    method: 'POST',
+    headers: {
+      'authorization': `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify(body),
+    redirect: 'error',
+    signal: AbortSignal.timeout(60000),
+  })
+  const payload = await response.json().catch(() => null)
+  if (!response.ok)
+    throw new Error(payload?.error || `Browser profile sync failed (HTTP ${response.status}).`)
+  return payload
+}
+
+export async function pullProfile({
+  origin = resolveChannelOrigin(),
+  token = resolveChannelToken(),
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const start = await channelRequest({
+    body: { action: 'pull_start' },
+    origin,
+    token,
+    fetchImpl,
+  })
+  const leaseId = start?.leaseId || null
+  const revision = start?.revision || null
+  const totalBytes = Number(start?.totalBytes || 0)
+  if (totalBytes === 0) {
+    return { leaseId, revision, archive: null }
+  }
+
+  let archive
+  if (typeof start?.data === 'string' && start.data.length > 0 && start.nextOffset == null) {
+    archive = Buffer.from(start.data, 'base64')
+  }
+  else {
+    const chunks = []
+    let offset = 0
+    if (typeof start?.data === 'string' && start.data.length > 0) {
+      const first = Buffer.from(start.data, 'base64')
+      chunks.push(first)
+      offset = first.length
+    }
+
+    while (offset < totalBytes) {
+      const part = await channelRequest({
+        body: { action: 'pull_chunk', leaseId, offset },
+        origin,
+        token,
+        fetchImpl,
+      })
+      const bytes = Buffer.from(part?.data || '', 'base64')
+      if (bytes.length === 0)
+        throw new Error('Truncated browser profile download.')
+      chunks.push(bytes)
+      offset += bytes.length
+      if (part?.nextOffset == null)
+        break
+    }
+
+    archive = Buffer.concat(chunks)
+  }
+
+  if (archive.length !== totalBytes)
+    throw new Error('Browser profile download size mismatch.')
+  if (start?.sha256 && createHash('sha256').update(archive).digest('hex') !== start.sha256)
+    throw new Error('Browser profile download checksum mismatch.')
+  return { leaseId, revision, archive }
+}
+
+export async function pushProfile({
+  leaseId,
+  archive,
+  release = false,
+  origin = resolveChannelOrigin(),
+  token = resolveChannelToken(),
+  fetchImpl = globalThis.fetch,
+}) {
+  const sha256 = createHash('sha256').update(archive).digest('hex')
+  if (archive.length <= TRANSFER_CHUNK_BYTES) {
+    return channelRequest({
+      body: {
+        action: 'push_commit',
+        leaseId,
+        release,
+        totalBytes: archive.length,
+        sha256,
+        data: archive.toString('base64'),
+      },
+      origin,
+      token,
+      fetchImpl,
+    })
+  }
+
+  const started = await channelRequest({
+    body: {
+      action: 'push_start',
+      leaseId,
+      totalBytes: archive.length,
+      sha256,
+    },
+    origin,
+    token,
+    fetchImpl,
+  })
+  const uploadId = started?.uploadId
+  if (!uploadId)
+    throw new Error('Missing browser profile upload handle.')
+  for (let offset = 0; offset < archive.length; offset += TRANSFER_CHUNK_BYTES) {
+    const slice = archive.subarray(offset, Math.min(offset + TRANSFER_CHUNK_BYTES, archive.length))
+    await channelRequest({
+      body: {
+        action: 'push_chunk',
+        leaseId,
+        uploadId,
+        offset,
+        data: slice.toString('base64'),
+      },
+      origin,
+      token,
+      fetchImpl,
+    })
+  }
+
+  return channelRequest({
+    body: {
+      action: 'push_commit',
+      leaseId,
+      uploadId,
+      release,
+    },
+    origin,
+    token,
+    fetchImpl,
+  })
+}
+
+export async function releaseProfileLease({
+  leaseId,
+  origin = resolveChannelOrigin(),
+  token = resolveChannelToken(),
+  fetchImpl = globalThis.fetch,
+}) {
+  if (!leaseId)
+    return
+  await channelRequest({
+    body: { action: 'release', leaseId },
+    origin,
+    token,
+    fetchImpl,
+  }).catch(() => {})
+}
+
+export async function wipeProfileDirectory(userDataDir) {
+  if (!userDataDir)
+    return
+  await rm(userDataDir, { recursive: true, force: true }).catch(() => {})
+}

@@ -179,9 +179,11 @@ ARG OPENCODE_VERSION
 ARG ANTIGRAVITY_VERSION
 ARG ANTIGRAVITY_URL
 ARG ANTIGRAVITY_SHA512
+ARG PATCHRIGHT_VERSION
 ARG TARGETARCH
 RUN test -n "$CODEX_VERSION" && test -n "$GH_VERSION" && test -n "$CLAUDE_VERSION" && test -n "$OPENCODE_VERSION" \
-    && test -n "$ANTIGRAVITY_VERSION" && test -n "$ANTIGRAVITY_URL" && test -n "$ANTIGRAVITY_SHA512"
+    && test -n "$ANTIGRAVITY_VERSION" && test -n "$ANTIGRAVITY_URL" && test -n "$ANTIGRAVITY_SHA512" \
+    && test -n "$PATCHRIGHT_VERSION"
 RUN arch="${TARGETARCH:-amd64}" \
     && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz" -o /tmp/gh.tar.gz \
     && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_checksums.txt" -o /tmp/gh-checksums.txt \
@@ -207,6 +209,14 @@ RUN test "${TARGETARCH:-amd64}" = amd64 \
     && install -m 0755 /tmp/antigravity/antigravity /usr/local/bin/agy \
     && test "$(HOME=/tmp/antigravity-home agy --version)" = "$ANTIGRAVITY_VERSION" \
     && rm -rf /tmp/antigravity*
+COPY deploy/browser /opt/cairn-browser
+RUN mkdir -p /opt/cairn-browser/browsers \
+    && npm install --prefix /opt/cairn-browser --no-save --omit=dev "patchright@${PATCHRIGHT_VERSION}" \
+    && test "$(node -p "require('/opt/cairn-browser/node_modules/patchright/package.json').version")" = "$PATCHRIGHT_VERSION" \
+    && PLAYWRIGHT_BROWSERS_PATH=/opt/cairn-browser/browsers /opt/cairn-browser/node_modules/.bin/patchright install chromium \
+    && chmod -R a+rX /opt/cairn-browser \
+    && rm -rf /root/.npm
+ENV CAIRN_BROWSER_DIR=/opt/cairn-browser PLAYWRIGHT_BROWSERS_PATH=/opt/cairn-browser/browsers
 COPY deploy/codex-state/prepare.mjs /opt/cairn-codex-state-builder.mjs
 RUN --network=none node /opt/cairn-codex-state-builder.mjs /opt/cairn-codex-state
 COPY deploy/toolkit /opt/cairn-toolkit
@@ -223,7 +233,7 @@ COPY --from=build --chown=node:node /app/package.json ./package.json
 RUN install -d -o node -g node /data /workspaces /home/node/.agents /home/node/.agents/skills /home/node/.codex \
     && chown node:node /home/node /app
 ENV APP_CODEX_VERSION=$CODEX_VERSION APP_GH_VERSION=$GH_VERSION APP_CLAUDE_VERSION=$CLAUDE_VERSION APP_OPENCODE_VERSION=$OPENCODE_VERSION \
-    APP_ANTIGRAVITY_VERSION=$ANTIGRAVITY_VERSION
+    APP_ANTIGRAVITY_VERSION=$ANTIGRAVITY_VERSION APP_PATCHRIGHT_VERSION=$PATCHRIGHT_VERSION
 USER node
 VOLUME ["/data", "/home/node", "/workspaces"]
 EXPOSE 4310
@@ -291,7 +301,8 @@ COPY --from=guest-control /control.squashfs /opt/cairn-vm/control.squashfs
 COPY --from=guest-disk /root.ext4.zst /opt/cairn-vm/root.ext4.zst
 COPY --chmod=755 deploy/microvm/init deploy/microvm/docker deploy/microvm/install-docker /opt/cairn-vm/
 COPY --chmod=755 deploy/nodes /opt/cairn-node
-RUN node /opt/cairn-node/bundle-native-tools.mjs && rm -rf /opt/cairn-native-tools
+RUN node /opt/cairn-node/bundle-native-tools.mjs && rm -rf /opt/cairn-native-tools \
+    && node /opt/cairn-node/bundle-native-browser.mjs && rm -rf /opt/cairn-native-browser
 # Build identity belongs to the shipped image; metadata-only commits must not
 # invalidate the guest filesystem's package installation and compression layers.
 ARG VCS_REF=development

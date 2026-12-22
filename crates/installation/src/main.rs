@@ -99,6 +99,15 @@ where
             Err(_) => ExitCode::FAILURE,
         };
     }
+    if args.first().is_some_and(|arg| arg == "browser-mcp") {
+        return match cairn_installation::browser_profiles::run_mcp_command() {
+            Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+            Err(error) => {
+                eprintln!("{}", error.message);
+                ExitCode::FAILURE
+            }
+        };
+    }
     // Antigravity refuses the tool unless this prints an allow decision.
     if args.first().is_some_and(|arg| arg == "antigravity-hook") {
         return match cairn_installation::antigravity::hook::main(&args[1..]) {

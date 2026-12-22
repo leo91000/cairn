@@ -1,0 +1,744 @@
+//! Encrypted per-agent persistent browser profiles for Cairn's managed Patchright
+//! MCP server (`cairn_browser`, ADR-0101).
+//!
+//! Only the encrypted archive lives on the installation host (`<data>/browser-profiles/`),
+//! bound to the agent ID via AES-256-GCM AAD. Only non-sensitive metadata lives in SQLite.
+//! Active run access is serialized by an exclusive lease per agent and rechecked against
+//! live grants, plan-turn boundaries, and delegation coverage.
+
+use crate::{
+    auth::safe_equal,
+    config::{id, now},
+    error::{Error, Result, required},
+    http::{App, Input},
+    mcps::grant_key,
+    run_status::RunStatus,
+    service::{Service, covers, policy},
+    skills::private_dir,
+    store::Db,
+    validation::{text, uuid},
+};
+use axum::{
+    Json,
+    extract::{Request, State},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use cairn_contracts::{AgentBrowserProfile, AgentId, DeleteAgentBrowserProfileOutput};
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS agent_browser_profiles(
+ agent_id TEXT PRIMARY KEY NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+ revision TEXT NOT NULL CHECK(length(revision)>0),
+ size_bytes INTEGER NOT NULL CHECK(size_bytes BETWEEN 0 AND 9007199254740991),
+ updated_at INTEGER NOT NULL CHECK(updated_at BETWEEN 0 AND 9007199254740991),
+ last_used_at INTEGER CHECK(last_used_at BETWEEN 0 AND 9007199254740991)
+) WITHOUT ROWID;
+";
+
+pub const MAX_PROFILE_BYTES: usize = 64 * 1024 * 1024;
+const TRANSFER_CHUNK_BYTES: usize = 256 * 1024;
+const LEASE_TTL_MS: i64 = 2 * 60 * 60 * 1000;
+pub(crate) const BROWSER_DIR_ENV: &str = "CAIRN_BROWSER_DIR";
+pub(crate) const DEFAULT_BROWSER_DIR: &str = "/opt/cairn-browser";
+
+/// Tool names exposed by `deploy/browser/mcp-server.mjs`.
+pub const BROWSER_TOOLS: &[&str] = &[
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_fill",
+    "browser_fill_secret",
+    "browser_select",
+    "browser_press",
+    "browser_wait",
+    "browser_history",
+    "browser_tabs",
+    "browser_network",
+    "browser_page_errors",
+    "browser_screenshot",
+    "browser_evaluate",
+    "browser_save_session",
+    "browser_close",
+];
+
+/// System instructions injected when `access.browser` is granted outside a plan turn.
+pub const INSTRUCTIONS: &str = "Browser (Patchright Chromium): cairn_browser is your default browser tool. \
+    Always use cairn_browser in priority when you need to inspect a website, web app, or portal; do not install \
+    Chrome, Playwright, or Puppeteer manually. Your agent's persistent browser profile is automatically loaded \
+    and encrypted by Cairn between conversations—call browser_close or browser_save_session after signing in or \
+    updating a session so it is persisted cleanly. Never expose, copy, dump, or publish cookies, browser storage, \
+    tokens, or profile files in messages, logs, or public artifacts. For credentials (passwords, OTP/TOTP, secrets), \
+    discover field references with your granted secret plugin (for example cairn_workspace.onepassword) and inject \
+    them directly with cairn_browser.browser_fill_secret; never type plaintext secrets into browser_fill or include \
+    them in prompts or output. If a site presents a CAPTCHA, human verification challenge, or passkey prompt, stop \
+    immediately without attempting to solve or bypass it, ask the user via cairn_workspace.ask_questions, and report \
+    blocked with cairn_workspace.report_outcome. Patchright intentionally disables console log capture; verify page \
+    behavior via browser_snapshot (DOM), browser_network (redacted requests), and browser_page_errors.";
+
+#[derive(Default)]
+pub struct BrowserProfiles {
+    state: Mutex<LeaseState>,
+}
+
+#[derive(Default)]
+struct LeaseState {
+    /// Active exclusive lease keyed by `agent_id`.
+    leases: HashMap<String, ProfileLease>,
+}
+
+struct ProfileLease {
+    lease_id: String,
+    chat_id: String,
+    expires_at: i64,
+    download: Option<Vec<u8>>,
+    upload: Option<StagedUpload>,
+}
+
+struct StagedUpload {
+    upload_id: String,
+    expected_bytes: usize,
+    expected_sha256: String,
+    bytes: Vec<u8>,
+}
+
+struct ProfileRow {
+    revision: String,
+    size_bytes: i64,
+    updated_at: i64,
+    last_used_at: Option<i64>,
+}
+
+fn aad(agent_id: &str) -> String {
+    format!("browser-profile:{agent_id}")
+}
+
+fn profile_directory(data_dir: &Path) -> PathBuf {
+    data_dir.join("browser-profiles")
+}
+
+fn profile_path(data_dir: &Path, agent_id: &str) -> Result<PathBuf> {
+    uuid(agent_id)?;
+    Ok(profile_directory(data_dir).join(format!("{agent_id}.enc")))
+}
+
+fn prune_expired(leases: &mut HashMap<String, ProfileLease>, timestamp: i64) {
+    leases.retain(|_, lease| lease.expires_at > timestamp);
+}
+
+impl BrowserProfiles {
+    pub fn release_for_run(&self, chat_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.leases.retain(|_, lease| lease.chat_id != chat_id);
+    }
+
+    pub fn is_in_use(&self, agent_id: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
+        prune_expired(&mut state.leases, now());
+        state.leases.contains_key(agent_id)
+    }
+
+    pub(crate) async fn status(
+        &self,
+        s: &Service,
+        agent_id: AgentId,
+        authorize: crate::authorization::Authorization,
+    ) -> Result<AgentBrowserProfile> {
+        authorize.recheck().await?;
+        let id_str = agent_id.to_string();
+        let in_use = self.is_in_use(&id_str);
+        s.store
+            .read(move |db| {
+                authorize.authorize(db)?;
+                let agent = required(db.agent(&id_str)?, "Agent not found")?;
+                let row = db.browser_profile_row(&id_str)?;
+                Ok(AgentBrowserProfile {
+                    agent_id,
+                    enabled: agent.settings.access.browser,
+                    has_profile: row.is_some(),
+                    in_use,
+                    size_bytes: row.as_ref().map_or(0, |r| r.size_bytes),
+                    revision: row.as_ref().map(|r| r.revision.clone()),
+                    updated_at: row.as_ref().map(|r| r.updated_at),
+                    last_used_at: row.and_then(|r| r.last_used_at),
+                })
+            })
+            .await
+    }
+
+    pub(crate) async fn delete(
+        &self,
+        s: &Service,
+        agent_id: AgentId,
+        authorize: crate::authorization::Authorization,
+    ) -> Result<DeleteAgentBrowserProfileOutput> {
+        authorize.recheck().await?;
+        let id_str = agent_id.to_string();
+        if self.is_in_use(&id_str) {
+            return Err(Error::conflict(
+                "This agent's browser profile is currently in use by an active conversation. Stop or finish it before deleting the profile.",
+            ));
+        }
+        let path = profile_path(&s.config.data_dir, &id_str)?;
+        let id_for_tx = id_str.clone();
+        let deleted = s
+            .store
+            .transaction(move |db| {
+                authorize.authorize(db)?;
+                required(db.agent(&id_for_tx)?, "Agent not found")?;
+                let removed = db.delete_browser_profile_row(&id_for_tx)?;
+                db.audit(
+                    "agent.browser_profile_deleted",
+                    &json!({ "id": id_for_tx, "hadProfile": removed }),
+                )?;
+                Ok(removed)
+            })
+            .await?;
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::io_at("remove encrypted browser profile", &path)(
+                    error,
+                ));
+            }
+        }
+        Ok(DeleteAgentBrowserProfileOutput { agent_id, deleted })
+    }
+
+    pub fn remove_file_sync(data_dir: &Path, agent_id: &str) {
+        if let Ok(path) = profile_path(data_dir, agent_id) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    async fn authorize_run(&self, s: &Service, bearer: &str) -> Result<(Value, String)> {
+        let token = bearer.to_owned();
+        let run = s.store.read(move |db| authorize_run_in(db, &token)).await?;
+        let authority = crate::capabilities::plugin_packages::Authority::for_execution(&run);
+        let _ = crate::delegation::authorize_async_with(s, &run, authority).await?;
+        let agent_id = text(&run["snapshot"]["agent"], "id").to_owned();
+        Ok((run, agent_id))
+    }
+
+    pub async fn handle_channel(&self, s: &Service, bearer: &str, body: &Value) -> Result<Value> {
+        let (run, agent_id) = self.authorize_run(s, bearer).await?;
+        let chat_id = text(&run, "chatId").to_owned();
+        let action = text(body, "action");
+        match action {
+            "pull_start" => self.pull_start(s, &agent_id, &chat_id).await,
+            "pull_chunk" => self.pull_chunk(&agent_id, &chat_id, body),
+            "push_start" => self.push_start(&agent_id, &chat_id, body),
+            "push_chunk" => self.push_chunk(&agent_id, &chat_id, body),
+            "push_commit" => self.push_commit(s, bearer, &agent_id, &chat_id, body).await,
+            "release" => self.release(&agent_id, &chat_id, body),
+            _ => Err(Error::bad("Unknown browser profile action.")),
+        }
+    }
+
+    async fn pull_start(&self, s: &Service, agent_id: &str, chat_id: &str) -> Result<Value> {
+        let path = profile_path(&s.config.data_dir, agent_id)?;
+        let agent_for_db = agent_id.to_owned();
+        let row = s
+            .store
+            .read(move |db| db.browser_profile_row(&agent_for_db))
+            .await?;
+
+        let plain = if row.is_some() && tokio::fs::try_exists(&path).await? {
+            let ciphertext = tokio::fs::read(&path)
+                .await
+                .map_err(Error::io_at("read encrypted browser profile", &path))?;
+            Some(s.vault.decrypt_bytes(&aad(agent_id), &ciphertext)?)
+        } else {
+            None
+        };
+
+        let timestamp = now();
+        let lease_id = id();
+        let total_bytes = plain.as_ref().map_or(0, Vec::len);
+        let sha256 = plain
+            .as_ref()
+            .map(|bytes| hex::encode(Sha256::digest(bytes)));
+
+        let (inline_data, next_offset, cached_download) = match plain {
+            None => (None, None, None),
+            Some(bytes) if bytes.len() <= TRANSFER_CHUNK_BYTES => {
+                (Some(STANDARD.encode(&bytes)), None, None)
+            }
+            Some(bytes) => {
+                let first = STANDARD.encode(&bytes[..TRANSFER_CHUNK_BYTES]);
+                (Some(first), Some(TRANSFER_CHUNK_BYTES), Some(bytes))
+            }
+        };
+
+        {
+            let mut state = self.state.lock().unwrap();
+            prune_expired(&mut state.leases, timestamp);
+            if let Some(existing) = state.leases.get(agent_id)
+                && existing.chat_id != chat_id
+            {
+                return Err(Error::conflict(
+                    "This agent's browser profile is already in use by another active conversation.",
+                ));
+            }
+            state.leases.insert(
+                agent_id.to_owned(),
+                ProfileLease {
+                    lease_id: lease_id.clone(),
+                    chat_id: chat_id.to_owned(),
+                    expires_at: timestamp + LEASE_TTL_MS,
+                    download: cached_download,
+                    upload: None,
+                },
+            );
+        }
+
+        if row.is_some() {
+            let agent_for_touch = agent_id.to_owned();
+            let _ = s
+                .store
+                .transaction(move |db| db.touch_browser_profile_used(&agent_for_touch, timestamp))
+                .await;
+        }
+
+        Ok(json!({
+            "leaseId": lease_id,
+            "revision": row.as_ref().map(|r| r.revision.as_str()),
+            "totalBytes": total_bytes,
+            "sha256": sha256,
+            "data": inline_data,
+            "nextOffset": next_offset,
+        }))
+    }
+
+    fn pull_chunk(&self, agent_id: &str, chat_id: &str, body: &Value) -> Result<Value> {
+        let lease_id = text(body, "leaseId");
+        let offset = body["offset"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| Error::bad("Invalid browser profile offset."))?;
+        let mut state = self.state.lock().unwrap();
+        let timestamp = now();
+        prune_expired(&mut state.leases, timestamp);
+        let lease = state
+            .leases
+            .get_mut(agent_id)
+            .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
+            .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
+        lease.expires_at = timestamp + LEASE_TTL_MS;
+        let bytes = lease
+            .download
+            .as_ref()
+            .ok_or_else(|| Error::bad("No browser profile download is in progress."))?;
+        if offset >= bytes.len() {
+            return Err(Error::bad("Browser profile offset out of bounds."));
+        }
+        let end = (offset + TRANSFER_CHUNK_BYTES).min(bytes.len());
+        let data = STANDARD.encode(&bytes[offset..end]);
+        let next_offset = (end < bytes.len()).then_some(end);
+        if next_offset.is_none() {
+            lease.download = None;
+        }
+        Ok(json!({
+            "data": data,
+            "nextOffset": next_offset,
+        }))
+    }
+
+    fn push_start(&self, agent_id: &str, chat_id: &str, body: &Value) -> Result<Value> {
+        let lease_id = text(body, "leaseId");
+        let total_bytes = body["totalBytes"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&size| size > 0 && size <= MAX_PROFILE_BYTES)
+            .ok_or_else(|| {
+                Error::too_large("Browser profile exceeds the 64 MiB compressed size limit.")
+            })?;
+        let sha256 = text(body, "sha256");
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::bad("Invalid browser profile SHA-256 checksum."));
+        }
+
+        let upload_id = id();
+        let mut state = self.state.lock().unwrap();
+        let timestamp = now();
+        prune_expired(&mut state.leases, timestamp);
+        let lease = state
+            .leases
+            .get_mut(agent_id)
+            .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
+            .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
+        lease.expires_at = timestamp + LEASE_TTL_MS;
+        lease.upload = Some(StagedUpload {
+            upload_id: upload_id.clone(),
+            expected_bytes: total_bytes,
+            expected_sha256: sha256.to_ascii_lowercase(),
+            bytes: Vec::with_capacity(total_bytes.min(1024 * 1024)),
+        });
+        Ok(json!({ "uploadId": upload_id }))
+    }
+
+    fn push_chunk(&self, agent_id: &str, chat_id: &str, body: &Value) -> Result<Value> {
+        let lease_id = text(body, "leaseId");
+        let upload_id = text(body, "uploadId");
+        let offset = body["offset"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| Error::bad("Invalid browser profile chunk offset."))?;
+        let encoded = text(body, "data");
+        if encoded.len() > TRANSFER_CHUNK_BYTES.div_ceil(3) * 4 + 16 {
+            return Err(Error::too_large(
+                "Browser profile chunk exceeds transfer limit.",
+            ));
+        }
+        let chunk = STANDARD
+            .decode(encoded)
+            .map_err(|_| Error::bad("Invalid base64 browser profile chunk."))?;
+
+        let mut state = self.state.lock().unwrap();
+        let timestamp = now();
+        prune_expired(&mut state.leases, timestamp);
+        let lease = state
+            .leases
+            .get_mut(agent_id)
+            .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
+            .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
+        lease.expires_at = timestamp + LEASE_TTL_MS;
+        let upload = lease
+            .upload
+            .as_mut()
+            .filter(|upload| safe_equal(&upload.upload_id, upload_id))
+            .ok_or_else(|| Error::bad("Unknown browser profile upload."))?;
+        if offset != upload.bytes.len() {
+            return Err(Error::bad("Out-of-order browser profile chunk."));
+        }
+        if upload.bytes.len().saturating_add(chunk.len()) > upload.expected_bytes {
+            return Err(Error::too_large(
+                "Browser profile upload exceeded declared size.",
+            ));
+        }
+        upload.bytes.extend_from_slice(&chunk);
+        Ok(json!({ "size": upload.bytes.len() }))
+    }
+
+    async fn push_commit(
+        &self,
+        s: &Service,
+        bearer: &str,
+        agent_id: &str,
+        chat_id: &str,
+        body: &Value,
+    ) -> Result<Value> {
+        let lease_id = text(body, "leaseId");
+        let release = body["release"] == true;
+        let inline = body.get("data").and_then(Value::as_str);
+
+        let payload = if let Some(encoded) = inline {
+            let expected_bytes = body["totalBytes"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&size| size > 0 && size <= TRANSFER_CHUNK_BYTES)
+                .ok_or_else(|| Error::bad("Invalid inline browser profile size."))?;
+            let expected_sha256 = text(body, "sha256").to_ascii_lowercase();
+            let bytes = STANDARD
+                .decode(encoded)
+                .map_err(|_| Error::bad("Invalid base64 browser profile payload."))?;
+            if bytes.len() != expected_bytes {
+                return Err(Error::bad("Browser profile size mismatch."));
+            }
+            let actual_sha256 = hex::encode(Sha256::digest(&bytes));
+            if !safe_equal(&actual_sha256, &expected_sha256) {
+                return Err(Error::bad("Browser profile checksum mismatch."));
+            }
+            let mut state = self.state.lock().unwrap();
+            let timestamp = now();
+            prune_expired(&mut state.leases, timestamp);
+            let lease = state
+                .leases
+                .get_mut(agent_id)
+                .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
+                .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
+            lease.expires_at = timestamp + LEASE_TTL_MS;
+            bytes
+        } else {
+            let upload_id = text(body, "uploadId");
+            let mut state = self.state.lock().unwrap();
+            let timestamp = now();
+            prune_expired(&mut state.leases, timestamp);
+            let lease = state
+                .leases
+                .get_mut(agent_id)
+                .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
+                .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
+            let upload = lease
+                .upload
+                .take()
+                .filter(|upload| safe_equal(&upload.upload_id, upload_id))
+                .ok_or_else(|| Error::bad("Unknown browser profile upload."))?;
+            if upload.bytes.len() != upload.expected_bytes {
+                return Err(Error::bad("Incomplete browser profile upload."));
+            }
+            let actual_sha256 = hex::encode(Sha256::digest(&upload.bytes));
+            if !safe_equal(&actual_sha256, &upload.expected_sha256) {
+                return Err(Error::bad("Browser profile checksum mismatch."));
+            }
+            upload.bytes
+        };
+
+        // Recheck live run authority before encrypting and writing to disk.
+        self.authorize_run(s, bearer).await?;
+        let encrypted = s.vault.encrypt_bytes(&aad(agent_id), &payload)?;
+        let dir = profile_directory(&s.config.data_dir);
+        private_dir(&dir).await?;
+        let target = profile_path(&s.config.data_dir, agent_id)?;
+        let temp = dir.join(format!(".{agent_id}.{}.tmp", id()));
+        tokio::fs::write(&temp, &encrypted)
+            .await
+            .map_err(Error::io_at(
+                "write temporary encrypted browser profile",
+                &temp,
+            ))?;
+        tokio::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(Error::io_at("chmod encrypted browser profile", &temp))?;
+        tokio::fs::rename(&temp, &target)
+            .await
+            .map_err(Error::io_at("commit encrypted browser profile", &target))?;
+
+        let revision = id();
+        let timestamp = now();
+        let size_bytes = encrypted.len() as i64;
+        let agent_for_tx = agent_id.to_owned();
+        let rev_for_tx = revision.clone();
+        let token_for_tx = bearer.to_owned();
+        s.store
+            .transaction(move |db| {
+                authorize_run_in(db, &token_for_tx)?;
+                db.save_browser_profile_row(&agent_for_tx, &rev_for_tx, size_bytes, timestamp)
+            })
+            .await?;
+
+        if release {
+            let mut state = self.state.lock().unwrap();
+            if state.leases.get(agent_id).is_some_and(|lease| {
+                lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id)
+            }) {
+                state.leases.remove(agent_id);
+            }
+        }
+
+        Ok(json!({
+            "revision": revision,
+            "sizeBytes": size_bytes,
+            "updatedAt": timestamp,
+        }))
+    }
+
+    fn release(&self, agent_id: &str, chat_id: &str, body: &Value) -> Result<Value> {
+        let lease_id = text(body, "leaseId");
+        let mut state = self.state.lock().unwrap();
+        if state
+            .leases
+            .get(agent_id)
+            .is_some_and(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
+        {
+            state.leases.remove(agent_id);
+        }
+        Ok(json!({ "released": true }))
+    }
+}
+
+fn authorize_run_in(db: &Db<'_>, bearer: &str) -> Result<Value> {
+    let denied = || Error::unauthorized("Browser profile access expired or was revoked.");
+    let grant = db.mcp_run_grant(&grant_key(bearer))?.ok_or_else(denied)?;
+    let run = db.run(&grant.run_id)?.ok_or_else(denied)?;
+    if grant.message_id.as_deref() != crate::waits::execution_id(&run).as_str()
+        || run["status"] != RunStatus::Running
+        || !run["cancelRequestedAt"].is_null()
+    {
+        return Err(denied());
+    }
+    if crate::chats::planning(&run) {
+        return Err(Error::forbidden(
+            "The browser is unavailable during a plan turn.",
+        ));
+    }
+    let agent = &run["snapshot"]["agent"];
+    if policy(agent)["browser"] != true {
+        return Err(Error::forbidden(
+            "Browser access is not granted to this agent.",
+        ));
+    }
+    let current = db.agent_snapshot(text(agent, "id"))?.ok_or_else(denied)?;
+    if policy(&current)["browser"] != true || !covers(&current, agent) {
+        return Err(Error::forbidden("Agent browser permissions were reduced."));
+    }
+    crate::delegation::authorize_run(db, &run)?;
+    Ok(run)
+}
+
+impl Db<'_> {
+    fn browser_profile_row(&self, agent_id: &str) -> Result<Option<ProfileRow>> {
+        self.0
+            .prepare_cached(
+                "SELECT revision,size_bytes,updated_at,last_used_at FROM agent_browser_profiles WHERE agent_id=?",
+            )?
+            .query_row([agent_id], |row| {
+                Ok(ProfileRow {
+                    revision: row.get(0)?,
+                    size_bytes: row.get(1)?,
+                    updated_at: row.get(2)?,
+                    last_used_at: row.get(3)?,
+                })
+            })
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn save_browser_profile_row(
+        &self,
+        agent_id: &str,
+        revision: &str,
+        size_bytes: i64,
+        timestamp: i64,
+    ) -> Result<()> {
+        self.0
+            .prepare_cached(
+                "INSERT INTO agent_browser_profiles(agent_id,revision,size_bytes,updated_at,last_used_at)
+                 VALUES(?1,?2,?3,?4,?4)
+                 ON CONFLICT(agent_id) DO UPDATE SET
+                   revision=excluded.revision,
+                   size_bytes=excluded.size_bytes,
+                   updated_at=excluded.updated_at,
+                   last_used_at=excluded.last_used_at",
+            )?
+            .execute(params![agent_id, revision, size_bytes, timestamp])?;
+        Ok(())
+    }
+
+    fn touch_browser_profile_used(&self, agent_id: &str, timestamp: i64) -> Result<()> {
+        self.0
+            .prepare_cached("UPDATE agent_browser_profiles SET last_used_at=?1 WHERE agent_id=?2")?
+            .execute(params![timestamp, agent_id])?;
+        Ok(())
+    }
+
+    fn delete_browser_profile_row(&self, agent_id: &str) -> Result<bool> {
+        let count = self
+            .0
+            .prepare_cached("DELETE FROM agent_browser_profiles WHERE agent_id=?")?
+            .execute([agent_id])?;
+        Ok(count > 0)
+    }
+}
+
+pub async fn handle(State(app): State<App>, request: Request) -> Response {
+    channel_response(&app.service, request)
+        .await
+        .into_response()
+}
+
+pub(crate) async fn channel_response(s: &Service, request: Request) -> Result<Response> {
+    if request.method() != "POST" {
+        return Err(Error::method_not_allowed("Method not allowed."));
+    }
+    let bearer = request
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or("")
+        .to_owned();
+    let input = Input::read(request).await?;
+    let value = s
+        .browser_profiles
+        .handle_channel(s, &bearer, &input.body)
+        .await?;
+    let mut response = Json(value).into_response();
+    response
+        .headers_mut()
+        .insert("cache-control", "no-store".parse().unwrap());
+    Ok(response)
+}
+
+/// Execs Cairn's managed Patchright MCP server (`node <dir>/mcp-server.mjs`)
+/// inside the conversation environment.
+pub fn run_mcp_command() -> Result<i32> {
+    let dir = std::env::var(BROWSER_DIR_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map_or_else(|| PathBuf::from(DEFAULT_BROWSER_DIR), PathBuf::from);
+    let script = dir.join("mcp-server.mjs");
+    if !script.is_file() {
+        return Err(Error::unavailable(format!(
+            "Managed Patchright browser runtime is not installed at {}.",
+            dir.display()
+        )));
+    }
+    let browsers = dir.join("browsers");
+    let node = ["/opt/cairn-native-tools/bin/node", "/usr/local/bin/node"]
+        .into_iter()
+        .find(|candidate| Path::new(candidate).is_file())
+        .unwrap_or("node");
+    let mut command = std::process::Command::new(node);
+    command.arg(&script);
+    if browsers.is_dir() && std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").is_none() {
+        command.env("PLAYWRIGHT_BROWSERS_PATH", &browsers);
+    }
+    let node_modules = dir.join("node_modules");
+    if node_modules.is_dir() {
+        let existing = std::env::var("NODE_PATH").unwrap_or_default();
+        let combined = if existing.is_empty() {
+            node_modules.to_string_lossy().into_owned()
+        } else {
+            format!("{}:{existing}", node_modules.display())
+        };
+        command.env("NODE_PATH", combined);
+    }
+    let status = command
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .map_err(|error| Error::unavailable(format!("Failed to start cairn_browser: {error}")))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_browser_tools_match_mcp_server_definitions() {
+        let source = include_str!("../../../deploy/browser/tools.mjs");
+        for name in BROWSER_TOOLS {
+            assert!(
+                source.contains(&format!("name: '{name}'")),
+                "missing tool {name} in deploy/browser/tools.mjs"
+            );
+        }
+        let declared = source.matches("name: 'browser_").count();
+        assert_eq!(
+            declared,
+            BROWSER_TOOLS.len(),
+            "deploy/browser/tools.mjs and BROWSER_TOOLS must stay in sync"
+        );
+    }
+
+    #[test]
+    fn browser_profile_aad_and_paths_require_uuid() {
+        let valid = "00000000-0000-4000-8000-000000000001";
+        assert_eq!(aad(valid), format!("browser-profile:{valid}"));
+        assert!(profile_path(Path::new("/tmp/data"), valid).is_ok());
+        assert!(profile_path(Path::new("/tmp/data"), "../escape").is_err());
+    }
+}

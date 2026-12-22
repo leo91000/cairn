@@ -92,6 +92,7 @@ export type AnalyticsEventName
     | 'agent_created'
     | 'agent_updated'
     | 'agent_deleted'
+    | 'agent_browser_profile_deleted'
     | 'agent_member_access_updated'
     | 'coding_agent_config_saved'
     | 'coding_agent_account_added'

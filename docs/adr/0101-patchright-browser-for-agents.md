@@ -1,0 +1,157 @@
+# Navigateur Patchright fourni par Cairn et profils persistants chiffrés
+
+Date : 2026-12-22.
+
+Cette décision complète [ADR-0051](0051-agent-centric-permissions.md),
+[ADR-0059](0059-delegated-tasks.md),
+[ADR-0064](0064-opt-in-installation-tools-for-agents.md),
+[ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md) et
+[ADR-0080](0080-plan-turns.md).
+
+## Constat
+
+Un agent autorisé qui doit consulter un portail web (comptabilité, impôts, messagerie,
+tableau de bord) ne dispose d’aucun navigateur géré par Cairn. Dans une VM Firecracker
+comme sur une node native, il doit installer lui-même un navigateur ou Playwright, et
+chaque nouvelle conversation — notamment chaque déclenchement d’une programmation
+([ADR-0094](0094-programmations-as-clock-hook-rules.md)) — repart d’un environnement
+neuf sans session conservée. Les sites protégés par détection d’automatisation bloquent
+en outre Playwright standard, et manipuler des mots de passe dans le shell ou les prompts
+expose des secrets dans l’historique.
+
+## Décision
+
+### Capacité d’agent et serveur MCP `cairn_browser`
+
+L’accès navigateur est un droit booléen `access.browser` sur la politique d’accès d’un
+agent (`AccessPolicy`), à `false` par défaut pour tous les agents, y compris Main. Il
+suit les mêmes règles que `access.installation` et `access.delegation` :
+
+- Seul le propriétaire l’active depuis le web ou Android, avec revue de l’audience et
+  des règles concernées avant l’enregistrement ([ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md)).
+- Le MCP public et `cairn_installation` peuvent lire `access.browser` et le désactiver,
+  jamais l’activer.
+- Les tâches déléguées vérifient `covers(current, granted)` : une tâche déléguée ne
+  reçoit pas le navigateur si son agent demandeur ne l’a pas, et le retrait du droit
+  invalide immédiatement les accès de l’exécution en cours.
+- Les conversations lancées par une règle de hook ou une programmation héritent du droit
+  quand l’agent d’exécution l’a.
+- Les tours de plan ([ADR-0080](0080-plan-turns.md)) n’exposent jamais `cairn_browser`
+  et refusent les accès au profil navigateur.
+
+Lorsque `access.browser` vaut `true` hors tour de plan, Cairn injecte automatiquement le
+serveur MCP stdio `cairn_browser` dans la configuration MCP de tous les agents de code
+(Codex, Claude Code, OpenCode, Antigravity), lancé dans l’environnement de la
+conversation via `cairn browser-mcp`. Le navigateur Chromium s’exécute ainsi dans la VM
+Firecracker ou l’enclave native de la conversation — jamais sur le processus manager —
+et utilise le canal local authentifié de l’exécution (`CAIRN_MCP_ORIGIN` +
+`CAIRN_MCP_RUN_TOKEN`, relayé par vsock en VM et par socket local sur node native).
+
+### Disponibilité et versions figées
+
+Patchright (fork de Playwright dédié à Chromium) et son binaire Chromium sont figés et
+qualifiés comme les autres outils décrits dans [CLI-UPDATES.md](../CLI-UPDATES.md) :
+
+- `scripts/release/cli-updates.mjs build-versions` résout la version exacte de
+  `patchright` sur npm (`PATCHRIGHT_VERSION`), exposée dans l’image comme
+  `APP_PATCHRIGHT_VERSION`, publiée dans `/health` (`tools.patchright`) et enregistrée
+  dans les preuves de release (`image.json`).
+- Le `Dockerfile` installe `patchright@${PATCHRIGHT_VERSION}`, le serveur MCP
+  (`deploy/browser/`) et Chromium (`patchright install chromium`) dans `/opt/cairn-browser`
+  au stade `runtime`, hérité par le disque racine Firecracker (`guest`) et l’image finale.
+  Aucune exécution ne télécharge Chromium à la volée.
+- Pour les nodes natives, un second bundle adressé par contenu
+  `/opt/cairn-native-browser.zip` est construit dans l’image et servi sur
+  `/internal/nodes/native-browser` (protocole superviseur natif v4). Il reste distinct de
+  `/opt/cairn-native-tools.zip` afin de préserver son budget de 1,5 Gio et de permettre aux
+  nodes natives de réutiliser le cache Chromium d’une release à l’autre quand Patchright
+  n’a pas changé. Le superviseur (`native-host.py`) vérifie son empreinte SHA-256 et son
+  inventaire, et `systemd.rs` le monte en lecture seule dans `/opt/cairn-browser`.
+
+### Profils persistants chiffrés
+
+Chaque agent dispose d’au plus un profil navigateur persistant, partagé par ses
+conversations (manuelles ou déclenchées par une règle), selon le principe où l’agent
+porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
+[ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md)) :
+
+- Le manager conserve l’archive compressée (tar + zstd, bornée à 64 Mio compressés)
+  chiffrée au repos par `Vault` (AES-256-GCM avec données associées liées à
+  `browser-profile:<agent_id>`) dans `<data_dir>/browser-profiles/<agent_id>.enc`
+  (permissions `0700`/`0600`), et uniquement ses métadonnées non sensibles dans la table
+  SQLite `agent_browser_profiles` (`revision`, `size_bytes`, `updated_at`, `last_used_at`).
+  Aucun cookie, jeton, URL ni contenu de page n’est stocké en métadonnée, journalisé ou
+  envoyé aux métriques.
+- Un bail exclusif par agent lie l’accès au profil à une seule exécution active à la fois
+  afin d’éviter la corruption concurrente des bases SQLite de Chromium ; les baux sont
+  libérés à la fermeture propre, à l’expiration ou à la révocation du run.
+- Dans l’environnement de conversation, `cairn_browser` décompresse le profil dans un
+  répertoire temporaire privé (`0700` sous `/tmp`, hors workspace Git), lance Chromium
+  en contexte persistant, n’archive à la synchronisation que les fichiers de session
+  utiles (en excluant les caches, crashpads et verrous `Singleton*`), renvoie l’archive
+  chiffrée au manager sur `/browser-profile` puis supprime immédiatement le répertoire
+  temporaire.
+- La suppression de l’agent supprime son profil chiffré ; la désactivation de
+  `access.browser` bloque tout accès sans effacer le profil tant que l’utilisateur ne le
+  supprime pas explicitement.
+
+### Identifiants, limites et défaut
+
+- **Identifiants par référence** : `browser_fill_secret` accepte une référence de secret
+  géré par Cairn (par exemple un compte 1Password autorisé pour cet agent et une
+  référence `op://vault/item/field`). Le serveur MCP appelle directement `/plugin-command`
+  avec le jeton d’exécution, injecte la valeur dans le champ DOM ciblé, l’ajoute à son
+  filtre de masquage en mémoire puis l’oublie sans jamais la retourner au modèle ni la
+  journaliser. `browser_fill` refuse les champs `<input type="password">`.
+- **CAPTCHA et vérification humaine** : `cairn_browser` détecte les défis connus
+  (Cloudflare Turnstile, reCAPTCHA, hCaptcha, DataDome, Arkose/FunCaptcha, Altcha, AWS
+  WAF, pages de vérification humaine), refuse d’interagir avec leurs cadres ou widgets et
+  retourne `humanVerificationRequired: true` pour que l’agent s’arrête, pose une question
+  à la personne (`cairn_workspace.ask_questions`) et déclare un blocage
+  (`cairn_workspace.report_outcome`).
+- **Pas de journaux de console** : Patchright désactive le domaine CDP `Console.enable`.
+  `cairn_browser` n’écoute jamais l’événement `console` et n’expose aucun outil de logs
+  console ; la vérification passe par le DOM (`browser_snapshot`), le journal réseau
+  expurgé des en-têtes sensibles (`browser_network`, sans `Cookie`, `Set-Cookie`,
+  `Authorization`, clés API ni corps de réponse) et les erreurs de page
+  (`browser_page_errors`). `browser_evaluate` bloque l’accès à `document.cookie`,
+  `localStorage`, `sessionStorage`, `indexedDB` et `caches`.
+- **Outil par défaut** : quand `access.browser` est actif hors tour de plan, les
+  instructions système de Cairn désignent `cairn_browser` comme navigateur par défaut.
+
+### Parité des surfaces
+
+L’activation par agent (`access.browser`), la lecture de l’état du profil
+(`get_agent_browser_profile` / `GET /api/agents/{id}/browser-profile`) et sa suppression
+(`delete_agent_browser_profile` / `DELETE /api/agents/{id}/browser-profile`) existent
+avec les mêmes contrôles d’accès sur le web, Android
+([WEB-PARITY.md](../../apps/android/docs/WEB-PARITY.md)), le MCP public et
+`cairn_installation`. La suppression émet l’événement PostHog
+`agent_browser_profile_deleted` sans identifiant d’agent ni contenu de session.
+
+## Options écartées
+
+- **Plugin Luau côté manager** : les plugins Luau s’exécutent sur l’hôte manager pour
+  parler à des services externes ; faire tourner Chromium sur le manager affaiblirait
+  l’isolation des conversations et ne répondrait pas aux exécutions isolées en VM ou sur
+  nodes natives.
+- **Binaire installé globalement sans contrôle d’accès** : contournerait le modèle de
+  droits par agent ([ADR-0051](0051-agent-centric-permissions.md)), les tours de plan et
+  le contrôle des tâches déléguées.
+- **Intégrer Chromium dans `/opt/cairn-native-tools.zip`** : ferait dépasser le budget de
+  1,5 Gio du bundle moteur et forcerait le retéléchargement de Chromium à chaque mise à
+  jour d’un agent de code.
+- **Profil par règle uniquement** : empêcherait d’ouvrir une conversation manuelle avec le
+  même agent pour se connecter une première fois ou franchir un CAPTCHA avant les passages
+  automatiques de la règle.
+
+## Conséquences
+
+- Les agents autorisés disposent immédiatement de Patchright + Chromium en VM Firecracker
+  et sur node native, sans téléchargement à l’exécution et avec reprise de session
+  chiffrée entre conversations.
+- Les nodes natives doivent mettre à jour leur superviseur vers le protocole v4 pour
+  recevoir `/opt/cairn-native-browser.zip` ; le manager signale l’incompatibilité existante
+  sur la node jusqu’à la mise à jour.
+- Les bibliothèques système de Chromium sont déjà installées dans l’image Docker ; sur
+  node native, elles reposent sur l’hôte Linux, comme les autres outils natifs.
