@@ -17,7 +17,7 @@ async function main() {
   const command = process.argv[2]
 
   if (command === '--version') {
-    process.stdout.write('1.5.21\n')
+    process.stdout.write(`${process.env.CAIRN_AGY_FIXTURE_VERSION || '1.5.21'}\n`)
   }
   else if (command !== 'acp' || process.argv.includes('--login')) {
     await import('./antigravity.mjs')

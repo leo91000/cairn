@@ -63,10 +63,11 @@ règles `deny` ne garantissent plus ce transport.
 l'appel du parent. Un appel `invoke_subagent` (un `Role` et un `Prompt`, ou le lot
 `Subagents` d'avant 1.5) ou `swarm` avec l'action `add` devient un élément
 `subagent` portant le rôle et la consigne, au lieu d'un outil générique. Sans
-champ `name`, Cairn lit l'outil dans le titre ACP (`Run <outil>`, `Running <outil>`,
-`Run <outil>?`). L'appel se termine quand l'enfant démarre ; le sous-agent reste
-en cours jusqu'à la fin réussie du tour natif, qu'`agy` 1.6 garde ouvert tant que
-ses enfants travaillent. Un échec de l'appel donne un sous-agent en échec avec le
+champ `name`, Cairn lit ces deux outils dans le titre ACP (`Run <outil>`,
+`Running <outil>`, `Run <outil>?`) ; les autres outils sans nom gardent leur titre.
+L'appel se termine quand l'enfant démarre. À partir de 1.6.2, ACP garde le tour
+ouvert tant que les enfants travaillent : sa fin réussie termine le sous-agent.
+Avant, ou en `stream-json`, il reste en cours et la fin du tour l'affiche arrêté. Un échec de l'appel donne un sous-agent en échec avec le
 message d'`agy`, une annulation un sous-agent arrêté. Les étapes internes des
 enfants ne sont pas affichées : elles ne vivent que dans l'état natif non
 documenté d'`agy` (`brain/<conversation>/.system_generated/logs/transcript.jsonl`).

@@ -1452,20 +1452,15 @@ fn same_native_path(left: &str, right: &str) -> bool {
             .filter(|component| *component != Component::CurDir))
 }
 
+/// Subagent tools named only by their title, read so they become subagents. Other
+/// unnamed tools keep their title as before.
 fn titled_tool(title: &str) -> &str {
     let tool = ["Running ", "Run "]
         .into_iter()
         .find_map(|prefix| title.strip_prefix(prefix))
         .map(|rest| rest.strip_suffix('?').unwrap_or(rest));
     match tool {
-        Some(tool)
-            if !tool.is_empty()
-                && tool
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
-        {
-            tool
-        }
+        Some(tool @ ("invoke_subagent" | "swarm")) => tool,
         _ => title,
     }
 }
@@ -1625,14 +1620,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unnamed_native_tools_are_read_from_their_title() {
+    fn unnamed_subagent_tools_are_read_from_their_title() {
         for (title, tool) in [
             ("Run invoke_subagent", "invoke_subagent"),
             ("Running invoke_subagent", "invoke_subagent"),
             ("Run invoke_subagent?", "invoke_subagent"),
             ("Run swarm", "swarm"),
+            ("Run view_file", "Run view_file"),
             ("Run the tests", "Run the tests"),
-            ("Run ", "Run "),
             ("cat docs; false", "cat docs; false"),
         ] {
             assert_eq!(titled_tool(title), tool, "{title}");

@@ -5535,41 +5535,62 @@ async fn native_ordinary_turns_refuse_the_native_question_tool() {
 
 #[tokio::test]
 async fn acp_subagent_launches_become_subagents_that_settle_with_their_turn() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
-    let input = plan(&root, "gemini-4-neon-high", "fixture:acp-subagent");
-
-    let (result, events) = run(&s, input).await;
-
-    result.unwrap();
-    let subagents = completed(&events, "subagent");
-    assert_eq!(subagents.len(), 3, "{events:?}");
-
-    // A launch that returned stays in progress while its child works.
-    let reviewer = subagents[0];
-    assert_eq!(reviewer["name"], "Reviewer");
-    assert_eq!(reviewer["prompt"], "Review the diff.");
-    assert_eq!(reviewer["status"], "in_progress");
-
-    let tester = subagents[1];
-    assert_eq!(tester["name"], "Tester");
-    assert_eq!(tester["status"], "failed");
-    assert_eq!(tester["result"], "Model unavailable.");
-
-    // The successful native turn settles the child it waited for.
-    assert_eq!(subagents[2]["id"], reviewer["id"]);
-    assert_eq!(subagents[2]["status"], "completed");
-    let settled = events
-        .iter()
-        .position(|e| e["type"] == "item.completed" && e["item"] == *subagents[2])
+    for (version, settles) in [("1.6.2", true), ("1.5.21", false)] {
+        let root = TempDir::new().unwrap();
+        let wrapper = root.path().join("agy-version.sh");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nCAIRN_AGY_FIXTURE_VERSION={version} exec '{}' \"$@\"\n",
+                common::fixture("antigravity-acp.mjs")
+            ),
+        )
         .unwrap();
-    let turn_done = events
-        .iter()
-        .position(|e| e["type"] == "turn.completed")
-        .unwrap();
-    assert!(settled < turn_done);
-    assert!(completed(&events, "mcp_tool_call").is_empty(), "{events:?}");
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let s = service_with(&root, &wrapper.to_string_lossy()).await;
+        connect(&s, "gemini", KEY).await;
+        let input = plan(&root, "gemini-4-neon-high", "fixture:acp-subagent");
+
+        let (result, events) = run(&s, input).await;
+
+        result.unwrap();
+        let subagents = completed(&events, "subagent");
+        assert_eq!(
+            subagents.len(),
+            2 + usize::from(settles),
+            "{version}: {events:?}"
+        );
+
+        // A launch that returned stays in progress while its child works.
+        let reviewer = subagents[0];
+        assert_eq!(reviewer["name"], "Reviewer");
+        assert_eq!(reviewer["prompt"], "Review the diff.");
+        assert_eq!(reviewer["status"], "in_progress");
+
+        let tester = subagents[1];
+        assert_eq!(tester["name"], "Tester");
+        assert_eq!(tester["status"], "failed");
+        assert_eq!(tester["result"], "Model unavailable.");
+        assert!(completed(&events, "mcp_tool_call").is_empty(), "{events:?}");
+        if !settles {
+            // An earlier release can end its prompt while children work: the turn's
+            // end shows them stopped instead of finished.
+            continue;
+        }
+
+        // The successful native turn settles the child it waited for.
+        assert_eq!(subagents[2]["id"], reviewer["id"]);
+        assert_eq!(subagents[2]["status"], "completed");
+        let settled = events
+            .iter()
+            .position(|e| e["type"] == "item.completed" && e["item"] == *subagents[2])
+            .unwrap();
+        let turn_done = events
+            .iter()
+            .position(|e| e["type"] == "turn.completed")
+            .unwrap();
+        assert!(settled < turn_done);
+    }
 }
 
 #[tokio::test]

@@ -475,7 +475,7 @@ pub(super) async fn launch(
     mode: Mode,
     conversation: &str,
     continue_headless: bool,
-) -> Result<(Child, bool)> {
+) -> Result<(Child, Launched)> {
     let mut env = super::environment(config, home, Some(credentials));
     if mode.tool_less() {
         // No shell customization from the running turn applies to a tool-less launch.
@@ -485,7 +485,7 @@ pub(super) async fn launch(
     let use_acp = !continue_headless && use_acp(version, plan);
     if mode == Mode::Compact && !use_acp {
         return Err(Error::conflict(
-            "Antigravity context compaction requires ACP without native terminal restrictions.",
+            "Antigravity context compaction requires ACP, which this conversation's native settings or Antigravity release prevent.",
         ));
     }
     let (launch, settings) = if use_acp {
@@ -505,7 +505,19 @@ pub(super) async fn launch(
     let child = command
         .spawn()
         .map_err(|_| Error::unavailable("Unable to start the Antigravity CLI."))?;
-    Ok((child, use_acp))
+    Ok((
+        child,
+        Launched {
+            acp: use_acp,
+            settles_subagents: use_acp && version >= super::ACP_SUBAGENTS_MINIMUM,
+        },
+    ))
+}
+
+pub(super) struct Launched {
+    pub(super) acp: bool,
+    /// The release keeps an ACP prompt open until its subagents finish.
+    pub(super) settles_subagents: bool,
 }
 
 fn use_acp(version: [u64; 3], plan: &Value) -> bool {
@@ -843,6 +855,8 @@ struct Turn<'a> {
     finished: HashSet<i64>,
     /// Subagents launched in the current native turn, still working until it ends.
     subagents: Vec<Value>,
+    /// A successful native turn proves its subagents finished.
+    settles_subagents: bool,
     /// Subagents whose native turn ended: later updates of their launch are stale.
     settled_subagents: HashSet<String>,
     nonce: String,
@@ -1494,9 +1508,13 @@ impl Turn<'_> {
         }
     }
 
-    /// ACP keeps a prompt open while its subagents work (agy 1.6), so a successful
-    /// native turn reports their launches completed.
+    /// From 1.6.2, ACP keeps a prompt open while its subagents work, so a
+    /// successful native turn reports their launches completed.
     async fn settle_subagents(&mut self) -> Result<()> {
+        if !self.settles_subagents {
+            // Without that proof they stay running, and the turn's end shows them stopped.
+            return Ok(());
+        }
         for mut item in std::mem::take(&mut self.subagents) {
             item["status"] = "completed".into();
             self.settled_subagents.insert(text(&item, "id").to_owned());
@@ -1930,7 +1948,7 @@ async fn execute(
         let _files = CredentialFiles(home.clone());
         super::prepare_native_home(config, &home, Some(&credentials)).await?;
         let launching_at = Instant::now();
-        let (mut child, use_acp) = launch(
+        let (mut child, launched) = launch(
             config,
             &home,
             &plan,
@@ -1940,6 +1958,7 @@ async fn execute(
             continue_headless,
         )
         .await?;
+        let use_acp = launched.acp;
         let mut group = Group::of(&child);
         if unproven_recovery && (use_acp || ambiguous_receipt) {
             // An absent or older local receipt does not prove that the manager's
@@ -2050,6 +2069,7 @@ async fn execute(
             started: HashSet::new(),
             finished: HashSet::new(),
             subagents: Vec::new(),
+            settles_subagents: launched.settles_subagents,
             settled_subagents: HashSet::new(),
             nonce: crate::config::id()[..8].to_owned(),
             conversation: conversation.clone(),
