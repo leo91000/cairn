@@ -4,27 +4,34 @@ use crate::{
     nodes::workspace::{await_preparation, check_preparing},
 };
 use futures_util::StreamExt;
+use std::os::unix::fs::MetadataExt;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
-const ARCHIVE_STAGING_OVERHEAD: u64 = 2 * 5120;
+const DEFAULT_BLOCK: u64 = 4096;
+const ENTRY_OVERHEAD: u64 = DEFAULT_BLOCK + 1024;
+const ARCHIVE_STAGING_OVERHEAD: u64 = 2 * ENTRY_OVERHEAD;
+
+// Each distinct ZIP can allocate its own full cluster, even for one byte.
+// Preserve the separate directory allowance on large-allocation filesystems.
+fn archive_overhead(unit: u64) -> Result<u64> {
+    add_bytes(ARCHIVE_STAGING_OVERHEAD, unit.saturating_sub(DEFAULT_BLOCK))
+}
+
+// The first entry allowance includes the private directory. statvfs
+// already excludes its allocated blocks, unlike the file-only tree walk.
+// Never credit the payload or the allowance for the ZIP's own entry.
+fn archive_directory_credit(blocks: u64) -> u64 {
+    blocks.saturating_mul(512).min(ENTRY_OVERHEAD)
+}
 
 async fn download(
     root: &Path,
     descriptor: &Archive,
     response: reqwest::Response,
     budget: u64,
-    reservation: Option<&Preparation>,
     stop: &CancellationToken,
 ) -> Result<std::fs::File> {
-    let _background_write = if crate::native::enabled() {
-        Some(
-            crate::native::disk::begin_independent_storage_write(&crate::native::state_dir())
-                .await?,
-        )
-    } else {
-        None
-    };
     let mut admission = None;
     download_admitted(
         root,
@@ -39,16 +46,18 @@ async fn download(
             // Capture accounting only after cleanup/pruning, against this download's
             // inode. Old cache removals cannot hide newly allocated payload bytes.
             if admission.is_none() {
-                let budget = crate::native::ingress::Admission::staging(
+                let mut budget = crate::native::ingress::Admission::staging(
                     root,
                     &crate::native::state_dir(),
                     target,
                 )?;
-                admission = Some(if let Some(reservation) = reservation {
-                    budget.with_reservation(reservation, true)?
-                } else {
-                    budget
-                });
+                let unit =
+                    crate::native::disk::archive_allocation_unit(&root.join("project-archives"))?;
+                let padding = unit.saturating_sub(DEFAULT_BLOCK);
+                if padding > 0 {
+                    budget.admit(padding)?;
+                }
+                admission = Some(budget);
             }
             admission.as_mut().unwrap().admit(bytes)
         },
@@ -79,7 +88,29 @@ async fn download_admitted(
     let directory = root.join("project-archives");
     let temporary = tempfile::NamedTempFile::new_in(&directory)?;
     admit(temporary.path(), ARCHIVE_STAGING_OVERHEAD)?;
-    let mut output = tokio::fs::File::from_std(temporary.reopen()?);
+    receive(
+        tokio::fs::File::from_std(temporary.reopen()?),
+        descriptor,
+        response,
+        stop,
+        &mut |bytes| admit(temporary.path(), bytes),
+    )
+    .await?;
+    tokio::fs::rename(temporary.path(), descriptor.path(root)).await?;
+    tokio::fs::File::open(&directory).await?.sync_all().await?;
+    Ok(tokio::fs::File::open(descriptor.path(root))
+        .await?
+        .into_std()
+        .await)
+}
+
+async fn receive(
+    mut output: tokio::fs::File,
+    descriptor: &Archive,
+    response: reqwest::Response,
+    stop: &CancellationToken,
+    admit: &mut (impl FnMut(u64) -> Result<()> + Send),
+) -> Result<()> {
     let received = async {
         let mut stream = response.bytes_stream();
         let mut bytes = 0u64;
@@ -99,7 +130,7 @@ async fn download_admitted(
             }
             for bytes in chunk.chunks(65536) {
                 check_preparing(stop)?;
-                admit(temporary.path(), bytes.len() as u64)?;
+                admit(bytes.len() as u64)?;
                 hash.update(bytes);
                 output.write_all(bytes).await?;
             }
@@ -118,12 +149,7 @@ async fn download_admitted(
     output.sync_all().await?;
     check_preparing(stop)?;
     drop(output);
-    tokio::fs::rename(temporary.path(), descriptor.path(root)).await?;
-    tokio::fs::File::open(&directory).await?.sync_all().await?;
-    Ok(tokio::fs::File::open(descriptor.path(root))
-        .await?
-        .into_std()
-        .await)
+    Ok(())
 }
 
 async fn budget() -> Result<u64> {
@@ -134,16 +160,24 @@ async fn budget() -> Result<u64> {
     }
 }
 
-fn archive_staging_bytes(archive: &Archive, cached: bool, active_allowances: bool) -> Result<u64> {
-    let download = if cached { 0 } else { archive.bytes };
-    let expansion = if active_allowances {
-        0
-    } else {
-        archive.logical_bytes
-    };
-    download
-        .checked_add(expansion)
-        .ok_or_else(|| Error::too_large("Project archives exceed disk budget."))
+fn archive_staging_bytes(
+    descriptors: &[Archive],
+    downloads: &[&Archive],
+    active_allowances: bool,
+) -> Result<u64> {
+    let mut required = 0;
+    for descriptor in downloads {
+        required = add_bytes(required, descriptor.bytes)?;
+    }
+
+    // Legacy controllers charge the expanded tree for every project, even
+    // when several projects share a single encoded object.
+    if !active_allowances {
+        for descriptor in descriptors {
+            required = add_bytes(required, descriptor.logical_bytes)?;
+        }
+    }
+    Ok(required)
 }
 
 /// Pins each immutable archive into this attempt's private staging directory.
@@ -173,15 +207,7 @@ pub(crate) async fn stage(
         }
         return Ok(None);
     }
-    let storage_guard = await_preparation(
-        stop,
-        crate::native::disk::observed_lock(
-            &crate::native::state_dir(),
-            "native_storage_archive_stage",
-            &session.attempt,
-        ),
-    )
-    .await?;
+    let storage_guard = stage_lock(session, stop).await?;
     // A cold seed can stop after publishing directory.json. A later
     // warm must not replace the ZIPs needed to finish that same directory.
     let base_disk_mib =
@@ -218,120 +244,20 @@ pub(crate) async fn stage(
             return Ok(Some(key.to_owned()));
         }
     }
-    let archive_guard = await_preparation(stop, async { Ok(lock().lock().await) }).await?;
-    let data = crate::nodes::node_data_dir();
-    clean_interrupted_downloads(&data).await?;
-    let pins = root.join("project-archives");
-    crate::skills::private_dir(&pins).await?;
-    let active_allowances =
-        crate::native::disk::active_allowances_only(&crate::native::state_dir());
-    // The ordinary placement already promised the peak archive path.
-    // Archive-only placement promises just its partial seed until the node
-    // knows which encoded objects are missing from the local cache.
-    let reserve_downloads = archive_only && active_allowances;
-    let mut required = 0u64;
+    let mut pins = stage_files(
+        session,
+        root,
+        descriptors,
+        archive_only,
+        stop,
+        storage_guard,
+    )
+    .await?;
     for descriptor in descriptors {
         check_preparing(stop)?;
-        descriptor.validate()?;
-        let cached_file = cached(&data, descriptor).await?;
-        let verified = if let Some(file) = cached_file {
-            let (hash, bytes) = fingerprint(file).await?;
-            hash == descriptor.hash && bytes == descriptor.bytes
-        } else {
-            false
-        };
-        if verified {
-            tokio::fs::hard_link(
-                descriptor.path(&data),
-                pins.join(format!("{}.zip", descriptor.project_id)),
-            )
-            .await?;
-        } else {
-            // A corrupt cache entry cannot reserve space while its replacement downloads.
-            match tokio::fs::remove_file(descriptor.path(&data)).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        let bytes = archive_staging_bytes(descriptor, verified, active_allowances)?;
-        let overhead = if reserve_downloads && !verified {
-            ARCHIVE_STAGING_OVERHEAD
-        } else {
-            0
-        };
-        required = required
-            .checked_add(bytes.saturating_add(overhead))
-            .ok_or_else(|| Error::too_large("Project archives exceed disk budget."))?;
-    }
-    // Current inputs are pinned before reclamation. On negotiated pools the
-    // work allowance covers extraction. Controller staging needs room for
-    // missing encoded objects, while existing cached objects are already used.
-    let available = await_preparation(stop, budget()).await?;
-    let reclaimed = reclaim(&data, required.saturating_sub(available)).await?;
-    let available = available.saturating_add(reclaimed);
-    if required > available {
-        return Err(crate::native::ingress::capacity_refusal());
-    }
-    let reservation = if reserve_downloads && required > 0 {
-        Some(
-            Preparation::reserve_on(
-                &crate::native::state_dir(),
-                &crate::config::id(),
-                required,
-                &data,
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
-    let mut published = 0u64;
-    for descriptor in descriptors {
-        check_preparing(stop)?;
-        let target = pins.join(format!("{}.zip", descriptor.project_id));
-        if !target.exists() {
-            let selection =
-                serde_json::json!({ "projectId": descriptor.project_id, "hash": descriptor.hash });
-            let response = await_preparation(
-                stop,
-                crate::nodes::workspace::fetch(
-                    &session.client,
-                    &session.master,
-                    &session.token,
-                    &session.attempt,
-                    "archive",
-                    &selection,
-                ),
-            )
-            .await?;
-            let budget = if reservation.is_some() {
-                available.saturating_sub(published)
-            } else {
-                await_preparation(stop, budget()).await?
-            };
-            download(
-                &data,
-                descriptor,
-                response,
-                budget,
-                reservation.as_ref(),
-                stop,
-            )
-            .await?;
-            if let Some(reservation) = &reservation {
-                published = published.saturating_add(descriptor.bytes);
-                reservation.credit_completed(published)?;
-            }
-            check_preparing(stop)?;
-            tokio::fs::hard_link(descriptor.path(&data), target).await?;
-        }
         crate::skills::private_dir(&root.join("workspace").join(&descriptor.project_id)).await?;
     }
     check_preparing(stop)?;
-    drop(reservation);
-    drop(archive_guard);
-    drop(storage_guard);
     if let Some(disk_mib) = base_disk_mib {
         let _ = crate::native::bases::request(
             "warm",
@@ -339,7 +265,346 @@ pub(crate) async fn stage(
         )
         .await;
     }
+    check_preparing(stop)?;
+    pins.created.clear();
     Ok(None)
+}
+
+fn add_bytes(total: u64, bytes: u64) -> Result<u64> {
+    total
+        .checked_add(bytes)
+        .ok_or_else(|| Error::too_large("Project archives exceed disk budget."))
+}
+
+fn pin(pins: &Path, descriptor: &Archive) -> PathBuf {
+    pins.join(format!("{}.zip", descriptor.project_id))
+}
+
+// The executor owns this run's staging fence. A canceled preparation
+// never reaches fallback cleanup, so release exactly the links we made.
+struct StagePins {
+    directory: PathBuf,
+    created: Vec<PathBuf>,
+}
+
+impl StagePins {
+    fn link(&mut self, data: &Path, archive: &Archive) -> Result<()> {
+        let target = pin(&self.directory, archive);
+        std::fs::hard_link(archive.path(data), &target)?;
+        self.created.push(target);
+        Ok(())
+    }
+}
+
+impl Drop for StagePins {
+    fn drop(&mut self) {
+        for target in &self.created {
+            if let Err(error) = std::fs::remove_file(target)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%error, "Could not release a canceled project archive pin");
+            }
+        }
+    }
+}
+
+async fn pin_cached<'a>(
+    data: &Path,
+    pins: &mut StagePins,
+    pending: Vec<&'a Archive>,
+    stop: &CancellationToken,
+) -> Result<Vec<&'a Archive>> {
+    let mut missing = Vec::new();
+    for descriptor in pending {
+        check_preparing(stop)?;
+        let verified = if let Some(file) = cached(data, descriptor).await? {
+            let (hash, bytes) = fingerprint(file).await?;
+            hash == descriptor.hash && bytes == descriptor.bytes
+        } else {
+            false
+        };
+        if verified {
+            pins.link(data, descriptor)?;
+        } else {
+            match tokio::fs::remove_file(descriptor.path(data)).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            missing.push(descriptor);
+        }
+    }
+    Ok(missing)
+}
+
+async fn stage_lock(
+    session: &crate::nodes::executor::Session,
+    stop: &CancellationToken,
+) -> Result<crate::native::disk::StorageGuard> {
+    await_preparation(
+        stop,
+        crate::native::disk::observed_lock(
+            &crate::native::state_dir(),
+            "native_storage_archive_stage",
+            &session.attempt,
+        ),
+    )
+    .await
+}
+
+async fn fetch_archive(
+    session: &crate::nodes::executor::Session,
+    descriptor: &Archive,
+    stop: &CancellationToken,
+) -> Result<reqwest::Response> {
+    let selection = serde_json::json!({
+        "projectId": descriptor.project_id,
+        "hash": descriptor.hash,
+    });
+    await_preparation(
+        stop,
+        crate::nodes::workspace::fetch(
+            &session.client,
+            &session.master,
+            &session.token,
+            &session.attempt,
+            "archive",
+            &selection,
+        ),
+    )
+    .await
+}
+
+async fn stage_files(
+    session: &crate::nodes::executor::Session,
+    root: &Path,
+    descriptors: &[Archive],
+    archive_only: bool,
+    stop: &CancellationToken,
+    mut storage_guard: crate::native::disk::StorageGuard,
+) -> Result<StagePins> {
+    let data = crate::nodes::node_data_dir();
+    let state = crate::native::state_dir();
+    let mut pins = StagePins {
+        directory: root.join("project-archives"),
+        created: Vec::new(),
+    };
+    let transfer_lock = state.join("archive-download.lock");
+    let mut transfer = None;
+
+    let mut pending = descriptors.iter().collect::<Vec<_>>();
+    let (archive_guard, missing) = loop {
+        let guard = await_preparation(stop, async { Ok(lock().lock().await) }).await?;
+        clean_interrupted_downloads(&data).await?;
+        crate::skills::private_dir(&pins.directory).await?;
+        let missing = pin_cached(&data, &mut pins, pending, stop).await?;
+        if missing.is_empty() || transfer.is_some() {
+            break (guard, missing);
+        }
+
+        // Bound cold transfers across connectors. Never queue while owning either
+        // mutation gate. Hits (including a retry after the first publisher) bypass
+        // the transfer lock entirely.
+        match crate::file_lock::exclusive(&transfer_lock, "Archive download in progress.") {
+            Ok(owner) => {
+                transfer = Some(owner);
+                break (guard, missing);
+            }
+            Err(error) if error.is_conflict() => {}
+            Err(error) => return Err(error),
+        }
+        drop(guard);
+        drop(storage_guard);
+        transfer = Some(
+            crate::file_lock::exclusive_after_release(
+                &transfer_lock,
+                "Archive download did not finish before its deadline.",
+                stop,
+                std::time::Duration::from_secs(300),
+            )
+            .await?,
+        );
+        storage_guard = stage_lock(session, stop).await?;
+        pending = missing;
+    };
+
+    let _transfer = transfer;
+    let active = crate::native::disk::active_allowances_only(&state);
+    let mut downloads = Vec::new();
+    let mut by_hash = std::collections::HashMap::<_, Vec<&Archive>>::new();
+    for &archive in &missing {
+        let group = by_hash.entry(&archive.hash).or_default();
+        if group.is_empty() {
+            downloads.push(archive);
+        } else if group[0].bytes != archive.bytes {
+            return Err(Error::bad("Conflicting project archive lengths."));
+        }
+        group.push(archive);
+    }
+
+    let required = archive_staging_bytes(descriptors, &downloads, active)?;
+    // The generation file itself consumes headroom on the first write.
+    // Include it before deciding whether the full receipt fits.
+    let _writer = if downloads.is_empty() {
+        None
+    } else {
+        Some(crate::native::disk::begin_independent_storage_write(&state).await?)
+    };
+    let mut retried = false;
+    let (staging, per_zip, peak, available) = loop {
+        let available = await_preparation(stop, budget()).await?;
+        let staging = if downloads.is_empty() {
+            None
+        } else {
+            Some(
+                tempfile::Builder::new()
+                    .prefix(crate::native::disk::SEED_TEMP_PREFIX)
+                    .tempdir_in(data.join("runs"))?,
+            )
+        };
+        let per_zip = if let Some(directory) = &staging {
+            archive_overhead(crate::native::disk::archive_allocation_unit(
+                directory.path(),
+            )?)?
+        } else {
+            0
+        };
+        let peak = add_bytes(required, (downloads.len() as u64).saturating_mul(per_zip))?;
+        let minimum = if archive_only && active {
+            peak
+        } else {
+            required
+        };
+        if minimum <= available {
+            break (staging, per_zip, peak, available);
+        }
+        if retried {
+            return Err(crate::native::ingress::capacity_refusal());
+        }
+        // A logical eviction need not release the same physical capacity.
+        // Measure both times before the private directory takes any blocks.
+        drop(staging);
+        reclaim(&data, minimum - available).await?;
+        retried = true;
+    };
+
+    let Some(staging) = staging else {
+        return Ok(pins);
+    };
+    let admission =
+        crate::native::ingress::Admission::archive_staging(&data, &state, staging.path(), active)?;
+    let directory_credit = archive_directory_credit(staging.path().metadata()?.blocks());
+    let unwritten = peak - directory_credit;
+    let reserved = if peak <= available && admission.reserve_staging(unwritten)? {
+        // Only ordinary placements have an existing manager-side promise
+        // for encoded objects. A private tree keeps partials out of cache
+        // cleanup and binds crash recovery to this receipt's inode.
+        let reservation = Preparation::reserve_staging_with_credit(
+            &state,
+            &crate::config::id(),
+            peak,
+            &data,
+            staging.path(),
+            (!archive_only && active).then_some(session.attempt.as_str()),
+            directory_credit,
+        )
+        .await?;
+        let admission = admission.with_new_reservation(&reservation)?;
+        // The receipt can itself allocate blocks on the control device.
+        // Recheck the remainder against peers only. If it no longer fits,
+        // retire the receipt before the ordinary serialized fallback.
+        admission
+            .reserve_staging(unwritten)?
+            .then_some((reservation, admission))
+    } else {
+        None
+    };
+
+    if let Some((mut reservation, mut admission)) = reserved {
+        let staging = staging.keep();
+
+        // Peer admission scans the receipt before the whole data tree,
+        // deduplicating by inode. Keep every filename stable between scans,
+        // even while another ZIP in this batch is still downloading.
+        let mut first_credit = directory_credit;
+        for descriptor in &downloads {
+            check_preparing(stop)?;
+            admission.admit_archive(per_zip - std::mem::take(&mut first_credit))?;
+            tokio::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(staging.join(&descriptor.hash))
+                .await?;
+        }
+
+        drop(archive_guard);
+        drop(storage_guard);
+
+        let mut completed = directory_credit;
+        for descriptor in &downloads {
+            let response = fetch_archive(session, descriptor, stop).await?;
+            let file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(staging.join(&descriptor.hash))
+                .await?;
+            receive(file, descriptor, response, stop, &mut |bytes| {
+                admission.admit_archive(bytes)
+            })
+            .await?;
+            completed += descriptor.bytes;
+            reservation.credit_completed(completed)?;
+        }
+
+        let _storage = stage_lock(session, stop).await?;
+        let _cache = await_preparation(stop, async { Ok(lock().lock().await) }).await?;
+        check_preparing(stop)?;
+        // The controller can lower its budget while storage is unlocked.
+        // Recheck actual usage, physical space and any legacy expansion.
+        let expansion = archive_staging_bytes(descriptors, &[], active)?;
+        admission.check_archive_commit(&staging, expansion)?;
+        reservation.publishing_links()?;
+        for descriptor in downloads {
+            check_preparing(stop)?;
+            prune(&data, descriptor.bytes).await?;
+            check_preparing(stop)?;
+            // Never overwrite another publisher. The source stays in the
+            // receipt until all pins and the cache barrier have settled.
+            std::fs::hard_link(staging.join(&descriptor.hash), descriptor.path(&data))?;
+            for archive in &by_hash[&descriptor.hash] {
+                pins.link(&data, archive)?;
+            }
+        }
+        tokio::fs::File::open(data.join("project-archives"))
+            .await?
+            .sync_all()
+            .await?;
+        drop(reservation);
+    } else {
+        drop(staging);
+        // Preserve the serialized path at the legacy/ordinary placement
+        // boundary when we cannot promise the whole transfer up front.
+        if archive_only && active {
+            return Err(crate::native::ingress::capacity_refusal());
+        }
+        for descriptor in downloads {
+            let response = fetch_archive(session, descriptor, stop).await?;
+            download(
+                &data,
+                descriptor,
+                response,
+                await_preparation(stop, budget()).await?,
+                stop,
+            )
+            .await?;
+            check_preparing(stop)?;
+            for archive in &by_hash[&descriptor.hash] {
+                pins.link(&data, archive)?;
+            }
+        }
+    }
+    Ok(pins)
 }
 
 pub(crate) async fn abandon_stage(root: &Path, pressure: bool, attempt: &str) -> Result<()> {
@@ -420,6 +685,18 @@ async fn prefetch_into(
         let Some(_guard) = lock().try_lock().ok() else {
             return Ok(());
         };
+        let _transfer = if crate::native::enabled() {
+            match crate::file_lock::exclusive(
+                &state.join("archive-download.lock"),
+                "Archive download in progress.",
+            ) {
+                Ok(owner) => Some(owner),
+                Err(error) if error.is_conflict() => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         clean_interrupted_downloads(&root).await?;
         match cached(&root, &descriptor).await {
             Ok(Some(_)) => continue,
@@ -449,15 +726,17 @@ async fn prefetch_into(
                     .map_err(|_| Error::unavailable("Project archive preload interrupted."))
             })
             .await?;
-            download(
-                &root,
-                &descriptor,
-                response,
-                budget().await?,
-                None,
-                &transfer,
-            )
-            .await?;
+            let _background_write = if crate::native::enabled() {
+                Some(
+                    crate::native::disk::begin_independent_storage_write(
+                        &crate::native::state_dir(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            download(&root, &descriptor, response, budget().await?, &transfer).await?;
             Ok::<_, Error>(())
         };
         tokio::pin!(fetch);
@@ -498,8 +777,43 @@ pub(crate) async fn foreground_waiter(state: &Path) {
 }
 
 #[cfg(test)]
+mod stage_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_peak_credits_the_directory_once_and_preserves_zip_overhead() {
+        let payload = 2048;
+        let peak = payload + ARCHIVE_STAGING_OVERHEAD;
+        // An ext4 directory and a receipt each consumed one 4 KiB block.
+        let free = 16 * 1024 - 2 * 4096;
+        let remaining = peak - archive_directory_credit(8);
+        assert_eq!(remaining, free);
+        // The ordinary path can fit into 12 KiB without the receipt.
+        // Its first check fits, but the post-receipt check must fall back.
+        let ordinary = 12 * 1024;
+        assert_eq!(ordinary, peak);
+        assert_eq!(ordinary - 4096, remaining);
+        assert!(ordinary - 2 * 4096 < remaining);
+        assert_eq!(archive_directory_credit(0), 0);
+        assert_eq!(
+            peak - archive_directory_credit(128),
+            payload + ENTRY_OVERHEAD
+        );
+    }
+
+    #[test]
+    fn large_clusters_are_reserved_per_zip_before_a_peer_can_claim_space() {
+        let cluster = 64 * 1024;
+        let per_zip = 1024 + archive_overhead(cluster).unwrap();
+        let unwritten = 2 * per_zip - archive_directory_credit(cluster / 512);
+        assert!(unwritten >= 2 * cluster);
+        let free = 2 * cluster;
+        assert!(free.saturating_sub(unwritten) < 100 * 1024);
+        assert_eq!(archive_overhead(4096).unwrap(), ARCHIVE_STAGING_OVERHEAD);
+    }
 
     #[test]
     fn negotiated_archive_staging_only_charges_missing_encoded_bytes() {
@@ -512,10 +826,16 @@ mod tests {
             bytes: 512,
             logical_bytes: 40 * 1024 * 1024,
         };
-        assert_eq!(archive_staging_bytes(&archive, false, true).unwrap(), 512);
-        assert_eq!(archive_staging_bytes(&archive, true, true).unwrap(), 0);
         assert_eq!(
-            archive_staging_bytes(&archive, false, false).unwrap(),
+            archive_staging_bytes(std::slice::from_ref(&archive), &[&archive], true).unwrap(),
+            512
+        );
+        assert_eq!(
+            archive_staging_bytes(std::slice::from_ref(&archive), &[], true).unwrap(),
+            0
+        );
+        assert_eq!(
+            archive_staging_bytes(std::slice::from_ref(&archive), &[&archive], false).unwrap(),
             40 * 1024 * 1024 + 512,
         );
     }
@@ -864,7 +1184,6 @@ mod tests {
                 &archive,
                 response,
                 CACHE_BYTES,
-                None,
                 &CancellationToken::new(),
             )
             .await;
