@@ -1,5 +1,11 @@
 # Android 0.6.0 / web parity
 
+## Édition de l’identité d’un agent
+
+Sur le web, le champ actif reste visible au-dessus de la barre d’enregistrement
+quand l’aide du portrait apparaît après le chargement. Android affiche déjà
+l’aide de connexion dès l’ouverture de l’éditeur natif.
+
 ## Navigateur Patchright et profils persistants
 
 Dans les réglages de l’agent (section Pouvoirs spéciaux), le propriétaire peut

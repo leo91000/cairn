@@ -189,6 +189,18 @@ isolatedWorkspaceTest('browser Back from compact Agent identity restores its con
   await expect(name).toHaveValue('Unsaved agent name')
 })
 
+async function expectFieldAboveSaveBar(page: Page, field: string) {
+  const focused = page.getByLabel(field, { exact: true })
+  const saveBar = page.getByRole('region', { name: 'Unsaved changes' })
+  await expect(focused).toBeFocused()
+  await expectUncovered(focused)
+  await expect.poll(async () => {
+    const bounds = await focused.boundingBox()
+    const bar = await saveBar.boundingBox()
+    return bounds && bar ? bounds.y + bounds.height - bar.y : Infinity
+  }).toBeLessThanOrEqual(1)
+}
+
 isolatedWorkspaceTest('the Agent save bar leaves focused fields visible at short window heights', async ({ page, workspace }) => {
   const agent = workspace.service.agent({ name: 'Short window agent' })
   for (const { width, height, field } of [
@@ -208,15 +220,35 @@ isolatedWorkspaceTest('the Agent save bar leaves focused fields visible at short
     await page.keyboard.press('Tab')
     if (field === 'Additional instructions')
       await page.keyboard.press('Tab')
-    const focused = page.getByLabel(field, { exact: true })
-    await expect(focused).toBeFocused()
-    await expectUncovered(focused)
-    await expect.poll(async () => {
-      const bounds = await focused.boundingBox()
-      const bar = await saveBar.boundingBox()
-      return bounds && bar ? bounds.y + bounds.height - bar.y : Infinity
-    }).toBeLessThanOrEqual(1)
+    await expectFieldAboveSaveBar(page, field)
   }
+})
+
+isolatedWorkspaceTest('the Agent save bar keeps focus visible when the portrait hint arrives late', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Late portrait configuration' })
+  await page.setViewportSize({ width: 720, height: 320 })
+  await useRelayForHttpMocks(page)
+  const configuration = Promise.withResolvers<void>()
+  await page.route('**/api/agent-avatars', async (route) => {
+    await configuration.promise
+    await route.fulfill({ json: { configured: false } })
+  })
+
+  try {
+    await page.goto(workspacePath(`/agents/${agent.id}?section=identity`))
+    await authenticateWorkspace(page)
+    await page.getByLabel('Name', { exact: true }).fill('Edited agent')
+    await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeVisible()
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Tab')
+    await expectFieldAboveSaveBar(page, 'Additional instructions')
+  }
+  finally {
+    configuration.resolve()
+  }
+
+  await expect(page.getByText('Connect and enable a Codex account in Connections')).toBeVisible()
+  await expectFieldAboveSaveBar(page, 'Additional instructions')
 })
 
 isolatedWorkspaceTest('Agent section navigation keeps keyboard focus when resizing', async ({ page, workspace }) => {

@@ -144,7 +144,9 @@ const {
   sectionPanel,
   compactReturn,
 } = useEditorSectionReturn(section)
-const saveBar = useStickySaveBar()
+
+// The portrait hint can move the focused field without resizing the viewport or save bar.
+const saveBar = useStickySaveBar(() => section.value === 'identity' ? sectionPanel.value : undefined)
 
 const loaded = ref(false)
 const loadError = ref('')
