@@ -443,7 +443,7 @@ async fn stage_files(
             let response = fetch_archive(session, descriptor, stop).await?;
             let temporary = tempfile::NamedTempFile::new_in(&staging)?;
             receive(&temporary, descriptor, response, stop, &mut |_, bytes| {
-                admission.admit(bytes)
+                admission.admit_archive(bytes)
             })
             .await?;
             temporary
@@ -475,6 +475,7 @@ async fn stage_files(
             .await?;
         drop(reservation);
     } else {
+        drop(staging);
         // Preserve the serialized path at the legacy/ordinary placement
         // boundary when we cannot promise the whole transfer up front.
         if archive_only && active {

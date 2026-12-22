@@ -289,12 +289,7 @@ impl Admission {
     pub(crate) fn for_staging_commit(self, target: &Path) -> Result<Self> {
         let mut current = Self::staging(&self.data, &self.state, target)?;
 
-        // The negotiated controller's original headroom included outstanding
-        // workload grants. Raw usage cannot re-prove that bound after a cut.
-        if current.limit < self.limit && disk::active_allowances_only(&self.state) {
-            return Err(capacity_refusal());
-        }
-
+        self.check_archive_limit(current.limit)?;
         current.progress = self.progress;
         current.observation.peer_reservations = current.peer_reservations()?;
         Ok(current)
@@ -306,13 +301,26 @@ impl Admission {
         Ok(())
     }
 
+    // The negotiated controller's original headroom included outstanding
+    // workload grants. Raw usage cannot re-prove that bound after a cut.
+    fn check_archive_limit(&self, limit: u64) -> Result<()> {
+        if limit < self.limit && disk::active_allowances_only(&self.state) {
+            return Err(capacity_refusal());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn admit_archive(&mut self, allocation: u64) -> Result<()> {
+        let limit = self.current_limit()?;
+        self.check_archive_limit(limit)?;
+        self.admit_with_limit(allocation, limit)
+    }
+
     pub fn admit(&mut self, allocation: u64) -> Result<()> {
-        let policy = match std::fs::read(self.state.join("storage-policy.json")) {
-            Ok(bytes) => crate::storage::policy::saved(&bytes)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.policy.clone(),
-            Err(error) => return Err(error.into()),
-        };
-        policy.validate().map_err(Error::bad)?;
+        self.admit_with_limit(allocation, self.current_limit()?)
+    }
+
+    fn current_limit(&self) -> Result<u64> {
         let limit = match std::fs::read(self.state.join(crate::microvm::budget::FILE)) {
             Ok(bytes) => {
                 let value = serde_json::from_slice(&bytes)?;
@@ -321,6 +329,17 @@ impl Admission {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.limit,
             Err(error) => return Err(error.into()),
         };
+
+        Ok(limit)
+    }
+
+    fn admit_with_limit(&mut self, allocation: u64, limit: u64) -> Result<()> {
+        let policy = match std::fs::read(self.state.join("storage-policy.json")) {
+            Ok(bytes) => crate::storage::policy::saved(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.policy.clone(),
+            Err(error) => return Err(error.into()),
+        };
+        policy.validate().map_err(Error::bad)?;
 
         if self.observation.at.elapsed() >= Duration::from_millis(250) {
             let started = Instant::now();

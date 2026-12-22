@@ -83,6 +83,8 @@ async fn cold_archive_child() -> Result<()> {
     tokio::spawn(async move { axum::serve(socket, controller).await.unwrap() });
 
     let (send, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let stalled_attempt = crate::config::id();
+    let stall = stalled_attempt.clone();
     let manager = Router::new()
         .route(
             "/internal/node-workspace/{attempt}/seed",
@@ -90,25 +92,35 @@ async fn cold_archive_child() -> Result<()> {
         )
         .route(
             "/internal/node-workspace/{attempt}/archive",
-            post(move |axum::Json(selection): axum::Json<Value>| {
-                let send = send.clone();
-                async move {
-                    if selection["hash"] == blake3::hash(b"extra").to_hex().as_str() {
-                        return Body::from("extra");
-                    }
+            post(
+                move |axum::extract::Path(attempt): axum::extract::Path<String>,
+                      axum::Json(selection): axum::Json<Value>| {
+                    let stall_before_eof = attempt == stall;
+                    let send = send.clone();
+                    async move {
+                        if selection["hash"] == blake3::hash(b"extra").to_hex().as_str() {
+                            return Body::from("extra");
+                        }
 
-                    let first = futures_util::stream::once(async {
-                        Ok::<_, std::io::Error>(Bytes::from_static(b"part"))
-                    });
-                    let last = futures_util::stream::once(async move {
-                        let resume = CancellationToken::new();
-                        send.send(resume.clone()).unwrap();
-                        resume.cancelled().await;
-                        Ok::<_, std::io::Error>(Bytes::from_static(b"rest"))
-                    });
-                    Body::from_stream(first.chain(last))
-                }
-            }),
+                        let first = futures_util::stream::once(async {
+                            Ok::<_, std::io::Error>(Bytes::from_static(b"part"))
+                        });
+                        let last = futures_util::stream::once(async move {
+                            let resume = CancellationToken::new();
+                            send.send(resume.clone()).unwrap();
+                            resume.cancelled().await;
+                            Ok::<_, std::io::Error>(Bytes::from_static(b"rest"))
+                        });
+                        if stall_before_eof {
+                            Body::from_stream(
+                                first.chain(last).chain(futures_util::stream::pending()),
+                            )
+                        } else {
+                            Body::from_stream(first.chain(last))
+                        }
+                    }
+                },
+            ),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let master = format!("http://{}", listener.local_addr()?)
@@ -218,7 +230,9 @@ async fn cold_archive_child() -> Result<()> {
                 tokio::join!(
                     stage(&session, &tight, &descriptors, None, false, &stop),
                     async {
-                        requests.recv().await.unwrap().cancel();
+                        let resume = requests.recv().await.unwrap();
+                        assert!(staging_tree(&data).is_none());
+                        resume.cancel();
                     }
                 )
             })
@@ -270,22 +284,42 @@ async fn cold_archive_child() -> Result<()> {
             )?;
         }
 
+        if active && archive_only {
+            // The last chunk arrives under a reduced budget and EOF never
+            // arrives. Reject the chunk without waiting for publication.
+            let stalled = Session {
+                attempt: stalled_attempt.clone(),
+                ..session.clone()
+            };
+            let interrupted = run();
+            let (result,())=tokio::time::timeout(Duration::from_secs(10),async {
+                tokio::join!(
+                    stage(&stalled,&interrupted,&descriptors,None,true,&stop),
+                    async {
+                        let resume=requests.recv().await.unwrap();
+                        wait_for_partial(&data).await.unwrap();
+                        let _storage=disk::lock(&state).await.unwrap();
+                        fs::write(
+                            state.join("node-budget.json"),
+                            br#"{"slots":4,"limits":{"cpu":2,"diskMiB":896,"memoryMiB":1024},"nativeModeProtocol":1}"#,
+                        ).unwrap();
+                        resume.cancel();
+                    }
+                )
+            }).await.unwrap();
+            assert_eq!(result.unwrap_err().status, 507);
+            assert!(staging_tree(&data).is_none());
+            assert!(!descriptor.path(&data).exists());
+            fs::write(
+                state.join("node-budget.json"),
+                br#"{"slots":4,"limits":{"cpu":2,"diskMiB":1024,"memoryMiB":1024},"nativeModeProtocol":1}"#,
+            )?;
+        }
+
         let stage_first = stage(&session, &root, &descriptors, None, archive_only, &stop);
         let compete = async {
             let resume = requests.recv().await.unwrap();
-            let temporary = fs::read_dir(data.join("runs"))?
-                .filter_map(std::result::Result::ok)
-                .find(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(disk::SEED_TEMP_PREFIX)
-                })
-                .unwrap()
-                .path();
-            while !fs::read_dir(&temporary)?.any(|e| e.unwrap().metadata().unwrap().len() == 4) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            wait_for_partial(&data).await?;
             {
                 let _storage = disk::lock(&state).await?;
                 assert_eq!(reclaim_for_foreground(&data, u64::MAX, &[]).await?, 0);
@@ -363,6 +397,27 @@ async fn cold_archive_child() -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn staging_tree(data: &Path) -> Option<PathBuf> {
+    fs::read_dir(data.join("runs"))
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(disk::SEED_TEMP_PREFIX)
+        })
+        .map(|entry| entry.path())
+}
+
+async fn wait_for_partial(data: &Path) -> Result<()> {
+    let temporary = staging_tree(data).unwrap();
+    while !fs::read_dir(&temporary)?.any(|e| e.unwrap().metadata().unwrap().len() == 4) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     Ok(())
 }
