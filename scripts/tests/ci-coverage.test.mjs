@@ -129,7 +129,7 @@ describe('parallel CI coverage', () => {
     }
   })
 
-  it('allows automatic workflows only for version tags and the daily engine watch', () => {
+  it('allows automatic workflows only for version tags', () => {
     const directory = new URL('../../.github/workflows/', import.meta.url)
     const files = readdirSync(directory).filter(file => /\.ya?ml$/i.test(file))
     const triggers = Object.fromEntries(files.map((file) => {
@@ -141,7 +141,7 @@ describe('parallel CI coverage', () => {
       'android.yaml': ['push', 'workflow_dispatch'],
       'ci.yaml': ['push', 'workflow_dispatch'],
       'ci-storage.yaml': ['workflow_call'],
-      'cli-watch.yaml': ['schedule', 'workflow_dispatch'],
+      'cli-watch.yaml': ['workflow_dispatch'],
       'firecracker-discard.yaml': ['workflow_dispatch'],
       'nested-android.yaml': ['workflow_dispatch'],
       'webkit-dependency-regression.yaml': ['workflow_dispatch'],
