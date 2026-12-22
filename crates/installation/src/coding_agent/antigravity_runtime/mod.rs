@@ -41,6 +41,10 @@ pub const MINIMUM: &str = "1.5.14";
 
 const ACP_MINIMUM: [u64; 3] = [1, 5, 21];
 
+/// Earlier ACP workers did not always apply `deny` rules from `settings.json`;
+/// agents with such rules keep stream-json there. Qualified natively on 1.6.2.
+const ACP_DENY_MINIMUM: [u64; 3] = [1, 6, 2];
+
 /// Account kinds, as saved in an account's model provider.
 pub const GEMINI: &str = "gemini";
 pub const GOOGLE_CLOUD: &str = "google-cloud";

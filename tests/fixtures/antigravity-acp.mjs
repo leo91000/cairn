@@ -226,6 +226,40 @@ async function main() {
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' Ready to merge.' } })
           respond({ stopReason: 'end_turn' })
         }
+        else if (text.includes('fixture:acp-subagent')) {
+          appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
+          // agy names native tools only in their title; the call returns once the child starts.
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'launch-1',
+            title: 'Run invoke_subagent',
+            kind: 'other',
+            status: 'in_progress',
+            rawInput: { Role: 'Reviewer', Prompt: 'Review the diff.' },
+          })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'launch-1',
+            status: 'completed',
+            rawOutput: { output: 'Subagent started.' },
+          })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'launch-2',
+            title: 'Running invoke_subagent',
+            kind: 'other',
+            status: 'in_progress',
+            rawInput: { Role: 'Tester', Prompt: 'Run the tests.' },
+          })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'launch-2',
+            status: 'failed',
+            rawOutput: 'Model unavailable.',
+          })
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'The reviewer approved the diff.' } })
+          respond({ stopReason: 'end_turn' })
+        }
         else if (text.includes('fixture:acp-text-before-final-tool')) {
           appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Waiting for the background job.' } })

@@ -203,7 +203,32 @@ pub(super) fn step_item(id: &str, step: &Value, text_so_far: &str, native: bool)
                 .or(info["name"].as_str())
                 .unwrap_or_default();
             let parameters = &info["parameters"];
-            if name == "run_command" {
+            if let Some((role, prompt)) = subagent_launch(name, parameters) {
+                // The call returns once the children start; they report to the agent
+                // later. A launch stays in progress until the native turn ends.
+                let (status, result) = match status {
+                    "failed" => {
+                        let error = info["error"]["message"]
+                            .as_str()
+                            .or(info["output"].as_str())
+                            .unwrap_or_default();
+                        let stopped = matches!(text(step, "state"), "CANCELED" | "CANCELLED");
+                        (if stopped { "stopped" } else { "failed" }, error)
+                    }
+                    _ => ("in_progress", ""),
+                };
+                let mut item = json!({
+                    "id": id,
+                    "type": "subagent",
+                    "name": role,
+                    "prompt": prompt,
+                    "status": status,
+                });
+                if !result.is_empty() {
+                    item["result"] = result.into();
+                }
+                item
+            } else if name == "run_command" {
                 let error = info["error"]["message"].as_str();
                 let mut item = json!({
                     "id": id,
@@ -247,6 +272,77 @@ pub(super) fn step_item(id: &str, step: &Value, text_so_far: &str, native: bool)
         }
         _ => return None,
     })
+}
+
+/// The name and task of subagents a native tool call launches: `invoke_subagent` with
+/// one `Role` and `Prompt` (a `Subagents` batch before agy 1.5), or `swarm` adding
+/// workers. Several children launched by one call share one entry.
+fn subagent_launch(name: &str, parameters: &Value) -> Option<(String, String)> {
+    let launches: Vec<(String, String)> = match name {
+        "invoke_subagent" => {
+            let batch = match parameters["Subagents"].as_array() {
+                Some(batch) => batch.iter().collect(),
+                None => vec![parameters],
+            };
+            batch
+                .into_iter()
+                .map(|launch| {
+                    (
+                        text(launch, "Role").trim().to_owned(),
+                        text(launch, "Prompt").trim().to_owned(),
+                    )
+                })
+                .filter(|(role, prompt)| !role.is_empty() || !prompt.is_empty())
+                .collect()
+        }
+        "swarm"
+            if text(parameters, "action")
+                .trim()
+                .eq_ignore_ascii_case("add") =>
+        {
+            let worker = text(parameters, "name").trim().trim_start_matches('@');
+            let role = if worker.is_empty() {
+                "Swarm worker".to_owned()
+            } else {
+                format!("@{worker}")
+            };
+            let tasks = parameters["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|task| !task.is_empty());
+            let prompt = std::iter::once(text(parameters, "brief").trim())
+                .filter(|brief| !brief.is_empty())
+                .chain(tasks)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            vec![(role, prompt)]
+        }
+        _ => return None,
+    };
+
+    match launches.as_slice() {
+        [] => None,
+        [(role, prompt)] => {
+            let role = if role.is_empty() { "Subagent" } else { role };
+            Some((role.to_owned(), prompt.clone()))
+        }
+        batch => {
+            let roles = batch
+                .iter()
+                .map(|(role, _)| if role.is_empty() { "Subagent" } else { role })
+                .collect::<Vec<_>>();
+            let prompt = batch
+                .iter()
+                .zip(&roles)
+                .map(|((_, prompt), role)| format!("{role}\n{prompt}"))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            Some((roles.join(", "), prompt))
+        }
+    }
 }
 
 /// `agy` reports provider failures on stderr as `AGY_ERROR: {json}`.
@@ -413,20 +509,21 @@ pub(super) async fn launch(
 }
 
 fn use_acp(version: [u64; 3], plan: &Value) -> bool {
-    version >= super::ACP_MINIMUM && !requires_headless(plan)
+    version >= super::ACP_MINIMUM && !requires_headless(version, plan)
 }
 
-fn requires_headless(plan: &Value) -> bool {
-    restricted(&plan["antigravitySettings"])
+fn requires_headless(version: [u64; 3], plan: &Value) -> bool {
+    let settings = &plan["antigravitySettings"];
+    let denies = settings["permissions"]["deny"]
+        .as_array()
+        .is_some_and(|deny| !deny.is_empty());
+    restricted(settings) || (denies && version < super::ACP_DENY_MINIMUM)
 }
 
+/// Native settings that keep an agent on per-launch CLI overrides on every release.
 pub(crate) fn restricted(settings: &Value) -> bool {
-    // The ACP worker did not enforce every CLI deny rule during qualification.
-    // Keep using per-launch CLI overrides for agents with operator restrictions.
+    // The terminal sandbox is not qualified through ACP.
     settings["enableTerminalSandbox"].as_bool().is_some()
-        || settings["permissions"]["deny"]
-            .as_array()
-            .is_some_and(|deny| !deny.is_empty())
 }
 
 /// Resets a private native HOME for a turn that must have no effect. Removing it
@@ -744,6 +841,10 @@ struct Turn<'a> {
     items: HashMap<i64, StepText>,
     started: HashSet<i64>,
     finished: HashSet<i64>,
+    /// Subagents launched in the current native turn, still working until it ends.
+    subagents: Vec<Value>,
+    /// Subagents whose native turn ended: later updates of their launch are stale.
+    settled_subagents: HashSet<String>,
     nonce: String,
     conversation: String,
     last_answer: Option<String>,
@@ -1079,7 +1180,11 @@ impl Turn<'_> {
             if matches!(self.transport, Transport::Acp(_))
                 && matches!(text(step, "step_type"), "file_change" | "tool")
                 && let Some(item) = step_item(&self.item_id(index), step, "", native)
+                && !self.settled_subagents.contains(text(&item, "id"))
             {
+                if item["type"] == "subagent" {
+                    self.track_subagent(&item);
+                }
                 emit(
                     &self.events,
                     json!({ "type": "item.updated", "item": item }),
@@ -1193,6 +1298,9 @@ impl Turn<'_> {
             .await?;
             if step["step_type"] == "agent_response" && content_len > 0 {
                 self.last_answer = Some(id);
+            }
+            if item["type"] == "subagent" {
+                self.track_subagent(&item);
             }
         } else if !started {
             emit(
@@ -1333,7 +1441,10 @@ impl Turn<'_> {
             return Err(antigravity_disk_error());
         }
         match text(result, "status") {
-            "SUCCESS" => self.replayable = false,
+            "SUCCESS" => {
+                self.replayable = false;
+                self.settle_subagents().await?;
+            }
             "WAITING" => {
                 return Err(Error::bad_gateway(
                     "Antigravity stopped to wait for an approval Cairn cannot give. Working files were preserved.",
@@ -1370,6 +1481,32 @@ impl Turn<'_> {
         self.receipt.answer_item_id.clone_from(&self.last_answer);
         self.receipt.save(&self.receipt_path).await?;
         Ok(true)
+    }
+
+    /// Keeps a launched subagent working until its native turn ends.
+    fn track_subagent(&mut self, item: &Value) {
+        let id = text(item, "id");
+        self.subagents.retain(|open| text(open, "id") != id);
+        if item["status"] == "in_progress" {
+            self.subagents.push(item.clone());
+        } else {
+            self.settled_subagents.insert(id.to_owned());
+        }
+    }
+
+    /// ACP keeps a prompt open while its subagents work (agy 1.6), so a successful
+    /// native turn reports their launches completed.
+    async fn settle_subagents(&mut self) -> Result<()> {
+        for mut item in std::mem::take(&mut self.subagents) {
+            item["status"] = "completed".into();
+            self.settled_subagents.insert(text(&item, "id").to_owned());
+            emit(
+                &self.events,
+                json!({ "type": "item.completed", "item": item }),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn complete(&mut self) -> Result<()> {
@@ -1601,11 +1738,12 @@ async fn execute(
                 .as_deref()
                 .is_some_and(|session| plan["sessionId"] == session)
     });
-    // A prior headless receipt and the run's explicit native restrictions
-    // distinguish a legacy recovery from a possible ACP send without a receipt.
+    // A prior headless receipt and native settings that keep every release on
+    // stream-json distinguish a legacy recovery from a possible ACP send without
+    // a receipt. Deny rules alone no longer prove it: newer releases take ACP.
     let ambiguous_receipt = saved.as_ref().is_none_or(|receipt| {
         receipt.submissions.is_empty()
-            && !(receipt.previous_turn_headless && requires_headless(&plan))
+            && !(receipt.previous_turn_headless && restricted(&plan["antigravitySettings"]))
     });
     if !retry_authorized
         && let Some(receipt) = saved.as_ref().filter(|receipt| {
@@ -1652,7 +1790,7 @@ async fn execute(
     // Native recovery needs the manager's exact stop proof even when
     // restrictions keep this conversation on the same headless transport.
     let restricted_headless = plan["backend"] != "native"
-        && requires_headless(&plan)
+        && restricted(&plan["antigravitySettings"])
         && headless_receipt
         && saved.as_ref().is_some_and(|receipt| !receipt.acp);
     if unproven_recovery && (prepared_input || (headless_receipt && !restricted_headless)) {
@@ -1911,6 +2049,8 @@ async fn execute(
             items: HashMap::new(),
             started: HashSet::new(),
             finished: HashSet::new(),
+            subagents: Vec::new(),
+            settled_subagents: HashSet::new(),
             nonce: crate::config::id()[..8].to_owned(),
             conversation: conversation.clone(),
             last_answer: None,
@@ -2795,6 +2935,124 @@ mod tests {
         assert_eq!(mcp["error"], "denied");
 
         assert!(step_item("c", &json!({ "step_type": "checkpoint" }), "", false).is_none());
+    }
+
+    fn tool(state: &str, name: &str, parameters: Value) -> Value {
+        json!({
+            "state": state,
+            "step_type": "tool",
+            "tool_name": name,
+            "tool_info": { "parameters": parameters, "output": "Started." },
+        })
+    }
+
+    #[test]
+    fn deny_rules_take_acp_from_the_qualified_release() {
+        let denies =
+            json!({ "antigravitySettings": { "permissions": { "deny": ["command(*)"] } } });
+        let sandboxed = json!({ "antigravitySettings": { "enableTerminalSandbox": false } });
+        let plain = json!({ "antigravitySettings": { "permissions": { "deny": [] } } });
+
+        assert!(!use_acp([1, 5, 14], &plain));
+        assert!(use_acp([1, 5, 21], &plain));
+        assert!(!use_acp([1, 6, 1], &denies));
+        assert!(use_acp([1, 6, 2], &denies));
+        assert!(!use_acp([1, 7, 0], &sandboxed));
+        assert!(restricted(&sandboxed["antigravitySettings"]));
+        assert!(!restricted(&denies["antigravitySettings"]));
+    }
+
+    #[test]
+    fn subagent_launches_become_subagent_items() {
+        let launch = step_item(
+            "s",
+            &tool(
+                "DONE",
+                "invoke_subagent",
+                json!({ "Role": " Reviewer ", "Prompt": "Review the diff." }),
+            ),
+            "",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            launch,
+            json!({
+                "id": "s",
+                "type": "subagent",
+                "name": "Reviewer",
+                "prompt": "Review the diff.",
+                "status": "in_progress",
+            })
+        );
+
+        let batch = step_item(
+            "b",
+            &tool(
+                "ACTIVE",
+                "invoke_subagent",
+                json!({ "Subagents": [
+                    { "Role": "Researcher", "Prompt": "Read the docs." },
+                    { "Role": "", "Prompt": "Check the tests." },
+                ] }),
+            ),
+            "",
+            false,
+        )
+        .unwrap();
+        assert_eq!(batch["name"], "Researcher, Subagent");
+        assert_eq!(
+            batch["prompt"],
+            "Researcher\nRead the docs.\n\nSubagent\nCheck the tests."
+        );
+
+        let swarm = step_item(
+            "w",
+            &tool(
+                "DONE",
+                "swarm",
+                json!({ "action": "Add", "name": "@fixer", "brief": "Fix lint.", "tasks": ["crate a", " "] }),
+            ),
+            "",
+            false,
+        )
+        .unwrap();
+        assert_eq!(swarm["type"], "subagent");
+        assert_eq!(swarm["name"], "@fixer");
+        assert_eq!(swarm["prompt"], "Fix lint.\n\ncrate a");
+
+        let mut failed = tool(
+            "ERROR",
+            "invoke_subagent",
+            json!({ "Role": "Reviewer", "Prompt": "Review." }),
+        );
+        failed["tool_info"]["error"] = json!({ "message": "quota exhausted" });
+        let failed = step_item("f", &failed, "", false).unwrap();
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["result"], "quota exhausted");
+
+        let stopped = step_item(
+            "c",
+            &tool(
+                "CANCELLED",
+                "invoke_subagent",
+                json!({ "Role": "Reviewer", "Prompt": "Review." }),
+            ),
+            "",
+            false,
+        )
+        .unwrap();
+        assert_eq!(stopped["status"], "stopped");
+
+        // Other swarm actions and empty launches stay ordinary tool calls.
+        for (name, parameters) in [
+            ("swarm", json!({ "action": "list" })),
+            ("invoke_subagent", json!({})),
+            ("manage_subagents", json!({ "action": "kill_all" })),
+        ] {
+            let item = step_item("o", &tool("DONE", name, parameters), "", false).unwrap();
+            assert_eq!(item["type"], "mcp_tool_call", "{name}");
+        }
     }
 
     #[test]

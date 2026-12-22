@@ -4331,6 +4331,11 @@ async fn gemini_server(
                     } } })
                 } else if side {
                     json!({ "text": "Side answer from the copy." })
+                } else if contents.contains("NATIVE-SUBAGENT") && responses == 0 {
+                    json!({ "functionCall": { "name": "invoke_subagent", "args": {
+                        "Role": "Reviewer", "Prompt": "Reply with the word reviewed.",
+                        "toolSummary": "Start a reviewer.",
+                    } } })
                 } else if contents.contains("ASK-NATIVE") && responses == 0 {
                     json!({ "functionCall": { "name": "ask_question", "args": {
                         "questions": [{ "question": "Which color?", "options": ["Red", "Blue"] }],
@@ -5140,7 +5145,7 @@ async fn native_acp_resumes_stopped_work_without_resending_the_original_input() 
     for fallback in [false, true] {
         let mut recovery = input.clone();
         if fallback {
-            recovery["antigravitySettings"]["permissions"]["deny"] = json!(["command(*)"]);
+            recovery["antigravitySettings"]["enableTerminalSandbox"] = false.into();
         }
         std::fs::remove_file(&receipt_path).unwrap();
         for contents in [None, Some(b"unreadable receipt".as_slice())] {
@@ -5201,7 +5206,7 @@ async fn native_acp_interrupted_headless_continuation_keeps_its_transport() {
     input["execution"]["recovery"] = true.into();
     input["antigravityManualResume"] = true.into();
     let mut fallback = input.clone();
-    fallback["antigravitySettings"]["permissions"]["deny"] = json!(["command(*)"]);
+    fallback["antigravitySettings"]["enableTerminalSandbox"] = false.into();
     let cancel = CancellationToken::new();
     let (result, _) = run_cancellable(&s, fallback, cancel.clone(), 256, |event| {
         if event["type"] == "turn.started" {
@@ -5277,7 +5282,7 @@ async fn native_acp_recovery_sends_prepared_input_with_attachments() {
         input["sessionId"] = conversation.into();
         input["execution"]["recovery"] = true.into();
         if fallback {
-            input["antigravitySettings"]["permissions"]["deny"] = json!(["command(*)"]);
+            input["antigravitySettings"]["enableTerminalSandbox"] = false.into();
         }
         let (result, events) = run(&s, input.clone()).await;
         assert_eq!(
@@ -5407,6 +5412,94 @@ async fn native_plan_turns_deny_commands_and_writes() {
     assert_eq!(events.last().unwrap()["type"], "turn.completed");
 }
 
+/// Optional native boundary check: from 1.6.2 an agent's own `deny` rules run through
+/// ACP, and the release applies them to an ordinary turn that Cairn's hook allows.
+#[tokio::test]
+#[ignore = "requires an ACP-capable native Antigravity binary"]
+async fn native_acp_applies_configured_deny_rules() {
+    let root = TempDir::new().unwrap();
+    let (url, requests, server) = gemini_server(root.path()).await;
+    let s = native_service(&root, Some(&url)).await;
+    // Record how Cairn launches the release.
+    let launcher = PathBuf::from(&s.config.antigravity_bin);
+    let inner = launcher.with_file_name("agy-launcher-inner.sh");
+    std::fs::rename(&launcher, &inner).unwrap();
+    let launches = root.path().join("agy-launches.txt");
+    std::fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"${{1-}}\" >> '{}'\nexec '{}' \"$@\"\n",
+            launches.display(),
+            inner.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    connect(&s, "gemini", KEY).await;
+    let (model, slug) = native_model(&s).await;
+    let mut input = plan(&root, &slug, "PLAN-TOOLS Change the workspace.");
+    input["model"] = model.into();
+    input["antigravitySettings"]["permissions"]["deny"] = json!(["command(*)", "write_file(*)"]);
+
+    let (result, events) = run(&s, input).await;
+
+    server.abort();
+    result.unwrap();
+    let launches = std::fs::read_to_string(&launches).unwrap();
+    assert!(launches.lines().any(|line| line == "acp"), "{launches}");
+    assert!(!root.path().join("native-marker.txt").exists());
+    let commands = completed(&events, "command_execution");
+    assert_eq!(commands.len(), 1, "{events:?}");
+    assert_eq!(commands[0]["status"], "failed");
+    // The release refused both tools itself: Cairn's hook allows them in this turn.
+    let requests = requests.lock().unwrap();
+    let hook_refused = requests
+        .iter()
+        .any(|request| request["contents"].to_string().contains(PLAN_REFUSAL));
+    assert!(!hook_refused, "{requests:?}");
+    assert_eq!(events.last().unwrap()["type"], "turn.completed");
+}
+
+/// Optional native check: the real release's `invoke_subagent` call becomes a subagent
+/// that settles with the turn it ran in.
+#[tokio::test]
+#[ignore = "requires an ACP-capable native Antigravity binary"]
+async fn native_acp_subagent_launches_become_subagents() {
+    let root = TempDir::new().unwrap();
+    let (url, _requests, server) = gemini_server(root.path()).await;
+    let s = native_service(&root, Some(&url)).await;
+    connect(&s, "gemini", KEY).await;
+    let (model, slug) = native_model(&s).await;
+    let mut input = plan(&root, &slug, "NATIVE-SUBAGENT Ask a reviewer.");
+    input["model"] = model.into();
+
+    let (result, events) = run(&s, input).await;
+
+    server.abort();
+    result.unwrap();
+    let subagents = completed(&events, "subagent");
+    assert!(
+        subagents
+            .iter()
+            .any(|item| item["name"] == "Reviewer"
+                && item["prompt"] == "Reply with the word reviewed."),
+        "{events:?}"
+    );
+    assert!(
+        subagents
+            .iter()
+            .any(|item| item["status"] == "completed" || item["status"] == "failed"),
+        "{events:?}"
+    );
+    assert!(
+        !completed(&events, "mcp_tool_call")
+            .iter()
+            .any(|item| item["tool"] == "invoke_subagent"),
+        "{events:?}"
+    );
+    assert_eq!(events.last().unwrap()["type"], "turn.completed");
+}
+
 /// The real release sends Cairn's hook the tool call it can read: an ordinary turn
 /// refuses Antigravity's own question tool, which only a parsed name can match.
 #[tokio::test]
@@ -5438,6 +5531,45 @@ async fn native_ordinary_turns_refuse_the_native_question_tool() {
             })
     });
     assert!(refused, "{requests:?}");
+}
+
+#[tokio::test]
+async fn acp_subagent_launches_become_subagents_that_settle_with_their_turn() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let input = plan(&root, "gemini-4-neon-high", "fixture:acp-subagent");
+
+    let (result, events) = run(&s, input).await;
+
+    result.unwrap();
+    let subagents = completed(&events, "subagent");
+    assert_eq!(subagents.len(), 3, "{events:?}");
+
+    // A launch that returned stays in progress while its child works.
+    let reviewer = subagents[0];
+    assert_eq!(reviewer["name"], "Reviewer");
+    assert_eq!(reviewer["prompt"], "Review the diff.");
+    assert_eq!(reviewer["status"], "in_progress");
+
+    let tester = subagents[1];
+    assert_eq!(tester["name"], "Tester");
+    assert_eq!(tester["status"], "failed");
+    assert_eq!(tester["result"], "Model unavailable.");
+
+    // The successful native turn settles the child it waited for.
+    assert_eq!(subagents[2]["id"], reviewer["id"]);
+    assert_eq!(subagents[2]["status"], "completed");
+    let settled = events
+        .iter()
+        .position(|e| e["type"] == "item.completed" && e["item"] == *subagents[2])
+        .unwrap();
+    let turn_done = events
+        .iter()
+        .position(|e| e["type"] == "turn.completed")
+        .unwrap();
+    assert!(settled < turn_done);
+    assert!(completed(&events, "mcp_tool_call").is_empty(), "{events:?}");
 }
 
 #[tokio::test]

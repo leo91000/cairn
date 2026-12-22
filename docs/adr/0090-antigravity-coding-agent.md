@@ -48,11 +48,28 @@ les capacités, ouvre ou reprend une session et associe chaque réponse à sa
 requête JSON-RPC. L'adaptateur Antigravity configure le processus, le modèle et
 les comptes, puis traduit les événements ACP vers les événements de Cairn.
 `stream-json` reste utilisé sur les nœuds plus anciens et pour les agents
-qui configurent des restrictions natives de terminal ou des règles `deny`.
+qui configurent le sandbox natif de terminal (`enableTerminalSandbox`), non
+qualifié en ACP. Les règles `deny` d'un agent passent par ACP à partir de 1.6.2 :
+avant, le worker ACP n'appliquait pas toujours les règles de ses réglages sur
+disque, et ces agents restent en `stream-json`. La qualification native vérifie
+sur 1.6.2 qu'une commande et une écriture refusées par ces règles ne s'exécutent
+pas dans un tour ordinaire que le hook de Cairn autorise.
 Lors d'une reprise explicite, le reçu permet de conserver `stream-json` pour
-un tour interrompu même après une mise à jour d'`agy`.
-Le worker ACP testé n'appliquait pas toujours les règles de la CLI issues de ses
-réglages sur disque.
+un tour interrompu même après une mise à jour d'`agy`. Pour décider qu'un reçu
+sans envoi vient d'un tour `stream-json`, seul le sandbox natif compte : des
+règles `deny` ne garantissent plus ce transport.
+
+**Sous-agents.** ACP n'identifie pas les sessions enfants : il ne transmet que
+l'appel du parent. Un appel `invoke_subagent` (un `Role` et un `Prompt`, ou le lot
+`Subagents` d'avant 1.5) ou `swarm` avec l'action `add` devient un élément
+`subagent` portant le rôle et la consigne, au lieu d'un outil générique. Sans
+champ `name`, Cairn lit l'outil dans le titre ACP (`Run <outil>`, `Running <outil>`,
+`Run <outil>?`). L'appel se termine quand l'enfant démarre ; le sous-agent reste
+en cours jusqu'à la fin réussie du tour natif, qu'`agy` 1.6 garde ouvert tant que
+ses enfants travaillent. Un échec de l'appel donne un sous-agent en échec avec le
+message d'`agy`, une annulation un sous-agent arrêté. Les étapes internes des
+enfants ne sont pas affichées : elles ne vivent que dans l'état natif non
+documenté d'`agy` (`brain/<conversation>/.system_generated/logs/transcript.jsonl`).
 
 Chaque exécution réutilise un processus natif. Cairn envoie les messages ACP
 dans l'ordre, un à la fois, car les fragments de réponse identifient la session
@@ -89,7 +106,7 @@ de l'exécution et la lie à une seule tentative au démarrage. La reprise autom
 d'un tour envoyé exige une autorisation du manager. Sans session enregistrée,
 le manager peut autoriser le premier envoi avec un checkpoint attestant que
 ce message n'a jamais démarré. La reprise conserve le chemin
-`stream-json` quand les restrictions natives figées du tour l'imposent.
+`stream-json` quand les réglages natifs figés du tour et la version d'`agy` l'imposent.
 L'annulation et la fin de
 l'exécution arrêtent l'arbre de processus d'`agy`, y compris les groupes de ses
 commandes. Les deux modes rouvrent le
