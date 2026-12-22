@@ -68,6 +68,10 @@ export function createHandler(session = new BrowserSession()) {
         return session.screenshot(args)
       case 'browser_evaluate':
         return session.trackTabs(() => session.evaluate(args), { settleMs: POPUP_SETTLE_MS })
+      case 'browser_upload':
+        return session.trackTabs(() => session.upload(args), { settleMs: POPUP_SETTLE_MS })
+      case 'browser_downloads':
+        return session.downloadsList(args)
       case 'browser_save_session':
         return session.saveSession()
       case 'browser_close':

@@ -1,7 +1,7 @@
 export const BROWSER_TOOL_DEFINITIONS = [
   {
     name: 'browser_navigate',
-    description: 'Open an HTTP(S) URL in the managed Patchright Chromium browser. Uses the agent\'s encrypted persistent profile automatically. Stops and reports humanVerificationRequired if a CAPTCHA or human verification gate appears.',
+    description: 'Open an HTTP(S) URL in the managed Patchright Chromium browser. Uses the agent\'s encrypted persistent profile automatically. Stops and reports humanVerificationRequired if a CAPTCHA or human verification gate appears. A URL that serves a file (or a PDF) is saved and reported in downloads.',
     inputSchema: {
       type: 'object',
       required: ['url'],
@@ -27,7 +27,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_click',
-    description: 'Click an interactive element by snapshot ref (e.g. "@e3") or CSS selector. Refuses interacting with CAPTCHA or human-verification widgets/frames. Tabs opened by the click are reported in newTabs without becoming active.',
+    description: 'Click an interactive element by snapshot ref (e.g. "@e3") or CSS selector. Refuses interacting with CAPTCHA or human-verification widgets/frames. Tabs opened by the click are reported in newTabs without becoming active. Files it downloads (including through a new tab, or a PDF shown in the browser) are saved and reported in downloads with path, fileName and sizeBytes.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -188,6 +188,38 @@ export const BROWSER_TOOL_DEFINITIONS = [
         world: { type: 'string', enum: ['isolated', 'main'] },
         timeoutMs: { type: 'integer', minimum: 100, maximum: 60000 },
         maxLength: { type: 'integer', minimum: 100, maximum: 200000 },
+      },
+    },
+  },
+  {
+    name: 'browser_upload',
+    description: 'Attach one or more local files to a file field by snapshot ref or CSS selector. The target can be an <input type="file"> (even hidden) or a button/label that opens the file chooser. Paths may be absolute or relative to the working directory; at most 20 regular files, 100 MiB each and 250 MiB in total. Files from the browser profile are refused. Several files require a field that accepts multiple files.',
+    inputSchema: {
+      type: 'object',
+      required: ['paths'],
+      additionalProperties: false,
+      properties: {
+        ref: { type: 'string', minLength: 2, maxLength: 32 },
+        selector: { type: 'string', minLength: 1, maxLength: 1000 },
+        paths: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          items: { type: 'string', minLength: 1, maxLength: 4096 },
+        },
+        timeoutMs: { type: 'integer', minimum: 500, maximum: 60000 },
+      },
+    },
+  },
+  {
+    name: 'browser_downloads',
+    description: 'List files downloaded in this browser session (id, state in_progress/completed/failed, fileName, path, sizeBytes, sanitized url, error). Actions already report the downloads they start and wait up to 60 s for them; use waitMs to wait longer for in-progress ones, or, when none is in progress, for a slow download to start and finish. Files are saved under a private agent-readable directory (CAIRN_BROWSER_DOWNLOAD_DIR, default <tmp>/cairn-browser-downloads) with sanitized unique names, limited to 256 MiB and 10 minutes each. They are not part of the persistent profile and are never published automatically.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        waitMs: { type: 'integer', minimum: 0, maximum: 300000 },
+        clear: { type: 'boolean' },
       },
     },
   },

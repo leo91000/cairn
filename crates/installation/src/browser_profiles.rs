@@ -67,6 +67,8 @@ pub const BROWSER_TOOLS: &[&str] = &[
     "browser_page_errors",
     "browser_screenshot",
     "browser_evaluate",
+    "browser_upload",
+    "browser_downloads",
     "browser_save_session",
     "browser_close",
 ];
@@ -85,7 +87,9 @@ pub const INSTRUCTIONS: &str = "Browser (Patchright Chromium): cairn_browser is 
     blocked with cairn_workspace.report_outcome. Patchright intentionally disables console log capture; verify page \
     behavior via browser_snapshot (DOM), browser_evaluate (JavaScript in the page), browser_network (redacted \
     requests), and browser_page_errors. browser_evaluate can read page cookies and Web Storage: use it only for the \
-    task and never return cookie, storage, or token values in your output.";
+    task and never return cookie, storage, or token values in your output. Files your actions download (invoices, \
+    exports, PDFs) are saved to a private local directory and reported with their path; read them from there, and \
+    attach local files to forms with browser_upload. Downloaded files are not published automatically.";
 
 #[derive(Default)]
 pub struct BrowserProfiles {

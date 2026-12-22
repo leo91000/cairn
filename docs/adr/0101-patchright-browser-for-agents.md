@@ -152,6 +152,19 @@ porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
   HTTP(S) dans le même ordre avec le même onglet actif ; l’état non enregistré des pages
   (formulaires en cours, `sessionStorage`, défilement, historique par onglet) est perdu,
   ce que la description de l’outil indique.
+- **Téléchargements et uploads** : Chromium accepte les téléchargements. Une action qui
+  en déclenche un — lien, pièce jointe, onglet ouvert pour le téléchargement, navigation
+  directe vers un fichier, ou PDF affiché par le navigateur au lieu d’être téléchargé —
+  attend sa fin (60 s, puis `browser_downloads` permet d’attendre davantage) et renvoie
+  dans `downloads` le chemin, le nom et la taille du fichier, ou son erreur. Les fichiers
+  sont copiés dans un dossier privé lisible par l’agent (`CAIRN_BROWSER_DOWNLOAD_DIR`,
+  par défaut `<tmp>/cairn-browser-downloads`, mode `0700`/`0600`) sous un nom de base
+  assaini et rendu unique (`nom (1).pdf`), limités à 256 Mio et 10 minutes chacun. Ils
+  restent hors du profil persistant et ne sont jamais publiés automatiquement comme
+  artefacts. `browser_upload` attache jusqu’à 20 fichiers locaux (100 Mio chacun,
+  250 Mio au total) à un champ fichier, ou à un bouton qui ouvre le sélecteur de fichiers,
+  et refuse les fichiers du profil navigateur. Ces outils relèvent du droit
+  `access.browser` existant, sans droit ni écran supplémentaire.
 - **Outil par défaut** : quand `access.browser` est actif hors tour de plan, les
   instructions système de Cairn désignent `cairn_browser` comme navigateur par défaut.
 

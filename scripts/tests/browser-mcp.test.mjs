@@ -4,6 +4,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   stat,
   symlink,
@@ -20,6 +21,11 @@ import {
 } from 'vitest'
 import { detectCaptchaFromMetadata, isCaptchaSelector } from '../../deploy/browser/lib/captcha.mjs'
 import {
+  reserveUniquePath,
+  sanitizeFileName,
+  validateUploadPaths,
+} from '../../deploy/browser/lib/files.mjs'
+import {
   isIncludedProfilePath,
   packProfileDirectory,
   pullProfile,
@@ -34,6 +40,83 @@ import { readSecretReference, resolveChannelOrigin } from '../../deploy/browser/
 import { BrowserSession } from '../../deploy/browser/lib/session.mjs'
 import { createHandler } from '../../deploy/browser/mcp-server.mjs'
 import { BROWSER_TOOL_NAMES } from '../../deploy/browser/tools.mjs'
+
+class FakeDownload {
+  constructor({
+    url,
+    suggestedFilename,
+    content = 'data',
+    failure = null,
+    delayMs = 5,
+    stagingDir,
+  }) {
+    this._url = url
+    this._suggested = suggestedFilename
+    this._content = content
+    this._failure = failure
+    this._staged = path.join(stagingDir, `staged-${Math.random().toString(36).slice(2)}`)
+    this.canceled = false
+    this.deleted = false
+    this._ready = (async () => {
+      await new Promise(resolve => setTimeout(resolve, delayMs))
+      if (!failure)
+        await writeFile(this._staged, content)
+    })()
+  }
+
+  url() {
+    return this._url
+  }
+
+  suggestedFilename() {
+    return this._suggested
+  }
+
+  async failure() {
+    await this._ready
+    return this.canceled ? 'canceled' : this._failure
+  }
+
+  async path() {
+    await this._ready
+    return this._staged
+  }
+
+  async saveAs(target) {
+    await this._ready
+    await writeFile(target, await readFile(this._staged))
+  }
+
+  async delete() {
+    this.deleted = true
+    await rm(this._staged, { force: true })
+  }
+
+  async cancel() {
+    this.canceled = true
+  }
+}
+
+function fakeDocumentResponse(page, {
+  url,
+  contentType,
+  body,
+  disposition,
+}) {
+  const request = {
+    method: () => 'GET',
+    resourceType: () => 'document',
+    isNavigationRequest: () => true,
+  }
+  return {
+    url: () => url,
+    status: () => 200,
+    request: () => request,
+    frame: () => page.mainFrame(),
+    headers: () => ({ 'content-type': contentType, ...(disposition ? { 'content-disposition': disposition } : {}) }),
+    body: async () => Buffer.from(body),
+  }
+}
 
 class FakePage extends EventEmitter {
   constructor() {
@@ -66,6 +149,20 @@ class FakePage extends EventEmitter {
     return this._closed
   }
 
+  mainFrame() {
+    return this._mainFrame || (this._mainFrame = { url: () => this._url })
+  }
+
+  async waitForEvent(event, { timeout = 1000 } = {}) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${event}`)), timeout)
+      this.once(event, (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      })
+    })
+  }
+
   async opener() {
     return this._opener && !this._opener.isClosed() ? this._opener : null
   }
@@ -77,6 +174,12 @@ class FakePage extends EventEmitter {
   }
 
   async goto(url) {
+    if (this.onGoto) {
+      const handled = await this.onGoto(url)
+      if (handled)
+        return handled
+    }
+
     this._url = url
     this._title = url.includes('captcha') ? 'Just a moment...' : 'Test Portal'
     this._captcha = url.includes('captcha')
@@ -138,7 +241,7 @@ class FakePage extends EventEmitter {
             const isPassword = selector.includes('password') || selector.includes('@e2')
             const isCaptcha = selector.includes('captcha') || selector.includes('@e3')
             if (String(fn).includes('isPassword'))
-              return { isPassword, isCaptcha }
+              return { isPassword, isCaptcha, isFileInput: selector.includes('file') }
             return isCaptcha
           },
           async fill(value) {
@@ -149,6 +252,9 @@ class FakePage extends EventEmitter {
             await page.onClick?.(selector)
             if (page._closed)
               throw new Error('Target page, context or browser has been closed')
+          },
+          async setInputFiles(files) {
+            page.uploaded = { selector, files }
           },
           async press() {},
           async selectOption() {},
@@ -862,6 +968,217 @@ describe('patchright browser MCP helpers', () => {
     expect(tabs.map(tab => tab.active)).toEqual([false, true])
 
     await call('browser_close', {})
+  })
+
+  it('saves downloads (same tab, new tab, navigation, inline PDF, late, failed) with sanitized unique names and attaches uploads', async () => {
+    const downloadDir = await mkdtemp(path.join(os.tmpdir(), 'cairn-dl-test-'))
+    const stagingDir = await mkdtemp(path.join(os.tmpdir(), 'cairn-dl-staging-'))
+    const page = new FakePage()
+    const context = new FakeContext(page)
+    let launchOptions = null
+    const session = new BrowserSession({
+      syncEnabled: true,
+      downloadDir,
+      loadChromium: async () => ({
+        async launchPersistentContext(_dir, options) {
+          launchOptions = options
+          return context
+        },
+      }),
+      profileOps: {
+        async pullProfile() {
+          return { leaseId: 'lease-files', revision: null, archive: null }
+        },
+        async heartbeatProfileLease() {
+          return { ok: true }
+        },
+        async pushProfile() {
+          return { revision: 'rev-1' }
+        },
+        async releaseProfileLease() {},
+      },
+    })
+    const handler = createHandler(session)
+    let nextId = 1
+    const call = async (name, args) => (await handler.dispatch({
+      jsonrpc: '2.0',
+      id: nextId++,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    })).result
+    const startDownload = (target, options) => {
+      const download = new FakeDownload({ stagingDir, ...options })
+      target.emit('download', download)
+      return download
+    }
+
+    await call('browser_navigate', { url: 'https://portal.example.test/invoices' })
+    expect(launchOptions.acceptDownloads).toBe(true)
+    expect(launchOptions.downloadsPath.startsWith(path.join(downloadDir, '.staging-'))).toBe(true)
+
+    // Same-tab download triggered by a click; duplicate names get a numeric suffix.
+    page.onClick = (selector) => {
+      if (selector === '#invoice')
+        startDownload(page, { url: 'https://portal.example.test/f?token=secret-token', suggestedFilename: '../Facture 12?2026.pdf', content: '%PDF-1 invoice' })
+    }
+
+    const first = (await call('browser_click', { selector: '#invoice' })).structuredContent
+    expect(first.downloads).toHaveLength(1)
+    expect(first.downloads[0]).toMatchObject({
+      state: 'completed',
+      source: 'download',
+      fileName: 'Facture 12_2026.pdf',
+      sizeBytes: 14,
+      url: 'https://portal.example.test/f?token=%5BREDACTED%5D',
+    })
+    expect(path.dirname(first.downloads[0].path)).toBe(downloadDir)
+    expect(await readFile(first.downloads[0].path, 'utf8')).toBe('%PDF-1 invoice')
+    const second = (await call('browser_click', { selector: '#invoice' })).structuredContent
+    expect(second.downloads[0].fileName).toBe('Facture 12_2026 (1).pdf')
+
+    // Download started from a new tab that closes itself.
+    page.onClick = async (selector) => {
+      if (selector !== '#export')
+        return
+      const tab = await context.newPage()
+      setTimeout(async () => {
+        startDownload(tab, { url: 'https://portal.example.test/export', suggestedFilename: 'export.csv', content: 'a,b\n1,2\n' })
+        await tab.close()
+      }, 50)
+    }
+
+    const exported = (await call('browser_click', { selector: '#export' })).structuredContent
+    expect(exported.downloads).toEqual([expect.objectContaining({ state: 'completed', fileName: 'export.csv', sizeBytes: 8 })])
+    expect(exported.newTabs).toBeUndefined()
+
+    // A navigation that becomes a download rejects in Playwright; the tool reports the file instead.
+    page.onGoto = async (url) => {
+      if (url.endsWith('/report.csv')) {
+        startDownload(page, { url, suggestedFilename: 'report.csv', content: 'x' })
+        throw new Error('Download is starting')
+      }
+
+      if (url.endsWith('/inline.pdf')) {
+        page._url = url
+        page.emit('response', fakeDocumentResponse(page, {
+          url,
+          contentType: 'application/pdf',
+          body: '%PDF-inline',
+          disposition: 'inline; filename="Avis SIE.pdf"',
+        }))
+        return { status: () => 200 }
+      }
+
+      return null
+    }
+
+    const navigated = await call('browser_navigate', { url: 'https://portal.example.test/report.csv' })
+    expect(navigated.isError).toBeUndefined()
+    expect(navigated.structuredContent).toMatchObject({ ok: true, downloads: [expect.objectContaining({ state: 'completed', fileName: 'report.csv' })] })
+
+    // A PDF that Chromium displays inline is saved like a download.
+    const inline = (await call('browser_navigate', { url: 'https://portal.example.test/inline.pdf' })).structuredContent
+    expect(inline.downloads).toEqual([expect.objectContaining({
+      state: 'completed',
+      source: 'inline-pdf',
+      fileName: 'Avis SIE.pdf',
+      sizeBytes: 11,
+    })])
+    expect(await readFile(inline.downloads[0].path, 'utf8')).toBe('%PDF-inline')
+
+    // Failed downloads are reported with their error.
+    page.onClick = (selector) => {
+      if (selector === '#broken')
+        startDownload(page, { url: 'https://portal.example.test/broken', suggestedFilename: 'broken.pdf', failure: 'net::ERR_FAILED' })
+    }
+
+    const broken = (await call('browser_click', { selector: '#broken' })).structuredContent
+    expect(broken.downloads).toEqual([expect.objectContaining({ state: 'failed', error: 'net::ERR_FAILED' })])
+
+    // A download that starts after the action settled is listed by browser_downloads.
+    page.onClick = (selector) => {
+      if (selector === '#slow')
+        setTimeout(startDownload, 600, page, { url: 'https://portal.example.test/slow', suggestedFilename: 'slow.pdf', delayMs: 300 })
+    }
+
+    const slow = (await call('browser_click', { selector: '#slow' })).structuredContent
+    expect(slow.downloads).toBeUndefined()
+    const listed = (await call('browser_downloads', { waitMs: 3000 })).structuredContent
+    expect(listed.directory).toBe(downloadDir)
+    expect(listed.downloads.map(item => [item.fileName, item.state])).toEqual([
+      ['Facture 12_2026.pdf', 'completed'],
+      ['Facture 12_2026 (1).pdf', 'completed'],
+      ['export.csv', 'completed'],
+      ['report.csv', 'completed'],
+      ['Avis SIE.pdf', 'completed'],
+      ['broken.pdf', 'failed'],
+      ['slow.pdf', 'completed'],
+    ])
+
+    // Uploads: a file input directly, a button through the file chooser, and refusals.
+    const uploadDir = await mkdtemp(path.join(os.tmpdir(), 'cairn-up-test-'))
+    const receipt = path.join(uploadDir, 'receipt.pdf')
+    const notes = path.join(uploadDir, 'notes.txt')
+    await writeFile(receipt, 'receipt')
+    await writeFile(notes, 'notes!')
+    const direct = await call('browser_upload', { selector: 'input#file', paths: [receipt, notes] })
+    expect(direct.isError).toBeUndefined()
+    expect(direct.structuredContent.files).toEqual([{ fileName: 'receipt.pdf', sizeBytes: 7 }, { fileName: 'notes.txt', sizeBytes: 6 }])
+    expect(page.uploaded).toEqual({ selector: 'input#file', files: [receipt, notes] })
+
+    let chooserFiles = null
+    page.onClick = (selector) => {
+      if (selector === '#choose')
+        page.emit('filechooser', { isMultiple: () => false, setFiles: async (files) => { chooserFiles = files } })
+    }
+
+    const viaChooser = await call('browser_upload', { selector: '#choose', paths: [receipt] })
+    expect(viaChooser.isError).toBeUndefined()
+    expect(chooserFiles).toEqual([receipt])
+    const singleOnly = await call('browser_upload', { selector: '#choose', paths: [receipt, notes] })
+    expect(singleOnly.isError).toBe(true)
+    expect(JSON.stringify(singleOnly)).toMatch(/single file/)
+    const noChooser = await call('browser_upload', { selector: '#plain', paths: [receipt], timeoutMs: 500 })
+    expect(noChooser.isError).toBe(true)
+    expect(JSON.stringify(noChooser)).toMatch(/did not open a file chooser/)
+
+    await writeFile(path.join(session.userDataDir, 'Cookies'), 'plaintext')
+    const fromProfile = await call('browser_upload', { selector: 'input#file', paths: [path.join(session.userDataDir, 'Cookies')] })
+    expect(fromProfile.isError).toBe(true)
+    expect(JSON.stringify(fromProfile)).toMatch(/browser profile is forbidden/)
+    const missing = await call('browser_upload', { selector: 'input#file', paths: [path.join(uploadDir, 'missing.pdf')] })
+    expect(JSON.stringify(missing)).toMatch(/not found/)
+
+    // Closing removes the staging directory but keeps the saved files.
+    const staging = session.downloadStaging
+    await call('browser_close', {})
+    await expect(stat(staging)).rejects.toThrow()
+    expect(await readFile(first.downloads[0].path, 'utf8')).toBe('%PDF-1 invoice')
+  })
+
+  it('sanitizes download names, reserves unique paths and bounds uploads', async () => {
+    expect(sanitizeFileName('../../etc/passwd')).toBe('passwd')
+    expect(sanitizeFileName('..\\x\\..\\evil.pdf')).toBe('evil.pdf')
+    expect(sanitizeFileName('  .hidden ')).toBe('hidden')
+    expect(sanitizeFileName('a\u0000b<c>d|e?.pdf')).toBe('a_b_c_d_e_.pdf')
+    expect(sanitizeFileName('')).toBe('download')
+    expect(sanitizeFileName(`${'x'.repeat(400)}.pdf`)).toHaveLength(180)
+    expect(sanitizeFileName(`${'x'.repeat(400)}.pdf`).endsWith('.pdf')).toBe(true)
+
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'cairn-unique-'))
+    expect(path.basename(await reserveUniquePath(dir, 'a.pdf'))).toBe('a.pdf')
+    expect(path.basename(await reserveUniquePath(dir, 'a.pdf'))).toBe('a (1).pdf')
+    expect(path.basename(await reserveUniquePath(dir, 'a.pdf'))).toBe('a (2).pdf')
+    expect(path.basename(await reserveUniquePath(dir, 'noext'))).toBe('noext')
+    expect(path.basename(await reserveUniquePath(dir, 'noext'))).toBe('noext (1)')
+
+    await expect(validateUploadPaths([])).rejects.toThrow(/at least one/)
+    await expect(validateUploadPaths(Array.from({ length: 21 }).fill('a'))).rejects.toThrow(/at most 20/)
+    await expect(validateUploadPaths([dir])).rejects.toThrow(/not a regular file/)
+    await writeFile(path.join(dir, 'rel.txt'), 'abc')
+    expect(await validateUploadPaths(['rel.txt'], { cwd: dir })).toEqual([{ path: await realpath(path.join(dir, 'rel.txt')), fileName: 'rel.txt', sizeBytes: 3 }])
+    await symlink(path.join(dir, 'rel.txt'), path.join(dir, 'link.txt'))
+    await expect(validateUploadPaths([path.join(dir, 'link.txt')], { forbiddenRoots: [dir] })).rejects.toThrow(/browser profile/)
   })
 
   it('releases the lease if chunked pullProfile fails and fails closed on target inspection', async () => {

@@ -2,7 +2,16 @@ import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
+import {
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { createServer } from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
 import process from 'node:process'
 import { createInterface } from 'node:readline'
 
@@ -16,12 +25,18 @@ import { createInterface } from 'node:readline'
 // 5. Popups and target="_blank" tabs reported as newTabs without switching, and a
 //    self-closing sign-in popup handing control back to its opener.
 // 6. browser_save_session reopens every HTTP(S) tab in order with the same active tab.
-// 7. CAPTCHA gate detection blocks mutations (including browser_press) before interacting.
-// 8. SIGTERM persists cookies + localStorage via /browser-profile, and a second fresh
+// 7. Downloads (link, attachment, new tab, direct navigation, PDF, duplicate name,
+//    failure) saved with sanitized names, and uploads through a file input and a
+//    button that opens the file chooser.
+// 8. CAPTCHA gate detection blocks mutations (including browser_press) before interacting.
+// 9. SIGTERM persists cookies + localStorage via /browser-profile, and a second fresh
 //    process restores the persisted session cleanly.
 async function main() {
   const runToken = `smoke-token-${randomUUID()}`
   const smokeSecret = 'Smoke"Secret#4242'
+  const pdfBytes = '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n'
+  const downloadDir = await mkdtemp(path.join(os.tmpdir(), 'cairn-smoke-downloads-'))
+  const uploadDir = await mkdtemp(path.join(os.tmpdir(), 'cairn-smoke-uploads-'))
   let storedArchive = null
   let storedRevision = null
   let activeLease = null
@@ -135,6 +150,37 @@ async function main() {
     if (req.url === '/popup.js') {
       res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
       res.end('document.getElementById("done").addEventListener("click", () => { window.opener.location.href = "/app?signed=1"; window.close() })')
+      return
+    }
+
+    if (req.url === '/files') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': strictSelfCsp })
+      res.end('<!doctype html><title>Files</title><a id="dl-csv" href="/export.csv">Export</a><a id="dl-newtab" href="/export.csv" target="_blank">Export in tab</a><a id="dl-pdf" href="/facture.pdf">Invoice</a><a id="dl-broken" href="/broken">Broken</a><input id="upload" type="file" multiple><input id="hidden-file" type="file" style="display:none"><button id="choose">Attach a receipt</button><p id="picked"></p><script src="/files.js"></script>')
+      return
+    }
+
+    if (req.url === '/files.js') {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end('const hidden = document.getElementById("hidden-file"); document.getElementById("choose").addEventListener("click", () => hidden.click()); hidden.addEventListener("change", () => { document.getElementById("picked").textContent = [...hidden.files].map(f => f.name + ":" + f.size).join(",") })')
+      return
+    }
+
+    if (req.url === '/export.csv') {
+      res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="export 2026/12.csv"' })
+      res.end('date,amount\n2026-12-01,42\n')
+      return
+    }
+
+    if (req.url === '/facture.pdf') {
+      res.writeHead(200, { 'content-type': 'application/pdf', 'content-disposition': 'inline; filename="Facture-2026-12.pdf"' })
+      res.end(pdfBytes)
+      return
+    }
+
+    if (req.url === '/broken') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="broken.bin"', 'content-length': '100000' })
+      res.write('partial')
+      setTimeout(() => res.destroy(), 50)
       return
     }
 
@@ -265,7 +311,7 @@ async function main() {
     assert.notEqual(ungrantedCode, 0, 'cairn browser-mcp must refuse startup without run token')
 
     // 2. First authorized session: login cookie, strict-CSP query, CAPTCHA press refusal, SIGTERM persist.
-    const session1 = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken })
+    const session1 = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken, CAIRN_BROWSER_DOWNLOAD_DIR: downloadDir })
     try {
       const init = await session1.rpc('initialize', { protocolVersion: '2025-03-26' })
       assert.equal(init.result?.serverInfo?.name, 'cairn_browser', 'cairn_browser initialized')
@@ -384,6 +430,51 @@ async function main() {
       const blockedPress = await session1.rpc('tools/call', { name: 'browser_press', arguments: { key: 'Enter' } })
       assert.equal(blockedPress.result?.isError, true, 'browser_press must stop on CAPTCHA gate')
 
+      // Downloads and uploads.
+      const filesNav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/files` } })
+      assert.equal(filesNav.result?.isError, undefined, `files navigate succeeded: ${JSON.stringify(filesNav)}`)
+      const csv = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-csv' } })
+      const csvDownload = csv.result?.structuredContent?.downloads?.[0]
+      assert.equal(csvDownload?.state, 'completed', `attachment link downloaded: ${JSON.stringify(csv)}`)
+      assert.equal(csvDownload.fileName, 'export 2026_12.csv', 'suggested file name never contains a directory separator')
+      assert.equal(path.dirname(csvDownload.path), downloadDir)
+      assert.equal(await readFile(csvDownload.path, 'utf8'), 'date,amount\n2026-12-01,42\n')
+      assert.equal(csvDownload.sizeBytes, 26)
+      const csvAgain = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-csv' } })
+      assert.equal(csvAgain.result?.structuredContent?.downloads?.[0]?.fileName, 'export 2026_12 (1).csv', `duplicate name gets a suffix: ${JSON.stringify(csvAgain)}`)
+      const inTab = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-newtab' } })
+      assert.equal(inTab.result?.structuredContent?.downloads?.[0]?.state, 'completed', `download from a new tab: ${JSON.stringify(inTab)}`)
+      assert.equal(inTab.result?.structuredContent?.downloads?.[0]?.fileName, 'export 2026_12 (2).csv')
+      const pdf = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-pdf' } })
+      const pdfDownload = pdf.result?.structuredContent?.downloads?.[0]
+      assert.equal(pdfDownload?.state, 'completed', `PDF saved (downloaded or captured inline): ${JSON.stringify(pdf)}`)
+      assert.equal(pdfDownload.fileName, 'Facture-2026-12.pdf')
+      assert.equal(await readFile(pdfDownload.path, 'utf8'), pdfBytes)
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/files` } })
+      const direct = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/export.csv` } })
+      assert.equal(direct.result?.isError, undefined, `direct navigation to a file succeeds: ${JSON.stringify(direct)}`)
+      assert.equal(direct.result?.structuredContent?.downloads?.[0]?.fileName, 'export 2026_12 (3).csv')
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/files` } })
+      const broken = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-broken' } })
+      assert.equal(broken.result?.structuredContent?.downloads?.[0]?.state, 'failed', `interrupted download reported as failed: ${JSON.stringify(broken)}`)
+      const listed = await session1.rpc('tools/call', { name: 'browser_downloads', arguments: {} })
+      assert.deepEqual(listed.result?.structuredContent?.downloads?.map(item => item.state), ['completed', 'completed', 'completed', 'completed', 'completed', 'failed'])
+      const savedFiles = (await readdir(downloadDir)).filter(name => !name.startsWith('.')).sort()
+      assert.deepEqual(savedFiles, ['Facture-2026-12.pdf', 'export 2026_12 (1).csv', 'export 2026_12 (2).csv', 'export 2026_12 (3).csv', 'export 2026_12.csv'], 'only completed downloads are kept')
+
+      const receipt = path.join(uploadDir, 'receipt.pdf')
+      const notes = path.join(uploadDir, 'notes.txt')
+      await writeFile(receipt, pdfBytes)
+      await writeFile(notes, 'notes')
+      const uploaded = await session1.rpc('tools/call', { name: 'browser_upload', arguments: { selector: '#upload', paths: [receipt, notes] } })
+      assert.equal(uploaded.result?.isError, undefined, `file input upload succeeded: ${JSON.stringify(uploaded)}`)
+      const inputFiles = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '[...document.querySelector("#upload").files].map(f => [f.name, f.size])' } })
+      assert.deepEqual(inputFiles.result?.structuredContent?.result, [['receipt.pdf', pdfBytes.length], ['notes.txt', 5]])
+      const chosen = await session1.rpc('tools/call', { name: 'browser_upload', arguments: { selector: '#choose', paths: [receipt] } })
+      assert.equal(chosen.result?.isError, undefined, `button file chooser upload succeeded: ${JSON.stringify(chosen)}`)
+      const picked = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.querySelector("#picked").textContent' } })
+      assert.equal(picked.result?.structuredContent?.result, `receipt.pdf:${pdfBytes.length}`)
+
       const exitPromise = new Promise((resolve) => {
         session1.child.once('exit', (code, signal) => resolve({ code, signal }))
       })
@@ -418,10 +509,12 @@ async function main() {
         await new Promise(resolve => session2.child.once('exit', resolve))
     }
 
-    process.stdout.write('Patchright offline MCP smoke passed (run-token guard, snapshot masking, strict-CSP browser_evaluate in both worlds, popup/new-tab reporting, multi-tab save restore, CAPTCHA press stop, SIGTERM persist + cross-session cookie restore).\n')
+    process.stdout.write('Patchright offline MCP smoke passed (run-token guard, snapshot masking, strict-CSP browser_evaluate in both worlds, popup/new-tab reporting, multi-tab save restore, downloads and uploads, CAPTCHA press stop, SIGTERM persist + cross-session cookie restore).\n')
   }
   finally {
     server.close()
+    await rm(downloadDir, { recursive: true, force: true })
+    await rm(uploadDir, { recursive: true, force: true })
   }
 }
 

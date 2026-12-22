@@ -11,12 +11,25 @@ import {
   constants as fsConstants,
   mkdir,
   mkdtemp,
+  readdir,
+  stat,
   statfs,
+  writeFile,
 } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { inspectPageCaptcha, isCaptchaSelector } from './captcha.mjs'
+import {
+  createDownloadStaging,
+  MAX_DOWNLOAD_BYTES,
+  MAX_DOWNLOAD_DURATION_MS,
+  removeDirectory,
+  reserveUniquePath,
+  resolveDownloadDirectory,
+  sanitizeFileName,
+  validateUploadPaths,
+} from './files.mjs'
 import {
   heartbeatProfileLease,
   packProfileDirectory,
@@ -42,6 +55,12 @@ const MAX_EVALUATE_TIMEOUT_MS = 60000
 const DEFAULT_EVALUATE_MAX_LENGTH = 20000
 const MAX_EVALUATE_MAX_LENGTH = 200000
 const MAX_EVALUATE_SOURCE_LENGTH = 20000
+// How long an action waits for downloads it started before reporting them in progress.
+const ACTION_DOWNLOAD_WAIT_MS = 60000
+const MAX_DOWNLOAD_WAIT_MS = 300000
+const MAX_DOWNLOAD_RECORDS = 100
+const CLOSE_DOWNLOAD_WAIT_MS = 30000
+const DOWNLOAD_ERROR_RE = /Download is starting|net::ERR_ABORTED/i
 const SAFE_SENSITIVE_KEYS = new Set([
   'Enter',
   'Tab',
@@ -90,10 +109,11 @@ function isSandboxLaunchError(error) {
   return /no usable sandbox|suid sandbox|user namespace|apparmor|setuid|zygote|operation not permitted|eperm|clone/i.test(message)
 }
 
-function buildLaunchOptions(noSandbox) {
+function buildLaunchOptions(noSandbox, downloadsPath) {
   const launchOptions = {
     headless: true,
-    acceptDownloads: false,
+    acceptDownloads: true,
+    ...(downloadsPath ? { downloadsPath } : {}),
     viewport: { width: 1280, height: 800 },
     args: [
       '--disable-blink-features=AutomationControlled',
@@ -112,17 +132,17 @@ function buildLaunchOptions(noSandbox) {
   return launchOptions
 }
 
-async function launchPersistentContextWithFallback(chromium, userDataDir) {
+async function launchPersistentContextWithFallback(chromium, userDataDir, downloadsPath) {
   const disableSandbox = shouldDisableSandbox()
   try {
-    return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(disableSandbox))
+    return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(disableSandbox, downloadsPath))
   }
   catch (error) {
     if (!disableSandbox && process.env.CAIRN_BROWSER_NO_SANDBOX !== '0' && isSandboxLaunchError(error)) {
       // Inside Cairn's microVM or native enclave isolation, hosts without SUID sandbox
       // or unprivileged userns (e.g. Ubuntu 24.04 AppArmor) require disabling Chromium's
       // inner sandbox.
-      return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(true))
+      return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(true, downloadsPath))
     }
 
     throw error
@@ -188,6 +208,255 @@ export class BrowserSession {
     this.attachedPages = new WeakSet()
     this.snapshotRefs = new Map()
     this.closing = null
+    this.downloadDir = options.downloadDir || resolveDownloadDirectory()
+    this.downloadStaging = null
+    this.downloads = []
+    this.downloadSeq = 0
+    this.downloadWaiters = new Set()
+    this.documentSeq = 0
+    this.lastDocuments = new WeakMap()
+  }
+
+  async prepareDownloadStaging() {
+    if (!this.downloadStaging)
+      this.downloadStaging = await createDownloadStaging(this.downloadDir)
+    return this.downloadStaging
+  }
+
+  async discardDownloadStaging() {
+    const staging = this.downloadStaging
+    this.downloadStaging = null
+    await removeDirectory(staging)
+  }
+
+  // Each Chromium download is saved to the agent-readable download directory under a
+  // sanitized, unique name. Records are reported by the action that started them
+  // and listed by browser_downloads.
+  handleDownload(download, page) {
+    const record = {
+      id: `dl${++this.downloadSeq}`,
+      state: 'in_progress',
+      source: 'download',
+      url: sanitizeUrl(download.url()),
+      suggestedFileName: sanitizeFileName(download.suggestedFilename()),
+      page,
+      startedAt: Date.now(),
+    }
+    record.done = this.finishDownload(record, download)
+    this.recordDownload(record)
+    return record
+  }
+
+  recordDownload(record) {
+    this.downloads.push(record)
+    if (this.downloads.length > MAX_DOWNLOAD_RECORDS) {
+      const index = this.downloads.findIndex(entry => entry.state !== 'in_progress')
+      this.downloads.splice(index >= 0 ? index : 0, 1)
+    }
+
+    for (const waiter of this.downloadWaiters)
+      waiter(record)
+  }
+
+  async finishDownload(record, download) {
+    let limitTimer
+    let sizeWatch
+    try {
+      limitTimer = setTimeout(() => {
+        record.limitError = `Download did not finish within ${MAX_DOWNLOAD_DURATION_MS / 60000} minutes.`
+        download.cancel?.().catch?.(() => {})
+      }, MAX_DOWNLOAD_DURATION_MS)
+      // Playwright names staged files by GUID, so an oversized staged file cancels
+      // every in-progress download rather than filling the disk.
+      sizeWatch = setInterval(() => this.enforceStagingLimit(record, download), 1000)
+      const failure = await download.failure()
+      if (failure)
+        throw new Error(record.limitError || failure)
+      const staged = await download.path()
+      const { size } = await stat(staged)
+      if (size > MAX_DOWNLOAD_BYTES)
+        throw new Error(`Download exceeds the ${MAX_DOWNLOAD_BYTES / 1024 / 1024} MiB limit.`)
+      const target = await reserveUniquePath(this.downloadDir, record.suggestedFileName)
+      await download.saveAs(target)
+      await chmod(target, 0o600).catch(() => {})
+      Object.assign(record, {
+        state: 'completed',
+        path: target,
+        fileName: path.basename(target),
+        sizeBytes: size,
+      })
+    }
+    catch (error) {
+      Object.assign(record, {
+        state: 'failed',
+        error: this.redactor.redactString(String(record.limitError || error?.message || error || 'Download failed')).split('\n')[0].slice(0, 500),
+      })
+    }
+    finally {
+      clearTimeout(limitTimer)
+      clearInterval(sizeWatch)
+      await download.delete?.().catch?.(() => {})
+      record.finishedAt = Date.now()
+    }
+  }
+
+  async enforceStagingLimit(record, download) {
+    if (record.state !== 'in_progress' || !this.downloadStaging)
+      return
+    try {
+      for (const entry of await readdir(this.downloadStaging)) {
+        const { size } = await stat(path.join(this.downloadStaging, entry))
+        if (size > MAX_DOWNLOAD_BYTES) {
+          record.limitError = `Download exceeds the ${MAX_DOWNLOAD_BYTES / 1024 / 1024} MiB limit.`
+          await download.cancel?.()
+          return
+        }
+      }
+    }
+    catch {}
+  }
+
+  // Saves a PDF that Chromium rendered in the tab instead of downloading it.
+  async captureInlinePdf(page, response) {
+    const record = {
+      id: `dl${++this.downloadSeq}`,
+      state: 'in_progress',
+      source: 'inline-pdf',
+      url: sanitizeUrl(response.url()),
+      page,
+      startedAt: Date.now(),
+    }
+    const disposition = String(response.headers()['content-disposition'] || '')
+    const named = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition)?.[1]
+    let fallback = 'document.pdf'
+    try {
+      fallback = decodeURIComponent(new URL(response.url()).pathname.split('/').pop() || '') || fallback
+    }
+    catch {}
+
+    let name = sanitizeFileName(named ? decodeURIComponent(named) : fallback, 'document.pdf')
+    if (!/\.pdf$/i.test(name))
+      name = `${name}.pdf`
+    record.suggestedFileName = name
+    record.done = (async () => {
+      try {
+        const body = await response.body()
+        if (body.length > MAX_DOWNLOAD_BYTES)
+          throw new Error(`Download exceeds the ${MAX_DOWNLOAD_BYTES / 1024 / 1024} MiB limit.`)
+        const target = await reserveUniquePath(this.downloadDir, name)
+        await writeFile(target, body, { mode: 0o600 })
+        Object.assign(record, {
+          state: 'completed',
+          path: target,
+          fileName: path.basename(target),
+          sizeBytes: body.length,
+        })
+      }
+      catch (error) {
+        Object.assign(record, { state: 'failed', error: this.redactor.redactString(String(error?.message || error)).split('\n')[0].slice(0, 500) })
+      }
+      finally {
+        record.finishedAt = Date.now()
+      }
+    })()
+    this.recordDownload(record)
+    return record
+  }
+
+  publicDownload(record) {
+    return this.redactor.redactValue({
+      id: record.id,
+      state: record.state,
+      source: record.source,
+      fileName: record.fileName || record.suggestedFileName,
+      ...(record.path ? { path: record.path, sizeBytes: record.sizeBytes } : {}),
+      url: record.url,
+      ...(record.error ? { error: record.error } : {}),
+    })
+  }
+
+  async waitForDownloads(records, waitMs) {
+    const pending = records.filter(record => record.state === 'in_progress')
+    if (pending.length === 0 || waitMs <= 0)
+      return
+    let timer
+    await Promise.race([
+      Promise.all(pending.map(record => record.done)),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, waitMs)
+      }),
+    ])
+    clearTimeout(timer)
+  }
+
+  async downloadsList({ waitMs = 0, clear = false } = {}) {
+    const budget = Math.max(0, Math.min(Number(waitMs) || 0, MAX_DOWNLOAD_WAIT_MS))
+    const deadline = Date.now() + budget
+    if (budget > 0 && !this.downloads.some(record => record.state === 'in_progress')) {
+      // Nothing in progress yet: wait for a slow server to start one.
+      await new Promise((resolve) => {
+        let timer = null
+        const finish = () => {
+          clearTimeout(timer)
+          this.downloadWaiters.delete(finish)
+          resolve()
+        }
+
+        timer = setTimeout(finish, budget)
+        this.downloadWaiters.add(finish)
+      })
+    }
+
+    await this.waitForDownloads(this.downloads, Math.max(0, deadline - Date.now()))
+    const items = this.downloads.map(record => this.publicDownload(record))
+    if (clear)
+      this.downloads = this.downloads.filter(record => record.state === 'in_progress')
+    return { directory: this.downloadDir, downloads: items }
+  }
+
+  async upload({
+    ref,
+    selector,
+    paths,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+  }) {
+    const page = await this.ensureOpen()
+    await this.requireNoCaptchaGate(page)
+    const files = await validateUploadPaths(paths, { forbiddenRoots: [this.tempBase, this.downloadStaging] })
+    const locator = this.resolveLocator(page, { ref, selector })
+    const targetInfo = await this.inspectTarget(locator, timeoutMs)
+    if (targetInfo.isCaptcha)
+      throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
+    this.dirty = true
+    const filePaths = files.map(file => file.path)
+    if (targetInfo.isFileInput) {
+      await locator.setInputFiles(filePaths, { timeout: timeoutMs })
+    }
+    else {
+      // A button or label that opens the native file chooser.
+      const chooserPromise = page.waitForEvent('filechooser', { timeout: timeoutMs })
+      chooserPromise.catch(() => {})
+      await locator.click({ timeout: timeoutMs })
+      let chooser
+      try {
+        chooser = await chooserPromise
+      }
+      catch {
+        throw new Error('The target is not a file input and clicking it did not open a file chooser.')
+      }
+
+      if (filePaths.length > 1 && typeof chooser.isMultiple === 'function' && !chooser.isMultiple())
+        throw new Error('This file chooser accepts a single file.')
+      await chooser.setFiles(filePaths, { timeout: timeoutMs })
+    }
+
+    const captcha = await inspectPageCaptcha(page)
+    return this.redactor.redactValue({
+      ok: true,
+      url: sanitizeUrl(page.url()),
+      files: files.map(file => ({ fileName: file.fileName, sizeBytes: file.sizeBytes })),
+      ...(captcha ? { humanVerification: captcha } : {}),
+    })
   }
 
   async terminateRevokedSession() {
@@ -208,6 +477,7 @@ export class BrowserSession {
     if (this.syncEnabled && leaseId && typeof this.profileOps.releaseProfileLease === 'function')
       await this.profileOps.releaseProfileLease({ leaseId }).catch(() => {})
     await wipeProfileDirectory(tempBase)
+    await this.discardDownloadStaging()
   }
 
   async checkAuthority() {
@@ -259,7 +529,7 @@ export class BrowserSession {
       await this.checkAuthority()
       try {
         const chromium = await this.loadChromium()
-        const context = await launchPersistentContextWithFallback(chromium, this.userDataDir)
+        const context = await launchPersistentContextWithFallback(chromium, this.userDataDir, await this.prepareDownloadStaging())
         context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
         await this.installPageErrorHook(context)
         this.context = context
@@ -297,7 +567,7 @@ export class BrowserSession {
       }
 
       const chromium = await this.loadChromium()
-      const context = await launchPersistentContextWithFallback(chromium, userDataDir)
+      const context = await launchPersistentContextWithFallback(chromium, userDataDir, await this.prepareDownloadStaging())
       context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
       await this.installPageErrorHook(context)
 
@@ -385,8 +655,16 @@ export class BrowserSession {
         this.pageErrors.splice(0, this.pageErrors.length - MAX_PAGE_ERRORS)
     })
 
+    page.on('download', download => this.handleDownload(download, page))
+
     page.on('response', (response) => {
       const request = response.request()
+      try {
+        if (request.isNavigationRequest?.() && response.frame?.() === page.mainFrame?.())
+          this.lastDocuments.set(page, { response, seq: ++this.documentSeq })
+      }
+      catch {}
+
       this.recordNetwork({
         timestamp: Date.now(),
         method: request.method(),
@@ -430,15 +708,21 @@ export class BrowserSession {
     return this.context.pages().filter(page => !page.isClosed())
   }
 
-  // Runs a page action and reports tabs it opened or closed. New tabs (popups,
-  // target="_blank", window.open) are reported as `newTabs` but never become the
-  // active tab automatically: the agent chooses with browser_tabs. When the active
-  // tab closes itself during the action (for example a sign-in popup that calls
-  // window.close()), control returns to its opener, or else to the last open tab.
-  async trackTabs(action, { settleMs = 0 } = {}) {
+  // Runs a page action and reports what it changed beyond its own page:
+  // - tabs it opened (popups, target="_blank", window.open) as `newTabs`, without
+  //   making them active: the agent chooses with browser_tabs;
+  // - the active tab closing itself (for example a sign-in popup calling
+  //   window.close()), in which case control returns to its opener, or else to
+  //   the last open tab;
+  // - files it downloaded, including from a new tab or a PDF rendered inline,
+  //   as `downloads` with their saved path, name and size.
+  async trackTabs(action, { settleMs = 0, downloadWaitMs = ACTION_DOWNLOAD_WAIT_MS } = {}) {
     const context = this.context
     const before = new Set(context ? this.openPages() : [])
     const activeBefore = this.activePage
+    const downloadsBefore = this.downloadSeq
+    const documentsBefore = this.documentSeq
+    const newDownloads = () => this.downloads.filter(record => Number(record.id.slice(2)) > downloadsBefore)
     let result
     let failure = null
     try {
@@ -448,29 +732,43 @@ export class BrowserSession {
       failure = error
     }
 
-    // Tracking needs a context that existed before the action (a fresh launch has no popups).
-    if (!context || this.context !== context) {
+    // A navigation that turned into a download rejects; wait for the download event.
+    const downloadNavigation = Boolean(failure && DOWNLOAD_ERROR_RE.test(String(failure?.message || '')))
+    const tracked = this.context
+    if (!tracked) {
       if (failure)
         throw failure
       return result
     }
 
-    if (settleMs > 0 && !this.openPages().some(page => !before.has(page))) {
-      await new Promise((resolve) => {
-        const timer = setTimeout(done, settleMs)
+    const waitForEvent = (ms, isDone) => this.waitForTabOrDownload(tracked, ms, isDone)
 
-        function done() {
-          clearTimeout(timer)
-          context.off?.('page', done)
-          resolve()
-        }
+    const settle = downloadNavigation ? Math.max(settleMs, 2000) : settleMs
+    const hasNewTab = () => this.openPages().some(page => !before.has(page))
+    await waitForEvent(settle, () => hasNewTab() || newDownloads().length > 0)
 
-        context.once('page', done)
-      })
+    let opened = this.openPages().filter(page => !before.has(page))
+    if (opened.length > 0) {
+      await Promise.all(opened.map(page => page.waitForLoadState?.('domcontentloaded', { timeout: 3000 })?.catch(() => {})))
+      // A tab opened for a download starts it after loading and may close itself.
+      if (newDownloads().length === 0)
+        await waitForEvent(Math.max(settleMs, 500), () => newDownloads().length > 0)
+      opened = this.openPages().filter(page => !before.has(page))
     }
 
-    const opened = this.openPages().filter(page => !before.has(page))
-    await Promise.all(opened.map(page => page.waitForLoadState?.('domcontentloaded', { timeout: 3000 })?.catch(() => {})))
+    // PDFs that Chromium displayed instead of downloading are saved as downloads too.
+    for (const page of new Set([this.activePage, ...opened].filter(Boolean))) {
+      const latest = this.lastDocuments.get(page)
+      if (!latest || latest.seq <= documentsBefore || page.isClosed())
+        continue
+      const contentType = String(latest.response.headers?.()['content-type'] || '').toLowerCase()
+      if (contentType.includes('application/pdf') && !newDownloads().some(record => record.page === page))
+        await this.captureInlinePdf(page, latest.response)
+    }
+
+    const downloads = newDownloads()
+    if (failure && downloadNavigation && downloads.length > 0)
+      failure = null
 
     const activeClosed = Boolean(activeBefore && activeBefore.isClosed())
     if (activeClosed) {
@@ -496,6 +794,11 @@ export class BrowserSession {
       })))
     }
 
+    if (downloads.length > 0) {
+      await this.waitForDownloads(downloads, downloadWaitMs)
+      extra.downloads = downloads.map(record => this.publicDownload(record))
+    }
+
     if (activeClosed) {
       extra.activeTabClosed = true
       if (this.activePage) {
@@ -507,13 +810,21 @@ export class BrowserSession {
       }
     }
 
-    if (Object.keys(extra).length === 0)
+    if (Object.keys(extra).length === 0 && !failure)
       return result
     const base = result && typeof result === 'object' ? { ...result } : {}
-    if (failure)
+    if (failure || result === undefined || result === null) {
+      // The action's own error came from its page closing or turning into a download.
       base.ok = true
+      if (this.activePage && !this.activePage.isClosed()) {
+        base.url = sanitizeUrl(this.activePage.url())
+        base.title = await this.activePage.title().catch(() => '')
+      }
+    }
+
     if (extra.activeTab) {
       // The action's own page is gone: describe the page that now has control.
+      base.ok = true
       base.url = extra.activeTab.url
       base.title = extra.activeTab.title
       delete base.humanVerification
@@ -523,6 +834,24 @@ export class BrowserSession {
     }
 
     return this.redactor.redactValue({ ...base, ...extra })
+  }
+
+  waitForTabOrDownload(context, ms, isDone) {
+    if (ms <= 0 || isDone())
+      return Promise.resolve()
+    return new Promise((resolve) => {
+      let timer = null
+      const finish = () => {
+        clearTimeout(timer)
+        context.off?.('page', finish)
+        this.downloadWaiters.delete(finish)
+        resolve()
+      }
+
+      timer = setTimeout(finish, ms)
+      context.on('page', finish)
+      this.downloadWaiters.add(finish)
+    })
   }
 
   ensureActivePage() {
@@ -808,7 +1137,12 @@ export class BrowserSession {
         }
       }
 
-      return { isPassword: type === 'password', isSensitive, isCaptcha }
+      return {
+        isPassword: type === 'password',
+        isSensitive,
+        isCaptcha,
+        isFileInput: tag === 'input' && type === 'file',
+      }
     }, undefined, { timeout: timeoutMs })
   }
 
@@ -1424,6 +1758,8 @@ export class BrowserSession {
     if (!this.context || !this.userDataDir)
       return { ok: true, saved: false, reason: 'No active browser session.' }
     await this.checkAuthority()
+    // Let in-progress downloads finish (bounded): closing Chromium cancels them.
+    await this.waitForDownloads(this.downloads, CLOSE_DOWNLOAD_WAIT_MS)
     // Remember every HTTP(S) tab in order and which one is active, so the relaunch
     // restores the same tabs. Unsaved page state (form input, sessionStorage,
     // scroll position, per-tab history) is not preserved.
@@ -1485,7 +1821,7 @@ export class BrowserSession {
 
     try {
       const chromium = await this.loadChromium()
-      this.context = await launchPersistentContextWithFallback(chromium, this.userDataDir)
+      this.context = await launchPersistentContextWithFallback(chromium, this.userDataDir, await this.prepareDownloadStaging())
       this.context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
       await this.installPageErrorHook(this.context)
       this.context.on('page', page => this.attachPage(page))
@@ -1532,6 +1868,7 @@ export class BrowserSession {
     if (this.closing)
       return this.closing
     this.closing = (async () => {
+      await this.waitForDownloads(this.downloads, CLOSE_DOWNLOAD_WAIT_MS)
       const context = this.context
       const userDataDir = this.userDataDir
       const tempBase = this.tempBase
@@ -1584,6 +1921,8 @@ export class BrowserSession {
       }
       finally {
         await wipeProfileDirectory(tempBase)
+        await this.discardDownloadStaging()
+        this.downloads = []
         this.closing = null
       }
 
