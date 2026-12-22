@@ -27,6 +27,10 @@ const SENSITIVE_QUERY_KEYS = new Set([
   'totp',
 ])
 
+// Session identifiers and anti-forgery tokens under their common names
+// (PHPSESSID, JSESSIONID, ASPSESSIONID..., sessid, csrf_token, _xsrf...).
+const SENSITIVE_KEY_RE = /token|secret|password|sess|csrf|xsrf|^cf(?:id|token)$/
+
 // Forms in which a remembered secret can reappear in page data, URLs and errors.
 function secretVariants(value) {
   const variants = new Set([value])
@@ -115,9 +119,14 @@ export function sanitizeUrl(raw) {
     for (const key of [...parsed.searchParams.keys()]) {
       const lower = key.toLowerCase()
       const value = parsed.searchParams.get(key) || ''
-      if (SENSITIVE_QUERY_KEYS.has(lower) || lower.includes('token') || lower.includes('secret') || lower.includes('password') || value.length >= 48)
+      if (SENSITIVE_QUERY_KEYS.has(lower) || SENSITIVE_KEY_RE.test(lower) || value.length >= 48)
         parsed.searchParams.set(key, '[REDACTED]')
     }
+
+    // Path parameters carry session identifiers too (Java URL rewriting:
+    // /portal;jsessionid=...): mask every ;key=value value.
+    if (parsed.pathname.includes(';'))
+      parsed.pathname = parsed.pathname.replace(/;([^/;=]*)=[^/;]*/g, ';$1=[REDACTED]')
 
     parsed.hash = ''
     return parsed.toString()

@@ -222,7 +222,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_save_session',
-    description: 'Flush and persist the encrypted browser profile to Cairn private storage immediately. This closes and relaunches Chromium, then reopens every HTTP(S) tab in the same order with the same active tab. Unsaved page state is lost: form input in progress, sessionStorage, scroll position, per-tab back/forward history, and non-HTTP(S) tabs. Save after signing in, not in the middle of filling a form.',
+    description: 'Flush and persist the encrypted browser profile to Cairn private storage immediately. This closes and relaunches Chromium, then reopens every HTTP(S) tab in the same order with the same active tab. Unsaved page state is lost: form input in progress, sessionStorage, scroll position, per-tab back/forward history, and non-HTTP(S) tabs. Save after signing in, not in the middle of filling a form. While a download is still in progress (after waiting up to 30 s) the save is refused and nothing is closed: wait with browser_downloads, then retry.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

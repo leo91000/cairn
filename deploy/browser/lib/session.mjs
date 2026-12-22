@@ -69,6 +69,7 @@ const MAX_DOWNLOAD_WAIT_MS = 300000
 const MAX_DOWNLOAD_RECORDS = 100
 const CLOSE_DOWNLOAD_WAIT_MS = 30000
 const DOWNLOAD_ERROR_RE = /Download is starting|net::ERR_ABORTED/i
+const PAGE_CLOSED_ERROR_RE = /Target (?:page, context or browser )?(?:has been )?closed|has been closed|Execution context was destroyed|frame was detached|Navigation failed because page was closed/i
 
 function sanitizeHref(rawHref, baseUrl) {
   if (typeof rawHref !== 'string' || !rawHref)
@@ -78,7 +79,7 @@ function sanitizeHref(rawHref, baseUrl) {
     return sanitizeUrl(resolved.toString())
   }
   catch {
-    return rawHref.split(/[?#]/)[0]
+    return rawHref.split(/[?#;]/)[0]
   }
 }
 
@@ -256,6 +257,7 @@ export class BrowserSession {
     this.snapshotRefs = new Map()
     this.closing = null
     this.downloadDir = options.downloadDir || resolveDownloadDirectory()
+    this.closeDownloadWaitMs = options.closeDownloadWaitMs ?? CLOSE_DOWNLOAD_WAIT_MS
     this.downloadStaging = null
     this.downloads = []
     this.downloadSeq = 0
@@ -942,6 +944,12 @@ export class BrowserSession {
         this.activePage = this.openPages().at(-1) || null
       this.snapshotRefs.clear()
       await this.activePage?.bringToFront?.().catch(() => {})
+      // Only the action's own page closing under it (a self-closing popup) counts as
+      // done; a refusal or validation error is still reported as an error.
+      if (failure && !PAGE_CLOSED_ERROR_RE.test(String(failure?.message || ''))) {
+        const index = this.openPages().indexOf(this.activePage)
+        throw new Error(`${failure.message} The active tab closed; control returned to tab ${index}.`)
+      }
     }
     else if (failure) {
       throw failure
@@ -1134,7 +1142,8 @@ export class BrowserSession {
             return true
           if (tag !== 'input' && tag !== 'textarea')
             return false
-          if (type === 'password')
+          // Hidden inputs commonly carry session identifiers and anti-forgery tokens.
+          if (type === 'password' || type === 'hidden')
             return true
           const ac = (el.getAttribute('autocomplete') || '').toLowerCase()
           if (
@@ -1146,7 +1155,7 @@ export class BrowserSession {
             return true
           }
 
-          const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
+          const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token|sid|sessid|session(?:id)?|phpsessid|jsessionid|csrf|xsrf)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
           if (sensitiveRe.test(signature))
             return true
           const maxLenAttr = el.getAttribute('maxlength')
@@ -1485,10 +1494,17 @@ export class BrowserSession {
     }
 
     if (action === 'close') {
-      await pages[index].close()
+      const closing = pages[index]
+      const wasActive = closing === this.activePage
+      await closing.close()
       const remaining = this.context ? this.context.pages().filter(candidate => !candidate.isClosed()) : []
-      this.activePage = remaining[remaining.length - 1] || null
-      return { ok: true, remainingTabs: remaining.length }
+      // Closing another tab keeps the active one. When the active tab closes, its
+      // close listener already handed control to the opener; otherwise use the last tab.
+      if (!this.activePage || this.activePage.isClosed())
+        this.activePage = remaining[remaining.length - 1] || null
+      if (wasActive)
+        this.snapshotRefs.clear()
+      return { ok: true, remainingTabs: remaining.length, activeTabIndex: remaining.indexOf(this.activePage) }
     }
 
     throw new Error(`Unknown tabs action: ${action}`)
@@ -1594,7 +1610,7 @@ export class BrowserSession {
         const count = await target.evaluate((knownSecrets) => {
           const restored = []
           const splitWords = input => String(input || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_.]+/g, ' ')
-          const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
+          const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token|sid|sessid|session(?:id)?|phpsessid|jsessionid|csrf|xsrf)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
           for (const el of document.querySelectorAll('input, textarea, [data-cairn-secret="1"]')) {
             const type = String(el.type || el.getAttribute('type') || '').toLowerCase()
             const ac = String(el.getAttribute('autocomplete') || '').toLowerCase()
@@ -1877,8 +1893,14 @@ export class BrowserSession {
     if (!this.context || !this.userDataDir)
       return { ok: true, saved: false, reason: 'No active browser session.' }
     await this.checkAuthority()
-    // Let in-progress downloads finish (bounded): closing Chromium cancels them.
-    await this.waitForDownloads(this.downloads, CLOSE_DOWNLOAD_WAIT_MS)
+    // Let in-progress downloads finish (bounded). Saving relaunches Chromium, which
+    // would cancel them: refuse instead and keep the browser open.
+    await this.waitForDownloads(this.downloads, this.closeDownloadWaitMs)
+    const downloading = this.downloads.filter(record => record.state === 'in_progress')
+    if (downloading.length > 0) {
+      throw new Error(`browser_save_session was not run: ${downloading.length} download(s) still in progress (${downloading.map(record => record.suggestedFileName || record.id).join(', ')}). Nothing was closed. Wait with browser_downloads (waitMs), then retry.`)
+    }
+
     // Remember every HTTP(S) tab in order and which one is active, so the relaunch
     // restores the same tabs. Unsaved page state (form input, sessionStorage,
     // scroll position, per-tab history) is not preserved.
@@ -1989,7 +2011,7 @@ export class BrowserSession {
     if (this.closing)
       return this.closing
     this.closing = (async () => {
-      await this.waitForDownloads(this.downloads, CLOSE_DOWNLOAD_WAIT_MS)
+      await this.waitForDownloads(this.downloads, this.closeDownloadWaitMs)
       const context = this.context
       const userDataDir = this.userDataDir
       const tempBase = this.tempBase

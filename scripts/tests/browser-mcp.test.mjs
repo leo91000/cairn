@@ -2004,4 +2004,81 @@ describe('patchright browser MCP helpers', () => {
       await rm(downloadDir, { recursive: true, force: true })
     }
   })
+
+  it('masks session identifiers in URLs, keeps the active tab when closing another, refuses saving mid-download and reports a skipped secret fill', async () => {
+    for (const [raw, leaked] of [
+      ['https://portal.test/app;jsessionid=JSESS-1234/home', 'JSESS-1234'],
+      ['https://portal.test/app?PHPSESSID=php-5678&page=2', 'php-5678'],
+      ['https://portal.test/app?csrf_token=csrf-90&_xsrf=xsrf-91', 'csrf-90'],
+    ]) {
+      expect(sanitizeUrl(raw)).not.toContain(leaked)
+      expect(sanitizeUrlsInText(`failed: ${raw}`)).not.toContain(leaked)
+    }
+
+    expect(sanitizeUrl('https://portal.test/app?PHPSESSID=php-5678&page=2')).toContain('page=2')
+
+    const page = new FakePage()
+    const context = new FakeContext(page)
+    const session = new BrowserSession({
+      syncEnabled: true,
+      closeDownloadWaitMs: 50,
+      loadChromium: async () => ({ launchPersistentContext: async () => context }),
+      profileOps: {
+        pullProfile: async () => ({ leaseId: 'lease-1', revision: null, archive: null }),
+        pushProfile: vi.fn(async () => ({ revision: 'rev-1' })),
+        releaseProfileLease: async () => {},
+      },
+      readSecret: async () => 'Popup-Secret-55',
+    })
+    const handler = createHandler(session)
+    const call = async (name, args) => (await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    })).result
+    try {
+      await call('browser_navigate', { url: 'https://portal.test/one' })
+      await call('browser_tabs', { action: 'new' })
+      await call('browser_tabs', { action: 'new' })
+      await call('browser_tabs', { action: 'select', index: 0 })
+      const closed = await call('browser_tabs', { action: 'close', index: 1 })
+      expect(closed.structuredContent.activeTabIndex).toBe(0)
+      expect(session.activePage).toBe(page)
+
+      // A download still running after the wait: the save is refused and Chromium stays open.
+      session.downloads.push({
+        id: 'dl99',
+        state: 'in_progress',
+        suggestedFileName: 'export.csv',
+        done: new Promise(() => {}),
+      })
+      const refused = await call('browser_save_session', {})
+      expect(refused.isError).toBe(true)
+      expect(refused.content[0].text).toContain('download(s) still in progress')
+      expect(session.context).toBe(context)
+      expect(context.closed).toBe(false)
+      expect(session.profileOps.pushProfile).not.toHaveBeenCalled()
+      session.downloads = []
+
+      // A popup that closes while the secret is read: nothing typed, and an error, not ok.
+      const popup = await context.newPage()
+      await call('browser_tabs', { action: 'select', index: session.openPages().indexOf(popup) })
+      expect(session.activePage).toBe(popup)
+      await popup.goto('https://idp.test/login')
+      session.readSecret = async () => {
+        await popup.close()
+        return 'Popup-Secret-55'
+      }
+
+      const skipped = await call('browser_fill', { selector: '#password', secret: { reference: 'op://v/i/password' } })
+      expect(skipped.isError, JSON.stringify(skipped)).toBe(true)
+      expect(skipped.content[0].text).toContain('nothing was typed')
+      expect(popup.filledValues).toEqual([])
+      expect(JSON.stringify(skipped)).not.toContain('Popup-Secret-55')
+    }
+    finally {
+      await session.close()
+    }
+  })
 })

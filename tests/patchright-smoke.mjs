@@ -239,7 +239,7 @@ async function main() {
         'content-security-policy': 'default-src \'self\'; script-src \'none\'; style-src \'unsafe-inline\'',
         'set-cookie': ['cairn_smoke_session=authenticated-ok; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax', 'cairn_smoke_tab=session-only; Path=/; HttpOnly; SameSite=Lax'],
       })
-      res.end('<!doctype html><title>Cairn Patchright Smoke</title><h1>Portal Ready</h1><script>window.__INIT__={sessionToken:"inline-script-secret-xyz"}</script><div style="display:none">hidden-dom-secret-xyz</div><div hidden>hidden-attr-secret-xyz</div><a id="next-link" href="/whoami?token=link-query-secret-xyz">Continue</a><input id="pw" type="password" value="never-leak"><div class="otp-group"><input id="otp1" maxlength="1" inputmode="numeric" value="4"><input id="otp2" maxlength="1" inputmode="numeric" value="2"></div>')
+      res.end('<!doctype html><title>Cairn Patchright Smoke</title><h1>Portal Ready</h1><script>window.__INIT__={sessionToken:"inline-script-secret-xyz"}</script><div style="display:none">hidden-dom-secret-xyz</div><div hidden>hidden-attr-secret-xyz</div><a id="next-link" href="/whoami?token=link-query-secret-xyz">Continue</a><a id="portal-link" href="/portal;jsessionid=jsess-secret-xyz?PHPSESSID=php-secret-xyz">Portal</a><form><input type="hidden" name="sid" value="hidden-sid-secret-xyz"><input type="hidden" name="csrf_token" value="csrf-secret-xyz"></form><input id="pw" type="password" value="never-leak"><div class="otp-group"><input id="otp1" maxlength="1" inputmode="numeric" value="4"><input id="otp2" maxlength="1" inputmode="numeric" value="2"></div>')
       return
     }
 
@@ -382,6 +382,13 @@ async function main() {
       assert.ok(!snapJson.includes('hidden-dom-secret-xyz'), 'snapshot must not expose hidden DOM content')
       assert.ok(!snapJson.includes('hidden-attr-secret-xyz'), 'snapshot must not expose [hidden] DOM content')
       assert.ok(!snapJson.includes('link-query-secret-xyz'), 'snapshot must sanitize href query parameters')
+      for (const leaked of ['jsess-secret-xyz', 'php-secret-xyz', 'hidden-sid-secret-xyz', 'csrf-secret-xyz'])
+        assert.ok(!snapJson.includes(leaked), `snapshot must mask session identifiers (${leaked})`)
+      const hiddenSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: { includeHidden: true } })
+      const hiddenJson = JSON.stringify(hiddenSnap.result?.structuredContent)
+      assert.ok(hiddenJson.includes('"name":"sid"'), `includeHidden lists hidden inputs: ${hiddenJson.slice(0, 300)}`)
+      for (const leaked of ['hidden-sid-secret-xyz', 'csrf-secret-xyz', 'jsess-secret-xyz'])
+        assert.ok(!hiddenJson.includes(leaked), `includeHidden snapshot must mask session identifiers (${leaked})`)
 
       const elements = snap.result?.structuredContent?.elements ?? []
       const pw = elements.find(el => el.type === 'password')
@@ -399,7 +406,7 @@ async function main() {
       assert.equal(evalExpr.result?.isError, undefined, `browser_evaluate expression succeeded under strict CSP: ${JSON.stringify(evalExpr)}`)
       assert.equal(evalExpr.result?.structuredContent?.result, 'Portal Ready')
       const evalAsync = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'async () => { await new Promise(r => setTimeout(r, 10)); return { links: [...document.links].length, title: document.title } }' } })
-      assert.deepEqual(evalAsync.result?.structuredContent?.result, { links: 1, title: 'Cairn Patchright Smoke' }, `async browser_evaluate under strict CSP: ${JSON.stringify(evalAsync)}`)
+      assert.deepEqual(evalAsync.result?.structuredContent?.result, { links: 2, title: 'Cairn Patchright Smoke' }, `async browser_evaluate under strict CSP: ${JSON.stringify(evalAsync)}`)
       const evalMain = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '() => document.title', world: 'main' } })
       assert.equal(evalMain.result?.structuredContent?.result, 'Cairn Patchright Smoke', `main-world browser_evaluate under script-src 'none': ${JSON.stringify(evalMain)}`)
       const evalTimeout = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '() => new Promise(() => {})', timeoutMs: 200 } })

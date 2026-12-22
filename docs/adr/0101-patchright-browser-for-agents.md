@@ -142,6 +142,10 @@ porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
     `browser_upload` sont vérifiés par chemin (fichier régulier, taille, hors du profil),
     sans parcours par descripteurs ni copie intermédiaire contre un remplacement
     concurrent : l’agent a déjà accès à ces fichiers.
+    Enfin, un code à usage unique saisi par `secret` dans un champ masqué peut rester
+    lisible quand le site l’affiche aussi chiffre par chiffre dans des éléments séparés
+    (texte du snapshot, capture) : ce masquage des affichages annexes est un suivi, pas
+    un défaut bloquant.
 - **CAPTCHA et vérification humaine** : `cairn_browser` détecte les défis connus
   (Cloudflare Turnstile, reCAPTCHA, hCaptcha, DataDome, Arkose/FunCaptcha, Altcha, AWS
   WAF, pages de vérification humaine), refuse d’interagir avec leurs cadres ou widgets et
