@@ -429,15 +429,22 @@ export class BrowserSession {
     })
   }
 
+  async inspectTarget(locator, timeoutMs = DEFAULT_TIMEOUT_MS) {
+    return locator.evaluate((el) => {
+      const type = String(el.type || el.getAttribute?.('type') || '').toLowerCase()
+      const classAttr = el.getAttribute?.('class') || ''
+      const check = `${el.id || ''} ${classAttr} ${el.getAttribute?.('name') || ''} ${el.getAttribute?.('aria-label') || ''}`.toLowerCase()
+      const isCaptcha = ['captcha', 'turnstile', 'recaptcha', 'hcaptcha', 'altcha', 'arkose'].some(word => check.includes(word))
+        || Boolean(el.closest?.('.cf-turnstile, .g-recaptcha, .h-captcha, altcha-widget, #challenge-running, #challenge-stage, [data-captcha], [data-sitekey]'))
+      return { isPassword: type === 'password', isCaptcha }
+    }, undefined, { timeout: timeoutMs })
+  }
+
   async click({ ref, selector, timeoutMs = DEFAULT_TIMEOUT_MS }) {
     const page = await this.ensureOpen()
     const locator = this.resolveLocator(page, { ref, selector })
-    const isCaptchaTarget = await locator.evaluate((el) => {
-      const check = `${el.id || ''} ${el.className || ''} ${el.getAttribute('name') || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase()
-      return ['captcha', 'turnstile', 'recaptcha', 'hcaptcha', 'altcha', 'arkose'].some(word => check.includes(word))
-        || Boolean(el.closest('.cf-turnstile, .g-recaptcha, .h-captcha, altcha-widget, #challenge-running'))
-    }).catch(() => false)
-    if (isCaptchaTarget)
+    const targetInfo = await this.inspectTarget(locator, timeoutMs)
+    if (targetInfo.isCaptcha)
       throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
 
     this.dirty = true
@@ -461,13 +468,7 @@ export class BrowserSession {
   }) {
     const page = await this.ensureOpen()
     const locator = this.resolveLocator(page, { ref, selector })
-    const targetInfo = await locator.evaluate((el) => {
-      const type = String(el.type || el.getAttribute('type') || '').toLowerCase()
-      const check = `${el.id || ''} ${el.className || ''} ${el.getAttribute('name') || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase()
-      const isCaptcha = ['captcha', 'turnstile', 'recaptcha', 'hcaptcha', 'altcha', 'arkose'].some(word => check.includes(word))
-        || Boolean(el.closest('.cf-turnstile, .g-recaptcha, .h-captcha, altcha-widget, #challenge-running, [data-captcha], [data-sitekey]'))
-      return { isPassword: type === 'password', isCaptcha }
-    }).catch(() => ({ isPassword: false, isCaptcha: false }))
+    const targetInfo = await this.inspectTarget(locator, timeoutMs)
     if (targetInfo.isCaptcha)
       throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
     if (targetInfo.isPassword)
@@ -496,6 +497,10 @@ export class BrowserSession {
   }) {
     const page = await this.ensureOpen()
     const locator = this.resolveLocator(page, { ref, selector })
+    // Verify target existence and reject CAPTCHA elements BEFORE consuming secret quota.
+    const targetInfo = await this.inspectTarget(locator, timeoutMs)
+    if (targetInfo.isCaptcha)
+      throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
 
     const secretValue = await this.readSecret({ plugin, accountId, reference })
     this.redactor.remember(secretValue)
@@ -554,6 +559,7 @@ export class BrowserSession {
     timeoutMs = 10000,
   } = {}) {
     const page = await this.ensureOpen()
+    this.dirty = true
     if (selector) {
       await page.locator(selector).first().waitFor({ state: 'visible', timeout: timeoutMs })
     }
@@ -602,9 +608,9 @@ export class BrowserSession {
         index: idx,
         active: page === this.activePage,
         url: sanitizeUrl(page.url()),
-        title: this.redactor.redactString(await page.title().catch(() => '')),
+        title: await page.title().catch(() => ''),
       })))
-      return { tabs: items }
+      return this.redactor.redactValue({ tabs: items })
     }
 
     if (action === 'new') {
@@ -619,7 +625,7 @@ export class BrowserSession {
     if (action === 'select') {
       this.activePage = pages[index]
       await this.activePage.bringToFront().catch(() => {})
-      return { ok: true, index, url: sanitizeUrl(this.activePage.url()) }
+      return this.redactor.redactValue({ ok: true, index, url: sanitizeUrl(this.activePage.url()) })
     }
 
     if (action === 'close') {
@@ -638,10 +644,10 @@ export class BrowserSession {
       entries = entries.filter(entry => entry.failed)
     if (typeof statusMin === 'number')
       entries = entries.filter(entry => typeof entry.status === 'number' && entry.status >= statusMin)
-    return {
+    return this.redactor.redactValue({
       entries: entries.slice(-Math.min(limit, MAX_NETWORK_ENTRIES)),
       totalCaptured: this.network.length,
-    }
+    })
   }
 
   async getPageErrors({ limit = 50, clear = false } = {}) {
@@ -704,11 +710,11 @@ export class BrowserSession {
     await mkdir(path.dirname(destination), { recursive: true })
     await page.screenshot({ path: destination, fullPage, type: 'png' })
     await chmod(destination, 0o600).catch(() => {})
-    return {
+    return this.redactor.redactValue({
       ok: true,
       path: destination,
       url: sanitizeUrl(page.url()),
-    }
+    })
   }
 
   async query({
@@ -779,7 +785,7 @@ export class BrowserSession {
         if (withHtml) {
           const clone = el.cloneNode(true)
           if (clone instanceof Element) {
-            for (const pwd of [clone, ...clone.querySelectorAll('input[type="password"]')]) {
+            for (const pwd of [clone, ...clone.querySelectorAll('input[type="password" i]')]) {
               if (String(pwd.getAttribute?.('type') || '').toLowerCase() === 'password') {
                 pwd.removeAttribute('value')
                 if ('value' in pwd)
@@ -821,7 +827,7 @@ export class BrowserSession {
     const currentUrl = this.activePage && !this.activePage.isClosed() ? this.activePage.url() : null
     // Flush Chromium SQLite cookie/storage WAL cleanly by closing the context,
     // packing and uploading, then reopening on the same page.
-    await this.context.close()
+    await this.context.close().catch(() => {})
     this.context = null
     this.activePage = null
 

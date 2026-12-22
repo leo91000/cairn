@@ -229,43 +229,58 @@ export async function pullProfile({
     return { leaseId, revision, archive: null }
   }
 
-  let archive
-  if (typeof start?.data === 'string' && start.data.length > 0 && start.nextOffset == null) {
-    archive = Buffer.from(start.data, 'base64')
-  }
-  else {
-    const chunks = []
-    let offset = 0
-    if (typeof start?.data === 'string' && start.data.length > 0) {
-      const first = Buffer.from(start.data, 'base64')
-      chunks.push(first)
-      offset = first.length
+  try {
+    let archive
+    if (typeof start?.data === 'string' && start.data.length > 0 && start.nextOffset == null) {
+      archive = Buffer.from(start.data, 'base64')
+    }
+    else {
+      const chunks = []
+      let offset = 0
+      if (typeof start?.data === 'string' && start.data.length > 0) {
+        const first = Buffer.from(start.data, 'base64')
+        chunks.push(first)
+        offset = first.length
+      }
+
+      while (offset < totalBytes) {
+        const part = await channelRequest({
+          body: { action: 'pull_chunk', leaseId, offset },
+          origin,
+          token,
+          fetchImpl,
+        })
+        const bytes = Buffer.from(part?.data || '', 'base64')
+        if (bytes.length === 0)
+          throw new Error('Truncated browser profile download.')
+        chunks.push(bytes)
+        offset += bytes.length
+        if (part?.nextOffset == null)
+          break
+      }
+
+      archive = Buffer.concat(chunks)
     }
 
-    while (offset < totalBytes) {
-      const part = await channelRequest({
-        body: { action: 'pull_chunk', leaseId, offset },
+    if (archive.length !== totalBytes)
+      throw new Error('Browser profile download size mismatch.')
+    if (start?.sha256 && createHash('sha256').update(archive).digest('hex') !== start.sha256)
+      throw new Error('Browser profile download checksum mismatch.')
+    return { leaseId, revision, archive }
+  }
+  catch (error) {
+    // Release the exclusive lease if chunked download or digest verification fails.
+    if (leaseId) {
+      await releaseProfileLease({
+        leaseId,
         origin,
         token,
         fetchImpl,
-      })
-      const bytes = Buffer.from(part?.data || '', 'base64')
-      if (bytes.length === 0)
-        throw new Error('Truncated browser profile download.')
-      chunks.push(bytes)
-      offset += bytes.length
-      if (part?.nextOffset == null)
-        break
+      }).catch(() => {})
     }
 
-    archive = Buffer.concat(chunks)
+    throw error
   }
-
-  if (archive.length !== totalBytes)
-    throw new Error('Browser profile download size mismatch.')
-  if (start?.sha256 && createHash('sha256').update(archive).digest('hex') !== start.sha256)
-    throw new Error('Browser profile download checksum mismatch.')
-  return { leaseId, revision, archive }
 }
 
 export async function pushProfile({

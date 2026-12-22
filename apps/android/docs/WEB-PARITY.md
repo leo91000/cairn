@@ -13,7 +13,7 @@ le seul booléen `had_profile`, sans identifiant ni donnée de navigation.
 
 Le MCP public et `cairn_installation` exposent les mêmes opérations
 (`get_agent_browser_profile`, `delete_agent_browser_profile`, et le champ
-`access.browser` sur `get_agent` / `replace_agent` / `create_agent`) avec les
+`access.browser` sur `get_agent` / `replace_agent` / `save_agent`) avec les
 mêmes contrôles d’accès : un agent disposant de `cairn_installation` peut lire
 et retirer `access.browser` ou supprimer un profil inactif, mais ne peut jamais
 accorder `access.browser` ni élargir des droits.

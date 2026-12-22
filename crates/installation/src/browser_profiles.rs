@@ -267,20 +267,24 @@ impl BrowserProfiles {
             }
         };
 
-        // Remove the ciphertext file before dropping SQLite metadata while holding DeleteGuard,
-        // so a transient filesystem error leaves metadata intact for retry.
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        // Stage-rename the ciphertext file under DeleteGuard before the write transaction
+        // so an authorization or database failure restores the live file untouched, while
+        // filesystem writability is still verified before dropping metadata.
+        let staged_path =
+            profile_directory(&s.config.data_dir).join(format!(".{id_str}.{}.deleting", id()));
+        let staged = match tokio::fs::rename(&path, &staged_path).await {
+            Ok(()) => Some(staged_path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
-                return Err(Error::io_at("remove encrypted browser profile", &path)(
-                    error,
-                ));
+                return Err(Error::io_at(
+                    "stage encrypted browser profile for deletion",
+                    &path,
+                )(error));
             }
-        }
+        };
 
         let id_for_tx = id_str.clone();
-        let deleted = s
+        let tx_result = s
             .store
             .transaction(move |db| {
                 authorize.authorize(db)?;
@@ -292,7 +296,22 @@ impl BrowserProfiles {
                 )?;
                 Ok(removed)
             })
-            .await?;
+            .await;
+
+        let deleted = match tx_result {
+            Ok(removed) => {
+                if let Some(staged) = staged {
+                    let _ = tokio::fs::remove_file(&staged).await;
+                }
+                removed
+            }
+            Err(error) => {
+                if let Some(staged) = staged {
+                    let _ = tokio::fs::rename(&staged, &path).await;
+                }
+                return Err(error);
+            }
+        };
         Ok(DeleteAgentBrowserProfileOutput { agent_id, deleted })
     }
 
@@ -477,10 +496,13 @@ impl BrowserProfiles {
         let total_bytes = body["totalBytes"]
             .as_u64()
             .and_then(|v| usize::try_from(v).ok())
-            .filter(|&size| size > 0 && size <= MAX_PROFILE_BYTES)
-            .ok_or_else(|| {
-                Error::too_large("Browser profile exceeds the 64 MiB compressed size limit.")
-            })?;
+            .filter(|&size| size > 0)
+            .ok_or_else(|| Error::bad("Invalid browser profile upload size."))?;
+        if total_bytes > MAX_PROFILE_BYTES {
+            return Err(Error::too_large(
+                "Browser profile exceeds the 64 MiB compressed size limit.",
+            ));
+        }
         let sha256 = text(body, "sha256");
         if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::bad("Invalid browser profile SHA-256 checksum."));
@@ -858,13 +880,27 @@ pub fn run_mcp_command() -> Result<i32> {
         };
         command.env("NODE_PATH", combined);
     }
-    let status = command
+    command
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .status()
-        .map_err(|error| Error::unavailable(format!("Failed to start cairn_browser: {error}")))?;
-    Ok(status.code().unwrap_or(1))
+        .stderr(std::process::Stdio::inherit());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Replace the wrapper process so SIGTERM/SIGINT reach mcp-server.mjs directly
+        // and MCP clients wait for graceful encrypted profile persistence on shutdown.
+        let error = command.exec();
+        Err(Error::unavailable(format!(
+            "Failed to start cairn_browser: {error}"
+        )))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = command.status().map_err(|error| {
+            Error::unavailable(format!("Failed to start cairn_browser: {error}"))
+        })?;
+        Ok(status.code().unwrap_or(1))
+    }
 }
 
 #[cfg(test)]

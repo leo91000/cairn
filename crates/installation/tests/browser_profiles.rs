@@ -1038,7 +1038,7 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
         "Firecracker VM MCP config must pass CAIRN_BROWSER_NO_SANDBOX=1: {vm_cfg}"
     );
 
-    // 2. Bogus bearer is rejected on /browser-profile.
+    // 2. Bogus bearer is rejected on /browser-profile, and push_start distinguishes 400 vs 413.
     let (bad_status, _) = profile_channel(
         &app,
         "not-a-valid-run-token",
@@ -1046,6 +1046,25 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
     )
     .await;
     assert_eq!(bad_status, StatusCode::UNAUTHORIZED);
+    let (zero_status, _) = profile_channel(
+        &app,
+        &parent_token,
+        json!({ "action": "push_start", "leaseId": "x", "totalBytes": 0, "sha256": "0".repeat(64) }),
+    )
+    .await;
+    assert_eq!(zero_status, StatusCode::BAD_REQUEST);
+    let (huge_status, _) = profile_channel(
+        &app,
+        &parent_token,
+        json!({
+            "action": "push_start",
+            "leaseId": "x",
+            "totalBytes": cairn_installation::browser_profiles::MAX_PROFILE_BYTES + 1,
+            "sha256": "0".repeat(64),
+        }),
+    )
+    .await;
+    assert_eq!(huge_status, StatusCode::PAYLOAD_TOO_LARGE);
 
     // 3. Delegate a task from Browser Coordinator to Browser Worker.
     let delegated = cairn_installation::delegation::delegate(

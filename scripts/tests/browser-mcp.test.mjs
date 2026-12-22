@@ -22,6 +22,7 @@ import { detectCaptchaFromMetadata, isCaptchaSelector } from '../../deploy/brows
 import {
   isIncludedProfilePath,
   packProfileDirectory,
+  pullProfile,
   unpackProfileArchive,
 } from '../../deploy/browser/lib/profile.mjs'
 import {
@@ -42,6 +43,7 @@ class FakePage extends EventEmitter {
     this._closed = false
     this._evalResult = null
     this._captcha = false
+    this._failEvaluate = false
     this.filledValues = []
     this.clickedSelectors = []
     this.listenedEvents = []
@@ -132,7 +134,10 @@ class FakePage extends EventEmitter {
     return {
       first() {
         return {
-          async evaluate(fn) {
+          async evaluate(fn, _arg, options) {
+            if (page._failEvaluate)
+              throw new Error('Timeout waiting for element')
+            page.lastEvaluateOptions = options
             const isPassword = selector.includes('password') || selector.includes('@e2')
             const isCaptcha = selector.includes('captcha') || selector.includes('@e3')
             if (String(fn).includes('isPassword'))
@@ -632,5 +637,107 @@ describe('patchright browser MCP helpers', () => {
     expect(failedClose.result.isError).toBe(true)
     expect(releasedLease).toBe('lease-close-fail')
     await expect(stat(openedDir)).rejects.toThrow()
+  })
+
+  it('releases the lease if chunked pullProfile fails and fails closed on target inspection', async () => {
+    // 1. pullProfile releases the manager's lease if a subsequent pull_chunk fails.
+    const calls = []
+    const fetchImpl = vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body)
+      calls.push(body.action)
+      if (body.action === 'pull_start') {
+        return {
+          ok: true,
+          async json() {
+            return {
+              leaseId: 'lease-pull-fail',
+              revision: 'rev-1',
+              totalBytes: 100,
+              sha256: '0'.repeat(64),
+              data: Buffer.from('abc').toString('base64'),
+              nextOffset: 3,
+            }
+          },
+        }
+      }
+
+      if (body.action === 'pull_chunk') {
+        return {
+          ok: false,
+          status: 502,
+          async json() {
+            return { error: 'relay interrupted' }
+          },
+        }
+      }
+
+      return {
+        ok: true,
+        async json() {
+          return { released: true }
+        },
+      }
+    })
+    await expect(pullProfile({
+      origin: 'http://127.0.0.1:5202',
+      token: 'run-tok',
+      fetchImpl,
+    })).rejects.toThrow(/relay interrupted/)
+    expect(calls).toEqual(['pull_start', 'pull_chunk', 'release'])
+
+    // 2. click/fill fail closed when target inspection throws, and fillSecret rejects CAPTCHA before reading secrets.
+    const page = new FakePage()
+    const context = new FakeContext(page)
+    const readSecret = vi.fn(async () => 'NeverShouldBeFetched')
+    const session = new BrowserSession({
+      syncEnabled: false,
+      loadChromium: async () => ({
+        async launchPersistentContext() {
+          return context
+        },
+      }),
+      readSecret,
+    })
+    const handler = createHandler(session)
+    await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/login' } },
+    })
+
+    // fillSecret against a CAPTCHA element must refuse BEFORE calling readSecret.
+    const captchaSecret = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'browser_fill_secret',
+        arguments: { selector: '.cf-turnstile input[name="captcha"]', accountId: 'acc-1', reference: 'op://Work/Portal/pw' },
+      },
+    })
+    expect(captchaSecret.result.isError).toBe(true)
+    expect(readSecret).not.toHaveBeenCalled()
+
+    // Failing target inspection must fail closed (never proceed to fill or click).
+    page._failEvaluate = true
+    const failedFill = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'browser_fill', arguments: { selector: 'input[type="password"]', value: 'plain', timeoutMs: 25000 } },
+    })
+    expect(failedFill.result.isError).toBe(true)
+    expect(page.filledValues).toEqual([])
+
+    const failedClick = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'browser_click', arguments: { selector: '#captcha-btn', timeoutMs: 25000 } },
+    })
+    expect(failedClick.result.isError).toBe(true)
+    expect(page.clickedSelectors).toEqual([])
+    await session.close()
   })
 })

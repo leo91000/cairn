@@ -101,14 +101,20 @@ async function main() {
     const captcha = await rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/captcha` } })
     assert.equal(captcha.result?.structuredContent?.humanVerification?.humanVerificationRequired, true, 'CAPTCHA gate detected')
 
-    const closed = await rpc('tools/call', { name: 'browser_close', arguments: {} })
-    assert.equal(closed.result?.isError, undefined, 'browser_close succeeded')
-    process.stdout.write('Patchright offline MCP smoke passed (Chromium, strict-CSP browser_query, CAPTCHA detection).\n')
+    // SIGTERM must reach mcp-server.mjs directly (via CommandExt::exec) and exit cleanly with code 0.
+    const exitPromise = new Promise((resolve) => {
+      child.once('exit', (code, signal) => resolve({ code, signal }))
+    })
+    child.kill('SIGTERM')
+    const exited = await exitPromise
+    assert.equal(exited.code, 0, `cairn browser-mcp must exit cleanly on SIGTERM (got code=${exited.code}, signal=${exited.signal})`)
+    process.stdout.write('Patchright offline MCP smoke passed (Chromium, strict-CSP browser_query, CAPTCHA detection, SIGTERM shutdown).\n')
   }
   finally {
     rl.close()
     child.stdin.end()
-    await new Promise(resolve => child.once('exit', resolve))
+    if (child.exitCode === null && child.signalCode === null)
+      await new Promise(resolve => child.once('exit', resolve))
     server.close()
   }
 }
