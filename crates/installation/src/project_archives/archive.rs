@@ -19,6 +19,17 @@ struct BoundedFile {
     exceeded: bool,
 }
 
+impl BoundedFile {
+    fn new(file: File, limit: u64) -> Self {
+        Self {
+            file,
+            position: 0,
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
 impl Write for BoundedFile {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if self.position.saturating_add(bytes.len() as u64) > self.limit {
@@ -53,21 +64,32 @@ pub(super) fn pack(source: &Path, file: File) -> Result<u64> {
 }
 
 fn pack_bounded(source: &Path, file: File, limit: u64) -> Result<u64> {
-    let mut output = BoundedFile {
-        file,
-        position: 0,
-        limit,
-        exceeded: false,
-    };
+    encode(source, &mut BoundedFile::new(file, limit))
+}
+
+/// Only a confirmed format limit can suppress future speculative builds.
+/// In particular, keep filesystem errors retryable and preserve the original
+/// error for the normal foreground packer.
+pub(super) fn pack_for_refresh(source: &Path, file: File, limit: u64) -> Result<Option<u64>> {
+    let mut output = BoundedFile::new(file, limit);
+    match encode(source, &mut output) {
+        Ok(logical) => Ok(Some(logical)),
+        Err(error) if output.exceeded || error.status == 413 => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn encode(source: &Path, output: &mut BoundedFile) -> Result<u64> {
     let mut stored_pack = false;
-    let result = write_archive(source, &mut output, Some(&mut stored_pack));
+    let result = write_archive(source, output, Some(&mut stored_pack));
 
     // Samples can miss a compressible region. If the ZIP hit the hard
     // limit, give the original encoding one chance in the same temp file.
     if stored_pack && output.exceeded {
+        output.exceeded = false;
         output.file.set_len(0)?;
         output.rewind()?;
-        return write_archive(source, &mut output, None);
+        return write_archive(source, output, None);
     }
     result
 }
@@ -446,6 +468,13 @@ mod tests {
             zip.by_name(name).unwrap().compression(),
             zip::CompressionMethod::Deflated
         );
+    }
+
+    #[test]
+    fn refresh_does_not_cache_io_errors_as_size_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        assert!(pack_for_refresh(&missing, tempfile::tempfile().unwrap(), 4096).is_err());
     }
 
     #[test]

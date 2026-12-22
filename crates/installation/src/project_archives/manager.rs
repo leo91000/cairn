@@ -2,7 +2,7 @@ use super::*;
 use crate::validation::text;
 use crate::{config::Config, plugins::run_credentials::GitAccess, service::Service};
 use axum::{body::Body, response::Response};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 async fn latest(config: &Config, project: &Value) -> Result<Option<Archive>> {
     let path = config
@@ -417,12 +417,30 @@ async fn residents(s: &Service, capacity: u64) -> Result<(HashSet<PathBuf>, u64)
     Ok((keep, free))
 }
 
-async fn refresh(
-    s: &Service,
-    project: &Value,
+struct Maintenance {
     capacity: u64,
-    free: &mut Option<u64>,
-) -> Result<()> {
+    free: Option<u64>,
+    // No complete descriptor exists for a ZIP that hit the encoder limit.
+    // Keep at most one such identity per registered project in this worker.
+    oversized: HashMap<String, (String, String)>,
+    #[cfg(test)]
+    packing: Option<Arc<tokio::sync::Barrier>>,
+}
+
+impl Maintenance {
+    fn new(capacity: u64) -> Self {
+        Self {
+            capacity,
+            free: None,
+            oversized: HashMap::new(),
+            #[cfg(test)]
+            packing: None,
+        }
+    }
+}
+
+async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Result<()> {
+    let capacity = state.capacity;
     if project["sourceMode"] == "local" {
         return Ok(());
     }
@@ -448,23 +466,28 @@ async fn refresh(
 
     let origin_hash = blake3::hash(origin.as_bytes()).to_hex().to_string();
     let data = &s.config.data_dir;
+    let project_key = key(project);
     let index = data
         .join("project-archives")
-        .join(format!("{}.json", key(project)));
+        .join(format!("{project_key}.json"));
 
     if let Some(descriptor) = &previous {
         if descriptor.revision == revision && descriptor.origin_hash.as_ref() == Some(&origin_hash)
         {
+            state.oversized.remove(&project_key);
             if cached(data, descriptor).await?.is_some() {
                 return Ok(());
             }
 
             // Eviction keeps the last measured size. Retry only when it
             // could fit, even across a manager restart.
-            if free.is_none() {
-                *free = Some(residents(s, capacity).await?.1);
+            if state.free.is_none() {
+                state.free = Some(residents(s, capacity).await?.1);
             }
-            if free.is_some_and(|available| descriptor.bytes > available) {
+            if state
+                .free
+                .is_some_and(|available| descriptor.bytes > available)
+            {
                 return Ok(());
             }
         } else {
@@ -476,9 +499,18 @@ async fn refresh(
             }
             tokio::fs::remove_file(&index).await?;
             previous = None;
-            *free = None;
+            state.free = None;
         }
     }
+
+    if state
+        .oversized
+        .get(&project_key)
+        .is_some_and(|(head, remote)| head == &revision && remote == &origin_hash)
+    {
+        return Ok(());
+    }
+    state.oversized.remove(&project_key);
 
     // Keep slow work outside the foreground lock and its .tmp cleanup.
     let root = data.join("project-archive-staging");
@@ -497,15 +529,27 @@ async fn refresh(
 
     let temp = tempfile::NamedTempFile::new_in(temporary.path())?;
     let output = temp.reopen()?;
-    let logical_bytes = tokio::task::spawn_blocking(move || archive::pack(&target, output))
-        .await
-        .map_err(Error::internal)??;
+
+    #[cfg(test)]
+    if let Some(barrier) = &state.packing {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
+
+    let packed =
+        tokio::task::spawn_blocking(move || archive::pack_for_refresh(&target, output, capacity))
+            .await
+            .map_err(Error::internal)??;
+    let Some(logical_bytes) = packed else {
+        state.oversized.insert(project_key, (revision, origin_hash));
+        return Ok(());
+    };
     let (hash, bytes) = fingerprint(temp.reopen()?).await?;
     let descriptor = Archive {
         project_id: text(project, "id").into(),
         revision,
         origin_hash: Some(origin_hash),
-        key: key(project),
+        key: project_key,
         hash,
         bytes,
         logical_bytes,
@@ -517,11 +561,11 @@ async fn refresh(
         return Ok(());
     }
     let (keep, available) = residents(s, capacity).await?;
-    *free = Some(available);
+    state.free = Some(available);
     if bytes <= available {
         prune_except(data, bytes, capacity, &keep).await?;
         tokio::fs::rename(temp.path(), descriptor.path(data)).await?;
-        *free = Some(available - bytes);
+        state.free = Some(available - bytes);
     }
 
     // A deferred build leaves exactly the same state as eviction. Both the
@@ -549,12 +593,25 @@ pub(crate) async fn maintain(s: Arc<Service>) {
             }
         }
     }
+
+    let mut state = Maintenance::new(CACHE_BYTES);
     loop {
         let refresh_all = async {
-            let mut free = None;
-            for project in s.store.projects().await? {
-                let project = serde_json::to_value(project)?;
-                if let Err(error) = refresh(&s, &project, CACHE_BYTES, &mut free).await {
+            let projects = s
+                .store
+                .projects()
+                .await?
+                .into_iter()
+                .map(serde_json::to_value)
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            state.free = None;
+            if !state.oversized.is_empty() {
+                let keys: HashSet<_> = projects.iter().map(key).collect();
+                state.oversized.retain(|key, _| keys.contains(key));
+            }
+
+            for project in projects {
+                if let Err(error) = refresh(&s, &project, &mut state).await {
                     tracing::warn!(
                         status = error.status,
                         "Project archive refresh deferred; foreground fetch remains authoritative"
@@ -610,18 +667,16 @@ mod tests {
     }
 
     async fn sweep(s: &Service, projects: &[Value], capacity: u64) -> Vec<Archive> {
-        let mut free = None;
+        let mut state = Maintenance::new(capacity);
         let mut result = Vec::new();
         for project in projects {
-            refresh(s, project, capacity, &mut free).await.unwrap();
+            refresh(s, project, &mut state).await.unwrap();
             result.push(latest(&s.config, project).await.unwrap().unwrap());
         }
         result
     }
 
-    #[tokio::test]
-    async fn maintenance_only_fills_spare_capacity_and_follows_foreground_demand() {
-        let root = tempfile::tempdir().unwrap();
+    async fn service(root: &tempfile::TempDir) -> Arc<Service> {
         let config: Config = serde_json::from_value(json!({
             "dataDir": root.path().join("data"),
             "home": root.path().join("home"),
@@ -637,8 +692,75 @@ mod tests {
         }))
         .unwrap();
         let s = Service::new(config).await.unwrap();
+        clean_interrupted_downloads(&s.config.data_dir)
+            .await
+            .unwrap();
+        s
+    }
+
+    #[tokio::test]
+    async fn oversized_revisions_back_off_until_the_remote_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let project = repository(&s, &path, 1).await;
+        let mut state = Maintenance::new(64 * 1024);
+        refresh(&s, &project, &mut state).await.unwrap();
+        assert!(latest(&s.config, &project).await.unwrap().is_none());
+
+        let staging = s.config.data_dir.join("project-archive-staging");
+        std::fs::remove_dir(&staging).unwrap();
+        refresh(&s, &project, &mut state).await.unwrap();
+        assert!(!staging.exists());
+
+        git(&path, &["commit", "--allow-empty", "-m", "move"]);
+        refresh(&s, &project, &mut state).await.unwrap();
+        assert!(staging.exists());
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn foreground_publication_wins_while_maintenance_is_packing() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let project = repository(&s, &path, 1).await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut state = Maintenance::new(CACHE_BYTES);
+        state.packing = Some(barrier.clone());
+
+        let demand = async {
+            barrier.wait().await;
+            git(&path, &["commit", "--allow-empty", "-m", "move"]);
+            let target = root.path().join("demand");
+            assert!(
+                checkout(&path, &target, &project, &s.config, &[])
+                    .await
+                    .unwrap()
+            );
+            let hot = latest(&s.config, &project).await.unwrap().unwrap();
+            barrier.wait().await;
+            hot
+        };
+        let (result, hot) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(refresh(&s, &project, &mut state), demand)
+        })
+        .await
+        .expect("foreground must progress while a background build is paused");
+        result.unwrap();
+        assert_eq!(
+            latest(&s.config, &project).await.unwrap(),
+            Some(hot.clone())
+        );
+        assert!(available(&s.config.data_dir, &[hot]).await.unwrap());
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn maintenance_only_fills_spare_capacity_and_follows_foreground_demand() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
         let data = &s.config.data_dir;
-        clean_interrupted_downloads(data).await.unwrap();
         let third = root.path().join("third");
         let projects = [
             repository(&s, &root.path().join("first"), 1).await,
@@ -661,7 +783,8 @@ mod tests {
         // Simulate foreground eviction at the scaled cap and demand the
         // deferred project. A stale free-space estimate cannot evict it.
         std::fs::remove_file(cold[0].path(data)).unwrap();
-        let mut estimate = Some(residents(&s, capacity).await.unwrap().1);
+        let mut state = Maintenance::new(capacity);
+        state.free = Some(residents(&s, capacity).await.unwrap().1);
         let target = root.path().join("demand");
         assert!(
             checkout(&third, &target, &projects[2], &s.config, &[])
@@ -669,9 +792,7 @@ mod tests {
                 .unwrap()
         );
         let hot = latest(&s.config, &projects[2]).await.unwrap().unwrap();
-        refresh(&s, &projects[0], capacity, &mut estimate)
-            .await
-            .unwrap();
+        refresh(&s, &projects[0], &mut state).await.unwrap();
         let steady = sweep(&s, &projects, capacity).await;
         assert!(!available(data, &steady[..1]).await.unwrap());
         assert!(available(data, &steady[1..]).await.unwrap());

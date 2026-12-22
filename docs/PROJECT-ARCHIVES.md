@@ -4,9 +4,11 @@ Native conversations can initialize their private ext4 filesystem from a cached
 ZIP.
 The manager checks remote project branches every minute. Background builds
 can replace obsolete versions but never evict a current project ZIP to warm a
-different project. When an archive cannot fit, the manager retains its
+different project. When a complete archive cannot fit, the manager retains its
 descriptor as a size estimate. It retries when space opens up or the revision,
-origin or project key changes. Only resident ZIPs enter the catalog. Foreground
+origin or project key changes. If encoding hits a hard limit, the worker
+remembers that version until the remote changes or the worker restarts.
+Only resident ZIPs enter the catalog. Foreground
 requests can still evict other projects to meet demand. Nodes learn about
 complete, authorized versions through their existing heartbeat and preload them
 over their authenticated outbound connection. This is background distribution,
