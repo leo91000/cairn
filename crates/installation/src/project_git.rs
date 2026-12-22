@@ -166,15 +166,56 @@ pub(crate) async fn origin(source: &Path, config: &Config) -> Option<String> {
     .filter(|origin| !origin.is_empty())
 }
 
-pub(crate) async fn remote_revision(
+pub(crate) enum RefreshTarget {
+    Local,
+    MissingBranch,
+    Remote { revision: String, origin: String },
+}
+
+/// Unlike foreground checkout, maintenance needs to distinguish an advertised
+/// ref disappearing from a failed lookup. Without --exit-code, a successful
+/// empty listing confirms the branch is absent.
+pub(crate) async fn refresh_target(
     source: &Path,
     project: &Value,
     config: &Config,
     credentials: &[GitAccess],
-) -> Result<Option<(String, String)>> {
-    remote_revision_authorized(source, project, config, credentials, || {
-        std::future::ready(Ok(()))
+) -> Result<RefreshTarget> {
+    let Some(raw) = origin(source, config).await else {
+        return Ok(RefreshTarget::Local);
+    };
+    let origin = remote(&raw, credentials)?;
+    let branch = format!("refs/heads/{}", text(project, "baseBranch"));
+    git(config, credentials, &["check-ref-format", &branch]).await?;
+    let listing = git(config, credentials, &["ls-remote", "--", &origin, &branch]).await?;
+    let revision = listing.lines().find_map(|line| {
+        let (hash, name) = line.split_once('\t')?;
+        (name == branch).then(|| hash.to_owned())
+    });
+    Ok(match revision {
+        Some(revision) => RefreshTarget::Remote { revision, origin },
+        None => RefreshTarget::MissingBranch,
     })
+}
+
+pub(crate) async fn local_branch_revision(
+    source: &Path,
+    project: &Value,
+    config: &Config,
+) -> Result<String> {
+    let branch = format!("refs/heads/{}", text(project, "baseBranch"));
+    git(
+        config,
+        &[],
+        &[
+            "-C",
+            path(source)?,
+            "show-ref",
+            "--hash",
+            "--verify",
+            &branch,
+        ],
+    )
     .await
 }
 

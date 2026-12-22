@@ -1,4 +1,5 @@
 use super::*;
+use crate::project_git::RefreshTarget;
 use crate::validation::text;
 use crate::{config::Config, plugins::run_credentials::GitAccess, service::Service};
 use axum::{body::Body, response::Response};
@@ -477,8 +478,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
 
     let source = Path::new(text(project, "path"));
     let mut previous = latest(&s.config, project).await?;
-    let remote =
-        crate::project_git::remote_revision(source, project, &s.config, &credentials).await;
+    let remote = crate::project_git::refresh_target(source, project, &s.config, &credentials).await;
     let hash_origin = |origin: &str| blake3::hash(origin.as_bytes()).to_hex().to_string();
 
     let data = &s.config.data_dir;
@@ -489,11 +489,25 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
 
     if let Some(descriptor) = &previous {
         let obsolete = match &remote {
-            Ok(Some((revision, origin))) => {
+            Ok(RefreshTarget::Remote { revision, origin }) => {
                 descriptor.revision != *revision
                     || descriptor.origin_hash.as_ref() != Some(&hash_origin(origin))
             }
-            Ok(None) => descriptor.origin_hash.is_some(),
+            Ok(RefreshTarget::MissingBranch) => true,
+            Ok(RefreshTarget::Local) => {
+                // A local fallback clone records its registered source as
+                // origin. Keep that run seed only while the branch matches.
+                if let Some(hash) = &descriptor.origin_hash {
+                    hash != &hash_origin(text(project, "path"))
+                        || crate::project_git::local_branch_revision(source, project, &s.config)
+                            .await
+                            .as_ref()
+                            .ok()
+                            != Some(&descriptor.revision)
+                } else {
+                    false
+                }
+            }
             // A new remote may be unreachable. Keep a matching offer on
             // transient network failures, but retire a known origin change.
             Err(_) => {
@@ -518,7 +532,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         }
     }
 
-    let Some((revision, origin)) = remote? else {
+    let RefreshTarget::Remote { revision, origin } = remote? else {
         return Ok(());
     };
     let origin_hash = hash_origin(&origin);
@@ -781,15 +795,22 @@ mod tests {
         refresh(&s, &project, &mut state).await.unwrap();
         let old = latest(&s.config, &project).await.unwrap().unwrap();
 
-        // An unavailable branch on the same origin is retryable. An
-        // unreachable replacement must not keep the old remote's offer.
-        git(&path, &["branch", "-m", "other"]);
-        assert!(refresh(&s, &project, &mut state).await.is_err());
-        assert_eq!(
-            latest(&s.config, &project).await.unwrap(),
-            Some(old.clone())
+        // A transport failure at the same origin must not churn its ZIP.
+        let mirror = root.path().join("mirror");
+        git(&path, &["clone", "--bare", ".", mirror.to_str().unwrap()]);
+        git(
+            &path,
+            &["remote", "set-url", "origin", mirror.to_str().unwrap()],
         );
-        git(&path, &["branch", "-m", "main"]);
+        refresh(&s, &project, &mut state).await.unwrap();
+        let indexed = latest(&s.config, &project).await.unwrap().unwrap();
+        let offline = root.path().join("offline");
+        std::fs::rename(&mirror, &offline).unwrap();
+        assert!(refresh(&s, &project, &mut state).await.is_err());
+        assert_eq!(latest(&s.config, &project).await.unwrap(), Some(indexed));
+        std::fs::rename(&offline, &mirror).unwrap();
+
+        // An unreachable replacement must not keep the old remote's offer.
         let missing = root.path().join("missing");
         git(
             &path,
@@ -804,6 +825,7 @@ mod tests {
         );
         refresh(&s, &project, &mut state).await.unwrap();
         assert!(latest(&s.config, &project).await.unwrap().is_some());
+
         // An invalid HTTPS URL is rejected before contacting a provider.
         git(&path, &["remote", "set-url", "origin", "https://["]);
         assert!(refresh(&s, &project, &mut state).await.is_err());
@@ -811,7 +833,7 @@ mod tests {
 
         git(
             &path,
-            &["remote", "set-url", "origin", path.to_str().unwrap()],
+            &["remote", "set-url", "origin", mirror.to_str().unwrap()],
         );
         refresh(&s, &project, &mut state).await.unwrap();
         assert!(latest(&s.config, &project).await.unwrap().is_some());
@@ -819,12 +841,49 @@ mod tests {
         refresh(&s, &project, &mut state).await.unwrap();
         assert!(latest(&s.config, &project).await.unwrap().is_none());
 
-        let (local, _) = build(&s.config, &project, &path, &old.revision)
+        let target = root.path().join("fallback");
+        crate::project_git::clone(&path, &target, &project, &s.config, &[])
             .await
             .unwrap();
-        assert!(local.origin_hash.is_none());
+        let (local, _) = build(&s.config, &project, &target, &old.revision)
+            .await
+            .unwrap();
+        assert!(local.origin_hash.is_some());
         refresh(&s, &project, &mut state).await.unwrap();
         assert_eq!(latest(&s.config, &project).await.unwrap(), Some(local));
+        git(&path, &["commit", "--allow-empty", "-m", "move"]);
+        refresh(&s, &project, &mut state).await.unwrap();
+        assert!(latest(&s.config, &project).await.unwrap().is_none());
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn missing_branch_releases_space_without_allowing_stale_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let projects = [
+            repository(&s, &path, 1).await,
+            repository(&s, &root.path().join("other"), 2).await,
+        ];
+        let capacity = 384 * 1024;
+        let cold = sweep(&s, &projects, capacity).await;
+        assert!(available(&s.config.data_dir, &cold[..1]).await.unwrap());
+        assert!(!available(&s.config.data_dir, &cold[1..]).await.unwrap());
+        git(&path, &["branch", "-m", "other"]);
+        let target = root.path().join("demand");
+        assert!(
+            checkout(&path, &target, &projects[0], &s.config, &[])
+                .await
+                .is_err()
+        );
+
+        let mut state = Maintenance::new(capacity);
+        refresh(&s, &projects[0], &mut state).await.unwrap();
+        assert!(latest(&s.config, &projects[0]).await.unwrap().is_none());
+        let next = sweep(&s, &projects[1..], capacity).await;
+        assert!(available(&s.config.data_dir, &next).await.unwrap());
+        assert!(!cold[0].path(&s.config.data_dir).exists());
         s.shutdown.cancel();
     }
 
