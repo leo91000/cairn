@@ -1,4 +1,5 @@
-//! Lend idle bandwidth to a single attempt or split the protected slice among bulk transfers.
+//! Lend idle bandwidth to one attempt or a qualified pair. Otherwise
+//! split the protected slice among sustained bulk transfers.
 //! systemd retains the conservative configuration on both units. Only the
 //! running kernel cgroups change, never the loop or backing disk's queue.
 use std::{
@@ -13,6 +14,7 @@ use std::{
 };
 
 mod mixed;
+mod pair;
 pub(super) mod stale;
 
 const MIB: u64 = 1 << 20;
@@ -133,6 +135,7 @@ impl Pool {
 #[derive(Default, Copy, Clone)]
 struct Stats {
     bytes: u64,
+    read_bytes: u64,
     operations: u64,
     millis: u64,
     pending: u64,
@@ -151,6 +154,7 @@ impl Stats {
                 .ok_or_else(|| Error::other("invalid block stats"))?;
         }
         Ok(Self {
+            read_bytes: values[2].saturating_mul(512),
             bytes: values[2].saturating_add(values[6]).saturating_mul(512),
             operations: values[0].saturating_add(values[4]),
             millis: values[3].saturating_add(values[7]),
@@ -271,6 +275,7 @@ type Loans = HashMap<PathBuf, Pair>;
 // existing slice limit, for a bounded time. Never use it to raise the slice.
 const WRITEBACK_BATCH: u64 = 16 * MIB;
 
+#[cfg_attr(test, derive(Clone))]
 struct ActiveAttempt {
     path: PathBuf,
     delta: Pair,
@@ -484,17 +489,49 @@ impl Policy {
             || pool_bytes > used.saturating_add(4 * MIB)
             || (used > 0 && (pool_bytes == 0 || disk_bytes == 0))
         {
-            self.capacity = mixed::Capacity::default();
+            // Sampling skew between layers can look like outside traffic.
+            // Revoke and break the streak without erasing measured speed.
+            self.capacity.interrupt();
             return Ok(None);
         }
 
+        let mut progress = [u64::MAX; 2];
+        for (layer, old) in stats.into_iter().zip(prev) {
+            let read = layer.read_bytes.checked_sub(old.read_bytes);
+            let write = (layer.bytes - layer.read_bytes).checked_sub(old.bytes - old.read_bytes);
+            let Some((r, w)) = read.zip(write) else {
+                self.discard_samples();
+                return Ok(None);
+            };
+            progress[0] = progress[0].min(r);
+            progress[1] = progress[1].min(w);
+        }
+        self.capacity.pair.observe(&busy, progress, elapsed, now);
         self.capacity
             .observe(&busy, pool_bytes.min(disk_bytes), elapsed, now);
         if busy.is_empty() {
             return Ok(None);
         }
         if busy.len() > 1 {
-            // Never raise the parent with a peer.
+            let calm = stats
+                .into_iter()
+                .zip(prev)
+                .all(|(s, p)| mixed::calm(s, p, elapsed));
+            let responsive = stats.into_iter().zip(prev).all(|(s, p)| {
+                (s.millis - p.millis).saturating_mul(4)
+                    <= (s.operations - p.operations).saturating_mul(3)
+            });
+            if responsive
+                && let Some(loans) = self
+                    .capacity
+                    .pair
+                    .share(&busy, current, progress, elapsed, now, calm)
+            {
+                self.capacity.reset_split();
+                return Ok(Some(loans));
+            }
+
+            // Without recent speed evidence the parent stays at its baseline.
             if SLICE / busy.len() as u64 <= ATTEMPT
                 || busy
                     .iter()
@@ -502,10 +539,6 @@ impl Policy {
             {
                 return Ok(None);
             }
-            let calm = stats
-                .into_iter()
-                .zip(prev)
-                .all(|(s, p)| mixed::calm(s, p, elapsed));
             let share = self.capacity.share(&busy, current, calm, now);
             let loans = busy
                 .into_iter()
@@ -529,7 +562,15 @@ impl Policy {
             ..
         } = busy.pop().expect("one active attempt");
         let previous = match current {
-            Some(loans) if loans.len() == 1 && loans.contains_key(&path) => loans[&path],
+            // A light peer leaving need not restart a bulk transfer at 64 MiB/s.
+            Some(loans)
+                if loans.contains_key(&path)
+                    && loans
+                        .iter()
+                        .all(|(other, rates)| other == &path || *rates == [ATTEMPT; 2]) =>
+            {
+                loans[&path]
+            }
             Some(_) => return Ok(None),
             None => [ATTEMPT; 2],
         };
@@ -604,15 +645,12 @@ impl Governor {
         }
         self.protect(&next)?;
         let id = &self.pool.id;
-        let mut parent = [SLICE; 2];
+        let parent = pair::parent(&next);
         for (path, rates) in next {
             let previous = self.loans.get(&path).copied().unwrap_or([ATTEMPT; 2]);
             change(&path, id, previous, rates)?;
             // Record each successful change before attempting the next one.
             self.loans.insert(path, rates);
-            for i in 0..2 {
-                parent[i] = parent[i].max(rates[i]);
-            }
         }
         change(&self.slice, id, self.parent, parent)?;
         self.parent = parent;
@@ -1040,6 +1078,7 @@ mod tests {
         // One 100 ms window from the interactive reader qualification.
         let small = Stats {
             bytes: 12_877_824,
+            read_bytes: 0,
             operations: 3144,
             millis: 94,
             pending: 1,
@@ -1314,6 +1353,130 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(loans.unwrap()[&reader][0], SLICE / 2);
+    }
+
+    #[test]
+    fn fast_pair_cannot_borrow_on_unconfirmed_layers_and_yields_to_a_third_service() {
+        let root = tempfile::tempdir().unwrap();
+        let a = service(root.path(), 'a');
+        let b = service(root.path(), 'b');
+        let mut policy = Policy::default();
+        let start = Instant::now();
+        let mut total = [0u64; 2];
+        let mut read = 0;
+        let mut loans = None;
+        let mut tick = 0;
+        let mut step = |left: u64, right: u64, read_progress: bool| {
+            tick += 1;
+            for (i, path) in [&a, &b].into_iter().enumerate() {
+                total[i] += [left, right][i];
+                fs::write(
+                    path.join("io.stat"),
+                    format!("{ID} rbytes={} wbytes=0", total[i]),
+                )
+                .unwrap();
+            }
+            if read_progress {
+                read += left + right;
+            }
+            let layer = Stats {
+                bytes: total.iter().sum(),
+                read_bytes: read,
+                ..Stats::default()
+            };
+            loans = policy
+                .decide(
+                    root.path(),
+                    ID,
+                    loans.as_ref(),
+                    [layer; 2],
+                    start + SAMPLE * tick,
+                )
+                .unwrap();
+            loans.clone()
+        };
+        step(0, 0, true);
+        // High total throughput in the opposite direction cannot certify reads.
+        for _ in 0..3 {
+            step(200 * MIB, 0, false);
+        }
+        assert!(step(6 * MIB, 4096, true).is_none());
+        for _ in 0..4 {
+            step(200 * MIB, 0, true);
+        }
+        let light = step(6 * MIB, 4096, true).unwrap();
+        assert_eq!(light[&b], [ATTEMPT; 2]);
+        assert_eq!(light[&a], [SLICE - ATTEMPT, ATTEMPT]);
+        assert_eq!(pair::parent(&light), [SLICE; 2]);
+        step(18 * MIB, 4096, true);
+        let full = step(36 * MIB, 4096, true).unwrap();
+        assert_eq!(full[&a], [512 * MIB, ATTEMPT]);
+        assert_eq!(pair::parent(&full), [576 * MIB, SLICE]);
+
+        // A newly busy reader needs two observations, even after a light read.
+        assert!(step(50 * MIB, 6 * MIB, true).is_none());
+        let initial = step(6 * MIB, 6 * MIB, true).unwrap();
+        assert_eq!(initial[&a], [SLICE / 2, ATTEMPT]);
+        for amount in [12, 25, 51, 100] {
+            let pair = step(amount * MIB, amount * MIB, true).unwrap();
+            assert_eq!(pair[&a], pair[&b]);
+            assert_eq!(pair::parent(&pair)[0], pair[&a][0] * 2);
+            assert!(pair[&a][0] <= 1024 * MIB);
+            if amount == 100 {
+                assert_eq!(pair[&a][0], 1024 * MIB);
+            }
+        }
+        let third = service(root.path(), 'c');
+        fs::write(third.join("io.stat"), format!("{ID} rbytes=4096 wbytes=0")).unwrap();
+        assert!(step(90 * MIB, 90 * MIB, true).is_none());
+    }
+
+    #[test]
+    fn a_busy_pair_cannot_refresh_an_expiring_share_by_combining_its_throughput() {
+        let root = tempfile::tempdir().unwrap();
+        let a = service(root.path(), 'a');
+        let b = service(root.path(), 'b');
+        let start = Instant::now();
+        let mut policy = Policy::default();
+        let mut loans = None;
+        let mut stats = Stats::default();
+        let mut totals = [0u64; 2];
+        for tick in 0..=607 {
+            let delta = match tick {
+                0 => [0, 0],
+                1..=2 => [200, 0],
+                // Together 1600 MiB/s, but only 78% of each 1 GiB/s share.
+                _ => [80, 80],
+            };
+            for (i, path) in [&a, &b].into_iter().enumerate() {
+                totals[i] += delta[i] * MIB;
+                fs::write(
+                    path.join("io.stat"),
+                    format!("{ID} rbytes={} wbytes=0", totals[i]),
+                )
+                .unwrap();
+            }
+            stats.bytes = totals.iter().sum();
+            stats.read_bytes = stats.bytes;
+            stats.operations += 160;
+            if tick > 10 {
+                stats.busy += 60;
+                stats.millis += 60;
+            }
+            loans = policy
+                .decide(
+                    root.path(),
+                    ID,
+                    loans.as_ref(),
+                    [stats; 2],
+                    start + SAMPLE * tick,
+                )
+                .unwrap();
+            if tick == 606 {
+                assert_eq!(loans.as_ref().unwrap()[&a][0], 1024 * MIB);
+            }
+        }
+        assert_eq!(loans.unwrap()[&a][0], SLICE / 2);
     }
 
     #[test]
