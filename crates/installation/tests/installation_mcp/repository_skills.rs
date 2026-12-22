@@ -317,6 +317,8 @@ async fn repository_skills_follow_only_the_base_ref_and_freeze_one_granted_tree(
         assert!(dir.join("../../lib/helper").exists());
         assert!(!dir.join("../review/repository").exists());
 
+        Box::pin(restore_with_local_changes(&s, &queued, &config, prepared)).await;
+
         let sibling = dir.parent().unwrap().join("test");
         assert!(sibling.is_dir());
         queued["snapshot"]["skills"] = restricted["snapshot"]["skills"].clone();
@@ -543,4 +545,63 @@ exec git-upload-pack "$HOME/../upstream"
             .unwrap()
             .is_symlink()
     );
+}
+
+async fn restore_with_local_changes(
+    s: &Service,
+    run: &Value,
+    config: &cairn_installation::config::Config,
+    mut prepared: Value,
+) {
+    let path = s.config.home.join(".agents/skills/healthy/SKILL.md");
+    let (bundle, content) = s.skills.freeze(&path).await.unwrap();
+    let mut added = run.clone();
+    added["snapshot"]["skills"].as_array_mut().unwrap().insert(
+        0,
+        json!({
+            "name": "healthy",
+            "content": content,
+            "bundle": bundle,
+            "path": path,
+        }),
+    );
+
+    for turn in [&added, run] {
+        prepared = cairn_installation::execution::restore(
+            turn,
+            prepared,
+            config,
+            &RunCredentials::default(),
+        )
+        .await
+        .unwrap();
+        let plan = cairn_installation::run_output::chat_plan(
+            turn,
+            &prepared,
+            &s.config.data_dir,
+            &json!({}),
+            Some("resume"),
+        )
+        .unwrap();
+        let instructions = text(&plan, "instructions");
+        assert_eq!(instructions.contains("/healthy/SKILL.md"), turn == &added);
+        assert!(instructions.contains("/skills/wrapper/SKILL.md"));
+        for skill in prepared["skills"].as_array().unwrap() {
+            let path = Path::new(text(skill, "path"));
+            let installed = if prepared["isolated"] == true {
+                config
+                    .data_dir
+                    .join("runs")
+                    .join(text(turn, "chatId"))
+                    .join("home")
+                    .join(path.strip_prefix("/home/node").unwrap())
+            } else {
+                path.to_owned()
+            };
+            assert_eq!(
+                std::fs::read_to_string(installed).unwrap(),
+                text(skill, "content")
+            );
+        }
+    }
 }

@@ -266,7 +266,11 @@ is no fallback to previous copies. Refresh has a 60-second timeout and runs
 outside the scheduler tick. An unscoped listing allows five seconds for
 remote refresh and reports unavailable catalogs as invalid entries with no
 content. A fetch already in progress can finish warming the private tree.
-A retry still verifies the remote commit. Follow-ups and wakeups reuse the original repository selection.
+A retry still verifies the remote commit. Follow-ups and wakeups reuse the
+original repository selection, even if it was empty. On workspace restoration
+Cairn refreshes the installed tree if local skill revisions changed. A live
+runner with a fixed mount can use only selected revisions already installed
+there. Start a fresh conversation to use a newly added skill immediately.
 
 One frozen bundle per project and selection contains the granted
 `skills/<name>/` directories and shared `references/`, `scripts/` and `lib/`

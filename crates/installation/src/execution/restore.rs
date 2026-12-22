@@ -88,7 +88,34 @@ pub(super) async fn restore(
     if let Some(authorization) = authorization {
         authorization.recheck().await?;
     }
+    // A restored workspace can predate the current turn's local skills.
+    // Rebuild only on selection changes, keeping writable copies on retry.
+    let selected = &run["snapshot"]["skills"];
+    if selected.is_array() && !same_skills(selected, &prepared["skills"]) {
+        prepared["skills"] = if is_isolated {
+            let home = run_directory(run, config).join("home");
+            super::home::install_skills(&home, selected, config)
+                .await?
+                .into()
+        } else {
+            super::home::frozen_skills(run, config).await?
+        };
+        if let Some(authorization) = authorization {
+            authorization.recheck().await?;
+        }
+    }
     Ok(prepared)
+}
+
+fn same_skills(selected: &Value, installed: &Value) -> bool {
+    let (Some(selected), Some(installed)) = (selected.as_array(), installed.as_array()) else {
+        return false;
+    };
+    selected.len() == installed.len()
+        && selected
+            .iter()
+            .zip(installed)
+            .all(|(a, b)| a["name"] == b["name"] && a["bundle"] == b["bundle"])
 }
 
 /// Adds projects opened during the run (`run.workspaces`) to the descriptor.

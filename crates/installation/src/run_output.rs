@@ -718,6 +718,14 @@ fn project_line(run: &Value, project: &Value) -> String {
     }
 }
 
+fn prepared_skills(run: &Value, prepared: &Value) -> Value {
+    let mut installed = prepared["skills"].clone();
+    if run["snapshot"]["skills"].is_array() {
+        crate::skills::retain_matching(&mut installed, &run["snapshot"]["skills"]);
+    }
+    installed
+}
+
 pub fn chat_plan(
     run: &Value,
     prepared: &Value,
@@ -727,7 +735,7 @@ pub fn chat_plan(
 ) -> crate::error::Result<Value> {
     let mut context = run.clone();
     context["snapshot"]["task"]["prompt"] = "".into();
-    context["snapshot"]["skills"] = prepared["skills"].clone();
+    context["snapshot"]["skills"] = prepared_skills(run, prepared);
     if prepared["isolated"] == true {
         context["isolated"] = true.into();
     }
@@ -830,7 +838,7 @@ pub(crate) fn native_chat_privileges(
     prepared: &Value,
 ) {
     let mut context = run.clone();
-    context["snapshot"]["skills"] = prepared["skills"].clone();
+    context["snapshot"]["skills"] = prepared_skills(run, prepared);
     context["nativeMode"] = mode.clone();
     context["snapshot"]["task"]["prompt"] = "".into();
     let notice = native_privileges(mode);
@@ -1033,6 +1041,37 @@ mod tests {
             assert!(!instructions.contains(host));
             assert_eq!(plan["execution"]["text"], "Hello");
         }
+    }
+
+    #[test]
+    fn retained_instructions_only_name_selected_installed_revisions() {
+        let run = json!({
+            "snapshot": {
+                "task": {},
+                "agent": { "provider": "codex" },
+                "skills": [
+                    { "name": "review", "bundle": "pinned" },
+                    { "name": "changed", "bundle": "new" },
+                    { "name": "added", "bundle": "new" },
+                ],
+            },
+        });
+        let prepared = json!({
+            "skills": [
+                { "name": "removed", "bundle": "old", "path": "/removed" },
+                { "name": "changed", "bundle": "old", "path": "/changed" },
+                { "name": "review", "bundle": "pinned", "path": "/installed/review" },
+            ],
+        });
+        let mut selected = run["snapshot"]["skills"].clone();
+        crate::skills::retain_matching(&mut selected, &prepared["skills"]);
+        assert_eq!(selected, json!([{ "name": "review", "bundle": "pinned" }]));
+        let mut chat = json!({ "execution": { "text": "continue" } });
+        native_chat_privileges(&mut chat, &run, &json!({ "mode": "protected" }), &prepared);
+        let instructions = text(&chat, "instructions");
+        assert!(instructions.contains("/installed/review"));
+        assert!(!instructions.contains("/removed"));
+        assert!(!instructions.contains("/changed"));
     }
 
     #[test]

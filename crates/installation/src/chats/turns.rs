@@ -990,6 +990,15 @@ pub(super) fn launch_turn(
     } else {
         input.to_owned()
     };
+    // A live environment still has its original mount. Only invoke skills
+    // both selected for this turn and present there at the selected revision.
+    if run.is_some()
+        && let Some(checkpoint) = RunCheckpoint::load_in(db, chat_id)?
+        && checkpoint.held_environment.is_some()
+        && let Some(prepared) = checkpoint.prepared()
+    {
+        crate::skills::retain_matching(&mut snapshot["snapshot"]["skills"], &prepared["skills"]);
+    }
     let mut model_input = with_invoked_skills(&input, &snapshot["snapshot"]["skills"]);
     // A person's follow-up replaced the agent's own wait: the next input names it.
     if !waking

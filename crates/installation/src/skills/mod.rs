@@ -65,6 +65,20 @@ pub fn mentions(text: &str, names: &[&str]) -> Vec<String> {
     found
 }
 
+/// A held runner cannot replace its skill mount. Match on the frozen
+/// revision as well as the name to avoid advertising an obsolete version.
+pub(crate) fn retain_matching(skills: &mut Value, available: &Value) {
+    if let Some(items) = skills.as_array_mut() {
+        items.retain(|skill| {
+            available
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|other| skill["name"] == other["name"] && skill["bundle"] == other["bundle"])
+        });
+    }
+}
+
 pub(crate) use cairn_contracts::SkillMetadata as Metadata;
 
 pub(crate) fn metadata(content: &str) -> Result<Metadata> {
