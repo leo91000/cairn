@@ -1320,9 +1320,10 @@ function reveal(reference: { itemId: string, replyEventId: number | null }) {
   // The closing drawer restores its opener first. Focus the linked reply afterwards.
   void nextTick(() => {
     reply.focus({ preventScroll: true })
-    // Laying out older replies can move the browser's anchor. Start the smooth
-    // jump from that measured position so its first scroll never resumes following.
+    // Measuring deferred replies can shorten the conversation. Release the old
+    // range before jumping so a later clamp cannot cancel WebKit's smooth scroll.
     if (scroller.value) {
+      measureScrollExtent(scroller.value)
       assigned = scroller.value.scrollTop
       lastTop = assigned
     }
