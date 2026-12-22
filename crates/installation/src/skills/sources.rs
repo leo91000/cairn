@@ -493,6 +493,9 @@ pub(crate) async fn import(
 pub async fn attach(s: &Service, skills: &mut [Value]) -> Result<()> {
     let records = s.store.read(|db| db.skill_sources()).await?;
     for skill in skills {
+        if text(skill, "path").starts_with("repository:") {
+            continue;
+        }
         let record = records.get(&(
             text(skill, "scope").to_owned(),
             text(skill, "name").to_owned(),

@@ -124,6 +124,7 @@ impl Service {
             })
             .await?;
 
+        self.skill_repositories.prune().await;
         continuation::prune_wait_checks(&self.wait_checks, &chats);
         for chat in chats {
             // Before anything holds the conversation (deletion, cleaning, a pending agent
@@ -355,16 +356,14 @@ impl Service {
 
         // Choose the final prefix before claiming it in the database. Messages
         // omitted from this write stay queued unless an earlier write claimed them.
-        let skills = &run["snapshot"]["skills"];
         let mut steering = Vec::new();
         let mut encoded_bytes = 2;
         for (index, candidate) in candidates.iter().enumerate() {
             let mut message = candidate.clone();
-            if index < message_count {
-                message["text"] = with_invoked_skills(text(&message, "text"), skills).into();
-                if let Some(turn) = run["chatExecution"]["messageId"].as_str() {
-                    message["inboxTurn"] = turn.into();
-                }
+            if index < message_count
+                && let Some(turn) = run["chatExecution"]["messageId"].as_str()
+            {
+                message["inboxTurn"] = turn.into();
             }
             encoded_bytes += serde_json::to_vec(&message)?.len() + usize::from(index != 0);
             if encoded_bytes > crate::chat_inbox::ADAPTER_LIMIT {
@@ -428,7 +427,13 @@ impl Service {
             "agentId": chat.agent_id,
             "projectId": chat.project_id,
         });
-        let mut snapshot = self.snapshot(task).await?;
+        let request = format!("{}/{}", chat.id, text(&message, "id"));
+        let result = self.turn_snapshot(task, Some(&request), run.as_ref()).await;
+        if matches!(result, Ok(None)) {
+            return Ok(());
+        }
+        self.skill_repositories.finish(&request).await;
+        let (mut snapshot, proofs) = result?.expect("pending refresh returned above");
         snapshot["snapshot"]["delegation"] = crate::delegation::role(
             &serde_json::to_value(&chat)?,
             &snapshot["snapshot"]["agent"],
@@ -454,7 +459,12 @@ impl Service {
             None
         };
         self.store
-            .transaction(move |db| launch_turn(db, &chat_id, run, message, snapshot))
+            .transaction(move |db| {
+                for proof in proofs {
+                    proof.authorize(db)?;
+                }
+                launch_turn(db, &chat_id, run, message, snapshot)
+            })
             .await
     }
 }

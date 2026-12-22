@@ -1,6 +1,7 @@
 pub mod bundle;
 pub mod diff;
 pub(crate) mod lifecycle;
+pub(crate) mod repository;
 pub mod sources;
 pub mod sql;
 mod usage;
@@ -64,9 +65,35 @@ pub fn mentions(text: &str, names: &[&str]) -> Vec<String> {
     found
 }
 
+/// Shared workspaces use the selection order to number their skill directories.
+pub(crate) fn same_selection(selected: &Value, installed: &Value) -> bool {
+    let (Some(selected), Some(installed)) = (selected.as_array(), installed.as_array()) else {
+        return false;
+    };
+    selected.len() == installed.len()
+        && selected
+            .iter()
+            .zip(installed)
+            .all(|(a, b)| a["name"] == b["name"] && a["bundle"] == b["bundle"])
+}
+
+/// An isolated runner can retain its original skill mount. Match on the frozen
+/// revision as well as the name to avoid advertising an obsolete version.
+pub(crate) fn retain_matching(skills: &mut Value, available: &Value) {
+    if let Some(items) = skills.as_array_mut() {
+        items.retain(|skill| {
+            available
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|other| skill["name"] == other["name"] && skill["bundle"] == other["bundle"])
+        });
+    }
+}
+
 pub(crate) use cairn_contracts::SkillMetadata as Metadata;
 
-pub(crate) fn metadata(content: &str) -> Result<Metadata> {
+fn frontmatter(content: &str) -> Result<Value> {
     if content.len() > 100000 {
         return Err(Error::bad("Skill is too large (maximum 100 KB)."));
     }
@@ -81,8 +108,17 @@ pub(crate) fn metadata(content: &str) -> Result<Metadata> {
         })
         .map(|(index, _)| index)
         .ok_or_else(missing)?;
-    let data: Value = serde_yaml_ng::from_str(&body[..end])
-        .map_err(|_| Error::bad("Invalid YAML frontmatter."))?;
+    serde_yaml_ng::from_str(&body[..end]).map_err(|_| Error::bad("Invalid YAML frontmatter."))
+}
+
+/// Use the frozen manifest, including for conversations saved before this flag was supported.
+pub(crate) fn manual_only(skill: &Value) -> bool {
+    let content = text(skill, "content");
+    frontmatter(content).is_ok_and(|data| data["disable-model-invocation"] == true)
+}
+
+pub(crate) fn metadata(content: &str) -> Result<Metadata> {
+    let data = frontmatter(content)?;
     let description = text(&data, "description");
     if !data["name"].is_string() || description.trim().is_empty() {
         return Err(Error::bad(

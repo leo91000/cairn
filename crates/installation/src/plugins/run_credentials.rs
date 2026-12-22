@@ -24,13 +24,17 @@ pub struct GitAccess {
     pub password: String,
 }
 
+fn covers_prefix(prefix: &str, remote: &str) -> bool {
+    remote == prefix
+        || remote
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 impl GitAccess {
     /// Whether a remote URL is served under this prefix.
     pub fn covers(&self, remote: &str) -> bool {
-        remote == self.url
-            || remote
-                .strip_prefix(&self.url)
-                .is_some_and(|rest| rest.starts_with('/'))
+        covers_prefix(&self.url, remote)
     }
 
     /// A line of a Git credential-store file.
@@ -603,6 +607,63 @@ fn fetch_access(project: &Value, order: &[(String, Vec<GitAccess>)]) -> Vec<GitA
         }
     }
     output
+}
+
+/// Operator-enabled repository skills use host fetch credentials before
+/// there is a run. Keep proofs for the matching suppliers, never their
+/// credentials, across scheduling ticks and through admission.
+pub(crate) async fn skill_fetch(
+    s: &Service,
+    project: &cairn_contracts::Project,
+) -> Result<(Vec<GitAccess>, Authority)> {
+    let id = project.id.to_string();
+    let revision = project.revision.clone();
+    let project_guard = Authority::default().with_guard(move |db| {
+        if db
+            .project(&id)?
+            .is_none_or(|current| current.revision != revision)
+        {
+            return Err(Error::conflict("Project changed while refreshing skills."));
+        }
+        Ok(())
+    });
+    let mut suppliers = Vec::new();
+    let mut order = Vec::new();
+    for (package, connections) in instances(s).await? {
+        let covers = package
+            .manifest
+            .run_credentials
+            .as_ref()
+            .is_some_and(|run| {
+                run.git
+                    .iter()
+                    .any(|git| covers_prefix(&git.url, &project.origin))
+            });
+        if !covers {
+            continue;
+        }
+        for connection in connections {
+            let authority = super::management::Authority::host_fetch(
+                project_guard.clone(),
+                connection.clone(),
+                &package,
+            );
+            authority.recheck(s).await?;
+            let rendered = render_instance(s, &package, &connection, Some(&authority)).await?;
+            if rendered.git.iter().any(|git| git.covers(&project.origin)) {
+                order.push((connection.id, rendered.git));
+                suppliers.push(authority);
+            }
+        }
+    }
+    let proof = project_guard.with_guard(move |db| {
+        for supplier in &suppliers {
+            supplier.authorize(db)?;
+        }
+        Ok(())
+    });
+    proof.recheck(s).await?;
+    Ok((fetch_access(&serde_json::to_value(project)?, &order), proof))
 }
 
 /// Credentials for the host's own fetch of one project, outside any run: imports

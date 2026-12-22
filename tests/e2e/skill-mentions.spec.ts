@@ -11,7 +11,7 @@ const skill = (name: string, description: string) => `---\nname: ${name}\ndescri
 test('typing $ suggests skills, inserts one with the keyboard and invokes it for the agent', async ({ page, workspace }) => {
   test.setTimeout(90000)
   await workspace.api('/api/skills/global/review', 'PUT', { content: skill('review', 'Review the current changes before shipping') })
-  await workspace.api('/api/skills/global/deploy-app', 'PUT', { content: skill('deploy-app', 'Publish a release') })
+  await workspace.api('/api/skills/global/deploy-app', 'PUT', { content: skill('deploy-app', 'Publish a release').replace('name:', 'disable-model-invocation: true\nname:') })
   const chat = await workspace.api('/api/chats', 'POST', {})
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)

@@ -88,6 +88,18 @@ pub(super) async fn restore(
     if let Some(authorization) = authorization {
         authorization.recheck().await?;
     }
+    // A shared workspace can refresh its local copies. An initialized VM
+    // keeps the original skill tree even when credentials are reimported.
+    let selected = &run["snapshot"]["skills"];
+    if !is_isolated
+        && selected.is_array()
+        && !crate::skills::same_selection(selected, &prepared["skills"])
+    {
+        prepared["skills"] = super::home::frozen_skills(run, config).await?;
+        if let Some(authorization) = authorization {
+            authorization.recheck().await?;
+        }
+    }
     Ok(prepared)
 }
 

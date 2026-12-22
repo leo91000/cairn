@@ -107,6 +107,7 @@ pub(super) fn steering_candidates(
     }
     let held = held_answers(db, chat_id, paused)?;
     let mut steering = Vec::new();
+    let mut checkpoint = None;
     for mut message in db.conversation_messages(chat_id)? {
         let pending =
             message.status == MessageStatus::Queued || message.status == MessageStatus::Sending;
@@ -118,8 +119,35 @@ pub(super) fn steering_candidates(
             && steering_fits_turn(db, &message, run)?
         {
             message.status = MessageStatus::Sending;
-            // Common questionnaire replies are delivered as structured text;
-            // the persisted answer map is not needed by any native adapter.
+            if message.text.contains('$') {
+                let selected = &run["snapshot"]["skills"];
+                let mut input = with_invoked_skills(&message.text, selected);
+                let requested = manual_mentions(selected, &message);
+                if !requested.is_empty()
+                    && crate::conversation_writers::person(db, chat_id, &message.id)?.is_some()
+                {
+                    if checkpoint.is_none() {
+                        checkpoint = RunCheckpoint::load_in(db, chat_id)?;
+                    }
+                    let Some(prepared) = checkpoint.as_ref().and_then(|saved| saved.prepared())
+                    else {
+                        break;
+                    };
+                    // A shared refresh can move even an unchanged revision to a
+                    // different slot. Wait for the new layout to be published.
+                    let installed = &prepared["skills"];
+                    if prepared["isolated"] == false
+                        && !crate::skills::same_selection(selected, installed)
+                    {
+                        break;
+                    }
+                    let Some(annotated) = manual_invocation(&input, &requested, installed) else {
+                        break;
+                    };
+                    input = annotated;
+                }
+                message.text = input;
+            }
             message.answers = None;
             steering.push(serde_json::to_value(message)?);
         }
@@ -990,6 +1018,15 @@ pub(super) fn launch_turn(
     } else {
         input.to_owned()
     };
+    // An isolated workspace retains its mounted skills across turns, even
+    // when an initialized Firecracker disk resumes without a live runner.
+    if run.is_some()
+        && let Some(checkpoint) = RunCheckpoint::load_in(db, chat_id)?
+        && let Some(prepared) = checkpoint.prepared()
+        && prepared["isolated"] == true
+    {
+        crate::skills::retain_matching(&mut snapshot["snapshot"]["skills"], &prepared["skills"]);
+    }
     let mut model_input = with_invoked_skills(&input, &snapshot["snapshot"]["skills"]);
     // A person's follow-up replaced the agent's own wait: the next input names it.
     if !waking
