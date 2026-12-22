@@ -505,6 +505,15 @@ fn measure_with_seen(
             continue;
         }
         if metadata.is_dir() {
+            // A bounded staging root already measured under its receipt
+            // may now have additional children or its published name.
+            if matches!(basis, Measurement::Logical)
+                && seen
+                    .as_ref()
+                    .is_some_and(|seen| seen.contains(&(metadata.dev(), metadata.ino())))
+            {
+                continue;
+            }
             if matches!(
                 basis,
                 Measurement::ExclusiveCredit | Measurement::Reclaimable

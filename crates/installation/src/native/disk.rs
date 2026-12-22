@@ -419,7 +419,13 @@ fn measure_usage(
     let mut used = 0u64;
     let mut dedicated_pool = None;
     let mut commitments = AllowanceCommitments::default();
-    if include_reservations && let Some(_inventory) = ReceiptInventory::read(state)? {
+    let inventory = if include_reservations {
+        ReceiptInventory::read(state)?
+    } else {
+        None
+    };
+    let mut staged_roots = Vec::new();
+    if inventory.is_some() {
         for (path, reservation) in preparations(state)? {
             let mut unspent_pool_staging = None;
             let materialized = match &reservation.staging {
@@ -434,6 +440,18 @@ fn measure_usage(
                         // On this device the later statvfs includes written
                         // blocks, including non-pathname allocations.
                         0
+                    } else if reservation.bytes != 0
+                        && let Some(root) = staging.inventory_root()?
+                    {
+                        // A bounded tree may gain files or move into place
+                        // between passes. Count its maximum once and retain
+                        // the inode so it cannot be reused under the scan.
+                        use std::os::fd::AsRawFd;
+                        let pinned = PathBuf::from(format!("/proc/self/fd/{}/.", root.as_raw_fd()));
+                        let bytes = size(&pinned, false, &mut seen)?;
+                        seen.insert((root.metadata()?.dev(), staging.inode));
+                        staged_roots.push(root);
+                        bytes
                     } else {
                         size(&staging.path, false, &mut seen)?
                     }
@@ -457,6 +475,8 @@ fn measure_usage(
         }
     }
     used = used.saturating_add(size(data, false, &mut seen)?);
+    drop(staged_roots);
+    drop(inventory);
     for entry in std::fs::read_dir(state)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -618,6 +638,45 @@ impl StagingReceipt {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
         }
+    }
+
+    // Initial seed publication renames the tree before syncing the parent.
+    // Reconcile that window by the recorded identity, never by name alone.
+    fn inventory_root(&self) -> Result<Option<std::fs::File>> {
+        use std::os::unix::fs::DirEntryExt;
+        match self.open() {
+            Ok(root) => return Ok(self.owns(&root)?.then_some(root)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let entries = match std::fs::read_dir(self.path.parent().expect("validated staging parent"))
+        {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.ino() != self.inode
+                || !entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| crate::validation::uuid(name).is_ok())
+            {
+                continue;
+            }
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(entry.path())
+            {
+                Ok(root) if self.owns(&root)? => return Ok(Some(root)),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(None)
     }
 
     fn validate_location(&self, parent: &Path) -> Result<()> {
@@ -819,10 +878,15 @@ impl Preparation {
     }
 
     /// Arm retirement before creating any public links, including when a
-    /// subsequent pin or durability barrier fails. Lock only during removal.
+    /// subsequent pin or durability barrier fails. Drain scans that may
+    /// have started before all private inodes existed. New scans see the
+    /// complete staged set and deduplicate any public hard links by inode.
     pub(crate) fn publishing_links(&mut self) -> Result<()> {
         let receipts = self.path.parent().expect("preparation directory");
-        self.linked_publication = Some(ReceiptInventory(std::fs::File::open(receipts)?));
+        let directory = std::fs::File::open(receipts)?;
+        directory.lock()?;
+        directory.unlock()?;
+        self.linked_publication = Some(ReceiptInventory(directory));
         Ok(())
     }
 
@@ -1445,6 +1509,36 @@ mod tests {
                 .workloads
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_stage_is_counted_once_across_growth_and_seed_rename() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        let state = root.path().join("state");
+        let stage = data.join("runs/.cairn-seed-private");
+        std::fs::create_dir_all(&stage)?;
+        std::fs::create_dir(&state)?;
+        let seed =
+            Preparation::reserve_staging(&state, &crate::config::id(), MIB, &data, &stage, None)
+                .await?;
+        let peer = Preparation::reserve_on(&state, &crate::config::id(), MIB, &data).await?;
+        let receipt = seed.staging.as_ref().unwrap();
+        let tree = receipt.inventory_root()?.unwrap();
+        let mut seen = std::collections::HashSet::from([(tree.metadata()?.dev(), receipt.inode)]);
+        std::fs::write(stage.join("late"), b"new file after receipt scan")?;
+        std::fs::write(data.join("unrelated"), b"peer")?;
+        assert_eq!(
+            super::super::workspace::measure_unique(&data, false, &mut seen, None)?,
+            4
+        );
+
+        let published = data.join("runs").join(crate::config::id());
+        std::fs::rename(&stage, &published)?;
+        assert_eq!(usage_except(&data, &state, &peer.path)?, MIB + 4);
+        std::fs::File::create(published.join("larger"))?.set_len(2 * MIB)?;
+        assert!(usage_except(&data, &state, &peer.path)? > 2 * MIB);
+        Ok(())
     }
 
     #[tokio::test]
