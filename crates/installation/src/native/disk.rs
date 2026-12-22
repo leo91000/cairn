@@ -46,6 +46,10 @@ async fn staging_lock_path(state: &Path, run: &str) -> Result<PathBuf> {
     Ok(locks.join(run))
 }
 
+pub(crate) fn archive_allocation_unit(directory: &Path) -> Result<u64> {
+    super::quota::staging_allocation_unit(directory).ok_or_else(super::ingress::capacity_refusal)
+}
+
 pub(crate) const METADATA_RESERVE: u64 = MIB;
 
 pub(crate) fn available(limit: u64, used: u64) -> u64 {

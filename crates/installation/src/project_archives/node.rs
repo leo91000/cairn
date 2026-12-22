@@ -4,11 +4,19 @@ use crate::{
     nodes::workspace::{await_preparation, check_preparing},
 };
 use futures_util::StreamExt;
+use std::os::unix::fs::MetadataExt;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
-const ENTRY_OVERHEAD: u64 = 5120;
+const DEFAULT_BLOCK: u64 = 4096;
+const ENTRY_OVERHEAD: u64 = DEFAULT_BLOCK + 1024;
 const ARCHIVE_STAGING_OVERHEAD: u64 = 2 * ENTRY_OVERHEAD;
+
+// Each distinct ZIP can allocate its own full cluster, even for one byte.
+// Preserve the separate directory allowance on large-allocation filesystems.
+fn archive_overhead(unit: u64) -> Result<u64> {
+    add_bytes(ARCHIVE_STAGING_OVERHEAD, unit.saturating_sub(DEFAULT_BLOCK))
+}
 
 // The first entry allowance includes the private directory. statvfs
 // already excludes its allocated blocks, unlike the file-only tree walk.
@@ -38,11 +46,17 @@ async fn download(
             // Capture accounting only after cleanup/pruning, against this download's
             // inode. Old cache removals cannot hide newly allocated payload bytes.
             if admission.is_none() {
-                let budget = crate::native::ingress::Admission::staging(
+                let mut budget = crate::native::ingress::Admission::staging(
                     root,
                     &crate::native::state_dir(),
                     target,
                 )?;
+                let unit =
+                    crate::native::disk::archive_allocation_unit(&root.join("project-archives"))?;
+                let padding = unit.saturating_sub(DEFAULT_BLOCK);
+                if padding > 0 {
+                    budget.admit(padding)?;
+                }
                 admission = Some(budget);
             }
             admission.as_mut().unwrap().admit(bytes)
@@ -403,13 +417,6 @@ async fn stage_files(
     }
 
     let required = archive_staging_bytes(descriptors, &downloads, active)?;
-    let overhead = (downloads.len() as u64).saturating_mul(ARCHIVE_STAGING_OVERHEAD);
-    let peak = add_bytes(required, overhead)?;
-    let minimum = if archive_only && active {
-        peak
-    } else {
-        required
-    };
     // The generation file itself consumes headroom on the first write.
     // Include it before deciding whether the full receipt fits.
     let _writer = if downloads.is_empty() {
@@ -418,6 +425,28 @@ async fn stage_files(
         Some(crate::native::disk::begin_independent_storage_write(&state).await?)
     };
     let mut available = await_preparation(stop, budget()).await?;
+    let staging = if downloads.is_empty() {
+        None
+    } else {
+        Some(
+            tempfile::Builder::new()
+                .prefix(crate::native::disk::SEED_TEMP_PREFIX)
+                .tempdir_in(data.join("runs"))?,
+        )
+    };
+    let per_zip = if let Some(directory) = &staging {
+        archive_overhead(crate::native::disk::archive_allocation_unit(
+            directory.path(),
+        )?)?
+    } else {
+        0
+    };
+    let peak = add_bytes(required, (downloads.len() as u64).saturating_mul(per_zip))?;
+    let minimum = if archive_only && active {
+        peak
+    } else {
+        required
+    };
     if minimum > available {
         reclaim(&data, minimum - available).await?;
         // A logical eviction need not release the same physical capacity.
@@ -427,15 +456,11 @@ async fn stage_files(
         }
     }
 
-    if downloads.is_empty() {
+    let Some(staging) = staging else {
         return Ok(());
-    }
-    let staging = tempfile::Builder::new()
-        .prefix(crate::native::disk::SEED_TEMP_PREFIX)
-        .tempdir_in(data.join("runs"))?;
+    };
     let admission =
         crate::native::ingress::Admission::archive_staging(&data, &state, staging.path(), active)?;
-    use std::os::unix::fs::MetadataExt;
     let directory_credit = archive_directory_credit(staging.path().metadata()?.blocks());
     let unwritten = peak - directory_credit;
     let reserved = if peak <= available && admission.reserve_staging(unwritten)? {
@@ -472,8 +497,7 @@ async fn stage_files(
         let mut first_credit = directory_credit;
         for descriptor in &downloads {
             check_preparing(stop)?;
-            admission
-                .admit_archive(ARCHIVE_STAGING_OVERHEAD - std::mem::take(&mut first_credit))?;
+            admission.admit_archive(per_zip - std::mem::take(&mut first_credit))?;
             tokio::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -741,6 +765,17 @@ mod tests {
             peak - archive_directory_credit(128),
             payload + ENTRY_OVERHEAD
         );
+    }
+
+    #[test]
+    fn large_clusters_are_reserved_per_zip_before_a_peer_can_claim_space() {
+        let cluster = 64 * 1024;
+        let per_zip = 1024 + archive_overhead(cluster).unwrap();
+        let unwritten = 2 * per_zip - archive_directory_credit(cluster / 512);
+        assert!(unwritten >= 2 * cluster);
+        let free = 2 * cluster;
+        assert!(free.saturating_sub(unwritten) < 100 * 1024);
+        assert_eq!(archive_overhead(4096).unwrap(), ARCHIVE_STAGING_OVERHEAD);
     }
 
     #[test]
