@@ -101,6 +101,7 @@ pub(crate) struct Admission {
     credit_progress: bool,
     staging_reservation: bool,
     archive_budget: Option<std::fs::File>,
+    negotiated_archive: bool,
     submitted: u64,
     observation: Observation,
 }
@@ -151,11 +152,12 @@ impl Admission {
             None
         };
         let mut admission = Self::staging_with_sample(data, state, target, sample)?;
-        if negotiated {
-            admission.archive_budget = Some(std::fs::File::open(
-                state.join(crate::microvm::budget::FILE),
-            )?);
-        }
+        // The first growth reply can activate allowances mid-transfer.
+        // Pin the generation even while still using legacy accounting.
+        admission.archive_budget = Some(std::fs::File::open(
+            state.join(crate::microvm::budget::FILE),
+        )?);
+        admission.negotiated_archive = negotiated;
         Ok(admission)
     }
 
@@ -254,6 +256,7 @@ impl Admission {
             credit_progress: false,
             staging_reservation: false,
             archive_budget: None,
+            negotiated_archive: false,
             submitted: 0,
             observation: Observation {
                 at: measured,
@@ -314,12 +317,8 @@ impl Admission {
     /// Physical free space already reflects our blocks, so only peer claims
     /// can still consume it before we retire the receipt.
     pub(crate) fn for_staging_commit(self, target: &Path) -> Result<Self> {
-        let mut current = Self::archive_staging(
-            &self.data,
-            &self.state,
-            target,
-            self.archive_budget.is_some(),
-        )?;
+        let mut current =
+            Self::archive_staging(&self.data, &self.state, target, self.negotiated_archive)?;
 
         self.check_archive_limit(current.limit)?;
         current.progress = self.progress;
@@ -350,8 +349,6 @@ impl Admission {
             {
                 return Err(capacity_refusal());
             }
-        } else if limit < self.limit && disk::active_allowances_only(&self.state) {
-            return Err(capacity_refusal());
         }
         Ok(())
     }
@@ -392,7 +389,7 @@ impl Admission {
 
         if self.observation.at.elapsed() >= Duration::from_millis(250) {
             let started = Instant::now();
-            let used = if self.archive_budget.is_some() {
+            let used = if self.negotiated_archive {
                 disk::actual_usage_sync(&self.data, &self.state)?
             } else if self.staging_reservation {
                 let progress = self
@@ -578,6 +575,7 @@ mod tests {
         let original = br#"{"slots":4,"limits":{"cpu":2,"diskMiB":128,"memoryMiB":1024},"nativeModeProtocol":1}"#;
         std::fs::write(&budget, original)?;
         let admission = Admission::archive_staging(&data, &state, &target, true)?;
+        let legacy = Admission::archive_staging(&data, &state, &target, false)?;
         let archive = disk::Preparation::reserve_staging(
             &state,
             &crate::config::id(),
@@ -588,6 +586,8 @@ mod tests {
         )
         .await?;
         let mut admission = admission.with_new_reservation(&archive)?;
+        let mut upgrading = legacy.with_new_reservation(&archive)?;
+        disk::use_active_allowances(&state).await?;
 
         crate::native::atomic_write(
             &budget,
@@ -598,7 +598,9 @@ mod tests {
                 .await?;
         crate::native::atomic_write(&budget, original).await?;
         assert_eq!(admission.admit_archive(1).unwrap_err().status, 507);
+        assert_eq!(upgrading.admit_archive(1).unwrap_err().status, 507);
         assert!(matches!(admission.for_staging_commit(&target), Err(error) if error.status == 507));
+        assert!(matches!(upgrading.for_staging_commit(&target), Err(error) if error.status == 507));
         Ok(())
     }
 
