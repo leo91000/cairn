@@ -18,7 +18,7 @@ use std::{
     pin::Pin,
     time::Duration,
 };
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{process::Command, sync::mpsc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 mod receipts;
@@ -1189,7 +1189,7 @@ impl Chat<'_> {
         Ok((turns, paginated))
     }
 
-    async fn execute(&mut self, plan: &Value) -> Result<()> {
+    async fn execute(&mut self, plan: &Value, sandbox_probe: Option<Command>) -> Result<()> {
         self.planning = plan["planning"] == true;
         let effort = self.effort(plan).await;
         let resume = plan["sessionId"].is_string();
@@ -1300,6 +1300,10 @@ impl Chat<'_> {
                 }
                 return self.finish(plan).await;
             }
+        }
+        // Replaying a completed turn above never needs a shell.
+        if let Some(probe) = sandbox_probe {
+            check_native_sandbox(probe).await?;
         }
         self.start_turn(plan, &effort, previous.is_some()).await?;
         self.wait(plan).await
@@ -1915,13 +1919,13 @@ fn keep_item(turn: &mut Value, item: &Value) -> Result<()> {
 
 /// Exercise the installed Codex launcher in the actual native environment. It
 /// can use a bundled bwrap, and a system bwrap on PATH may still be unusable.
-async fn check_native_sandbox(config: &Config, home: &Path, plan: &Value) -> Result<()> {
+fn native_sandbox_probe(config: &Config, home: &Path, plan: &Value) -> Option<Command> {
     let sandbox = text(plan, "sandbox");
     if plan["backend"] != "native"
         || !matches!(sandbox, "workspace-write" | "read-only")
         || compacting(plan)
     {
-        return Ok(());
+        return None;
     }
 
     let args = [
@@ -1931,12 +1935,15 @@ async fn check_native_sandbox(config: &Config, home: &Path, plan: &Value) -> Res
         "--".into(),
         "/bin/true".into(),
     ];
-    let probe = command(
+    Some(command(
         &config.codex_bin,
         &args,
         &codex_environment(config, home),
         Some(Path::new(text(plan, "cwd"))),
-    );
+    ))
+}
+
+async fn check_native_sandbox(probe: Command) -> Result<()> {
     let output = bounded_output(probe, Duration::from_secs(10), 8192).await?;
     if !output.success {
         if crate::run_output::reports_disk_error(&output.stderr, true, true) {
@@ -1957,7 +1964,14 @@ pub async fn run(
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    check_native_sandbox(config, home, &plan).await?;
+    // Fail before creating a new thread. On resume, first allow recovery
+    // of a saved reply without submitting another turn.
+    let mut sandbox_probe = native_sandbox_probe(config, home, &plan);
+    if !plan["sessionId"].is_string()
+        && let Some(probe) = sandbox_probe.take()
+    {
+        check_native_sandbox(probe).await?;
+    }
 
     let mut args = plan["args"]
         .as_array()
@@ -1977,7 +1991,16 @@ pub async fn run(
                 return Err(error);
             }
         };
-    let result = run_session(&mut session, home, plan, events, cancel, false).await;
+    let result = run_session(
+        &mut session,
+        home,
+        plan,
+        events,
+        cancel,
+        false,
+        sandbox_probe,
+    )
+    .await;
     crate::performance::wait("codex_shutdown", session.close()).await;
     result
 }
@@ -1991,6 +2014,7 @@ async fn run_session(
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
     reusable: bool,
+    sandbox_probe: Option<Command>,
 ) -> Result<()> {
     let mut auth = crate::accounts::codex::Client::new(home);
     if home.join("cairn-managed-auth").exists() && auth.is_none() {
@@ -2042,7 +2066,7 @@ async fn run_session(
         sides: HashMap::new(),
         samples: FuturesUnordered::new(),
     };
-    let mut result = chat.execute(&plan).await;
+    let mut result = chat.execute(&plan, sandbox_probe).await;
     // EOF, cancellation and transport errors can end without another provider
     // notification. Preserve the last accepted text before reporting the failure.
     if let Err(error) = chat.flush_text().await

@@ -242,7 +242,7 @@ async fn execute_lease(
     let run_id = crate::performance::identity(text(&plan, "runId"));
     let attempt_id = crate::performance::identity(text(&plan, "attemptId"));
     let span = tracing::info_span!(target: "cairn_performance", "agent_attempt", run_id, attempt_id, resident = true);
-    let run = run_session(session, home, plan, events, cancel.clone(), true).instrument(span);
+    let run = run_session(session, home, plan, events, cancel.clone(), true, None).instrument(span);
     tokio::pin!(run);
     let mut disconnected = false;
     let mut failure = None;

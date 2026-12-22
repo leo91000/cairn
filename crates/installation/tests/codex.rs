@@ -2118,6 +2118,7 @@ async fn dispatched_native_input_is_reconciled_before_turn_start() {
         "empty-turn",
         "conflicting",
         "completed",
+        "interrupted-without-sandbox",
         "absent",
         "duplicate",
         "unrelated",
@@ -2184,7 +2185,9 @@ async fn dispatched_native_input_is_reconciled_before_turn_start() {
                 history["turns"][0]["items"][0]["clientId"] = "input".into();
                 history["turns"].as_array_mut().unwrap().push(turn);
             }
-            "present" | "completed" => history["turns"].as_array_mut().unwrap().push(turn),
+            "present" | "completed" | "interrupted-without-sandbox" => {
+                history["turns"].as_array_mut().unwrap().push(turn);
+            }
             "unreadable" => history["turns"][0]["items"][0] = json!({}),
             "changed" => history["fixtureHeaderRevision"] = "changed".into(),
             "wrong-thread" => history["id"] = "unrelated".into(),
@@ -2204,6 +2207,11 @@ async fn dispatched_native_input_is_reconciled_before_turn_start() {
                 "attachments": [], "recovery": true,
             },
         });
+        // The app-server fixture rejects the Codex sandbox command. Reading
+        // a completed reply still works. Continuing a turn requires the sandbox.
+        if matches!(case, "completed" | "interrupted-without-sandbox") {
+            plan["sandbox"] = "workspace-write".into();
+        }
         let (events, mut replay) = tokio::sync::mpsc::channel(64);
         let result = chat_process::run(
             &config,
@@ -2215,6 +2223,11 @@ async fn dispatched_native_input_is_reconciled_before_turn_start() {
         .await;
         let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         let turns = saved["turns"].as_array().unwrap();
+        if case == "interrupted-without-sandbox" {
+            assert!(result.unwrap_err().message.contains("bubblewrap"));
+            assert_eq!(saved["turns"], history["turns"]);
+            continue;
+        }
         if case == "recovered-plan" {
             result.unwrap();
             assert_eq!(saved["turns"], history["turns"]);
