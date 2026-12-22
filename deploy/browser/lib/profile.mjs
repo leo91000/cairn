@@ -237,20 +237,31 @@ async function channelRequest({
     redirect: 'error',
     signal: AbortSignal.timeout(60000),
   })
-  const payload = await response.json().catch(() => null)
+  let payload = null
+  let unreadable = null
+  try {
+    payload = await response.json()
+  }
+  catch (error) {
+    unreadable = error
+  }
+
   if (!response.ok) {
     const error = new Error(payload?.error || `Browser profile sync failed (HTTP ${response.status}).`)
     error.httpStatus = response.status
     throw error
   }
 
+  // A success whose body was lost or truncated is an unknown outcome, like a reset.
+  if (unreadable || !payload || typeof payload !== 'object')
+    throw new Error('Browser profile sync response was lost.')
   return payload
 }
 
-// A request that never produced an HTTP response (timeout, connection reset) may still
-// have been applied by the server.
+// The server may have applied a request that produced no readable response: a timeout,
+// a reset, a truncated body, or a relay that lost the connection (502-504).
 function isTransportFailure(error) {
-  return error?.httpStatus === undefined
+  return error?.httpStatus === undefined || [502, 503, 504].includes(error.httpStatus)
 }
 
 export async function pullProfile({
@@ -351,8 +362,14 @@ export async function pushProfile({
   fetchImpl = globalThis.fetch,
 }) {
   const sha256 = createHash('sha256').update(archive).digest('hex')
+  const committed = (payload) => {
+    if (typeof payload?.revision !== 'string' || !payload.revision)
+      throw new Error('Browser profile save was not confirmed.')
+    return payload
+  }
+
   if (archive.length <= TRANSFER_CHUNK_BYTES) {
-    return channelRequest({
+    return committed(await channelRequest({
       body: {
         action: 'push_commit',
         leaseId,
@@ -364,7 +381,7 @@ export async function pushProfile({
       origin,
       token,
       fetchImpl,
-    })
+    }))
   }
 
   const started = await channelRequest({
@@ -397,7 +414,7 @@ export async function pushProfile({
     })
   }
 
-  return channelRequest({
+  return committed(await channelRequest({
     body: {
       action: 'push_commit',
       leaseId,
@@ -407,7 +424,7 @@ export async function pushProfile({
     origin,
     token,
     fetchImpl,
-  })
+  }))
 }
 
 export async function heartbeatProfileLease({

@@ -354,19 +354,68 @@ pub async fn sweep_orphaned_profiles(s: Arc<Service>) {
     agents.dedup();
     for agent_id in agents {
         let id = agent_id.clone();
-        let exists = s.store.read(move |db| Ok(db.agent(&id)?.is_some())).await;
-        if !matches!(exists, Ok(false)) {
-            continue;
-        }
+        let current = s
+            .store
+            .read(move |db| {
+                db.agent(&id)?
+                    .map(|_| db.browser_profile_row(&id))
+                    .transpose()
+            })
+            .await;
+        // An existing agent keeps the staged files of its recorded revision, which
+        // `pull_start` recovers; any other staged file belongs to a committed deletion.
+        let keep = match current {
+            Ok(None) => None,
+            Ok(Some(row)) => Some(row.map(|row| row.revision)),
+            Err(_) => continue,
+        };
         let data_dir = s.config.data_dir.clone();
-        let removed = tokio::task::spawn_blocking(move || {
-            remove_agent_profile_files_sync(&data_dir, &agent_id, None)
+        let removed = tokio::task::spawn_blocking(move || match keep {
+            None => remove_agent_profile_files_sync(&data_dir, &agent_id, None),
+            Some(revision) => {
+                remove_stale_staged_files_sync(&data_dir, &agent_id, revision.as_deref())
+            }
         })
         .await;
         if let Ok(Err(error)) = removed {
             tracing::warn!(%error, "could not remove an orphaned encrypted browser profile");
         }
     }
+}
+
+fn remove_stale_staged_files_sync(
+    data_dir: &Path,
+    agent_id: &str,
+    revision: Option<&str>,
+) -> std::io::Result<bool> {
+    let dir = profile_directory(data_dir);
+    let recoverable = revision.map(|revision| {
+        [
+            format!("{agent_id}.{revision}.enc.deleting"),
+            format!("{agent_id}.enc.deleting"),
+        ]
+    });
+    let mut removed = false;
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !name.ends_with(".deleting")
+            || !is_agent_profile_filename(&name, agent_id)
+            || recoverable
+                .as_ref()
+                .is_some_and(|names| names.contains(&name))
+        {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => removed = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(removed)
 }
 
 fn prune_expired(leases: &mut HashMap<String, ProfileLease>, timestamp: i64) {
@@ -622,8 +671,16 @@ impl BrowserProfiles {
         Fut: std::future::Future<Output = Result<(T, bool)>> + Send + 'static,
         T: Send + 'static,
     {
+        // An open browser would lose its unsaved session if its profile were set aside.
+        s.browser_profiles.prune_stale_lease(s, &agent_id).await?;
         let guard = {
             let mut state = s.browser_profiles.state.lock().unwrap();
+            prune_expired(&mut state.leases, now());
+            if state.leases.contains_key(&agent_id) {
+                return Err(Error::conflict(
+                    "This agent's browser profile is in use by an active conversation. Stop or finish it first.",
+                ));
+            }
             if state.committing.contains(&agent_id) || state.deleting.contains(&agent_id) {
                 return Err(Error::conflict(
                     "This agent's browser profile is being saved or deleted. Retry in a moment.",
@@ -860,6 +917,9 @@ impl BrowserProfiles {
 
         // On error the reservation guard releases the lease.
         let (row, plain) = load_result?;
+        // Access may have been revoked while the profile was read and decrypted: drop
+        // the lease of a run that is no longer live before publishing anything.
+        self.prune_stale_lease(s, agent_id).await?;
 
         let total_bytes = plain.as_ref().map_or(0, Vec::len);
         let sha256 = plain
@@ -887,7 +947,6 @@ impl BrowserProfiles {
             lease.expires_at = now() + LEASE_TTL_MS;
             lease.download = cached_download;
         }
-        reservation.armed = false;
 
         if row.is_some() {
             let agent_for_touch = agent_id.to_owned();
@@ -897,6 +956,7 @@ impl BrowserProfiles {
                 .await;
         }
 
+        reservation.armed = false;
         Ok(json!({
             "leaseId": lease_id,
             "revision": row.as_ref().map(|r| r.revision.as_str()),

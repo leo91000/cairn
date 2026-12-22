@@ -21,6 +21,7 @@ import {
 } from 'vitest'
 import { detectCaptchaFromMetadata, isCaptchaSelector } from '../../deploy/browser/lib/captcha.mjs'
 import {
+  isInside,
   parseEnvValue,
   readSecretFile,
   reserveUniquePath,
@@ -32,6 +33,7 @@ import {
   isIncludedProfilePath,
   packProfileDirectory,
   pullProfile,
+  pushProfile,
   unpackProfileArchive,
 } from '../../deploy/browser/lib/profile.mjs'
 import {
@@ -1919,6 +1921,87 @@ describe('patchright browser MCP helpers', () => {
     finally {
       await rm(dir, { recursive: true, force: true })
       await rm(staging, { recursive: true, force: true })
+    }
+  })
+
+  it('recovers lost pull responses, requires confirmed saves and keeps ".." names inside', async () => {
+    const keys = []
+    const replies = [
+      { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected end of JSON input') } },
+      { ok: false, status: 503, json: async () => ({ error: 'relay lost' }) },
+      { ok: true, status: 200, json: async () => ({ leaseId: 'lease-3', revision: null, totalBytes: 0 }) },
+    ]
+    const fetchImpl = vi.fn(async (_url, init) => {
+      keys.push(JSON.parse(init.body).acquisitionKey)
+      return replies.shift()
+    })
+    // The truncated body is retried once with the same key; the relay error after it is final.
+    await expect(pullProfile({ origin: 'http://127.0.0.1:5202', token: 't', fetchImpl })).rejects.toThrow('relay lost')
+    expect(keys).toHaveLength(2)
+    expect(keys[1]).toBe(keys[0])
+    const relay = [
+      { ok: false, status: 503, json: async () => ({ error: 'relay lost' }) },
+      { ok: true, status: 200, json: async () => ({ leaseId: 'lease-4', revision: null, totalBytes: 0 }) },
+    ]
+    await expect(pullProfile({ origin: 'http://127.0.0.1:5202', token: 't', fetchImpl: async () => relay.shift() })).resolves.toMatchObject({ leaseId: 'lease-4' })
+
+    const unconfirmed = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) })
+    await expect(pushProfile({
+      leaseId: 'l',
+      archive: Buffer.from('x'),
+      origin: 'http://127.0.0.1:5202',
+      token: 't',
+      fetchImpl: unconfirmed,
+    })).rejects.toThrow('not confirmed')
+
+    expect(isInside('/data/profile/..cache/Cookies', '/data/profile')).toBe(true)
+    expect(isInside('/data/other/Cookies', '/data/profile')).toBe(false)
+  })
+
+  it('keeps literal "%" in PDF names, sanitizes page error URLs and refuses typing a secret into a changed page', async () => {
+    const downloadDir = await mkdtemp(path.join(os.tmpdir(), 'cairn-pdf-name-'))
+    const page = new FakePage()
+    let readSecret = async () => 'Changed-Page-Secret'
+    const session = new BrowserSession({
+      syncEnabled: false,
+      downloadDir,
+      loadChromium: async () => ({ launchPersistentContext: async () => new FakeContext(page) }),
+      readSecret: (...args) => readSecret(...args),
+    })
+    try {
+      await session.ensureOpen()
+      for (const [disposition, expected] of [
+        ['inline; filename="100% Complete.pdf"', '100% Complete.pdf'],
+        ['inline; filename*=UTF-8\'\'Facture%20d%C3%A9c.pdf', 'Facture déc.pdf'],
+        ['inline; filename="bad%zz.pdf"', 'bad%zz.pdf'],
+      ]) {
+        const response = fakeDocumentResponse(page, {
+          url: 'https://portal.example.test/doc',
+          contentType: 'application/pdf',
+          body: '%PDF-1.4',
+          disposition,
+        })
+        const record = await session.captureInlinePdf(page, response)
+        await record.done
+        expect(record.fileName ?? record.suggestedFileName).toBe(expected)
+      }
+
+      page.emit('pageerror', new Error('Callback failed: https://app.example.test/cb?access_token=tok-SECRET-1#state=x'))
+      const errors = await session.getPageErrors()
+      expect(JSON.stringify(errors)).not.toContain('tok-SECRET-1')
+
+      await page.goto('https://portal.example.test/login')
+      readSecret = async () => {
+        await page.goto('https://evil.example.test/login')
+        return 'Changed-Page-Secret'
+      }
+
+      await expect(session.fill({ selector: 'input[type="password"]', secret: { reference: 'op://v/i/password' } })).rejects.toThrow('page changed')
+      expect(page.filledValues).toEqual([])
+    }
+    finally {
+      await session.close()
+      await rm(downloadDir, { recursive: true, force: true })
     }
   })
 })

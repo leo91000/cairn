@@ -136,6 +136,12 @@ porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
   - Une revue qui constate qu’une valeur en clair peut être saisie dans n’importe quel
     champ, mot de passe, code à usage unique ou carte compris, ne relève pas un défaut :
     c’est le comportement voulu.
+  - Deux limites sont acceptées par le propriétaire et ne sont pas des défauts. Les
+    secrets de moins de trois caractères ne sont pas masqués dans les résultats : masquer
+    des valeurs aussi courtes abîmerait les sorties. Les fichiers lus par `secret.file` et
+    `browser_upload` sont vérifiés par chemin (fichier régulier, taille, hors du profil),
+    sans parcours par descripteurs ni copie intermédiaire contre un remplacement
+    concurrent : l’agent a déjà accès à ces fichiers.
 - **CAPTCHA et vérification humaine** : `cairn_browser` détecte les défis connus
   (Cloudflare Turnstile, reCAPTCHA, hCaptcha, DataDome, Arkose/FunCaptcha, Altcha, AWS
   WAF, pages de vérification humaine), refuse d’interagir avec leurs cadres ou widgets et

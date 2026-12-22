@@ -419,14 +419,27 @@ export class BrowserSession {
       startedAt: Date.now(),
     }
     const disposition = String(response.headers()['content-disposition'] || '')
-    const named = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition)?.[1]
+    // RFC 5987 `filename*=` values are percent-encoded; plain `filename=` values are
+    // literal and may contain "%" (for example "100% Complete.pdf").
+    const decode = (value) => {
+      try {
+        return decodeURIComponent(value)
+      }
+      catch {
+        return value
+      }
+    }
+
+    const encoded = /filename\*=(?:UTF-8|ISO-8859-1)?'[^']*'([^;]+)/i.exec(disposition)?.[1]?.trim()
+    const plain = /filename="([^"]+)"|filename=([^";]+)/i.exec(disposition)
     let fallback = 'document.pdf'
     try {
-      fallback = decodeURIComponent(new URL(response.url()).pathname.split('/').pop() || '') || fallback
+      fallback = decode(new URL(response.url()).pathname.split('/').pop() || '') || fallback
     }
     catch {}
 
-    let name = sanitizeFileName(named ? decodeURIComponent(named) : fallback, 'document.pdf')
+    const named = encoded ? decode(encoded) : (plain?.[1] ?? plain?.[2]?.trim())
+    let name = sanitizeFileName(named || fallback, 'document.pdf')
     if (!/\.pdf$/i.test(name))
       name = `${name}.pdf`
     record.suggestedFileName = name
@@ -701,6 +714,8 @@ export class BrowserSession {
 
       this.activePage = context.pages()[0] || await context.newPage()
       this.attachPage(this.activePage)
+      // Access may have been revoked while the profile was pulled and Chromium started.
+      await this.checkAuthority()
       return this.activePage
     }
     catch (error) {
@@ -776,7 +791,7 @@ export class BrowserSession {
 
     // Intentionally do NOT listen to 'console': Patchright omits Console.enable.
     page.on('pageerror', (error) => {
-      const message = this.redactor.redactString(String(error?.message || error || 'Page error'))
+      const message = sanitizeUrlsInText(this.redactor.redactString(String(error?.message || error || 'Page error')))
       this.pageErrors.push({
         timestamp: Date.now(),
         url: sanitizeUrl(page.url()),
@@ -936,9 +951,10 @@ export class BrowserSession {
     if (downloads.length > 0) {
       await this.waitForDownloads(downloads, downloadWaitMs)
       extra.downloads = downloads.map(record => this.publicDownload(record))
-      // Tabs opened only to download a file stay blank: close them.
+      // A tab whose navigation turned into a download never commits a document and
+      // keeps an empty URL: close it. Popups showing about:blank content are kept.
       for (const page of opened) {
-        if (page !== this.activePage && isBlank(page))
+        if (page !== this.activePage && page.url() === '')
           await page.close().catch(() => {})
       }
 
@@ -1316,10 +1332,17 @@ export class BrowserSession {
 
     let text = value
     if (secret !== undefined) {
+      const urlBefore = page.url()
+      const documentBefore = this.lastDocuments.get(page)?.seq
       text = secret.file !== undefined
         ? await readSecretFile(secret, { forbiddenRoots: [this.tempBase, this.downloadStaging, this.uploadStaging] })
         : await this.readSecret({ accountId: secret.accountId, reference: secret.reference })
       this.redactor.remember(text)
+      // Reading a secret can take seconds: type it only into the page that was checked.
+      await this.checkAuthority()
+      if (page.isClosed() || page !== this.activePage || page.url() !== urlBefore || this.lastDocuments.get(page)?.seq !== documentBefore)
+        throw new Error('The page changed while the secret was read; nothing was typed. Take a new snapshot and retry.')
+      await this.requireNoCaptchaGate(page)
     }
 
     this.dirty = true
@@ -1516,7 +1539,7 @@ export class BrowserSession {
               this.pageErrors.push({
                 timestamp: Number(item?.timestamp) || Date.now(),
                 url,
-                message: this.redactor.redactString(String(item?.message || 'Page error')),
+                message: sanitizeUrlsInText(this.redactor.redactString(String(item?.message || 'Page error'))),
               })
               if (this.pageErrors.length > MAX_PAGE_ERRORS)
                 this.pageErrors.shift()
@@ -1900,18 +1923,9 @@ export class BrowserSession {
         this.dirty = false
       }
       catch (error) {
-        // Never relaunch Chromium or revisit authenticated URLs after a denied or failed save.
-        const leaseId = this.leaseId
-        const tempBase = this.tempBase
-        this.tempBase = null
-        this.userDataDir = null
-        this.leaseId = null
-        this.dirty = false
-        this.network = []
-        this.pageErrors = []
-        if (leaseId)
-          await this.profileOps.releaseProfileLease({ leaseId }).catch(() => {})
-        await wipeProfileDirectory(tempBase)
+        // Never relaunch Chromium or revisit authenticated URLs after a denied or failed
+        // save: tear down like a revocation (lease, profile, transfers, download records).
+        await this.terminateRevokedSession()
         throw error
       }
     }
@@ -1957,28 +1971,18 @@ export class BrowserSession {
     }
     catch (relaunchError) {
       // Never leave a usable browser without its lease, nor plaintext profile files.
-      const orphan = this.context
-      this.context = null
-      this.activePage = null
-      this.snapshotRefs.clear()
-      await orphan?.close().catch(() => {})
-      if (this.leaseId && this.syncEnabled)
-        await this.profileOps.releaseProfileLease({ leaseId: this.leaseId }).catch(() => {})
-      await wipeProfileDirectory(this.tempBase)
-      this.tempBase = null
-      this.userDataDir = null
-      this.leaseId = null
+      await this.terminateRevokedSession()
       throw relaunchError
     }
 
-    return {
+    return this.redactor.redactValue({
       ok: true,
       saved: Boolean(persisted),
       revision: this.profileRevision,
       restoredTabs: tabsToRestore.length - failedTabs.length,
       activeTabIndex: tabsToRestore.length > 0 ? Math.max(0, activeRestoreIndex) : 0,
       ...(failedTabs.length > 0 ? { failedTabs } : {}),
-    }
+    })
   }
 
   async close() {

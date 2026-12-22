@@ -798,8 +798,13 @@ async fn delegation_coverage_checks_browser_and_delete_agent_cleans_up_profile_f
     // Files left by an agent that no longer exists are removed at the next start.
     let orphan = profiles_dir.join(format!("{disp_id}.{disp_rev}.enc.deleting"));
     std::fs::write(&orphan, b"leftover").unwrap();
-    let kept = profiles_dir.join(format!("{}.enc", child_browser["id"].as_str().unwrap()));
+    let child_id = child_browser["id"].as_str().unwrap();
+    let kept = profiles_dir.join(format!("{child_id}.enc"));
     std::fs::write(&kept, b"live-agent").unwrap();
+    // A live agent without a recorded profile keeps no staged file either.
+    let committed_deletion =
+        profiles_dir.join(format!("{child_id}.{}.enc.deleting", uuid::Uuid::new_v4()));
+    std::fs::write(&committed_deletion, b"deleted-revision").unwrap();
     let _restarted = service(root.path()).await;
     for _ in 0..100 {
         if !orphan.exists() {
@@ -810,6 +815,16 @@ async fn delegation_coverage_checks_browser_and_delete_agent_cleans_up_profile_f
     assert!(
         !orphan.exists(),
         "orphaned profile files are swept at start"
+    );
+    for _ in 0..100 {
+        if !committed_deletion.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        !committed_deletion.exists(),
+        "staged files of a committed deletion are swept"
     );
     assert!(kept.exists(), "a live agent's profile is kept");
 }
@@ -1848,4 +1863,54 @@ async fn same_conversation_lease_exclusivity_deleting_recovery_and_browser_only_
     );
     assert_eq!(del_body["deleted"], true);
     let _ = chat1;
+}
+
+#[tokio::test]
+async fn deleting_an_agent_with_an_open_browser_is_refused_before_touching_its_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let s = service(root.path()).await;
+    let app = relay_fixture::router(s.clone()).await.unwrap();
+    let agent = s
+        .agent_fixture(
+            json!({ "name": "Busy Browser", "access": { "browser": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let agent_id = agent["id"].as_str().unwrap().to_owned();
+    let (_, _, token) = start_active_run(&s, &agent_id, "codex", false).await;
+    let (_, pulled) = profile_channel(&app, &token, json!({ "action": "pull_start" })).await;
+    let lease_id = pulled["leaseId"].as_str().unwrap().to_owned();
+    let commit = |bytes: &[u8]| {
+        json!({
+            "action": "push_commit",
+            "leaseId": lease_id,
+            "release": false,
+            "totalBytes": bytes.len(),
+            "sha256": sha256_hex(bytes),
+            "data": STANDARD.encode(bytes),
+        })
+    };
+    let (status, first) = profile_channel(&app, &token, commit(b"open-browser-profile")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+
+    let (refused, body) = http_call(
+        &app,
+        None,
+        "DELETE",
+        &format!("/api/agents/{agent_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(refused, StatusCode::CONFLICT, "{body}");
+    let profiles_dir = s.config.data_dir.join("browser-profiles");
+    let staged = std::fs::read_dir(&profiles_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".deleting"))
+        .count();
+    assert_eq!(staged, 0, "the open browser's profile is never set aside");
+    // The open browser can still save.
+    let (status, second) = profile_channel(&app, &token, commit(b"later-save")).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
 }

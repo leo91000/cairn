@@ -87,9 +87,10 @@ export async function reserveUniquePath(directory, fileName) {
   return path.join(directory, `${stem}-${randomUUID().slice(0, 8)}${ext}`)
 }
 
-function isInside(child, parent) {
+export function isInside(child, parent) {
   const relative = path.relative(parent, child)
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))
+  // "..secrets" is a name inside the parent; only a ".." component leaves it.
+  return relative === '' || (relative.split(path.sep)[0] !== '..' && !path.isAbsolute(relative))
 }
 
 // Resolves and checks files the agent wants to upload: regular files only,
