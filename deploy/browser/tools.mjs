@@ -27,7 +27,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_click',
-    description: 'Click an interactive element by snapshot ref (e.g. "@e3") or CSS selector. Refuses interacting with CAPTCHA or human-verification widgets/frames.',
+    description: 'Click an interactive element by snapshot ref (e.g. "@e3") or CSS selector. Refuses interacting with CAPTCHA or human-verification widgets/frames. Tabs opened by the click are reported in newTabs without becoming active.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -128,7 +128,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_tabs',
-    description: 'List, select, open, or close browser tabs.',
+    description: 'List, select, open, or close browser tabs. Actions never switch tabs on their own: when an action opens a popup or target="_blank" tab, its result lists it in newTabs (index, sanitized URL, title), and you select it here. If the active tab closes itself (for example a sign-in popup), the action result reports activeTabClosed and the activeTab that regained control (its opener when still open).',
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -177,28 +177,23 @@ export const BROWSER_TOOL_DEFINITIONS = [
     },
   },
   {
-    name: 'browser_query',
-    description: 'Run a structured, read-only DOM query by CSS selector without executing arbitrary JavaScript (works under strict CSP and cannot access cookies or browser storage). Password input values are always redacted.',
+    name: 'browser_evaluate',
+    description: 'Run arbitrary JavaScript in the current page and return the JSON-serialized result. Pass an expression (`document.title`) or a function, sync or async (`async () => { ... }`). Works under strict CSP in both worlds. world "isolated" (default) shares the DOM, page-visible cookies, localStorage and sessionStorage but not the page\'s JavaScript variables, and stays invisible to page scripts. world "main" runs alongside the page scripts and can read their globals (for example `window.appState`); use it only when you need them, because page scripts can observe it, which makes automation more detectable. Known Cairn secrets are redacted from the result; the result is capped by maxLength (truncated JSON is returned as resultJsonPrefix) and the call by timeoutMs. Tabs opened by the script are reported in newTabs. Prefer browser_snapshot for reading visible page content and refs.',
     inputSchema: {
       type: 'object',
-      required: ['selector'],
+      required: ['expression'],
       additionalProperties: false,
       properties: {
-        selector: { type: 'string', minLength: 1, maxLength: 500 },
-        all: { type: 'boolean' },
-        limit: { type: 'integer', minimum: 1, maximum: 50 },
-        attributes: {
-          type: 'array',
-          items: { type: 'string', minLength: 1, maxLength: 100 },
-          maxItems: 20,
-        },
-        includeHtml: { type: 'boolean' },
+        expression: { type: 'string', minLength: 1, maxLength: 20000 },
+        world: { type: 'string', enum: ['isolated', 'main'] },
+        timeoutMs: { type: 'integer', minimum: 100, maximum: 60000 },
+        maxLength: { type: 'integer', minimum: 100, maximum: 200000 },
       },
     },
   },
   {
     name: 'browser_save_session',
-    description: 'Flush and persist the encrypted browser profile to Cairn private storage immediately.',
+    description: 'Flush and persist the encrypted browser profile to Cairn private storage immediately. This closes and relaunches Chromium, then reopens every HTTP(S) tab in the same order with the same active tab. Unsaved page state is lost: form input in progress, sessionStorage, scroll position, per-tab back/forward history, and non-HTTP(S) tabs. Save after signing in, not in the middle of filling a form.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

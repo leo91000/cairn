@@ -37,6 +37,11 @@ import { readSecretReference } from './secret-bridge.mjs'
 const MAX_NETWORK_ENTRIES = 200
 const MAX_PAGE_ERRORS = 100
 const DEFAULT_TIMEOUT_MS = 15000
+const DEFAULT_EVALUATE_TIMEOUT_MS = 10000
+const MAX_EVALUATE_TIMEOUT_MS = 60000
+const DEFAULT_EVALUATE_MAX_LENGTH = 20000
+const MAX_EVALUATE_MAX_LENGTH = 200000
+const MAX_EVALUATE_SOURCE_LENGTH = 20000
 const SAFE_SENSITIVE_KEYS = new Set([
   'Enter',
   'Tab',
@@ -417,6 +422,107 @@ export class BrowserSession {
     this.network.push(entry)
     if (this.network.length > MAX_NETWORK_ENTRIES)
       this.network.splice(0, this.network.length - MAX_NETWORK_ENTRIES)
+  }
+
+  openPages() {
+    if (!this.context)
+      return []
+    return this.context.pages().filter(page => !page.isClosed())
+  }
+
+  // Runs a page action and reports tabs it opened or closed. New tabs (popups,
+  // target="_blank", window.open) are reported as `newTabs` but never become the
+  // active tab automatically: the agent chooses with browser_tabs. When the active
+  // tab closes itself during the action (for example a sign-in popup that calls
+  // window.close()), control returns to its opener, or else to the last open tab.
+  async trackTabs(action, { settleMs = 0 } = {}) {
+    const context = this.context
+    const before = new Set(context ? this.openPages() : [])
+    const activeBefore = this.activePage
+    let result
+    let failure = null
+    try {
+      result = await action()
+    }
+    catch (error) {
+      failure = error
+    }
+
+    // Tracking needs a context that existed before the action (a fresh launch has no popups).
+    if (!context || this.context !== context) {
+      if (failure)
+        throw failure
+      return result
+    }
+
+    if (settleMs > 0 && !this.openPages().some(page => !before.has(page))) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(done, settleMs)
+
+        function done() {
+          clearTimeout(timer)
+          context.off?.('page', done)
+          resolve()
+        }
+
+        context.once('page', done)
+      })
+    }
+
+    const opened = this.openPages().filter(page => !before.has(page))
+    await Promise.all(opened.map(page => page.waitForLoadState?.('domcontentloaded', { timeout: 3000 })?.catch(() => {})))
+
+    const activeClosed = Boolean(activeBefore && activeBefore.isClosed())
+    if (activeClosed) {
+      const opener = await activeBefore.opener?.().catch(() => null)
+      if (opener && !opener.isClosed())
+        this.activePage = opener
+      else
+        this.activePage = this.openPages().at(-1) || null
+      this.snapshotRefs.clear()
+      await this.activePage?.bringToFront?.().catch(() => {})
+    }
+    else if (failure) {
+      throw failure
+    }
+
+    const pages = this.openPages()
+    const extra = {}
+    if (opened.length > 0) {
+      extra.newTabs = await Promise.all(opened.map(async page => ({
+        index: pages.indexOf(page),
+        url: sanitizeUrl(page.url()),
+        title: await page.title().catch(() => ''),
+      })))
+    }
+
+    if (activeClosed) {
+      extra.activeTabClosed = true
+      if (this.activePage) {
+        extra.activeTab = {
+          index: pages.indexOf(this.activePage),
+          url: sanitizeUrl(this.activePage.url()),
+          title: await this.activePage.title().catch(() => ''),
+        }
+      }
+    }
+
+    if (Object.keys(extra).length === 0)
+      return result
+    const base = result && typeof result === 'object' ? { ...result } : {}
+    if (failure)
+      base.ok = true
+    if (extra.activeTab) {
+      // The action's own page is gone: describe the page that now has control.
+      base.url = extra.activeTab.url
+      base.title = extra.activeTab.title
+      delete base.humanVerification
+      const captcha = await inspectPageCaptcha(this.activePage)
+      if (captcha)
+        base.humanVerification = captcha
+    }
+
+    return this.redactor.redactValue({ ...base, ...extra })
   }
 
   ensureActivePage() {
@@ -1163,31 +1269,44 @@ export class BrowserSession {
     })
   }
 
-  async query({
-    selector,
-    all = false,
-    limit = 20,
-    attributes = [],
-    includeHtml = false,
-  }) {
-    if (typeof selector !== 'string' || !selector.trim())
-      throw new Error('browser_query requires a non-empty CSS selector.')
-    const cappedLimit = Math.max(1, Math.min(Number(limit) || 20, 50))
-    const requestedAttributes = Array.isArray(attributes)
-      ? attributes.filter(name => typeof name === 'string' && name.trim()).slice(0, 20)
-      : []
+  // Owner decision (ADR-0101): browser_evaluate runs arbitrary agent JavaScript in
+  // the current page. It may read the DOM, page-visible cookies and Web Storage.
+  // There is deliberately no API blocklist or script analysis: the controls are the
+  // browser grant checked before every call (ensureOpen/checkAuthority), redaction
+  // of known Cairn secrets in the result, and size/duration limits.
+  async evaluate({
+    expression,
+    world = 'isolated',
+    timeoutMs = DEFAULT_EVALUATE_TIMEOUT_MS,
+    maxLength = DEFAULT_EVALUATE_MAX_LENGTH,
+  } = {}) {
+    if (typeof expression !== 'string' || !expression.trim())
+      throw new Error('browser_evaluate requires a non-empty JavaScript expression or function.')
+    if (expression.length > MAX_EVALUATE_SOURCE_LENGTH)
+      throw new Error(`browser_evaluate source exceeds ${MAX_EVALUATE_SOURCE_LENGTH} characters.`)
+    if (world !== 'isolated' && world !== 'main')
+      throw new Error('browser_evaluate world must be "isolated" or "main".')
+    const budget = Math.max(100, Math.min(Number(timeoutMs) || DEFAULT_EVALUATE_TIMEOUT_MS, MAX_EVALUATE_TIMEOUT_MS))
+    const limit = Math.max(100, Math.min(Number(maxLength) || DEFAULT_EVALUATE_MAX_LENGTH, MAX_EVALUATE_MAX_LENGTH))
     const page = await this.ensureOpen()
-    const knownSecrets = [...this.redactor.secrets]
-    const raw = await page.evaluate(({
-      selector: sel,
-      all: matchAll,
-      limit: max,
-      attributes: attrNames,
-      includeHtml: withHtml,
-      knownSecrets: secrets,
+    // Arbitrary JavaScript can change cookies, Web Storage or navigate.
+    this.dirty = true
+    // Also mask the JSON-escaped and URL-encoded forms of known secrets, which a
+    // script can produce by accident (JSON.stringify, URL building).
+    const knownSecrets = [...new Set([...this.redactor.secrets].flatMap(secret => [
+      secret,
+      JSON.stringify(secret).slice(1, -1),
+      encodeURIComponent(secret),
+    ]))].sort((a, b) => b.length - a.length)
+
+    let timer
+    const evaluation = page.evaluate(async ({
+      source,
+      budget: limitMs,
+      secrets,
     }) => {
-      const redactFull = (input) => {
-        let out = String(input || '')
+      const redact = (input) => {
+        let out = input
         for (const secret of secrets) {
           if (secret && secret.length >= 3 && out.includes(secret))
             out = out.split(secret).join('[REDACTED]')
@@ -1196,189 +1315,108 @@ export class BrowserSession {
         return out
       }
 
-      const nodes = matchAll
-        ? Array.from(document.querySelectorAll(sel))
-        : (() => {
-            const single = document.querySelector(sel)
-            return single ? [single] : []
-          })()
-      const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
-      const isSensitiveNode = (node) => {
-        if (node.getAttribute?.('data-cairn-secret') === '1')
-          return true
-        const nodeTag = (node.tagName || '').toLowerCase()
-        if (nodeTag !== 'input' && nodeTag !== 'textarea')
-          return false
-        const nodeType = String(node.type || node.getAttribute?.('type') || '').toLowerCase()
-        if (nodeType === 'password')
-          return true
-        const ac = String(node.getAttribute?.('autocomplete') || '').toLowerCase()
-        if (
-          ac.includes('one-time-code')
-          || ac.includes('password')
-          || ac.includes('cc-csc')
-          || ac.includes('cc-number')
-        ) {
-          return true
-        }
-
-        const nodeId = node.id || ''
-        const label = nodeId ? (document.querySelector(`label[for="${CSS.escape(nodeId)}"]`)?.textContent?.trim() || '') : ''
-        const meta = `${nodeId} ${node.getAttribute?.('name') || ''} ${typeof node.className === 'string' ? node.className : ''} ${node.getAttribute?.('aria-label') || ''} ${node.getAttribute?.('placeholder') || ''} ${node.getAttribute?.('title') || ''} ${label}`
-        if (sensitiveRe.test(meta))
-          return true
-        if (node.getAttribute?.('maxlength') === '1') {
-          const inputMode = String(node.getAttribute?.('inputmode') || '').toLowerCase()
-          const pattern = node.getAttribute?.('pattern') || ''
-          if (inputMode === 'numeric' || nodeType === 'tel' || nodeType === 'number' || /0-9|\\d/.test(pattern))
-            return true
-          const group = node.closest?.('fieldset, [role="group"], form, div, section')
-          if (group) {
-            const singleInputs = group.querySelectorAll('input[maxlength="1"]').length
-            const groupMeta = `${group.id || ''} ${typeof group.className === 'string' ? group.className : ''} ${group.getAttribute?.('aria-label') || ''}`
-            if (singleInputs >= 4 || sensitiveRe.test(groupMeta) || /\b(?:code|verif|auth|digit)\b/i.test(groupMeta))
-              return true
-          }
-        }
-
-        return false
+      // Indirect eval runs in global scope. Patchright evaluates through the
+      // DevTools protocol, so this works under strict CSP (no 'unsafe-eval').
+      // eslint-disable-next-line no-eval
+      let value = (0, eval)(`(${source}
+)`)
+      if (typeof value === 'function')
+        value = value()
+      let deadline
+      try {
+        value = await Promise.race([
+          Promise.resolve(value),
+          new Promise((_, reject) => {
+            deadline = setTimeout(() => reject(new Error(`browser_evaluate timed out after ${limitMs} ms.`)), limitMs)
+          }),
+        ])
+      }
+      finally {
+        clearTimeout(deadline)
       }
 
-      const ignoredTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'])
-      const collectVisibleText = (rootEl) => {
-        if (typeof document.createTreeWalker !== 'function')
-          return rootEl.textContent || ''
-        const chunks = []
-        let collected = 0
-        const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT)
-        while (collected < 8000) {
-          const textNode = walker.nextNode()
-          if (!textNode)
-            break
-          let ancestor = textNode.parentElement
-          let skip = !ancestor
-          while (ancestor && !skip) {
-            if (ignoredTags.has(ancestor.tagName) || ancestor.hidden || isSensitiveNode(ancestor)) {
-              skip = true
-              break
-            }
-
-            const aStyle = window.getComputedStyle ? window.getComputedStyle(ancestor) : null
-            if (aStyle?.display === 'none' || aStyle?.visibility === 'hidden') {
-              skip = true
-              break
-            }
-
-            if (ancestor === rootEl)
-              break
-            ancestor = ancestor.parentElement
+      const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value
+      const seen = new WeakSet()
+      const json = JSON.stringify(value, (key, entry) => {
+        // Redact each string before JSON escaping so secrets containing quotes or
+        // backslashes are still masked, then again on the serialized result.
+        if (typeof entry === 'string')
+          return redact(entry)
+        if (typeof entry === 'bigint')
+          return `${entry}n`
+        if (typeof entry === 'function' || typeof entry === 'symbol')
+          return `[${typeof entry}]`
+        if (typeof Node !== 'undefined' && entry instanceof Node) {
+          if (entry.nodeType === 1) {
+            const id = entry.id ? `#${entry.id}` : ''
+            return `[Element <${entry.tagName.toLowerCase()}${id}>]`
           }
 
-          if (skip)
-            continue
-          const piece = (textNode.textContent || '').trim()
-          if (!piece)
-            continue
-          chunks.push(piece)
-          collected += piece.length + 1
+          return `[Node ${entry.nodeName}]`
         }
 
-        return chunks.join(' ')
-      }
-
-      const matches = nodes.slice(0, max).map((el) => {
-        const tag = (el.tagName || '').toLowerCase()
-        const type = String(el.type || el.getAttribute?.('type') || '').toLowerCase()
-        const isSensitive = isSensitiveNode(el)
-        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null
-        const style = window.getComputedStyle ? window.getComputedStyle(el) : null
-        const visible = Boolean(
-          rect
-          && (rect.width > 0 || rect.height > 0)
-          && style?.visibility !== 'hidden'
-          && style?.display !== 'none',
-        )
-        const attrs = {}
-        for (const attr of attrNames) {
-          if (isSensitive && attr.toLowerCase() === 'value')
-            continue
-          const val = el.getAttribute?.(attr)
-          if (val !== null && val !== undefined)
-            attrs[attr] = redactFull(val).slice(0, 500)
+        if (entry && typeof entry === 'object') {
+          if (seen.has(entry))
+            return '[Circular]'
+          seen.add(entry)
+          if (entry instanceof Map)
+            return Object.fromEntries(entry)
+          if (entry instanceof Set)
+            return [...entry]
+          if (entry instanceof Error)
+            return { name: entry.name, message: entry.message }
         }
 
-        const item = {
-          tag,
-          id: el.id || '',
-          role: el.getAttribute?.('role') || '',
-          name: redactFull(el.getAttribute?.('aria-label') || el.getAttribute?.('name') || '').slice(0, 200),
-          text: isSensitive ? '' : redactFull(collectVisibleText(el)).replace(/\s+/g, ' ').trim().slice(0, 2000),
-          visible,
-          ...(Object.keys(attrs).length ? { attributes: attrs } : {}),
-        }
-        if (el.getAttribute?.('href'))
-          item.href = el.getAttribute('href').slice(0, 1000)
-        if ('value' in el && typeof el.value === 'string' && el.value.length > 0)
-          item.value = isSensitive ? '[REDACTED]' : redactFull(el.value).slice(0, 500)
-        if (typeof el.checked === 'boolean' && (type === 'checkbox' || type === 'radio'))
-          item.checked = el.checked
-        if (typeof el.disabled === 'boolean' && el.disabled)
-          item.disabled = true
-        if (withHtml) {
-          const clone = el.cloneNode(true)
-          if (clone instanceof Element) {
-            for (const script of clone.querySelectorAll('script, style, noscript, template'))
-              script.remove()
-            const origList = [el, ...el.querySelectorAll('input, textarea, [data-cairn-secret="1"]')]
-            const cloneList = [clone, ...clone.querySelectorAll('input, textarea, [data-cairn-secret="1"]')]
-            for (let idx = 0; idx < origList.length && idx < cloneList.length; idx++) {
-              if (isSensitiveNode(origList[idx])) {
-                cloneList[idx].removeAttribute('value')
-                if ('value' in cloneList[idx])
-                  cloneList[idx].value = ''
-                if ((cloneList[idx].tagName || '').toLowerCase() === 'textarea')
-                  cloneList[idx].textContent = ''
-              }
-            }
-
-            item.html = redactFull(clone.outerHTML || '').slice(0, 2000)
-          }
-        }
-
-        return item
+        return entry
       })
-      return {
-        totalCount: nodes.length,
-        truncated: nodes.length > max,
-        matches,
-      }
-    }, {
-      selector: selector.trim(),
-      all: Boolean(all),
-      limit: cappedLimit,
-      attributes: requestedAttributes,
-      includeHtml: Boolean(includeHtml),
-      knownSecrets,
-    })
+      return { type, json: json === undefined ? null : redact(json) }
+    }, { source: expression, budget, secrets: knownSecrets }, { isolatedContext: world === 'isolated' })
 
-    const pageUrl = page.url()
-    for (const item of raw.matches) {
-      if (item.href)
-        item.href = sanitizeHref(item.href, pageUrl).slice(0, 500)
-      if (item.attributes) {
-        for (const attr of Object.keys(item.attributes)) {
-          if (['href', 'src', 'action', 'formaction'].includes(attr.toLowerCase()))
-            item.attributes[attr] = sanitizeHref(item.attributes[attr], pageUrl).slice(0, 500)
-        }
+    let raw
+    try {
+      raw = await Promise.race([
+        evaluation,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`browser_evaluate timed out after ${budget} ms. A synchronous loop may still block this tab; close it with browser_tabs if it stays unresponsive.`)), budget + 1000)
+        }),
+      ])
+    }
+    catch (error) {
+      evaluation.catch(() => {})
+      const message = String(error?.message || error || 'browser_evaluate failed').split('\n')[0]
+      throw new Error(this.redactor.redactString(message).slice(0, 2000))
+    }
+    finally {
+      clearTimeout(timer)
+    }
+
+    let json = this.redactor.redactString(raw.json ?? 'null')
+    for (const variant of knownSecrets) {
+      if (variant.length >= 3 && json.includes(variant))
+        json = json.split(variant).join('[REDACTED]')
+    }
+
+    const truncated = json.length > limit
+    let result
+    if (truncated) {
+      result = json.slice(0, limit)
+    }
+    else {
+      try {
+        result = this.redactor.redactValue(JSON.parse(json))
+      }
+      catch {
+        result = json
       }
     }
 
+    const captcha = await inspectPageCaptcha(page)
     return this.redactor.redactValue({
-      url: sanitizeUrl(pageUrl),
-      title: await page.title().catch(() => ''),
-      totalCount: raw.totalCount,
-      truncated: raw.truncated,
-      matches: raw.matches,
+      url: sanitizeUrl(page.url()),
+      world,
+      type: raw.json === null ? 'undefined' : raw.type,
+      ...(truncated ? { truncated: true, resultLength: json.length, resultJsonPrefix: result } : { result }),
+      ...(captcha ? { humanVerification: captcha } : {}),
     })
   }
 
@@ -1386,7 +1424,23 @@ export class BrowserSession {
     if (!this.context || !this.userDataDir)
       return { ok: true, saved: false, reason: 'No active browser session.' }
     await this.checkAuthority()
-    const currentUrl = this.activePage && !this.activePage.isClosed() ? this.activePage.url() : null
+    // Remember every HTTP(S) tab in order and which one is active, so the relaunch
+    // restores the same tabs. Unsaved page state (form input, sessionStorage,
+    // scroll position, per-tab history) is not preserved.
+    const activeBefore = this.activePage && !this.activePage.isClosed() ? this.activePage : null
+    const tabsToRestore = []
+    let activeRestoreIndex = -1
+    for (const openPage of this.openPages()) {
+      const url = openPage.url()
+      if (!url.startsWith('http://') && !url.startsWith('https://'))
+        continue
+      if (openPage === activeBefore)
+        activeRestoreIndex = tabsToRestore.length
+      tabsToRestore.push(url)
+    }
+
+    if (activeRestoreIndex < 0 && tabsToRestore.length > 0)
+      activeRestoreIndex = tabsToRestore.length - 1
     // Flush Chromium SQLite cookie/storage WAL cleanly by closing pages and context,
     // waiting for NetworkService journals to commit, packing/uploading, then reopening.
     for (const openPage of this.context.pages()) {
@@ -1437,13 +1491,22 @@ export class BrowserSession {
       this.context.on('page', page => this.attachPage(page))
       for (const page of this.context.pages())
         this.attachPage(page)
-      this.activePage = this.context.pages()[0] || await this.context.newPage()
-      this.attachPage(this.activePage)
-      if (currentUrl && (currentUrl.startsWith('http://') || currentUrl.startsWith('https://'))) {
-        await this.activePage.goto(currentUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
-        // Re-navigating after reopening can rotate session cookies; ensure close() persists them.
-        this.dirty = true
+      const firstPage = this.context.pages()[0] || await this.context.newPage()
+      this.attachPage(firstPage)
+      const restored = [firstPage]
+      for (let index = 1; index < tabsToRestore.length; index++) {
+        const created = await this.context.newPage()
+        this.attachPage(created)
+        restored.push(created)
       }
+
+      for (const [index, url] of tabsToRestore.entries())
+        await restored[index].goto(url, { waitUntil: 'domcontentloaded' }).catch(() => {})
+      this.activePage = restored[Math.max(0, activeRestoreIndex)]
+      await this.activePage.bringToFront?.().catch(() => {})
+      // Re-navigating after reopening can rotate session cookies; ensure close() persists them.
+      if (tabsToRestore.length > 0)
+        this.dirty = true
     }
     catch (relaunchError) {
       // Never orphan plaintext profile files on disk if reopening fails.
@@ -1460,6 +1523,8 @@ export class BrowserSession {
       ok: true,
       saved: Boolean(persisted),
       revision: this.profileRevision,
+      restoredTabs: tabsToRestore.length,
+      activeTabIndex: tabsToRestore.length > 0 ? Math.max(0, activeRestoreIndex) : 0,
     }
   }
 

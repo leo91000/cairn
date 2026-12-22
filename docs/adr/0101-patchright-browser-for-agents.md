@@ -121,10 +121,37 @@ porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
   console ; la vérification passe par le DOM (`browser_snapshot`), le journal réseau
   expurgé des en-têtes sensibles (`browser_network`, sans `Cookie`, `Set-Cookie`,
   `Authorization`, clés API ni corps de réponse) et les erreurs de page
-  (`browser_page_errors`). L’inspection ciblée du DOM passe par `browser_query`
-  (requête structurée en lecture seule par sélecteur CSS, sans `eval` arbitraire), ce qui
-  fonctionne sous CSP stricte sans `'unsafe-eval'` et rend structurellement impossible la
-  lecture de `document.cookie`, `localStorage`, `sessionStorage`, `indexedDB` ou `caches`.
+  (`browser_page_errors`). La lecture de la page passe par `browser_snapshot` (texte
+  visible et éléments interactifs, valeurs sensibles masquées) et par `browser_evaluate`.
+- **JavaScript arbitraire (`browser_evaluate`)** : décision explicite du propriétaire,
+  prise en connaissance du risque. L’outil exécute dans la page courante un JavaScript
+  quelconque fourni par l’agent — expression ou fonction, synchrone ou `async` — et
+  retourne le résultat sérialisé en JSON. Il passe par le protocole DevTools de Patchright
+  (`eval` indirect dans le monde isolé par défaut, ou dans le monde principal avec
+  `world: "main"` pour lire les variables globales de la page) et fonctionne donc sous CSP
+  stricte sans `'unsafe-eval'`. Ce script peut lire et modifier le DOM, les cookies
+  accessibles à la page (`document.cookie`, hors `HttpOnly`), `localStorage` et
+  `sessionStorage`. Ce compromis est accepté : il n’y a volontairement ni liste noire
+  d’API ni analyse du script. Les seuls contrôles propres à cet outil sont la vérification
+  du droit navigateur (bail et `heartbeat`) avant l’appel, le masquage des secrets connus
+  (valeurs injectées par `browser_fill_secret`) dans le résultat avant troncature, une
+  limite de taille du résultat (`maxLength`, 200 000 caractères au plus) et une limite de
+  durée (`timeoutMs`, 60 s au plus). Les instructions des agents leur demandent de ne
+  jamais recopier cookies, stockage ou jetons dans leurs réponses. Les autres protections
+  (chiffrement des profils, droits par agent, révocation, tours de plan, CAPTCHA) restent
+  inchangées. Une revue qui constate que `browser_evaluate` accède au contenu ou au
+  stockage de la page ne relève pas un défaut : c’est le comportement voulu.
+  L’ancien outil `browser_query` (requête DOM structurée sans `eval`) est retiré sans
+  alias : `browser_snapshot` et `browser_evaluate` couvrent ses usages.
+- **Onglets et sauvegarde** : une action qui ouvre un onglet (popup, `target="_blank"`,
+  `window.open`) le signale dans son résultat (`newTabs` : index, URL nettoyée, titre)
+  sans changer l’onglet actif ; l’agent choisit avec `browser_tabs`. Si l’onglet actif se
+  ferme pendant l’action (popup de connexion), le résultat le signale
+  (`activeTabClosed`) et la main revient à l’onglet ouvreur. `browser_save_session` ferme
+  et relance Chromium pour vider les journaux SQLite, puis rouvre tous les onglets
+  HTTP(S) dans le même ordre avec le même onglet actif ; l’état non enregistré des pages
+  (formulaires en cours, `sessionStorage`, défilement, historique par onglet) est perdu,
+  ce que la description de l’outil indique.
 - **Outil par défaut** : quand `access.browser` est actif hors tour de plan, les
   instructions système de Cairn désignent `cairn_browser` comme navigateur par défaut.
 
@@ -159,6 +186,10 @@ avec les mêmes contrôles d’accès sur le web, Android
 - Les agents autorisés disposent immédiatement de Patchright + Chromium en VM Firecracker
   et sur node native, sans téléchargement à l’exécution et avec reprise de session
   chiffrée entre conversations.
+- Un agent doté de `access.browser` peut lire, via `browser_evaluate`, les cookies non
+  `HttpOnly` et le stockage web des sites où son profil est connecté. Accorder le
+  navigateur revient donc à confier ces sessions à l’agent ; c’est la raison pour laquelle
+  ce droit reste réservé au propriétaire et passe par la revue d’audience.
 - Les nodes natives doivent mettre à jour leur superviseur vers le protocole v4 pour
   recevoir `/opt/cairn-native-browser.zip` ; le manager signale l’incompatibilité existante
   sur la node jusqu’à la mise à jour.

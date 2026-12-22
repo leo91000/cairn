@@ -730,7 +730,7 @@ internal fun PowersSection(
         }
         SwitchRow(
             "Navigateur (Patchright)",
-            "Fournit le serveur MCP géré cairn_browser (Chromium Patchright) par défaut en VM Firecracker et sur node native, avec un profil persistant chiffré partagé entre les conversations de cet agent. Les identifiants passent par les références de secrets Cairn (comme 1Password) et les CAPTCHA s’arrêtent pour demander à une personne.",
+            "Fournit le serveur MCP géré cairn_browser (Chromium Patchright) par défaut en VM Firecracker et sur node native, avec un profil persistant chiffré partagé entre les conversations de cet agent. Les identifiants passent par les références de secrets Cairn (comme 1Password) et les CAPTCHA s’arrêtent pour demander à une personne. L’agent peut exécuter du JavaScript dans les pages et donc lire les cookies et le stockage web des sites où son profil est connecté.",
             access.browser,
             power = true,
         ) { on ->

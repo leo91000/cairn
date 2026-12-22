@@ -66,6 +66,12 @@ class FakePage extends EventEmitter {
     return this._closed
   }
 
+  async opener() {
+    return this._opener && !this._opener.isClosed() ? this._opener : null
+  }
+
+  async bringToFront() {}
+
   frames() {
     return this._captcha ? [{ url: () => 'https://challenges.cloudflare.com/turnstile/v0' }] : [{ url: () => this._url }]
   }
@@ -79,22 +85,13 @@ class FakePage extends EventEmitter {
 
   async waitForLoadState() {}
 
-  async evaluate(fn, arg) {
-    if (arg && typeof arg === 'object' && 'selector' in arg) {
-      return {
-        totalCount: 1,
-        truncated: false,
-        matches: [
-          {
-            tag: 'div',
-            id: 'status',
-            role: 'status',
-            name: '',
-            text: `Portal ready ${this._secretLeak || ''}`.trim(),
-            visible: true,
-          },
-        ],
-      }
+  async evaluate(fn, arg, options) {
+    if (arg && typeof arg === 'object' && 'source' in arg) {
+      // browser_evaluate: run the real in-page wrapper in Node so eval, async
+      // resolution, serialization, redaction and timeouts are exercised.
+      this.lastEvaluateOptions = options
+      this.lastEvaluateArg = arg
+      return fn(arg)
     }
 
     if (arg && typeof arg === 'object' && 'maxLength' in arg) {
@@ -149,6 +146,9 @@ class FakePage extends EventEmitter {
           },
           async click() {
             page.clickedSelectors.push(selector)
+            await page.onClick?.(selector)
+            if (page._closed)
+              throw new Error('Target page, context or browser has been closed')
           },
           async press() {},
           async selectOption() {},
@@ -253,7 +253,7 @@ describe('patchright browser MCP helpers', () => {
     expect(isCaptchaSelector('button.submit')).toBe(false)
   })
 
-  it('sanitizes URLs, redacts secrets, and omits arbitrary JavaScript eval tools', () => {
+  it('sanitizes URLs, redacts secrets, and exposes browser_evaluate without browser_query', () => {
     const redactor = new SecretRedactor()
     redactor.remember('super-secret-password-99')
     expect(redactor.redactString('Failed for super-secret-password-99!')).toBe('Failed for [REDACTED]!')
@@ -261,8 +261,8 @@ describe('patchright browser MCP helpers', () => {
     expect(sanitizeUrl('https://user:pass@example.test/cb?code=123&tab=home#frag'))
       .toBe('https://redacted:redacted@example.test/cb?code=%5BREDACTED%5D&tab=home')
 
-    expect(BROWSER_TOOL_NAMES).toContain('browser_query')
-    expect(BROWSER_TOOL_NAMES).not.toContain('browser_evaluate')
+    expect(BROWSER_TOOL_NAMES).toContain('browser_evaluate')
+    expect(BROWSER_TOOL_NAMES).not.toContain('browser_query')
 
     expect(() => assertSafeNavigationUrl('file:///etc/passwd')).toThrow()
     expect(() => assertSafeNavigationUrl('https://user:pass@example.test/')).toThrow()
@@ -561,7 +561,7 @@ describe('patchright browser MCP helpers', () => {
     expect(closed.result.isError).toBeUndefined()
   })
 
-  it('releases the exclusive profile lease if close fails while uploading and supports structured browser_query', async () => {
+  it('releases the exclusive profile lease if close fails while uploading and masks known secrets in snapshot and browser_evaluate', async () => {
     const page = new FakePage()
     page._secretLeak = 'TopSecretPass!42'
     const context = new FakeContext(page)
@@ -598,7 +598,7 @@ describe('patchright browser MCP helpers', () => {
       method: 'tools/call',
       params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/login' } },
     })
-    // Inject secret so redactor remembers it, then query structured DOM and verify redaction.
+    // Inject secret so redactor remembers it, then read the page and verify redaction.
     await handler.dispatch({
       jsonrpc: '2.0',
       id: 2,
@@ -608,14 +608,25 @@ describe('patchright browser MCP helpers', () => {
         arguments: { selector: 'input[type="password"]', accountId: 'acc-1', reference: 'op://Work/Portal/password' },
       },
     })
-    const queried = await handler.dispatch({
+    const snapshot = await handler.dispatch({
       jsonrpc: '2.0',
       id: 3,
       method: 'tools/call',
-      params: { name: 'browser_query', arguments: { selector: '#status' } },
+      params: { name: 'browser_snapshot', arguments: {} },
     })
-    expect(queried.result.isError).toBeUndefined()
-    expect(queried.result.structuredContent.matches[0].text).toBe('Portal ready [REDACTED]')
+    expect(snapshot.result.isError).toBeUndefined()
+    expect(snapshot.result.structuredContent.text).toBe('Welcome [REDACTED]')
+    expect(JSON.stringify(snapshot.result)).not.toContain('TopSecretPass!42')
+
+    const evaluated = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 30,
+      method: 'tools/call',
+      params: { name: 'browser_evaluate', arguments: { expression: 'async () => ({ status: "Portal ready TopSecretPass!42", nested: ["x TopSecretPass!42"] })' } },
+    })
+    expect(evaluated.result.isError).toBeUndefined()
+    expect(evaluated.result.structuredContent.result).toEqual({ status: 'Portal ready [REDACTED]', nested: ['x [REDACTED]'] })
+    expect(JSON.stringify(evaluated.result)).not.toContain('TopSecretPass!42')
 
     // browser_fill refuses CAPTCHA elements as well as password inputs.
     const captchaFill = await handler.dispatch({
@@ -636,6 +647,221 @@ describe('patchright browser MCP helpers', () => {
     expect(failedClose.result.isError).toBe(true)
     expect(releasedLease).toBe('lease-close-fail')
     await expect(stat(openedDir)).rejects.toThrow()
+  })
+
+  it('runs arbitrary browser_evaluate JavaScript with JSON results, secret masking, size and time limits, after the grant check', async () => {
+    const page = new FakePage()
+    const context = new FakeContext(page)
+    let revoked = false
+    const session = new BrowserSession({
+      syncEnabled: true,
+      loadChromium: async () => ({
+        async launchPersistentContext() {
+          return context
+        },
+      }),
+      profileOps: {
+        async pullProfile() {
+          return { leaseId: 'lease-eval', revision: null, archive: null }
+        },
+        async heartbeatProfileLease() {
+          if (revoked)
+            throw new Error('Browser access revoked')
+          return { ok: true }
+        },
+        async pushProfile() {
+          return { revision: 'rev-1' }
+        },
+        async releaseProfileLease() {},
+      },
+      readSecret: async () => 'Sec"ret\\Value-77',
+    })
+    const handler = createHandler(session)
+    let nextId = 1
+    const call = async (name, args) => (await handler.dispatch({
+      jsonrpc: '2.0',
+      id: nextId++,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    })).result
+
+    await call('browser_navigate', { url: 'https://portal.example.test/home' })
+
+    // Plain expression, sync function and async function sources are all accepted.
+    expect((await call('browser_evaluate', { expression: '1 + 2' })).structuredContent).toMatchObject({ result: 3, type: 'number', world: 'isolated' })
+    expect((await call('browser_evaluate', { expression: '() => [1, "a", null]' })).structuredContent.result).toEqual([1, 'a', null])
+    expect((await call('browser_evaluate', { expression: 'async function () { await new Promise(r => setTimeout(r, 5)); return { ok: true } }' })).structuredContent.result).toEqual({ ok: true })
+    expect((await call('browser_evaluate', { expression: 'undefined' })).structuredContent).toMatchObject({ result: null, type: 'undefined' })
+    // Arbitrary code is not filtered: storage/cookie-like identifiers are allowed.
+    expect((await call('browser_evaluate', { expression: '(() => { const localStorage = { getItem: () => "v" }; return localStorage.getItem("k") + typeof document })()' })).structuredContent.result).toBe('vundefined')
+
+    // The world option selects Patchright's isolated or main execution context.
+    await call('browser_evaluate', { expression: '1', world: 'main' })
+    expect(page.lastEvaluateOptions).toEqual({ isolatedContext: false })
+    await call('browser_evaluate', { expression: '1' })
+    expect(page.lastEvaluateOptions).toEqual({ isolatedContext: true })
+
+    // Non-JSON values are serialized safely.
+    const exotic = (await call('browser_evaluate', { expression: '(() => { const o = { n: 10n, f() {}, m: new Map([["k", 1]]), s: new Set([2]) }; o.self = o; return o })()' })).structuredContent.result
+    expect(exotic).toEqual({
+      n: '10n',
+      f: '[function]',
+      m: { k: 1 },
+      s: [2],
+      self: '[Circular]',
+    })
+
+    // Known secrets (including ones that need JSON escaping) are masked before truncation.
+    await call('browser_fill_secret', { selector: '#email', accountId: 'acc-1', reference: 'op://Work/Portal/password' })
+    const secret = 'Sec"ret\\Value-77'
+    const masked = await call('browser_evaluate', { expression: `() => ({ a: ${JSON.stringify(secret)}, b: "x".repeat(150) + ${JSON.stringify(secret)} })` })
+    expect(masked.isError).toBeUndefined()
+    expect(masked.structuredContent.result.a).toBe('[REDACTED]')
+    expect(JSON.stringify(masked)).not.toContain('Value-77')
+    const encoded = await call('browser_evaluate', { expression: `() => [JSON.stringify(${JSON.stringify(secret)}), encodeURIComponent(${JSON.stringify(secret)})]` })
+    expect(encoded.structuredContent.result).toEqual(['"[REDACTED]"', '[REDACTED]'])
+    const truncated = (await call('browser_evaluate', { expression: `() => "y".repeat(95) + ${JSON.stringify(secret)} + "z".repeat(500)`, maxLength: 100 })).structuredContent
+    expect(truncated.truncated).toBe(true)
+    expect(truncated.resultJsonPrefix.length).toBe(100)
+    expect(truncated.resultJsonPrefix).not.toContain('Sec')
+    expect(truncated.result).toBeUndefined()
+
+    // Errors surface without stack traces and with secrets masked.
+    const thrown = await call('browser_evaluate', { expression: `() => { throw new Error("boom " + ${JSON.stringify(secret)}) }` })
+    expect(thrown.isError).toBe(true)
+    expect(JSON.stringify(thrown)).toContain('boom [REDACTED]')
+    expect(JSON.stringify(thrown)).not.toContain('Value-77')
+
+    // Duration limit.
+    const slow = await call('browser_evaluate', { expression: 'async () => new Promise(() => {})', timeoutMs: 100 })
+    expect(slow.isError).toBe(true)
+    expect(JSON.stringify(slow)).toMatch(/timed out after 100 ms/)
+
+    // Input validation.
+    expect((await call('browser_evaluate', { expression: '   ' })).isError).toBe(true)
+    expect((await call('browser_evaluate', { expression: '1', world: 'other' })).isError).toBe(true)
+
+    // The browser grant is checked before running any script.
+    revoked = true
+    page.lastEvaluateArg = null
+    const refused = await call('browser_evaluate', { expression: '1' })
+    expect(refused.isError).toBe(true)
+    expect(JSON.stringify(refused)).toMatch(/revoked/)
+    expect(page.lastEvaluateArg).toBeNull()
+  })
+
+  it('reports popups as newTabs without switching, returns to the opener when a sign-in popup closes itself, and restores every tab on save', async () => {
+    const contexts = []
+    const pushed = []
+    const session = new BrowserSession({
+      syncEnabled: true,
+      loadChromium: async () => ({
+        async launchPersistentContext() {
+          const context = new FakeContext(new FakePage())
+          contexts.push(context)
+          return context
+        },
+      }),
+      profileOps: {
+        async pullProfile() {
+          return { leaseId: 'lease-tabs', revision: null, archive: null }
+        },
+        async heartbeatProfileLease() {
+          return { ok: true }
+        },
+        async pushProfile() {
+          pushed.push(true)
+          return { revision: `rev-${pushed.length}` }
+        },
+        async releaseProfileLease() {},
+      },
+    })
+    const handler = createHandler(session)
+    let nextId = 1
+    const call = async (name, args) => (await handler.dispatch({
+      jsonrpc: '2.0',
+      id: nextId++,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    })).result
+    const activeIndex = async () => (await call('browser_tabs', { action: 'list' })).structuredContent.tabs.findIndex(tab => tab.active)
+
+    await call('browser_navigate', { url: 'https://portal.example.test/home' })
+    const [context] = contexts
+    const origin = context.pages()[0]
+
+    // A target="_blank" tab opened synchronously by the click.
+    origin.onClick = async (selector) => {
+      if (selector !== '#docs')
+        return
+      const tab = await context.newPage()
+      tab._opener = origin
+      tab._url = 'https://docs.example.test/guide?token=leak-me'
+      tab._title = 'Guide'
+    }
+
+    const docs = await call('browser_click', { selector: '#docs' })
+    expect(docs.isError).toBeUndefined()
+    expect(docs.structuredContent.newTabs).toEqual([{ index: 1, url: 'https://docs.example.test/guide?token=%5BREDACTED%5D', title: 'Guide' }])
+    expect(docs.structuredContent.url).toBe('https://portal.example.test/home')
+    expect(await activeIndex()).toBe(0)
+
+    // A sign-in popup opened asynchronously after the click resolved is still reported.
+    let popup = null
+    origin.onClick = (selector) => {
+      if (selector !== '#sign-in')
+        return
+      setTimeout(async () => {
+        popup = await context.newPage()
+        popup._opener = origin
+        popup._url = 'https://idp.example.test/authorize'
+        popup._title = 'Sign in'
+      }, 50)
+    }
+
+    const signIn = await call('browser_click', { selector: '#sign-in' })
+    expect(signIn.structuredContent.newTabs).toEqual([{ index: 2, url: 'https://idp.example.test/authorize', title: 'Sign in' }])
+    expect(await activeIndex()).toBe(0)
+
+    // The agent switches to the popup; the popup closes itself after submitting.
+    expect((await call('browser_tabs', { action: 'select', index: 2 })).isError).toBeUndefined()
+    popup.onClick = async () => {
+      origin._url = 'https://portal.example.test/dashboard'
+      origin._title = 'Dashboard'
+      await popup.close()
+    }
+
+    const submitted = await call('browser_click', { selector: '#continue' })
+    expect(submitted.isError).toBeUndefined()
+    expect(submitted.structuredContent).toMatchObject({
+      ok: true,
+      activeTabClosed: true,
+      activeTab: { index: 0, url: 'https://portal.example.test/dashboard', title: 'Dashboard' },
+      url: 'https://portal.example.test/dashboard',
+    })
+    expect(await activeIndex()).toBe(0)
+
+    // Make the docs tab active and add a non-HTTP tab, then save: HTTP(S) tabs are reopened in order.
+    await call('browser_tabs', { action: 'new' })
+    expect((await call('browser_tabs', { action: 'select', index: 1 })).isError).toBeUndefined()
+    const saved = await call('browser_save_session', {})
+    expect(saved.isError).toBeUndefined()
+    expect(saved.structuredContent).toMatchObject({
+      ok: true,
+      saved: true,
+      restoredTabs: 2,
+      activeTabIndex: 1,
+    })
+    expect(contexts).toHaveLength(2)
+    const relaunched = contexts[1].pages().filter(page => !page.isClosed())
+    expect(relaunched.map(page => page.url())).toEqual([
+      'https://portal.example.test/dashboard',
+      'https://docs.example.test/guide?token=leak-me',
+    ])
+    const tabs = (await call('browser_tabs', { action: 'list' })).structuredContent.tabs
+    expect(tabs.map(tab => tab.active)).toEqual([false, true])
+
+    await call('browser_close', {})
   })
 
   it('releases the lease if chunked pullProfile fails and fails closed on target inspection', async () => {

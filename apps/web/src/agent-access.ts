@@ -590,7 +590,7 @@ export function reviewLines(saved: AgentDraft, draft: AgentDraft, context: Conte
   if (draft.access.delegation && !saved.access.delegation)
     lines.push({ kind: 'power', section: 'powers', text: 'Added: task delegation. This agent will be able to start conversations that report back to it, on any coding agent and model, as itself or as an agent whose access it covers.' })
   if (draft.access.browser && !saved.access.browser)
-    lines.push({ kind: 'power', section: 'powers', text: 'Added: Patchright browser access. This agent will be able to browse websites with an encrypted persistent profile shared across its conversations.' })
+    lines.push({ kind: 'power', section: 'powers', text: 'Added: Patchright browser access. This agent will be able to browse websites with an encrypted persistent profile shared across its conversations, and to run JavaScript in those pages, which can read their cookies and web storage.' })
   for (const id of listChanges(saved.plugins ?? [], draft.plugins ?? []).added)
     lines.push({ kind: 'secret', section: 'plugins', text: `Added: ${connectionLabel(id, context)} — effective immediately, including in running conversations.` })
 

@@ -10,12 +10,18 @@ import { createInterface } from 'node:readline'
 // Verifies:
 // 1. Missing run token refuses to start Chromium (managed capability enforcement).
 // 2. Preinstalled Patchright + Chromium launches offline overriding external PLAYWRIGHT_BROWSERS_PATH.
-// 3. Strict-CSP structured DOM queries (browser_query) with password redaction.
-// 4. CAPTCHA gate detection blocks mutations (including browser_press) before interacting.
-// 5. SIGTERM persists cookies + localStorage via /browser-profile, and a second fresh
+// 3. Snapshot masking of password/OTP values, hidden content and href secrets.
+// 4. Arbitrary browser_evaluate under strict CSP in the isolated and main worlds
+//    (main world reads page globals), with known Cairn secrets masked.
+// 5. Popups and target="_blank" tabs reported as newTabs without switching, and a
+//    self-closing sign-in popup handing control back to its opener.
+// 6. browser_save_session reopens every HTTP(S) tab in order with the same active tab.
+// 7. CAPTCHA gate detection blocks mutations (including browser_press) before interacting.
+// 8. SIGTERM persists cookies + localStorage via /browser-profile, and a second fresh
 //    process restores the persisted session cleanly.
 async function main() {
   const runToken = `smoke-token-${randomUUID()}`
+  const smokeSecret = 'Smoke"Secret#4242'
   let storedArchive = null
   let storedRevision = null
   let activeLease = null
@@ -88,6 +94,47 @@ async function main() {
       }
 
       res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Unknown action' }))
+      return
+    }
+
+    if (req.url === '/plugin-command' && req.method === 'POST') {
+      if (req.headers.authorization !== `Bearer ${runToken}`) {
+        res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Unauthorized' }))
+        return
+      }
+
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ output: 'secret', value: smokeSecret }))
+      return
+    }
+
+    const strictSelfCsp = 'default-src \'self\'; script-src \'self\''
+    if (req.url === '/app' || req.url === '/app?signed=1') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': strictSelfCsp })
+      res.end(`<!doctype html><title>${req.url.endsWith('signed=1') ? 'Signed in' : 'App'}</title><h1>App</h1><input id="secret-field" type="password"><a id="docs" href="/docs" target="_blank">Docs</a><button id="signin">Sign in</button><script src="/app.js"></script>`)
+      return
+    }
+
+    if (req.url === '/app.js') {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end('window.appState = { user: "smoke", v: 42 }; document.getElementById("signin").addEventListener("click", () => { window.open("/popup", "signin", "width=480,height=640") })')
+      return
+    }
+
+    if (req.url === '/docs') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Docs</title><h1>Docs</h1>')
+      return
+    }
+
+    if (req.url === '/popup') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': strictSelfCsp })
+      res.end('<!doctype html><title>Identity provider</title><button id="done">Continue</button><script src="/popup.js"></script>')
+      return
+    }
+
+    if (req.url === '/popup.js') {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end('document.getElementById("done").addEventListener("click", () => { window.opener.location.href = "/app?signed=1"; window.close() })')
       return
     }
 
@@ -224,8 +271,8 @@ async function main() {
       assert.equal(init.result?.serverInfo?.name, 'cairn_browser', 'cairn_browser initialized')
 
       const tools = (await session1.rpc('tools/list')).result?.tools?.map(t => t.name) ?? []
-      assert.ok(tools.includes('browser_query'), 'exposes structured browser_query')
-      assert.ok(!tools.includes('browser_evaluate'), 'omits arbitrary eval tool')
+      assert.ok(tools.includes('browser_evaluate'), 'exposes browser_evaluate')
+      assert.ok(!tools.includes('browser_query'), 'browser_query was removed')
       assert.ok(!tools.some(name => name.includes('console')), 'omits console log capture')
 
       const nav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/login` } })
@@ -239,18 +286,30 @@ async function main() {
       assert.ok(!snapJson.includes('hidden-attr-secret-xyz'), 'snapshot must not expose [hidden] DOM content')
       assert.ok(!snapJson.includes('link-query-secret-xyz'), 'snapshot must sanitize href query parameters')
 
-      const queried = await session1.rpc('tools/call', {
-        name: 'browser_query',
-        arguments: { selector: 'h1, #pw, #otp1, #otp2, #next-link', all: true },
-      })
-      assert.equal(queried.result?.isError, undefined, `browser_query succeeded: ${JSON.stringify(queried)}`)
-      const matches = queried.result?.structuredContent?.matches ?? []
-      const byId = Object.fromEntries(matches.map(m => [m.id || m.tag, m]))
-      assert.equal(byId.h1?.text, 'Portal Ready')
-      assert.equal(byId.pw?.value, '[REDACTED]')
-      assert.equal(byId.otp1?.value, '[REDACTED]', 'split OTP digit 1 must be redacted')
-      assert.equal(byId.otp2?.value, '[REDACTED]', 'split OTP digit 2 must be redacted')
-      assert.ok(!String(byId['next-link']?.href || '').includes('link-query-secret-xyz'), 'browser_query must sanitize href query parameters')
+      const elements = snap.result?.structuredContent?.elements ?? []
+      const pw = elements.find(el => el.type === 'password')
+      assert.equal(pw?.value, '[REDACTED]', 'snapshot must redact password values')
+      const otpDigits = elements.filter(el => el.tag === 'input' && el.type !== 'password')
+      assert.equal(otpDigits.length, 2, 'snapshot lists both split OTP digits')
+      assert.ok(otpDigits.every(el => el.value === '[REDACTED]'), 'snapshot must redact split OTP digits')
+      assert.ok(!snapJson.includes('never-leak'), 'snapshot must not expose password values')
+      const link = elements.find(el => el.tag === 'a')
+      assert.ok(link?.href && !link.href.includes('link-query-secret-xyz'), 'snapshot must sanitize link href query parameters')
+      assert.ok(String(snap.result?.structuredContent?.text).includes('Portal Ready'), 'snapshot returns visible text')
+
+      // browser_evaluate runs arbitrary JavaScript under script-src 'none' (no 'unsafe-eval').
+      const evalExpr = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.querySelector("h1").textContent' } })
+      assert.equal(evalExpr.result?.isError, undefined, `browser_evaluate expression succeeded under strict CSP: ${JSON.stringify(evalExpr)}`)
+      assert.equal(evalExpr.result?.structuredContent?.result, 'Portal Ready')
+      const evalAsync = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'async () => { await new Promise(r => setTimeout(r, 10)); return { links: [...document.links].length, title: document.title } }' } })
+      assert.deepEqual(evalAsync.result?.structuredContent?.result, { links: 1, title: 'Cairn Patchright Smoke' }, `async browser_evaluate under strict CSP: ${JSON.stringify(evalAsync)}`)
+      const evalMain = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '() => document.title', world: 'main' } })
+      assert.equal(evalMain.result?.structuredContent?.result, 'Cairn Patchright Smoke', `main-world browser_evaluate under script-src 'none': ${JSON.stringify(evalMain)}`)
+      const evalTimeout = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '() => new Promise(() => {})', timeoutMs: 200 } })
+      assert.equal(evalTimeout.result?.isError, true, 'browser_evaluate enforces its duration limit')
+      const evalBig = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '"x".repeat(5000)', maxLength: 1000 } })
+      assert.equal(evalBig.result?.structuredContent?.truncated, true, 'browser_evaluate enforces its size limit')
+      assert.equal(evalBig.result?.structuredContent?.resultJsonPrefix?.length, 1000)
 
       // Focusing a real password input must block printable browser_press characters while allowing Enter.
       await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#pw' } })
@@ -262,8 +321,56 @@ async function main() {
       // Persist a localStorage entry on the same origin to verify cross-session storage restore.
       const storageNav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/storage` } })
       assert.equal(storageNav.result?.isError, undefined, `storage navigate succeeded: ${JSON.stringify(storageNav)}`)
-      const storageCheck = await session1.rpc('tools/call', { name: 'browser_query', arguments: { selector: '#ls' } })
-      assert.equal(storageCheck.result?.structuredContent?.matches?.[0]?.text, 'persisted-ls-ok')
+      const storageCheck = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '({ text: document.querySelector("#ls").textContent, stored: localStorage.getItem("cairn_smoke_ls") })' } })
+      assert.deepEqual(storageCheck.result?.structuredContent?.result, { text: 'persisted-ls-ok', stored: 'persisted-ls-ok' }, `browser_evaluate reads page storage: ${JSON.stringify(storageCheck)}`)
+
+      // Main world sees page globals under a strict script-src 'self' CSP; the isolated world does not.
+      const appNav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/app` } })
+      assert.equal(appNav.result?.isError, undefined, `app navigate succeeded: ${JSON.stringify(appNav)}`)
+      const mainGlobals = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'window.appState', world: 'main' } })
+      assert.deepEqual(mainGlobals.result?.structuredContent?.result, { user: 'smoke', v: 42 }, `main world reads page globals: ${JSON.stringify(mainGlobals)}`)
+      const isolatedGlobals = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'typeof window.appState' } })
+      assert.equal(isolatedGlobals.result?.structuredContent?.result, 'undefined', 'isolated world does not see page globals')
+
+      // Known Cairn secrets injected by browser_fill_secret are masked in browser_evaluate results.
+      const filledSecret = await session1.rpc('tools/call', { name: 'browser_fill_secret', arguments: { selector: '#secret-field', accountId: 'smoke-account', reference: 'op://Smoke/Portal/password' } })
+      assert.equal(filledSecret.result?.isError, undefined, `browser_fill_secret succeeded: ${JSON.stringify(filledSecret)}`)
+      const secretRead = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '() => ({ value: document.querySelector("#secret-field").value, json: JSON.stringify(document.querySelector("#secret-field").value) })', world: 'main' } })
+      assert.equal(secretRead.result?.structuredContent?.result?.value, '[REDACTED]', `browser_evaluate masks known secrets: ${JSON.stringify(secretRead)}`)
+      assert.ok(!JSON.stringify(secretRead).includes('4242'), 'browser_evaluate result never contains the secret, even JSON-escaped')
+
+      // target="_blank" opens a tab that is reported but does not become active.
+      const docsClick = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#docs' } })
+      assert.equal(docsClick.result?.isError, undefined, `docs click succeeded: ${JSON.stringify(docsClick)}`)
+      const docsTabs = docsClick.result?.structuredContent?.newTabs ?? []
+      assert.equal(docsTabs.length, 1, `target=_blank tab reported: ${JSON.stringify(docsClick)}`)
+      assert.equal(docsTabs[0].url, `${baseUrl}/docs`)
+      assert.equal(docsClick.result?.structuredContent?.url, `${baseUrl}/app`, 'the clicked page stays active')
+      const listAfterDocs = (await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })).result?.structuredContent?.tabs ?? []
+      assert.equal(listAfterDocs.findIndex(tab => tab.active), 0, 'active tab unchanged after target=_blank')
+
+      // A window.open sign-in popup is reported; after selecting it, it closes itself and control returns to the opener.
+      const signinClick = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#signin' } })
+      const popupTab = signinClick.result?.structuredContent?.newTabs?.[0]
+      assert.equal(popupTab?.url, `${baseUrl}/popup`, `sign-in popup reported: ${JSON.stringify(signinClick)}`)
+      const selectPopup = await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: popupTab.index } })
+      assert.equal(selectPopup.result?.isError, undefined, `popup selected: ${JSON.stringify(selectPopup)}`)
+      const popupDone = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#done' } })
+      assert.equal(popupDone.result?.isError, undefined, `self-closing popup click succeeded: ${JSON.stringify(popupDone)}`)
+      assert.equal(popupDone.result?.structuredContent?.activeTabClosed, true, 'popup closure reported')
+      assert.equal(popupDone.result?.structuredContent?.activeTab?.index, 0, 'control returns to the opener tab')
+      assert.equal(popupDone.result?.structuredContent?.activeTab?.url, `${baseUrl}/app?signed=1`)
+      const afterPopup = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.title' } })
+      assert.equal(afterPopup.result?.structuredContent?.result, 'Signed in', 'later actions run on the opener')
+
+      // browser_save_session reopens every HTTP(S) tab in order with the same active tab.
+      await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: 1 } })
+      const savedTabs = await session1.rpc('tools/call', { name: 'browser_save_session', arguments: {} })
+      assert.equal(savedTabs.result?.isError, undefined, `browser_save_session succeeded: ${JSON.stringify(savedTabs)}`)
+      assert.equal(savedTabs.result?.structuredContent?.restoredTabs, 2)
+      assert.equal(savedTabs.result?.structuredContent?.activeTabIndex, 1)
+      const restoredTabs = (await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })).result?.structuredContent?.tabs ?? []
+      assert.deepEqual(restoredTabs.map(tab => [tab.url, tab.active]), [[`${baseUrl}/app?signed=1`, false], [`${baseUrl}/docs`, true]], `tabs restored after save: ${JSON.stringify(restoredTabs)}`)
 
       // Child-frame human verification wording ("Verify that you are human") must be detected and block mutations.
       const frameCaptcha = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/captcha-frame` } })
@@ -298,9 +405,9 @@ async function main() {
       await session2.rpc('initialize', { protocolVersion: '2025-03-26' })
       const whoami = await session2.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
       assert.equal(whoami.result?.isError, undefined, `session 2 navigate succeeded: ${JSON.stringify(whoami)}`)
-      const check = await session2.rpc('tools/call', { name: 'browser_query', arguments: { selector: '#cookie, #ls', all: true } })
-      assert.equal(check.result?.structuredContent?.matches?.[0]?.text, 'LOGGED_IN', 'session 2 restored HttpOnly cookie from persisted profile')
-      assert.equal(check.result?.structuredContent?.matches?.[1]?.text, 'persisted-ls-ok', 'session 2 restored localStorage from persisted profile')
+      const check = await session2.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '() => ({ cookie: document.querySelector("#cookie").textContent, ls: localStorage.getItem("cairn_smoke_ls") })' } })
+      assert.equal(check.result?.structuredContent?.result?.cookie, 'LOGGED_IN', `session 2 restored HttpOnly cookie from persisted profile: ${JSON.stringify(check)}`)
+      assert.equal(check.result?.structuredContent?.result?.ls, 'persisted-ls-ok', 'session 2 restored localStorage from persisted profile')
       const closed = await session2.rpc('tools/call', { name: 'browser_close', arguments: {} })
       assert.equal(closed.result?.isError, undefined, 'session 2 closed cleanly')
     }
@@ -311,7 +418,7 @@ async function main() {
         await new Promise(resolve => session2.child.once('exit', resolve))
     }
 
-    process.stdout.write('Patchright offline MCP smoke passed (run-token guard, strict-CSP query, CAPTCHA press stop, SIGTERM persist + cross-session cookie restore).\n')
+    process.stdout.write('Patchright offline MCP smoke passed (run-token guard, snapshot masking, strict-CSP browser_evaluate in both worlds, popup/new-tab reporting, multi-tab save restore, CAPTCHA press stop, SIGTERM persist + cross-session cookie restore).\n')
   }
   finally {
     server.close()

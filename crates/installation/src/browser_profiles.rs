@@ -66,7 +66,7 @@ pub const BROWSER_TOOLS: &[&str] = &[
     "browser_network",
     "browser_page_errors",
     "browser_screenshot",
-    "browser_query",
+    "browser_evaluate",
     "browser_save_session",
     "browser_close",
 ];
@@ -83,7 +83,9 @@ pub const INSTRUCTIONS: &str = "Browser (Patchright Chromium): cairn_browser is 
     them in prompts or output. If a site presents a CAPTCHA, human verification challenge, or passkey prompt, stop \
     immediately without attempting to solve or bypass it, ask the user via cairn_workspace.ask_questions, and report \
     blocked with cairn_workspace.report_outcome. Patchright intentionally disables console log capture; verify page \
-    behavior via browser_snapshot (DOM), browser_network (redacted requests), and browser_page_errors.";
+    behavior via browser_snapshot (DOM), browser_evaluate (JavaScript in the page), browser_network (redacted \
+    requests), and browser_page_errors. browser_evaluate can read page cookies and Web Storage: use it only for the \
+    task and never return cookie, storage, or token values in your output.";
 
 #[derive(Default)]
 pub struct BrowserProfiles {

@@ -827,7 +827,7 @@ fun agentReview(
         add(
             ReviewLine(
                 ReviewKind.Power,
-                "Ajout : navigateur Patchright. Cet agent disposera du serveur MCP géré cairn_browser (Chromium Patchright) avec un profil persistant chiffré partagé entre ses conversations.",
+                "Ajout : navigateur Patchright. Cet agent disposera du serveur MCP géré cairn_browser (Chromium Patchright) avec un profil persistant chiffré partagé entre ses conversations, et pourra exécuter du JavaScript dans ces pages, ce qui permet de lire leurs cookies et leur stockage web.",
             )
         )
     edited.plugins

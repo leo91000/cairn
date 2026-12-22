@@ -32,29 +32,32 @@ function errorResult(message) {
   }
 }
 
+// Grace period for popups opened asynchronously by an interaction.
+const POPUP_SETTLE_MS = 300
+
 export function createHandler(session = new BrowserSession()) {
   let queue = Promise.resolve()
 
   async function callTool(name, args = {}) {
     switch (name) {
       case 'browser_navigate':
-        return session.navigate(args)
+        return session.trackTabs(() => session.navigate(args))
       case 'browser_snapshot':
         return session.snapshot(args)
       case 'browser_click':
-        return session.click(args)
+        return session.trackTabs(() => session.click(args), { settleMs: POPUP_SETTLE_MS })
       case 'browser_fill':
-        return session.fill(args)
+        return session.trackTabs(() => session.fill(args), { settleMs: args?.submit ? POPUP_SETTLE_MS : 0 })
       case 'browser_fill_secret':
-        return session.fillSecret(args)
+        return session.trackTabs(() => session.fillSecret(args), { settleMs: args?.submit ? POPUP_SETTLE_MS : 0 })
       case 'browser_select':
-        return session.select(args)
+        return session.trackTabs(() => session.select(args), { settleMs: POPUP_SETTLE_MS })
       case 'browser_press':
-        return session.press(args)
+        return session.trackTabs(() => session.press(args), { settleMs: POPUP_SETTLE_MS })
       case 'browser_wait':
-        return session.wait(args)
+        return session.trackTabs(() => session.wait(args))
       case 'browser_history':
-        return session.history(args)
+        return session.trackTabs(() => session.history(args))
       case 'browser_tabs':
         return session.tabs(args)
       case 'browser_network':
@@ -63,8 +66,8 @@ export function createHandler(session = new BrowserSession()) {
         return session.getPageErrors(args)
       case 'browser_screenshot':
         return session.screenshot(args)
-      case 'browser_query':
-        return session.query(args)
+      case 'browser_evaluate':
+        return session.trackTabs(() => session.evaluate(args), { settleMs: POPUP_SETTLE_MS })
       case 'browser_save_session':
         return session.saveSession()
       case 'browser_close':
