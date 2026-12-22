@@ -217,7 +217,7 @@ impl Task {
             .await
             .map_err(Error::internal)??;
         super::prepare_native_home(&self.config, home, Some(&credentials)).await?;
-        let (mut child, use_acp) = launch(
+        let (mut child, launched) = launch(
             &self.config,
             home,
             &self.plan,
@@ -227,6 +227,7 @@ impl Task {
             false,
         )
         .await?;
+        let use_acp = launched.acp;
         let mut group = Group::of(&child);
         // An undrained stderr pipe would block `agy` once it fills.
         let stderr = child.stderr.take().unwrap();

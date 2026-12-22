@@ -28,15 +28,15 @@ import kotlinx.serialization.json.buildJsonObject
 
 /*
  * Antigravity connections: a Gemini API key, Google Cloud credentials (sent as one JSON string in
- * the account's key) or a Google account signed in through Google's page after a terms warning.
+ * the account's key) or the owner's own Google account signed in through Google's page.
  */
 
 internal const val GEMINI_KEY = "gemini"
 internal const val GOOGLE_CLOUD = "google-cloud"
 
-/** Antigravity's terms forbid consumer sign-in from third-party apps; shown before every one. */
-internal const val GOOGLE_SIGN_IN_WARNING =
-    "Les conditions d’utilisation d’Antigravity de Google interdisent de se connecter avec un compte Google grand public depuis une application tierce comme Cairn ; Google peut suspendre le compte. Préférez une clé API Gemini ou des identifiants Google Cloud."
+/** Shown beside the Google account choice: what Google's Antigravity terms still limit. */
+internal const val GOOGLE_SIGN_IN_NOTICE =
+    "Les conditions d’Antigravity de Google permettent à Cairn d’exécuter Antigravity avec votre propre compte Google. Gardez ce compte pour vous : elles interdisent de partager l’accès d’un compte entre plusieurs personnes."
 
 /** Credential files above this size are not service-account or authorized-user JSON. */
 private const val CREDENTIALS_LIMIT = 64L * 1024
@@ -84,7 +84,7 @@ internal val antigravityConnections =
         Triple(
             GOOGLE_ACCOUNT,
             "Compte Google",
-            "Connexion sur la page de Google. Déconseillé par les conditions d’Antigravity.",
+            "Connexion sur la page de Google. Pour votre usage personnel uniquement.",
         ),
     )
 
@@ -216,35 +216,12 @@ internal fun GoogleCloudFields(
     )
 }
 
-/** The terms warning, always visible while the Google account choice is selected. */
+/** The terms notice, visible while the Google account choice is selected. */
 @Composable
-internal fun GoogleSignInWarningNotice() {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = signal.attentionSoft,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Text(
-            GOOGLE_SIGN_IN_WARNING,
-            Modifier.padding(12.dp),
-            style = MaterialTheme.typography.bodySmall,
-            color = signal.attention,
-        )
-    }
-}
-
-/** Confirmation required before Cairn starts a Google account sign-in for Antigravity. */
-@Composable
-internal fun GoogleSignInWarningDialog(dismiss: () -> Unit, confirm: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text("Se connecter avec un compte Google ?") },
-        text = { Text(GOOGLE_SIGN_IN_WARNING) },
-        confirmButton = {
-            TextButton(onClick = confirm) {
-                Text("J’accepte le risque, continuer", color = signal.attention)
-            }
-        },
-        dismissButton = { TextButton(onClick = dismiss) { Text("Annuler") } },
+internal fun GoogleSignInNotice() {
+    Text(
+        GOOGLE_SIGN_IN_NOTICE,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
 }

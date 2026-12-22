@@ -38,8 +38,13 @@ Les mesures suivantes ont été faites sur 1.5.14 avec un faux serveur Gemini lo
 - Un hook `PreToolUse` reçoit le nom et les arguments de chaque outil, y compris
   `call_mcp_tool` (`ServerName`, `ToolName`). Un hook qui échoue, dépasse son délai
   ou répond un JSON invalide refuse l'outil.
-- Les conditions d'utilisation (§6) et la FAQ interdisent d'utiliser une connexion
-  Google grand public depuis une application tierce et recommandent une clé API.
+- Les conditions d'utilisation (§6) et la FAQ, révisées après la première version
+  de cette ADR, autorisent un harnais tiers à piloter le harnais Antigravity non
+  modifié, en mode headless ou par ACP, y compris comme outil ou sous-agent. Elles
+  interdisent toujours d'utiliser directement les jetons OAuth dans un logiciel
+  tiers, de relayer le modèle brut et de mettre en commun ou partager les droits
+  d'un compte entre plusieurs personnes. Une violation suspend l'accès à
+  Antigravity seulement.
 
 ## Décision
 
@@ -48,11 +53,30 @@ les capacités, ouvre ou reprend une session et associe chaque réponse à sa
 requête JSON-RPC. L'adaptateur Antigravity configure le processus, le modèle et
 les comptes, puis traduit les événements ACP vers les événements de Cairn.
 `stream-json` reste utilisé sur les nœuds plus anciens et pour les agents
-qui configurent des restrictions natives de terminal ou des règles `deny`.
+qui configurent le sandbox natif de terminal (`enableTerminalSandbox`), non
+qualifié en ACP. Les règles `deny` d'un agent passent par ACP à partir de 1.6.2 :
+avant, le worker ACP n'appliquait pas toujours les règles de ses réglages sur
+disque, et ces agents restent en `stream-json`. La qualification native vérifie
+sur 1.6.2 qu'une commande et une écriture refusées par ces règles ne s'exécutent
+pas dans un tour ordinaire que le hook de Cairn autorise.
 Lors d'une reprise explicite, le reçu permet de conserver `stream-json` pour
-un tour interrompu même après une mise à jour d'`agy`.
-Le worker ACP testé n'appliquait pas toujours les règles de la CLI issues de ses
-réglages sur disque.
+un tour interrompu même après une mise à jour d'`agy`, y compris pour un agent
+dont les règles `deny` passent désormais par ACP.
+
+**Sous-agents.** ACP n'identifie pas les sessions enfants : il ne transmet que
+l'appel du parent. Un appel `invoke_subagent` (un `Role` et un `Prompt`, ou le lot
+`Subagents` d'avant 1.5) ou `swarm` avec l'action `add` devient un élément
+`subagent` portant le rôle et la consigne, au lieu d'un outil générique. Sans
+champ `name`, Cairn lit ces deux outils dans le titre ACP (`Run <outil>`,
+`Running <outil>`, `Run <outil>?`) ; les autres outils sans nom gardent leur titre.
+L'appel se termine quand l'enfant démarre. À partir de 1.6.2, ACP garde le tour
+ouvert tant que les enfants d'`invoke_subagent` travaillent : sa fin réussie les
+termine. Avant, en `stream-json` ou pour les workers d'un `swarm`, qui peuvent
+survivre au tour, le sous-agent reste en cours et la fin du tour l'affiche
+arrêté. Un échec de l'appel donne un sous-agent en échec avec le message
+d'`agy`, une annulation un sous-agent arrêté. Les étapes internes des
+enfants ne sont pas affichées : elles ne vivent que dans l'état natif non
+documenté d'`agy` (`brain/<conversation>/.system_generated/logs/transcript.jsonl`).
 
 Chaque exécution réutilise un processus natif. Cairn envoie les messages ACP
 dans l'ordre, un à la fois, car les fragments de réponse identifient la session
@@ -89,7 +113,7 @@ de l'exécution et la lie à une seule tentative au démarrage. La reprise autom
 d'un tour envoyé exige une autorisation du manager. Sans session enregistrée,
 le manager peut autoriser le premier envoi avec un checkpoint attestant que
 ce message n'a jamais démarré. La reprise conserve le chemin
-`stream-json` quand les restrictions natives figées du tour l'imposent.
+`stream-json` quand les réglages natifs figés du tour et la version d'`agy` l'imposent.
 L'annulation et la fin de
 l'exécution arrêtent l'arbre de processus d'`agy`, y compris les groupes de ses
 commandes. Les deux modes rouvrent le
@@ -175,7 +199,10 @@ outils refusés. Il attend que la session ACP annonce `compact` puis envoie
 `/compact` seul. Un message ordinaire commençant par une barre oblique reste
 du texte. L'action ne livre aucun message et ne lit pas la file. Elle échoue
 si la session manque, si les restrictions exigent `stream-json`, si la commande
-manque ou si la CLI ne confirme pas le résumé. Sur 1.6.0, une réussite produit
+manque ou si la CLI ne confirme pas le résumé. L'interface propose l'action
+d'après les seuls réglages figés (le bac à sable) : elle ne connaît pas la
+version d'`agy` du nœud. Une conversation avec des règles de refus que reprend
+un `agy` antérieur à 1.6.2 voit donc l'action refusée au lancement. Sur 1.6.0, une réussite produit
 `end_turn` avec des jetons de sortie, sans texte de réponse ni diagnostic
 d'échec. Un refus du modèle peut aussi produire `end_turn` avec un avertissement
 et sans jetons. Le test natif vérifie la présence de `<CONTEXT_SUMMARY>` à
@@ -189,9 +216,11 @@ L'historique visible et la dernière réponse de Cairn restent inchangés.
   `authorized_user`, projet et région), installés comme fichier privé désigné par
   `GOOGLE_APPLICATION_CREDENTIALS` avec `AGY_ADC_AUTH=true` ;
 - un compte Google connecté par `agy acp --login` : Cairn affiche le lien de Google
-  et transmet le code collé, comme pour Claude Code. Les conditions d'utilisation
-  d'Antigravity interdisent cet usage depuis une application tierce ; le web et
-  Android l'affichent avant la connexion, et le propriétaire en accepte le risque.
+  et transmet le code collé, comme pour Claude Code. Cairn conserve et transmet le
+  jeton, mais seul `agy`, exécuté sans modification, s'en sert auprès de Google :
+  Cairn n'appelle pas lui-même les API de Google avec ce jeton.
+  Le web et Android rappellent, sans étape de confirmation, que le compte doit
+  rester personnel : les conditions interdisent d'en partager l'accès.
 
 Les secrets restent dans le coffre chiffré et ne passent que par le courtier
 existant du run. Les identifiants Google Cloud sont fournis tels quels au run : un
@@ -217,9 +246,7 @@ et `agy -p /usage --output-format json` sur les versions antérieures,
 dans un HOME temporaire privé avec le seul jeton d'accès. La requête ne dépend
 pas de la durée du relevé et l'actualisation habituelle de Connexions affiche
 les résultats, gardés en mémoire jusqu'au redémarrage du manager ou à une
-reconnexion. Google ne prend pas en
-charge cet usage du mode non interactif par une application tierce pour les comptes
-grand public. Les outils exposent le dernier relevé aux agents autorisés et la
+reconnexion. Les outils exposent le dernier relevé aux agents autorisés et la
 vérification reste une action du propriétaire. Une clé API Gemini et un projet
 Google Cloud gardent leurs tableaux de bord Google.
 

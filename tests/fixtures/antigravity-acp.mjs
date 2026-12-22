@@ -17,7 +17,7 @@ async function main() {
   const command = process.argv[2]
 
   if (command === '--version') {
-    process.stdout.write('1.5.21\n')
+    process.stdout.write(`${process.env.CAIRN_AGY_FIXTURE_VERSION || '1.5.21'}\n`)
   }
   else if (command !== 'acp' || process.argv.includes('--login')) {
     await import('./antigravity.mjs')
@@ -224,6 +224,49 @@ async function main() {
             title: 'Updated label',
           })
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' Ready to merge.' } })
+          respond({ stopReason: 'end_turn' })
+        }
+        else if (text.includes('fixture:acp-subagent')) {
+          appendFileSync('agy-fixture.jsonl', `${JSON.stringify({ type: 'acp_prompt', sessionId, text })}\n`)
+          // agy names native tools only in their title; the call returns once the child starts.
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'launch-1',
+            title: 'Run invoke_subagent',
+            kind: 'other',
+            status: 'in_progress',
+            rawInput: { Role: 'Reviewer', Prompt: 'Review the diff.' },
+          })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'launch-1',
+            status: 'completed',
+            rawOutput: { output: 'Subagent started.' },
+          })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'launch-2',
+            title: 'Running invoke_subagent',
+            kind: 'other',
+            status: 'in_progress',
+            rawInput: { Role: 'Tester', Prompt: 'Run the tests.' },
+          })
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'launch-2',
+            status: 'failed',
+            rawOutput: 'Model unavailable.',
+          })
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'launch-3',
+            title: 'Run swarm',
+            kind: 'other',
+            status: 'completed',
+            rawInput: { action: 'add', name: 'fixer', brief: 'Fix lint.' },
+            rawOutput: { output: 'Worker added.' },
+          })
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'The reviewer approved the diff.' } })
           respond({ stopReason: 'end_turn' })
         }
         else if (text.includes('fixture:acp-text-before-final-tool')) {

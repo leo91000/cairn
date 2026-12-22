@@ -1452,12 +1452,27 @@ fn same_native_path(left: &str, right: &str) -> bool {
             .filter(|component| *component != Component::CurDir))
 }
 
+/// Subagent tools named only by their title, read so they become subagents. Other
+/// unnamed tools keep their title as before.
+fn titled_tool(title: &str) -> &str {
+    let tool = ["Running ", "Run "]
+        .into_iter()
+        .find_map(|prefix| title.strip_prefix(prefix))
+        .map(|rest| rest.strip_suffix('?').unwrap_or(rest));
+    match tool {
+        Some(tool @ ("invoke_subagent" | "swarm")) => tool,
+        _ => title,
+    }
+}
+
 fn tool_step(index: i64, call: &Value, native: bool) -> Value {
     let input = &call["rawInput"];
     let name = match text(call, "name") {
         "" if !text(input, "ServerName").is_empty() => "call_mcp_tool",
         "" if call["kind"] == "execute" => "run_command",
-        "" => text(call, "title"),
+        // Without a name, a native tool's title reads `Run <tool>`, `Running <tool>` or,
+        // awaiting approval, `Run <tool>?`.
+        "" => titled_tool(text(call, "title")),
         name => name,
     };
     let parameters = native_parameters(call);
@@ -1603,6 +1618,21 @@ fn file_changes(index: i64, call: &Value, previous: &mut Option<[u8; 32]>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unnamed_subagent_tools_are_read_from_their_title() {
+        for (title, tool) in [
+            ("Run invoke_subagent", "invoke_subagent"),
+            ("Running invoke_subagent", "invoke_subagent"),
+            ("Run invoke_subagent?", "invoke_subagent"),
+            ("Run swarm", "swarm"),
+            ("Run view_file", "Run view_file"),
+            ("Run the tests", "Run the tests"),
+            ("cat docs; false", "cat docs; false"),
+        ] {
+            assert_eq!(titled_tool(title), tool, "{title}");
+        }
+    }
 
     #[tokio::test]
     async fn media_requires_capabilities_verified_regular_files_and_shared_budget() {

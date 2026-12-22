@@ -65,8 +65,8 @@ export const brands: Record<Provider, {
 /** The model provider of an Antigravity account signed in with a Google account. */
 export const googleAccount = 'google'
 
-/** Shown, and confirmed, before any Antigravity sign-in with a Google account. */
-export const antigravityTermsWarning = 'Google’s Antigravity terms prohibit signing in with a consumer Google account from third-party applications such as Cairn; Google may suspend the account. Prefer a Gemini API key or Google Cloud credentials.'
+/** Shown beside the Google account choice: what Google's Antigravity terms still limit. */
+export const antigravityTermsNotice = 'Google’s Antigravity terms let Cairn run Antigravity with your own Google account. Keep the account to yourself: the terms forbid sharing one account’s access between several people.'
 
 /** How an account connects: a provider key or credentials, or a sign-in on the vendor's page. */
 export function connectsWithKey(provider: Provider, modelProvider: string | null | undefined) {
@@ -74,12 +74,6 @@ export function connectsWithKey(provider: Provider, modelProvider: string | null
   if (connection === 'choice')
     return !!modelProvider && modelProvider !== googleAccount
   return connection === 'apiKey'
-}
-
-/** A sign-in that Google's Antigravity terms forbid from third-party applications. */
-export function needsTermsConfirmation(provider: Provider, modelProvider: string | null | undefined) {
-  // An account whose sign-in never finished has no kind yet: reconnecting it signs in.
-  return provider === 'antigravity' && (!modelProvider || modelProvider === googleAccount)
 }
 
 /** What reconnecting this account does: replace its key, or sign in again. */

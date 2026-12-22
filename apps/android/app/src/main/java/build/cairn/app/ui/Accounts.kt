@@ -969,7 +969,6 @@ internal fun AccountSignInSheet(
     var credentials by remember { mutableStateOf("") }
     var project by remember { mutableStateOf("") }
     var location by remember { mutableStateOf("") }
-    var googleWarning by remember { mutableStateOf(false) }
     val agent = codingAgent(provider)
     // Antigravity offers its connection kinds natively: a key, Google Cloud or a Google account.
     val antigravity = agent.accountSignIn
@@ -1102,7 +1101,7 @@ internal fun AccountSignInSheet(
                             credentials = ""
                         }
                         when (modelProvider) {
-                            GOOGLE_ACCOUNT -> GoogleSignInWarningNotice()
+                            GOOGLE_ACCOUNT -> GoogleSignInNotice()
                             GOOGLE_CLOUD ->
                                 GoogleCloudFields(
                                     credentials,
@@ -1254,14 +1253,8 @@ internal fun AccountSignInSheet(
                         enabled = !state.busy && (!usesKey || keyReady),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        // A Google account sign-in starts only once the owner accepts the risk.
-                        if (antigravity && !usesKey) googleWarning = true else submit()
+                        submit()
                     }
-                    if (googleWarning)
-                        GoogleSignInWarningDialog(dismiss = { googleWarning = false }) {
-                            googleWarning = false
-                            submit()
-                        }
                 }
                 flow.state == "failed" -> {
                     Text(
@@ -1269,18 +1262,11 @@ internal fun AccountSignInSheet(
                         color = MaterialTheme.colorScheme.error,
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
-                    var retryWarning by remember { mutableStateOf(false) }
                     fun retry() = vm.perform {
                         api.reconnectCodingAgentAccount(AccountInput(flow.accountId))
                             .requireConnection()
                         changed()
                     }
-                    // Trying again starts another Google sign-in: the same warning applies.
-                    if (retryWarning)
-                        GoogleSignInWarningDialog(dismiss = { retryWarning = false }) {
-                            retryWarning = false
-                            retry()
-                        }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SignalButton(
                             "Réessayer",
@@ -1288,7 +1274,7 @@ internal fun AccountSignInSheet(
                             content = MaterialTheme.colorScheme.onPrimary,
                             enabled = !state.busy,
                         ) {
-                            if (flow.provider == "antigravity") retryWarning = true else retry()
+                            retry()
                         }
                         TextButton(onClick = ::dismiss, enabled = !state.busy) { Text("Fermer") }
                     }
