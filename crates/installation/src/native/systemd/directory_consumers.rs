@@ -261,6 +261,20 @@ impl Scope {
     }
 }
 
+fn exited_process(stat: &[u8]) -> bool {
+    // A zombie leader can still have live siblings holding file mappings.
+    // In proc_pid_stat, comm can contain ')' and non-UTF-8 bytes. Only the
+    // suffix after its final ')' has fixed fields (3 state, 20 num_threads).
+    let Some(end) = stat.iter().rposition(|byte| *byte == b')') else {
+        return false;
+    };
+    let Ok(tail) = std::str::from_utf8(&stat[end + 1..]) else {
+        return false;
+    };
+    let mut fields = tail.split_ascii_whitespace();
+    fields.next() == Some("Z") && fields.nth(16) == Some("1")
+}
+
 fn docker_mounts(process: &Path) -> io::Result<Option<String>> {
     let path = process.join("mountinfo");
     let file = match File::open(&path) {
@@ -272,12 +286,7 @@ fn docker_mounts(process: &Path) -> io::Result<Option<String>> {
             if error.raw_os_error() == Some(libc::EINVAL) {
                 let stat = process.join("stat");
                 let bytes = fs::read(&stat).inspect_err(log_scan_error("read", &stat))?;
-                // comm may contain ')' or arbitrary non-UTF-8 bytes.
-                if bytes
-                    .rsplit(|byte| *byte == b')')
-                    .next()
-                    .is_some_and(|tail| tail.starts_with(b" Z "))
-                {
+                if exited_process(&bytes) {
                     return Ok(None);
                 }
             }
@@ -747,6 +756,20 @@ pub(in crate::native) async fn stop(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zombie_leader_with_live_siblings_still_blocks_retirement() {
+        let stat = |threads| {
+            let mut stat = b"10 (worker ) Z \xff) Z".to_vec();
+            // The sixteen fields from ppid through nice precede num_threads.
+            stat.extend_from_slice(" 0".repeat(16).as_bytes());
+            stat.extend_from_slice(format!(" {threads} 0 42").as_bytes());
+            stat
+        };
+        assert!(!exited_process(&stat(2)));
+        assert!(exited_process(&stat(1)));
+        assert!(!exited_process(b"10 (worker) Z"));
+    }
 
     #[test]
     fn exited_docker_member_cannot_block_other_scopes_before_reaping() {
