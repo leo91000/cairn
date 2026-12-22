@@ -1,8 +1,9 @@
-# Daily engine watch
+# Engine watch
 
-[Daily engine watch](../.github/workflows/cli-watch.yaml) runs at 06:37 UTC
-on the default branch and on manual dispatch. Read the Actions job summary
-or download the same Markdown from the `cli-watch` artifact for 30 days.
+The [engine watch](../.github/workflows/cli-watch.yaml) runs only on demand.
+In GitHub Actions, select **Engine watch**, then **Run workflow**.
+Read the job summary or download the same Markdown from the `cli-watch`
+artifact for 30 days.
 The job has read-only repository access. It never files issues, installs
 engine packages, changes pins or participates in [release qualification](CLI-UPDATES.md).
 

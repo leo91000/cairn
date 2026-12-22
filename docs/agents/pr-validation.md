@@ -430,5 +430,5 @@ qualification unless compatible historical evidence covers the release.
 Manual qualifications cannot supply reusable release provenance. Apply the
 same failure ownership to release and manually requested checks.
 
-The daily engine watch is scheduled maintenance. Firecracker discard, WebKit
-dependency regression and nested Android probes are available on manual dispatch.
+The [engine watch](../CLI-WATCH.md), Firecracker discard, WebKit dependency
+regression and nested Android probes run only on manual dispatch.
