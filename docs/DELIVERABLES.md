@@ -84,7 +84,7 @@ Downloaded copies, backups and workspace source files are unaffected.
 
 ## Verification
 
-Local validation: 67 Rust tests, 182 application tests, six Chromium/WebKit journeys (including existing chats and attachments), and nine real Firecracker scenarios passed. Lint, rustfmt, Clippy, the frozen lockfile and the production frontend build passed. Screenshots are in [the UI evidence gallery](screenshots/deliverables/README.md). The PDF reader is loaded only when opened; its lazy bundle exceeds the existing 400 kB build-warning threshold.
+Local validation: 67 Rust tests, 182 application tests, six Chromium/WebKit journeys (including existing chats and attachments), and nine real Firecracker scenarios passed. Lint, rustfmt, Clippy, the frozen lockfile and the production frontend build passed. The PDF reader is loaded only when opened; its lazy bundle exceeds the existing 400 kB build-warning threshold.
 
 - Rust integration tests publish through an authenticated run grant to a fixture runner, check concurrent retries and revisions, stop that runner, reopen the manager and retrieve original bytes/ranges. They also cover revocation during transfer, partial streams, guest path rules, and asynchronous thumbnail generation/fallback.
 - The Firecracker smoke suite exports real binary files from a running guest and rejects cross-run requests, symlinks and host paths. Existing restart, cancellation, isolation and pool scenarios remain enabled.

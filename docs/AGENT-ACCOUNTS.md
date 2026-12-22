@@ -155,8 +155,6 @@ For the local-model upgrade, rollback and second upgrade check, set
 The [vendor migration guide](https://opencode.ai/docs/migrate-v1) describes the
 API and native configuration changes.
 
-Screenshots use synthetic accounts: [desktop](screenshots/agent-accounts/desktop-light.png) · [account detail](screenshots/agent-accounts/detail-light.png) · [mobile, dark theme](screenshots/agent-accounts/mobile-dark.png) · [Android](screenshots/agent-accounts/android-light.png).
-
 ## Antigravity
 
 For an active Google account, use **Check usage now** in **Connections** and
@@ -168,7 +166,7 @@ management access can list the last reading through either MCP interface. Keep
 a Google account to yourself: Google's Antigravity terms let Cairn run the
 unmodified CLI with it but forbid sharing one account's access between several
 people. Gemini API keys and Google Cloud credentials use their
-respective Google dashboards. See [ADR 0090](adr/0090-antigravity-coding-agent.md#décision)
+respective Google dashboards. See [ADR 0090](adr/0090-antigravity-coding-agent.md#decision)
 and [Google’s Antigravity terms](https://antigravity.google/terms).
 
 ## API

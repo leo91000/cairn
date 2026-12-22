@@ -1,8 +1,8 @@
 # Cairn for Android
 
-Version 0.36.0 shows the agent’s live step with the « Souffle » indicator and presents agent actions as a one-sentence summary that expands into a timeline, with full step details in a sheet.
+Version 0.36.0 shows the agent’s live step with the "Souffle" indicator and presents agent actions as a one-sentence summary that expands into a timeline, with full step details in a sheet.
 Version 0.35.0 lets you paste images, or insert them from the keyboard, into the chat composer as attachments.
-Version 0.34.0 introduces the « Signal » interface: Fil, Missions and Atelier tabs with an always-available new-conversation button, on-screen agent/project choice, missions with readable schedules and run history, a connection-first Atelier, universal search and a paper/ink palette with the Cairn blue accent. See [release notes](RELEASE-NOTES.md).
+Version 0.34.0 introduces the "Signal" interface: Fil, Missions and Atelier tabs with an always-available new-conversation button, on-screen agent/project choice, missions with readable schedules and run history, a connection-first Atelier, universal search and a paper/ink palette with the Cairn blue accent.
 Version 0.33.4 preserves assistant messages after verbose tool output and restores missing saved summaries on the server. Existing Android clients benefit without an app update.
 
 Version 0.33.3 explains when `$` has no available skills or no matching results, alongside skill autocomplete and highlighted mentions (server 0.33.0).
@@ -12,7 +12,7 @@ Version 0.30.1 shows waiting reasons in conversations and links to Connections w
 Version 0.30.0 adds in-app APK updates from stable Git tags. See [update distribution](docs/UPDATES.md).
 
 Native Kotlin / Jetpack Compose client for the Cairn API in this repository.
-Performance reports are available in **Paramètres → Diagnostic des performances**.
+Performance reports are available in **Settings → Performance diagnostics**.
 Automatic sharing of technical performance reports with Beacon is enabled by default and can be disabled there.
 See [performance diagnostics](docs/PERFORMANCE.md) for collection scope and reproduction steps.
 
@@ -38,7 +38,7 @@ Version 0.15.0 adds a configurable limit for simultaneous Claude conversations i
 Version 0.14.0 displays Claude Code usage limits and reset dates in Connections (server 0.28.0).
 Version 0.13.0 adds the GitHub repository picker and automatic project imports (server 0.27.0).
 Version 0.11.0 adds Codex/Claude selection directly to the chat composer and preferences, with provider-aware drafts and queued messages. Server 0.25.0 preserves the chat and workspace when changing providers.
-Version 0.10.2 refreshes model catalogs when opening the picker, returning to it, or choosing **Actualiser les modèles**. Server 0.24.2 includes Codex 0.156.1 for GPT-6 Sol and Luna discovery.
+Version 0.10.2 refreshes model catalogs when opening the picker, returning to it, or choosing **Refresh models**. Server 0.24.2 includes Codex 0.156.1 for GPT-6 Sol and Luna discovery.
 Version 0.10.1 allows account parallel-run limits above four with server 0.24.1.
 Version 0.10.0 adds Claude Code sign-in and provider-aware agent/chat model selection.
 Version 0.9.0 exposes model selection and a discrete reasoning slider directly in
@@ -56,7 +56,7 @@ See the [parity audit](docs/WEB-PARITY.md) for the reference and validation scop
 Tool activity has native views: commands, reads, searches, diffs,
 plans, MCP results and session notices. Structured results and JSON artifacts are
 readable without opening the raw JSON. Chats use a compact composer and explicit conversation selector.
-See [release notes](RELEASE-NOTES.md). The inventory below distinguishes implemented
+The inventory below distinguishes implemented
 paths from deployment and device validation.
 
 Open **this `apps/android/` directory** in Android Studio. The web application and server

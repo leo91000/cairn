@@ -1,4 +1,4 @@
-> Statut : Le support des vues paired est abandonné ; le trim durable du disque ext4 plat et le contrôle des VM restent applicables. [ADR-0083](0083-local-conversation-disks-without-s3.md) libère les octets effacés par la consolidation locale du journal, sans publication ni collecte d’objets partagés.
+> Status: Support for paired views is abandoned; durable trim of the flat ext4 disk and VM control remain applicable. [ADR-0083](0083-local-conversation-disks-without-s3.md) frees deleted bytes via local journal consolidation, without publication or collection of shared objects.
 
 # Durable discard for guest images
 

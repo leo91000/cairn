@@ -1,97 +1,96 @@
-> Statut : remplacée en partie par [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md) : un droit sur une instance de plugin devient un accès complet, à côté de droits contribution par contribution, dont les outils, commandes et hooks peuvent être restreints à des ressources ; le MCP public expose ces droits, `cairn_installation` peut les lire et les réduire dans les limites d’ADR-0075 sans jamais les élargir ; les délégations externes, leur suspension et leur réapprobation disparaissent.
+> Status: Partially superseded by [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md): a grant on a plugin instance becomes full access, alongside per-contribution grants, whose tools, commands, and hooks can be scoped to resources; the public MCP exposes these grants, and `cairn_installation` can read and reduce them within the limits of ADR-0075 without ever widening them; external delegations, their suspension, and their re-approval disappear.
 
-# Toutes les permissions d’un agent se règlent sur sa page
+# All of an agent's permissions are configured on its page
 
-Date : 2026-10-18.
+Date: 2026-10-18.
 
-## Constat
+## Finding
 
-Les droits d’un agent étaient dispersés. Projets, skills, connexions MCP, GitHub,
-nodes et gestion de l’installation se réglaient dans l’éditeur de l’agent. La
-réservation exclusive d’une node se cochait dans la configuration de cette node,
-sous ses budgets (`node.exclusiveAgents`). L’accès aux instances de plugins, dont les
-comptes de service 1Password, se cochait sur chaque instance (`agentIds`). L’accès
-aux nodes pouvait aussi se modifier depuis la node. On ne voyait donc nulle part
-« à quoi cet agent a accès et ce qu’il peut faire », et certains droits restaient
-introuvables.
+An agent's rights were scattered. Projects, skills, MCP connections, GitHub,
+nodes, and installation management were configured in the agent editor.
+Exclusive node reservation was toggled in that node's configuration, under its
+budgets (`node.exclusiveAgents`). Access to plugin instances, including
+1Password service accounts, was toggled on each instance (`agentIds`). Node
+access could also be edited from the node. So there was nowhere to see "what
+this agent has access to and what it can do", and some rights stayed hard to
+find.
 
-## Décision
+## Decision
 
-L’agent porte toutes ses permissions. Deux champs s’ajoutent à l’agent, à côté de
-`access` :
+The agent carries all of its permissions. Two fields are added to the agent,
+alongside `access`:
 
-- `exclusiveNodes` : nodes sur lesquelles l’agent peut suspendre les autres
-  conversations ;
-- `plugins` : instances de plugins (dont les comptes 1Password) dont il reçoit les
-  commandes, outils et instructions.
+- `exclusiveNodes`: nodes on which the agent can suspend other conversations;
+- `plugins`: plugin instances (including 1Password accounts) whose commands,
+  tools, and instructions it receives.
 
-Aucun accès n’est accordé par défaut, Main compris. Le web et Android présentent une
-page d’agent : un résumé des accès effectifs, une section par domaine, un brouillon
-unique et une revue des changements sensibles avant l’enregistrement. Les ressources
-gardent leurs réglages techniques et n’affichent plus les agents qu’en lecture seule.
-Seule l’étape finale d’ajout d’une machine propose encore de choisir qui peut
-l’utiliser, avec l’API existante `PUT /nodes/{id}/agents` en mode `add`, qui accorde
-sans jamais retirer. Une réservation exclusive exige le droit d’exécuter sur la node :
-le retirer retire aussi la réservation. Elle ne concerne que les VM Firecracker : un
-agent natif, ou une node native, ne peut pas en recevoir.
+No access is granted by default, including Main. Web and Android present an
+agent page: a summary of effective access, one section per domain, a single
+draft, and a review of sensitive changes before saving. Resources keep their
+technical settings and display agents read-only. Only the final step of adding
+a machine still lets you choose who can use it, using the existing
+`PUT /nodes/{id}/agents` API in `add` mode, which grants without ever revoking.
+An exclusive reservation requires the right to run on the node: revoking it
+also revokes the reservation. It applies only to Firecracker VMs: a native
+agent, or a native node, cannot receive one.
 
-Ces deux droits restent appliqués en direct, pas figés au moment de la mise en file :
-ils ne font pas partie de `access`, donc de `policy()`. Les retirer n’interrompt donc pas le travail en file et ne
-suspend pas une délégation externe ; accorder un compte 1Password (ou une autre
-instance de plugin) à l’agent d’une délégation ouverte à tout le monde la suspend,
-et l’aperçu l’indique. Une réservation exclusive ne la suspend pas, comme avant. Le catalogue MCP de
-gestion ne les expose pas :
-un agent qui gère l’installation ne peut pas s’accorder un compte 1Password ni une
-réservation exclusive, et ses modifications conservent ceux que le propriétaire a
-réglés, sauf les réservations qu’il rend impossibles : celle d’une node sur laquelle
-il retire le droit d’exécuter, ou toutes s’il passe l’agent en exécution native.
+These two rights remain applied live, not frozen at enqueue time: they are not
+part of `access`, hence not part of `policy()`. Revoking them therefore does
+not interrupt queued work and does not suspend an external delegation; granting
+a 1Password account (or another plugin instance) to an agent with an
+open-to-everyone delegation suspends it, and the preview indicates this. An
+exclusive reservation does not suspend it, as before. The management MCP
+catalog does not expose them: an agent managing the installation cannot grant
+itself a 1Password account or an exclusive reservation, and its edits preserve
+the ones the owner configured, except reservations it makes impossible: the
+one on a node where it revokes the right to run, or all of them if it switches
+the agent to native execution.
 
-Chaque enregistrement change la `revision` de l’agent. Un éditeur qui renvoie une
-révision périmée reçoit un conflit au lieu d’écraser des droits plus récents.
-`POST /agents/{id}/preview` décrit, sans rien écrire, les exécutions qu’une réduction
-d’accès arrêterait et les délégations (bot Discord) qui seraient suspendues. Le
-propriétaire peut réapprouver ces délégations dans le même enregistrement
-(`reapproveDelegations`), sous les mêmes règles que l’écran de l’instance. Seules
-celles que cette modification suspend sont proposées cochées : une délégation déjà
-suspendue par une modification antérieure (`alreadySuspended`) reste à réapprouver
-explicitement, pour ne jamais approuver des accès que le propriétaire n’a pas revus.
+Every save updates the agent's `revision`. An editor submitting a stale
+revision receives a conflict instead of overwriting newer rights.
+`POST /agents/{id}/preview` describes, without writing anything, the runs that
+an access reduction would stop and the delegations (Discord bot) that would be
+suspended. The owner can re-approve those delegations in the same save
+(`reapproveDelegations`), under the same rules as the instance screen. Only
+those suspended by this change are pre-checked: a delegation already suspended
+by an earlier change (`alreadySuspended`) remains to be re-approved explicitly,
+so rights the owner has not reviewed are never approved.
 
-## Compatibilité
+## Compatibility
 
-Les nodes et les instances gardent une copie, `exclusiveAgents` et `agentIds`, écrite
-dans la même transaction que l’agent. L’application des droits lit cette copie,
-Au démarrage, la copie l’emporte : le côté agent est reconstruit et les identifiants
-d’agents supprimés sont retirés des copies. Les anciens clients qui envoient encore
-`exclusiveAgents` à une node ou `agentIds` à une instance mettent à jour les agents,
-et leur omission conserve les droits existants.
+Nodes and instances keep a copy, `exclusiveAgents` and `agentIds`, written in
+the same transaction as the agent. Enforcement reads that copy. At startup, the
+copy wins: the agent side is rebuilt and IDs of deleted agents are removed from
+the copies. Older clients that still send `exclusiveAgents` to a node or
+`agentIds` to an instance update the agents, and omitting them preserves
+existing rights.
 
-La version précédente fusionne toutes les clés de `access` dans sa politique, et
-compare cette politique à l’accès approuvé d’une délégation externe. Les deux droits
-sont donc enregistrés hors de `access` : les deux versions calculent la même
-politique, y compris après un enregistrement par la version précédente, qui ignore
-ces champs (les copies sur les ressources restent, et le démarrage suivant reconstruit
-l’agent). Le démarrage donne aussi une révision aux agents enregistrés avant son
-introduction.
+The previous version merges every key of `access` into its policy and compares
+that policy to an external delegation's approved access. The two rights are
+therefore stored outside `access`: both versions compute the same policy,
+including after a save by the previous version, which ignores those fields (the
+copies on the resources remain, and the next startup rebuilds the agent).
+Startup also assigns a revision to agents saved before its introduction.
 
-Depuis la campagne de refacto (2026-10-25), les clients exigent le protocole et les
-API courants. Le marqueur `grantsOnAgent`, les droits en lecture seule pour les
-anciennes installations et le repli sans aperçu ont été supprimés. Les instances
-éditées omettent `agentIds` : le serveur conserve leurs droits en direct.
+Since the refactoring campaign (2026-10-25), clients require the current
+protocol and APIs. The `grantsOnAgent` flag, read-only rights for older
+installations, and the fallback without preview have been removed. Edited
+instances omit `agentIds`: the server preserves their live rights.
 
-Les autres modifications d’un agent conservent ses droits en direct, par exemple
-la suppression d’une connexion MCP, qui change aussi sa révision. Un droit déjà
-détenu sur une instance dont le package attend une revue reste accepté, pour que
-les autres modifications de l’agent s’enregistrent ; l’accorder à un autre agent
-exige un package actif.
+Other edits to an agent preserve its live rights, for example removing an MCP
+connection, which also bumps its revision. An existing grant on an instance
+whose package is awaiting review remains accepted so other edits to the agent
+can save; granting it to another agent requires an active package.
 
-La suppression d’un agent le retire désormais aussi de `exclusiveAgents`. Avant,
-cet identifiant orphelin faisait échouer l’enregistrement suivant de la node.
+Deleting an agent now also removes it from `exclusiveAgents`. Previously, that
+orphaned ID caused the node's next save to fail.
 
-## Conséquences
+## Consequences
 
-- 1Password reste autorisé par compte de service : le propriétaire règle dans
-  1Password ce que voit le compte, et crée un autre compte pour d’autres droits.
-- Les délégations externes restent choisies sur l’instance (quel agent répond aux
-  personnes). La page de l’agent les montre et propose leur réapprobation.
-- Les comptes d’agent de code restent un pool partagé ([ADR-0061](0061-one-account-pool-for-coding-agents.md)) : la page l’indique
-  sans créer de droit.
+- 1Password remains authorized per service account: the owner configures in
+  1Password what the account sees, and creates another account for different
+  rights.
+- External delegations remain selected on the instance (which agent answers
+  people). The agent page shows them and offers their re-approval.
+- Coding-agent accounts remain a shared pool ([ADR-0061](0061-one-account-pool-for-coding-agents.md)):
+  the page indicates this without creating a grant.

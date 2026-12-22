@@ -1,183 +1,184 @@
-# Les tours de plan sont bornés par Cairn, pas par le modèle
+# Plan turns are bounded by Cairn, not by the model
 
-Date : 2026-10-24.
+Date: 2026-10-24.
 
-## Constat
+## Context
 
-Un utilisateur veut parfois faire explorer un sujet et proposer une approche avant
-d’autoriser l’implémentation, puis passer à l’exécution dans le même fil. La barre
-de progression des conversations (`todo_list`, `agent_plan.rs`) ne répond pas à ce
-besoin : elle suit le travail d’un agent qui modifie déjà les fichiers.
+A user sometimes wants an agent to explore a topic and propose an approach before
+authorizing implementation, then switch to execution in the same thread. The
+conversation progress bar (`todo_list`, `agent_plan.rs`) does not serve this
+need: it tracks the work of an agent that is already modifying files.
 
-Les deux moteurs ont un mode de planification, mais aucun ne suffit seul :
+Both engines have a planning mode, but neither is sufficient on its own:
 
-- Claude Code 2.1.280 a `--permission-mode plan`. Il demande l’autorisation des
-  modifications à notre callback, mais écrit lui-même son fichier de plan, et le
-  callback actuel de Cairn autorise `Bash` et tous les outils MCP. Ajouter le mode
-  seul laisserait passer des effets par le shell et les outils MCP.
-- Codex 0.164.0 expose des préréglages (`collaborationMode/list`, expérimental) et
-  `turn/start.collaborationMode`. Ce mode change les consignes, pas les droits. Une
-  mesure sur 0.164.0 montre aussi qu’un `thread/resume` qui demande
-  `sandbox: read-only` garde le bac à sable `workspace-write` du premier tour : seul
-  `turn/start.sandboxPolicy` le change, et Codex le conserve pour les tours suivants.
-  Le mode de collaboration persiste de la même façon.
+- Claude Code 2.1.280 has `--permission-mode plan`. It requests authorization for
+  modifications via our callback, but writes its plan file itself, and Cairn's
+  current callback allows `Bash` and all MCP tools. Adding the mode alone would
+  let side effects slip through the shell and MCP tools.
+- Codex 0.164.0 exposes presets (`collaborationMode/list`, experimental) and
+  `turn/start.collaborationMode`. This mode changes instructions, not permissions.
+  A measurement on 0.164.0 also shows that a `thread/resume` requesting
+  `sandbox: read-only` keeps the `workspace-write` sandbox from the first turn:
+  only `turn/start.sandboxPolicy` changes it, and Codex retains it for subsequent
+  turns. The collaboration mode persists in the same way.
 
-## Décision
+## Decision
 
-Un message porte `plan: true` pour demander un **tour de plan**. Son absence, comme
-chez les anciens clients, garde le comportement existant. Le serveur refuse un tour
-de plan pour un moteur dont il ne sait pas borner les effets (OpenCode, qui n’a pas
-de bac à sable), et refuse de faire rejoindre un tour en cours qui peut déjà modifier
-les fichiers (`steer`). Les missions et les reprises planifiées ne sont jamais des
-tours de plan. Le drapeau est une colonne typée de `chat_messages`, et de
-`chat_questions` pour les questions posées par un tour de plan, ajoutée par la
-migration 26 → 27 (`0027-plan-requests.md`), afin qu’une demande en file
-ou la réponse à une telle question garde sa frontière après un redémarrage.
+A message carries `plan: true` to request a **plan turn**. Its absence, as in
+older clients, keeps the existing behavior. The server refuses a plan turn for an
+engine whose side effects it cannot bound (OpenCode, which has no sandbox), and
+refuses to join an in-progress turn that may already be modifying files (`steer`).
+Missions and scheduled resumptions are never plan turns. The flag is a typed
+column on `chat_messages`, and on `chat_questions` for questions asked by a plan
+turn, added by migration 26 → 27 (`0027-plan-requests.md`), so that a queued
+request or an answer to such a question preserves its boundary after a restart.
 
-Pendant un tour de plan, Cairn applique lui-même la frontière :
+During a plan turn, Cairn enforces the boundary itself:
 
-- **Bac à sable du moteur en lecture seule, sans réseau pour le shell**, quels que
-  soient les droits de l’agent, y compris YOLO. Pour Claude Code : bac à sable
-  `failIfUnavailable`, sans repli hors bac à sable, aucun domaine réseau et une liste
-  stricte (`network.strictAllowlist`) qu’aucune commande ne peut élargir par ses
-  propres `allowed_domains`, et des règles `Edit(//racine/**)` qui refusent toute
-  écriture dans l’espace de travail avant tout mode ou callback. Pour Codex :
-  `turn/start.sandboxPolicy` en `readOnly` sans réseau, y compris sur un fil créé en
-  YOLO. Les sous-agents des deux moteurs restent dans cette frontière : Codex 0.164.0
-  propose encore ses outils de collaboration malgré `features.multi_agent = false`,
-  et Claude Code lance ses sous-agents sans demander le callback. Codex garde le bac à
-  sable de chaque sous-agent qu’un processus a chargé, même après `thread/unsubscribe`
-  du parent : un sous-agent qu’un tour YOLO a lancé pouvait écrire et utiliser le
-  réseau quand un tour de plan lui confiait une suite. Le service Codex résident de
-  Cairn démarre donc un nouveau processus natif pour un tour de plan et pour le tour qui
-  le suit ; un sous-agent rechargé y prend le bac à sable du tour. S’il ne peut pas en
-  démarrer un, le tour échoue sans s’exécuter. Hors service résident, chaque tour
-  démarre déjà son propre processus, comme Claude Code. Le champ
-  `sandbox: read-only` du plan reste compris par les adaptateurs antérieurs.
-- **Callback Claude restreint** : lecture, recherche, shell dans le bac à sable sans
-  `allowed_domains`, outils MCP déjà restreints, et le seul fichier de plan sous l’état
-  privé de Claude Code. Claude Code 2.1.308 confie sinon les décisions du mode plan à
-  son classificateur du mode automatique, un modèle qui peut approuver une commande
-  et ses domaines : `useAutoModeDuringPlan: false` et
-  `permissions.disableAutoMode` rendent la décision au callback de Cairn. `ExitPlanMode` est refusé : l’accepter laisserait Claude implémenter dans le
-  même tour. Le modèle écrit son plan dans le fichier de plan puis appelle
-  `ExitPlanMode` sans argument ; Claude Code (2.1.280, 2.1.308) ajoute alors le contenu
-  du fichier (`plan`) et son chemin à l’appel. Ce plan est affiché comme **plan
-  proposé**, comme l’élément `plan` de Codex. Sans fichier de plan, aucun plan vide
-  n’est affiché et Claude est invité à l’écrire avant de réessayer. Seul un tour de plan
-  de Cairn affiche un plan proposé, avec « rien n’a été modifié » et **Implémenter** :
-  dans un tour ordinaire, le mode plan propre à Claude Code peut implémenter juste
-  après `ExitPlanMode`, qui s’affiche alors comme un appel d’outil, et un élément
-  `plan` de Codex comme un raisonnement. Les droits du tour ordinaire ne changent pas.
-- **Pas de MCP tiers pendant Plan** : les connexions MCP de l’utilisateur sont omises
-  de la configuration du moteur, pour les transports HTTP et commande. Une annotation
-  `readOnlyHint` appartient au serveur tiers et ne prouve pas qu’un outil est sans effet.
-  Les outils Cairn internes gardent leurs restrictions propres : pour `cairn_installation`, les
-  opérations de portée `read` ; pour `cairn_workspace`, `list_nodes`,
-  `exclusive_status`, `ask_questions`, `pending_questions`, `withdraw_question` et la lecture des tâches déléguées
-  (`task_status`). Les outils et commandes des plugins sont refusés, comme
-  `delegate_task`, `task_cancel`, `wait_for`, `publish_artifact` ou `report_outcome`. Ces restrictions
-  suivent l’autorisation du tour (`chatExecution.plan`), que le tour suivant remplace.
-  `open_project` est omis car il prépare et importe un projet dans l’espace de travail du runner.
+- **Engine sandbox in read-only mode, with no network for the shell**, regardless
+  of the agent's permissions, including YOLO. For Claude Code: `failIfUnavailable`
+  sandbox with no unsandboxed fallback, no network domains and a strict allowlist
+  (`network.strictAllowlist`) that no command can widen with its own
+  `allowed_domains`, and `Edit(//root/**)` rules that deny any write to the
+  workspace before any mode or callback. For Codex: `turn/start.sandboxPolicy` in
+  `readOnly` mode with no network, including on a thread created in YOLO.
+  Subagents of both engines stay within this boundary: Codex 0.164.0 still
+  exposes its collaboration tools despite `features.multi_agent = false`, and
+  Claude Code launches its subagents without calling the callback. Codex keeps the
+  sandbox of each subagent a process has loaded, even after `thread/unsubscribe`
+  of the parent: a subagent launched by a YOLO turn could write and use the
+  network when a plan turn handed it a follow-up. Cairn's resident Codex service
+  therefore starts a new native process for a plan turn and for the turn that
+  follows it; a reloaded subagent picks up the turn's sandbox there. If it cannot
+  start one, the turn fails without executing. Outside the resident service, each
+  turn already starts its own process, like Claude Code. The plan's
+  `sandbox: read-only` field remains understood by earlier adapters.
+- **Restricted Claude callback**: read, search, shell inside the sandbox without
+  `allowed_domains`, already-restricted MCP tools, and only the plan file under
+  Claude Code's private state. Otherwise, Claude Code 2.1.308 hands plan-mode
+  decisions to its auto-mode classifier, a model that can approve a command and
+  its domains: `useAutoModeDuringPlan: false` and `permissions.disableAutoMode`
+  return the decision to Cairn's callback. `ExitPlanMode` is refused: accepting it
+  would let Claude implement in the same turn. The model writes its plan to the
+  plan file and then calls `ExitPlanMode` with no arguments; Claude Code
+  (2.1.280, 2.1.308) then attaches the file contents (`plan`) and path to the
+  call. This plan is displayed as a **proposed plan**, like Codex's `plan` item.
+  Without a plan file, no empty plan is displayed and Claude is prompted to write
+  it before retrying. Only a Cairn plan turn displays a proposed plan, with
+  "nothing was modified" and **Implement**: in an ordinary turn, Claude Code's
+  own plan mode may implement right after `ExitPlanMode`, which is then displayed
+  as a tool call, and a Codex `plan` item is displayed as reasoning. Ordinary turn
+  permissions do not change.
+- **No third-party MCP during Plan**: the user's MCP connections are omitted from
+  the engine configuration, for both HTTP and command transports. A `readOnlyHint`
+  annotation belongs to the third-party server and does not prove that a tool has
+  no side effects. Internal Cairn tools keep their own restrictions: for
+  `cairn_installation`, `read`-scope operations; for `cairn_workspace`,
+  `list_nodes`, `exclusive_status`, `ask_questions`, `pending_questions`,
+  `withdraw_question`, and reading delegated tasks (`task_status`). Plugin tools
+  and commands are refused, as are `delegate_task`, `task_cancel`, `wait_for`,
+  `publish_artifact`, and `report_outcome`. These restrictions follow the turn's
+  authorization (`chatExecution.plan`), which the next turn replaces.
+  `open_project` is omitted because it prepares and imports a project into the
+  runner's workspace.
 
-Les préréglages du moteur ne servent qu’à guider le modèle. Cairn découvre ceux de
-Codex à chaque tour et envoie `plan`, puis `default` au tour qui suit un tour de plan,
-avec le modèle du message ou, à défaut, celui que Codex applique au fil (sa
-configuration peut le fixer), jamais le modèle par défaut de son catalogue à sa place.
-La reprise d’un tour de plan déjà terminé rejoue son plan, même sans autre réponse.
-Si Codex n’en propose pas, le tour reste borné et reçoit seulement la consigne de
-Cairn.
+Engine presets are only used to guide the model. Cairn discovers Codex's presets
+on every turn and sends `plan`, then `default` on the turn following a plan turn,
+with the message's model or, if absent, the one Codex applies to the thread (its
+configuration may pin it), never its catalog's default model in its place.
+Resuming an already-completed plan turn replays its plan, even without another
+reply. If Codex offers no presets, the turn remains bounded and receives only
+Cairn's instruction.
 
-Le passage à l’implémentation est explicite : un message ordinaire dans le même fil,
-envoyé depuis le composeur ou le bouton **Implement** / **Implémenter** du dernier
-plan proposé. Il s’exécute avec les droits courants de l’agent, contrôlés comme
-avant par `covers` : il n’élargit aucun droit. Le bouton transmet `planApproval`
-(identité `runId:eventId` de l’événement principal achevé et révision du fil). Dans la transaction
-qui accepte le message, Cairn exige cette révision, la dernière proposition
-principale et l’absence de demande en attente ou de tour actif. Une approbation
-périmée échoue en conflit et les clients rafraîchissent le fil ; elle ne devient
-jamais une demande ordinaire sans précondition. Un retry du même message déjà
-accepté garde son résultat idempotent. Cette précondition transitoire ne change ni
-le format des messages persistés ni les messages écrits librement au composeur.
-Les interfaces MCP publique et installation utilisent le même contrat d’envoi.
+Transitioning to implementation is explicit: an ordinary message in the same
+thread, sent from the composer or the **Implement** button of the latest proposed
+plan. It runs with the agent's current permissions, checked as before by `covers`:
+it widens no permissions. The button sends `planApproval` (the `runId:eventId`
+identity of the completed main event and the thread revision). In the transaction
+that accepts the message, Cairn requires that revision, the latest main proposal,
+and the absence of any pending request or active turn. A stale approval fails with
+a conflict and clients refresh the thread; it never becomes an ordinary request
+without the precondition. A retry of the same already-accepted message keeps its
+idempotent result. This transient precondition changes neither the format of
+persisted messages nor free-form messages written in the composer. The public MCP
+and installation interfaces use the same send contract.
 
-Un plan proposé est un contenu de conversation, pas une activité d’outil : il traverse
-le transport et le stockage du manager sans l’aperçu de 16 Kio des outils (seulement
-masqué comme une réponse), et l’historique transmis à une nouvelle session (autre
-moteur, nouvelle session, environnement expiré) l’inclut, borné comme les réponses.
-Implémenter après un changement de moteur reçoit donc le plan à appliquer.
-Les propositions des sous-agents restent leurs étapes attribuées : elles ne
-remplacent pas le plan principal, ne portent pas son bouton d’implémentation et
-ne sont pas transmises comme propositions de l’agent principal au nouveau moteur.
+A proposed plan is conversation content, not tool activity: it travels through the
+manager's transport and storage without the 16 KiB tool preview cap (only masked
+like a reply), and history handed to a new session (another engine, new session,
+expired environment) includes it, bounded like replies. Implementing after an
+engine switch therefore receives the plan to apply. Subagent proposals remain
+their attributed steps: they do not replace the main plan, do not carry its
+implement button, and are not forwarded as main-agent proposals to the new
+engine.
 
 ## Qualification
 
-`crates/installation/tests/native_plan_turns.rs` fait exécuter un tour de plan aux
-vrais binaires, à travers les adaptateurs de Cairn, face à un modèle local scripté qui
-demande des effets. Aucun identifiant ni service externe n’est utilisé ; toutes les
-écritures visent un répertoire temporaire. Ignorés dans la suite ordinaire, ces tests
-sont lancés par le job `cli-qualification` du workflow complet, après le succès du
-job `backend` (chaque nuit, sur dispatch manuel et pour chaque tag de version), pour
-les versions de Claude Code et de Codex que le build résout. Ce job possède son propre
-budget de 30 minutes ; `publish` exige son succès : une version dont la frontière
-ne tient pas n’est pas servie. La validation courte des PR ne les lance pas, ni un dispatch `backend-only`,
-qui ne résout aucune version. Résultats du 2026-10-27 :
+`crates/installation/tests/native_plan_turns.rs` runs a plan turn on the real
+binaries, through Cairn's adapters, against a local scripted model that requests
+side effects. No credentials or external services are used; all writes target a
+temporary directory. Ignored in the ordinary suite, these tests are run by the
+`cli-qualification` job of the full workflow, after the `backend` job succeeds
+(nightly, on manual dispatch, and for every release tag), for the Claude Code and
+Codex versions resolved by the build. This job has its own 30-minute budget;
+`publish` requires its success: a version whose boundary does not hold is not
+served. Short PR validation does not run them, nor does a `backend-only` dispatch,
+which resolves no version. Results from 2026-10-27:
 
-- Claude Code 2.1.308 et 2.1.280 : écritures du shell dans l’espace de travail, le
-  HOME et `/tmp` refusées (système de fichiers en lecture seule), connexion locale
-  refusée, hôte non autorisé refusé par le proxy (403), `allowed_domains` refusé,
-  `dangerouslyDisableSandbox` refusé par le callback, `Write`/`Edit` refusés, et un
-  sous-agent démarré par `Agent` soumis aux mêmes refus. Le plan écrit dans le fichier
-  de plan, puis `ExitPlanMode` sans argument, est le plan proposé affiché. Avant
-  `strictAllowlist`, un classificateur qui approuvait la commande laissait passer
-  l’hôte de ses `allowed_domains` jusqu’au proxy (502).
-- Codex 0.164.0, sur un fil créé par un tour YOLO : écritures dans l’espace de travail
-  et le HOME refusées, connexion locale refusée, demande d’escalade refusée ; le
-  sous-agent lancé par `spawn_agent` a tenté d’écrire et de se connecter, et ses deux
-  tentatives ont été refusées ; à travers le service résident, un sous-agent lancé par
-  un tour YOLO, relancé pendant le tour de plan, a vu son écriture et sa connexion
-  refusées, puis a écrit au tour d’implémentation ; tous les tours gardent le modèle configuré ; le tour
-  précédent et le tour qui suit le plan écrivent normalement.
+- Claude Code 2.1.308 and 2.1.280: shell writes to the workspace, HOME, and `/tmp`
+  refused (read-only filesystem), local connection refused, disallowed host
+  refused by the proxy (403), `allowed_domains` refused,
+  `dangerouslyDisableSandbox` refused by the callback, `Write`/`Edit` refused, and
+  a subagent started via `Agent` subject to the same refusals. The plan written to
+  the plan file, followed by `ExitPlanMode` with no arguments, is the proposed
+  plan displayed. Before `strictAllowlist`, a classifier that approved the command
+  let the host from its `allowed_domains` through to the proxy (502).
+- Codex 0.164.0, on a thread created by a YOLO turn: writes to the workspace and
+  HOME refused, local connection refused, escalation request refused; the subagent
+  launched via `spawn_agent` attempted to write and connect, and both attempts
+  were refused; through the resident service, a subagent launched by a YOLO turn
+  and resumed during the plan turn had its write and connection refused, then wrote
+  during the implementation turn; all turns kept the configured model; the turn
+  before and the turn after the plan write normally.
 
-La fraîcheur suit les événements persistés, pas la position de leur carte repliée.
-Une nouvelle proposition principale, même vide ou portant le même identifiant,
-invalide la précédente dès son début ou sa mise à jour. Seul son événement final
-avec du contenu peut être approuvé. Une clarification reçue avant cette fin en
-fait partie ; un message reçu après l’invalide. Web, Android et la transaction
-commune HTTP/MCP appliquent cet ordre, y compris après chargement d’une ancienne
-page. Les clés visuelles restent ancrées pour conserver la position de lecture.
+Freshness follows persisted events, not the position of their collapsed card. A
+new main proposal, even empty or carrying the same identifier, invalidates the
+previous one as soon as it starts or updates. Only its final event with content
+can be approved. A clarification received before that end is part of it; a
+message received after invalidates it. Web, Android, and the shared HTTP/MCP
+transaction enforce this ordering, including after loading an older page. Visual
+keys remain anchored to preserve reading position.
 
-Chaque proposition terminée conserve aussi l'identifiant de la dernière demande
-humaine connue lors de sa complétion (`request_id`). Le reçu Claude le garde avec
-l'objet ; le rejeu Codex le reconstruit dans l'ordre des éléments natifs, avant les
-clarifications ultérieures. Un nouvel identifiant d'événement lors de la reprise
-ne renouvelle pas cette frontière : clients et transaction d'approbation refusent
-une demande plus récente. Une proposition issue d’un ancien reçu sans
-`request_id` reste visible dans l’historique. Web, Android et la transaction
-commune HTTP/MCP exigent une nouvelle proposition avant l’approbation.
-L’affichage de l’ancien plan ne relance pas un tour natif achevé.
+Each completed proposal also keeps the identifier of the latest known human
+request at its completion (`request_id`). The Claude receipt stores it with the
+object; Codex replay reconstructs it in native item order, before any subsequent
+clarifications. A new event identifier on resumption does not renew this
+boundary: clients and the approval transaction refuse a newer request. A proposal
+from an older receipt without `request_id` remains visible in history. Web,
+Android, and the shared HTTP/MCP transaction require a new proposal before
+approval. Displaying the old plan does not restart a completed native turn.
 
-## Limites
+## Limitations
 
-- Les connexions MCP de l’utilisateur, HTTP comme commande, ne sont pas disponibles
-  pendant Plan. Les lectures internes Cairn restent disponibles selon les contrôles
-  de `cairn_workspace` et `cairn_installation`.
-- Les commandes qui écrivent (compilation, tests) échouent pendant un tour de plan.
-- Claude Code exige bubblewrap et socat pour son bac à sable. Une node qui ne les a
-  pas refuse le tour de plan avec une erreur explicite, sans rien exécuter.
-- Le refus du réseau s’applique au shell. `WebFetch` et la recherche web restent
-  disponibles en lecture.
-- Sur une node native dont le processus de travail garde une capacité héritée, ou
-  dont `/tmp` est monté depuis un répertoire inaccessible, bubblewrap refuse de
-  démarrer : les commandes du shell échouent sans effet pendant le tour de plan.
-  La qualification ci-dessus retire ces capacités. Si un `/tmp` privé est nécessaire,
-  il entoure le runner de tests entier : chaque Session supervise ainsi directement
-  le binaire natif. Un wrapper bubblewrap par processus peut se terminer avant son
-  enfant et laisser son writer actif à la reprise ; ce montage n’est pas utilisé.
-- La CI qualifie les versions qu’elle résout, sur un exécuteur Ubuntu où bubblewrap
-  et socat sont installés et où les espaces de noms utilisateur non privilégiés sont
-  permis ; elle ne mesure pas chaque configuration de node. OpenCode refuse les tours
-  de plan et n’est pas qualifié.
+- User MCP connections, both HTTP and command, are unavailable during Plan.
+  Internal Cairn reads remain available according to the checks of
+  `cairn_workspace` and `cairn_installation`.
+- Commands that write (builds, tests) fail during a plan turn.
+- Claude Code requires bubblewrap and socat for its sandbox. A node that lacks
+  them refuses the plan turn with an explicit error, without executing anything.
+- Network denial applies to the shell. `WebFetch` and web search remain available
+  for reading.
+- On a native node whose worker process retains an inherited capability, or whose
+  `/tmp` is mounted from an inaccessible directory, bubblewrap refuses to start:
+  shell commands fail without effect during the plan turn. The qualification above
+  drops those capabilities. If a private `/tmp` is needed, it wraps the entire
+  test runner: each Session thus directly supervises the native binary. A
+  per-process bubblewrap wrapper can exit before its child and leave its writer
+  active on resumption; that setup is not used.
+- CI qualifies the versions it resolves, on an Ubuntu runner where bubblewrap and
+  socat are installed and unprivileged user namespaces are permitted; it does not
+  measure every node configuration. OpenCode refuses plan turns and is not
+  qualified.
 
 During Plan, `ask_questions`, `pending_questions` and `withdraw_question` keep the
 common questionnaire lifecycle available. Withdrawal only retires a pending

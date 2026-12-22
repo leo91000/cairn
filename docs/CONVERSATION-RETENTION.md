@@ -1,8 +1,8 @@
 # Automatic working environment expiration
 
 The installation owner sets **Days of inactivity** under web **Settings →
-Installation → Automatic environment cleanup**, or **Jours d’inactivité** in
-Android **Paramètres → Nettoyage automatique des environnements**. The setting
+Installation → Automatic environment cleanup**, or **Inactive days** in
+Android **Settings → Automatic environment cleanup**. The setting
 applies to every conversation, including existing conversations, and is saved
 server-side. The default remains **7 days**; whole numbers from 0 to 36500 are
 accepted. **0 disables future automatic expiration**. Both apps confirm the
@@ -12,7 +12,7 @@ Cairn also removes old disks left by deleted conversations and confirmed
 moves. This continues with inactivity expiration disabled. Cleanup runs in
 the background and before reclaiming a usable environment for admission or
 the native disk reserve. Offline nodes catch up after reconnecting.
-With **Free old disks** on web or **Libérer** on Android, one confirmation
+With **Free old disks** on web or **Free** on Android, one confirmation
 queues the whole batch. Closing the dialog or disconnecting does not cancel
 cleanup. The dialog shows progress, released MiB, refusals and any disks queued
 for retry, then closes. The node measures physical free space independently.
@@ -40,8 +40,8 @@ that decision and verifies the conversation's own disk and inode allowances.
 When the source is still being prepared, it uses the transfer limits. A shortfall on a separate staging filesystem cannot be covered by
 reclaiming the work volume.
 
-Set **Free space target per native node (GiB)** on web or **Espace libre visé
-par nœud natif (Gio)** on Android. The default is **64 GiB**. Enter a whole
+Set **Free space target per native node (GiB)** on web or **Free space target
+per native node (GiB)** on Android. The default is **64 GiB**. Enter a whole
 number from 0 to 65535. Zero turns off preventive cleanup. The target is
 available disk space after active reservations and a minimum preparation.
 It is independent of the number of free execution slots and never blocks

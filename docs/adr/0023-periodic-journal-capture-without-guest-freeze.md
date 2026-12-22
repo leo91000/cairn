@@ -1,162 +1,158 @@
-> Statut : Remplacée par [ADR-0083](0083-local-conversation-disks-without-s3.md) : il n’existe plus de sauvegarde périodique vers S3.
+> Status: Superseded by [ADR-0083](0083-local-conversation-disks-without-s3.md): periodic backups to S3 no longer exist.
 
-# Sauvegardes périodiques sans gel du guest
+# Periodic backups without guest freeze
 
-Date : 2026-10-02. Statut : livré et vérifié en production dans
+Date: 2026-10-02. Status: shipped and verified in production in
 [v0.52.5](https://github.com/leo91000/leo-agent-manager/releases/tag/v0.52.5).
-Le démarrage par snapshot reste séparé.
+Snapshot startup remains separate.
 
-## Problème
+## Problem
 
-La release [v0.52.4](https://github.com/leo91000/leo-agent-manager/releases/tag/v0.52.4)
-livre ublk et sa protection contre le blocage de writeback. Elle réduit le coût
-médian des fsync, mais une sauvegarde cohérente peut encore bloquer un fsync
-pendant plusieurs secondes. La reconstruction du manifeste intervient déjà
-après le dégel : déplacer cette reconstruction ne réduit donc pas l'attente
-du `fsfreeze`, qui doit vider les écritures du guest.
+Release [v0.52.4](https://github.com/leo91000/leo-agent-manager/releases/tag/v0.52.4)
+ships ublk and its protection against writeback deadlock. It reduces median
+fsync cost, but a consistent backup can still block an fsync for several
+seconds. Manifest reconstruction already happens after unfreezing: moving that
+reconstruction therefore does not reduce the `fsfreeze` wait, which must drain
+guest writes.
 
-## Décision
+## Decision
 
-Une sauvegarde périodique d'une conversation active capture une frontière
-crash-consistent du journal, sans commande de gel ni suspension des CPU.
-La frontière conserve le verrou d'écriture, la synchronisation durable du
-journal et la transaction de génération. Ce n'est pas une opération purement
-en mémoire. Une fois scellée, elle reste immuable pendant que les nouvelles
-écritures entrent dans la génération suivante et que son manifeste est reconstruit.
+A periodic backup of an active conversation captures a crash-consistent journal
+boundary, with no freeze command or CPU suspension. The boundary keeps the
+write lock, durable journal sync, and generation transaction. It is not a
+purely in-memory operation. Once sealed, it remains immutable while new writes
+enter the next generation and its manifest is reconstructed.
 
-Les écritures acquittées par le disque sont conservées ; les buffers que
-l'application ou le guest n'a pas envoyés au disque peuvent manquer, comme
-après une panne de courant. Le journal ext4 et les journaux applicatifs doivent
-être récupérés au montage. Le manifeste indique explicitement `crash`.
+Writes acknowledged by the disk are preserved; buffers that the application or
+guest has not sent to the disk may be missing, as after a power loss. The ext4
+journal and application journals must be recovered on mount. The manifest
+explicitly records `crash`.
 
-Les captures explicites et de déplacement conservent le chemin cohérent.
-La fin de tour garde sa synchronisation guest et sa génération durable de
-fin de tour, publiée sans suspendre le tour suivant. Une VM déjà retenue garde
-son chemin de capture actuel. Les règles de propriétaire, d'acquittement S3,
-d'interdiction de déplacement/éviction et d'une publication en vol restent
-inchangées.
+Explicit and move captures keep the consistent path. Turn completion keeps its
+guest sync and its durable end-of-turn generation, published without suspending
+the next turn. An already-retained VM keeps its current capture path. Owner
+rules, S3 acknowledgment, move/eviction prohibition, and the single in-flight
+publication rule remain unchanged.
 
-Le protocole ajoute un champ optionnel `consistency`. Un ancien manager garde
-le mode `filesystem` ; un ancien nœud ignore le champ et conserve le gel.
-Un mode explicite inconnu est refusé. La mise à jour peut donc être progressive.
+The protocol adds an optional `consistency` field. An older manager keeps
+`filesystem` mode; an older node ignores the field and keeps freezing. An
+unknown explicit mode is refused. Rollout can therefore be progressive.
 
-## Premier banc local
+## First local testbed
 
-Deux VM Firecracker simultanées avec ublk/Async, une CPU et 1 Gio chacune :
-la première écrit 4 Mio tamponnés toutes les 100 ms et mesure des écritures
-de 4 Kio suivies de fsync ; la seconde mesure indépendamment les mêmes fsync.
-Quatre captures, publication des blocs vers une origine HTTP locale immuable.
-Le témoin utilise l'image exacte v0.52.4 ; le candidat remplace uniquement
-le binaire du contrôleur. Ce banc ne mesure pas S3/WAN.
+Two concurrent Firecracker VMs with ublk/Async, one CPU and 1 GiB each: the
+first writes 4 MiB buffered every 100 ms and measures 4 KiB writes followed
+by fsync; the second independently measures the same fsyncs. Four captures,
+block publication to a local immutable HTTP origin. The control uses the exact
+v0.52.4 image; the candidate replaces only the controller binary. This testbed
+does not measure S3/WAN.
 
-| Fsync pendant capture + publication, ms | Gel filesystem | Frontière journal |
+| Fsync during capture + publication, ms | Filesystem freeze | Journal boundary |
 | --- | ---: | ---: |
-| VM capturée, p99 | 794,08 | 56,28 |
-| VM capturée, maximum | 955,64 | 56,28 |
-| VM voisine, p99 | 40,75 | 61,08 |
-| VM voisine, maximum | 55,43 | 61,08 |
+| Captured VM, p99 | 794.08 | 56.28 |
+| Captured VM, maximum | 955.64 | 56.28 |
+| Neighbor VM, p99 | 40.75 | 61.08 |
+| Neighbor VM, maximum | 55.43 | 61.08 |
 
-Les pauses explicites de capture passent de 765–926 ms à zéro. Hors
-sauvegarde, un fsync du candidat atteint encore 948 ms : ce résultat ne prouve
-pas la disparition de tous les à-coups de writeback, ni un gain pour la VM voisine.
-Les échantillons de sauvegarde sont peu nombreux (155 et 73 fsync pour la VM
-capturée) ; la qualification prolongée doit confirmer ces premiers résultats.
+Explicit capture pauses drop from 765–926 ms to zero. Outside backups, one
+candidate fsync still reaches 948 ms: this result proves neither the
+disappearance of all writeback stalls nor a gain for the neighbor VM. Backup
+samples are few (155 and 73 fsyncs for the captured VM); prolonged
+qualification must confirm these initial results.
 
-Un second banc ajoute SQLite en WAL avec `synchronous=FULL`. Après SIGKILL du
-contrôleur, le journal local conserve au moins les 662 commits observés avant
-l'arrêt (667 récupérés). Trois restaurations indépendantes de sauvegardes
-périodiques retrouvent au moins 266, 467 et 555 commits acquittés avant leurs
-captures respectives ; `integrity_check` vaut `ok`, les lignes et le marqueur
-fsync sont vérifiés. Aucun redémarrage intempestif ni erreur disque. Ce test
-court ne suffit pas à qualifier les latences prolongées : son maximum pendant
-sauvegarde atteint 369 ms.
+A second testbed adds SQLite in WAL mode with `synchronous=FULL`. After SIGKILL
+of the controller, the local journal keeps at least the 662 commits observed
+before termination (667 recovered). Three independent restores of periodic
+backups recover at least 266, 467, and 555 commits acknowledged before their
+respective captures; `integrity_check` is `ok`, rows and the fsync marker are
+verified. No unexpected restart or disk error. This short test is not enough to
+qualify prolonged latencies: its maximum during backup reaches 369 ms.
 
-Les tests vérifient aussi que la reconstruction, bloquée sur un bloc distant,
-laisse les écritures continuer sans modifier le préfixe capturé ni libérer son
-propriétaire. Les captures cohérentes, les barrières de synchronisation et la
-récupération du journal après crash conservent leurs tests existants.
+Tests also verify that reconstruction, blocked on a remote block, lets writes
+continue without altering the captured prefix or releasing its owner.
+Consistent captures, sync barriers, and crash recovery of the journal keep
+their existing tests.
 
-Les mesures brutes et le script du banc restent hors Git, pour les assets de
-release. Aucune release n'est décidée sur ces seuls quatre échantillons.
+Raw measurements and the testbed script remain outside Git, for release assets.
+No release is decided on these four samples alone.
 
-## Qualification prolongée locale
+## Prolonged local qualification
 
-Comparaison séquentielle sans compilation ni charge externe ajoutée : mêmes
-deux VM, mêmes écritures tamponnées, SQLite en WAL/FULL et 40 captures par mode.
-Une première exécution perturbée par le hook Git est exclue du chiffrage et
-conservée seulement comme validation d'intégrité sous charge supplémentaire.
+Sequential comparison with no compilation or added external load: same two
+VMs, same buffered writes, SQLite in WAL/FULL, and 40 captures per mode. An
+initial run perturbed by the Git hook is excluded from metrics and kept only as
+an integrity check under additional load.
 
-| Fsync, ms | Gel filesystem | Frontière journal |
+| Fsync, ms | Filesystem freeze | Journal boundary |
 | --- | ---: | ---: |
-| VM capturée, p99 pendant capture + publication | 996,86 | 136,36 |
-| VM capturée, maximum pendant capture + publication | 1 357,80 | 1 149,41 |
-| VM capturée, p99 sur l'ensemble du run | 97,71 | 76,85 |
-| VM voisine, p99 pendant capture + publication | 66,22 | 61,77 |
-| VM voisine, maximum pendant capture + publication | 229,37 | 139,51 |
+| Captured VM, p99 during capture + publication | 996.86 | 136.36 |
+| Captured VM, maximum during capture + publication | 1,357.80 | 1,149.41 |
+| Captured VM, p99 over the full run | 97.71 | 76.85 |
+| Neighbor VM, p99 during capture + publication | 66.22 | 61.77 |
+| Neighbor VM, maximum during capture + publication | 229.37 | 139.51 |
 
-Le p99 pendant sauvegarde baisse de 86,3 %, son maximum de 15,3 %. Le candidat
-garde zéro pause explicite sur les 40 captures. Des pics proches d'une seconde
-reviennent aussi hors sauvegarde, espacés d'environ 30,7 s : leur présence
-n'est pas présentée comme résolue. Le p99 porte sur 1 073 et 548 fsync pendant
-sauvegarde ; les fenêtres incluent la capture et la publication HTTP locale.
-Les captures sont suivies de cinq secondes d'attente : la durée totale diffère
-donc entre les modes. Ce n'est pas une comparaison de débit à durée fixe.
+p99 during backup drops by 86.3%, maximum by 15.3%. The candidate keeps zero
+explicit pauses across all 40 captures. Spikes near one second also recur
+outside backups, spaced roughly 30.7 s apart: their presence is not presented
+as solved. p99 covers 1,073 and 548 fsyncs during backup; windows include
+capture and local HTTP publication. Captures are followed by a five-second
+wait: total duration therefore differs between modes. This is not a fixed-duration
+throughput comparison.
 
-Les deux exécutions conservent l'identité de chaque VM pendant les 40 captures,
-n'ont aucune erreur disque, OOM ni redémarrage intempestif, puis passent un
-SIGKILL et trois restaurations de points distants. Le candidat retrouve 4 629
-commits SQLite dans le journal local pour 4 622 observés avant le crash ; ses
-points distant initial, intermédiaire et final retrouvent au moins les 287,
-2 431 et 4 525 commits acquittés avant capture. Tous les contrôles d'intégrité,
-de lignes et de marqueur durable passent. L'arrêt final du contrôleur est
-gracieux et ne laisse aucun périphérique ublk du banc.
+Both runs preserve each VM's identity across all 40 captures, have no disk
+error, OOM, or unexpected restart, then pass a SIGKILL and three restores of
+remote points. The candidate recovers 4,629 SQLite commits in the local journal
+for 4,622 observed before the crash; its initial, intermediate, and final
+remote points recover at least the 287, 2,431, and 4,525 commits acknowledged
+before capture. All integrity, row, and durable marker checks pass. Final
+controller shutdown is graceful and leaves no benchmark ublk device behind.
 
-Le même test court avec vhost-user et sans `CAP_SYS_RESOURCE` passe également
-le crash et les trois restaurations dans les deux modes. Sur ses quatre
-sauvegardes, le p99/max de la VM capturée passe de 957 à 121 ms ; le maximum
-global atteint encore 1 181 ms hors sauvegarde. Ce contrôle qualifie le chemin
-de repli ; il ne remplace pas la comparaison prolongée ni la mesure S3.
+The same short test with vhost-user and without `CAP_SYS_RESOURCE` also passes
+the crash and all three restores in both modes. Across its four backups,
+captured-VM p99/max drops from 957 to 121 ms; overall maximum still reaches
+1,181 ms outside backups. This check qualifies the fallback path; it replaces
+neither prolonged comparison nor S3 measurement.
 
-## Témoin en production
+## Production control
 
-Le VPS ublk en v0.52.4 exécute 300 secondes d'écritures tamponnées, de fsync
-échantillonnés toutes les 100 ms et de transactions SQLite WAL/FULL. Cinq
-sauvegardes S3 périodiques réelles passent pendant le script. Le gel/suspension
-dure 2 084–2 586 ms ; la frontière seal/resume vaut seulement 2–6 ms, puis
-le manifeste est reconstruit en 827–1 094 ms après le dégel.
+The ublk VPS on v0.52.4 runs 300 seconds of buffered writes, fsyncs sampled
+every 100 ms, and SQLite WAL/FULL transactions. Five real periodic S3 backups
+run during the script. Freeze/suspension takes 2,084–2,586 ms; the seal/resume
+boundary is only 2–6 ms, then the manifest is reconstructed in 827–1,094 ms
+after unfreezing.
 
-Sur 2 500 fsync, le p99 global est 58,04 ms et le maximum 2 829,55 ms. Pendant
-la seule capture, p99/max vaut 2 579,60 ms (38 fsync). Sur l'ensemble capture
-et publication S3, il vaut 68,04/2 579,60 ms (512 fsync). Le temps d'envoi S3
-élargit les fenêtres : ces deux p99 doivent rester distingués pour ne pas
-masquer les pauses. Le maximum global vient d'un autre intervalle, hors
-publication ; il sera comparé aussi. Les 5 502 lignes SQLite sont vérifiées,
-`integrity_check` vaut `ok` et la sauvegarde finale est acquittée.
+Across 2,500 fsyncs, overall p99 is 58.04 ms and maximum 2,829.55 ms. During
+capture alone, p99/max is 2,579.60 ms (38 fsyncs). Across capture and S3
+publication combined, it is 68.04/2,579.60 ms (512 fsyncs). S3 upload time
+widens the windows: these two p99 values must remain distinct so pauses are not
+masked. The overall maximum comes from another interval, outside publication;
+it will also be compared. All 5,502 SQLite rows are verified, `integrity_check`
+is `ok`, and the final backup is acknowledged.
 
-## Comparaison en production et livraison
+## Production comparison and delivery
 
-Le même script de 300 secondes est rejoué sur la même conversation, avec les
-mêmes ressources (7 CPU, 35,5 Gio de RAM et disque de 32 Gio), après déploiement
-de l'image exacte v0.52.5. Cinq publications S3 sont à nouveau observées.
+The same 300-second script is replayed on the same conversation, with the same
+resources (7 CPU, 35.5 GiB RAM, and 32 GiB disk), after deploying the exact
+v0.52.5 image. Five S3 publications are again observed.
 
 | Fsync, ms | v0.52.4 | v0.52.5 |
 | --- | ---: | ---: |
-| p99 / maximum pendant capture | 2 579,60 | 59,48 |
-| p99 pendant capture + publication | 68,04 | 70,45 |
-| maximum pendant capture + publication | 2 579,60 | 96,25 |
-| maximum hors publication | 2 829,55 | 2 528,07 |
+| p99 / maximum during capture | 2,579.60 | 59.48 |
+| p99 during capture + publication | 68.04 | 70.45 |
+| maximum during capture + publication | 2,579.60 | 96.25 |
+| maximum outside publication | 2,829.55 | 2,528.07 |
 
-Le maximum pendant capture baisse de 97,7 %, celui pendant publication de
-96,3 %. Les pauses explicites sont nulles sur les cinq captures ; la frontière
-durable prend 4–8 ms et la reconstruction 890–1 307 ms pendant que le guest
-continue. Le p99 de capture repose sur seulement 38 puis 50 fsync et coïncide
-donc avec le maximum ; le p99 sur toute la publication ne s'améliore pas.
-Ce résultat ne prouve pas la disparition des pics hors sauvegarde.
+Maximum during capture drops by 97.7%, maximum during publication by 96.3%.
+Explicit pauses are zero across all five captures; the durable boundary takes
+4–8 ms and reconstruction 890–1,307 ms while the guest continues. Capture p99
+is based on only 38 then 50 fsyncs and therefore equals the maximum; p99 over
+the entire publication does not improve. This result does not prove spikes
+outside backups are gone.
 
-Les 5 475 lignes SQLite, leur contenu et `integrity_check=ok` sont vérifiés.
-La VM reste identique pendant le run, les 14 acquittements observés réussissent,
-sans erreur disque ni redémarrage intempestif. L'image exacte passe également
-40 captures locales, un SIGKILL du contrôleur et trois restaurations de points
-publiés. Les deux nœuds de production exécutent l'image publiée ; une nouvelle
-conversation et sa reprise vérifient un marqueur fsync et aboutissent dans l'UI.
-Les preuves et mesures brutes sont des assets de v0.52.5, hors Git.
+All 5,475 SQLite rows, their content, and `integrity_check=ok` are verified.
+The VM stays identical during the run, all 14 observed acknowledgments succeed,
+with no disk error or unexpected restart. The exact image also passes 40 local
+captures, a controller SIGKILL, and three restores of published points. Both
+production nodes run the published image; a new conversation and its resume
+verify an fsync marker and succeed in the UI. Evidence and raw measurements are
+v0.52.5 assets, outside Git.

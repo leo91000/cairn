@@ -23,8 +23,8 @@ No inline JavaScript, additional dependency, or CSP relaxation is required.
 semantics, a keyboard-accessible popover, focus restoration, and viewport bounds.
 The same control renders as three preview cards in Settings.
 
-The « Signal » palette in `apps/web/src/styles/theme.css` (paper and ink with the Cairn blue as
-the single accent and coral for what needs attention, see [Signal](UI-SIGNAL.md))
+The "Signal" palette in `apps/web/src/styles/theme.css` (paper and ink with the Cairn blue as
+the single accent and coral for what needs attention)
 defines canvas, panels, raised surfaces,
 inset code/inputs, borders, text, and semantic colors. Tailwind utilities such as
 `bg-surface`, `text-ink`, and `border-line` resolve through `light-dark()` pairs.
@@ -58,17 +58,6 @@ codes in these captures are synthetic. Preference tests verify persistence, OS
 changes, cross-tab synchronization, keyboard focus, and a dark background even
 when the application modules are blocked. Unit tests also cover invalid saved
 preferences and unavailable storage.
-
-Representative reviewed captures:
-
-- [Desktop screens](screenshots/dark-pages-desktop.jpg)
-- [Mobile screens](screenshots/dark-pages-mobile.jpg)
-- [Mobile editors and select](screenshots/dark-editors-mobile.jpg)
-- [Activity and search](screenshots/dark-activity-mobile.jpg)
-- [WebKit mobile screens](screenshots/dark-webkit-mobile.jpg)
-- [Empty and connection states](screenshots/dark-feedback.jpg)
-- [Settings](screenshots/dark-settings-desktop.png)
-- [Theme menu](screenshots/dark-theme-menu-mobile.png)
 
 The complete per-screen captures are retained in the `browser-evidence` CI artifact
 for 14 days. Screenshots and automated layout checks are review evidence, not a

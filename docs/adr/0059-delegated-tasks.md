@@ -1,4 +1,4 @@
-> Statut : les approbations de bots de plugins disparaissent avec la délégation externe ([ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md)) ; la couverture des droits d’un agent délégué compare désormais les contributions et les ressources accordées, pas seulement les instances, revérifiée à chaque action ; l’accès à l’agent de la conversation demandeuse suffit pour poursuivre ou orienter la tâche ou répondre à ses questions, tant que cette conversation existe ; supprimer la tâche exige l’accès à son propre agent.
+> Status: plugin bot approvals are removed along with external delegation ([ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md)); a delegated agent's grant coverage now compares granted contributions and resources, not just instances, rechecked on every action; access to the requesting conversation's agent is sufficient to continue or steer the task or answer its questions while that conversation exists; deleting the task requires access to its own agent.
 
 # Delegated tasks across coding agents and models
 

@@ -1,25 +1,9 @@
-# La sémantique de la timeline appartient à Cairn
+# Timeline semantics belong to Cairn
 
-Date : 30 octobre 2026. Statut : accepté pour la tranche C1 (#424) de la spec #398.
+Date: October 30, 2026. Status: accepted for slice C1 (#424) of spec #398.
 
-Les adaptateurs d'agents de code (ADR-0037) alimentent les événements Cairn ; un reducer Rust pur
-construit à partir d'eux la timeline des cartes que les applications présentent. Web et Android
-conservent la présentation native et localisée (libellés, mise en page, repli, défilement), jamais
-l'interprétation des événements moteurs : ils ne replient plus les instantanés de réponse, les
-échecs répétés, les reprises automatiques, les reconnexions, les relances du moteur ni les limites
-d'usage.
+Coding-agent adapters (ADR-0037) feed Cairn events; a pure Rust reducer builds from them the timeline of cards presented by the apps. Web and Android keep native, localized presentation (labels, layout, collapsing, scrolling), never the interpretation of engine events: they no longer fold reply snapshots, repeated failures, automatic retries, reconnections, engine restarts, or usage limits.
 
-La projection `timeline_entries`/`timeline_state` est mise à jour dans la transaction qui enregistre
-chaque événement. Elle est un index matérialisé : les événements restent la référence, la
-projection se reconstruit depuis eux et ne recopie ni le texte des messages ni les détails, lus dans
-l'événement source (`source`). Une carte a une identité stable, une position (événement de première
-apparition) et une révision (événement de son dernier changement) ; le flux live et les pages
-d'historique transportent les cartes changées par leurs événements, avec le même curseur que les
-événements. Une réponse en cours de diffusion n'envoie que le texte ajouté sur une connexion qui a
-déjà reçu la carte.
+The `timeline_entries`/`timeline_state` projection is updated in the transaction that records each event. It is a materialized index: events remain the source of truth, the projection rebuilds from them, and it copies neither message text nor details, which are read from the source event (`source`). A card has a stable identity, a position (event of first appearance), and a revision (event of its latest change); the live stream and history pages carry cards changed by their events, using the same cursor as the events. A streaming reply sends only the appended text over a connection that has already received the card.
 
-La conversion avance par familles sémantiques. Un événement présenté par la timeline porte
-`timeline: true` : les familles non converties le lisent seulement comme frontière, ce qui évite
-tout double affichage. Les cartes non supprimées restent dans le journal d'exécution ; la
-conversation n'affiche que les cartes marquées `prominent` et omet les réponses `echo`.
-Le MCP public et `cairn_installation` lisent les mêmes cartes avec `read_run_timeline`.
+Conversion proceeds by semantic families. An event presented by the timeline carries `timeline: true`: unconverted families read it only as a boundary, avoiding duplicate display. Undeleted cards remain in the run log; the conversation displays only cards marked `prominent` and omits `echo` replies. Public MCP and `cairn_installation` read the same cards with `read_run_timeline`.

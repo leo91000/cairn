@@ -1,4 +1,4 @@
-> Statut : Remplacée par [ADR-0053](0053-github-as-a-bundled-plugin.md) pour les identifiants GitHub et le mécanisme d’observation, désormais fournis par le plugin accordé ; la sémantique des checks requis reste applicable.
+> Status: Superseded by [ADR-0053](0053-github-as-a-bundled-plugin.md) for GitHub credentials and the observation mechanism, now provided by the granted plugin; the required-checks semantics remain applicable.
 
 # Wait for required pull-request checks at an exact head
 

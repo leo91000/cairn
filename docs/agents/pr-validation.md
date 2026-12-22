@@ -132,8 +132,8 @@ namespace test compilation keep `--workspace --lib`, retaining the dependency
 features used by the workspace suite. The preflight keeps its installation package
 filter and native service/files test filters, so it executes the same cases before
 building every test binary.
-See the [close drain](../NATIVE-CLOSE-DRAIN-MEASUREMENTS.md) and
-[terminal metadata](../NATIVE-TERMINAL-REASONS.md) measurement procedures.
+See [ADR-0084](../adr/0084-native-attempt-access-drain.md) for close drainage and
+[terminal metadata](../NATIVE-TERMINAL-REASONS.md) for measurement procedures.
 Package-only selection changes Cargo's unified dependency graph and rebuilds the
 installation test library. Exact case filters and the namespace executable check
 still select the intended installation tests.
@@ -420,8 +420,7 @@ GitHub-hosted jobs run on `ubuntu-24.04`, not `ubuntu-latest`, except the Androi
 device shards when `CAIRN_ANDROID_DEVICE_RUNNER` selects a larger runner. The bounded
 native dependency setup and its tests rely on GNU coreutils `timeout`; the
 `ubuntu-26.04` image replaces it, which changes their exit statuses. The network
-package closure is pinned to Noble as well (see
-[CI failure observation](../CI-FAILURE-OBSERVATION.md)). Move the pin only together
+package closure is pinned to Noble as well. Move the pin only together
 with that setup, its tests and the network closure.
 
 PRs, branch pushes and nightly schedules run no validation. Keep required

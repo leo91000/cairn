@@ -1,9 +1,9 @@
-> Statut : Remplacée par [ADR-0083](0083-local-conversation-disks-without-s3.md) : plus aucun bloc de disque n’est publié sur S3.
+> Status: Superseded by [ADR-0083](0083-local-conversation-disks-without-s3.md): disk blocks are no longer published to S3.
 
-# Blocs S3 partagés et objets immuables
+# Shared S3 blocks and immutable objects
 
-Les états publiés partagent les blocs identiques dans un même stockage du manager. SQLite conserve les références durables des publications, y compris celles en cours, et les manifestes authentifiés portent les identifiants nécessaires aux lectures sans consulter cet inventaire. Chaque nouvelle copie possède un identifiant d'objet distinct : une suppression S3 retardée ne peut donc jamais effacer une copie de remplacement du même contenu. La collecte distante s'exécute séparément de la synchronisation, après retrait des références et expiration d'un délai de cinq minutes.
+Published states share identical blocks within the same manager storage. SQLite retains durable references for publications, including in-progress ones, and authenticated manifests carry the identifiers needed for reads without consulting this inventory. Each new copy has a distinct object identifier: a delayed S3 deletion can therefore never erase a replacement copy of the same content. Remote garbage collection runs separately from synchronization, after references are removed and a five-minute delay expires.
 
-Les disques indépendants restent synchronisés en parallèle. Si deux premières publications envoient le même bloc simultanément, une transaction fait converger leurs références vers le premier objet vérifié et rend l'autre copie collectable avant publication des manifestes.
+Independent disks remain synchronized in parallel. If two initial publications upload the same block simultaneously, a transaction converges their references onto the first verified object and makes the other copy collectible before publishing the manifests.
 
-Les publications existantes restent lisibles et passent au format partagé lors de leur prochaine capture. La version de base de données passe à 5 pour empêcher un ancien exécutable d'ouvrir ces références. Le retour à une ancienne version exige la restauration cohérente de la base et des objets correspondants.
+Existing publications remain readable and transition to the shared format on their next capture. The database version moves to 5 to prevent an older executable from opening these references. Rolling back to an older version requires a consistent restore of both the database and the corresponding objects.

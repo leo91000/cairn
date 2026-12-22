@@ -31,7 +31,7 @@ acknowledgement measurements. Host and guest run the same application build.
 
 ## Timings
 
-The native controller also exposes [bootstrap phases and bounded costs](NATIVE-BOOTSTRAP-OBSERVATION.md)
+The native controller also exposes bootstrap phases and bounded costs
 before systemd receives a workload. Its memory lookup does not inspect the
 conversation's volume. Optional native journal export honors `cairn_performance`
 at startup, but uses a separate non-blocking transport rather than the agent's
@@ -381,7 +381,7 @@ An Antigravity launch without ACP has no `session_open`: its first event names t
 session. An engine started again within an attempt repeats its phases.
 
 To break down a first message in production, line up three records by wall-clock
-time: the controller's [bootstrap report](NATIVE-BOOTSTRAP-OBSERVATION.md) with its
+time: the controller's bootstrap report with its
 `startedAt`, then `runner_entry` and `engine_startup` with `started_at_ms`. Their
 gaps are the unit launch and the start of the adapter process. For Claude Code,
 compare `session_open` with the `mcp_startup` records of the same period, which

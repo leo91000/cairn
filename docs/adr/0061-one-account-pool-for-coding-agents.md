@@ -1,14 +1,14 @@
-# Un seul pool de comptes pour tous les agents de code
+# One account pool for all coding agents
 
-Codex et Claude Code partagent désormais le même modèle de compte d’agent de code. Un seul pool se charge de la création, de la pause, de la limite d’exécutions parallèles, de la sélection du compte ayant le plus de capacité restante, des baux d’exécution, de la bascule en cas d’usage épuisé et de l’orchestration de la connexion. Ce qui diffère réellement se trouve derrière un pilote par agent de code : le protocole de connexion de la CLI officielle, le stockage des identifiants, la lecture de l’usage et la remise des jetons à une exécution. Codex peut ainsi avoir plusieurs comptes, et Claude Code aussi, avec les mêmes règles et la même interface.
+Codex and Claude Code now share the same coding-agent account model. A single pool handles creation, pausing, the concurrent-run limit, selecting the account with the most remaining capacity, execution leases, failover when usage is exhausted, and sign-in orchestration. What genuinely differs sits behind a per-coding-agent driver: the official CLI's sign-in protocol, credential storage, usage reading, and delivering tokens to a run. Both Codex and Claude Code can therefore have multiple accounts, under the same rules and the same interface.
 
-Les autres options étaient de garder deux implémentations parallèles, ce qui dupliquait la sélection, les limites et l’interface tout en figeant Claude Code à un seul compte, ou de tout aplatir dans une abstraction uniforme. Cette dernière aurait masqué des différences réelles : les réinitialisations en réserve n’existent que chez Codex, et l’usage de Claude Code peut être indisponible sans bloquer les exécutions. Ces différences restent des capacités du pilote.
+The other options were keeping two parallel implementations—which duplicated selection, limits, and UI while locking Claude Code to a single account—or flattening everything into a uniform abstraction. The latter would have hidden real differences: reserve resets exist only for Codex, and Claude Code usage may be unavailable without blocking runs. These differences remain driver capabilities.
 
-Conséquences difficiles à inverser :
+Hard-to-reverse consequences:
 
-- Les comptes des deux agents de code sont stockés dans une seule collection. Les exécutions référencent leur compte par un identifiant neutre (`accountId`).
-- La session native de Claude Code appartient à l’exécution et non plus au compte : une conversation peut donc reprendre sur un autre compte Claude.
-- La remise des identifiants Claude par transfert sérialisé (`sync-required`), antérieure au broker d’accès, est supprimée.
-- Les anciennes routes `/api/codex/accounts` et `/api/claude/connection` sont remplacées par `/api/accounts`. Le serveur et l’application Android sont publiés avec la même étiquette.
+- Accounts for both coding agents are stored in a single collection. Runs reference their account by a neutral identifier (`accountId`).
+- Claude Code's native session belongs to the run rather than to the account, so a conversation can resume on another Claude account.
+- Serialized-transfer delivery of Claude credentials (`sync-required`), which predated the access broker, is removed.
+- The old `/api/codex/accounts` and `/api/claude/connection` routes are replaced by `/api/accounts`. The server and the Android app are released with the same tag.
 
-Voir [les comptes d’agents de code](../AGENT-ACCOUNTS.md).
+See [coding-agent accounts](../AGENT-ACCOUNTS.md).

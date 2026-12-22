@@ -15,7 +15,7 @@ The entries below are historical validation records.
 with async Markdown: the visible paragraph keeps its pixel offset while reading, at the very start
 of the loaded history, during a held drag (the drag keeps scrolling), and for a short history
 that does not fill the screen. Folded pages chain until three screens are buffered, then stop;
-a failure stops automatic loading until « Réessayer ». `TimelineTest` checks that an older page
+a failure stops automatic loading until "Retry". `TimelineTest` checks that an older page
 extending the first activity group, or folding its only command, keeps the row key.
 
 `HistoryScrollDeviceTest` drives the real chat screen on a device against a mock server: 60
@@ -25,7 +25,7 @@ On an API 36 emulator it passes; frame traces showed 0 px movement on every page
 row resizing once Markdown renders synchronously (before, each agent answer entering at the top
 grew from 169 to 211 px and pushed the view by up to 42 px). The recorded run is the demo video.
 Positions are compared on screen: the mock stream ends every few seconds, and the resulting
-« Reconnexion… » status used to shift the conversation by 29 px; it is now an overlay pill.
+"Reconnecting…" status used to shift the conversation by 29 px; it is now an overlay pill.
 
 ## Previous validation: Android 0.36.0 — live step and agent actions
 
@@ -59,7 +59,7 @@ on this machine). `lintDebug` reports no error, and `assembleDebug`,
 boot (software emulation, 3 GB RAM); the Android workflow runs `ImagePasteDeviceTest`
 with the other Android 16 device journeys.
 
-## Previous validation: Android 0.34.0 — « Signal » interface
+## Previous validation: Android 0.34.0 — "Signal" interface
 
 `SignalPresentationTest` covers the pure presentation logic: Fil grouping (questions,
 Claude reconnection, failed conversations, failed or blocked missions, live work,
