@@ -102,6 +102,8 @@ pub(crate) struct Admission {
     staging_reservation: bool,
     submitted: u64,
     observation: Observation,
+    saved_policy: Option<(Vec<u8>, storage::policy::Policy)>,
+    saved_limit: Option<(Vec<u8>, u64)>,
 }
 
 enum AllocationTarget {
@@ -124,6 +126,32 @@ struct Observation {
     submitted: u64,
     outstanding: u64,
     peer_reservations: u64,
+}
+
+// Admission runs for every entry and payload chunk. Always reopen the current
+// record, including after an atomic replacement. Only decoding can be reused,
+// and only for byte-identical input decoded by this writer.
+fn current_limit<T: Clone>(
+    path: &Path,
+    cached: &mut Option<(Vec<u8>, T)>,
+    fallback: &T,
+    decode: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(fallback.clone()),
+        Err(error) => return Err(error.into()),
+    };
+
+    if let Some((previous, value)) = cached
+        && *previous == bytes
+    {
+        return Ok(value.clone());
+    }
+
+    let value = decode(&bytes)?;
+    *cached = Some((bytes, value.clone()));
+    Ok(value)
 }
 
 impl Admission {
@@ -228,6 +256,8 @@ impl Admission {
             credit_progress: false,
             staging_reservation: false,
             submitted: 0,
+            saved_policy: None,
+            saved_limit: None,
             observation: Observation {
                 at: measured,
                 used,
@@ -289,20 +319,23 @@ impl Admission {
     }
 
     pub fn admit(&mut self, allocation: u64) -> Result<()> {
-        let policy = match std::fs::read(self.state.join("storage-policy.json")) {
-            Ok(bytes) => crate::storage::policy::saved(&bytes)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.policy.clone(),
-            Err(error) => return Err(error.into()),
-        };
+        let policy = current_limit(
+            &self.state.join("storage-policy.json"),
+            &mut self.saved_policy,
+            &self.policy,
+            |bytes| Ok(crate::storage::policy::saved(bytes)?),
+        )?;
         policy.validate().map_err(Error::bad)?;
-        let limit = match std::fs::read(self.state.join(crate::microvm::budget::FILE)) {
-            Ok(bytes) => {
-                let value = serde_json::from_slice(&bytes)?;
-                super::native_budget(&value)?.limits.disk_mi_b * disk::MIB
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.limit,
-            Err(error) => return Err(error.into()),
-        };
+
+        let limit = current_limit(
+            &self.state.join(crate::microvm::budget::FILE),
+            &mut self.saved_limit,
+            &self.limit,
+            |bytes| {
+                let value = serde_json::from_slice(bytes)?;
+                Ok(super::native_budget(&value)?.limits.disk_mi_b * disk::MIB)
+            },
+        )?;
 
         if self.observation.at.elapsed() >= Duration::from_millis(250) {
             let started = Instant::now();
@@ -431,6 +464,58 @@ fn allocated(path: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_observes_replacements_removal_and_invalid_limits_on_the_next_debit() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let state = temp.path().join("state");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        let policy = storage::policy::for_node(&serde_json::json!({
+            "reserveMiB": 64,
+            "reservePercent": 1
+        }))
+        .unwrap();
+        let mut writer = Admission::new(&data, &state, &data, &data, u64::MAX, &policy).unwrap();
+        let policy_path = state.join("storage-policy.json");
+        let budget_path = state.join(crate::microvm::budget::FILE);
+        let budget = |disk_mib| {
+            serde_json::json!({
+                "nativeModeProtocol": 1,
+                "slots": 1,
+                "limits": {
+                    "cpu": 1,
+                    "memoryMiB": 128,
+                    "diskMiB": disk_mib
+                }
+            })
+            .to_string()
+        };
+
+        std::fs::write(&policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+        std::fs::write(&budget_path, budget(512)).unwrap();
+        writer.admit(4096).unwrap();
+        writer.admit(4096).unwrap();
+
+        // Same length, different grant. No interval or metadata change is needed.
+        let replacement = state.join("new");
+        std::fs::write(&replacement, budget(128)).unwrap();
+        std::fs::rename(&replacement, &budget_path).unwrap();
+        assert_eq!(writer.admit(128 * disk::MIB).unwrap_err().status, 507);
+        std::fs::write(&budget_path, b"{").unwrap();
+        assert!(writer.admit(4096).is_err());
+        std::fs::remove_file(&budget_path).unwrap();
+        writer.admit(128 * disk::MIB).unwrap();
+
+        let mut invalid = policy.clone();
+        invalid.reserve_percent = 0;
+        std::fs::write(&policy_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(writer.admit(4096).is_err());
+        assert!(writer.admit(4096).is_err());
+        std::fs::remove_file(policy_path).unwrap();
+        writer.admit(4096).unwrap();
+    }
 
     #[tokio::test]
     async fn fallback_staging_cannot_consume_a_reserved_peer_streams_physical_headroom() {
