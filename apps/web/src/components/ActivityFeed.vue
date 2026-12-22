@@ -389,7 +389,7 @@ watch(showLatest, (shown) => {
 })
 let inputDirection: 'up' | 'down' | undefined
 let inputExpiry: ReturnType<typeof setTimeout> | undefined
-let expiryFrame: number | undefined
+let inputFrame = 0
 let touchY: number | undefined
 let scrollEnd: ReturnType<typeof setTimeout> | undefined
 let pagingFrame: number | undefined
@@ -1119,33 +1119,33 @@ function reachedPausedEnd(el: HTMLElement, top: number, height: number, toleranc
 
 function cancelInputExpiry() {
   clearTimeout(inputExpiry)
-  if (expiryFrame !== undefined) {
-    cancelAnimationFrame(expiryFrame)
-    expiryFrame = undefined
-  }
+  cancelAnimationFrame(inputFrame)
 }
 
 // A native adjustment and a deliberate return can both land exactly at
 // the previous end. Keep input direction through the current gesture.
-function noteDirection(direction?: 'up' | 'down') {
+function noteDirection(direction?: 'up' | 'down', wheel = false) {
   cancelInputExpiry()
   inputDirection = follow.value ? undefined : direction
-  // Input consumed by a nested control may never start a feed scroll.
-  // A busy renderer may run the timer before delivering even the first
-  // scroll. Give that frame's scroll handlers a chance to claim the gesture.
-  if (inputDirection) {
-    inputExpiry = setTimeout(() => {
-      expiryFrame = requestAnimationFrame(() => {
-        inputDirection = undefined
-        expiryFrame = undefined
-      })
-    }, 150)
+  if (!inputDirection)
+    return
+
+  // A nested control may consume the gesture. Keep the normal grace period
+  // for keyboard and touch. A wheel scroll can arrive after a slow layout,
+  // so let WebKit deliver a frame before starting its expiry timer.
+  const expire = () => {
+    inputExpiry = setTimeout(() => inputDirection = undefined, 150)
   }
+
+  if (wheel)
+    inputFrame = requestAnimationFrame(() => { inputFrame = requestAnimationFrame(expire) })
+  else
+    expire()
 }
 
 function scrollWheel(event: WheelEvent) {
   if (!event.ctrlKey && event.deltaY)
-    noteDirection(event.deltaY < 0 ? 'up' : 'down')
+    noteDirection(event.deltaY < 0 ? 'up' : 'down', true)
 }
 
 function scrollKey(event: KeyboardEvent) {
