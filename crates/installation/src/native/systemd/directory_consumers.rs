@@ -558,7 +558,7 @@ impl<'a> Inventory<'a> {
                 Err(error) => return Err(error),
             }
             for (path, filesystem_reference) in descriptors {
-                self.consume(path, filesystem_reference)?;
+                self.consume(&path, filesystem_reference)?;
             }
         }
         Ok(())
@@ -574,19 +574,19 @@ impl<'a> Inventory<'a> {
             .collect::<io::Result<Vec<_>>>()?;
         self.mounts = None;
         for path in mappings {
-            self.consume(path, true)?;
+            self.consume(&path, true)?;
         }
         Ok(())
     }
 
-    fn consume(&mut self, path: PathBuf, filesystem_reference: bool) -> io::Result<()> {
-        let target = match fs::read_link(&path).inspect_err(log_scan_error("readlink", &path)) {
+    fn consume(&mut self, path: &Path, filesystem_reference: bool) -> io::Result<()> {
+        let target = match fs::read_link(path).inspect_err(log_scan_error("readlink", path)) {
             Ok(target) => target,
             Err(error) if vanished(&error) => return Ok(()),
             Err(error) => return Err(error),
         };
         if target.as_os_str().as_encoded_bytes().starts_with(b"mnt:[") {
-            match File::open(&path).inspect_err(log_scan_error("open", &path)) {
+            match File::open(path).inspect_err(log_scan_error("open", path)) {
                 Ok(namespace) => retain_namespace(namespace, self.known, &mut self.held)?,
                 Err(error) if vanished(&error) => {}
                 Err(error) => return Err(error),
@@ -597,7 +597,7 @@ impl<'a> Inventory<'a> {
         if self.controller && !filesystem_reference || source.project == Some(0) {
             return Ok(());
         }
-        let metadata = match fs::metadata(&path).inspect_err(log_scan_error("stat", &path)) {
+        let metadata = match fs::metadata(path).inspect_err(log_scan_error("stat", path)) {
             Ok(value) => value,
             Err(error) if vanished(&error) => return Ok(()),
             Err(error) => return Err(error),
@@ -610,8 +610,8 @@ impl<'a> Inventory<'a> {
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
-            .open(&path)
-            .inspect_err(log_scan_error("open", &path))
+            .open(path)
+            .inspect_err(log_scan_error("open", path))
         {
             Ok(file) => file,
             Err(error) if vanished(&error) => return Ok(()),
@@ -620,7 +620,7 @@ impl<'a> Inventory<'a> {
         let owned = match source.project {
             Some(project) => {
                 crate::native::quota::project_io(&file)
-                    .inspect_err(log_scan_error("FS_IOC_FSGETXATTR", &path))?
+                    .inspect_err(log_scan_error("FS_IOC_FSGETXATTR", path))?
                     == project
             }
             None => {
