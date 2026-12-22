@@ -441,6 +441,9 @@ pub(crate) fn exposure(db: &Db<'_>, agent: &Agent) -> Result<Vec<&'static str>> 
     if access.delegation {
         rights.push("delegation");
     }
+    if access.browser {
+        rights.push("browser access");
+    }
     if access.backend != "firecracker" {
         rights.push("native execution");
     }
@@ -1710,4 +1713,59 @@ pub(crate) fn grant_uses(
         });
     }
     Ok(uses)
+}
+
+#[cfg(test)]
+mod browser_exposure_tests {
+    use super::exposure;
+    use crate::store::Store;
+    use cairn_contracts::{AccessPolicy, Agent, AgentId, AgentProvider, AgentSettings};
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn exposure_reports_browser_access_for_otherwise_restricted_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let agent = Agent {
+            id: AgentId(Uuid::new_v4()),
+            revision: "rev".into(),
+            created_at: 0,
+            avatar: None,
+            settings: AgentSettings {
+                name: "Restricted Browser".into(),
+                provider: AgentProvider::Codex,
+                description: String::new(),
+                model: String::new(),
+                reasoning: String::new(),
+                speed: String::new(),
+                instructions: String::new(),
+                timeout_minutes: 0,
+                access: AccessPolicy {
+                    backend: "firecracker".into(),
+                    nodes: Some(vec![]),
+                    projects: Some(vec![]),
+                    skills: Some(vec![]),
+                    mcps: Some(vec![]),
+                    mcp_tools: BTreeMap::new(),
+                    installation: false,
+                    delegation: false,
+                    browser: true,
+                    sandbox: "read-only".into(),
+                },
+                exclusive_nodes: vec![],
+                node_priorities: vec![],
+                plugins: vec![],
+            },
+            coding_agent_defaults: None,
+        };
+        let rights = store
+            .transaction(move |db| {
+                db.save_agent(&agent)?;
+                exposure(db, &agent)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rights, vec!["browser access"]);
+    }
 }

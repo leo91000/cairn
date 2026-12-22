@@ -39,8 +39,52 @@ function shouldDisableSandbox() {
     return true
   if (process.env.CAIRN_BROWSER_NO_SANDBOX === '0')
     return false
-  // Root inside a container/microVM or unprivileged namespaces without SUID sandbox.
+  // Root inside a container/microVM cannot use the Chromium userns/SUID sandbox.
   return typeof process.getuid === 'function' && process.getuid() === 0
+}
+
+function isSandboxLaunchError(error) {
+  const message = String(error?.message || error || '')
+  return /no usable sandbox|suid sandbox|user namespace|apparmor|setuid|zygote|operation not permitted|eperm|clone/i.test(message)
+}
+
+function buildLaunchOptions(noSandbox) {
+  const launchOptions = {
+    headless: true,
+    acceptDownloads: false,
+    viewport: { width: 1280, height: 800 },
+    args: [
+      '--disable-blink-features=AutomationControlled',
+      '--disable-dev-shm-usage',
+      '--password-store=basic',
+    ],
+  }
+  if (noSandbox) {
+    launchOptions.chromiumSandbox = false
+    launchOptions.args.push('--no-sandbox', '--disable-setuid-sandbox')
+  }
+  else {
+    launchOptions.chromiumSandbox = true
+  }
+
+  return launchOptions
+}
+
+async function launchPersistentContextWithFallback(chromium, userDataDir) {
+  const disableSandbox = shouldDisableSandbox()
+  try {
+    return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(disableSandbox))
+  }
+  catch (error) {
+    if (!disableSandbox && process.env.CAIRN_BROWSER_NO_SANDBOX !== '0' && isSandboxLaunchError(error)) {
+      // Inside Cairn's microVM or native enclave isolation, hosts without SUID sandbox
+      // or unprivileged userns (e.g. Ubuntu 24.04 AppArmor) require disabling Chromium's
+      // inner sandbox.
+      return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(true))
+    }
+
+    throw error
+  }
 }
 
 export class BrowserSession {
@@ -66,8 +110,50 @@ export class BrowserSession {
 
   async ensureOpen() {
     if (this.context) {
-      this.ensureActivePage()
-      return this.activePage
+      const remaining = this.context.pages().filter(candidate => !candidate.isClosed())
+      if (remaining.length > 0) {
+        if (!this.activePage || this.activePage.isClosed())
+          this.activePage = remaining[remaining.length - 1]
+        return this.activePage
+      }
+
+      try {
+        const freshPage = await this.context.newPage()
+        this.attachPage(freshPage)
+        this.activePage = freshPage
+        return this.activePage
+      }
+      catch {
+        // Chromium may have closed the persistent context when the last tab closed.
+        this.context = null
+        this.activePage = null
+      }
+    }
+
+    // Reopen existing local profile dir if a previous context closed without releasing the lease.
+    if (this.userDataDir && this.tempBase) {
+      try {
+        const chromium = await this.loadChromium()
+        const context = await launchPersistentContextWithFallback(chromium, this.userDataDir)
+        context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
+        await this.installPageErrorHook(context)
+        this.context = context
+        context.on('page', page => this.attachPage(page))
+        for (const page of context.pages())
+          this.attachPage(page)
+        this.activePage = context.pages()[0] || await context.newPage()
+        this.attachPage(this.activePage)
+        return this.activePage
+      }
+      catch (error) {
+        if (this.leaseId && this.syncEnabled)
+          await this.profileOps.releaseProfileLease({ leaseId: this.leaseId })
+        await wipeProfileDirectory(this.tempBase)
+        this.tempBase = null
+        this.userDataDir = null
+        this.leaseId = null
+        throw error
+      }
     }
 
     const tempBase = await mkdtemp(path.join(os.tmpdir(), 'cairn-browser-'))
@@ -85,25 +171,7 @@ export class BrowserSession {
       }
 
       const chromium = await this.loadChromium()
-      const launchOptions = {
-        headless: true,
-        acceptDownloads: false,
-        viewport: { width: 1280, height: 800 },
-        args: [
-          '--disable-blink-features=AutomationControlled',
-          '--disable-dev-shm-usage',
-          '--password-store=basic',
-        ],
-      }
-      if (shouldDisableSandbox()) {
-        launchOptions.chromiumSandbox = false
-        launchOptions.args.push('--no-sandbox', '--disable-setuid-sandbox')
-      }
-      else {
-        launchOptions.chromiumSandbox = true
-      }
-
-      const context = await chromium.launchPersistentContext(userDataDir, launchOptions)
+      const context = await launchPersistentContextWithFallback(chromium, userDataDir)
       context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
       await this.installPageErrorHook(context)
 
@@ -549,8 +617,9 @@ export class BrowserSession {
 
     if (action === 'close') {
       await pages[index].close()
-      this.ensureActivePage()
-      return { ok: true }
+      const remaining = this.context ? this.context.pages().filter(candidate => !candidate.isClosed()) : []
+      this.activePage = remaining[remaining.length - 1] || null
+      return { ok: true, remainingTabs: remaining.length }
     }
 
     throw new Error(`Unknown tabs action: ${action}`)
@@ -657,46 +726,49 @@ export class BrowserSession {
     this.activePage = null
 
     let persisted = null
+    let syncError = null
     if (this.syncEnabled && this.leaseId) {
-      const archive = await packProfileDirectory(this.userDataDir)
-      persisted = await this.profileOps.pushProfile({
-        leaseId: this.leaseId,
-        archive,
-        release: false,
-      })
-      this.profileRevision = persisted?.revision || this.profileRevision
-      this.dirty = false
+      try {
+        const archive = await packProfileDirectory(this.userDataDir)
+        persisted = await this.profileOps.pushProfile({
+          leaseId: this.leaseId,
+          archive,
+          release: false,
+        })
+        this.profileRevision = persisted?.revision || this.profileRevision
+        this.dirty = false
+      }
+      catch (error) {
+        syncError = error
+      }
     }
 
-    const chromium = await this.loadChromium()
-    const launchOptions = {
-      headless: true,
-      acceptDownloads: false,
-      viewport: { width: 1280, height: 800 },
-      args: [
-        '--disable-blink-features=AutomationControlled',
-        '--disable-dev-shm-usage',
-        '--password-store=basic',
-      ],
+    try {
+      const chromium = await this.loadChromium()
+      this.context = await launchPersistentContextWithFallback(chromium, this.userDataDir)
+      this.context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
+      await this.installPageErrorHook(this.context)
+      this.context.on('page', page => this.attachPage(page))
+      for (const page of this.context.pages())
+        this.attachPage(page)
+      this.activePage = this.context.pages()[0] || await this.context.newPage()
+      this.attachPage(this.activePage)
+      if (currentUrl && (currentUrl.startsWith('http://') || currentUrl.startsWith('https://')))
+        await this.activePage.goto(currentUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
     }
-    if (shouldDisableSandbox()) {
-      launchOptions.chromiumSandbox = false
-      launchOptions.args.push('--no-sandbox', '--disable-setuid-sandbox')
-    }
-    else {
-      launchOptions.chromiumSandbox = true
+    catch (relaunchError) {
+      // Never orphan plaintext profile files on disk if reopening fails.
+      if (this.leaseId && this.syncEnabled)
+        await this.profileOps.releaseProfileLease({ leaseId: this.leaseId })
+      await wipeProfileDirectory(this.tempBase)
+      this.tempBase = null
+      this.userDataDir = null
+      this.leaseId = null
+      throw syncError || relaunchError
     }
 
-    this.context = await chromium.launchPersistentContext(this.userDataDir, launchOptions)
-    this.context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
-    await this.installPageErrorHook(this.context)
-    this.context.on('page', page => this.attachPage(page))
-    for (const page of this.context.pages())
-      this.attachPage(page)
-    this.activePage = this.context.pages()[0] || await this.context.newPage()
-    this.attachPage(this.activePage)
-    if (currentUrl && (currentUrl.startsWith('http://') || currentUrl.startsWith('https://')))
-      await this.activePage.goto(currentUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
+    if (syncError)
+      throw syncError
 
     return {
       ok: true,

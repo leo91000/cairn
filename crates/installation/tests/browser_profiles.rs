@@ -396,6 +396,16 @@ async fn run_configuration_and_prompt_inject_cairn_browser_for_all_providers_and
         );
         assert!(prompt.contains("CAPTCHA"), "{provider}: {prompt}");
         s.mcps.revoke_run(&s, &chat_id).await.unwrap();
+        s.store
+            .change_run(
+                &chat_id,
+                cairn_installation::runs::RunChanges::finished(
+                    cairn_contracts::RunStatus::Succeeded,
+                    1,
+                ),
+            )
+            .await
+            .unwrap();
     }
 
     // Disabled agent gets neither MCP entry nor browser instructions.
@@ -693,6 +703,16 @@ async fn delegation_coverage_checks_browser_and_delete_agent_cleans_up_profile_f
     .await;
     assert_eq!(commit_status, StatusCode::OK, "{commit_out}");
     s.mcps.revoke_run(&s, &chat_id).await.unwrap();
+    s.store
+        .change_run(
+            &chat_id,
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                1,
+            ),
+        )
+        .await
+        .unwrap();
 
     let enc_path = s
         .config
@@ -733,5 +753,248 @@ async fn delegation_coverage_checks_browser_and_delete_agent_cleans_up_profile_f
     assert!(
         !enc_path.exists(),
         "deleting agent must remove encrypted browser profile file"
+    );
+}
+
+#[tokio::test]
+async fn unauthorized_delete_returns_403_while_leased_and_merge_or_installation_mcp_deletes_profile_files()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let s = service(root.path()).await;
+    let app = relay_fixture::router(s.clone()).await.unwrap();
+
+    let source = s
+        .agent_fixture(
+            json!({ "name": "Source Browser", "access": { "browser": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let source_id = source["id"].as_str().unwrap().to_owned();
+    let target = s
+        .agent_fixture(
+            json!({ "name": "Target Browser", "access": { "browser": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let target_id = target["id"].as_str().unwrap().to_owned();
+
+    let manager = s
+        .agent_fixture(
+            json!({ "name": "Installer", "access": { "installation": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let (_, _, installation_token) =
+        start_active_run(&s, manager["id"].as_str().unwrap(), "codex", false).await;
+
+    // Seed a profile on source and keep lease held during member unauthorized check.
+    let (chat_id, _, token) = start_active_run(&s, &source_id, "codex", false).await;
+    let (p_status, p_out) = profile_channel(&app, &token, json!({ "action": "pull_start" })).await;
+    assert_eq!(p_status, StatusCode::OK, "{p_out}");
+    let lease_id = p_out["leaseId"].as_str().unwrap().to_owned();
+
+    // Member attempting DELETE while profile is leased must get 403 Forbidden (not 409).
+    relay_fixture::add_member(&s, MEMBER, "membership-browser-2").await;
+    let (member_status, _) = http_call(
+        &app,
+        Some(MEMBER),
+        "DELETE",
+        &format!("/api/agents/{source_id}/browser-profile"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(member_status, StatusCode::FORBIDDEN);
+
+    let archive = b"encrypted-session-payload";
+    let (commit_status, commit_out) = profile_channel(
+        &app,
+        &token,
+        json!({
+            "action": "push_commit",
+            "leaseId": lease_id,
+            "release": true,
+            "totalBytes": archive.len(),
+            "sha256": sha256_hex(archive),
+            "data": STANDARD.encode(archive),
+        }),
+    )
+    .await;
+    assert_eq!(commit_status, StatusCode::OK, "{commit_out}");
+    s.mcps.revoke_run(&s, &chat_id).await.unwrap();
+    s.store
+        .change_run(
+            &chat_id,
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                1,
+            ),
+        )
+        .await
+        .unwrap();
+
+    let source_enc = s
+        .config
+        .data_dir
+        .join("browser-profiles")
+        .join(format!("{source_id}.enc"));
+    assert!(source_enc.exists());
+
+    // cairn_installation deletes the non-empty idle profile cleanly.
+    let del_reply = mcp_call(
+        &app,
+        "/mcp-installation",
+        &installation_token,
+        "delete_agent_browser_profile",
+        json!({ "agentId": source_id }),
+    )
+    .await;
+    assert_ne!(del_reply["result"]["isError"], true, "{del_reply}");
+    assert_eq!(
+        del_reply["result"]["structuredContent"]["result"],
+        json!({ "agentId": source_id, "deleted": true })
+    );
+    assert!(!source_enc.exists());
+
+    // Re-seed profile on source, finish its chat, and merge source into target -> removes source .enc.
+    let (chat2, _, token2) = start_active_run(&s, &source_id, "codex", false).await;
+    let (_, p2) = profile_channel(&app, &token2, json!({ "action": "pull_start" })).await;
+    let lease2 = p2["leaseId"].as_str().unwrap().to_owned();
+    let (c2, _) = profile_channel(
+        &app,
+        &token2,
+        json!({
+            "action": "push_commit",
+            "leaseId": lease2,
+            "release": true,
+            "totalBytes": archive.len(),
+            "sha256": sha256_hex(archive),
+            "data": STANDARD.encode(archive),
+        }),
+    )
+    .await;
+    assert_eq!(c2, StatusCode::OK);
+    s.mcps.revoke_run(&s, &chat2).await.unwrap();
+    s.store
+        .change_run(
+            &chat2,
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                2,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(source_enc.exists());
+
+    let (merge_status, merge_body) = http_call(
+        &app,
+        None,
+        "POST",
+        &format!("/api/agents/{source_id}/merge"),
+        json!({
+            "sourceId": source_id,
+            "targetId": target_id,
+            "confirm": true,
+        }),
+    )
+    .await;
+    assert_eq!(merge_status, StatusCode::OK, "{merge_body}");
+    assert!(
+        !source_enc.exists(),
+        "merging agent must remove source encrypted browser profile file"
+    );
+}
+
+#[tokio::test]
+async fn hook_rule_launched_conversation_inherits_cairn_browser_and_instructions() {
+    let root = tempfile::tempdir().unwrap();
+    let s = service(root.path()).await;
+    s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let app = relay_fixture::router(s.clone()).await.unwrap();
+
+    let watcher = s
+        .agent_fixture(
+            json!({
+                "name": "Daily Portal Watcher",
+                "access": { "browser": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let watcher_id = watcher["id"].as_str().unwrap().to_owned();
+
+    let (create_status, created) = http_call(
+        &app,
+        None,
+        "POST",
+        "/api/hook-rules",
+        json!({
+            "definition": {
+                "name": "Daily portal check",
+                "trigger": { "type": "clock", "cron": "0 8 * * *", "timezone": "UTC" },
+                "executionAgentId": watcher_id,
+                "limits": { "triggeringsPerHour": 2, "conversationsPerHour": 2 },
+                "steps": [],
+                "handler": { "tools": [] },
+                "code": "await cairn.startAgent({ prompt: 'Check Indy and SIE portals' });",
+            },
+            "enabled": true,
+        }),
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::OK, "{created}");
+    let rule_id = created["id"].as_str().unwrap().to_owned();
+
+    let (run_status, triggered) = http_call(
+        &app,
+        None,
+        "POST",
+        &format!("/api/hook-rules/{rule_id}/run"),
+        json!({ "ruleId": rule_id }),
+    )
+    .await;
+    assert_eq!(run_status, StatusCode::OK, "{triggered}");
+    cairn_installation::rules::engine::tick(&s).await.unwrap();
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+
+    // Find the conversation created by the rule and verify cairn_browser + default instructions.
+    let (chats_status, chats) = http_call(&app, None, "GET", "/api/chats", Value::Null).await;
+    assert_eq!(chats_status, StatusCode::OK, "{chats}");
+    let chat_id = chats
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|chat| chat["agentId"] == watcher_id)
+        .and_then(|chat| chat["id"].as_str())
+        .expect("rule must create a conversation for the browser-enabled agent");
+    let (detail_status, detail) = http_call(
+        &app,
+        None,
+        "GET",
+        &format!("/api/chats/{chat_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(detail_status, StatusCode::OK, "{detail}");
+    let run_id = detail["execution"]["chatId"]
+        .as_str()
+        .expect("rule conversation must have an execution run");
+    let rule_run = s.store.run(run_id).await.unwrap();
+    let cfg = s.mcps.run_configuration(&s, &rule_run).await.unwrap();
+    assert_eq!(
+        cfg["codexConfig"]["cairn_browser"]["args"],
+        json!(["browser-mcp"]),
+        "hook-rule run must receive cairn_browser MCP server: {cfg}"
+    );
+    let prompt = run_output::prompt(&agents::with_instructions(&s, &rule_run).await, false);
+    assert!(
+        prompt.contains("cairn_browser") && prompt.contains("Patchright"),
+        "hook-rule run prompt must instruct agent to use Patchright browser by default: {prompt}"
     );
 }

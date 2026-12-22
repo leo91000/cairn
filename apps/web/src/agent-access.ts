@@ -769,6 +769,8 @@ export function accessSummary(agent: Agent, context: Pick<Context, 'packages' | 
     parts.push('Installation management')
   if (access.delegation)
     parts.push('Task delegation')
+  if (access.browser)
+    parts.push('Patchright browser')
   return parts.join(' · ')
 }
 
@@ -779,6 +781,7 @@ export function errorSection(message: string): SectionId | undefined {
     // "Grant one GitHub instance per agent: its runs use that instance's credentials."
     ['plugins', /plugin|1password|delegation|instance|credential/],
     ['nodes', /node|exclusive|reserv/],
+    ['powers', /installation|browser/],
     ['mcps', /mcp|tool/],
     ['skills', /skill/],
     ['projects', /project/],

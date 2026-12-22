@@ -29,7 +29,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -94,6 +94,43 @@ pub struct BrowserProfiles {
 struct LeaseState {
     /// Active exclusive lease keyed by `agent_id`.
     leases: HashMap<String, ProfileLease>,
+    /// Agent IDs currently executing a profile deletion.
+    deleting: HashSet<String>,
+}
+
+struct DeleteGuard<'a> {
+    state: &'a Mutex<LeaseState>,
+    agent_id: String,
+}
+
+impl Drop for DeleteGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.deleting.remove(&self.agent_id);
+        }
+    }
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 struct ProfileLease {
@@ -183,12 +220,35 @@ impl BrowserProfiles {
     ) -> Result<DeleteAgentBrowserProfileOutput> {
         authorize.recheck().await?;
         let id_str = agent_id.to_string();
-        if self.is_in_use(&id_str) {
-            return Err(Error::conflict(
-                "This agent's browser profile is currently in use by an active conversation. Stop or finish it before deleting the profile.",
-            ));
-        }
         let path = profile_path(&s.config.data_dir, &id_str)?;
+
+        // Authorize the caller and confirm agent existence before checking active lease state,
+        // so unauthorized requests never observe 409 conflict telemetry.
+        let id_for_check = id_str.clone();
+        let auth_check = authorize.clone();
+        s.store
+            .read(move |db| {
+                auth_check.authorize(db)?;
+                required(db.agent(&id_for_check)?, "Agent not found")?;
+                Ok(())
+            })
+            .await?;
+
+        let _delete_guard = {
+            let mut state = self.state.lock().unwrap();
+            prune_expired(&mut state.leases, now());
+            if state.leases.contains_key(&id_str) || state.deleting.contains(&id_str) {
+                return Err(Error::conflict(
+                    "This agent's browser profile is currently in use by an active conversation. Stop or finish it before deleting the profile.",
+                ));
+            }
+            state.deleting.insert(id_str.clone());
+            DeleteGuard {
+                state: &self.state,
+                agent_id: id_str.clone(),
+            }
+        };
+
         let id_for_tx = id_str.clone();
         let deleted = s
             .store
@@ -247,23 +307,71 @@ impl BrowserProfiles {
 
     async fn pull_start(&self, s: &Service, agent_id: &str, chat_id: &str) -> Result<Value> {
         let path = profile_path(&s.config.data_dir, agent_id)?;
-        let agent_for_db = agent_id.to_owned();
-        let row = s
-            .store
-            .read(move |db| db.browser_profile_row(&agent_for_db))
-            .await?;
-
-        let plain = if row.is_some() && tokio::fs::try_exists(&path).await? {
-            let ciphertext = tokio::fs::read(&path)
-                .await
-                .map_err(Error::io_at("read encrypted browser profile", &path))?;
-            Some(s.vault.decrypt_bytes(&aad(agent_id), &ciphertext)?)
-        } else {
-            None
-        };
-
         let timestamp = now();
         let lease_id = id();
+
+        // Reserve the exclusive lease before touching disk so concurrent pulls and deletes
+        // cannot race with decryption or read stale bytes.
+        {
+            let mut state = self.state.lock().unwrap();
+            prune_expired(&mut state.leases, timestamp);
+            if state.deleting.contains(agent_id) {
+                return Err(Error::conflict(
+                    "This agent's browser profile is currently being deleted.",
+                ));
+            }
+            if let Some(existing) = state.leases.get(agent_id)
+                && existing.chat_id != chat_id
+            {
+                return Err(Error::conflict(
+                    "This agent's browser profile is already in use by another active conversation.",
+                ));
+            }
+            state.leases.insert(
+                agent_id.to_owned(),
+                ProfileLease {
+                    lease_id: lease_id.clone(),
+                    chat_id: chat_id.to_owned(),
+                    expires_at: timestamp + LEASE_TTL_MS,
+                    download: None,
+                    upload: None,
+                },
+            );
+        }
+
+        let load_result: Result<(Option<ProfileRow>, Option<Vec<u8>>)> = async {
+            let agent_for_db = agent_id.to_owned();
+            let row = s
+                .store
+                .read(move |db| db.browser_profile_row(&agent_for_db))
+                .await?;
+            let plain = if row.is_some() && tokio::fs::try_exists(&path).await? {
+                let ciphertext = tokio::fs::read(&path)
+                    .await
+                    .map_err(Error::io_at("read encrypted browser profile", &path))?;
+                Some(s.vault.decrypt_bytes(&aad(agent_id), &ciphertext)?)
+            } else {
+                None
+            };
+            Ok((row, plain))
+        }
+        .await;
+
+        let (row, plain) = match load_result {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                let mut state = self.state.lock().unwrap();
+                if state
+                    .leases
+                    .get(agent_id)
+                    .is_some_and(|lease| safe_equal(&lease.lease_id, &lease_id))
+                {
+                    state.leases.remove(agent_id);
+                }
+                return Err(error);
+            }
+        };
+
         let total_bytes = plain.as_ref().map_or(0, Vec::len);
         let sha256 = plain
             .as_ref()
@@ -282,24 +390,13 @@ impl BrowserProfiles {
 
         {
             let mut state = self.state.lock().unwrap();
-            prune_expired(&mut state.leases, timestamp);
-            if let Some(existing) = state.leases.get(agent_id)
-                && existing.chat_id != chat_id
-            {
-                return Err(Error::conflict(
-                    "This agent's browser profile is already in use by another active conversation.",
-                ));
-            }
-            state.leases.insert(
-                agent_id.to_owned(),
-                ProfileLease {
-                    lease_id: lease_id.clone(),
-                    chat_id: chat_id.to_owned(),
-                    expires_at: timestamp + LEASE_TTL_MS,
-                    download: cached_download,
-                    upload: None,
-                },
-            );
+            let lease = state
+                .leases
+                .get_mut(agent_id)
+                .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, &lease_id))
+                .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
+            lease.expires_at = now() + LEASE_TTL_MS;
+            lease.download = cached_download;
         }
 
         if row.is_some() {
@@ -494,13 +591,14 @@ impl BrowserProfiles {
             upload.bytes
         };
 
-        // Recheck live run authority before encrypting and writing to disk.
+        // Recheck live run authority before encrypting and staging to a private temp file.
         self.authorize_run(s, bearer).await?;
         let encrypted = s.vault.encrypt_bytes(&aad(agent_id), &payload)?;
         let dir = profile_directory(&s.config.data_dir);
         private_dir(&dir).await?;
         let target = profile_path(&s.config.data_dir, agent_id)?;
         let temp = dir.join(format!(".{agent_id}.{}.tmp", id()));
+        let mut temp_guard = TempFileGuard::new(temp.clone());
         tokio::fs::write(&temp, &encrypted)
             .await
             .map_err(Error::io_at(
@@ -510,10 +608,10 @@ impl BrowserProfiles {
         tokio::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
             .await
             .map_err(Error::io_at("chmod encrypted browser profile", &temp))?;
-        tokio::fs::rename(&temp, &target)
-            .await
-            .map_err(Error::io_at("commit encrypted browser profile", &target))?;
 
+        // Commit metadata and recheck live run authorization in SQLite before swapping
+        // the live ciphertext file, while holding the exclusive lease so no concurrent
+        // pull or delete can observe an intermediate state.
         let revision = id();
         let timestamp = now();
         let size_bytes = encrypted.len() as i64;
@@ -526,6 +624,11 @@ impl BrowserProfiles {
                 db.save_browser_profile_row(&agent_for_tx, &rev_for_tx, size_bytes, timestamp)
             })
             .await?;
+
+        tokio::fs::rename(&temp, &target)
+            .await
+            .map_err(Error::io_at("commit encrypted browser profile", &target))?;
+        temp_guard.disarm();
 
         if release {
             let mut state = self.state.lock().unwrap();

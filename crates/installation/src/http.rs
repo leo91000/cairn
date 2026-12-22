@@ -495,10 +495,13 @@ impl Input {
                 || (parts.method == "PUT" && path.starts_with("/api/hook-rules/"))
             {
                 crate::rules::validation::MAX_RULE_WRITE_BYTES
+            } else if path == "/browser-profile" {
+                // Bounded to match mcps/channel.rs's 1 MB remote-node relay frame limit.
+                1_000_000
             } else if skill_batch
                 || path == "/api/skills/stage"
                 || path.ends_with("/avatar/upload")
-                || matches!(path, "/api/mcp" | "/mcp-installation" | "/browser-profile")
+                || matches!(path, "/api/mcp" | "/mcp-installation")
             {
                 // Batch skill moves and base64 avatar uploads use the existing bounded transport limit.
                 cairn_protocol::MAX_BODY

@@ -1087,6 +1087,7 @@ async function reloadAgent() {
     if (state.workspaceLoaded && state.installationRole === 'owner')
       rebased.access.mcpTools = Object.fromEntries(Object.entries(rebased.access.mcpTools ?? {}).filter(([connection]) => state.mcps.some(item => item.id === connection)))
     draft.value = rebased
+    void loadBrowserProfile(found.id)
     void loadSuspension()
     conflict.value = false
     serverError.value = ''

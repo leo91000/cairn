@@ -227,12 +227,28 @@ CREATE INDEX IF NOT EXISTS events_steps ON events(chat_id,json_extract(payload,'
                     [],
                     |row| row.get(0),
                 )?;
-                if !has_browser {
-                    tx.execute(
-                        "ALTER TABLE agent_permissions ADD COLUMN browser INTEGER NOT NULL DEFAULT 0 CHECK(browser IN (0,1))",
-                        [],
-                    )?;
-                }
+                let browser_expr = if has_browser { "browser" } else { "0" };
+                tx.execute_batch(&format!(
+                    "ALTER TABLE agent_permissions RENAME TO agent_permissions_v47;\n\
+CREATE TABLE agent_permissions(\n\
+ agent_id TEXT PRIMARY KEY NOT NULL REFERENCES agents(id) ON DELETE CASCADE,\n\
+ backend TEXT NOT NULL CHECK(backend IN ('auto','firecracker','native')),\n\
+ sandbox TEXT NOT NULL CHECK(sandbox IN ('yolo','workspace-write','read-only')),\n\
+ installation INTEGER NOT NULL CHECK(installation IN (0,1)),\n\
+ delegation INTEGER NOT NULL CHECK(delegation IN (0,1)),\n\
+ browser INTEGER NOT NULL DEFAULT 0 CHECK(browser IN (0,1)),\n\
+ all_projects INTEGER NOT NULL CHECK(all_projects IN (0,1)),\n\
+ all_skills INTEGER NOT NULL CHECK(all_skills IN (0,1)),\n\
+ all_nodes INTEGER NOT NULL CHECK(all_nodes IN (0,1)),\n\
+ all_mcps INTEGER NOT NULL CHECK(all_mcps IN (0,1))\n\
+) WITHOUT ROWID;\n\
+INSERT INTO agent_permissions(\n\
+ agent_id, backend, sandbox, installation, delegation, browser,\n\
+ all_projects, all_skills, all_nodes, all_mcps\n\
+) SELECT agent_id, backend, sandbox, installation, delegation, {browser_expr},\n\
+ all_projects, all_skills, all_nodes, all_mcps FROM agent_permissions_v47;\n\
+DROP TABLE agent_permissions_v47;"
+                ))?;
                 tx.execute_batch(crate::browser_profiles::SCHEMA)?;
             }
 

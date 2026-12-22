@@ -75,7 +75,7 @@ conversations (manuelles ou déclenchées par une règle), selon le principe où
 porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
 [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md)) :
 
-- Le manager conserve l’archive compressée (tar + zstd, bornée à 64 Mio compressés)
+- Le manager conserve l’archive compressée (`CAIRNBP1` + gzip, bornée à 64 Mio compressés)
   chiffrée au repos par `Vault` (AES-256-GCM avec données associées liées à
   `browser-profile:<agent_id>`) dans `<data_dir>/browser-profiles/<agent_id>.enc`
   (permissions `0700`/`0600`), et uniquement ses métadonnées non sensibles dans la table

@@ -749,6 +749,11 @@ internal fun PowersSection(
                                 add(
                                     "Archive chiffrée : ${formatBrowserProfileBytes(browserProfile.sizeBytes)}"
                                 )
+                                browserProfile.updatedAt?.let { updated ->
+                                    add(
+                                        "mis à jour le ${java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT).format(java.util.Date(updated))}"
+                                    )
+                                }
                                 if (browserProfile.inUse) add("en cours d’utilisation")
                             }
                             .joinToString(" · ")

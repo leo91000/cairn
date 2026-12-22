@@ -126,7 +126,7 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         upgraded,
         json!({
             "versionBefore": 39,
-            "versionAfter": 47,
+            "versionAfter": 48,
             "quickCheck": "ok",
             "foreignKeyCheck": "ok",
         })
@@ -224,8 +224,8 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     );
 
     let reopened = store_migration::upgrade_copy(copy.path()).unwrap();
-    assert_eq!(reopened["versionBefore"], 47);
-    assert_eq!(reopened["versionAfter"], 47);
+    assert_eq!(reopened["versionBefore"], 48);
+    assert_eq!(reopened["versionAfter"], 48);
 }
 
 #[test]
@@ -271,7 +271,7 @@ fn every_supported_version_upgrades_to_the_fresh_schema() {
 
         let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
         assert_eq!(upgraded["versionBefore"], version);
-        assert_eq!(upgraded["versionAfter"], 47);
+        assert_eq!(upgraded["versionAfter"], 48);
 
         let migrated = Connection::open(directory.path().join("manager.db")).unwrap();
         assert_eq!(schema(&migrated), fresh, "from v{version}");
@@ -413,7 +413,7 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
     assert!(!database.exists());
 
     let db = Connection::open(&database).unwrap();
-    for version in [36, 37, 38, 48] {
+    for version in [36, 37, 38, 49] {
         db.pragma_update(None, "user_version", version).unwrap();
         let error = store_migration::upgrade_copy(root.path()).unwrap_err();
         assert_eq!(error.message, MESSAGE);
@@ -457,7 +457,7 @@ fn upgrade_to_v45_retires_legacy_environments_and_rewrites_artifact_urls() {
 
     let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
     assert_eq!(upgraded["versionBefore"], 44);
-    assert_eq!(upgraded["versionAfter"], 47);
+    assert_eq!(upgraded["versionAfter"], 48);
 
     let db = Connection::open(&path).unwrap();
     assert_eq!(schema(&db), fresh_schema());

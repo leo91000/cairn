@@ -648,6 +648,19 @@ def collect_versions(current, previous=None):
                 shutil.rmtree(directory)
 
 
+REUSABLE_TOOL_RELEASE_FIELDS = (
+    'os',
+    'arch',
+    'nativeHostProtocol',
+    'binaryPath',
+    'sha256',
+    'size',
+    'toolsPath',
+    'toolsSha256',
+    'toolsSize',
+)
+
+
 def reuse_artifacts(versions, release, temporary):
     name = artifact_name(release)
     for source in versions.glob(name + '*'):
@@ -656,7 +669,9 @@ def reuse_artifacts(versions, release, temporary):
         if source.is_symlink() or not source.is_dir():
             raise ValueError('Invalid native release directory.')
         installed = validate_release(json.loads((source / 'release.json').read_text()))
-        if source.name not in (name, version_name(installed)) or dict(installed, runtimeId=release['runtimeId']) != release:
+        installed_tools = {key: installed.get(key) for key in REUSABLE_TOOL_RELEASE_FIELDS}
+        release_tools = {key: release.get(key) for key in REUSABLE_TOOL_RELEASE_FIELDS}
+        if source.name not in (name, version_name(installed)) or installed_tools != release_tools:
             raise ValueError('Installed native release metadata changed.')
 
         # The archive was verified and discarded at install time. Recheck

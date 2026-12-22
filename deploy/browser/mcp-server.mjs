@@ -154,6 +154,9 @@ export function createHandler(session = new BrowserSession()) {
       queue = next.then(() => {}, () => {})
       return next
     },
+    drain() {
+      return queue
+    },
   }
 }
 
@@ -166,6 +169,7 @@ async function main() {
     if (shuttingDown)
       return
     shuttingDown = true
+    await handler.drain().catch(() => {})
     await session.close().catch(() => {})
     process.exit(code)
   }

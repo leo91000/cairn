@@ -499,6 +499,7 @@ fun agentAccessSummary(
                 add("Exclusivité")
             if (access.installation) add("Gestion de l’installation")
             if (access.delegation == true) add("Délégation de tâches")
+            if (access.browser) add("Navigateur (Patchright)")
         }
         .joinToString(" · ")
 }

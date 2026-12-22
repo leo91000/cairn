@@ -221,11 +221,18 @@ describe('patchright browser MCP helpers', () => {
   it('detects CAPTCHA and human-verification gates and blocks CAPTCHA selectors', () => {
     expect(detectCaptchaFromMetadata({ frameUrls: ['https://challenges.cloudflare.com/turnstile'] }).required).toBe(true)
     expect(detectCaptchaFromMetadata({ frameUrls: ['https://www.google.com/recaptcha/api2/anchor'] }).required).toBe(true)
+    expect(detectCaptchaFromMetadata({ selectors: ['[data-sitekey]'] }).required).toBe(true)
+    expect(detectCaptchaFromMetadata({ selectors: ['[data-captcha]'] }).required).toBe(true)
+    expect(detectCaptchaFromMetadata({ selectors: ['iframe[src*="challenges.cloudflare.com"]'] }).required).toBe(true)
+    expect(detectCaptchaFromMetadata({ selectors: ['iframe[src*="captcha-delivery.com"]'] }).required).toBe(true)
     expect(detectCaptchaFromMetadata({ text: 'Veuillez compléter le CAPTCHA pour continuer.' }).required).toBe(true)
     expect(detectCaptchaFromMetadata({ title: 'Just a moment...' }).required).toBe(true)
+    // Ordinary body copy containing "just a moment" must not false-positive.
+    expect(detectCaptchaFromMetadata({ title: 'Support Article', text: 'Please wait just a moment while your receipt loads.' }).required).toBe(false)
     expect(detectCaptchaFromMetadata({ url: 'https://portal.example.test/dashboard', title: 'Dashboard', text: 'Invoices' }).required).toBe(false)
     expect(isCaptchaSelector('.cf-turnstile input')).toBe(true)
     expect(isCaptchaSelector('#g-recaptcha')).toBe(true)
+    expect(isCaptchaSelector('[data-sitekey]')).toBe(true)
     expect(isCaptchaSelector('button.submit')).toBe(false)
   })
 
@@ -450,5 +457,94 @@ describe('patchright browser MCP helpers', () => {
     finally {
       await rm(root, { recursive: true, force: true })
     }
+  })
+
+  it('recovers from closing the last tab, falls back when Chromium sandbox is unavailable, and cleans up after saveSession failure', async () => {
+    const launchCalls = []
+    let currentDir = null
+    let failPush = true
+    let releasedLease = null
+    const session = new BrowserSession({
+      syncEnabled: true,
+      loadChromium: async () => ({
+        async launchPersistentContext(userDataDir, options) {
+          launchCalls.push({ userDataDir, options })
+          // Simulate UID-1000 Ubuntu 24.04 AppArmor userns block on first sandboxed launch.
+          if (launchCalls.length === 1 && options.chromiumSandbox === true)
+            throw new Error('Failed to launch: No usable sandbox! Move to user namespace failed.')
+          currentDir = userDataDir
+          const ctx = new FakeContext(new FakePage())
+          await mkdir(path.join(userDataDir, 'Default/Network'), { recursive: true })
+          await writeFile(path.join(userDataDir, 'Default/Network/Cookies'), 'cookie-data')
+          return ctx
+        },
+      }),
+      profileOps: {
+        async pullProfile() {
+          return { leaseId: 'lease-recovery', revision: null, archive: null }
+        },
+        async pushProfile() {
+          if (failPush)
+            throw new Error('Simulated upload failure')
+          return { revision: 'rev-ok' }
+        },
+        async releaseProfileLease({ leaseId }) {
+          releasedLease = leaseId
+        },
+      },
+    })
+    const handler = createHandler(session)
+
+    // Opening succeeds via automatic sandbox fallback.
+    const nav1 = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/login' } },
+    })
+    expect(nav1.result.isError).toBeUndefined()
+    expect(launchCalls.some(call => call.options.chromiumSandbox === false)).toBe(true)
+
+    // Closing the only tab succeeds and next navigation opens a fresh tab cleanly.
+    const closeTab = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'browser_tabs', arguments: { action: 'close', index: 0 } },
+    })
+    expect(closeTab.result.isError).toBeUndefined()
+    expect(closeTab.result.structuredContent.remainingTabs).toBe(0)
+
+    const nav2 = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/dashboard' } },
+    })
+    expect(nav2.result.isError).toBeUndefined()
+
+    // Failed saveSession reopens the SAME userDataDir (never orphaning plaintext cookies in /tmp).
+    const firstDir = currentDir
+    const failedSave = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'browser_save_session', arguments: {} },
+    })
+    expect(failedSave.result.isError).toBe(true)
+    expect(currentDir).toBe(firstDir)
+
+    // Subsequent close wipes the directory cleanly and handler.drain() resolves.
+    failPush = false
+    const closed = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'browser_close', arguments: {} },
+    })
+    await handler.drain()
+    expect(closed.result.isError).toBeUndefined()
+    await expect(stat(firstDir)).rejects.toThrow()
+    expect(releasedLease).toBeNull()
   })
 })

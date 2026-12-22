@@ -219,6 +219,13 @@ it('treats Patchright browser access as a reviewed power and preserves it on reb
     description: 'Updated remotely',
     access: { browser: true },
   })
+  expect(accessSummary({
+    id: 'b',
+    name: 'Browser',
+    access: enabled.access,
+    plugins: [],
+  } as unknown as Agent, context)).toContain('Patchright browser')
+  expect(errorSection('This agent\'s browser profile is currently in use.')).toBe('powers')
 })
 
 it('offers both node kinds automatically and retains the owner’s ordered preferences when rebasing', () => {

@@ -469,6 +469,10 @@ class AgentEditingTest {
         )
         assertEquals(listOf(AgentSection.Powers), agentChanges(agent, AgentDraft(granted)))
         assertEquals(AgentSection.Powers, sectionOfError("Browser profile is currently in use"))
+        assertTrue(
+            agentAccessSummary(granted, resources.catalog, resources.nodes)
+                .contains("Navigateur (Patchright)")
+        )
     }
 
     @Test

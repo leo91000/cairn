@@ -12,6 +12,10 @@ const CAPTCHA_URL_PATTERNS = [
 
 const CAPTCHA_SELECTOR_PATTERNS = [
   'cf-turnstile',
+  'challenges.cloudflare.com',
+  'captcha-delivery.com',
+  'data-sitekey',
+  'data-captcha',
   'challenge-running',
   'challenge-stage',
   'g-recaptcha',
@@ -25,11 +29,14 @@ const CAPTCHA_SELECTOR_PATTERNS = [
   'captcha-container',
 ]
 
+const CAPTCHA_TITLE_PATTERNS = [
+  /just a moment\.{0,3}/i,
+]
+
 const CAPTCHA_TEXT_PATTERNS = [
   /verify you are human/i,
   /confirm you are human/i,
   /checking if the site connection is secure/i,
-  /just a moment\.{0,3}/i,
   /v[ée]rifiez que vous [êe]tes (?:un )?humain/i,
   /je ne suis pas un robot/i,
   /i['’]?m not a robot/i,
@@ -72,6 +79,16 @@ export function detectCaptchaFromMetadata({
         required: true,
         kind: 'captcha_widget',
         reason: `Human verification widget (${sel}) detected on this page.`,
+      }
+    }
+  }
+
+  for (const pattern of CAPTCHA_TITLE_PATTERNS) {
+    if (pattern.test(title)) {
+      return {
+        required: true,
+        kind: 'human_verification',
+        reason: 'Human verification challenge detected on this page.',
       }
     }
   }

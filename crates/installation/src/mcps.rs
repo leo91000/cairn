@@ -317,7 +317,7 @@ impl RunConfiguration {
         );
     }
 
-    fn add_browser(&mut self, origin: &str, token: &str) {
+    fn add_browser(&mut self, origin: &str, token: &str, propagate_dir: bool) {
         let mut env = BTreeMap::from([
             (
                 crate::plugins::cli::ORIGIN_ENV.to_owned(),
@@ -325,7 +325,8 @@ impl RunConfiguration {
             ),
             (RUN_TOKEN_ENV.to_owned(), token.to_owned()),
         ]);
-        if let Ok(dir) = std::env::var(crate::browser_profiles::BROWSER_DIR_ENV)
+        if propagate_dir
+            && let Ok(dir) = std::env::var(crate::browser_profiles::BROWSER_DIR_ENV)
             && !dir.trim().is_empty()
         {
             env.insert(crate::browser_profiles::BROWSER_DIR_ENV.to_owned(), dir);
@@ -1345,7 +1346,8 @@ impl Mcps {
             configuration.add_internal(origin, "cairn_installation", "/mcp-installation", None);
         }
         if access["browser"] == true && !planning {
-            configuration.add_browser(origin, &token);
+            let local_host = origin != crate::microvm::mcp::ORIGIN;
+            configuration.add_browser(origin, &token, local_host);
         }
         configuration.env.insert(RUN_TOKEN_ENV, token.clone());
         let grant = RunGrant {
