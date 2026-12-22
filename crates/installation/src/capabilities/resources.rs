@@ -5,7 +5,7 @@ use crate::validation::text;
 use crate::{
     error::{Error, Result},
     service::Service,
-    skills::{self, lifecycle::Authority, sources},
+    skills::{self, lifecycle::Authority, repository::Catalog, sources},
 };
 use cairn_contracts::*;
 use serde::{Serialize, de::DeserializeOwned};
@@ -170,7 +170,7 @@ impl ResourceOperation {
                         list_skills(
                             s,
                             &project.id.to_string(),
-                            Some(std::path::Path::new(&project.settings.path)),
+                            Some(&project),
                             reader.as_deref(),
                         )
                         .await?,
@@ -251,15 +251,18 @@ impl ResourceOperation {
             "read_skill" => {
                 let input: ReadSkillInput = decode(input)?;
                 skills::name(&input.name)?;
-                let project = authority.project(s, &input.scope).await?;
+                let catalog = authority.catalog(s, &input.scope).await?;
+                let project = &catalog.project;
                 let (result, revision) = if let Some(path) = input.path {
                     let (content, revision) = if reader.is_some() {
-                        s.skills
+                        catalog
+                            .skills
                             .read_with_revision(&input.name, &path, project.as_deref())
                             .await?
                     } else {
                         (
-                            s.skills
+                            catalog
+                                .skills
                                 .read(&input.name, &path, project.as_deref())
                                 .await?,
                             String::new(),
@@ -267,12 +270,14 @@ impl ResourceOperation {
                     };
                     (output::<SkillFileContent>(content)?, revision)
                 } else {
-                    let mut bundle = s
+                    let mut bundle = catalog
                         .skills
                         .bundle(&input.scope, &input.name, project.as_deref())
                         .await?;
                     let revision = text(&bundle, "revision").to_owned();
-                    sources::source(s, &input.scope, &input.name, &mut bundle).await?;
+                    if !catalog.tracked() {
+                        sources::source(s, &input.scope, &input.name, &mut bundle).await?;
+                    }
                     (output::<SkillBundle>(bundle)?, revision)
                 };
                 authority.recheck(s).await?;
@@ -282,8 +287,8 @@ impl ResourceOperation {
                         reader,
                         &input.scope,
                         &input.name,
-                        &revision,
-                        project.as_deref(),
+                        if catalog.tracked() { "" } else { &revision },
+                        authority.project_path(),
                     )
                     .await?;
                 }
@@ -366,8 +371,9 @@ impl ResourceOperation {
                 if input.offset > u64::from(u32::MAX) {
                     return Err(Error::bad("offset: too large"));
                 }
-                let project = authority.project(s, &input.scope).await?;
-                let result = s
+                let catalog = authority.catalog(s, &input.scope).await?;
+                let project = &catalog.project;
+                let result = catalog
                     .skills
                     .archive(
                         &input.name,
@@ -383,8 +389,12 @@ impl ResourceOperation {
                         reader,
                         &input.scope,
                         &input.name,
-                        text(&result, "revision"),
-                        project.as_deref(),
+                        if catalog.tracked() {
+                            ""
+                        } else {
+                            text(&result, "revision")
+                        },
+                        authority.project_path(),
                     )
                     .await?;
                 }
@@ -483,9 +493,28 @@ pub(crate) async fn stage_resource_upload(
 async fn list_skills(
     s: &Service,
     scope: &str,
-    project: Option<&std::path::Path>,
+    project: Option<&Project>,
     reader: Option<&str>,
 ) -> Result<Vec<Value>> {
+    let catalog = Catalog::open(s, project).await?;
+    let project = project.map(|project| std::path::Path::new(&project.settings.path));
+    if catalog.tracked() {
+        let items = catalog.list(scope).await?;
+        if let Some(reader) = reader {
+            for skill in &items {
+                crate::conversation_writers::record_skill_read(
+                    s,
+                    reader,
+                    scope,
+                    text(skill, "name"),
+                    "",
+                    project,
+                )
+                .await?;
+            }
+        }
+        return Ok(items);
+    }
     let Some(reader) = reader else {
         return s.skills.list(scope, project).await;
     };

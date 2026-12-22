@@ -106,16 +106,39 @@ impl Authority {
     }
 
     pub(crate) async fn project(&mut self, s: &Service, scope: &str) -> Result<Option<PathBuf>> {
+        self.bind_project(s, scope).await?;
+        if let Some(project) = &self.project {
+            super::repository::require_writable(s, project).await?;
+        }
+        Ok(self
+            .project
+            .as_ref()
+            .map(|project| PathBuf::from(&project.settings.path)))
+    }
+
+    pub(crate) async fn catalog(
+        &mut self,
+        s: &Service,
+        scope: &str,
+    ) -> Result<super::repository::Catalog> {
+        self.bind_project(s, scope).await?;
+        super::repository::Catalog::open(s, self.project.as_ref()).await
+    }
+
+    pub(crate) fn project_path(&self) -> Option<&Path> {
+        self.project.as_ref().map(|p| Path::new(&p.settings.path))
+    }
+
+    async fn bind_project(&mut self, s: &Service, scope: &str) -> Result<()> {
         if scope == "global" {
-            return Ok(None);
+            return Ok(());
         }
         crate::validation::uuid(scope)?;
         let project = s.get_project(scope).await?;
-        let path = PathBuf::from(&project.settings.path);
         self.project = Some(project);
         self.recheck(s).await?;
         self.record_result_authority();
-        Ok(Some(path))
+        Ok(())
     }
 
     pub(crate) async fn instance(

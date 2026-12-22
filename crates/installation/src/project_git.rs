@@ -49,7 +49,11 @@ async fn credential_store(credentials: &[GitAccess]) -> Result<(tempfile::TempDi
 
 /// Runs Git with only the given credentials, from a private credential-store file
 /// removed afterwards. Credentials configured on the server are never used.
-async fn git(config: &Config, credentials: &[GitAccess], args: &[&str]) -> Result<String> {
+pub(crate) async fn git(
+    config: &Config,
+    credentials: &[GitAccess],
+    args: &[&str],
+) -> Result<String> {
     git_authorized(config, credentials, args, || std::future::ready(Ok(()))).await
 }
 

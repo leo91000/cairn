@@ -1,6 +1,7 @@
 pub mod bundle;
 pub mod diff;
 pub(crate) mod lifecycle;
+pub(crate) mod repository;
 pub mod sources;
 pub mod sql;
 mod usage;

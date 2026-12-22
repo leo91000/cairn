@@ -186,18 +186,55 @@ pub(super) async fn install_skills(
     skills: &Value,
     config: &Config,
 ) -> Result<Vec<Value>> {
-    let mut installed = Vec::new();
-    for (index, skill) in skills.as_array().into_iter().flatten().enumerate() {
-        let relative = format!("{index}/{}", text(skill, "name"));
-        let target = home.join(".agents/skills").join(&relative);
-        private_dir(target.parent().unwrap()).await?;
-        let frozen = recorded_bundle(skill, config).await?;
-        copy_tree(&frozen, &target, true).await?;
-        let mut skill = skill.clone();
-        skill["path"] = format!("{GUEST_SKILLS}/{relative}/SKILL.md").into();
-        installed.push(skill);
+    let mut installed = skills.clone();
+    copy_skills(
+        &mut installed,
+        &home.join(".agents/skills"),
+        Path::new(GUEST_SKILLS),
+        config,
+    )
+    .await?;
+    Ok(installed
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default())
+}
+
+async fn copy_skills(
+    skills: &mut Value,
+    root: &Path,
+    visible: &Path,
+    config: &Config,
+) -> Result<()> {
+    let mut groups = std::collections::HashMap::new();
+    for (index, skill) in skills.as_array_mut().into_iter().flatten().enumerate() {
+        let source = recorded_bundle(skill, config).await?;
+        let name = text(skill, "name");
+        crate::skills::name(name)?;
+        let relative = if let Some(repository) = text(skill, "path").strip_prefix("repository:") {
+            let group = repository
+                .split_once('/')
+                .ok_or_else(|| Error::bad("Missing skill project."))?
+                .0;
+            let key = (group.to_owned(), source.clone());
+            let first = *groups.entry(key).or_insert(index);
+            if first == index {
+                copy_tree(&source, &root.join(index.to_string()), true).await?;
+            }
+            format!("{first}/skills/{name}")
+        } else {
+            let relative = format!("{index}/{name}");
+            copy_tree(&source, &root.join(&relative), true).await?;
+            relative
+        };
+        skill["path"] = visible
+            .join(relative)
+            .join("SKILL.md")
+            .to_string_lossy()
+            .into_owned()
+            .into();
     }
-    Ok(installed)
+    Ok(())
 }
 
 /// Shared runs receive writable working copies, leaving canonical frozen revisions intact.
@@ -209,19 +246,7 @@ pub(super) async fn frozen_skills(run: &Value, config: &Config) -> Result<Value>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    for (index, skill) in skills.as_array_mut().into_iter().flatten().enumerate() {
-        {
-            let source = recorded_bundle(skill, config).await?;
-            let target = root.join(index.to_string()).join(text(skill, "name"));
-            private_dir(target.parent().unwrap()).await?;
-            copy_tree(&source, &target, true).await?;
-            skill["path"] = target
-                .join("SKILL.md")
-                .to_string_lossy()
-                .into_owned()
-                .into();
-        }
-    }
+    copy_skills(&mut skills, &root, &root, config).await?;
     Ok(skills)
 }
 

@@ -2,7 +2,7 @@ use crate::{
     config::{Config, MAIN_AGENT_ID, now},
     error::{Error, Result, required},
     run_status::RunStatus,
-    skills::Skills,
+    skills::{Skills, repository},
     store::{Db, Store, merge},
     validation::text,
     vault::Vault,
@@ -43,6 +43,7 @@ pub struct Service {
     pub store: Store,
     pub vault: Vault,
     pub skills: Skills,
+    pub(crate) skill_repositories: Arc<repository::Cache>,
     pub http: reqwest::Client,
     pub shutdown: CancellationToken,
 }
@@ -88,6 +89,7 @@ impl Service {
             conversation_storage_lock: Arc::default(),
             attachments: Arc::default(),
             conversation_lists: Arc::default(),
+            skill_repositories: Arc::default(),
             skills: Skills {
                 config: config.clone(),
                 mutations: Arc::default(),
@@ -448,16 +450,18 @@ impl Service {
     }
 
     pub async fn agent_skills(&self, agent: &Value) -> Result<Vec<Value>> {
-        self.agent_skills_in_scope(agent, None).await
+        self.agent_skills_in_scope(agent, None, false).await
     }
 
     async fn agent_skills_in_scope(
         &self,
         agent: &Value,
         selected_project: Option<&str>,
+        freeze: bool,
     ) -> Result<Vec<Value>> {
         let access = policy(agent);
         let mut available = self.skills.list("global", None).await?;
+        available.retain(|skill| allowed(&access["skills"], &skill_key(skill)));
 
         // Read current paths after global discovery. Listing creates skill roots
         // and can fail, so only visit projects in the requested scope.
@@ -469,14 +473,24 @@ impl Service {
                 continue;
             }
 
-            available.extend(
-                self.skills
-                    .list(&id, Some(Path::new(&project.settings.path)))
-                    .await?,
-            );
+            if access["skills"].as_array().is_some_and(|keys| {
+                let prefix = format!("{id}/");
+                !keys
+                    .iter()
+                    .any(|key| key.as_str().is_some_and(|key| key.starts_with(&prefix)))
+            }) {
+                continue;
+            }
+
+            let catalog = repository::Catalog::open(self, Some(&project)).await?;
+            let mut items = catalog.list(&id).await?;
+            items.retain(|skill| allowed(&access["skills"], &skill_key(skill)));
+            if freeze {
+                catalog.freeze(&mut items).await?;
+            }
+            available.extend(items);
         }
 
-        available.retain(|s| allowed(&access["skills"], &skill_key(s)));
         Ok(available)
     }
 
@@ -492,7 +506,7 @@ impl Service {
             None
         };
         let available = self
-            .agent_skills_in_scope(&agent, chat["projectId"].as_str())
+            .agent_skills_in_scope(&agent, chat["projectId"].as_str(), true)
             .await?
             .into_iter()
             .filter(|s| s["valid"] == true)
@@ -505,11 +519,16 @@ impl Service {
             .collect::<Vec<_>>();
         let paths = available
             .iter()
+            .filter(|skill| skill["bundle"].is_null())
             .map(|skill| Path::new(text(skill, "path")))
             .collect::<Vec<_>>();
-        let frozen = self.skills.freeze_selected(&paths).await?;
+        let mut frozen = self.skills.freeze_selected(&paths).await?.into_iter();
         let mut skills = Vec::with_capacity(available.len());
-        for (skill, (bundle, content)) in available.iter().zip(frozen) {
+        for skill in &available {
+            let (bundle, content) = match skill["bundle"].as_str() {
+                Some(revision) => (revision.to_owned(), text(skill, "content").to_owned()),
+                None => frozen.next().expect("one bundle per selected path"),
+            };
             let frozen_metadata = crate::skills::parse(&content)?;
             skills.push(cairn_contracts::ConversationSkill {
                 name: text(skill, "name").to_owned(),
