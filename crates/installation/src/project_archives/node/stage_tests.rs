@@ -334,6 +334,9 @@ async fn cold_archive_child() -> Result<()> {
                 );
             }
 
+            if archive_only {
+                cancel_mixed_waiter(&session, &data, &run(), &descriptor).await?;
+            }
             available.store(1024 * disk::MIB, Ordering::Relaxed);
             crate::nodes::workspace::seed(
                 &session.client,
@@ -421,5 +424,47 @@ async fn wait_for_partial(data: &Path) -> Result<()> {
     while !fs::read_dir(&temporary)?.any(|e| e.unwrap().metadata().unwrap().len() == 4) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    Ok(())
+}
+
+async fn cancel_mixed_waiter(
+    session: &Session,
+    data: &Path,
+    root: &Path,
+    miss: &Archive,
+) -> Result<()> {
+    let hit = Archive {
+        project_id: crate::config::id(),
+        hash: blake3::hash(b"warm").to_hex().to_string(),
+        bytes: 4,
+        ..miss.clone()
+    };
+    fs::write(hit.path(data), b"warm")?;
+    let target = pin(&root.join("project-archives"), &hit);
+    let descriptors = [hit.clone(), miss.clone()];
+    let stop = CancellationToken::new();
+    let peer = Session {
+        attempt: crate::config::id(),
+        ..session.clone()
+    };
+    let waiter = stage(&peer, root, &descriptors, None, true, &stop);
+    let cancel = async {
+        while !target.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The transfer owner is still stalled. Wait until the waiter
+        // has left the mutation gate to queue for that owner.
+        let _storage = disk::lock(&crate::native::state_dir()).await.unwrap();
+        stop.cancel();
+    };
+    let (result, ()) = tokio::join!(waiter, cancel);
+    assert!(result.is_err());
+    assert!(!target.exists());
+    let _storage = disk::lock(&crate::native::state_dir()).await?;
+    assert_eq!(
+        reclaim_for_foreground(data, u64::MAX, &[]).await?,
+        hit.bytes
+    );
+    assert!(!hit.path(data).exists());
     Ok(())
 }

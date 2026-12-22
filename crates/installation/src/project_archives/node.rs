@@ -244,7 +244,7 @@ pub(crate) async fn stage(
             return Ok(Some(key.to_owned()));
         }
     }
-    stage_files(
+    let mut pins = stage_files(
         session,
         root,
         descriptors,
@@ -265,6 +265,8 @@ pub(crate) async fn stage(
         )
         .await;
     }
+    check_preparing(stop)?;
+    pins.created.clear();
     Ok(None)
 }
 
@@ -278,16 +280,37 @@ fn pin(pins: &Path, descriptor: &Archive) -> PathBuf {
     pins.join(format!("{}.zip", descriptor.project_id))
 }
 
-fn pin_download(data: &Path, pins: &Path, archives: &[&Archive]) -> Result<()> {
-    for archive in archives {
-        std::fs::hard_link(archive.path(data), pin(pins, archive))?;
+// The executor owns this run's staging fence. A canceled preparation
+// never reaches fallback cleanup, so release exactly the links we made.
+struct StagePins {
+    directory: PathBuf,
+    created: Vec<PathBuf>,
+}
+
+impl StagePins {
+    fn link(&mut self, data: &Path, archive: &Archive) -> Result<()> {
+        let target = pin(&self.directory, archive);
+        std::fs::hard_link(archive.path(data), &target)?;
+        self.created.push(target);
+        Ok(())
     }
-    Ok(())
+}
+
+impl Drop for StagePins {
+    fn drop(&mut self) {
+        for target in &self.created {
+            if let Err(error) = std::fs::remove_file(target)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%error, "Could not release a canceled project archive pin");
+            }
+        }
+    }
 }
 
 async fn pin_cached<'a>(
     data: &Path,
-    pins: &Path,
+    pins: &mut StagePins,
     pending: Vec<&'a Archive>,
     stop: &CancellationToken,
 ) -> Result<Vec<&'a Archive>> {
@@ -301,7 +324,7 @@ async fn pin_cached<'a>(
             false
         };
         if verified {
-            tokio::fs::hard_link(descriptor.path(data), pin(pins, descriptor)).await?;
+            pins.link(data, descriptor)?;
         } else {
             match tokio::fs::remove_file(descriptor.path(data)).await {
                 Ok(()) => {}
@@ -359,10 +382,13 @@ async fn stage_files(
     archive_only: bool,
     stop: &CancellationToken,
     mut storage_guard: crate::native::disk::StorageGuard,
-) -> Result<()> {
+) -> Result<StagePins> {
     let data = crate::nodes::node_data_dir();
     let state = crate::native::state_dir();
-    let pins = root.join("project-archives");
+    let mut pins = StagePins {
+        directory: root.join("project-archives"),
+        created: Vec::new(),
+    };
     let transfer_lock = state.join("archive-download.lock");
     let mut transfer = None;
 
@@ -370,8 +396,8 @@ async fn stage_files(
     let (archive_guard, missing) = loop {
         let guard = await_preparation(stop, async { Ok(lock().lock().await) }).await?;
         clean_interrupted_downloads(&data).await?;
-        crate::skills::private_dir(&pins).await?;
-        let missing = pin_cached(&data, &pins, pending, stop).await?;
+        crate::skills::private_dir(&pins.directory).await?;
+        let missing = pin_cached(&data, &mut pins, pending, stop).await?;
         if missing.is_empty() || transfer.is_some() {
             break (guard, missing);
         }
@@ -463,7 +489,7 @@ async fn stage_files(
     };
 
     let Some(staging) = staging else {
-        return Ok(());
+        return Ok(pins);
     };
     let admission =
         crate::native::ingress::Admission::archive_staging(&data, &state, staging.path(), active)?;
@@ -546,7 +572,9 @@ async fn stage_files(
             // Never overwrite another publisher. The source stays in the
             // receipt until all pins and the cache barrier have settled.
             std::fs::hard_link(staging.join(&descriptor.hash), descriptor.path(&data))?;
-            pin_download(&data, &pins, &by_hash[&descriptor.hash])?;
+            for archive in &by_hash[&descriptor.hash] {
+                pins.link(&data, archive)?;
+            }
         }
         tokio::fs::File::open(data.join("project-archives"))
             .await?
@@ -571,10 +599,12 @@ async fn stage_files(
             )
             .await?;
             check_preparing(stop)?;
-            pin_download(&data, &pins, &by_hash[&descriptor.hash])?;
+            for archive in &by_hash[&descriptor.hash] {
+                pins.link(&data, archive)?;
+            }
         }
     }
-    Ok(())
+    Ok(pins)
 }
 
 pub(crate) async fn abandon_stage(root: &Path, pressure: bool, attempt: &str) -> Result<()> {

@@ -348,7 +348,11 @@ impl Admission {
     /// can still consume it before we retire the receipt.
     pub(crate) fn check_archive_commit(self, target: &Path, expansion: u64) -> Result<()> {
         let mut current = self.for_staging_commit(target)?;
-        current.admit_with_limit(0, current.limit.saturating_sub(expansion))
+        current.admit(0)?;
+        if expansion > disk::available(current.limit, current.observation.used) {
+            return Err(capacity_refusal());
+        }
+        Ok(())
     }
 
     fn for_staging_commit(self, target: &Path) -> Result<Self> {
