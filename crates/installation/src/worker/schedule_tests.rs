@@ -966,6 +966,187 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
 }
 
 #[tokio::test]
+async fn fresh_input_waits_for_reuse_after_interrupted_native_cleanup() {
+    for status in [
+        RunStatus::Failed,
+        RunStatus::Cancelled,
+        RunStatus::Interrupted,
+    ] {
+        check_interrupted_cleanup_retry(status, false).await;
+    }
+}
+
+#[tokio::test]
+async fn explicit_resume_waits_for_reuse_after_interrupted_native_cleanup() {
+    check_interrupted_cleanup_retry(RunStatus::Failed, true).await;
+}
+
+async fn check_interrupted_cleanup_retry(status: RunStatus, resume: bool) {
+    use axum::{Json, Router, routing::get};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let attempt = crate::config::id();
+    let reusable = Arc::new(AtomicBool::new(false));
+    let stops = Arc::new(AtomicUsize::new(0));
+    let receipt = json!({
+        "NativeCleanup": {
+            "attemptId": attempt,
+            "workloadFenced": true,
+            "message": "Native cleanup pending.",
+        },
+    });
+    let app = Router::new()
+        .route(
+            "/runs/{attempt}",
+            axum::routing::delete({
+                let stops = stops.clone();
+                move || async move {
+                    stops.fetch_add(1, Ordering::Relaxed);
+                    Json(receipt)
+                }
+            }),
+        )
+        .route(
+            "/runs/{attempt}/cleanup-status",
+            get({
+                let reusable = reusable.clone();
+                let attempt = attempt.clone();
+                move || async move {
+                    Json(json!({
+                        "attemptId": attempt,
+                        "flushed": false,
+                        "reusable": reusable.load(Ordering::Acquire),
+                    }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (_root, service, chat, run, workspace) =
+        fixture_with_runner(format!("http://{address}")).await;
+    tokio::fs::create_dir_all(&service.config.home)
+        .await
+        .unwrap();
+    service
+        .store
+        .transaction({
+            let id = run.clone();
+            let workspace = workspace.to_string_lossy().into_owned();
+            move |db| {
+                let agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
+                crate::run_fixture::change_run_fixture(
+                    db,
+                    &id,
+                    &json!({
+                        "status": status,
+                        "cancelRequestedAt": (status == RunStatus::Cancelled).then_some(41),
+                        "sessionId": "saved-session",
+                        "workspace": workspace,
+                        "resumeAvailable": true,
+                        "finishedAt": 42,
+                        "snapshot": { "agent": agent },
+                        "chatExecution": { "messageId": "interrupted-message" },
+                    }),
+                )?;
+                RunCheckpoint::from_value(json!({
+                    "runnerId": attempt,
+                    "launched": true,
+                    "launchedTurn": "interrupted-message",
+                    "prepared": { "backend": "native", "isolated": true },
+                    "finalizationFailureAttempt": attempt,
+                    "terminalCode": crate::runner::CONTROLLER_FAILED,
+                    "lastError": "Native cleanup: Native cleanup pending.",
+                }))?
+                .store_in(db, &id)
+            }
+        })
+        .await
+        .unwrap();
+    if resume {
+        service.worker.resume(&service, &run).await.unwrap();
+        let queued = service.store.run(&run).await.unwrap();
+        assert_eq!(RunStatus::of(&queued), Some(RunStatus::Queued));
+        assert!(!recover(&service, &queued).await.unwrap());
+    } else {
+        for text in ["Withdraw", "Next turn"] {
+            service
+                .chat_send(&chat, json!({ "id": crate::config::id(), "text": text }))
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            service.chat_tick(&HashSet::new()).await.unwrap();
+        }
+    }
+
+    let waiting = service.store.run(&run).await.unwrap();
+    let saved = RunCheckpoint::load(&service.store, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        saved
+            .pending_native_cleanup()
+            .unwrap()
+            .awaiting_retirement()
+    );
+    crate::recovery::observe_pending_native_cleanup(&service, &run, saved.clone())
+        .await
+        .unwrap();
+    if resume {
+        assert_eq!(RunStatus::of(&waiting), Some(RunStatus::Queued));
+        assert_eq!(waiting["recoveryPending"], true);
+        assert!(recover(&service, &waiting).await.is_err());
+    } else {
+        assert_eq!(RunStatus::of(&waiting), Some(status));
+        let messages = service
+            .store
+            .read({
+                let chat = chat.clone();
+                move |db| db.messages(&chat)
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages[0]["status"], "queued");
+        assert_eq!(messages[1]["status"], "queued");
+        service
+            .chat_edit(&chat, text(&messages[0], "id"), None)
+            .await
+            .unwrap();
+        service
+            .chat_edit(
+                &chat,
+                text(&messages[1], "id"),
+                Some(json!({ "text": "Updated" })),
+            )
+            .await
+            .unwrap();
+    }
+
+    reusable.store(true, Ordering::Release);
+    crate::recovery::observe_pending_native_cleanup(&service, &run, saved)
+        .await
+        .unwrap();
+    if !resume {
+        service.chat_tick(&HashSet::new()).await.unwrap();
+    }
+    let queued = service.store.run(&run).await.unwrap();
+    assert_eq!(RunStatus::of(&queued), Some(RunStatus::Queued));
+    if !resume {
+        assert_eq!(queued["chatExecution"]["text"], "Updated");
+    }
+    assert!(recover(&service, &queued).await.unwrap());
+    let ready = service.store.run(&run).await.unwrap();
+    assert_eq!(ready["recoveryPending"], false);
+    assert_eq!(ready["sessionId"], "saved-session");
+    assert_eq!(ready["workspace"], workspace.to_string_lossy().as_ref());
+    assert_eq!(stops.load(Ordering::Relaxed), usize::from(resume));
+    server.abort();
+}
+
+#[tokio::test]
 async fn the_next_chat_turn_waits_for_old_native_cleanup_after_the_deadline() {
     use axum::{Json, Router, routing::get};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
