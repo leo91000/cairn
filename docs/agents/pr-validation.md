@@ -106,12 +106,15 @@ The growth scenario crosses 32 GiB with a 33 GiB image reservation. The retentio
 memory and ordinary CPU/RAM exclusivity scenarios use 1 GiB images. The nested
 Android exclusivity victim retains its 32 GiB image. Writable direct images reserve their
 full capacity against node/free-space admission. Missing physical capacity is a
-qualification failure, not a reason to skip the case. Before smoke tests, this
-opt-in requires 48 GiB free on the VM fixture filesystem. If needed, it prunes
-only the builder created by this disposable job and verifies that the loaded
-candidate image ID is unchanged. It refuses local/self-hosted/publishing paths
-and fails if reclaimed capacity is still insufficient; it removes no workspaces,
-credentials or running images.
+qualification failure. After fixture setup and before smoke tests, the opt-in
+requires 48 GiB free on the VM fixture filesystem. A version tag requires
+52 GiB to cover the 33 GiB image, the 8 GiB guest and 11 GiB of headroom for
+the fixture reserve and other VM files. This check uses the exact digest pulled from the
+registry for the tag. When necessary, either path prunes only the builder
+created by that disposable job and verifies that the loaded candidate image
+ID is unchanged. The check refuses local and self-hosted runs and fails if
+capacity is still insufficient. It leaves registry caches, workspaces,
+credentials and running images intact.
 
 Full qualifications run the resolved OpenCode, Claude Code and Antigravity native
 adapters (Antigravity's release is downloaded from Google's manifest and checked
