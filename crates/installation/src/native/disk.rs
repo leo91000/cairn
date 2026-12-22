@@ -744,10 +744,13 @@ impl PreparationProgress {
             return Ok(());
         }
         claim.remaining = remaining;
-        // Progress is only needed by concurrent writers. A crash reaps the
-        // owner's reservation, so an atomic replacement needs no flush here.
         let mut file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
         file.write_all(&serde_json::to_vec(&record)?)?;
+        // Recovery can use either progress value, but both versions must
+        // contain a readable staging identity before the rename can persist.
+        if record.staging.is_some() {
+            file.as_file().sync_all()?;
+        }
         file.persist(&self.path).map_err(|error| error.error)?;
         Ok(())
     }
@@ -806,6 +809,22 @@ impl Preparation {
         staging: &Path,
         workload_attempt: Option<&str>,
     ) -> Result<Self> {
+        Self::reserve_staging_with_credit(state, attempt, bytes, data, staging, workload_attempt, 0)
+            .await
+    }
+
+    /// The caller has already measured this private directory's allocated
+    /// blocks. Keep the logical commitment intact while charging only the
+    /// unwritten portion physically from the very first durable receipt.
+    pub(crate) async fn reserve_staging_with_credit(
+        state: &Path,
+        attempt: &str,
+        bytes: u64,
+        data: &Path,
+        staging: &Path,
+        workload_attempt: Option<&str>,
+        directory_credit: u64,
+    ) -> Result<Self> {
         if let Some(attempt) = workload_attempt {
             crate::validation::uuid(attempt)?;
         }
@@ -824,7 +843,7 @@ impl Preparation {
             attempt,
             bytes,
             data,
-            Some(receipt),
+            Some((receipt, directory_credit)),
             workload_attempt.map(str::to_owned),
         )
         .await
@@ -835,19 +854,25 @@ impl Preparation {
         attempt: &str,
         bytes: u64,
         filesystem: &Path,
-        staging: Option<StagingReceipt>,
+        staging: Option<(StagingReceipt, u64)>,
         workload_attempt: Option<String>,
     ) -> Result<Self> {
         let device = std::fs::metadata(filesystem)?.dev();
+        let (staging, remaining) = match staging {
+            Some((receipt, credit)) => (
+                Some(receipt),
+                bytes
+                    .checked_sub(credit)
+                    .ok_or_else(|| Error::bad("Invalid native staging credit."))?,
+            ),
+            None => (None, bytes),
+        };
         Self::publish(
             state,
             attempt,
             PreparationRecord {
                 bytes,
-                physical: Some(PhysicalClaim {
-                    device,
-                    remaining: bytes,
-                }),
+                physical: Some(PhysicalClaim { device, remaining }),
                 staging,
                 workload_attempt,
             },
@@ -1537,6 +1562,34 @@ mod tests {
         assert_eq!(usage_except(&data, &state, &peer.path)?, MIB + 4);
         std::fs::File::create(published.join("larger"))?.set_len(2 * MIB)?;
         assert!(usage_except(&data, &state, &peer.path)? > 2 * MIB);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_progress_replacements_retain_the_recovery_identity() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        let state = root.path().join("state");
+        let stage = data.join("runs/.cairn-seed-private");
+        std::fs::create_dir_all(&stage)?;
+        std::fs::create_dir(&state)?;
+        let claim = Preparation::reserve_staging_with_credit(
+            &state,
+            &crate::config::id(),
+            12288,
+            &data,
+            &stage,
+            None,
+            4096,
+        )
+        .await?;
+        assert_eq!(physical_preparations(&state, &data, None)?, 8192);
+        std::fs::write(stage.join("object"), [1; 2048])?;
+        claim.credit_completed(4096 + 2048)?;
+        let updated = read_preparation(&std::fs::read_to_string(&claim.path)?)?;
+        assert_eq!(updated.bytes, 12288);
+        assert_eq!(updated.physical.unwrap().remaining, 6144);
+        assert!(updated.staging.unwrap().owns_path()?);
         Ok(())
     }
 

@@ -441,18 +441,16 @@ async fn stage_files(
         // Only ordinary placements have an existing manager-side promise
         // for encoded objects. A private tree keeps partials out of cache
         // cleanup and binds crash recovery to this receipt's inode.
-        let mut reservation = Preparation::reserve_staging(
+        let mut reservation = Preparation::reserve_staging_with_credit(
             &state,
             &crate::config::id(),
             peak,
             &data,
             staging.path(),
             (!archive_only && active).then_some(session.attempt.as_str()),
+            directory_credit,
         )
         .await?;
-        if directory_credit > 0 {
-            reservation.credit_completed(directory_credit)?;
-        }
         let mut admission = admission.with_new_reservation(&reservation)?;
         let staging = staging.keep();
 
