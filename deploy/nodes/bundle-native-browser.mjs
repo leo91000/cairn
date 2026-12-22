@@ -144,14 +144,33 @@ export async function createNativeBrowserArchive(sourceDir, outputPrefix, patchr
 
   await writeFile(path.join(stage, 'manifest.json'), manifest)
 
-  execFileSync('/usr/bin/zip', ['-q', '-r', archive, '.'], { cwd: stage })
+  // Create a deterministic ZIP archive (sorted paths, fixed DOS timestamp, normalized modes)
+  // so identical browser contents produce an identical SHA-256 across rebuilds and preserve
+  // native-node cache reuse.
   const metadata = JSON.parse(execFileSync('/usr/bin/python3', ['-c', `
-import json,pathlib,sys,zipfile
-p=pathlib.Path(sys.argv[1])
-with zipfile.ZipFile(p) as z:
- files=[x for x in z.infolist() if not x.is_dir()]
- print(json.dumps(dict(extractedBytes=sum(x.file_size for x in files),manifestBytes=z.getinfo('manifest.json').file_size,compressedBytes=p.stat().st_size,fileCount=len(files))))
-`, archive], { encoding: 'utf8' }))
+import json, pathlib, stat, sys, zipfile
+stage = pathlib.Path(sys.argv[1])
+archive_path = pathlib.Path(sys.argv[2])
+entries = sorted(p for p in stage.rglob('*') if p.is_file())
+extracted = 0
+with zipfile.ZipFile(archive_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+  for item in entries:
+    rel = item.relative_to(stage).as_posix()
+    data = item.read_bytes()
+    extracted += len(data)
+    mode = 0o555 if (item.stat().st_mode & 0o111) else 0o444
+    info = zipfile.ZipInfo(filename=rel, date_time=(2025, 1, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system = 3
+    info.external_attr = (stat.S_IFREG | mode) << 16
+    zf.writestr(info, data)
+print(json.dumps(dict(
+  extractedBytes=extracted,
+  manifestBytes=(stage / 'manifest.json').stat().st_size,
+  compressedBytes=archive_path.stat().st_size,
+  fileCount=len(entries),
+)))
+`, stage, archive], { encoding: 'utf8' }))
   validateNativeBrowserBundleBudget(metadata)
   if (metadata.extractedBytes !== extractedBytes || metadata.manifestBytes !== manifestBytes
     || metadata.fileCount !== manifestFiles.length + 1) {

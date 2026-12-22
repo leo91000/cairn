@@ -5,12 +5,19 @@
 // - Direct Cairn secret reference injection without exposing plaintext to the model.
 
 import { randomUUID } from 'node:crypto'
-import { chmod, mkdir, mkdtemp } from 'node:fs/promises'
+import {
+  access,
+  chmod,
+  constants as fsConstants,
+  mkdir,
+  mkdtemp,
+} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { inspectPageCaptcha, isCaptchaSelector } from './captcha.mjs'
 import {
+  heartbeatProfileLease,
   packProfileDirectory,
   pullProfile,
   pushProfile,
@@ -87,17 +94,39 @@ async function launchPersistentContextWithFallback(chromium, userDataDir) {
   }
 }
 
+async function resolveVolatileProfileRoot() {
+  // Prefer RAM-backed /dev/shm on Linux so decrypted browser session files never touch
+  // persistent disk or /tmp (Cairn's artifact exporter also blocks cairn-browser-* paths).
+  if (process.platform === 'linux') {
+    try {
+      await access('/dev/shm', fsConstants.W_OK | fsConstants.X_OK)
+      return '/dev/shm'
+    }
+    catch {
+      // Fall back to os.tmpdir() when /dev/shm is unavailable.
+    }
+  }
+
+  return os.tmpdir()
+}
+
 export class BrowserSession {
   constructor(options = {}) {
     this.loadChromium = options.loadChromium || loadPatchright
-    this.syncEnabled = options.syncEnabled ?? Boolean(process.env.CAIRN_MCP_RUN_TOKEN)
-    this.profileOps = options.profileOps || { pullProfile, pushProfile, releaseProfileLease }
+    this.syncEnabled = options.syncEnabled ?? true
+    this.profileOps = options.profileOps || {
+      pullProfile,
+      pushProfile,
+      heartbeatProfileLease,
+      releaseProfileLease,
+    }
     this.readSecret = options.readSecret || readSecretReference
     this.redactor = new SecretRedactor()
 
     this.context = null
     this.activePage = null
     this.userDataDir = null
+    this.tempBase = null
     this.leaseId = null
     this.profileRevision = null
     this.dirty = false
@@ -108,8 +137,45 @@ export class BrowserSession {
     this.closing = null
   }
 
+  async terminateRevokedSession() {
+    const context = this.context
+    const tempBase = this.tempBase
+    this.context = null
+    this.activePage = null
+    this.userDataDir = null
+    this.tempBase = null
+    this.leaseId = null
+    this.dirty = false
+    this.snapshotRefs.clear()
+    if (context)
+      await context.close().catch(() => {})
+    await wipeProfileDirectory(tempBase)
+  }
+
+  async checkAuthority() {
+    if (!this.syncEnabled || !this.leaseId)
+      return
+    const heartbeat = this.profileOps.heartbeatProfileLease
+    if (typeof heartbeat !== 'function')
+      return
+    try {
+      await heartbeat({ leaseId: this.leaseId })
+    }
+    catch (error) {
+      await this.terminateRevokedSession()
+      throw error
+    }
+  }
+
+  async requireNoCaptchaGate(page) {
+    const captcha = await inspectPageCaptcha(page)
+    if (captcha)
+      throw new Error(`${captcha.reason} ${captcha.directive}`)
+  }
+
   async ensureOpen() {
     if (this.context) {
+      await this.checkAuthority()
       const remaining = this.context.pages().filter(candidate => !candidate.isClosed())
       if (remaining.length > 0) {
         if (!this.activePage || this.activePage.isClosed())
@@ -132,6 +198,7 @@ export class BrowserSession {
 
     // Reopen existing local profile dir if a previous context closed without releasing the lease.
     if (this.userDataDir && this.tempBase) {
+      await this.checkAuthority()
       try {
         const chromium = await this.loadChromium()
         const context = await launchPersistentContextWithFallback(chromium, this.userDataDir)
@@ -147,7 +214,7 @@ export class BrowserSession {
       }
       catch (error) {
         if (this.leaseId && this.syncEnabled)
-          await this.profileOps.releaseProfileLease({ leaseId: this.leaseId })
+          await this.profileOps.releaseProfileLease({ leaseId: this.leaseId }).catch(() => {})
         await wipeProfileDirectory(this.tempBase)
         this.tempBase = null
         this.userDataDir = null
@@ -156,7 +223,8 @@ export class BrowserSession {
       }
     }
 
-    const tempBase = await mkdtemp(path.join(os.tmpdir(), 'cairn-browser-'))
+    const tempRoot = await resolveVolatileProfileRoot()
+    const tempBase = await mkdtemp(path.join(tempRoot, 'cairn-browser-profile-'))
     await chmod(tempBase, 0o700)
     const userDataDir = path.join(tempBase, 'profile')
     await mkdir(userDataDir, { recursive: true, mode: 0o700 })
@@ -443,6 +511,7 @@ export class BrowserSession {
 
   async click({ ref, selector, timeoutMs = DEFAULT_TIMEOUT_MS }) {
     const page = await this.ensureOpen()
+    await this.requireNoCaptchaGate(page)
     const locator = this.resolveLocator(page, { ref, selector })
     const targetInfo = await this.inspectTarget(locator, timeoutMs)
     if (targetInfo.isCaptcha)
@@ -468,6 +537,7 @@ export class BrowserSession {
     timeoutMs = DEFAULT_TIMEOUT_MS,
   }) {
     const page = await this.ensureOpen()
+    await this.requireNoCaptchaGate(page)
     const locator = this.resolveLocator(page, { ref, selector })
     const targetInfo = await this.inspectTarget(locator, timeoutMs)
     if (targetInfo.isCaptcha)
@@ -497,6 +567,7 @@ export class BrowserSession {
     timeoutMs = DEFAULT_TIMEOUT_MS,
   }) {
     const page = await this.ensureOpen()
+    await this.requireNoCaptchaGate(page)
     const locator = this.resolveLocator(page, { ref, selector })
     // Verify target existence and reject CAPTCHA elements BEFORE consuming secret quota.
     const targetInfo = await this.inspectTarget(locator, timeoutMs)
@@ -535,6 +606,7 @@ export class BrowserSession {
     timeoutMs = DEFAULT_TIMEOUT_MS,
   }) {
     const page = await this.ensureOpen()
+    await this.requireNoCaptchaGate(page)
     const locator = this.resolveLocator(page, { ref, selector })
     const targetInfo = await this.inspectTarget(locator, timeoutMs)
     if (targetInfo.isCaptcha)
@@ -546,6 +618,7 @@ export class BrowserSession {
 
   async press({ key }) {
     const page = await this.ensureOpen()
+    await this.requireNoCaptchaGate(page)
     this.dirty = true
     await page.keyboard.press(key)
     const captcha = await inspectPageCaptcha(page)
@@ -700,19 +773,63 @@ export class BrowserSession {
     const entries = this.pageErrors.slice(-Math.min(limit, MAX_PAGE_ERRORS))
     if (clear)
       this.pageErrors = []
-    return {
+    return this.redactor.redactValue({
       errors: entries,
       note: 'Patchright disables console capture; only uncaught page errors are collected.',
-    }
+    })
   }
 
   async screenshot({ path: targetPath, fullPage = false } = {}) {
     const page = await this.ensureOpen()
     const destination = targetPath
       ? path.resolve(targetPath)
-      : path.join(os.tmpdir(), `cairn-browser-screenshot-${Date.now()}-${randomUUID().slice(0, 8)}.png`)
+      : path.join(os.tmpdir(), `cairn-screenshot-${Date.now()}-${randomUUID().slice(0, 8)}.png`)
     await mkdir(path.dirname(destination), { recursive: true })
-    await page.screenshot({ path: destination, fullPage, type: 'png' })
+    // Temporarily mask password, OTP, PIN, and remembered-secret inputs while capturing PNGs.
+    const secrets = [...this.redactor.secrets]
+    const masked = typeof page.evaluate === 'function'
+      ? await page.evaluate((knownSecrets) => {
+          const restored = []
+          const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b/i
+          for (const el of document.querySelectorAll('input, textarea')) {
+            const type = String(el.type || el.getAttribute('type') || '').toLowerCase()
+            const ac = String(el.getAttribute('autocomplete') || '').toLowerCase()
+            const meta = `${el.name || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''}`
+            const val = typeof el.value === 'string' ? el.value : ''
+            const hasSecret = val.length > 0 && knownSecrets.some(s => val.includes(s))
+            if (type === 'password' || ac === 'one-time-code' || ac.includes('password') || sensitiveRe.test(meta) || hasSecret) {
+              const prevColor = el.style.color
+              const prevBg = el.style.backgroundColor
+              el.style.color = 'transparent'
+              el.style.backgroundColor = '#111111'
+              restored.push([el, prevColor, prevBg])
+            }
+          }
+
+          window.__cairnScreenshotRestore = () => {
+            for (const [el, prevColor, prevBg] of restored) {
+              el.style.color = prevColor
+              el.style.backgroundColor = prevBg
+            }
+          }
+
+          return restored.length
+        }, secrets).catch(() => 0)
+      : 0
+    try {
+      await page.screenshot({ path: destination, fullPage, type: 'png' })
+    }
+    finally {
+      if (masked > 0 && typeof page.evaluate === 'function') {
+        await page.evaluate(() => {
+          if (typeof window.__cairnScreenshotRestore === 'function') {
+            window.__cairnScreenshotRestore()
+            delete window.__cairnScreenshotRestore
+          }
+        }).catch(() => {})
+      }
+    }
+
     await chmod(destination, 0o600).catch(() => {})
     return this.redactor.redactValue({
       ok: true,
@@ -864,8 +981,11 @@ export class BrowserSession {
         this.attachPage(page)
       this.activePage = this.context.pages()[0] || await this.context.newPage()
       this.attachPage(this.activePage)
-      if (currentUrl && (currentUrl.startsWith('http://') || currentUrl.startsWith('https://')))
+      if (currentUrl && (currentUrl.startsWith('http://') || currentUrl.startsWith('https://'))) {
         await this.activePage.goto(currentUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
+        // Re-navigating after reopening can rotate session cookies; ensure close() persists them.
+        this.dirty = true
+      }
     }
     catch (relaunchError) {
       // Never orphan plaintext profile files on disk if reopening fails.

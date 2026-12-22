@@ -222,9 +222,13 @@ export async function pullProfile({
     token,
     fetchImpl,
   })
-  const leaseId = start?.leaseId || null
+  const leaseId = typeof start?.leaseId === 'string' && start.leaseId.trim() ? start.leaseId : null
+  if (!leaseId)
+    throw new Error('Malformed browser profile response: missing leaseId.')
   const revision = start?.revision || null
   const totalBytes = Number(start?.totalBytes || 0)
+  if (!Number.isFinite(totalBytes) || totalBytes < 0)
+    throw new Error('Malformed browser profile response: invalid totalBytes.')
   if (totalBytes === 0) {
     return { leaseId, revision, archive: null }
   }
@@ -345,6 +349,22 @@ export async function pushProfile({
       uploadId,
       release,
     },
+    origin,
+    token,
+    fetchImpl,
+  })
+}
+
+export async function heartbeatProfileLease({
+  leaseId,
+  origin = resolveChannelOrigin(),
+  token = resolveChannelToken(),
+  fetchImpl = globalThis.fetch,
+}) {
+  if (!leaseId)
+    throw new Error('Missing browser profile lease handle.')
+  return channelRequest({
+    body: { action: 'heartbeat', leaseId },
     origin,
     token,
     fetchImpl,

@@ -183,6 +183,37 @@ fn profile_path(data_dir: &Path, agent_id: &str) -> Result<PathBuf> {
     Ok(profile_directory(data_dir).join(format!("{agent_id}.enc")))
 }
 
+fn revision_profile_path(data_dir: &Path, agent_id: &str, revision: &str) -> Result<PathBuf> {
+    uuid(agent_id)?;
+    uuid(revision)?;
+    Ok(profile_directory(data_dir).join(format!("{agent_id}.{revision}.enc")))
+}
+
+fn remove_agent_profile_files_sync(data_dir: &Path, agent_id: &str, keep_revision: Option<&str>) {
+    if uuid(agent_id).is_err() {
+        return;
+    }
+    let dir = profile_directory(data_dir);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let legacy = format!("{agent_id}.enc");
+    let prefix = format!("{agent_id}.");
+    let keep = keep_revision.map(|rev| format!("{agent_id}.{rev}.enc"));
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if keep.as_deref() == Some(name_str) {
+            continue;
+        }
+        if name_str == legacy || (name_str.starts_with(&prefix) && name_str.ends_with(".enc")) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn prune_expired(leases: &mut HashMap<String, ProfileLease>, timestamp: i64) {
     leases.retain(|_, lease| lease.expires_at > timestamp);
 }
@@ -287,7 +318,6 @@ impl BrowserProfiles {
     ) -> Result<DeleteAgentBrowserProfileOutput> {
         authorize.recheck().await?;
         let id_str = agent_id.to_string();
-        let path = profile_path(&s.config.data_dir, &id_str)?;
 
         // Authorize the caller and confirm agent existence before checking active lease state,
         // so unauthorized requests never observe 409 conflict telemetry.
@@ -321,24 +351,11 @@ impl BrowserProfiles {
             }
         };
 
-        // Stage-rename the ciphertext file under DeleteGuard before the write transaction
-        // so an authorization or database failure restores the live file untouched, while
-        // filesystem writability is still verified before dropping metadata.
-        let staged_path =
-            profile_directory(&s.config.data_dir).join(format!(".{id_str}.{}.deleting", id()));
-        let staged = match tokio::fs::rename(&path, &staged_path).await {
-            Ok(()) => Some(staged_path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(Error::io_at(
-                    "stage encrypted browser profile for deletion",
-                    &path,
-                )(error));
-            }
-        };
-
+        // Commit authorization, row deletion, and audit entry in SQLite first under DeleteGuard.
+        // Revision-keyed ciphertext files are unlinked only after the transaction succeeds, so an
+        // auth/DB failure never destroys the encrypted profile.
         let id_for_tx = id_str.clone();
-        let tx_result = s
+        let deleted = s
             .store
             .transaction(move |db| {
                 authorize.authorize(db)?;
@@ -350,29 +367,19 @@ impl BrowserProfiles {
                 )?;
                 Ok(removed)
             })
-            .await;
+            .await?;
 
-        let deleted = match tx_result {
-            Ok(removed) => {
-                if let Some(staged) = staged {
-                    let _ = tokio::fs::remove_file(&staged).await;
-                }
-                removed
-            }
-            Err(error) => {
-                if let Some(staged) = staged {
-                    let _ = tokio::fs::rename(&staged, &path).await;
-                }
-                return Err(error);
-            }
-        };
+        let data_dir = s.config.data_dir.clone();
+        let id_for_cleanup = id_str.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            remove_agent_profile_files_sync(&data_dir, &id_for_cleanup, None);
+        })
+        .await;
         Ok(DeleteAgentBrowserProfileOutput { agent_id, deleted })
     }
 
     pub fn remove_file_sync(data_dir: &Path, agent_id: &str) {
-        if let Ok(path) = profile_path(data_dir, agent_id) {
-            let _ = std::fs::remove_file(path);
-        }
+        remove_agent_profile_files_sync(data_dir, agent_id, None);
     }
 
     async fn authorize_run(&self, s: &Service, bearer: &str) -> Result<(Value, String)> {
@@ -394,6 +401,7 @@ impl BrowserProfiles {
             "push_start" => self.push_start(&agent_id, &chat_id, body),
             "push_chunk" => self.push_chunk(&agent_id, &chat_id, body),
             "push_commit" => self.push_commit(s, bearer, &agent_id, &chat_id, body).await,
+            "heartbeat" => self.heartbeat(&agent_id, &chat_id, body),
             "release" => self.release(&agent_id, &chat_id, body),
             _ => Err(Error::bad("Unknown browser profile action.")),
         }
@@ -440,10 +448,20 @@ impl BrowserProfiles {
                 .store
                 .read(move |db| db.browser_profile_row(&agent_for_db))
                 .await?;
-            let plain = if row.is_some() && tokio::fs::try_exists(&path).await? {
-                let ciphertext = tokio::fs::read(&path)
+            let plain = if let Some(ref existing) = row {
+                let rev_path = revision_profile_path(&s.config.data_dir, agent_id, &existing.revision)?;
+                let chosen = if tokio::fs::try_exists(&rev_path).await? {
+                    rev_path
+                } else if tokio::fs::try_exists(&path).await? {
+                    path.clone()
+                } else {
+                    return Err(Error::internal(
+                        "Encrypted browser profile ciphertext is missing for the recorded revision.",
+                    ));
+                };
+                let ciphertext = tokio::fs::read(&chosen)
                     .await
-                    .map_err(Error::io_at("read encrypted browser profile", &path))?;
+                    .map_err(Error::io_at("read encrypted browser profile", &chosen))?;
                 Some(s.vault.decrypt_bytes(&aad(agent_id), &ciphertext)?)
             } else {
                 None
@@ -714,28 +732,49 @@ impl BrowserProfiles {
             )
         };
 
-        // Recheck live run authority before encrypting and staging to a private temp file.
+        // Recheck live run authority before encrypting and writing an immutable revision-keyed
+        // ciphertext file. SQLite is updated only after the flushed file is in place, so an
+        // interrupted save or failed transaction can never corrupt or diverge from live metadata.
         self.authorize_run(s, bearer).await?;
+        let revision = id();
         let encrypted = s.vault.encrypt_bytes(&aad(agent_id), &payload)?;
         let dir = profile_directory(&s.config.data_dir);
         private_dir(&dir).await?;
-        let target = profile_path(&s.config.data_dir, agent_id)?;
-        let temp = dir.join(format!(".{agent_id}.{}.tmp", id()));
+        let target = revision_profile_path(&s.config.data_dir, agent_id, &revision)?;
+        let temp = dir.join(format!(".{agent_id}.{revision}.tmp"));
         let mut temp_guard = TempFileGuard::new(temp.clone());
-        tokio::fs::write(&temp, &encrypted)
-            .await
-            .map_err(Error::io_at(
+        {
+            use tokio::io::AsyncWriteExt;
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)
+                .await
+                .map_err(Error::io_at(
+                    "create temporary encrypted browser profile",
+                    &temp,
+                ))?;
+            file.write_all(&encrypted).await.map_err(Error::io_at(
                 "write temporary encrypted browser profile",
                 &temp,
             ))?;
+            file.sync_all()
+                .await
+                .map_err(Error::io_at("fsync encrypted browser profile", &temp))?;
+        }
         tokio::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
             .await
             .map_err(Error::io_at("chmod encrypted browser profile", &temp))?;
+        tokio::fs::rename(&temp, &target)
+            .await
+            .map_err(Error::io_at(
+                "stage encrypted browser profile revision",
+                &target,
+            ))?;
+        temp_guard.disarm();
+        let mut published_guard = TempFileGuard::new(target.clone());
 
-        // Commit metadata and recheck live run authorization in SQLite before swapping
-        // the live ciphertext file, while holding the exclusive lease so no concurrent
-        // pull or delete can observe an intermediate state.
-        let revision = id();
         let timestamp = now();
         let size_bytes = encrypted.len() as i64;
         let agent_for_tx = agent_id.to_owned();
@@ -747,11 +786,16 @@ impl BrowserProfiles {
                 db.save_browser_profile_row(&agent_for_tx, &rev_for_tx, size_bytes, timestamp)
             })
             .await?;
+        published_guard.disarm();
 
-        tokio::fs::rename(&temp, &target)
-            .await
-            .map_err(Error::io_at("commit encrypted browser profile", &target))?;
-        temp_guard.disarm();
+        // Best-effort cleanup of superseded ciphertext revisions now that SQLite points to `revision`.
+        let data_dir = s.config.data_dir.clone();
+        let agent_for_gc = agent_id.to_owned();
+        let keep_rev = revision.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            remove_agent_profile_files_sync(&data_dir, &agent_for_gc, Some(&keep_rev));
+        })
+        .await;
 
         if release {
             let mut state = self.state.lock().unwrap();
@@ -766,6 +810,23 @@ impl BrowserProfiles {
             "revision": revision,
             "sizeBytes": size_bytes,
             "updatedAt": timestamp,
+        }))
+    }
+
+    fn heartbeat(&self, agent_id: &str, chat_id: &str, body: &Value) -> Result<Value> {
+        let lease_id = text(body, "leaseId");
+        let mut state = self.state.lock().unwrap();
+        let timestamp = now();
+        prune_expired(&mut state.leases, timestamp);
+        let lease = state
+            .leases
+            .get_mut(agent_id)
+            .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
+            .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
+        lease.expires_at = timestamp + LEASE_TTL_MS;
+        Ok(json!({
+            "ok": true,
+            "expiresAt": lease.expires_at,
         }))
     }
 

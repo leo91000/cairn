@@ -740,4 +740,135 @@ describe('patchright browser MCP helpers', () => {
     expect(page.clickedSelectors).toEqual([])
     await session.close()
   })
+
+  it('redacts 3-char PINs and page-error URLs, enforces mid-session revocation and CAPTCHA press stop, and produces deterministic native archives', async () => {
+    // 1. SecretRedactor redacts 3-character PINs/CVVs as well as longer secrets.
+    const redactor = new SecretRedactor()
+    redactor.remember('739')
+    expect(redactor.redactString('PIN=739 confirmed')).toBe('PIN=[REDACTED] confirmed')
+
+    // 2. Malformed pullProfile response missing leaseId is rejected explicitly.
+    await expect(pullProfile({
+      origin: 'http://127.0.0.1:5202',
+      token: 'run-tok',
+      fetchImpl: async () => ({
+        ok: true,
+        async json() {
+          return { totalBytes: 0 }
+        },
+      }),
+    })).rejects.toThrow(/missing leaseId/)
+
+    // 3. Mid-session heartbeat revocation closes Chromium immediately, wipes tempBase, and blocks further ops;
+    //    CAPTCHA page blocks browser_press BEFORE keyboard input; page-error URLs are redacted.
+    const page = new FakePage()
+    const keysPressed = []
+    page.keyboard = {
+      async press(key) {
+        keysPressed.push(key)
+      },
+    }
+    const context = new FakeContext(page)
+    let revoked = false
+    let launchedDir = null
+
+    const session = new BrowserSession({
+      syncEnabled: true,
+      loadChromium: async () => ({
+        async launchPersistentContext(userDataDir) {
+          launchedDir = userDataDir
+          return context
+        },
+      }),
+      profileOps: {
+        async pullProfile() {
+          return { leaseId: 'lease-hb', revision: null, archive: null }
+        },
+        async heartbeatProfileLease() {
+          if (revoked)
+            throw new Error('Browser access revoked')
+          return { ok: true }
+        },
+        async pushProfile() {
+          return { revision: 'rev-1' }
+        },
+        async releaseProfileLease() {},
+      },
+      readSecret: async () => '739',
+    })
+    const handler = createHandler(session)
+
+    await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/pin?k=739' } },
+    })
+    await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'browser_fill_secret', arguments: { selector: 'input[type="password"]', accountId: 'acc', reference: 'op://v/i/pin' } },
+    })
+    page.emit('pageerror', new Error('boom'))
+    const errs = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'browser_page_errors', arguments: {} },
+    })
+    expect(errs.result.structuredContent.errors[0].url).not.toContain('739')
+    expect(errs.result.structuredContent.errors[0].url).toContain('[REDACTED]')
+
+    // On a CAPTCHA page, browser_press must stop BEFORE pressing any key.
+    await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/captcha' } },
+    })
+    const blockedPress = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'browser_press', arguments: { key: 'Enter' } },
+    })
+    expect(blockedPress.result.isError).toBe(true)
+    expect(keysPressed).toEqual([])
+
+    // Revoking mid-session must fail the next call, close context, and wipe temp dir immediately.
+    revoked = true
+    const afterRevoke = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/next' } },
+    })
+    expect(afterRevoke.result.isError).toBe(true)
+    expect(context.closed).toBe(true)
+    await expect(stat(launchedDir)).rejects.toThrow()
+
+    // 4. Deterministic native browser ZIP: two builds from identical inputs produce the exact same SHA-256.
+    const { createNativeBrowserArchive } = await import('../../deploy/nodes/bundle-native-browser.mjs')
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'cairn-det-zip-'))
+    try {
+      const src = path.join(tmp, 'src')
+      await mkdir(path.join(src, 'lib'), { recursive: true })
+      await mkdir(path.join(src, 'browsers', 'chromium-1200'), { recursive: true })
+      await writeFile(path.join(src, 'mcp-server.mjs'), 'console.log("ok")\n')
+      await writeFile(path.join(src, 'lib', 'a.mjs'), 'export const a = 1\n')
+      await writeFile(path.join(src, 'browsers', 'chromium-1200', 'chrome'), 'bin\n')
+      const out1 = path.join(tmp, 'b1')
+      const out2 = path.join(tmp, 'b2')
+      await createNativeBrowserArchive(src, out1, '1.66.1')
+      await new Promise(resolve => setTimeout(resolve, 1100))
+      await createNativeBrowserArchive(src, out2, '1.66.1')
+      const b1 = await readFile(`${out1}.zip`)
+      const b2 = await readFile(`${out2}.zip`)
+      expect(b1.equals(b2)).toBe(true)
+    }
+    finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
 })

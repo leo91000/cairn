@@ -1,20 +1,110 @@
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import process from 'node:process'
 import { createInterface } from 'node:readline'
 
 // Offline end-to-end Patchright MCP smoke executed inside the built container image.
-// Verifies preinstalled Patchright + Chromium launch without network access, strict-CSP
-// structured DOM queries (browser_query), CAPTCHA detection, and clean shutdown.
+// Verifies:
+// 1. Missing run token refuses to start Chromium (managed capability enforcement).
+// 2. Preinstalled Patchright + Chromium launches offline overriding external PLAYWRIGHT_BROWSERS_PATH.
+// 3. Strict-CSP structured DOM queries (browser_query) with password redaction.
+// 4. CAPTCHA gate detection blocks mutations (including browser_press) before interacting.
+// 5. SIGTERM persists cookies + localStorage via /browser-profile, and a second fresh
+//    process restores the persisted session cleanly.
 async function main() {
-  const server = createServer((req, res) => {
+  const runToken = `smoke-token-${randomUUID()}`
+  let storedArchive = null
+  let storedRevision = null
+  let activeLease = null
+  let heartbeats = 0
+
+  const server = createServer(async (req, res) => {
+    if (req.url === '/browser-profile' && req.method === 'POST') {
+      if (req.headers.authorization !== `Bearer ${runToken}`) {
+        res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Unauthorized' }))
+        return
+      }
+
+      const chunks = []
+      for await (const chunk of req)
+        chunks.push(chunk)
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      if (body.action === 'pull_start') {
+        activeLease = randomUUID()
+        const payload = storedArchive
+          ? {
+              leaseId: activeLease,
+              revision: storedRevision,
+              totalBytes: storedArchive.length,
+              sha256: createHash('sha256').update(storedArchive).digest('hex'),
+              data: storedArchive.toString('base64'),
+              nextOffset: null,
+            }
+          : {
+              leaseId: activeLease,
+              revision: null,
+              totalBytes: 0,
+              sha256: null,
+              data: null,
+              nextOffset: null,
+            }
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(payload))
+        return
+      }
+
+      if (body.action === 'heartbeat') {
+        if (body.leaseId !== activeLease) {
+          res.writeHead(409, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Lease lost' }))
+          return
+        }
+
+        heartbeats++
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, expiresAt: Date.now() + 3600000 }))
+        return
+      }
+
+      if (body.action === 'push_commit') {
+        if (body.leaseId !== activeLease) {
+          res.writeHead(409, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Lease lost' }))
+          return
+        }
+
+        storedArchive = Buffer.from(body.data, 'base64')
+        storedRevision = randomUUID()
+        if (body.release)
+          activeLease = null
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ revision: storedRevision, sizeBytes: storedArchive.length, updatedAt: Date.now() }))
+        return
+      }
+
+      if (body.action === 'release') {
+        if (body.leaseId === activeLease)
+          activeLease = null
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ released: true }))
+        return
+      }
+
+      res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Unknown action' }))
+      return
+    }
+
     if (req.url === '/login') {
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
         'content-security-policy': 'default-src \'self\'; script-src \'none\'',
+        'set-cookie': 'cairn_smoke_session=authenticated-ok; Path=/; HttpOnly; SameSite=Lax',
       })
       res.end('<!doctype html><title>Cairn Patchright Smoke</title><h1>Portal Ready</h1><input id="pw" type="password" value="never-leak">')
+      return
+    }
+
+    if (req.url === '/whoami') {
+      const cookie = req.headers.cookie || ''
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><title>WhoAmI</title><p id="cookie">${cookie.includes('cairn_smoke_session=authenticated-ok') ? 'LOGGED_IN' : 'ANON'}</p>`)
       return
     }
 
@@ -29,97 +119,139 @@ async function main() {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   const port = server.address().port
   const baseUrl = `http://127.0.0.1:${port}`
-
   const binary = process.env.CAIRN_BIN || 'cairn'
-  const childEnv = {
-    ...process.env,
-    CAIRN_BROWSER_NO_SANDBOX: '1',
-    // Verify cairn browser-mcp overrides project-level PLAYWRIGHT_BROWSERS_PATH with its own bundle.
-    PLAYWRIGHT_BROWSERS_PATH: '/nonexistent/project-playwright',
-  }
-  delete childEnv.CAIRN_MCP_ORIGIN
-  delete childEnv.CAIRN_MCP_RUN_TOKEN
-  const child = spawn(binary, ['browser-mcp'], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env: childEnv,
-  })
-  let stderr = ''
-  child.stderr.on('data', (chunk) => {
-    stderr += chunk.toString()
-  })
 
-  const pending = new Map()
-  const rl = createInterface({ input: child.stdout })
-  rl.on('line', (line) => {
-    if (!line.trim())
-      return
-    const message = JSON.parse(line)
-    const waiter = pending.get(message.id)
-    if (waiter) {
-      pending.delete(message.id)
-      waiter(message)
+  function spawnMcp(extraEnv = {}) {
+    const childEnv = {
+      ...process.env,
+      CAIRN_BROWSER_NO_SANDBOX: '1',
+      // Verify cairn browser-mcp overrides project-level PLAYWRIGHT_BROWSERS_PATH with its own bundle.
+      PLAYWRIGHT_BROWSERS_PATH: '/nonexistent/project-playwright',
+      ...extraEnv,
     }
-  })
-
-  let nextId = 1
-
-  function rpc(method, params = {}) {
-    const id = nextId++
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`RPC ${method} timed out; stderr=${stderr}`)), 60000)
-      pending.set(id, (msg) => {
-        clearTimeout(timer)
-        resolve(msg)
-      })
-      child.stdin.write(`${JSON.stringify({
-        jsonrpc: '2.0',
-        id,
-        method,
-        params,
-      })}\n`)
+    if (!('CAIRN_MCP_ORIGIN' in extraEnv))
+      delete childEnv.CAIRN_MCP_ORIGIN
+    if (!('CAIRN_MCP_RUN_TOKEN' in extraEnv))
+      delete childEnv.CAIRN_MCP_RUN_TOKEN
+    const child = spawn(binary, ['browser-mcp'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: childEnv,
     })
+    let stderr = ''
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString()
+    })
+    const pending = new Map()
+    const rl = createInterface({ input: child.stdout })
+    rl.on('line', (line) => {
+      if (!line.trim())
+        return
+      const message = JSON.parse(line)
+      const waiter = pending.get(message.id)
+      if (waiter) {
+        pending.delete(message.id)
+        waiter(message)
+      }
+    })
+    let nextId = 1
+
+    function rpc(method, params = {}) {
+      const id = nextId++
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`RPC ${method} timed out; stderr=${stderr}`)), 60000)
+        pending.set(id, (msg) => {
+          clearTimeout(timer)
+          resolve(msg)
+        })
+        child.stdin.write(`${JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method,
+          params,
+        })}\n`)
+      })
+    }
+
+    return {
+      child,
+      rl,
+      rpc,
+      getStderr: () => stderr,
+    }
   }
 
   try {
-    const init = await rpc('initialize', { protocolVersion: '2025-03-26' })
-    assert.equal(init.result?.serverInfo?.name, 'cairn_browser', 'cairn_browser initialized')
+    // 1. Without a run token, cairn browser-mcp must refuse immediately.
+    const ungranted = spawnMcp()
+    const ungrantedCode = await new Promise(resolve => ungranted.child.once('exit', resolve))
+    ungranted.rl.close()
+    assert.notEqual(ungrantedCode, 0, 'cairn browser-mcp must refuse startup without run token')
 
-    const tools = (await rpc('tools/list')).result?.tools?.map(t => t.name) ?? []
-    assert.ok(tools.includes('browser_query'), 'exposes structured browser_query')
-    assert.ok(!tools.includes('browser_evaluate'), 'omits arbitrary eval tool')
-    assert.ok(!tools.some(name => name.includes('console')), 'omits console log capture')
+    // 2. First authorized session: login cookie, strict-CSP query, CAPTCHA press refusal, SIGTERM persist.
+    const session1 = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken })
+    try {
+      const init = await session1.rpc('initialize', { protocolVersion: '2025-03-26' })
+      assert.equal(init.result?.serverInfo?.name, 'cairn_browser', 'cairn_browser initialized')
 
-    const nav = await rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/login` } })
-    assert.equal(nav.result?.isError, undefined, `browser_navigate succeeded: ${JSON.stringify(nav)}`)
+      const tools = (await session1.rpc('tools/list')).result?.tools?.map(t => t.name) ?? []
+      assert.ok(tools.includes('browser_query'), 'exposes structured browser_query')
+      assert.ok(!tools.includes('browser_evaluate'), 'omits arbitrary eval tool')
+      assert.ok(!tools.some(name => name.includes('console')), 'omits console log capture')
 
-    // browser_query must work under strict CSP (script-src 'none') and redact password values.
-    const queried = await rpc('tools/call', {
-      name: 'browser_query',
-      arguments: { selector: 'h1, #pw', all: true },
-    })
-    assert.equal(queried.result?.isError, undefined, `browser_query succeeded: ${JSON.stringify(queried)}`)
-    const matches = queried.result?.structuredContent?.matches ?? []
-    assert.equal(matches[0]?.text, 'Portal Ready')
-    assert.equal(matches[1]?.value, '[REDACTED]')
+      const nav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/login` } })
+      assert.equal(nav.result?.isError, undefined, `browser_navigate succeeded: ${JSON.stringify(nav)}`)
 
-    // CAPTCHA / human verification gate must be detected.
-    const captcha = await rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/captcha` } })
-    assert.equal(captcha.result?.structuredContent?.humanVerification?.humanVerificationRequired, true, 'CAPTCHA gate detected')
+      const queried = await session1.rpc('tools/call', {
+        name: 'browser_query',
+        arguments: { selector: 'h1, #pw', all: true },
+      })
+      assert.equal(queried.result?.isError, undefined, `browser_query succeeded: ${JSON.stringify(queried)}`)
+      const matches = queried.result?.structuredContent?.matches ?? []
+      assert.equal(matches[0]?.text, 'Portal Ready')
+      assert.equal(matches[1]?.value, '[REDACTED]')
 
-    // SIGTERM must reach mcp-server.mjs directly (via CommandExt::exec) and exit cleanly with code 0.
-    const exitPromise = new Promise((resolve) => {
-      child.once('exit', (code, signal) => resolve({ code, signal }))
-    })
-    child.kill('SIGTERM')
-    const exited = await exitPromise
-    assert.equal(exited.code, 0, `cairn browser-mcp must exit cleanly on SIGTERM (got code=${exited.code}, signal=${exited.signal})`)
-    process.stdout.write('Patchright offline MCP smoke passed (Chromium, strict-CSP browser_query, CAPTCHA detection, SIGTERM shutdown).\n')
+      // CAPTCHA / human verification gate must be detected AND block browser_press before interacting.
+      const captcha = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/captcha` } })
+      assert.equal(captcha.result?.structuredContent?.humanVerification?.humanVerificationRequired, true, 'CAPTCHA gate detected')
+      const blockedPress = await session1.rpc('tools/call', { name: 'browser_press', arguments: { key: 'Enter' } })
+      assert.equal(blockedPress.result?.isError, true, 'browser_press must stop on CAPTCHA gate')
+
+      const exitPromise = new Promise((resolve) => {
+        session1.child.once('exit', (code, signal) => resolve({ code, signal }))
+      })
+      session1.child.kill('SIGTERM')
+      const exited = await exitPromise
+      assert.equal(exited.code, 0, `cairn browser-mcp must exit cleanly on SIGTERM (code=${exited.code}, signal=${exited.signal}, stderr=${session1.getStderr()})`)
+    }
+    finally {
+      session1.rl.close()
+      session1.child.stdin.end()
+    }
+
+    assert.ok(storedArchive && storedArchive.length > 0, 'session 1 persisted browser profile on SIGTERM')
+    assert.ok(heartbeats > 0, 'session 1 renewed/verified lease via heartbeat')
+
+    // 3. Second fresh process restores the HttpOnly cookie without re-logging in.
+    const session2 = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken })
+    try {
+      await session2.rpc('initialize', { protocolVersion: '2025-03-26' })
+      const whoami = await session2.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
+      assert.equal(whoami.result?.isError, undefined, `session 2 navigate succeeded: ${JSON.stringify(whoami)}`)
+      const check = await session2.rpc('tools/call', { name: 'browser_query', arguments: { selector: '#cookie' } })
+      assert.equal(check.result?.structuredContent?.matches?.[0]?.text, 'LOGGED_IN', 'session 2 restored HttpOnly cookie from persisted profile')
+      const closed = await session2.rpc('tools/call', { name: 'browser_close', arguments: {} })
+      assert.equal(closed.result?.isError, undefined, 'session 2 closed cleanly')
+    }
+    finally {
+      session2.rl.close()
+      session2.child.stdin.end()
+      if (session2.child.exitCode === null && session2.child.signalCode === null)
+        await new Promise(resolve => session2.child.once('exit', resolve))
+    }
+
+    process.stdout.write('Patchright offline MCP smoke passed (run-token guard, strict-CSP query, CAPTCHA press stop, SIGTERM persist + cross-session cookie restore).\n')
   }
   finally {
-    rl.close()
-    child.stdin.end()
-    if (child.exitCode === null && child.signalCode === null)
-      await new Promise(resolve => child.once('exit', resolve))
     server.close()
   }
 }

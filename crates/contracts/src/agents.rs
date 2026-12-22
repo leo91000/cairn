@@ -377,6 +377,8 @@ pub struct AgentDelegationEffect {
 pub struct AgentPreview {
     pub runs: AgentPreviewRuns,
     pub delegations: Vec<AgentDelegationEffect>,
+    #[serde(default)]
+    pub hook_rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

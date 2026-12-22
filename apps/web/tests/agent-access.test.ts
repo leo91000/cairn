@@ -567,7 +567,7 @@ it('opens the review only for what this edit does', () => {
     blocked: null,
     alreadySuspended: true,
   }
-  const preview = { runs: { queued: 0, running: 0 }, delegations: [delegation] }
+  const preview = { runs: { queued: 0, running: 0 }, delegations: [delegation], hookRules: [] }
   expect(needsReview(reduction, null)).toBe(false)
   // Already suspended by an earlier change: listed if the review opens, but it does not open it.
   expect(needsReview(reduction, preview)).toBe(false)

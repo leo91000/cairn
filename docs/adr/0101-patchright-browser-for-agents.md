@@ -77,21 +77,27 @@ porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
 
 - Le manager conserve l’archive compressée (`CAIRNBP1` + gzip, bornée à 64 Mio compressés)
   chiffrée au repos par `Vault` (AES-256-GCM avec données associées liées à
-  `browser-profile:<agent_id>`) dans `<data_dir>/browser-profiles/<agent_id>.enc`
-  (permissions `0700`/`0600`), et uniquement ses métadonnées non sensibles dans la table
-  SQLite `agent_browser_profiles` (`revision`, `size_bytes`, `updated_at`, `last_used_at`).
-  Aucun cookie, jeton, URL ni contenu de page n’est stocké en métadonnée, journalisé ou
-  envoyé aux métriques.
+  `browser-profile:<agent_id>`) dans des fichiers immuables indexés par révision
+  `<data_dir>/browser-profiles/<agent_id>.<revision>.enc` (permissions `0700`/`0600`), et
+  uniquement ses métadonnées non sensibles dans la table SQLite `agent_browser_profiles`
+  (`revision`, `size_bytes`, `updated_at`, `last_used_at`). Aucun cookie, jeton, URL ni
+  contenu de page n’est stocké en métadonnée, journalisé ou envoyé aux métriques.
 - Un bail exclusif par agent lie l’accès au profil à une seule exécution active à la fois
   afin d’éviter la corruption concurrente des bases SQLite de Chromium ; les baux sont
-  libérés à la fermeture propre, à l’expiration ou à la révocation du run.
-- Dans l’environnement de conversation, `cairn_browser` décompresse le profil dans un
-  répertoire temporaire privé (`0700` sous `/tmp`, hors workspace Git), lance Chromium
-  en contexte persistant, n’archive à la synchronisation que les fichiers de session
-  utiles (en excluant les caches, crashpads et verrous `Singleton*`), renvoie l’archive
-  chiffrée au manager sur `/browser-profile` puis supprime immédiatement le répertoire
-  temporaire.
-- La suppression de l’agent supprime son profil chiffré ; la désactivation de
+  renouvelés et vérifiés en direct par `heartbeat` avant chaque opération navigateur (et
+  les contextes révoqués sont fermés immédiatement), et libérés à la fermeture propre,
+  à l’expiration ou à la révocation du run.
+- Dans l’environnement de conversation, `cairn_browser` exige un jeton de run Cairn valide
+  (`CAIRN_MCP_ORIGIN` et `CAIRN_MCP_RUN_TOKEN`), décompresse le profil dans un répertoire
+  temporaire privé en RAM (`/dev/shm/cairn-browser-profile-*` lorsque disponible, mode
+  `0700`, exclu de `publish_artifact` dans tous les cas), lance Chromium en contexte
+  persistant, n’archive à la synchronisation que les fichiers de session utiles (en
+  excluant les caches, crashpads et verrous `Singleton*`), renvoie l’archive chiffrée au
+  manager sur `/browser-profile` puis supprime immédiatement le répertoire temporaire.
+- La délégation inter-agents ne franchit jamais la frontière d’un profil navigateur d’un
+  autre agent : un agent ne peut déléguer une tâche dotée de `access.browser` qu’à
+  lui-même (même profil) ou à un agent sans accès navigateur.
+- La suppression de l’agent supprime ses fichiers de profil chiffrés ; la désactivation de
   `access.browser` bloque tout accès sans effacer le profil tant que l’utilisateur ne le
   supprime pas explicitement.
 

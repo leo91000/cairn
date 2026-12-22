@@ -13045,13 +13045,21 @@
           },
           "type": "array"
         },
+        "hookRules": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "runs": {
           "$ref": "#/definitions/AgentPreviewRuns"
         }
       },
       "required": [
         "runs",
-        "delegations"
+        "delegations",
+        "hookRules"
       ],
       "type": "object"
     },

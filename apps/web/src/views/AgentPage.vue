@@ -283,7 +283,7 @@ const browserProfileSummary = computed(() => {
   if (browserProfileError.value)
     return 'Managed Patchright Chromium · profile status unavailable'
   if (!browserProfile.value?.hasProfile)
-    return 'Managed Patchright Chromium · no saved session yet'
+    return browserProfile.value?.inUse ? 'Managed Patchright Chromium · first session in use' : 'Managed Patchright Chromium · no saved session yet'
   const parts = [`Encrypted profile (${formatBytes(browserProfile.value.sizeBytes)})`]
   if (browserProfile.value.inUse)
     parts.push('in use')
@@ -291,8 +291,12 @@ const browserProfileSummary = computed(() => {
 })
 
 const browserProfileDetail = computed(() => {
-  if (!browserProfile.value?.hasProfile)
-    return 'No saved profile yet. Cookies and site storage are encrypted and stored automatically after the first browser session.'
+  if (!browserProfile.value?.hasProfile) {
+    return browserProfile.value?.inUse
+      ? 'First browser session currently active. Cookies and site storage will be encrypted and saved when it closes.'
+      : 'No saved profile yet. Cookies and site storage are encrypted and stored automatically after the first browser session.'
+  }
+
   const parts = [`Encrypted archive: ${formatBytes(browserProfile.value.sizeBytes)}`]
   if (browserProfile.value.updatedAt)
     parts.push(`updated ${new Date(browserProfile.value.updatedAt).toLocaleString()}`)
@@ -824,6 +828,8 @@ async function requestSave() {
     busy.value = true
     try {
       if (!isNew.value) {
+        if (!current)
+          current = await previewAgent(api, body())
         await people.load()
         if (people.error.value || (!people.loaded.value))
           throw new Error(people.error.value || 'Who can use this agent could not be loaded.')
@@ -834,8 +840,7 @@ async function requestSave() {
         .map(row => row.known ? row.email || 'Member' : 'Former member (access ends at membership check)')
       const audience = {
         accounts: ['Installation owner', ...new Set(memberRows)],
-        // Hook-rule records are introduced by the later rule-engine work; this branch has none.
-        hookRules: [],
+        hookRules: current?.hookRules ?? [],
       }
       // Plugin grant changes are powers too, so the audience line follows them.
       lines = [...lines, audienceReviewLine(audience)]

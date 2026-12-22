@@ -757,6 +757,8 @@ internal fun PowersSection(
                                 if (browserProfile.inUse) add("en cours d’utilisation")
                             }
                             .joinToString(" · ")
+                    browserProfile?.inUse == true ->
+                        "Première session navigateur en cours d’utilisation. Les cookies et données de session seront chiffrés et enregistrés à sa fermeture."
                     else ->
                         "Aucun profil enregistré. Les cookies et données de session sont chiffrés et sauvegardés après la première session navigateur."
                 }

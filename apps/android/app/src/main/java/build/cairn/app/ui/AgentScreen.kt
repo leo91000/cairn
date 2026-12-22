@@ -526,6 +526,7 @@ private fun AgentPage(
                         agentReviewAudience(
                             state.session.account?.email.orEmpty(),
                             people.rows,
+                            preview?.hookRules.orEmpty(),
                         )
                     // Plugin grant changes are access too, so the audience line follows them.
                     lines = lines + audienceReviewLine(audience)

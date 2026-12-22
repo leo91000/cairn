@@ -33,7 +33,7 @@ export class SecretRedactor {
   }
 
   remember(value) {
-    if (typeof value === 'string' && value.length >= 4)
+    if (typeof value === 'string' && value.length >= 3)
       this.secrets.add(value)
   }
 

@@ -413,9 +413,24 @@ impl Service {
                     &agent,
                     owner.as_deref(),
                 )?;
+                let hook_rules: Vec<String> =
+                    db.0.prepare_cached(
+                        "SELECT DISTINCT json_extract(v.definition, '$.name') \
+                         FROM hook_rule_uses u \
+                         JOIN hook_rules r ON r.id = u.rule_id \
+                         JOIN hook_rule_versions v ON v.rule_id = r.id AND v.version = r.version \
+                         WHERE u.agent_id = ?1 \
+                           AND u.kind IN ('executionAgent', 'startedAgent') \
+                           AND r.membership_ended_at IS NULL \
+                         ORDER BY 1",
+                    )?
+                    .query_map([&id], |row| row.get::<_, Option<String>>(0))?
+                    .filter_map(std::result::Result::transpose)
+                    .collect::<rusqlite::Result<_>>()?;
                 Ok(cairn_contracts::AgentPreview {
                     runs: cairn_contracts::AgentPreviewRuns { queued, running },
                     delegations: serde_json::from_value(serde_json::to_value(delegations)?)?,
+                    hook_rules,
                 })
             })
             .await

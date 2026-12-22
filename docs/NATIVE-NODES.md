@@ -298,13 +298,13 @@ protocol refusal and integrity errors, retain the five-minute delay. A successfu
 cycle resets the backoff. Manager downtime, transfer time, drain and startup
 add to these intervals.
 
-**Existing nodes, including protocol 3 nodes**, keep their installed schedule
+**Existing nodes, including protocol 3 and protocol 4 nodes**, keep their installed schedule
 until you refresh and reload the supervisor using steps 1 and 2 below, once
 the manager serves the updated script. A runtime update alone leaves the
 supervisor unchanged. A compatible supervisor can still use the old schedule
 without showing a warning.
 
-The combined tool bundle requires native host protocol 3. If an authenticated
+The combined tool and managed browser bundles require native host protocol 4. If an authenticated
 supervisor omits `nativeHostProtocol` or reports an incompatible protocol,
 **Nodes** shows “The native supervisor on this node cannot install this Cairn
 release” with recovery instructions. The same warning is available in
@@ -317,7 +317,7 @@ release” with recovery instructions. The same warning is available in
    again. If it asks for a code, stop and check the identity and installation.
 2. When the node is idle, run `sudo systemctl restart cairn-native-node`.
    Restarting while it is busy interrupts work.
-3. Check **Nodes**. The next protocol 3 request clears the supervisor warning.
+3. Check **Nodes**. The next protocol 4 request clears the supervisor warning.
    The runtime still has to update and pass the normal readiness checks before
    the node can take new work.
 

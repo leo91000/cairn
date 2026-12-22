@@ -533,12 +533,13 @@ async fn encrypted_profile_chunked_roundtrip_leases_live_revocation_and_cleanup(
     assert_eq!(commit_status, StatusCode::OK, "{commit_out}");
     assert!(commit_out["sizeBytes"].as_u64().unwrap() >= payload.len() as u64);
 
-    // Ciphertext file on disk must exist and must NOT contain plaintext marker.
+    // Ciphertext file on disk must exist (keyed by immutable revision) and must NOT contain plaintext marker.
+    let revision = commit_out["revision"].as_str().unwrap();
     let enc_path = s
         .config
         .data_dir
         .join("browser-profiles")
-        .join(format!("{agent_id}.enc"));
+        .join(format!("{agent_id}.{revision}.enc"));
     let disk_bytes = std::fs::read(&enc_path).expect("encrypted profile on disk");
     assert_eq!(commit_out["sizeBytes"], disk_bytes.len() as u64);
     assert!(
@@ -547,6 +548,15 @@ async fn encrypted_profile_chunked_roundtrip_leases_live_revocation_and_cleanup(
             .any(|window| window == marker),
         "encrypted browser profile on disk leaked plaintext session data!"
     );
+    // Heartbeat renews the lease and validates live authority.
+    let (hb_status, hb_out) = profile_channel(
+        &app,
+        &token1,
+        json!({ "action": "heartbeat", "leaseId": lease1 }),
+    )
+    .await;
+    assert_eq!(hb_status, StatusCode::OK, "{hb_out}");
+    assert_eq!(hb_out["ok"], true);
 
     // Release Run 1 lease.
     let (rel_status, _) = profile_channel(
@@ -714,11 +724,12 @@ async fn delegation_coverage_checks_browser_and_delete_agent_cleans_up_profile_f
         .await
         .unwrap();
 
+    let disp_rev = commit_out["revision"].as_str().unwrap();
     let enc_path = s
         .config
         .data_dir
         .join("browser-profiles")
-        .join(format!("{disp_id}.enc"));
+        .join(format!("{disp_id}.{disp_rev}.enc"));
     assert!(enc_path.exists());
 
     // Finish run and delete chat so agent is unused, then delete agent.
@@ -835,11 +846,12 @@ async fn unauthorized_delete_returns_403_while_leased_and_merge_or_installation_
         .await
         .unwrap();
 
+    let source_rev = commit_out["revision"].as_str().unwrap();
     let source_enc = s
         .config
         .data_dir
         .join("browser-profiles")
-        .join(format!("{source_id}.enc"));
+        .join(format!("{source_id}.{source_rev}.enc"));
     assert!(source_enc.exists());
 
     // cairn_installation deletes the non-empty idle profile cleanly.
@@ -862,7 +874,7 @@ async fn unauthorized_delete_returns_403_while_leased_and_merge_or_installation_
     let (chat2, _, token2) = start_active_run(&s, &source_id, "codex", false).await;
     let (_, p2) = profile_channel(&app, &token2, json!({ "action": "pull_start" })).await;
     let lease2 = p2["leaseId"].as_str().unwrap().to_owned();
-    let (c2, _) = profile_channel(
+    let (c2, c2_out) = profile_channel(
         &app,
         &token2,
         json!({
@@ -876,6 +888,12 @@ async fn unauthorized_delete_returns_403_while_leased_and_merge_or_installation_
     )
     .await;
     assert_eq!(c2, StatusCode::OK);
+    let source_rev2 = c2_out["revision"].as_str().unwrap();
+    let source_enc2 = s
+        .config
+        .data_dir
+        .join("browser-profiles")
+        .join(format!("{source_id}.{source_rev2}.enc"));
     s.mcps.revoke_run(&s, &chat2).await.unwrap();
     s.store
         .change_run(
@@ -887,7 +905,7 @@ async fn unauthorized_delete_returns_403_while_leased_and_merge_or_installation_
         )
         .await
         .unwrap();
-    assert!(source_enc.exists());
+    assert!(source_enc2.exists());
 
     let (merge_status, merge_body) = http_call(
         &app,
@@ -903,7 +921,7 @@ async fn unauthorized_delete_returns_403_while_leased_and_merge_or_installation_
     .await;
     assert_eq!(merge_status, StatusCode::OK, "{merge_body}");
     assert!(
-        !source_enc.exists(),
+        !source_enc2.exists(),
         "merging agent must remove source encrypted browser profile file"
     );
 }
@@ -948,6 +966,28 @@ async fn hook_rule_launched_conversation_inherits_cairn_browser_and_instructions
     .await;
     assert_eq!(create_status, StatusCode::OK, "{created}");
     let rule_id = created["id"].as_str().unwrap().to_owned();
+
+    // Agent preview must report the configured hook rule in hookRules audience data.
+    let watcher_current = s.store.agent(&watcher_id).await.unwrap().unwrap();
+    let (preview_status, preview_body) = http_call(
+        &app,
+        None,
+        "POST",
+        &format!("/api/agents/{watcher_id}/preview"),
+        json!({
+            "agentId": watcher_id,
+            "revision": watcher_current.revision,
+            "settings": watcher_current.settings,
+            "review": {},
+        }),
+    )
+    .await;
+    assert_eq!(preview_status, StatusCode::OK, "{preview_body}");
+    assert_eq!(
+        preview_body["hookRules"],
+        json!(["Daily portal check"]),
+        "preview_agent must return hookRules that use this agent: {preview_body}"
+    );
 
     let (run_status, triggered) = http_call(
         &app,
@@ -1066,13 +1106,29 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
     .await;
     assert_eq!(huge_status, StatusCode::PAYLOAD_TOO_LARGE);
 
-    // 3. Delegate a task from Browser Coordinator to Browser Worker.
+    // 3. Cross-agent delegation to a DIFFERENT browser-enabled agent must be refused (profile boundary).
+    let cross_denied = cairn_installation::delegation::delegate(
+        &s,
+        &parent_token,
+        &json!({
+            "task": "Try to cross into Browser Worker's persistent profile",
+            "agentId": child_id,
+        }),
+    )
+    .await;
+    assert_eq!(
+        cross_denied.unwrap_err().status,
+        403,
+        "cross-agent delegation must not cross another agent's browser profile boundary"
+    );
+
+    // Self-delegation (same agent, same browser profile) succeeds.
     let delegated = cairn_installation::delegation::delegate(
         &s,
         &parent_token,
         &json!({
             "task": "Verify portal status using Patchright",
-            "agentId": child_id,
+            "agentId": parent_id,
         }),
     )
     .await
@@ -1105,7 +1161,7 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
     assert_eq!(pull_ok, StatusCode::OK, "{pull_body}");
     let lease_id = pull_body["leaseId"].as_str().unwrap().to_owned();
 
-    // Cross-run bearer: parent's token cannot release or commit child's lease.
+    // Cross-run bearer: parent's token cannot release or heartbeat child's lease.
     let (cross_status, _) = profile_channel(
         &app,
         &parent_token,
@@ -1114,11 +1170,18 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
     .await;
     assert_eq!(cross_status, StatusCode::OK);
     assert!(
-        s.browser_profiles.is_in_use(&child_id),
+        s.browser_profiles.is_in_use(&parent_id),
         "parent token must not release child's browser profile lease"
     );
+    let (cross_hb, _) = profile_channel(
+        &app,
+        &parent_token,
+        json!({ "action": "heartbeat", "leaseId": lease_id }),
+    )
+    .await;
+    assert_eq!(cross_hb, StatusCode::CONFLICT);
 
-    // Revoke requester's (parent's) access.browser -> delegated child's live /browser-profile commit must fail 403.
+    // Revoke requester's (parent's) access.browser -> delegated child's live heartbeat & commit fail 403.
     let parent_current = s.store.agent(&parent_id).await.unwrap().unwrap();
     let mut updated_settings = serde_json::to_value(&parent_current.settings).unwrap();
     updated_settings["access"]["browser"] = json!(false);
@@ -1136,6 +1199,14 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
     )
     .await;
     assert_eq!(revoke_status, StatusCode::OK, "{revoke_body}");
+
+    let (hb_denied, _) = profile_channel(
+        &app,
+        &child_token,
+        json!({ "action": "heartbeat", "leaseId": lease_id }),
+    )
+    .await;
+    assert_eq!(hb_denied, StatusCode::FORBIDDEN);
 
     let payload = b"delegated-profile-bytes";
     let (denied_status, denied_body) = profile_channel(
@@ -1180,7 +1251,7 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
         &app,
         None,
         "GET",
-        &format!("/api/agents/{child_id}/browser-profile"),
+        &format!("/api/agents/{parent_id}/browser-profile"),
         Value::Null,
     )
     .await;
@@ -1194,7 +1265,7 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
         &app,
         None,
         "DELETE",
-        &format!("/api/agents/{child_id}/browser-profile"),
+        &format!("/api/agents/{parent_id}/browser-profile"),
         Value::Null,
     )
     .await;
@@ -1202,5 +1273,21 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
         del_status,
         StatusCode::OK,
         "deleting profile after direct run revocation must not 409: {del_body}"
+    );
+
+    // 6. Artifact export refuses managed browser profile paths even under /tmp.
+    let tmp_profile_dir = tempfile::Builder::new()
+        .prefix("cairn-browser-profile-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let cookies_file = tmp_profile_dir.path().join("Cookies");
+    std::fs::write(&cookies_file, b"secret-cookie-db").unwrap();
+    let export_err =
+        cairn_installation::artifacts::file::open_export(&cookies_file, tmp_profile_dir.path())
+            .await
+            .unwrap_err();
+    assert_eq!(
+        export_err.status, 403,
+        "artifact export must forbid cairn-browser-* paths"
     );
 }

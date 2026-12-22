@@ -161,7 +161,14 @@ export function createHandler(session = new BrowserSession()) {
 }
 
 async function main() {
-  const session = new BrowserSession()
+  if (!process.env.CAIRN_MCP_ORIGIN || !process.env.CAIRN_MCP_RUN_TOKEN) {
+    process.stderr.write(
+      'cairn_browser requires an authorized Cairn conversation run token (CAIRN_MCP_ORIGIN and CAIRN_MCP_RUN_TOKEN).\n',
+    )
+    process.exit(1)
+  }
+
+  const session = new BrowserSession({ syncEnabled: true })
   const handler = createHandler(session)
   let shuttingDown = false
 
@@ -169,9 +176,18 @@ async function main() {
     if (shuttingDown)
       return
     shuttingDown = true
+    let exitCode = code
     await handler.drain().catch(() => {})
-    await session.close().catch(() => {})
-    process.exit(code)
+    try {
+      await session.close()
+    }
+    catch (error) {
+      const detail = session.redactor.redactString(error?.message || 'Failed to persist browser profile on shutdown.')
+      process.stderr.write(`cairn_browser shutdown error: ${detail}\n`)
+      exitCode = 1
+    }
+
+    process.exit(exitCode)
   }
 
   process.on('SIGTERM', () => {
