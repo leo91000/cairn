@@ -1035,6 +1035,20 @@ impl Execution<'_> {
     ) -> Result<()> {
         let s = self.s;
         let prepared = &workspace.prepared;
+        // Only a remote native node can request the archives. A VM, or a runner
+        // reading the manager's own directory, needs the project files.
+        if prepared["projectRoot"].is_string()
+            && (prepared["backend"] != "native" || placement["nodeId"] == nodes::LOCAL_NODE_ID)
+        {
+            crate::project_archives::materialize_all(
+                s,
+                &self.id,
+                Path::new(text(prepared, "projectRoot")),
+                &prepared["workspaces"],
+            )
+            .await?;
+            workspace.authorization.recheck().await?;
+        }
         let plans = s.config.data_dir.join("runner-plans");
         private_dir(&plans).await?;
         let mut imports = prepared["mounts"].as_array().unwrap().clone();

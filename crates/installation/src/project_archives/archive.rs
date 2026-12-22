@@ -1,6 +1,9 @@
 //! Bounded project archives. Extraction never follows repository symlinks and
 //! durability is committed once by the caller, rather than once per file.
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    execution::PRIVATE_STATE,
+};
 use std::{
     collections::HashSet,
     fs::{File, OpenOptions},
@@ -162,8 +165,10 @@ fn write_archive(
             }
             let path = entry.path();
             let relative = path.strip_prefix(source).map_err(Error::internal)?;
-            // Same private provider state excluded by execution::workspace.
-            if relative.starts_with(".codex") || relative.starts_with(".agents/skills") {
+            if PRIVATE_STATE
+                .iter()
+                .any(|state| relative.starts_with(state))
+            {
                 continue;
             }
             let name = relative
@@ -288,6 +293,27 @@ impl<R: Seek> Seek for Stoppable<'_, R> {
         }
         self.input.seek(position)
     }
+}
+
+/// Facts of a finished archive, from its central directory alone. The packer
+/// leaves provider state out; an archive that holds some anyway, or a parent
+/// that could redirect to it, must be reported rather than assumed clean.
+pub(super) fn contents(file: File) -> Result<super::seed::Contents> {
+    let archive = ZipArchive::new(file).map_err(archive_error)?;
+    let private_state = PRIVATE_STATE
+        .iter()
+        .filter(|state| {
+            archive.file_names().any(|name| {
+                let path = Path::new(name);
+                path.starts_with(state) || name == ".agents" && state.starts_with(".agents/")
+            })
+        })
+        .map(|state| (*state).to_owned())
+        .collect();
+    Ok(super::seed::Contents {
+        entries: archive.len() as u64,
+        private_state,
+    })
 }
 
 /// Accepted archives include every parent directory explicitly. One allocation

@@ -371,6 +371,139 @@ async fn a_seed_prepared_before_placement_can_reopen_on_the_selected_native_back
     assert_eq!(std::fs::read(seed).unwrap(), b"retained seed");
 }
 
+#[tokio::test]
+async fn an_unplaced_archive_seed_is_expanded_unless_a_remote_native_node_takes_it() {
+    use crate::{agent_fixture::StoreAgentFixture, run_fixture::DbRunFixture};
+
+    let root = tempfile::tempdir().unwrap();
+    let origin = root.path().join("origin");
+    std::fs::create_dir(&origin).unwrap();
+    std::fs::write(origin.join("file"), "seed").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        &["commit", "-qm", "seed"],
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    ] {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&origin)
+            .args(["-c", "user.name=Fixture"])
+            .args(["-c", "user.email=fixture@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let project = json!({
+        "id": crate::config::id(), "name": "Pinned", "path": origin,
+        "sourceMode": "remote", "baseBranch": "main", "description": "",
+        "origin": "", "source": null, "revision": "1", "createdAt": 1,
+    });
+
+    let (service, fixture) = preparation_fixture(root.path()).await;
+    let codex_home = service.config.home.join(".codex");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(codex_home.join("cairn-managed-auth"), b"1").unwrap();
+    let mut snapshot = fixture["snapshot"].clone();
+    snapshot["projects"] = json!([project]);
+    snapshot["task"]["projectId"] = project["id"].clone();
+    snapshot["agent"]["access"]["backend"] = "auto".into();
+    service
+        .store
+        .put_agent_fixture(snapshot["agent"].clone())
+        .await
+        .unwrap();
+
+    let remote = crate::config::id();
+    for (backend, node, pinned, expanded) in [
+        // The first run finds no archive; its published one serves the others.
+        ("native", remote.as_str(), false, true),
+        ("firecracker", remote.as_str(), true, true),
+        ("native", nodes::LOCAL_NODE_ID, true, true),
+        ("native", remote.as_str(), true, false),
+    ] {
+        let id = crate::config::id();
+        let record = json!({ "chatId": id, "status": "running", "snapshot": snapshot });
+        let mut run = service
+            .store
+            .transaction(move |db| db.add_run_fixture(&record))
+            .await
+            .unwrap();
+        let checkpoint = Checkpoint::new(
+            service.store.clone(),
+            id.clone(),
+            RunCheckpoint::fresh(None),
+        );
+        let cancel = CancellationToken::new();
+        let sensitive = History::default();
+        let mut execution = Execution {
+            s: &service,
+            id: id.clone(),
+            admission_revision: run["environmentAdmissionRevision"].clone(),
+            run: &mut run,
+            account: &mut None,
+            preparation: None,
+            cancel: &cancel,
+            checkpoint: &checkpoint,
+            sensitive: &sensitive,
+            observation: None,
+            provider: Provider::Codex,
+            directory: service.config.data_dir.join("runs").join(&id),
+            attempt_id: String::new(),
+            reservation: None,
+            retained: false,
+            turn: String::new(),
+            output_probe: None,
+        };
+        let staged = execution.stage_workspace(false, true).await.unwrap();
+        let tree = PathBuf::from(text(&staged.prepared, "cwd"));
+        assert_eq!(tree.exists(), !pinned);
+
+        // Placement selects the backend, and a restart resumes from here.
+        let mut placed = snapshot.clone();
+        placed["agent"]["access"]["backend"] = backend.into();
+        let placed = serde_json::from_value(placed).unwrap();
+        service
+            .store
+            .change_run(&id, crate::runs::RunChanges::snapshot(placed))
+            .await
+            .unwrap();
+        *execution.run = service.store.run(&id).await.unwrap();
+        let staged = execution.stage_workspace(true, false).await.unwrap();
+        assert_eq!(staged.prepared["backend"], backend);
+        assert_eq!(tree.exists(), !pinned);
+
+        let workspace = Workspace {
+            prepared: staged.prepared,
+            state_home: staged.state_home,
+            env: Environment::new(),
+            mcp: Value::Null,
+            authorization: staged.authorization,
+        };
+        // No admitted attempt exists, so a native plan is refused afterwards.
+        let _ = execution
+            .write_runner_plan(
+                &workspace,
+                &crate::config::id(),
+                &json!({ "nodeId": node }),
+                None,
+                json!({}),
+                &Launch {
+                    delivery: None,
+                    native: None,
+                    binary: String::new(),
+                    args: vec![],
+                    prompt: String::new(),
+                    wait_input: None,
+                },
+            )
+            .await;
+        assert_eq!(tree.join("file").exists(), expanded, "{backend} on {node}");
+    }
+    service.shutdown.cancel();
+}
+
 #[test]
 fn first_negotiated_turn_cannot_fall_back_to_automatic_account_replacement() {
     let saved = RunCheckpoint::fresh(None);

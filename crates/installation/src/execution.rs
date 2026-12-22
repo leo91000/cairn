@@ -20,7 +20,7 @@ use crate::{
 use home::HomeOptions;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use workspace::PRIVATE_STATE;
+pub(crate) use workspace::PRIVATE_STATE;
 
 /// Guest home directory of an isolated execution.
 const GUEST_HOME: &str = "/home/node";
@@ -279,27 +279,61 @@ async fn prepare_execution_with(
         .collect::<Vec<_>>();
     let single = projects.len() == 1;
     let read_only = read_only_workspaces(run);
-    let mut workspaces = Vec::new();
-    let mut mounts = Vec::new();
-    for project in &projects {
-        let entry = workspace::prepare_project(
-            run,
-            project,
-            workspace::ProjectContext {
-                config,
-                authorization,
-                seed: seed.as_deref(),
-            },
-            &root,
-            single,
-            generation,
-            credentials,
-        )
-        .await?;
-        if is_isolated {
-            mounts.push(Mount::same(&entry.path, read_only));
+    // Only a native node can start from the archive. An unplaced run may still
+    // go elsewhere, and then expands its pin before the runner plan is written.
+    let backend = &policy(&run["snapshot"]["agent"])["backend"];
+    let context = workspace::ProjectContext {
+        config,
+        authorization,
+        seed: seed.as_deref(),
+        pin_archive: microvm && (backend == "native" || backend == "auto"),
+    };
+    let checkouts = async {
+        let mut workspaces = Vec::new();
+        for project in &projects {
+            workspaces.push(
+                workspace::prepare_project(
+                    run,
+                    project,
+                    context,
+                    &root,
+                    single,
+                    generation,
+                    credentials,
+                )
+                .await?,
+            );
         }
-        workspaces.push(entry);
+        Ok::<_, Error>(workspaces)
+    };
+    let home = directory.join("home");
+    let home_setup = async {
+        if !is_isolated {
+            return Ok(Vec::new());
+        }
+        let options = HomeOptions {
+            credentials,
+            account_home,
+        };
+        let skills = home::prepare_home(run, &home, config, &options).await?;
+        if let Some(authorization) = authorization {
+            authorization.recheck().await?;
+        }
+        Ok::<_, Error>(skills)
+    };
+    // The private home does not depend on the checkout. Prepare it during the
+    // remote lookup, and let both settle: dropping either would leave its
+    // blocking file work running in a directory the caller may discard.
+    let (workspaces, skills) = tokio::join!(Box::pin(checkouts), Box::pin(home_setup));
+    let workspaces = workspaces?;
+    let skills = skills?;
+    let mut mounts = Vec::new();
+    if is_isolated {
+        mounts.extend(
+            workspaces
+                .iter()
+                .map(|entry| Mount::same(&entry.path, read_only)),
+        );
     }
     let cwd = match workspaces.as_slice() {
         [only] => only.path.clone(),
@@ -320,22 +354,11 @@ async fn prepare_execution_with(
             backend: None,
         });
     }
-    let home = directory.join("home");
-    let options = HomeOptions {
-        credentials,
-        account_home,
-    };
-    if let Some(authorization) = authorization {
-        authorization.recheck().await?;
-    }
-    let skills = home::prepare_home(run, &home, config, &options).await?;
-    if let Some(authorization) = authorization {
-        authorization.recheck().await?;
-    }
     mounts.insert(0, Mount::same(&root, false));
     mounts.push(Mount::new(&home, GUEST_HOME, false));
     mounts.push(Mount::same(&output_directory, false));
     // Hide repository-provided provider state behind an empty read-only directory.
+    // A pinned archive was checked to hold none.
     let empty = directory.join("empty");
     private_dir(&empty).await?;
     for workspace in &workspaces {
