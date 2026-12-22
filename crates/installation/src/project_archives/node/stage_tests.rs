@@ -197,9 +197,10 @@ async fn cold_archive_child() -> Result<()> {
         }
 
         available.store(reserved, Ordering::Relaxed);
-        if !active {
-            // Lower the budget below the legacy expansion after the final file sync. Publication
-            // has to reacquire storage and revalidate before exposing any ZIP.
+        if !archive_only {
+            // Lower the budget after the final file sync. This invalidates
+            // legacy expansion and the negotiated proof for outstanding grants,
+            // even though the ZIPs alone would fit under either limit.
             let interrupted = run();
             let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
                 tokio::join!(

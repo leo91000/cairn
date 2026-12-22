@@ -461,7 +461,7 @@ async fn stage_files(
         // The controller can lower its budget while storage is unlocked.
         // Take a fresh sample including this receipt. Its inventory counts
         // materialized ZIPs once and still covers any legacy expansion.
-        crate::native::ingress::Admission::staging(&data, &state, &staging)?.admit(0)?;
+        admission.for_staging_commit(&staging)?.admit(0)?;
         for descriptor in downloads {
             check_preparing(stop)?;
             prune(&data, descriptor.bytes).await?;

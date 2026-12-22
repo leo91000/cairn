@@ -282,6 +282,24 @@ impl Admission {
         Ok(self)
     }
 
+    /// Re-sample a completed, synced staging tree under the storage lock.
+    /// Include the full logical receipt (including legacy expansion) once.
+    /// Physical free space already reflects our blocks, so only peer claims
+    /// can still consume it before we retire the receipt.
+    pub(crate) fn for_staging_commit(self, target: &Path) -> Result<Self> {
+        let mut current = Self::staging(&self.data, &self.state, target)?;
+
+        // The negotiated controller's original headroom included outstanding
+        // workload grants. Raw usage cannot re-prove that bound after a cut.
+        if current.limit < self.limit && disk::active_allowances_only(&self.state) {
+            return Err(capacity_refusal());
+        }
+
+        current.progress = self.progress;
+        current.observation.peer_reservations = current.peer_reservations()?;
+        Ok(current)
+    }
+
     pub(crate) fn retarget_staging(&mut self, target: &Path) -> Result<()> {
         self.initial_target = allocated(target)?;
         self.target = AllocationTarget::Tree(target.to_owned());
@@ -431,6 +449,52 @@ fn allocated(path: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn archive_commit_counts_only_peer_physical_claims() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let state = temp.path().join("state");
+        let data = temp.path().join("data");
+        let target = data.join("runs/.cairn-seed-archive");
+        std::fs::create_dir_all(&target)?;
+        std::fs::create_dir(&state)?;
+        std::fs::write(
+            state.join("storage-policy.json"),
+            br#"{"reserveMiB":64,"reservePercent":1}"#,
+        )?;
+        std::fs::write(
+            state.join("node-budget.json"),
+            br#"{"slots":4,"limits":{"cpu":2,"diskMiB":1024,"memoryMiB":1024},"nativeModeProtocol":1}"#,
+        )?;
+
+        let admission = Admission::staging(&data, &state, &target)?;
+        let own = disk::Preparation::reserve_staging(
+            &state,
+            &crate::config::id(),
+            11 * 1024,
+            &data,
+            &target,
+            None,
+        )
+        .await?;
+        let admission = admission.with_new_reservation(&own)?;
+        let _peer =
+            disk::Preparation::reserve_on(&state, &crate::config::id(), disk::MIB, &data).await?;
+        std::fs::write(target.join("archive"), [1; 1024])?;
+        own.credit_completed(1024)?;
+
+        let commit = admission.for_staging_commit(&target)?;
+        assert_eq!(commit.observation.peer_reservations, disk::MIB);
+        assert_eq!(commit.sampled_usage(), disk::usage_sync(&data, &state)?);
+        let total = 1024 * disk::MIB;
+        // A 1 KiB ZIP consumed a 4 KiB block out of 12 KiB available.
+        let free = commit.policy.reserve(total) + 2 * disk::MIB + 8192;
+        assert_eq!(
+            commit.reconciled_headroom(&commit.policy, || Ok((total, free)))?,
+            Some(disk::MIB + 8192)
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn fallback_staging_cannot_consume_a_reserved_peer_streams_physical_headroom() {
