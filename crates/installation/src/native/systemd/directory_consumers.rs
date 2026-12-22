@@ -94,11 +94,22 @@ fn vanished(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
 }
 
+// Preserve errno for callers handling concurrent exits. Host paths belong
+// in the node log, never in the durable cleanup message sent to the manager.
+fn log_io(operation: &'static str, path: &Path) -> impl FnOnce(&io::Error) {
+    move |error| {
+        if !vanished(error) {
+            tracing::error!(operation, path = %path.display(), %error, "Native consumer inventory failed");
+        }
+    }
+}
+
 fn directory(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)
+        .inspect_err(log_io("open directory", path))
 }
 
 fn descriptor(file: &File) -> PathBuf {
@@ -106,10 +117,15 @@ fn descriptor(file: &File) -> PathBuf {
 }
 
 fn read(path: &Path) -> io::Result<String> {
+    let file = File::open(path).inspect_err(log_io("open", path))?;
+    read_inventory(file, path)
+}
+
+fn read_inventory(file: File, path: &Path) -> io::Result<String> {
     let mut value = String::new();
-    File::open(path)?
-        .take(16 * 1024 * 1024 + 1)
-        .read_to_string(&mut value)?;
+    file.take(16 * 1024 * 1024 + 1)
+        .read_to_string(&mut value)
+        .inspect_err(log_io("read", path))?;
     if value.len() > 16 * 1024 * 1024 {
         return Err(io::Error::other("Consumer inventory exceeded its bound"));
     }
@@ -241,6 +257,33 @@ impl Scope {
     }
 }
 
+fn docker_mounts(process: &Path) -> io::Result<Option<String>> {
+    let path = process.join("mountinfo");
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            // Linux returns EINVAL after exit drops the task's mount namespace.
+            // Its Docker scope can still have live members. Verify the zombie
+            // through the same pinned proc directory and skip only this member.
+            if error.raw_os_error() == Some(libc::EINVAL) {
+                let stat = process.join("stat");
+                let bytes = fs::read(&stat).inspect_err(log_io("read", &stat))?;
+                // comm may contain ')' or arbitrary non-UTF-8 bytes.
+                if bytes
+                    .rsplit(|byte| *byte == b')')
+                    .next()
+                    .is_some_and(|tail| tail.starts_with(b" Z "))
+                {
+                    return Ok(None);
+                }
+            }
+            log_io("open", &path)(&error);
+            return Err(error);
+        }
+    };
+    read_inventory(file, &path).map(Some)
+}
+
 fn owned_scopes(source: &Source) -> io::Result<BTreeMap<String, Scope>> {
     let mut scopes: BTreeMap<String, Scope> = BTreeMap::new();
     for process in fs::read_dir("/proc")? {
@@ -266,7 +309,9 @@ fn owned_scopes(source: &Source) -> io::Result<BTreeMap<String, Scope>> {
                 Path::new("/sys/fs/cgroup/system.slice"),
                 format!("docker-{id}.scope"),
                 || {
-                    let mounts = read(&process.join("mountinfo"))?;
+                    let Some(mounts) = docker_mounts(&process)? else {
+                        return Ok(false);
+                    };
                     Ok(read(&process.join("cgroup"))? == group
                         && source.docker_bind(&mounts, id)?)
                 },
@@ -661,8 +706,10 @@ pub(in crate::native) async fn stop(path: &Path) -> Result<()> {
                 OpenOptions::new()
                     .write(true)
                     .custom_flags(libc::O_NOFOLLOW)
-                    .open(kill)?
-                    .write_all(b"1")?;
+                    .open(&kill)
+                    .inspect_err(log_io("open", &kill))?
+                    .write_all(b"1")
+                    .inspect_err(log_io("write", &kill))?;
                 forced = true;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -687,6 +734,36 @@ pub(in crate::native) async fn stop(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exited_docker_member_cannot_block_other_scopes_before_reaping() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let process = directory(&PathBuf::from(format!("/proc/{}", child.id()))).unwrap();
+        let pinned = descriptor(&process);
+        let mut info = std::mem::MaybeUninit::uninit();
+        // Wait for exit but keep the proc entry, like a Docker init that
+        // has not yet reaped its children.
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        let mounts = docker_mounts(&pinned);
+        child.wait().unwrap();
+        assert_eq!(waited, 0);
+        assert!(mounts.unwrap().is_none());
+
+        let live = directory(&PathBuf::from(format!("/proc/{}", std::process::id()))).unwrap();
+        assert!(
+            !docker_mounts(&descriptor(&live))
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     #[ignore = "requires CAP_SYS_ADMIN in a disposable mount namespace"]
