@@ -257,14 +257,9 @@ async fn cold_archive_child() -> Result<()> {
                     stage(&session, &interrupted, &descriptors, None, false, &stop),
                     async {
                         let resume = requests.recv().await.unwrap();
-                        let _storage = disk::lock(&state).await.unwrap();
+                        let _storage = crate::file_lock::exclusive(&state.join("storage.lock"),"busy").unwrap();
                         resume.cancel();
-                        while !fs::read_dir(data.join("runs"))
-                            .unwrap()
-                            .any(|entry| entry.unwrap().path().join(&descriptor.hash).exists())
-                        {
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
+                        foreground_waiter(&state).await;
                         fs::write(
                             state.join("node-budget.json"),
                             br#"{"slots":4,"limits":{"cpu":2,"diskMiB":128,"memoryMiB":1024},"nativeModeProtocol":1}"#,
@@ -320,6 +315,9 @@ async fn cold_archive_child() -> Result<()> {
         let compete = async {
             let resume = requests.recv().await.unwrap();
             wait_for_partial(&data).await?;
+            let staging = staging_tree(&data).unwrap();
+            assert_eq!(fs::read(staging.join(&extra.hash))?, b"extra");
+            assert_eq!(fs::read(staging.join(&descriptor.hash))?, b"part");
             {
                 let _storage = disk::lock(&state).await?;
                 assert_eq!(reclaim_for_foreground(&data, u64::MAX, &[]).await?, 0);

@@ -65,7 +65,15 @@ async fn download_admitted(
     prune(root, descriptor.bytes).await?;
     let directory = root.join("project-archives");
     let temporary = tempfile::NamedTempFile::new_in(&directory)?;
-    receive(&temporary, descriptor, response, stop, admit).await?;
+    admit(temporary.path(), ARCHIVE_STAGING_OVERHEAD)?;
+    receive(
+        tokio::fs::File::from_std(temporary.reopen()?),
+        descriptor,
+        response,
+        stop,
+        &mut |bytes| admit(temporary.path(), bytes),
+    )
+    .await?;
     tokio::fs::rename(temporary.path(), descriptor.path(root)).await?;
     tokio::fs::File::open(&directory).await?.sync_all().await?;
     Ok(tokio::fs::File::open(descriptor.path(root))
@@ -75,14 +83,12 @@ async fn download_admitted(
 }
 
 async fn receive(
-    temporary: &tempfile::NamedTempFile,
+    mut output: tokio::fs::File,
     descriptor: &Archive,
     response: reqwest::Response,
     stop: &CancellationToken,
-    admit: &mut (impl FnMut(&Path, u64) -> Result<()> + Send),
+    admit: &mut (impl FnMut(u64) -> Result<()> + Send),
 ) -> Result<()> {
-    admit(temporary.path(), ARCHIVE_STAGING_OVERHEAD)?;
-    let mut output = tokio::fs::File::from_std(temporary.reopen()?);
     let received = async {
         let mut stream = response.bytes_stream();
         let mut bytes = 0u64;
@@ -102,7 +108,7 @@ async fn receive(
             }
             for bytes in chunk.chunks(65536) {
                 check_preparing(stop)?;
-                admit(temporary.path(), bytes.len() as u64)?;
+                admit(bytes.len() as u64)?;
                 hash.update(bytes);
                 output.write_all(bytes).await?;
             }
@@ -435,20 +441,36 @@ async fn stage_files(
         .await?;
         let mut admission = admission.with_new_reservation(&reservation)?;
         let staging = staging.keep();
+
+        // Peer admission scans the receipt before the whole data tree,
+        // deduplicating by inode. Keep every filename stable between scans,
+        // even while another ZIP in this batch is still downloading.
+        for descriptor in &downloads {
+            check_preparing(stop)?;
+            admission.admit_archive(ARCHIVE_STAGING_OVERHEAD)?;
+            tokio::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(staging.join(&descriptor.hash))
+                .await?;
+        }
+
         drop(archive_guard);
         drop(storage_guard);
 
         let mut completed = 0;
         for descriptor in &downloads {
             let response = fetch_archive(session, descriptor, stop).await?;
-            let temporary = tempfile::NamedTempFile::new_in(&staging)?;
-            receive(&temporary, descriptor, response, stop, &mut |_, bytes| {
+            let file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(staging.join(&descriptor.hash))
+                .await?;
+            receive(file, descriptor, response, stop, &mut |bytes| {
                 admission.admit_archive(bytes)
             })
             .await?;
-            temporary
-                .persist_noclobber(staging.join(&descriptor.hash))
-                .map_err(|error| error.error)?;
             completed += descriptor.bytes;
             reservation.credit_completed(completed)?;
         }
