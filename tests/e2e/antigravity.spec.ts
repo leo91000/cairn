@@ -13,7 +13,7 @@ import {
 } from './fixtures'
 import { openSettings } from './navigation'
 
-const termsWarning = 'Google’s Antigravity terms prohibit signing in with a consumer Google account from third-party applications such as Cairn; Google may suspend the account. Prefer a Gemini API key or Google Cloud credentials.'
+const termsNotice = 'Google’s Antigravity terms let Cairn run Antigravity with your own Google account. Keep the account to yourself: the terms forbid sharing one account’s access between several people.'
 
 let existingAccountIds: Set<string>
 
@@ -181,7 +181,7 @@ test('Antigravity connects a Gemini API key, selects a model and runs a conversa
   expect(errors).toEqual([])
 })
 
-test('Antigravity shows Google’s terms and requires confirmation before a Google account sign-in', async ({ page, workspace }, testInfo) => {
+test('Antigravity notes Google’s terms and signs in with a Google account directly', async ({ page, workspace }, testInfo) => {
   test.setTimeout(90000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
@@ -192,20 +192,18 @@ test('Antigravity shows Google’s terms and requires confirmation before a Goog
   await dialog.getByRole('radio', { name: /Antigravity/ }).click()
   await dialog.getByLabel('Name', { exact: true }).fill('Personal Google')
   await dialog.getByRole('radiogroup', { name: 'Connection' }).getByRole('radio', { name: /^Google account/ }).click()
-  const warning = dialog.getByRole('alert').filter({ hasText: termsWarning })
-  await expect(warning).toBeVisible()
+  await expect(dialog.getByText(termsNotice, { exact: true })).toBeVisible()
+  await expect(dialog.getByRole('checkbox')).toHaveCount(0)
   const start = dialog.getByRole('button', { name: /Continue to sign-in/ })
-  await expect(start).toBeDisabled()
+  await expect(start).toBeEnabled()
   for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
     await page.setViewportSize({ width, height: 900 })
     await page.emulateMedia({ colorScheme })
     await page.screenshot({ path: testInfo.outputPath(`antigravity-terms-${width}.png`), animations: 'disabled' })
   }
 
-  // Nothing starts before the confirmation.
+  // Nothing starts before the owner continues.
   expect((await workspace.api('/api/accounts')).signIn ?? null).toBeNull()
-  await warning.getByRole('checkbox').check()
-  await expect(start).toBeEnabled()
   await start.click()
 
   const flow = page.getByRole('dialog', { name: 'Connect your Google account' })

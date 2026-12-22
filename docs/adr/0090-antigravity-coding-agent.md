@@ -199,7 +199,10 @@ outils refusés. Il attend que la session ACP annonce `compact` puis envoie
 `/compact` seul. Un message ordinaire commençant par une barre oblique reste
 du texte. L'action ne livre aucun message et ne lit pas la file. Elle échoue
 si la session manque, si les restrictions exigent `stream-json`, si la commande
-manque ou si la CLI ne confirme pas le résumé. Sur 1.6.0, une réussite produit
+manque ou si la CLI ne confirme pas le résumé. L'interface propose l'action
+d'après les seuls réglages figés (le bac à sable) : elle ne connaît pas la
+version d'`agy` du nœud. Une conversation avec des règles de refus que reprend
+un `agy` antérieur à 1.6.2 voit donc l'action refusée au lancement. Sur 1.6.0, une réussite produit
 `end_turn` avec des jetons de sortie, sans texte de réponse ni diagnostic
 d'échec. Un refus du modèle peut aussi produire `end_turn` avec un avertissement
 et sans jetons. Le test natif vérifie la présence de `<CONTEXT_SUMMARY>` à
@@ -243,9 +246,7 @@ et `agy -p /usage --output-format json` sur les versions antérieures,
 dans un HOME temporaire privé avec le seul jeton d'accès. La requête ne dépend
 pas de la durée du relevé et l'actualisation habituelle de Connexions affiche
 les résultats, gardés en mémoire jusqu'au redémarrage du manager ou à une
-reconnexion. Google ne prend pas en
-charge cet usage du mode non interactif par une application tierce pour les comptes
-grand public. Les outils exposent le dernier relevé aux agents autorisés et la
+reconnexion. Les outils exposent le dernier relevé aux agents autorisés et la
 vérification reste une action du propriétaire. Une clé API Gemini et un projet
 Google Cloud gardent leurs tableaux de bord Google.
 

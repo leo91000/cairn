@@ -574,7 +574,7 @@ class AccountsJourneyTest {
     }
 
     @Test
-    fun `an Antigravity Google account signs in only after the terms warning`() {
+    fun `an Antigravity Google account signs in directly beside the terms notice`() {
         val server = Accounts()
         journey(
             server,
