@@ -107,7 +107,8 @@ export function detectCaptchaFromMetadata({
   return { required: false, kind: null, reason: null }
 }
 
-export async function inspectPageCaptcha(page) {
+export async function inspectPageCaptcha(page, options = {}) {
+  const failClosed = Boolean(options.failClosed)
   const url = page.url()
   let title = ''
   try {
@@ -120,6 +121,7 @@ export async function inspectPageCaptcha(page) {
   const frameUrls = page.frames().map(frame => frame.url()).filter(Boolean)
 
   let domSignals = { selectors: [], text: '' }
+  let domInspectionError = null
   try {
     domSignals = await page.evaluate(() => {
       const checks = [
@@ -148,11 +150,39 @@ export async function inspectPageCaptcha(page) {
           selectors.push(selector)
       }
 
-      const text = (document.body?.textContent || '').slice(0, 4000)
+      // Collect visible text nodes (skipping scripts, styles, and hidden subtrees) so
+      // long hidden DOM prefixes cannot push a visible human-verification challenge out.
+      const ignoredTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'])
+      const chunks = []
+      let collectedLen = 0
+      if (document.body && typeof document.createTreeWalker === 'function') {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+        while (collectedLen < 64000) {
+          const textNode = walker.nextNode()
+          if (!textNode)
+            break
+          const parent = textNode.parentElement
+          if (!parent || ignoredTags.has(parent.tagName))
+            continue
+          const parentStyle = window.getComputedStyle(parent)
+          if (parentStyle.display === 'none' || parentStyle.visibility === 'hidden')
+            continue
+          const piece = (textNode.textContent || '').trim()
+          if (!piece)
+            continue
+          chunks.push(piece)
+          collectedLen += piece.length + 1
+        }
+      }
+
+      const text = chunks.length > 0
+        ? chunks.join(' ').slice(0, 64000)
+        : (document.body?.textContent || '').slice(0, 64000)
       return { selectors, text }
     })
   }
-  catch {
+  catch (error) {
+    domInspectionError = error
     domSignals = { selectors: [], text: '' }
   }
 
@@ -164,13 +194,20 @@ export async function inspectPageCaptcha(page) {
     text: domSignals.text,
   })
 
-  if (!result.required)
-    return null
-
-  return {
-    humanVerificationRequired: true,
-    kind: result.kind,
-    reason: result.reason,
-    directive: 'Stop interacting with this verification gate. Ask the user via cairn_workspace.ask_questions and report blocked via cairn_workspace.report_outcome.',
+  if (result.required) {
+    return {
+      humanVerificationRequired: true,
+      kind: result.kind,
+      reason: result.reason,
+      directive: 'Stop interacting with this verification gate. Ask the user via cairn_workspace.ask_questions and report blocked via cairn_workspace.report_outcome.',
+    }
   }
+
+  if (domInspectionError && failClosed) {
+    throw new Error(
+      'Could not verify whether this page displays a CAPTCHA or human-verification challenge; refusing to interact.',
+    )
+  }
+
+  return null
 }

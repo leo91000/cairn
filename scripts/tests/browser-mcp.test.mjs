@@ -476,7 +476,7 @@ describe('patchright browser MCP helpers', () => {
   it('recovers from closing the last tab, falls back when Chromium sandbox is unavailable, and cleans up after saveSession failure', async () => {
     const launchCalls = []
     let currentDir = null
-    let failPush = true
+    const failPush = true
     let releasedLease = null
     const session = new BrowserSession({
       syncEnabled: true,
@@ -537,7 +537,8 @@ describe('patchright browser MCP helpers', () => {
     })
     expect(nav2.result.isError).toBeUndefined()
 
-    // Failed saveSession reopens the SAME userDataDir (never orphaning plaintext cookies in /tmp).
+    // Failed saveSession must wipe the volatile directory and release the lease immediately
+    // without relaunching Chromium or revisiting authenticated URLs.
     const firstDir = currentDir
     const failedSave = await handler.dispatch({
       jsonrpc: '2.0',
@@ -546,10 +547,10 @@ describe('patchright browser MCP helpers', () => {
       params: { name: 'browser_save_session', arguments: {} },
     })
     expect(failedSave.result.isError).toBe(true)
-    expect(currentDir).toBe(firstDir)
+    await expect(stat(firstDir)).rejects.toThrow()
+    expect(releasedLease).toBe('lease-recovery')
 
-    // Subsequent close wipes the directory cleanly and handler.drain() resolves.
-    failPush = false
+    // Subsequent close is a clean no-op and handler.drain() resolves.
     const closed = await handler.dispatch({
       jsonrpc: '2.0',
       id: 5,
@@ -558,8 +559,6 @@ describe('patchright browser MCP helpers', () => {
     })
     await handler.drain()
     expect(closed.result.isError).toBeUndefined()
-    await expect(stat(firstDir)).rejects.toThrow()
-    expect(releasedLease).toBeNull()
   })
 
   it('releases the exclusive profile lease if close fails while uploading and supports structured browser_query', async () => {
@@ -870,5 +869,202 @@ describe('patchright browser MCP helpers', () => {
     finally {
       await rm(tmp, { recursive: true, force: true })
     }
+  })
+
+  it('enforces authority on network/page-errors/saveSession, redacts split OTPs, requires tmpfs, and fails closed on CAPTCHA inspection', async () => {
+    const { BrowserSession, resolveVolatileProfileRoot } = await import('../../deploy/browser/lib/session.mjs')
+    const { inspectPageCaptcha } = await import('../../deploy/browser/lib/captcha.mjs')
+
+    // 1. resolveVolatileProfileRoot refuses disk-backed Linux storage and accepts tmpfs.
+    await expect(
+      resolveVolatileProfileRoot({
+        platform: 'linux',
+        access: async () => {},
+        statfs: async () => ({ type: 0x58465342 }), // XFS (disk-backed)
+      }),
+    ).rejects.toThrow(/memory-backed/i)
+
+    const tmpfsRoot = await resolveVolatileProfileRoot({
+      platform: 'linux',
+      access: async () => {},
+      statfs: async p => ({ type: p === '/dev/shm' ? 0x01021994 : 0x58465342 }),
+    })
+    expect(tmpfsRoot).toBe('/dev/shm')
+
+    // 2. Revoked session cannot read network/page-errors and saveSession never relaunches or navigates.
+    let revoked = false
+    let launchCount = 0
+    const navigations = []
+    let launchedDir = null
+
+    function makePage(url) {
+      return {
+        url: () => url,
+        title: async () => 'Account',
+        isClosed: () => false,
+        frames: () => [{ url: () => url }],
+        on: () => {},
+        goto: async (u) => {
+          navigations.push(u)
+          url = u
+          return { status: () => 200 }
+        },
+        evaluate: async () => ({ selectors: [], text: '' }),
+        keyboard: { press: async () => {} },
+      }
+    }
+
+    const session = new BrowserSession({
+      syncEnabled: true,
+      loadChromium: async () => ({
+        launchPersistentContext: async (dir) => {
+          launchCount += 1
+          launchedDir = dir
+          const page = makePage('about:blank')
+          return {
+            setDefaultTimeout: () => {},
+            addInitScript: async () => {},
+            on: () => {},
+            pages: () => [page],
+            newPage: async () => page,
+            close: async () => {},
+          }
+        },
+      }),
+      profileOps: {
+        pullProfile: async () => ({ leaseId: 'lease-r6', revision: null, archive: null }),
+        heartbeatProfileLease: async () => {
+          if (revoked)
+            throw new Error('Browser access revoked (HTTP 403)')
+          return { ok: true }
+        },
+        pushProfile: async () => {
+          if (revoked)
+            throw new Error('Browser access revoked (HTTP 403)')
+          return { revision: 'rev-1' }
+        },
+        releaseProfileLease: async () => {},
+      },
+    })
+
+    await session.navigate({ url: 'https://portal.example.test/account' })
+    expect(launchCount).toBe(1)
+    revoked = true
+    await expect(session.getNetwork()).rejects.toThrow(/revoked/i)
+    await expect(stat(launchedDir)).rejects.toThrow()
+
+    // Separate session where heartbeat passes initially, then pushProfile is denied during saveSession:
+    // Chromium must NOT relaunch and must NOT revisit the authenticated URL.
+    let denyPush = false
+    let saveLaunchCount = 0
+    const saveNavs = []
+    let saveDir = null
+    const saveSession = new BrowserSession({
+      syncEnabled: true,
+      loadChromium: async () => ({
+        launchPersistentContext: async (dir) => {
+          saveLaunchCount += 1
+          saveDir = dir
+          const page = {
+            url: () => 'https://portal.example.test/secret-dashboard',
+            title: async () => 'Dashboard',
+            isClosed: () => false,
+            frames: () => [{ url: () => 'https://portal.example.test/secret-dashboard' }],
+            on: () => {},
+            goto: async (u) => {
+              saveNavs.push(u)
+              return { status: () => 200 }
+            },
+            evaluate: async () => ({ selectors: [], text: '' }),
+          }
+          return {
+            setDefaultTimeout: () => {},
+            addInitScript: async () => {},
+            on: () => {},
+            pages: () => [page],
+            newPage: async () => page,
+            close: async () => {},
+          }
+        },
+      }),
+      profileOps: {
+        pullProfile: async () => ({ leaseId: 'lease-save', revision: null, archive: null }),
+        heartbeatProfileLease: async () => ({ ok: true }),
+        pushProfile: async () => {
+          if (denyPush)
+            throw new Error('Browser lease lost (HTTP 409)')
+          return { revision: 'rev-save' }
+        },
+        releaseProfileLease: async () => {},
+      },
+    })
+    await saveSession.navigate({ url: 'https://portal.example.test/secret-dashboard' })
+    expect(saveLaunchCount).toBe(1)
+    expect(saveNavs.length).toBe(1)
+    denyPush = true
+    await expect(saveSession.saveSession()).rejects.toThrow(/lease lost/i)
+    expect(saveLaunchCount).toBe(1)
+    expect(saveNavs.length).toBe(1)
+    await expect(stat(saveDir)).rejects.toThrow()
+
+    // 3. CAPTCHA inspection fails closed on DOM inspection error and scans past 4,000 chars.
+    const brokenPage = {
+      url: () => 'https://portal.example.test/login',
+      title: async () => 'Login',
+      frames: () => [{ url: () => 'https://portal.example.test/login' }],
+      evaluate: async () => {
+        throw new Error('Execution context destroyed')
+      },
+    }
+    await expect(inspectPageCaptcha(brokenPage, { failClosed: true })).rejects.toThrow(/refusing to interact/i)
+
+    const longPrefixPage = {
+      url: () => 'https://portal.example.test/login',
+      title: async () => 'Login',
+      frames: () => [{ url: () => 'https://portal.example.test/login' }],
+      evaluate: async () => ({
+        selectors: [],
+        text: `${'a'.repeat(5000)} Please verify you are human to continue`,
+      }),
+    }
+    const detectedLong = await inspectPageCaptcha(longPrefixPage, { failClosed: true })
+    expect(detectedLong?.humanVerificationRequired).toBe(true)
+
+    // 4. browser_fill refuses autocomplete="one-time-code" / sensitive inputs.
+    const otpSession = new BrowserSession({
+      syncEnabled: false,
+      loadChromium: async () => ({
+        launchPersistentContext: async () => {
+          const page = {
+            url: () => 'https://portal.example.test/2fa',
+            title: async () => '2FA',
+            isClosed: () => false,
+            frames: () => [{ url: () => 'https://portal.example.test/2fa' }],
+            on: () => {},
+            evaluate: async () => ({ selectors: [], text: '' }),
+            locator: () => ({
+              first: () => ({
+                evaluate: async () => ({ isPassword: false, isSensitive: true, isCaptcha: false }),
+                fill: async () => {
+                  throw new Error('must not reach fill() on OTP field')
+                },
+              }),
+            }),
+          }
+          return {
+            setDefaultTimeout: () => {},
+            addInitScript: async () => {},
+            on: () => {},
+            pages: () => [page],
+            newPage: async () => page,
+            close: async () => {},
+          }
+        },
+      }),
+    })
+    await expect(
+      otpSession.fill({ selector: 'input[autocomplete="one-time-code"]', value: '123456' }),
+    ).rejects.toThrow(/browser_fill_secret/i)
+    await otpSession.close()
   })
 })

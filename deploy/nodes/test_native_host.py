@@ -1891,6 +1891,31 @@ host.offline_pool_operation(lambda _: host.checked(sys.executable, '-c', *sys.ar
                 self.assertTrue((install_dir / 'browsers' / sha_b / 'mcp-server.mjs').is_file())
                 mock_run.assert_called_once()
 
+    def test_workload_probe_qualifies_browser_runtime_under_workload_user(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            install_dir = root / 'install'
+            version_dir = install_dir / 'versions/v1'
+            (version_dir / 'tools').mkdir(parents=True)
+            (version_dir / 'tools/manifest.json').write_text(json.dumps(dict(
+                version=1, os='linux', arch='x86_64',
+                files=[{'path': 'bin/' + name} for name in TOOLS],
+            )))
+            browser_sha = 'e' * 64
+            (version_dir / 'release.json').write_text(json.dumps(release(browserSha256=browser_sha)))
+            with patch.object(host, 'INSTALL', install_dir), \
+                    patch.object(host.pwd, 'getpwnam', return_value=Mock(pw_uid=1234, pw_gid=5678)), \
+                    patch.object(host.os, 'chown'), \
+                    patch.object(host.subprocess, 'run') as run:
+                host.verify_workload_tools(version_dir)
+            browser_call = next(
+                call for call in run.call_args_list
+                if call.args[0] == [str(version_dir / 'cairn'), 'browser-mcp', '--check']
+            )
+            self.assertEqual(str(install_dir / 'browsers' / browser_sha), browser_call.kwargs['env']['CAIRN_BROWSER_DIR'])
+            self.assertEqual(1234, browser_call.kwargs['user'])
+            self.assertEqual(5678, browser_call.kwargs['group'])
+
     def test_unpack_browser_rejects_traversal_and_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

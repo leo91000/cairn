@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Stdio JSON-RPC 2.0 MCP server for Cairn's managed Patchright Chromium browser.
 
+import { execFileSync } from 'node:child_process'
+import { accessSync, constants as fsConstants } from 'node:fs'
 import process from 'node:process'
 import readline from 'node:readline'
 import { BrowserSession } from './lib/session.mjs'
@@ -160,7 +162,33 @@ export function createHandler(session = new BrowserSession()) {
   }
 }
 
+async function runSelfCheck() {
+  const mod = await import('patchright')
+  const chromium = mod.chromium ?? mod.default?.chromium
+  if (!chromium || typeof chromium.executablePath !== 'function')
+    throw new Error('Patchright Chromium module is unavailable.')
+  const executable = chromium.executablePath()
+  if (!executable)
+    throw new Error('Patchright Chromium executable path is empty.')
+  accessSync(executable, fsConstants.X_OK)
+  execFileSync(executable, ['--version'], {
+    timeout: 15000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+}
+
 async function main() {
+  if (process.argv.includes('--check')) {
+    try {
+      await runSelfCheck()
+      process.exit(0)
+    }
+    catch (error) {
+      process.stderr.write(`cairn_browser self-check failed: ${error?.message || error}\n`)
+      process.exit(1)
+    }
+  }
+
   if (!process.env.CAIRN_MCP_ORIGIN || !process.env.CAIRN_MCP_RUN_TOKEN) {
     process.stderr.write(
       'cairn_browser requires an authorized Cairn conversation run token (CAIRN_MCP_ORIGIN and CAIRN_MCP_RUN_TOKEN).\n',

@@ -741,12 +741,20 @@ def verify_workload_tools(directory):
         os.chown(home, workload.pw_uid, workload.pw_gid)
         environment = {'PATH': str(directory / 'tools/bin') + ':/usr/bin:/bin', 'HOME': str(home), 'LANG': 'C.UTF-8',
                        'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}
-        executables = [(directory / 'cairn', '--version')]
+        commands = [[str(directory / 'cairn'), '--version']]
         for entry in tool_inventory(json.loads((directory / 'tools/manifest.json').read_text())):
             argument = '--help' if entry['path'] == 'bin/codex-code-mode-host' else '--version'
-            executables.append((directory / 'tools' / entry['path'], argument))
-        for executable, argument in executables:
-            subprocess.run([str(executable), argument], check=True, timeout=30, cwd=home,
+            commands.append([str(directory / 'tools' / entry['path']), argument])
+        release_path = directory / 'release.json'
+        if release_path.is_file():
+            release = json.loads(release_path.read_text())
+            browser_sha = release.get('browserSha256')
+            if browser_sha:
+                browser_dir = INSTALL / 'browsers' / browser_sha
+                environment['CAIRN_BROWSER_DIR'] = str(browser_dir)
+                commands.append([str(directory / 'cairn'), 'browser-mcp', '--check'])
+        for command in commands:
+            subprocess.run(command, check=True, timeout=30, cwd=home,
                            user=workload.pw_uid, group=workload.pw_gid, extra_groups=[], env=environment,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

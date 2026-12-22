@@ -283,14 +283,13 @@ original identity through drain. The supervisor switches versions, starts
 the daemon with the new `APP_RUNTIME_ID` and checks health before completing
 maintenance.
 
-Older protocol 3 supervisors can keep receiving heartbeat 409 responses
-without logging an update when only the ID changed. Deploying a release
-with a new binary digest (including the release embedding this supervisor
-fix) lets those nodes update normally. To handle future ID-only changes,
-or to recover if the digests still match, refresh the supervisor once
-using steps 1 and 2 below after the manager serves the fix. Check that the
-runtime ID matches the manager and the node becomes ready. Do not edit
-`release.json` or remove the node identity.
+Older protocol 3 (and earlier) supervisors cannot update automatically to a
+protocol 4 manager: `/internal/nodes/native-release` rejects pre-v4 requests
+with HTTP 422 (`native_supervisor_incompatible`) before serving artifacts.
+Refresh every pre-v4 node's supervisor once using steps 1 and 2 below after the
+manager serves the protocol 4 release. Check that the runtime ID matches the
+manager and the node becomes ready. Do not edit `release.json` or remove the
+node identity.
 
 After a transport failure or HTTP 408, 429 or 5xx, the supervisor retries after
 3, 6, 12 and then at most 15 seconds between attempts. Other failures, including
@@ -298,11 +297,17 @@ protocol refusal and integrity errors, retain the five-minute delay. A successfu
 cycle resets the backoff. Manager downtime, transfer time, drain and startup
 add to these intervals.
 
-**Existing nodes, including protocol 3 and protocol 4 nodes**, keep their installed schedule
-until you refresh and reload the supervisor using steps 1 and 2 below, once
-the manager serves the updated script. A runtime update alone leaves the
-supervisor unchanged. A compatible supervisor can still use the old schedule
-without showing a warning.
+**Existing protocol 4 nodes** keep their installed schedule until you refresh
+and reload the supervisor using steps 1 and 2 below, once the manager serves
+the updated script. A runtime update alone leaves the supervisor unchanged.
+**Managed browser runtime prerequisites**: the supervisor qualifies the
+extracted Patchright Chromium binary under `cairn-workload` via
+`cairn browser-mcp --check` before activating a release. Native Linux hosts must
+provide standard Chromium runtime shared libraries (`libnss3`, `libnspr4`,
+`libatk1.0-0`, `libatk-bridge2.0-0`, `libcups2`, `libdrm2`, `libxkbcommon0`,
+`libxcomposite1`, `libxdamage1`, `libxfixes3`, `libxrandr2`, `libgbm1`,
+`libpango-1.0-0`, `libcairo2`, and `libasound2` or `libasound2t64`). If any
+library is missing, enrollment or update fails explicitly during qualification.
 
 The combined tool and managed browser bundles require native host protocol 4. If an authenticated
 supervisor omits `nativeHostProtocol` or reports an incompatible protocol,

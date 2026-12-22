@@ -97,14 +97,20 @@ async function main() {
         'content-security-policy': 'default-src \'self\'; script-src \'none\'',
         'set-cookie': 'cairn_smoke_session=authenticated-ok; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax',
       })
-      res.end('<!doctype html><title>Cairn Patchright Smoke</title><h1>Portal Ready</h1><input id="pw" type="password" value="never-leak">')
+      res.end('<!doctype html><title>Cairn Patchright Smoke</title><h1>Portal Ready</h1><input id="pw" type="password" value="never-leak"><div class="otp-group"><input id="otp1" maxlength="1" inputmode="numeric" value="4"><input id="otp2" maxlength="1" inputmode="numeric" value="2"></div>')
+      return
+    }
+
+    if (req.url === '/storage') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Storage</title><p id="ls"></p><script>if(!localStorage.getItem("cairn_smoke_ls")){localStorage.setItem("cairn_smoke_ls","persisted-ls-ok")}document.getElementById("ls").textContent=localStorage.getItem("cairn_smoke_ls")||"MISSING"</script>')
       return
     }
 
     if (req.url === '/whoami') {
       const cookie = req.headers.cookie || ''
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>WhoAmI</title><p id="cookie">${cookie.includes('cairn_smoke_session=authenticated-ok') ? 'LOGGED_IN' : 'ANON'}</p>`)
+      res.end(`<!doctype html><title>WhoAmI</title><p id="cookie">${cookie.includes('cairn_smoke_session=authenticated-ok') ? 'LOGGED_IN' : 'ANON'}</p><p id="ls"></p><script>document.getElementById("ls").textContent=localStorage.getItem("cairn_smoke_ls")||"MISSING"</script>`)
       return
     }
 
@@ -181,6 +187,18 @@ async function main() {
   }
 
   try {
+    // 0. Native-node readiness self-check (`cairn browser-mcp --check`) must verify Chromium offline.
+    const selfCheck = spawn(binary, ['browser-mcp', '--check'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: '/nonexistent/project-playwright' },
+    })
+    let checkStderr = ''
+    selfCheck.stderr.on('data', (chunk) => {
+      checkStderr += chunk.toString()
+    })
+    const checkCode = await new Promise(resolve => selfCheck.once('exit', resolve))
+    assert.equal(checkCode, 0, `cairn browser-mcp --check must succeed: ${checkStderr}`)
+
     // 1. Without a run token, cairn browser-mcp must refuse immediately.
     const ungranted = spawnMcp()
     const ungrantedCode = await new Promise(resolve => ungranted.child.once('exit', resolve))
@@ -203,12 +221,20 @@ async function main() {
 
       const queried = await session1.rpc('tools/call', {
         name: 'browser_query',
-        arguments: { selector: 'h1, #pw', all: true },
+        arguments: { selector: 'h1, #pw, #otp1, #otp2', all: true },
       })
       assert.equal(queried.result?.isError, undefined, `browser_query succeeded: ${JSON.stringify(queried)}`)
       const matches = queried.result?.structuredContent?.matches ?? []
       assert.equal(matches[0]?.text, 'Portal Ready')
       assert.equal(matches[1]?.value, '[REDACTED]')
+      assert.equal(matches[2]?.value, '[REDACTED]', 'split OTP digit 1 must be redacted')
+      assert.equal(matches[3]?.value, '[REDACTED]', 'split OTP digit 2 must be redacted')
+
+      // Persist a localStorage entry on the same origin to verify cross-session storage restore.
+      const storageNav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/storage` } })
+      assert.equal(storageNav.result?.isError, undefined, `storage navigate succeeded: ${JSON.stringify(storageNav)}`)
+      const storageCheck = await session1.rpc('tools/call', { name: 'browser_query', arguments: { selector: '#ls' } })
+      assert.equal(storageCheck.result?.structuredContent?.matches?.[0]?.text, 'persisted-ls-ok')
 
       // CAPTCHA / human verification gate must be detected AND block browser_press before interacting.
       const captcha = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/captcha` } })
@@ -237,8 +263,9 @@ async function main() {
       await session2.rpc('initialize', { protocolVersion: '2025-03-26' })
       const whoami = await session2.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
       assert.equal(whoami.result?.isError, undefined, `session 2 navigate succeeded: ${JSON.stringify(whoami)}`)
-      const check = await session2.rpc('tools/call', { name: 'browser_query', arguments: { selector: '#cookie' } })
+      const check = await session2.rpc('tools/call', { name: 'browser_query', arguments: { selector: '#cookie, #ls', all: true } })
       assert.equal(check.result?.structuredContent?.matches?.[0]?.text, 'LOGGED_IN', 'session 2 restored HttpOnly cookie from persisted profile')
+      assert.equal(check.result?.structuredContent?.matches?.[1]?.text, 'persisted-ls-ok', 'session 2 restored localStorage from persisted profile')
       const closed = await session2.rpc('tools/call', { name: 'browser_close', arguments: {} })
       assert.equal(closed.result?.isError, undefined, 'session 2 closed cleanly')
     }

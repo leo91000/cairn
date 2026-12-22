@@ -100,7 +100,8 @@ where
         };
     }
     if args.first().is_some_and(|arg| arg == "browser-mcp") {
-        return match cairn_installation::browser_profiles::run_mcp_command() {
+        let check = args.iter().skip(1).any(|arg| arg == "--check");
+        return match cairn_installation::browser_profiles::run_mcp_command(check) {
             Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
             Err(error) => {
                 eprintln!("{}", error.message);

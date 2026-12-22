@@ -859,6 +859,12 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
         path_property(launch.temporary)?
     ));
     property("ReadWritePaths=+/tmp".into());
+    if !administrator {
+        // Give each protected native unit its own RAM-backed tmpfs at /dev/shm so
+        // decrypted browser profiles never touch disk and are discarded on exit.
+        property("TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev".into());
+        property("ReadWritePaths=+/dev/shm".into());
+    }
     if let (Some(docker_data), Some(docker_runtime)) = (launch.docker_data, launch.docker_runtime) {
         for (source, target) in [
             (docker_data.to_owned(), "/var/lib/cairn-docker"),

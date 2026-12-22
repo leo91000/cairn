@@ -35,7 +35,7 @@ fn open_export_sync(path: &Path, root: &Path) -> Result<std::fs::File> {
         let Component::Normal(name) = component else {
             return Err(Error::bad("Invalid artifact path."));
         };
-        if name.as_bytes().starts_with(b"cairn-browser-") {
+        if name.as_bytes().starts_with(b"cairn-browser-profile-") {
             return Err(Error::forbidden(
                 "Managed browser profile files cannot be published as artifacts.",
             ));

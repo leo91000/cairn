@@ -1228,6 +1228,10 @@ fn directs_by_key(db: &Db<'_>, row: &RuleRow, input: &ListHookRulesInput) -> Res
     let (Some(agent), None) = (input.agent_id, input.instance_id) else {
         return Ok(false);
     };
+    directs_by_key_for_agent(db, row, &agent.to_string())
+}
+
+fn directs_by_key_for_agent(db: &Db<'_>, row: &RuleRow, agent_id: &str) -> Result<bool> {
     let Some(version) = db.hook_rule_version(&row.id, row.version)? else {
         return Ok(false);
     };
@@ -1237,7 +1241,32 @@ fn directs_by_key(db: &Db<'_>, row: &RuleRow, input: &ListHookRulesInput) -> Res
     });
     Ok(directs
         && engine::conversations::keyed_agents(db, &row.creator_account_id)?
-            .contains(&agent.to_string()))
+            .iter()
+            .any(|id| id == agent_id))
+}
+
+/// Returns every live hook rule that can invoke, start, or direct conversations of `agent_id`
+/// (including rules directing conversations by key, per ADR-0075). Preserves distinct rule
+/// entries even when two rules share a display name.
+pub(crate) fn agent_audience_names(db: &Db<'_>, agent_id: &str) -> Result<Vec<String>> {
+    let direct_ids = db.hook_rules_using(Some(agent_id), None)?;
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for row in db.hook_rules()? {
+        if row.membership_ended_at.is_some() {
+            continue;
+        }
+        if !direct_ids.contains(&row.id) && !directs_by_key_for_agent(db, &row, agent_id)? {
+            continue;
+        }
+        let name = db
+            .hook_rule_version(&row.id, row.version)?
+            .map(|v| v.definition.name)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| row.id.clone());
+        entries.push((name, row.id));
+    }
+    entries.sort();
+    Ok(entries.into_iter().map(|(name, _)| name).collect())
 }
 
 pub(crate) async fn versions(

@@ -1275,7 +1275,8 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
         "deleting profile after direct run revocation must not 409: {del_body}"
     );
 
-    // 6. Artifact export refuses managed browser profile paths even under /tmp.
+    // 6. Artifact export refuses managed browser profile paths even under /tmp,
+    // while continuing to allow ordinary workspace files starting with `cairn-browser-`.
     let tmp_profile_dir = tempfile::Builder::new()
         .prefix("cairn-browser-profile-")
         .tempdir_in("/tmp")
@@ -1288,6 +1289,301 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
             .unwrap_err();
     assert_eq!(
         export_err.status, 403,
-        "artifact export must forbid cairn-browser-* paths"
+        "artifact export must forbid cairn-browser-profile-* paths"
+    );
+
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let report_file = workspace_dir.path().join("cairn-browser-report.pdf");
+    std::fs::write(&report_file, b"%PDF-1.4\n").unwrap();
+    let allowed =
+        cairn_installation::artifacts::file::open_export(&report_file, workspace_dir.path())
+            .await
+            .expect("ordinary cairn-browser-* deliverable in workspace must be allowed");
+    assert_eq!(allowed.metadata().unwrap().len(), 9);
+}
+
+#[tokio::test]
+async fn interrupted_commit_keeps_profile_consistent_and_failed_delete_preserves_and_retries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let s = service(root.path()).await;
+    let app = relay_fixture::router(s.clone()).await.unwrap();
+
+    let agent = s
+        .agent_fixture(
+            json!({ "name": "Resilient Browser", "access": { "browser": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let agent_id = agent["id"].as_str().unwrap().to_owned();
+
+    // Seed initial profile revision 1.
+    let (chat1, _, token1) = start_active_run(&s, &agent_id, "codex", false).await;
+    let (_, p1) = profile_channel(&app, &token1, json!({ "action": "pull_start" })).await;
+    let lease1 = p1["leaseId"].as_str().unwrap().to_owned();
+    let v1 = b"initial-profile-v1";
+    let (c1_status, _) = profile_channel(
+        &app,
+        &token1,
+        json!({
+            "action": "push_commit",
+            "leaseId": lease1,
+            "release": true,
+            "totalBytes": v1.len(),
+            "sha256": sha256_hex(v1),
+            "data": STANDARD.encode(v1),
+        }),
+    )
+    .await;
+    assert_eq!(c1_status, StatusCode::OK);
+    s.mcps.revoke_run(&s, &chat1).await.unwrap();
+    s.store
+        .change_run(
+            &chat1,
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                1,
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Start a second run, initiate push_commit, and abort the caller future mid-flight.
+    let (chat2, _, token2) = start_active_run(&s, &agent_id, "codex", false).await;
+    let (_, p2) = profile_channel(&app, &token2, json!({ "action": "pull_start" })).await;
+    let lease2 = p2["leaseId"].as_str().unwrap().to_owned();
+    let v2 = b"updated-profile-v2";
+    let app_clone = app.clone();
+    let token2_clone = token2.clone();
+    let commit_task = tokio::spawn(async move {
+        profile_channel(
+            &app_clone,
+            &token2_clone,
+            json!({
+                "action": "push_commit",
+                "leaseId": lease2,
+                "release": true,
+                "totalBytes": v2.len(),
+                "sha256": sha256_hex(v2),
+                "data": STANDARD.encode(v2),
+            }),
+        )
+        .await
+    });
+    tokio::task::yield_now().await;
+    commit_task.abort();
+    let _ = commit_task.await;
+    // Allow any detached commit task to finish cleanly.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    s.mcps.revoke_run(&s, &chat2).await.unwrap();
+    s.store
+        .change_run(
+            &chat2,
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                1,
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Subsequent pull MUST succeed and decrypt either v1 or v2 cleanly (never missing ciphertext!).
+    let (chat3, _, token3) = start_active_run(&s, &agent_id, "codex", false).await;
+    let (p3_status, p3_out) =
+        profile_channel(&app, &token3, json!({ "action": "pull_start" })).await;
+    assert_eq!(
+        p3_status,
+        StatusCode::OK,
+        "profile must remain readable after aborted commit: {p3_out}"
+    );
+    let pulled_bytes = STANDARD.decode(p3_out["data"].as_str().unwrap()).unwrap();
+    assert!(
+        pulled_bytes == v1 || pulled_bytes == v2,
+        "pulled profile must be intact v1 or v2"
+    );
+    let lease3 = p3_out["leaseId"].as_str().unwrap().to_owned();
+    let (rel_status, _) = profile_channel(
+        &app,
+        &token3,
+        json!({ "action": "release", "leaseId": lease3 }),
+    )
+    .await;
+    assert_eq!(rel_status, StatusCode::OK);
+    s.mcps.revoke_run(&s, &chat3).await.unwrap();
+    s.store
+        .change_run(
+            &chat3,
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                1,
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Make browser-profiles directory read-only (0500) -> DELETE must report error AND keep profile intact.
+    // (Skip chmod assertion only if running as uid 0 where root bypasses 0500.)
+    if unsafe { libc::geteuid() } != 0 {
+        let profiles_dir = s.config.data_dir.join("browser-profiles");
+        std::fs::set_permissions(&profiles_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let (fail_status, fail_body) = http_call(
+            &app,
+            None,
+            "DELETE",
+            &format!("/api/agents/{agent_id}/browser-profile"),
+            Value::Null,
+        )
+        .await;
+        std::fs::set_permissions(&profiles_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            fail_status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "read-only profile dir must report deletion failure: {fail_body}"
+        );
+
+        // Metadata and ciphertext must still be intact before retry.
+        let (st_status, st_body) = http_call(
+            &app,
+            None,
+            "GET",
+            &format!("/api/agents/{agent_id}/browser-profile"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_status, StatusCode::OK);
+        assert_eq!(st_body["hasProfile"], true);
+
+        // Retry after restoring 0700 succeeds and removes the encrypted file.
+        let (ok_status, ok_body) = http_call(
+            &app,
+            None,
+            "DELETE",
+            &format!("/api/agents/{agent_id}/browser-profile"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
+        assert_eq!(ok_body["deleted"], true);
+    }
+}
+
+#[tokio::test]
+async fn preview_hook_rules_includes_directs_by_key_and_preserves_distinct_same_name_rules() {
+    let root = tempfile::tempdir().unwrap();
+    let s = service(root.path()).await;
+    let app = relay_fixture::router(s.clone()).await.unwrap();
+
+    let agent_a = s
+        .agent_fixture(
+            json!({ "name": "Agent A", "access": { "browser": false } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let agent_a_id = agent_a["id"].as_str().unwrap().to_owned();
+    let agent_b = s
+        .agent_fixture(
+            json!({ "name": "Agent B", "access": { "browser": false } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let agent_b_id = agent_b["id"].as_str().unwrap().to_owned();
+
+    // Bind a conversation key owned by fixture-owner to a chat running Agent A.
+    let (keyed_chat, _, _) = start_active_run(&s, &agent_a_id, "codex", false).await;
+    let chat_for_key = keyed_chat.clone();
+    let agent_a_for_key = agent_a_id.clone();
+    s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "INSERT INTO hook_rule_conversations(chat_id, creator_account_id, key, agent_id, rule_id, origin, created_at) \
+                 VALUES(?1, 'fixture-owner', 'shared-key', ?2, 'seed-rule', '{}', 1)",
+                rusqlite::params![chat_for_key, agent_a_for_key],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Create TWO distinct hook rules with identical name "Daily Check" targeting Agent A directly,
+    // plus ONE rule executed by Agent B that starts-or-steers by key (which reaches Agent A!).
+    for (idx, body) in [
+        json!({
+            "definition": {
+                "name": "Daily Check",
+                "trigger": { "type": "clock", "cron": "0 8 * * *", "timezone": "UTC" },
+                "executionAgentId": agent_a_id,
+                "limits": { "triggeringsPerHour": 2, "conversationsPerHour": 2 },
+                "steps": [],
+                "handler": { "tools": [] },
+                "code": "await cairn.startAgent({ prompt: 'a1' });"
+            },
+            "enabled": true
+        }),
+        json!({
+            "definition": {
+                "name": "Daily Check",
+                "trigger": { "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" },
+                "executionAgentId": agent_a_id,
+                "limits": { "triggeringsPerHour": 2, "conversationsPerHour": 2 },
+                "steps": [],
+                "handler": { "tools": [] },
+                "code": "await cairn.startAgent({ prompt: 'a2' });"
+            },
+            "enabled": true
+        }),
+        json!({
+            "definition": {
+                "name": "Key Steerer",
+                "trigger": { "type": "clock", "cron": "0 10 * * *", "timezone": "UTC" },
+                "executionAgentId": agent_b_id,
+                "limits": { "triggeringsPerHour": 2, "conversationsPerHour": 2 },
+                "steps": [{
+                    "type": "action",
+                    "id": "steer",
+                    "action": {
+                        "type": "startAgent",
+                        "agentId": agent_b_id,
+                        "prompt": { "type": "literal", "value": "steer" },
+                        "key": { "type": "literal", "value": "shared-key" },
+                        "ifBound": "steer",
+                        "deduplicationKey": { "type": "literal", "value": "dedup-1" }
+                    }
+                }]
+            },
+            "enabled": true
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (st, res) = http_call(&app, None, "POST", "/api/hook-rules", body).await;
+        assert_eq!(st, StatusCode::OK, "rule {idx} failed: {res}");
+    }
+
+    let current_a = s.store.agent(&agent_a_id).await.unwrap().unwrap();
+    let mut updated_settings = serde_json::to_value(&current_a.settings).unwrap();
+    updated_settings["access"]["browser"] = json!(true);
+    let (prev_status, prev_body) = http_call(
+        &app,
+        None,
+        "POST",
+        &format!("/api/agents/{agent_a_id}/preview"),
+        json!({
+            "agentId": agent_a_id,
+            "revision": current_a.revision,
+            "settings": updated_settings,
+            "review": {},
+        }),
+    )
+    .await;
+    assert_eq!(prev_status, StatusCode::OK, "{prev_body}");
+    assert_eq!(
+        prev_body["hookRules"],
+        json!(["Daily Check", "Daily Check", "Key Steerer"]),
+        "preview.hookRules must include directs_by_key rules and preserve distinct identically named rules: {prev_body}"
     );
 }

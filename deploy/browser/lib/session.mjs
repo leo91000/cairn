@@ -11,6 +11,7 @@ import {
   constants as fsConstants,
   mkdir,
   mkdtemp,
+  statfs,
 } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -94,17 +95,34 @@ async function launchPersistentContextWithFallback(chromium, userDataDir) {
   }
 }
 
-async function resolveVolatileProfileRoot() {
-  // Prefer RAM-backed /dev/shm on Linux so decrypted browser session files never touch
-  // persistent disk or /tmp (Cairn's artifact exporter also blocks cairn-browser-* paths).
-  if (process.platform === 'linux') {
-    try {
-      await access('/dev/shm', fsConstants.W_OK | fsConstants.X_OK)
-      return '/dev/shm'
+// Linux kernel superblock magic values for RAM-backed filesystems (tmpfs, ramfs).
+const MEMORY_FS_MAGICS = new Set([0x01021994, 0x858458F6])
+
+export async function resolveVolatileProfileRoot(options = {}) {
+  if (typeof options.volatileRoot === 'string' && options.volatileRoot.length > 0)
+    return options.volatileRoot
+
+  const platform = options.platform || process.platform
+  const checkAccess = options.access || access
+  const checkStatfs = options.statfs || statfs
+  const candidates = platform === 'linux' ? ['/dev/shm', os.tmpdir()] : [os.tmpdir()]
+
+  if (platform === 'linux') {
+    for (const candidate of candidates) {
+      try {
+        await checkAccess(candidate, fsConstants.W_OK | fsConstants.X_OK)
+        const fsInfo = await checkStatfs(candidate)
+        if (MEMORY_FS_MAGICS.has(Number(fsInfo?.type)))
+          return candidate
+      }
+      catch {
+        // Try next candidate.
+      }
     }
-    catch {
-      // Fall back to os.tmpdir() when /dev/shm is unavailable.
-    }
+
+    throw new Error(
+      'Refusing to open browser profile: no writable memory-backed (tmpfs/ramfs) directory is available at /dev/shm or tmpdir, so decrypted browser storage will not be written to persistent disk.',
+    )
   }
 
   return os.tmpdir()
@@ -114,6 +132,7 @@ export class BrowserSession {
   constructor(options = {}) {
     this.loadChromium = options.loadChromium || loadPatchright
     this.syncEnabled = options.syncEnabled ?? true
+    this.volatileRoot = options.volatileRoot || null
     this.profileOps = options.profileOps || {
       pullProfile,
       pushProfile,
@@ -146,6 +165,8 @@ export class BrowserSession {
     this.tempBase = null
     this.leaseId = null
     this.dirty = false
+    this.network = []
+    this.pageErrors = []
     this.snapshotRefs.clear()
     if (context)
       await context.close().catch(() => {})
@@ -168,7 +189,7 @@ export class BrowserSession {
   }
 
   async requireNoCaptchaGate(page) {
-    const captcha = await inspectPageCaptcha(page)
+    const captcha = await inspectPageCaptcha(page, { failClosed: true })
     if (captcha)
       throw new Error(`${captcha.reason} ${captcha.directive}`)
   }
@@ -223,7 +244,7 @@ export class BrowserSession {
       }
     }
 
-    const tempRoot = await resolveVolatileProfileRoot()
+    const tempRoot = await resolveVolatileProfileRoot({ volatileRoot: this.volatileRoot })
     const tempBase = await mkdtemp(path.join(tempRoot, 'cairn-browser-profile-'))
     await chmod(tempBase, 0o700)
     const userDataDir = path.join(tempBase, 'profile')
@@ -453,6 +474,44 @@ export class BrowserSession {
         const signature = `${id} ${name} ${className} ${labelText}`.toLowerCase()
         const isCaptcha = captchaWords.some(word => signature.includes(word))
 
+        const isSensitiveInput = (() => {
+          if (tag !== 'input' && tag !== 'textarea')
+            return false
+          if (type === 'password')
+            return true
+          const ac = (el.getAttribute('autocomplete') || '').toLowerCase()
+          if (
+            ac.includes('one-time-code')
+            || ac.includes('password')
+            || ac.includes('cc-csc')
+            || ac.includes('cc-number')
+          ) {
+            return true
+          }
+
+          const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
+          if (sensitiveRe.test(signature))
+            return true
+          const maxLenAttr = el.getAttribute('maxlength')
+          if (maxLenAttr === '1') {
+            const inputMode = (el.getAttribute('inputmode') || '').toLowerCase()
+            const pattern = el.getAttribute('pattern') || ''
+            if (inputMode === 'numeric' || type === 'tel' || type === 'number' || /0-9|\\d/.test(pattern))
+              return true
+            const group = el.closest('fieldset, [role="group"], form, div, section')
+            if (group) {
+              const singleInputs = group.querySelectorAll('input[maxlength="1"]').length
+              if (singleInputs >= 4)
+                return true
+              const groupMeta = `${group.id || ''} ${typeof group.className === 'string' ? group.className : ''} ${group.getAttribute('aria-label') || ''}`
+              if (sensitiveRe.test(groupMeta) || /\b(?:code|verif|auth|digit)\b/i.test(groupMeta))
+                return true
+            }
+          }
+
+          return false
+        })()
+
         const entry = {
           ref,
           tag,
@@ -462,10 +521,11 @@ export class BrowserSession {
           label: labelText.slice(0, 160) || undefined,
           disabled: Boolean(el.disabled) || undefined,
           isCaptcha: isCaptcha || undefined,
+          isSensitive: isSensitiveInput || undefined,
         }
         if (tag === 'input' || tag === 'textarea' || tag === 'select') {
-          if (type === 'password')
-            entry.value = el.value ? '[PASSWORD]' : ''
+          if (isSensitiveInput)
+            entry.value = el.value ? '[REDACTED]' : ''
           else if (type === 'checkbox' || type === 'radio')
             entry.checked = Boolean(el.checked)
           else
@@ -500,12 +560,51 @@ export class BrowserSession {
 
   async inspectTarget(locator, timeoutMs = DEFAULT_TIMEOUT_MS) {
     return locator.evaluate((el) => {
+      const tag = String(el.tagName || '').toLowerCase()
       const type = String(el.type || el.getAttribute?.('type') || '').toLowerCase()
       const classAttr = el.getAttribute?.('class') || ''
-      const check = `${el.id || ''} ${classAttr} ${el.getAttribute?.('name') || ''} ${el.getAttribute?.('aria-label') || ''}`.toLowerCase()
+      const id = el.id || ''
+      const labelText = el.getAttribute?.('aria-label')
+        || (id ? document.querySelector(`label[for="${CSS.escape(id)}"]`)?.textContent?.trim() : '')
+        || el.getAttribute?.('placeholder')
+        || el.getAttribute?.('title')
+        || ''
+      const check = `${id} ${classAttr} ${el.getAttribute?.('name') || ''} ${labelText}`.toLowerCase()
       const isCaptcha = ['captcha', 'turnstile', 'recaptcha', 'hcaptcha', 'altcha', 'arkose'].some(word => check.includes(word))
         || Boolean(el.closest?.('.cf-turnstile, .g-recaptcha, .h-captcha, altcha-widget, #challenge-running, #challenge-stage, [data-captcha], [data-sitekey]'))
-      return { isPassword: type === 'password', isCaptcha }
+
+      let isSensitive = type === 'password'
+      if (!isSensitive && (tag === 'input' || tag === 'textarea')) {
+        const ac = String(el.getAttribute?.('autocomplete') || '').toLowerCase()
+        const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
+        if (
+          ac.includes('one-time-code')
+          || ac.includes('password')
+          || ac.includes('cc-csc')
+          || ac.includes('cc-number')
+          || sensitiveRe.test(check)
+        ) {
+          isSensitive = true
+        }
+        else if (el.getAttribute?.('maxlength') === '1') {
+          const inputMode = String(el.getAttribute?.('inputmode') || '').toLowerCase()
+          const pattern = el.getAttribute?.('pattern') || ''
+          if (inputMode === 'numeric' || type === 'tel' || type === 'number' || /0-9|\\d/.test(pattern)) {
+            isSensitive = true
+          }
+          else {
+            const group = el.closest?.('fieldset, [role="group"], form, div, section')
+            if (group) {
+              const singleInputs = group.querySelectorAll('input[maxlength="1"]').length
+              const groupMeta = `${group.id || ''} ${typeof group.className === 'string' ? group.className : ''} ${group.getAttribute?.('aria-label') || ''}`
+              if (singleInputs >= 4 || sensitiveRe.test(groupMeta) || /\b(?:code|verif|auth|digit)\b/i.test(groupMeta))
+                isSensitive = true
+            }
+          }
+        }
+      }
+
+      return { isPassword: type === 'password', isSensitive, isCaptcha }
     }, undefined, { timeout: timeoutMs })
   }
 
@@ -542,8 +641,8 @@ export class BrowserSession {
     const targetInfo = await this.inspectTarget(locator, timeoutMs)
     if (targetInfo.isCaptcha)
       throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
-    if (targetInfo.isPassword)
-      throw new Error('Password inputs cannot be filled with browser_fill. Use browser_fill_secret with a Cairn secret reference (for example 1Password op://...).')
+    if (targetInfo.isPassword || targetInfo.isSensitive)
+      throw new Error('Credential, password, OTP, and PIN inputs cannot be filled with browser_fill. Use browser_fill_secret with a Cairn secret reference (for example 1Password op://...).')
 
     this.dirty = true
     await locator.fill(value, { timeout: timeoutMs })
@@ -715,7 +814,9 @@ export class BrowserSession {
     throw new Error(`Unknown tabs action: ${action}`)
   }
 
-  getNetwork({ limit = 50, statusMin, failedOnly = false } = {}) {
+  async getNetwork({ limit = 50, statusMin, failedOnly = false } = {}) {
+    if (this.context)
+      await this.checkAuthority()
     let entries = this.network
     if (failedOnly)
       entries = entries.filter(entry => entry.failed)
@@ -729,6 +830,7 @@ export class BrowserSession {
 
   async getPageErrors({ limit = 50, clear = false } = {}) {
     if (this.context) {
+      await this.checkAuthority()
       for (const page of this.context.pages()) {
         if (typeof page.isClosed === 'function' && page.isClosed())
           continue
@@ -790,14 +892,35 @@ export class BrowserSession {
     const masked = typeof page.evaluate === 'function'
       ? await page.evaluate((knownSecrets) => {
           const restored = []
-          const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b/i
+          const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
           for (const el of document.querySelectorAll('input, textarea')) {
             const type = String(el.type || el.getAttribute('type') || '').toLowerCase()
             const ac = String(el.getAttribute('autocomplete') || '').toLowerCase()
-            const meta = `${el.name || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''}`
+            const id = el.id || ''
+            const label = id ? (document.querySelector(`label[for="${CSS.escape(id)}"]`)?.textContent?.trim() || '') : ''
+            const meta = `${el.name || ''} ${id} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''} ${label}`
             const val = typeof el.value === 'string' ? el.value : ''
             const hasSecret = val.length > 0 && knownSecrets.some(s => val.includes(s))
-            if (type === 'password' || ac === 'one-time-code' || ac.includes('password') || sensitiveRe.test(meta) || hasSecret) {
+            let isSplitCode = false
+            if (el.getAttribute('maxlength') === '1') {
+              const inputMode = String(el.getAttribute('inputmode') || '').toLowerCase()
+              const pattern = el.getAttribute('pattern') || ''
+              const group = el.closest('fieldset, [role="group"], form, div, section')
+              const singleInputs = group ? group.querySelectorAll('input[maxlength="1"]').length : 0
+              const groupMeta = group ? `${group.id || ''} ${typeof group.className === 'string' ? group.className : ''} ${group.getAttribute('aria-label') || ''}` : ''
+              isSplitCode = inputMode === 'numeric' || type === 'tel' || type === 'number' || /0-9|\\d/.test(pattern) || singleInputs >= 4 || sensitiveRe.test(groupMeta) || /\b(?:code|verif|auth|digit)\b/i.test(groupMeta)
+            }
+
+            if (
+              type === 'password'
+              || ac.includes('one-time-code')
+              || ac.includes('password')
+              || ac.includes('cc-csc')
+              || ac.includes('cc-number')
+              || sensitiveRe.test(meta)
+              || isSplitCode
+              || hasSecret
+            ) {
               const prevColor = el.style.color
               const prevBg = el.style.backgroundColor
               el.style.color = 'transparent'
@@ -865,10 +988,50 @@ export class BrowserSession {
             const single = document.querySelector(sel)
             return single ? [single] : []
           })()
+      const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
+      const isSensitiveNode = (node) => {
+        const nodeTag = (node.tagName || '').toLowerCase()
+        if (nodeTag !== 'input' && nodeTag !== 'textarea')
+          return false
+        const nodeType = String(node.type || node.getAttribute?.('type') || '').toLowerCase()
+        if (nodeType === 'password')
+          return true
+        const ac = String(node.getAttribute?.('autocomplete') || '').toLowerCase()
+        if (
+          ac.includes('one-time-code')
+          || ac.includes('password')
+          || ac.includes('cc-csc')
+          || ac.includes('cc-number')
+        ) {
+          return true
+        }
+
+        const nodeId = node.id || ''
+        const label = nodeId ? (document.querySelector(`label[for="${CSS.escape(nodeId)}"]`)?.textContent?.trim() || '') : ''
+        const meta = `${nodeId} ${node.getAttribute?.('name') || ''} ${typeof node.className === 'string' ? node.className : ''} ${node.getAttribute?.('aria-label') || ''} ${node.getAttribute?.('placeholder') || ''} ${node.getAttribute?.('title') || ''} ${label}`
+        if (sensitiveRe.test(meta))
+          return true
+        if (node.getAttribute?.('maxlength') === '1') {
+          const inputMode = String(node.getAttribute?.('inputmode') || '').toLowerCase()
+          const pattern = node.getAttribute?.('pattern') || ''
+          if (inputMode === 'numeric' || nodeType === 'tel' || nodeType === 'number' || /0-9|\\d/.test(pattern))
+            return true
+          const group = node.closest?.('fieldset, [role="group"], form, div, section')
+          if (group) {
+            const singleInputs = group.querySelectorAll('input[maxlength="1"]').length
+            const groupMeta = `${group.id || ''} ${typeof group.className === 'string' ? group.className : ''} ${group.getAttribute?.('aria-label') || ''}`
+            if (singleInputs >= 4 || sensitiveRe.test(groupMeta) || /\b(?:code|verif|auth|digit)\b/i.test(groupMeta))
+              return true
+          }
+        }
+
+        return false
+      }
+
       const matches = nodes.slice(0, max).map((el) => {
         const tag = (el.tagName || '').toLowerCase()
         const type = String(el.type || el.getAttribute?.('type') || '').toLowerCase()
-        const isPassword = type === 'password'
+        const isSensitive = isSensitiveNode(el)
         const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null
         const style = window.getComputedStyle ? window.getComputedStyle(el) : null
         const visible = Boolean(
@@ -879,7 +1042,7 @@ export class BrowserSession {
         )
         const attrs = {}
         for (const attr of attrNames) {
-          if (isPassword && attr.toLowerCase() === 'value')
+          if (isSensitive && attr.toLowerCase() === 'value')
             continue
           const val = el.getAttribute?.(attr)
           if (val !== null && val !== undefined)
@@ -891,14 +1054,14 @@ export class BrowserSession {
           id: el.id || '',
           role: el.getAttribute?.('role') || '',
           name: (el.getAttribute?.('aria-label') || el.getAttribute?.('name') || '').slice(0, 200),
-          text: (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 2000),
+          text: isSensitive ? '' : (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 2000),
           visible,
           ...(Object.keys(attrs).length ? { attributes: attrs } : {}),
         }
         if (el.getAttribute?.('href'))
           item.href = el.getAttribute('href').slice(0, 500)
         if ('value' in el && typeof el.value === 'string' && el.value.length > 0)
-          item.value = isPassword ? '[REDACTED]' : el.value.slice(0, 500)
+          item.value = isSensitive ? '[REDACTED]' : el.value.slice(0, 500)
         if (typeof el.checked === 'boolean' && (type === 'checkbox' || type === 'radio'))
           item.checked = el.checked
         if (typeof el.disabled === 'boolean' && el.disabled)
@@ -906,11 +1069,15 @@ export class BrowserSession {
         if (withHtml) {
           const clone = el.cloneNode(true)
           if (clone instanceof Element) {
-            for (const pwd of [clone, ...clone.querySelectorAll('input[type="password" i]')]) {
-              if (String(pwd.getAttribute?.('type') || '').toLowerCase() === 'password') {
-                pwd.removeAttribute('value')
-                if ('value' in pwd)
-                  pwd.value = ''
+            const origList = [el, ...el.querySelectorAll('input, textarea')]
+            const cloneList = [clone, ...clone.querySelectorAll('input, textarea')]
+            for (let idx = 0; idx < origList.length && idx < cloneList.length; idx++) {
+              if (isSensitiveNode(origList[idx])) {
+                cloneList[idx].removeAttribute('value')
+                if ('value' in cloneList[idx])
+                  cloneList[idx].value = ''
+                if ((cloneList[idx].tagName || '').toLowerCase() === 'textarea')
+                  cloneList[idx].textContent = ''
               }
             }
 
@@ -945,6 +1112,7 @@ export class BrowserSession {
   async saveSession() {
     if (!this.context || !this.userDataDir)
       return { ok: true, saved: false, reason: 'No active browser session.' }
+    await this.checkAuthority()
     const currentUrl = this.activePage && !this.activePage.isClosed() ? this.activePage.url() : null
     // Flush Chromium SQLite cookie/storage WAL cleanly by closing the context,
     // packing and uploading, then reopening on the same page.
@@ -954,7 +1122,6 @@ export class BrowserSession {
     this.snapshotRefs.clear()
 
     let persisted = null
-    let syncError = null
     if (this.syncEnabled && this.leaseId) {
       try {
         const archive = await packProfileDirectory(this.userDataDir)
@@ -967,7 +1134,19 @@ export class BrowserSession {
         this.dirty = false
       }
       catch (error) {
-        syncError = error
+        // Never relaunch Chromium or revisit authenticated URLs after a denied or failed save.
+        const leaseId = this.leaseId
+        const tempBase = this.tempBase
+        this.tempBase = null
+        this.userDataDir = null
+        this.leaseId = null
+        this.dirty = false
+        this.network = []
+        this.pageErrors = []
+        if (leaseId)
+          await this.profileOps.releaseProfileLease({ leaseId }).catch(() => {})
+        await wipeProfileDirectory(tempBase)
+        throw error
       }
     }
 
@@ -990,16 +1169,13 @@ export class BrowserSession {
     catch (relaunchError) {
       // Never orphan plaintext profile files on disk if reopening fails.
       if (this.leaseId && this.syncEnabled)
-        await this.profileOps.releaseProfileLease({ leaseId: this.leaseId })
+        await this.profileOps.releaseProfileLease({ leaseId: this.leaseId }).catch(() => {})
       await wipeProfileDirectory(this.tempBase)
       this.tempBase = null
       this.userDataDir = null
       this.leaseId = null
-      throw syncError || relaunchError
+      throw relaunchError
     }
-
-    if (syncError)
-      throw syncError
 
     return {
       ok: true,

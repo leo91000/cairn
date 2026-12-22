@@ -88,9 +88,10 @@ porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
   les contextes révoqués sont fermés immédiatement), et libérés à la fermeture propre,
   à l’expiration ou à la révocation du run.
 - Dans l’environnement de conversation, `cairn_browser` exige un jeton de run Cairn valide
-  (`CAIRN_MCP_ORIGIN` et `CAIRN_MCP_RUN_TOKEN`), décompresse le profil dans un répertoire
-  temporaire privé en RAM (`/dev/shm/cairn-browser-profile-*` lorsque disponible, mode
-  `0700`, exclu de `publish_artifact` dans tous les cas), lance Chromium en contexte
+  (`CAIRN_MCP_ORIGIN` et `CAIRN_MCP_RUN_TOKEN`), décompresse le profil uniquement dans un
+  répertoire temporaire privé en RAM vérifié (`tmpfs`/`ramfs` sur `/dev/shm/cairn-browser-profile-*`,
+  mode `0700`, refusé sinon plutôt que d’écrire sur disque persistant, et exclu de
+  `publish_artifact`), lance Chromium en contexte
   persistant, n’archive à la synchronisation que les fichiers de session utiles (en
   excluant les caches, crashpads et verrous `Singleton*`), renvoie l’archive chiffrée au
   manager sur `/browser-profile` puis supprime immédiatement le répertoire temporaire.
@@ -108,7 +109,7 @@ porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
   référence `op://vault/item/field`). Le serveur MCP appelle directement `/plugin-command`
   avec le jeton d’exécution, injecte la valeur dans le champ DOM ciblé, l’ajoute à son
   filtre de masquage en mémoire puis l’oublie sans jamais la retourner au modèle ni la
-  journaliser. `browser_fill` refuse les champs `<input type="password">`.
+  journaliser. `browser_fill` refuse les champs de mot de passe, OTP, PIN et secrets.
 - **CAPTCHA et vérification humaine** : `cairn_browser` détecte les défis connus
   (Cloudflare Turnstile, reCAPTCHA, hCaptcha, DataDome, Arkose/FunCaptcha, Altcha, AWS
   WAF, pages de vérification humaine), refuse d’interagir avec leurs cadres ou widgets et
