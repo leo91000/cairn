@@ -216,7 +216,7 @@ RUN mkdir -p /opt/cairn-browser/browsers \
     && PLAYWRIGHT_BROWSERS_PATH=/opt/cairn-browser/browsers /opt/cairn-browser/node_modules/.bin/patchright install chromium \
     && chmod -R a+rX /opt/cairn-browser \
     && rm -rf /root/.npm
-ENV CAIRN_BROWSER_DIR=/opt/cairn-browser PLAYWRIGHT_BROWSERS_PATH=/opt/cairn-browser/browsers
+ENV CAIRN_BROWSER_DIR=/opt/cairn-browser
 COPY deploy/codex-state/prepare.mjs /opt/cairn-codex-state-builder.mjs
 RUN --network=none node /opt/cairn-codex-state-builder.mjs /opt/cairn-codex-state
 COPY deploy/toolkit /opt/cairn-toolkit

@@ -4,6 +4,7 @@
 // - Automatic CAPTCHA / human-verification detection and click refusal.
 // - Direct Cairn secret reference injection without exposing plaintext to the model.
 
+import { randomUUID } from 'node:crypto'
 import { chmod, mkdir, mkdtemp } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -535,6 +536,9 @@ export class BrowserSession {
   }) {
     const page = await this.ensureOpen()
     const locator = this.resolveLocator(page, { ref, selector })
+    const targetInfo = await this.inspectTarget(locator, timeoutMs)
+    if (targetInfo.isCaptcha)
+      throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
     this.dirty = true
     await locator.selectOption(value, { timeout: timeoutMs })
     return { ok: true }
@@ -706,7 +710,7 @@ export class BrowserSession {
     const page = await this.ensureOpen()
     const destination = targetPath
       ? path.resolve(targetPath)
-      : path.join(os.tmpdir(), `cairn-browser-screenshot-${Date.now()}.png`)
+      : path.join(os.tmpdir(), `cairn-browser-screenshot-${Date.now()}-${randomUUID().slice(0, 8)}.png`)
     await mkdir(path.dirname(destination), { recursive: true })
     await page.screenshot({ path: destination, fullPage, type: 'png' })
     await chmod(destination, 0o600).catch(() => {})
@@ -830,6 +834,7 @@ export class BrowserSession {
     await this.context.close().catch(() => {})
     this.context = null
     this.activePage = null
+    this.snapshotRefs.clear()
 
     let persisted = null
     let syncError = null

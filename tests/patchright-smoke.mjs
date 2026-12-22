@@ -31,7 +31,12 @@ async function main() {
   const baseUrl = `http://127.0.0.1:${port}`
 
   const binary = process.env.CAIRN_BIN || 'cairn'
-  const childEnv = { ...process.env, CAIRN_BROWSER_NO_SANDBOX: '1' }
+  const childEnv = {
+    ...process.env,
+    CAIRN_BROWSER_NO_SANDBOX: '1',
+    // Verify cairn browser-mcp overrides project-level PLAYWRIGHT_BROWSERS_PATH with its own bundle.
+    PLAYWRIGHT_BROWSERS_PATH: '/nonexistent/project-playwright',
+  }
   delete childEnv.CAIRN_MCP_ORIGIN
   delete childEnv.CAIRN_MCP_RUN_TOKEN
   const child = spawn(binary, ['browser-mcp'], {

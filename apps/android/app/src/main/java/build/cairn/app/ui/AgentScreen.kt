@@ -608,6 +608,7 @@ private fun AgentPage(
                 // they are unknown.
                 nodesAttempt++
                 if (!keepGrantEdits) catalogAttempt++
+                browserProfileAttempt++
                 saveError = null
                 conflict = false
             } catch (e: Exception) {

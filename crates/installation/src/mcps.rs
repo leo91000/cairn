@@ -317,7 +317,13 @@ impl RunConfiguration {
         );
     }
 
-    fn add_browser(&mut self, origin: &str, token: &str, propagate_dir: bool) {
+    fn add_browser(
+        &mut self,
+        origin: &str,
+        token: &str,
+        propagate_dir: bool,
+        firecracker_vm: bool,
+    ) {
         let mut env = BTreeMap::from([
             (
                 crate::plugins::cli::ORIGIN_ENV.to_owned(),
@@ -325,12 +331,13 @@ impl RunConfiguration {
             ),
             (RUN_TOKEN_ENV.to_owned(), token.to_owned()),
         ]);
-        if !propagate_dir {
+        if firecracker_vm {
             // Firecracker microVMs run without Chrome's SUID/userns sandbox; pass the
             // hint explicitly so engines that filter stdio MCP env (like Codex) launch
-            // Chromium without a wasted failed-sandbox retry.
+            // Chromium without a wasted failed-sandbox retry. Native nodes leave this
+            // unset so Chromium keeps its inner sandbox whenever supported.
             env.insert("CAIRN_BROWSER_NO_SANDBOX".to_owned(), "1".to_owned());
-        } else {
+        } else if propagate_dir {
             if let Ok(dir) = std::env::var(crate::browser_profiles::BROWSER_DIR_ENV)
                 && !dir.trim().is_empty()
             {
@@ -1358,7 +1365,8 @@ impl Mcps {
         }
         if access["browser"] == true && !planning {
             let local_host = origin != crate::microvm::mcp::ORIGIN;
-            configuration.add_browser(origin, &token, local_host);
+            let firecracker_vm = !local_host && access["backend"] == "firecracker";
+            configuration.add_browser(origin, &token, local_host, firecracker_vm);
         }
         configuration.env.insert(RUN_TOKEN_ENV, token.clone());
         let grant = RunGrant {

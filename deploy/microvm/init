@@ -88,7 +88,7 @@ if [ -f "$control/trim.py" ]; then
 fi
 export HOME=/home/node CODEX_HOME=/home/node/.codex
 export CAIRN_TOOLKIT_DIR=/opt/cairn-toolkit PNPM_HOME=/pnpm
-export CAIRN_BROWSER_DIR=/opt/cairn-browser PLAYWRIGHT_BROWSERS_PATH=/opt/cairn-browser/browsers CAIRN_BROWSER_NO_SANDBOX=1
+export CAIRN_BROWSER_DIR=/opt/cairn-browser CAIRN_BROWSER_NO_SANDBOX=1
 # The image's ENV is not the guest's environment: agy must never update itself.
 export AGY_CLI_DISABLE_AUTO_UPDATE=true
 # Only the bridge and its agents need tool shims from the retained guest home.

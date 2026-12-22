@@ -187,6 +187,21 @@ fn prune_expired(leases: &mut HashMap<String, ProfileLease>, timestamp: i64) {
     leases.retain(|_, lease| lease.expires_at > timestamp);
 }
 
+fn lease_is_live(db: &Db<'_>, chat_id: &str, timestamp: i64) -> Result<bool> {
+    let Some(run) = db.run(chat_id)? else {
+        return Ok(false);
+    };
+    if RunStatus::parse(text(&run, "status")) != Some(RunStatus::Running) {
+        return Ok(false);
+    }
+    let has_grant: bool = db.0.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mcp_chat_grants WHERE chat_id=?1 AND (expires_at IS NULL OR expires_at>?2))",
+        params![chat_id, timestamp],
+        |row| row.get(0),
+    )?;
+    Ok(has_grant)
+}
+
 impl BrowserProfiles {
     pub fn release_for_run(&self, chat_id: &str) {
         let mut state = self.state.lock().unwrap();
@@ -199,6 +214,42 @@ impl BrowserProfiles {
         state.leases.contains_key(agent_id) || state.committing.contains(agent_id)
     }
 
+    /// Drops an agent's active lease immediately if its owning run has stopped, been
+    /// deleted, or had its MCP run grants revoked directly in SQLite.
+    async fn prune_stale_lease(&self, s: &Service, agent_id: &str) -> Result<()> {
+        let holder = {
+            let mut state = self.state.lock().unwrap();
+            prune_expired(&mut state.leases, now());
+            if state.committing.contains(agent_id) {
+                return Ok(());
+            }
+            state
+                .leases
+                .get(agent_id)
+                .map(|lease| (lease.lease_id.clone(), lease.chat_id.clone()))
+        };
+        let Some((lease_id, chat_id)) = holder else {
+            return Ok(());
+        };
+        let timestamp = now();
+        let live = s
+            .store
+            .read(move |db| lease_is_live(db, &chat_id, timestamp))
+            .await?;
+        if !live {
+            let mut state = self.state.lock().unwrap();
+            if !state.committing.contains(agent_id)
+                && state
+                    .leases
+                    .get(agent_id)
+                    .is_some_and(|lease| safe_equal(&lease.lease_id, &lease_id))
+            {
+                state.leases.remove(agent_id);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn status(
         &self,
         s: &Service,
@@ -207,6 +258,7 @@ impl BrowserProfiles {
     ) -> Result<AgentBrowserProfile> {
         authorize.recheck().await?;
         let id_str = agent_id.to_string();
+        self.prune_stale_lease(s, &id_str).await?;
         let in_use = self.is_in_use(&id_str);
         s.store
             .read(move |db| {
@@ -248,6 +300,8 @@ impl BrowserProfiles {
                 Ok(())
             })
             .await?;
+
+        self.prune_stale_lease(s, &id_str).await?;
 
         let _delete_guard = {
             let mut state = self.state.lock().unwrap();
@@ -346,6 +400,7 @@ impl BrowserProfiles {
     }
 
     async fn pull_start(&self, s: &Service, agent_id: &str, chat_id: &str) -> Result<Value> {
+        self.prune_stale_lease(s, agent_id).await?;
         let path = profile_path(&s.config.data_dir, agent_id)?;
         let timestamp = now();
         let lease_id = id();
@@ -846,13 +901,7 @@ pub(crate) async fn channel_response(s: &Service, request: Request) -> Result<Re
     Ok(response)
 }
 
-/// Execs Cairn's managed Patchright MCP server (`node <dir>/mcp-server.mjs`)
-/// inside the conversation environment.
-pub fn run_mcp_command() -> Result<i32> {
-    let dir = std::env::var(BROWSER_DIR_ENV)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .map_or_else(|| PathBuf::from(DEFAULT_BROWSER_DIR), PathBuf::from);
+fn build_mcp_command(dir: &Path) -> Result<std::process::Command> {
     let script = dir.join("mcp-server.mjs");
     if !script.is_file() {
         return Err(Error::unavailable(format!(
@@ -867,7 +916,9 @@ pub fn run_mcp_command() -> Result<i32> {
         .unwrap_or("node");
     let mut command = std::process::Command::new(node);
     command.arg(&script);
-    if browsers.is_dir() && std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").is_none() {
+    // Always point Patchright at its bundled browsers directory so project-level
+    // PLAYWRIGHT_BROWSERS_PATH overrides never redirect cairn_browser.
+    if browsers.is_dir() {
         command.env("PLAYWRIGHT_BROWSERS_PATH", &browsers);
     }
     let node_modules = dir.join("node_modules");
@@ -884,6 +935,17 @@ pub fn run_mcp_command() -> Result<i32> {
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
+    Ok(command)
+}
+
+/// Execs Cairn's managed Patchright MCP server (`node <dir>/mcp-server.mjs`)
+/// inside the conversation environment.
+pub fn run_mcp_command() -> Result<i32> {
+    let dir = std::env::var(BROWSER_DIR_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map_or_else(|| PathBuf::from(DEFAULT_BROWSER_DIR), PathBuf::from);
+    let mut command = build_mcp_command(&dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -930,5 +992,22 @@ mod tests {
         assert_eq!(aad(valid), format!("browser-profile:{valid}"));
         assert!(profile_path(Path::new("/tmp/data"), valid).is_ok());
         assert!(profile_path(Path::new("/tmp/data"), "../escape").is_err());
+    }
+
+    #[test]
+    fn build_mcp_command_forces_bundled_playwright_browsers_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mcp-server.mjs"), "").unwrap();
+        let browsers = dir.path().join("browsers");
+        std::fs::create_dir(&browsers).unwrap();
+        let cmd = build_mcp_command(dir.path()).unwrap();
+        let envs: HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+            .collect();
+        assert_eq!(
+            envs.get("PLAYWRIGHT_BROWSERS_PATH").copied(),
+            Some(browsers.to_str().unwrap())
+        );
     }
 }

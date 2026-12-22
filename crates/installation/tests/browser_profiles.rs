@@ -1156,4 +1156,51 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
         StatusCode::FORBIDDEN,
         "revoking requester access.browser must block delegated child's /browser-profile commit: {denied_body}"
     );
+
+    // 4. Native runs must NOT force CAIRN_BROWSER_NO_SANDBOX=1 (unlike Firecracker VM runs).
+    let mut native_run = s.store.run(&parent_chat).await.unwrap();
+    native_run["snapshot"]["agent"]["access"]["backend"] = json!("native");
+    native_run["snapshot"]["agent"]["access"]["browser"] = json!(true);
+    let native_cfg = s.mcps.run_configuration(&s, &native_run).await.unwrap();
+    assert!(
+        native_cfg["codexConfig"]["cairn_browser"]["env"]
+            .get("CAIRN_BROWSER_NO_SANDBOX")
+            .is_none(),
+        "native runs must not unconditionally force CAIRN_BROWSER_NO_SANDBOX=1: {native_cfg}"
+    );
+
+    // 5. Direct SQLite MCP grant revocation (e.g. conversation deletion / expiration / recovery)
+    // immediately prunes the stale lease for status, delete, and subsequent conversations.
+    let child_chat_for_revoke = child_chat.clone();
+    s.store
+        .transaction(move |db| db.revoke_mcp_run(&child_chat_for_revoke))
+        .await
+        .unwrap();
+    let (status_code, status_body) = http_call(
+        &app,
+        None,
+        "GET",
+        &format!("/api/agents/{child_id}/browser-profile"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status_code, StatusCode::OK, "{status_body}");
+    assert_eq!(
+        status_body["inUse"], false,
+        "stale lease from directly revoked run must be pruned immediately: {status_body}"
+    );
+
+    let (del_status, del_body) = http_call(
+        &app,
+        None,
+        "DELETE",
+        &format!("/api/agents/{child_id}/browser-profile"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        del_status,
+        StatusCode::OK,
+        "deleting profile after direct run revocation must not 409: {del_body}"
+    );
 }

@@ -923,12 +923,15 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
         "BindReadOnlyPaths={}:/opt/cairn-native-tools",
         path_property(&tools)?
     ));
-    if let Some(browser) = browser_bundle()? {
+    let has_browser = if let Some(browser) = browser_bundle()? {
         property(format!(
             "BindReadOnlyPaths={}:/opt/cairn-browser",
             path_property(&browser)?
         ));
-    }
+        true
+    } else {
+        false
+    };
     property(format!(
         "BindReadOnlyPaths={}:/run/cairn-plan.json",
         path_property(&launch.root.with_extension("plan.json"))?
@@ -986,11 +989,12 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
         [
             "--setenv=HOME=/home/node",
             "--setenv=CAIRN_AUTH_SOCKET=/run/cairn-auth.sock",
-            "--setenv=CAIRN_BROWSER_DIR=/opt/cairn-browser",
-            "--setenv=PLAYWRIGHT_BROWSERS_PATH=/opt/cairn-browser/browsers",
         ]
         .map(String::from),
     );
+    if has_browser {
+        args.push("--setenv=CAIRN_BROWSER_DIR=/opt/cairn-browser".into());
+    }
     if launch.conversation.is_some() {
         args.extend(
             [
