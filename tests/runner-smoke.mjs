@@ -13,8 +13,9 @@ import { createServer as createHttpServer } from 'node:http'
 import path from 'node:path'
 import process from 'node:process'
 import { setTimeout } from 'node:timers/promises'
+import { createInboxReader } from './fixtures/vm-inbox.mjs'
 import { entrypointSmoke } from './runner-entrypoint-smoke.mjs'
-import { attemptOutput, inboxContains } from './runner-probe.mjs'
+import { attemptOutput } from './runner-probe.mjs'
 import { retirementSmoke } from './runner-retirement-smoke.mjs'
 import { prepareLocalStorage, storageSmoke } from './runner-storage-smoke.mjs'
 import { udpSmoke } from './runner-udp-smoke.mjs'
@@ -103,7 +104,8 @@ import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 const root=${JSON.stringify(runRoot)};
 const mode=process.argv[2];
-const inboxContains=${inboxContains.toString()};
+const readInbox=(${createInboxReader.toString()})(()=>fs.readFileSync('/run/cairn-chat/messages.json','utf8'));
+const inboxContains=marker=>readInbox().some(message=>message?.text===marker);
 if(mode!=='first'){const disk=fs.statfsSync(root+'/workspace');assert.ok(disk.blocks*disk.bsize>32*1024**3,'grown workspace exceeds the old jailer file limit');}
 assert.ok(Math.abs(Date.now()-Number(process.argv[3])) < 30000,'clock repaired before execution');
 const project=root+'/workspace/'+${JSON.stringify(projectId)};
@@ -142,11 +144,11 @@ if(mode==='first') {
   fs.symlinkSync('/etc/passwd','/tmp/artifact-link');
   console.log('probe.ready');
   const deadline=Date.now()+20000;
-  while(!inboxContains('/run/cairn-chat/messages.json','steered')){assert.ok(Date.now()<deadline,'live inbox');await new Promise(r=>setTimeout(r,100));}
+  while(!inboxContains('steered')){assert.ok(Date.now()<deadline,'live inbox');await new Promise(r=>setTimeout(r,100));}
   assert.equal(fs.readFileSync(project+'/hello','utf8'),'imported on demand');
   fs.writeFileSync(project+'/hello','guest edit');
   console.log('project.edited');
-  while(!inboxContains('/run/cairn-chat/messages.json','reopened')){assert.ok(Date.now()<deadline,'reopen response');await new Promise(r=>setTimeout(r,100));}
+  while(!inboxContains('reopened')){assert.ok(Date.now()<deadline,'reopen response');await new Promise(r=>setTimeout(r,100));}
   assert.equal(fs.readFileSync(project+'/hello','utf8'),'guest edit','reopen must preserve edits');
   console.log(execFileSync('docker',['run','--rm','busybox:1.37','echo','nested-docker-ok'],{encoding:'utf8',timeout:120000}));
   fs.writeFileSync(root+'/workspace/compose.yaml',JSON.stringify({services:{probe:{image:'busybox:1.37',command:['echo','compose-ok']}}}));
@@ -171,7 +173,7 @@ if(mode==='cancel'||mode==='crash') {
   console.log('probe.pause');
   if(mode==='cancel') {
     const deadline=Date.now()+30000;
-    while(!inboxContains('/run/cairn-chat/messages.json','capture-update')){assert.ok(Date.now()<deadline,'capture update request');await new Promise(r=>setTimeout(r,100));}
+    while(!inboxContains('capture-update')){assert.ok(Date.now()<deadline,'capture update request');await new Promise(r=>setTimeout(r,100));}
     fs.writeFileSync(root+'/workspace/capture-update',Buffer.alloc(4*1024*1024,91));
     execFileSync('sync');
     console.log('probe.updated');
@@ -421,6 +423,7 @@ console.log('probe.done '+mode);
       await mkdir(inbox, { recursive: true })
       await writeFile(path.join(inbox, 'messages.json'), '[]')
       await writeFile(path.join(directory, 'sentinel'), sandbox)
+      await writeFile(path.join(directory, 'vm-inbox.mjs'), await readFile(new URL('./fixtures/vm-inbox.mjs', import.meta.url)))
       await writeFile(path.join(directory, 'policy-probe.mjs'), await readFile(new URL('./fixtures/vm-policy.mjs', import.meta.url)))
       const plan = {
         id,

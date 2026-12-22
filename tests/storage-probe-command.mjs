@@ -1,3 +1,5 @@
+import { createInboxReader } from './fixtures/vm-inbox.mjs'
+
 export function storageProbeCommand({
   workspace,
   first,
@@ -15,12 +17,10 @@ export function storageProbeCommand({
       assert.equal(fs.readFileSync(file,'utf8'),'journal survives');
       const savedReadMs=performance.now()-started;
       console.log('storage.ready'); setInterval(()=>console.log('storage.tick'),1000);
+      const readInbox=(${createInboxReader.toString()})(()=>fs.readFileSync(${JSON.stringify(inbox)},'utf8'));
       let pressure='idle';
       setInterval(()=>{
-        let messages;
-        try {messages=JSON.parse(fs.readFileSync(${JSON.stringify(inbox)},'utf8'));}
-        catch(error) {if(error.code==='ENOENT'||error instanceof SyntaxError)return;throw error;}
-        if(!Array.isArray(messages))return;
+        const messages=readInbox();
         if(pressure==='idle'&&messages.some(message=>message?.text==='exhaust')){
           const before=fs.statfsSync(${JSON.stringify(workspace)});
           assert.ok(before.blocks*before.bsize<=512*1024*1024,'pressure workload requires its own bounded guest data filesystem');
@@ -61,12 +61,7 @@ export function storageProbeCommand({
       }
       if(${benchmark}) {
         const control=setInterval(()=>{
-          // Guest tar imports can briefly remove the file or expose partial JSON.
-          // Match the real adapters: poll again until a complete message arrives.
-          let messages;
-          try {messages=JSON.parse(fs.readFileSync(${JSON.stringify(inbox)},'utf8'));}
-          catch(error) {if(error.code==='ENOENT'||error instanceof SyntaxError)return;throw error;}
-          if(!Array.isArray(messages)||!messages.some(message=>message?.text==='measure'))return;
+          if(!readInbox().some(message=>message?.text==='measure'))return;
 
           clearInterval(control);
           const fd=fs.openSync(unused,'r'), buffer=Buffer.alloc(4096), firstReadsMs=[];
