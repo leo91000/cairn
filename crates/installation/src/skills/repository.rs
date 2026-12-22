@@ -34,12 +34,15 @@ struct Policy {
     local: BTreeMap<String, String>,
 }
 
-async fn policy(s: &Service, project: &Project) -> Result<Option<Policy>> {
-    let path = s
-        .config
+pub(super) fn policy_path(s: &Service, project: &Project) -> PathBuf {
+    s.config
         .data_dir
         .join("project-skills")
-        .join(format!("{}.json", project.id));
+        .join(format!("{}.json", project.id))
+}
+
+async fn policy(s: &Service, project: &Project) -> Result<Option<Policy>> {
+    let path = policy_path(s, project);
     match fs::symlink_metadata(&path).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Ok(metadata) if metadata.is_file() => {}
@@ -61,15 +64,6 @@ async fn policy(s: &Service, project: &Project) -> Result<Option<Policy>> {
         ));
     }
     Ok(Some(policy))
-}
-
-pub(crate) async fn require_writable(s: &Service, project: &Project) -> Result<()> {
-    if policy(s, project).await?.is_some() {
-        return Err(Error::conflict(
-            "Repository skills are read-only. Edit the project base branch or update the operator policy.",
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) fn unavailable(scope: &str) -> Value {
@@ -138,15 +132,20 @@ impl Cache {
         let job = pending.entry(key).or_insert_with(|| Refresh {
             started: Instant::now(),
             revision: project.revision.clone(),
-            ready: refresh(s, project, policy.clone()).shared(),
+            // Keep polling a queued lock even if this chat is paused or withdrawn.
+            ready: tokio::spawn(refresh(s, project, policy.clone()))
+                .map(|result| result.map_err(Error::internal)?)
+                .boxed()
+                .shared(),
             policy,
         });
         job.ready.clone().now_or_never().transpose()
     }
 }
 
-// Keep credential discovery off the nested MCP dispatch stack. Direct
-// requests cancel their task on drop. A scheduled refresh spans ticks.
+// Waiting clients can cancel before acquiring the slot. Once acquired,
+// one bounded refresh can finish warming the tree even if the unscoped
+// listing stops waiting. Every later request still verifies the remote ref.
 fn refresh(
     s: &Service,
     project: &Project,
@@ -154,17 +153,29 @@ fn refresh(
 ) -> BoxFuture<'static, Result<Arc<Tree>>> {
     let service = s.clone();
     let project = project.clone();
-    let task = tokio::spawn(Box::pin(async move {
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            Box::pin(load(&service, &project, policy)),
-        )
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    async move {
+        let slot = service
+            .skill_repositories
+            .trees
+            .lock()
+            .await
+            .entry(project.id.to_string())
+            .or_default()
+            .clone();
+        let cached = tokio::time::timeout_at(deadline, slot.lock_owned())
+            .await
+            .map_err(|_| Error::gateway_timeout("Project skill refresh timed out."))?;
+        // Keep credential discovery off the nested MCP dispatch stack.
+        tokio::spawn(async move {
+            tokio::time::timeout_at(deadline, Box::pin(load(&service, &project, policy, cached)))
+                .await
+                .map_err(|_| Error::gateway_timeout("Project skill refresh timed out."))?
+        })
         .await
-        .map_err(|_| Error::gateway_timeout("Project skill refresh timed out."))?
-    }));
-    tokio_util::task::AbortOnDropHandle::new(task)
-        .map(|result| result.map_err(Error::internal)?)
-        .boxed()
+        .map_err(Error::internal)?
+    }
+    .boxed()
 }
 
 /// Repository selections belong to the run, including through wakeups and
@@ -183,11 +194,7 @@ pub(crate) async fn prior(
         .cloned()
         .collect();
     if previous.is_empty() {
-        let file = s
-            .config
-            .data_dir
-            .join("project-skills")
-            .join(format!("{scope}.json"));
+        let file = policy_path(s, project);
         if !fs::try_exists(file).await? {
             return Ok(None);
         }
@@ -259,20 +266,25 @@ impl Catalog {
         Ok(Some(catalog))
     }
 
+    pub fn repository_root(&self, scope: &str) -> Option<String> {
+        self.tree
+            .as_ref()
+            .map(|tree| format!("repository:{scope}/{}/skills", tree.commit))
+    }
+
     pub fn tracked(&self) -> bool {
         self.tree.is_some()
     }
 
     pub async fn list(&self, scope: &str) -> Result<Vec<Value>> {
         let mut items = self.skills.list(scope, self.project.as_deref()).await?;
-        if let Some(tree) = &self.tree {
+        if let Some(root) = self.repository_root(scope) {
             for skill in &mut items {
                 let name = text(skill, "name");
                 if skill["valid"] != true {
                     return Err(Error::bad(format!("Invalid repository skill {name}.")));
                 }
-                skill["path"] =
-                    format!("repository:{scope}/{}/skills/{name}/SKILL.md", tree.commit).into();
+                skill["path"] = format!("{root}/{name}/SKILL.md").into();
             }
         }
         Ok(items)
@@ -309,16 +321,12 @@ impl Catalog {
     }
 }
 
-async fn load(s: &Service, project: &Project, policy: Policy) -> Result<Arc<Tree>> {
-    let slot = s
-        .skill_repositories
-        .trees
-        .lock()
-        .await
-        .entry(project.id.to_string())
-        .or_default()
-        .clone();
-    let mut cached = slot.lock().await;
+async fn load(
+    s: &Service,
+    project: &Project,
+    policy: Policy,
+    mut cached: tokio::sync::OwnedMutexGuard<Option<Arc<Tree>>>,
+) -> Result<Arc<Tree>> {
     let credentials = run_credentials::fetch(s, None, &serde_json::to_value(project)?).await?;
     let branch = format!("refs/heads/{}", policy.base_branch);
     git(&s.config, &[], &["check-ref-format", &branch]).await?;

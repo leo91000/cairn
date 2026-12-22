@@ -232,7 +232,9 @@ an explicit list keep that list, so grant the siblings a skill needs.
 2. Inventory `list_skills` with that UUID as `scope`. Review local changes and
    export anything to keep. For each Cairn-only extension, review all its files
    and take the exact `revision` from `read_skill` without a path. Migrate
-   same-name changes upstream first. Installed copies remain intact but hidden.
+   same-name changes upstream first. In a wrapper, use sibling paths such as
+   `../release/SKILL.md` and grant both names. Check for bundled duplicates
+   before pinning. Installed copies remain intact but hidden.
 3. As the installation user, place the following JSON under
    `DATA_DIR/project-skills/<project UUID>.json` using a private directory
    (0700), file (0600) and atomic rename. Keep this directory outside all
@@ -263,7 +265,8 @@ refresh stops a scoped read or new snapshot that needs this project. There
 is no fallback to previous copies. Refresh has a 60-second timeout and runs
 outside the scheduler tick. An unscoped listing allows five seconds for
 remote refresh and reports unavailable catalogs as invalid entries with no
-content. Follow-ups and wakeups reuse the original repository selection.
+content. A fetch already in progress can finish warming the private tree.
+A retry still verifies the remote commit. Follow-ups and wakeups reuse the original repository selection.
 
 One frozen bundle per project and selection contains the granted
 `skills/<name>/` directories and shared `references/`, `scripts/` and `lib/`

@@ -162,7 +162,6 @@ impl ResourceOperation {
                         list_skills(
                             s,
                             "global",
-                            None,
                             reader.as_deref(),
                             &Catalog::open(s, None).await?,
                             false,
@@ -200,15 +199,7 @@ impl ResourceOperation {
                         continue;
                     };
                     items.extend(
-                        list_skills(
-                            s,
-                            &scope,
-                            Some(project),
-                            reader.as_deref(),
-                            &catalog,
-                            unscoped,
-                        )
-                        .await?,
+                        list_skills(s, &scope, reader.as_deref(), &catalog, unscoped).await?,
                     );
                 }
                 sources::attach(s, &mut items).await?;
@@ -322,8 +313,8 @@ impl ResourceOperation {
                         reader,
                         &input.scope,
                         &input.name,
-                        if catalog.tracked() { "" } else { &revision },
-                        authority.project_path(),
+                        &revision,
+                        &catalog,
                     )
                     .await?;
                 }
@@ -424,12 +415,8 @@ impl ResourceOperation {
                         reader,
                         &input.scope,
                         &input.name,
-                        if catalog.tracked() {
-                            ""
-                        } else {
-                            text(&result, "revision")
-                        },
-                        authority.project_path(),
+                        text(&result, "revision"),
+                        &catalog,
                     )
                     .await?;
                 }
@@ -528,12 +515,11 @@ pub(crate) async fn stage_resource_upload(
 async fn list_skills(
     s: &Service,
     scope: &str,
-    project: Option<&Project>,
     reader: Option<&str>,
     catalog: &Catalog,
     unscoped: bool,
 ) -> Result<Vec<Value>> {
-    let project = project.map(|project| std::path::Path::new(&project.settings.path));
+    let project = catalog.project.as_deref();
     if catalog.tracked() {
         let items = match catalog.list(scope).await {
             Ok(items) => items,
@@ -548,7 +534,7 @@ async fn list_skills(
                     scope,
                     text(skill, "name"),
                     "",
-                    project,
+                    catalog,
                 )
                 .await?;
             }
@@ -571,7 +557,7 @@ async fn list_skills(
             scope,
             text(&skill, "name"),
             revision,
-            project,
+            catalog,
         )
         .await?;
         result.push(skill);

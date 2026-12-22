@@ -265,6 +265,16 @@ async fn repository_skills_follow_only_the_base_ref_and_freeze_one_granted_tree(
         .await
         .unwrap();
         let wrapper = Path::new(text(&prepared["skills"][2], "path"));
+        let plan = cairn_installation::run_output::chat_plan(
+            &queued,
+            &prepared,
+            temp.path(),
+            &json!({}),
+            Some("resume"),
+        )
+        .unwrap();
+        assert!(text(&plan, "instructions").contains(wrapper.to_str().unwrap()));
+        assert!(!text(&plan, "instructions").contains("repository:"));
         let installed = if isolated {
             config
                 .data_dir
@@ -423,4 +433,95 @@ async fn resume_without_origin(s: &Arc<Service>, chat: &str, original: &Value) {
             original["snapshot"]["skills"]
         );
     }
+}
+
+#[tokio::test]
+async fn cold_listing_can_finish_after_the_library_timeout_without_accessing_the_checkout() {
+    let temp = TempDir::new().unwrap();
+    let (s, client) = Box::pin(main_client(&temp)).await;
+    let origin = "https://example.invalid/team/slow.git";
+    let upstream = temp.path().join("upstream");
+    let checkout = temp.path().join("checkout");
+    std::fs::create_dir_all(upstream.join(".agents/skills/review")).unwrap();
+    std::fs::write(upstream.join(".agents/skills/review/SKILL.md"), SKILL).unwrap();
+    repository_git(&upstream, &["init", "-b", "main"]);
+    repository_git(&upstream, &["add", ".agents"]);
+    repository_git(&upstream, &["commit", "-m", "skill"]);
+    repository_git(&upstream, &["config", "uploadpack.allowFilter", "true"]);
+    repository_git(
+        &upstream,
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    );
+    std::fs::create_dir(&checkout).unwrap();
+    repository_git(&checkout, &["init"]);
+    repository_git(&checkout, &["remote", "add", "origin", origin]);
+    std::os::unix::fs::symlink(temp.path().join("missing"), checkout.join(".agents")).unwrap();
+    let project = s
+        .project_fixture(json!({ "name": "Slow", "path": checkout }), None)
+        .await
+        .unwrap();
+    let id = text(&project, "id");
+    let policies = s.config.data_dir.join("project-skills");
+    std::fs::create_dir_all(&policies).unwrap();
+    std::fs::write(
+        policies.join(format!("{id}.json")),
+        json!({
+            "origin": origin,
+            "baseBranch": "main",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Hold the first fetch until the library has stopped waiting.
+    // The local upload-pack server handles one lookup and two fetches.
+    let server = s.config.home.join("server");
+    std::fs::write(
+        &server,
+        r#"#!/bin/sh
+echo call >> "$HOME/calls"
+if [ "$(wc -l < "$HOME/calls")" = 2 ]; then
+  for i in $(seq 1 200); do
+    [ -e "$HOME/release" ] && break
+    sleep 0.1
+  done
+fi
+exec git-upload-pack "$HOME/../upstream"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(s.config.home.join(".gitconfig"), format!(
+        "[url \"ssh://git@example.invalid/project\"]\n insteadOf = {origin}\n[core]\n sshCommand = '{}'\n[ssh]\n variant = ssh\n", server.display()
+    )).unwrap();
+    let first = common::owner_api_route(&s, "GET", "/api/skills", Value::Null).await;
+    std::fs::write(s.config.home.join("release"), "").unwrap();
+    assert_eq!(first.unwrap()[0]["valid"], false);
+
+    let input = json!({ "scope": id, "name": "review" });
+    let second = common::owner_api_route(&s, "GET", "/api/skills", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(second[0]["content"], SKILL);
+    assert_eq!(
+        std::fs::read_to_string(s.config.home.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        4
+    );
+    for internal in [false, true] {
+        let invoke = client.caller(internal, &["read"]);
+        let list = invoke("list_skills", json!({ "scope": id })).await;
+        assert_eq!(result(&list), &second);
+        let bundle = invoke("read_skill", input.clone()).await;
+        assert_eq!(result(&bundle)["name"], "review");
+        let archive = invoke("export_skill_archive", input.clone()).await;
+        assert_eq!(result(&archive)["filename"], "review.zip");
+    }
+    assert!(
+        std::fs::symlink_metadata(checkout.join(".agents"))
+            .unwrap()
+            .is_symlink()
+    );
 }

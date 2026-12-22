@@ -727,9 +727,9 @@ pub fn chat_plan(
 ) -> crate::error::Result<Value> {
     let mut context = run.clone();
     context["snapshot"]["task"]["prompt"] = "".into();
+    context["snapshot"]["skills"] = prepared["skills"].clone();
     if prepared["isolated"] == true {
         context["isolated"] = true.into();
-        context["snapshot"]["skills"] = prepared["skills"].clone();
     }
     let mut roots = vec![
         Path::new(text(prepared, "output"))
@@ -823,8 +823,14 @@ fn skill_index(skills: &Value) -> String {
 
 /// Chat runners consume their chat payload instead of RunnerPlan.prompt. Both
 /// fresh instructions and the actual turn carry the confirmed mode on resumption.
-pub(crate) fn native_chat_privileges(chat: &mut Value, run: &Value, mode: &Value) {
+pub(crate) fn native_chat_privileges(
+    chat: &mut Value,
+    run: &Value,
+    mode: &Value,
+    prepared: &Value,
+) {
     let mut context = run.clone();
+    context["snapshot"]["skills"] = prepared["skills"].clone();
     context["nativeMode"] = mode.clone();
     context["snapshot"]["task"]["prompt"] = "".into();
     let notice = native_privileges(mode);
@@ -900,6 +906,18 @@ mod tests {
                     &mut chat,
                     &run,
                     &serde_json::json!({ "mode": mode }),
+                    &serde_json::json!({
+                        "skills": [{
+                            "name": "review",
+                            "path": "/home/node/.agents/skills/0/skills/review/SKILL.md",
+                        }],
+                    }),
+                );
+                assert!(
+                    chat["instructions"]
+                        .as_str()
+                        .unwrap()
+                        .contains("/home/node/.agents/skills/0/skills/review/SKILL.md")
                 );
                 let expected = if mode == "administrator" {
                     "Effective node mode: Native administrator."
@@ -1034,7 +1052,7 @@ mod tests {
             let mut chat = json!({
                 "execution": { "text": "Task brief:\nCheck the deployment." },
             });
-            native_chat_privileges(&mut chat, &run, &mode);
+            native_chat_privileges(&mut chat, &run, &mode, &json!({}));
             let instructions = text(&chat, "instructions");
             assert!(instructions.contains("Mail: never print credentials."));
             assert!(
