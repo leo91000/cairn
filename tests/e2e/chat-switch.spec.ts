@@ -922,9 +922,7 @@ for (const motion of [
       if (delayedWheel) {
         // A busy renderer can deliver the whole wheel movement in one frame,
         // after timers have already run but before the next animation frame.
-        const now = Date.now()
-        await page.clock.install({ time: now })
-        await page.clock.pauseAt(now + 1000)
+        await page.clock.pauseAt(Date.now())
         await scroller.dispatchEvent('wheel', { deltaY: 350 })
         await page.clock.fastForward(250)
         await scroller.evaluate(el => el.scrollTop = el.scrollHeight)
