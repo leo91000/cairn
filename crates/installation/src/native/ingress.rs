@@ -427,7 +427,17 @@ impl Admission {
             if self.credit_progress
                 && let Some(progress) = &self.progress
             {
-                progress.credit(growth.min(self.submitted))?;
+                // Archive metadata is prepaid for the entire batch. Extents
+                // beyond EOF can disappear on close and must never consume
+                // the allocation allowance of a later ZIP.
+                let materialized = if self.archive_budget.is_some()
+                    && let AllocationTarget::Tree(path) = &self.target
+                {
+                    workspace::credit_bytes(path)?
+                } else {
+                    growth
+                };
+                progress.credit(materialized.min(self.submitted))?;
             }
             let peer_reservations = self.peer_reservations()?;
             // Delayed allocation and small-file overhead must not erase a
@@ -676,6 +686,52 @@ mod tests {
         assert_eq!(upgrading.admit_archive(1).unwrap_err().status, 507);
         assert!(matches!(admission.for_staging_commit(&target), Err(error) if error.status == 507));
         assert!(matches!(upgrading.for_staging_commit(&target), Err(error) if error.status == 507));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn speculative_archive_extents_cannot_spend_later_entry_allowances() -> Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("data");
+        let state = temp.path().join("state");
+        let target = data.join("runs/.cairn-seed-archive");
+        std::fs::create_dir_all(&target)?;
+        std::fs::create_dir(&state)?;
+        std::fs::write(
+            state.join("storage-policy.json"),
+            br#"{"reserveMiB":64,"reservePercent":1}"#,
+        )?;
+        std::fs::write(
+            state.join("node-budget.json"),
+            br#"{"slots":4,"limits":{"cpu":2,"diskMiB":128,"memoryMiB":1024},"nativeModeProtocol":1}"#,
+        )?;
+        let admission = Admission::archive_staging(&data, &state, &target, true)?;
+        let archive = disk::Preparation::reserve_staging(
+            &state,
+            &crate::config::id(),
+            disk::MIB,
+            &data,
+            &target,
+            None,
+        )
+        .await?;
+        let mut admission = admission.with_new_reservation(&archive)?;
+        admission.admit_archive(2 * 10240)?;
+        admission.admit_archive(4095)?;
+        let file = std::fs::File::create(target.join("first"))?;
+        file.set_len(4095)?;
+        let rc = unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, 65536) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(file.metadata()?.len(), 4095);
+        assert!(allocated(&target)? >= 65536);
+        admission.observation.at = Instant::now() - Duration::from_secs(1);
+        admission.admit_archive(1)?;
+        assert_eq!(
+            disk::physical_preparations(&state, &data, None)?,
+            disk::MIB - 4095
+        );
         Ok(())
     }
 

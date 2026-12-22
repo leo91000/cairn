@@ -150,12 +150,16 @@ async fn cold_archive_child() -> Result<()> {
         ..descriptor.clone()
     };
     let run = || data.join("runs").join(crate::config::id());
+    let probe = tempfile::tempdir_in(data.join("runs"))?;
+    let per_zip = archive_overhead(disk::archive_allocation_unit(probe.path())?)?;
+    drop(probe);
+
     // On the first write the generation file tips an exact legacy peak
     // into the serialized path. Model existing logical usage with a sparse file.
     let filler = data.join("filler");
     let file = fs::File::create(&filler)?;
     let free = disk::available(1024 * disk::MIB, disk::usage_sync(&data, &state)?);
-    let peak = extra.logical_bytes + extra.bytes + ARCHIVE_STAGING_OVERHEAD;
+    let peak = extra.logical_bytes + extra.bytes + per_zip;
     file.set_len(free - peak)?;
     drop(file);
     available.store(u64::MAX, Ordering::Relaxed);
@@ -200,7 +204,7 @@ async fn cold_archive_child() -> Result<()> {
         let stop = CancellationToken::new();
         let reserved = descriptor.bytes
             + extra.bytes
-            + 2 * ARCHIVE_STAGING_OVERHEAD
+            + 2 * per_zip
             + if active {
                 0
             } else {
@@ -209,7 +213,7 @@ async fn cold_archive_child() -> Result<()> {
         let minimum = if archive_only {
             reserved
         } else {
-            reserved - 2 * ARCHIVE_STAGING_OVERHEAD
+            reserved - 2 * per_zip
         };
         available.store(minimum - 1, Ordering::Relaxed);
         let refused = tokio::time::timeout(
