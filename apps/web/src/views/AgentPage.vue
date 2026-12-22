@@ -1633,7 +1633,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                       </AccessChip>
                     </p>
                     <p class="mt-1 text-xs leading-relaxed text-muted">
-                      Provides the managed cairn_browser MCP server (Patchright Chromium) as the default browser in Firecracker VMs and native nodes, with an encrypted persistent profile shared across this agent’s conversations. Credentials are injected via Cairn secret references (such as 1Password) and CAPTCHA challenges stop and ask a person. The agent can run JavaScript in pages, so it can read the cookies and web storage of sites where its profile is signed in.
+                      Provides the managed cairn_browser MCP server (Patchright Chromium) as the default browser in Firecracker VMs and native nodes, with an encrypted persistent profile shared across this agent’s conversations. The agent can type any text, passwords included; credentials kept in 1Password or a file are typed by Cairn without being shown to the agent, and CAPTCHA challenges stop and ask a person. The agent can run JavaScript in pages, so it can read the cookies and web storage of sites where its profile is signed in.
                     </p>
                   </div>
                   <UiSwitch v-model="draft.access.browser" power label="Browser (Patchright)" />

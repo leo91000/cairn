@@ -98,18 +98,44 @@ porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
 - La délégation inter-agents ne franchit jamais la frontière d’un profil navigateur d’un
   autre agent : un agent ne peut déléguer une tâche dotée de `access.browser` qu’à
   lui-même (même profil) ou à un agent sans accès navigateur.
-- La suppression de l’agent supprime ses fichiers de profil chiffrés ; la désactivation de
+- La suppression de l’agent, y compris par fusion dans un autre agent, supprime ses
+  fichiers de profil chiffrés : ils sont mis de côté avant la suppression en base, qui
+  échoue si c’est impossible, restaurés si elle n’aboutit pas, puis effacés ; un reste
+  laissé par une erreur disque est nettoyé au démarrage suivant ; la désactivation de
   `access.browser` bloque tout accès sans effacer le profil tant que l’utilisateur ne le
   supprime pas explicitement.
 
 ### Identifiants, limites et défaut
 
-- **Identifiants par référence** : `browser_fill_secret` accepte une référence de secret
-  géré par Cairn (par exemple un compte 1Password autorisé pour cet agent et une
-  référence `op://vault/item/field`). Le serveur MCP appelle directement `/plugin-command`
-  avec le jeton d’exécution, injecte la valeur dans le champ DOM ciblé, l’ajoute à son
-  filtre de masquage en mémoire puis l’oublie sans jamais la retourner au modèle ni la
-  journaliser. `browser_fill` refuse les champs de mot de passe, OTP, PIN et secrets.
+- **Saisie (`browser_fill`)** : décision explicite du propriétaire. Un seul outil de
+  saisie, `browser_fill`, prend exactement une source, `value` ou `secret` ; les deux ou
+  aucune renvoient une erreur claire. `browser_fill_secret` est retiré sans alias, et
+  cette décision remplace l’exigence initiale « identifiants uniquement par références ».
+  - `value` est du texte en clair, accepté dans tout champ : mot de passe, code à usage
+    unique (champ `one-time-code`, ou code réparti sur plusieurs champs d’un caractère,
+    que `browser_press` sait aussi taper caractère par caractère) et carte bancaire.
+    Aucune saisie n’est refusée selon le type ou le nom du champ, ni dans `browser_fill`
+    ni dans `browser_press`. La détection des champs sensibles ne sert plus qu’au
+    masquage des snapshots et des captures.
+  - `secret` est lu par le serveur MCP, saisi directement dans la page, ajouté au filtre
+    de masquage en mémoire et jamais renvoyé au modèle ni journalisé. Deux sources,
+    exactement une à la fois. 1Password : `{ reference: "op://coffre/élément/champ",
+    accountId? }`, lu par `/plugin-command` avec le jeton d’exécution ; `accountId` est
+    facultatif quand l’agent n’a qu’un compte autorisé, sinon l’erreur liste les comptes
+    possibles. `op://coffre/élément/one-time password?attribute=otp` traverse la chaîne
+    sans modification jusqu’à `op read`, qui renvoie le code TOTP du moment, jamais la
+    graine. Fichier local : `{ file, key? }` ; avec `key`, la variable d’un fichier de type
+    `.env`, sinon tout le fichier sans son saut de ligne final. Fichier régulier de
+    64 Kio au plus ; les fichiers du profil navigateur et des dossiers de transfert sont
+    refusés comme pour `browser_upload` ; les erreurs ne citent jamais le contenu.
+  - Les instructions des agents leur demandent d’utiliser `secret` dès qu’un identifiant
+    est dans 1Password ou dans un fichier, plutôt que d’en extraire la valeur pour la
+    passer dans `value`. C’est une consigne, pas un blocage.
+  - Un écran de code de double authentification n’est pas un CAPTCHA et ne déclenche pas
+    l’arrêt pour vérification humaine.
+  - Une revue qui constate qu’une valeur en clair peut être saisie dans n’importe quel
+    champ, mot de passe, code à usage unique ou carte compris, ne relève pas un défaut :
+    c’est le comportement voulu.
 - **CAPTCHA et vérification humaine** : `cairn_browser` détecte les défis connus
   (Cloudflare Turnstile, reCAPTCHA, hCaptcha, DataDome, Arkose/FunCaptcha, Altcha, AWS
   WAF, pages de vérification humaine), refuse d’interagir avec leurs cadres ou widgets et
@@ -134,9 +160,12 @@ porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
   `sessionStorage`. Ce compromis est accepté : il n’y a volontairement ni liste noire
   d’API ni analyse du script. Les seuls contrôles propres à cet outil sont la vérification
   du droit navigateur (bail et `heartbeat`) avant l’appel, le masquage des secrets connus
-  (valeurs injectées par `browser_fill_secret`) dans le résultat avant troncature, une
-  limite de taille du résultat (`maxLength`, 200 000 caractères au plus) et une limite de
-  durée (`timeoutMs`, 60 s au plus). Les instructions des agents leur demandent de ne
+  (valeurs saisies par `browser_fill` avec `secret`) dans le résultat avant troncature,
+  une limite de taille du résultat (`maxLength`, 200 000 caractères au plus) et une limite
+  de durée (`timeoutMs`, 60 s au plus). À l’échéance, une boucle synchrone qui bloque la
+  page est interrompue (`Runtime.terminateExecution` sur une session DevTools ouverte
+  avant l’appel) ; les minuteries, requêtes et promesses que le script a déjà lancées
+  continuent dans la page, ce que la description de l’outil indique. Les instructions des agents leur demandent de ne
   jamais recopier cookies, stockage ou jetons dans leurs réponses. Les autres protections
   (chiffrement des profils, droits par agent, révocation, tours de plan, CAPTCHA) restent
   inchangées. Une revue qui constate que `browser_evaluate` accède au contenu ou au
@@ -151,7 +180,9 @@ porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
   et relance Chromium pour vider les journaux SQLite, puis rouvre tous les onglets
   HTTP(S) dans le même ordre avec le même onglet actif ; l’état non enregistré des pages
   (formulaires en cours, `sessionStorage`, défilement, historique par onglet) est perdu,
-  ce que la description de l’outil indique.
+  ce que la description de l’outil indique. Les cookies de session (sans date
+  d’expiration), que Chromium efface à sa fermeture, sont conservés dans le profil chiffré
+  et restaurés au lancement suivant, comme la reprise de session d’un navigateur.
 - **Téléchargements et uploads** : Chromium accepte les téléchargements. Une action qui
   en déclenche un — lien, pièce jointe, onglet ouvert pour le téléchargement, navigation
   directe vers un fichier, ou PDF affiché par le navigateur au lieu d’être téléchargé —

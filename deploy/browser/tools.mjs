@@ -40,33 +40,30 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_fill',
-    description: 'Fill a non-secret text input by snapshot ref or CSS selector. Refuses password inputs; use browser_fill_secret with a Cairn secret reference (e.g. 1Password op://...) for passwords, OTPs, and credentials.',
+    description: 'Fill a text field by snapshot ref or CSS selector, with exactly one source. value: plain text, accepted in any field (passwords, one-time codes and card data included). secret: a credential Cairn reads and types into the page without returning it to you; it is masked in later results. Use secret whenever the credential is in 1Password or a local file, rather than reading it yourself to pass as value. 1Password: { "reference": "op://vault/item/password" }, or the current TOTP code with { "reference": "op://vault/item/one-time password?attribute=otp" }; accountId is needed only when several 1Password accounts are granted (the error lists them). Local file: { "file": "/path/.env", "key": "INDY_PASSWORD" } reads that variable of a .env file; without key the whole file is used, minus its final line break. For a code split across one-character fields, fill each field or click the first and use browser_press per character. submit presses Enter afterwards. Attach files with browser_upload.',
     inputSchema: {
       type: 'object',
-      required: ['value'],
       additionalProperties: false,
       properties: {
         ref: { type: 'string', minLength: 2, maxLength: 32 },
         selector: { type: 'string', minLength: 1, maxLength: 1000 },
         value: { type: 'string', maxLength: 20000 },
-        submit: { type: 'boolean' },
-        timeoutMs: { type: 'integer', minimum: 500, maximum: 60000 },
-      },
-    },
-  },
-  {
-    name: 'browser_fill_secret',
-    description: 'Fill a form field directly from a Cairn-managed secret reference (for example a granted 1Password service account and op://vault/item/field reference) without ever exposing the secret value to the conversation, logs, or DOM snapshot.',
-    inputSchema: {
-      type: 'object',
-      required: ['accountId', 'reference'],
-      additionalProperties: false,
-      properties: {
-        ref: { type: 'string', minLength: 2, maxLength: 32 },
-        selector: { type: 'string', minLength: 1, maxLength: 1000 },
-        plugin: { type: 'string', enum: ['onepassword'] },
-        accountId: { type: 'string', minLength: 1, maxLength: 100 },
-        reference: { type: 'string', minLength: 6, maxLength: 2000 },
+        secret: {
+          type: 'object',
+          additionalProperties: false,
+          description: 'Exactly one source: reference (1Password, with optional accountId) or file (with optional key).',
+          properties: {
+            reference: {
+              type: 'string',
+              pattern: '^op://',
+              minLength: 6,
+              maxLength: 2000,
+            },
+            accountId: { type: 'string', minLength: 1, maxLength: 100 },
+            file: { type: 'string', minLength: 1, maxLength: 4096 },
+            key: { type: 'string', minLength: 1, maxLength: 200 },
+          },
+        },
         submit: { type: 'boolean' },
         timeoutMs: { type: 'integer', minimum: 500, maximum: 60000 },
       },
@@ -89,7 +86,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_press',
-    description: 'Press a keyboard key on the active page (for example Enter, Tab, Escape, ArrowDown).',
+    description: 'Press a keyboard key or type one character on the active page (for example Enter, Tab, Escape, ArrowDown, or a digit of a one-time code).',
     inputSchema: {
       type: 'object',
       required: ['key'],
@@ -178,7 +175,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_evaluate',
-    description: 'Run arbitrary JavaScript in the current page and return the JSON-serialized result. Pass an expression (`document.title`) or a function, sync or async (`async () => { ... }`). Works under strict CSP in both worlds. world "isolated" (default) shares the DOM, page-visible cookies, localStorage and sessionStorage but not the page\'s JavaScript variables, and stays invisible to page scripts. world "main" runs alongside the page scripts and can read their globals (for example `window.appState`); use it only when you need them, because page scripts can observe it, which makes automation more detectable. Known Cairn secrets are redacted from the result; the result is capped by maxLength (truncated JSON is returned as resultJsonPrefix) and the call by timeoutMs. Tabs opened by the script are reported in newTabs. Prefer browser_snapshot for reading visible page content and refs.',
+    description: 'Run arbitrary JavaScript in the current page and return the JSON-serialized result. Pass an expression (`document.title`) or a function, sync or async (`async () => { ... }`). Works under strict CSP in both worlds. world "isolated" (default) shares the DOM, page-visible cookies, localStorage and sessionStorage but not the page\'s JavaScript variables, and stays invisible to page scripts. world "main" runs alongside the page scripts and can read their globals (for example `window.appState`); use it only when you need them, because page scripts can observe it, which makes automation more detectable. Known Cairn secrets are redacted from the result; the result is capped by maxLength (truncated JSON is returned as resultJsonPrefix) and the call by timeoutMs: at the deadline a blocking synchronous loop is terminated, but timers, requests or promises the script already started keep running in the page. Tabs opened by the script are reported in newTabs. Prefer browser_snapshot for reading visible page content and refs.',
     inputSchema: {
       type: 'object',
       required: ['expression'],

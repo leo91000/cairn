@@ -21,8 +21,11 @@ import {
 } from 'vitest'
 import { detectCaptchaFromMetadata, isCaptchaSelector } from '../../deploy/browser/lib/captcha.mjs'
 import {
+  parseEnvValue,
+  readSecretFile,
   reserveUniquePath,
   sanitizeFileName,
+  stageUploadFiles,
   validateUploadPaths,
 } from '../../deploy/browser/lib/files.mjs'
 import {
@@ -34,6 +37,7 @@ import {
 import {
   assertSafeNavigationUrl,
   sanitizeUrl,
+  sanitizeUrlsInText,
   SecretRedactor,
 } from '../../deploy/browser/lib/redaction.mjs'
 import { readSecretReference, resolveChannelOrigin } from '../../deploy/browser/lib/secret-bridge.mjs'
@@ -238,10 +242,9 @@ class FakePage extends EventEmitter {
             if (page._failEvaluate)
               throw new Error('Timeout waiting for element')
             page.lastEvaluateOptions = options
-            const isPassword = selector.includes('password') || selector.includes('@e2')
             const isCaptcha = selector.includes('captcha') || selector.includes('@e3')
-            if (String(fn).includes('isPassword'))
-              return { isPassword, isCaptcha, isFileInput: selector.includes('file') }
+            if (String(fn).includes('isFileInput'))
+              return { isCaptcha, isFileInput: selector.includes('file') }
             return isCaptcha
           },
           async fill(value) {
@@ -475,27 +478,52 @@ describe('patchright browser MCP helpers', () => {
     })
     expect(snap.result.structuredContent.elements).toHaveLength(3)
 
-    // Refuses browser_fill on password input
-    const badFill = await handler.dispatch({
+    // Owner decision (ADR-0101): plain text is accepted in a password input.
+    const plainFill = await handler.dispatch({
       jsonrpc: '2.0',
       id: 6,
       method: 'tools/call',
       params: { name: 'browser_fill', arguments: { ref: '@e2', value: 'plaintext' } },
     })
-    expect(badFill.result.isError).toBe(true)
-    expect(badFill.result.content[0].text).toContain('browser_fill_secret')
+    expect(plainFill.result.isError).toBeUndefined()
 
-    // Injects secret via browser_fill_secret and redacts it from future outputs
+    // Exactly one source: neither or both is a clear error.
+    for (const args of [{ ref: '@e2' }, { ref: '@e2', value: 'x', secret: { reference: 'op://v/i/f' } }]) {
+      const invalid = await handler.dispatch({
+        jsonrpc: '2.0',
+        id: 60,
+        method: 'tools/call',
+        params: { name: 'browser_fill', arguments: args },
+      })
+      expect(invalid.result.isError).toBe(true)
+      expect(invalid.result.content[0].text).toContain('exactly one of value')
+    }
+
+    for (const secret of [{}, { reference: 'op://v/i/f', file: '/x' }, { reference: 'op://v/i/f', key: 'K' }]) {
+      const invalid = await handler.dispatch({
+        jsonrpc: '2.0',
+        id: 61,
+        method: 'tools/call',
+        params: { name: 'browser_fill', arguments: { ref: '@e2', secret } },
+      })
+      expect(invalid.result.isError).toBe(true)
+    }
+
+    expect(page.filledValues).toEqual([{ selector: '[data-cairn-ref="@e2"]', value: 'plaintext' }])
+    page.filledValues.length = 0
+
+    // A secret is typed into the page and redacted from future outputs.
     const secFill = await handler.dispatch({
       jsonrpc: '2.0',
       id: 7,
       method: 'tools/call',
       params: {
-        name: 'browser_fill_secret',
-        arguments: { ref: '@e2', accountId: 'acc-1', reference: 'op://Work/Portal/password' },
+        name: 'browser_fill',
+        arguments: { ref: '@e2', secret: { accountId: 'acc-1', reference: 'op://Work/Portal/password' } },
       },
     })
     expect(secFill.result.isError).toBeUndefined()
+    expect(secFill.result.structuredContent.filledFromSecret).toBe(true)
     expect(JSON.stringify(secFill)).not.toContain('TopSecretPass!42')
     expect(page.filledValues).toEqual([{ selector: '[data-cairn-ref="@e2"]', value: 'TopSecretPass!42' }])
 
@@ -710,8 +738,8 @@ describe('patchright browser MCP helpers', () => {
       id: 2,
       method: 'tools/call',
       params: {
-        name: 'browser_fill_secret',
-        arguments: { selector: 'input[type="password"]', accountId: 'acc-1', reference: 'op://Work/Portal/password' },
+        name: 'browser_fill',
+        arguments: { selector: 'input[type="password"]', secret: { accountId: 'acc-1', reference: 'op://Work/Portal/password' } },
       },
     })
     const snapshot = await handler.dispatch({
@@ -818,7 +846,7 @@ describe('patchright browser MCP helpers', () => {
     })
 
     // Known secrets (including ones that need JSON escaping) are masked before truncation.
-    await call('browser_fill_secret', { selector: '#email', accountId: 'acc-1', reference: 'op://Work/Portal/password' })
+    await call('browser_fill', { selector: '#email', secret: { accountId: 'acc-1', reference: 'op://Work/Portal/password' } })
     const secret = 'Sec"ret\\Value-77'
     const masked = await call('browser_evaluate', { expression: `() => ({ a: ${JSON.stringify(secret)}, b: "x".repeat(150) + ${JSON.stringify(secret)} })` })
     expect(masked.isError).toBeUndefined()
@@ -1122,7 +1150,7 @@ describe('patchright browser MCP helpers', () => {
     await writeFile(receipt, 'receipt')
     await writeFile(notes, 'notes!')
     const direct = await call('browser_upload', { selector: 'input#file', paths: [receipt, notes] })
-    expect(direct.isError).toBeUndefined()
+    expect(direct.isError, JSON.stringify(direct)).toBeUndefined()
     expect(direct.structuredContent.files).toEqual([{ fileName: 'receipt.pdf', sizeBytes: 7 }, { fileName: 'notes.txt', sizeBytes: 6 }])
     expect(page.uploaded).toEqual({ selector: 'input#file', files: [receipt, notes] })
 
@@ -1227,7 +1255,7 @@ describe('patchright browser MCP helpers', () => {
     })).rejects.toThrow(/relay interrupted/)
     expect(calls).toEqual(['pull_start', 'pull_chunk', 'release'])
 
-    // 2. click/fill fail closed when target inspection throws, and fillSecret rejects CAPTCHA before reading secrets.
+    // 2. click/fill fail closed when target inspection throws, and a secret fill rejects CAPTCHA before reading secrets.
     const page = new FakePage()
     const context = new FakeContext(page)
     const readSecret = vi.fn(async () => 'NeverShouldBeFetched')
@@ -1248,14 +1276,14 @@ describe('patchright browser MCP helpers', () => {
       params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/login' } },
     })
 
-    // fillSecret against a CAPTCHA element must refuse BEFORE calling readSecret.
+    // A secret fill against a CAPTCHA element must refuse BEFORE calling readSecret.
     const captchaSecret = await handler.dispatch({
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
       params: {
-        name: 'browser_fill_secret',
-        arguments: { selector: '.cf-turnstile input[name="captcha"]', accountId: 'acc-1', reference: 'op://Work/Portal/pw' },
+        name: 'browser_fill',
+        arguments: { selector: '.cf-turnstile input[name="captcha"]', secret: { accountId: 'acc-1', reference: 'op://Work/Portal/pw' } },
       },
     })
     expect(captchaSecret.result.isError).toBe(true)
@@ -1350,7 +1378,7 @@ describe('patchright browser MCP helpers', () => {
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
-      params: { name: 'browser_fill_secret', arguments: { selector: 'input[type="password"]', accountId: 'acc', reference: 'op://v/i/pin' } },
+      params: { name: 'browser_fill', arguments: { selector: 'input[type="password"]', secret: { accountId: 'acc', reference: 'op://v/i/pin' } } },
     })
     page.emit('pageerror', new Error('boom'))
     const errs = await handler.dispatch({
@@ -1573,7 +1601,8 @@ describe('patchright browser MCP helpers', () => {
     const detectedLong = await inspectPageCaptcha(longPrefixPage, { failClosed: true })
     expect(detectedLong?.humanVerificationRequired).toBe(true)
 
-    // 4. browser_fill refuses autocomplete="one-time-code" / sensitive inputs.
+    // 4. Owner decision: browser_fill types one-time codes, and refuses only password and card fields.
+    const filled = []
     const otpSession = new BrowserSession({
       syncEnabled: false,
       loadChromium: async () => ({
@@ -1585,11 +1614,11 @@ describe('patchright browser MCP helpers', () => {
             frames: () => [{ url: () => 'https://portal.example.test/2fa' }],
             on: () => {},
             evaluate: async () => ({ selectors: [], text: '' }),
-            locator: () => ({
+            locator: selector => ({
               first: () => ({
-                evaluate: async () => ({ isPassword: false, isSensitive: true, isCaptcha: false }),
-                fill: async () => {
-                  throw new Error('must not reach fill() on OTP field')
+                evaluate: async () => ({ isCaptcha: false }),
+                fill: async (value) => {
+                  filled.push([selector, value])
                 },
               }),
             }),
@@ -1605,13 +1634,18 @@ describe('patchright browser MCP helpers', () => {
         },
       }),
     })
+    await expect(otpSession.fill({ selector: 'input[autocomplete="one-time-code"]', value: '123456' })).resolves.toMatchObject({ ok: true })
+    expect(filled).toEqual([['input[autocomplete="one-time-code"]', '123456']])
+    // Owner decision (ADR-0101): card data and passwords may be typed as plain text too.
     await expect(
-      otpSession.fill({ selector: 'input[autocomplete="one-time-code"]', value: '123456' }),
-    ).rejects.toThrow(/browser_fill_secret/i)
+      otpSession.fill({ selector: 'input[autocomplete="cc-number"]', value: '4111111111111111' }),
+    ).resolves.toMatchObject({ ok: true })
+    await expect(otpSession.fill({ selector: 'input[type="password"]', value: 'pw' })).resolves.toMatchObject({ ok: true })
+    expect(filled).toHaveLength(3)
     await otpSession.close()
   })
 
-  it('catches common human-verification wording + child frames, refuses unmasked screenshots, blocks keyboard text in sensitive fields, and clears diagnostics on close', async () => {
+  it('catches common human-verification wording + child frames, refuses unmasked screenshots, allows keyboard text in any field, and clears diagnostics on close', async () => {
     const { BrowserSession } = await import('../../deploy/browser/lib/session.mjs')
     const { detectCaptchaFromMetadata, inspectPageCaptcha } = await import('../../deploy/browser/lib/captcha.mjs')
 
@@ -1715,16 +1749,176 @@ describe('patchright browser MCP helpers', () => {
     await pressSession.ensureOpen()
     pressSession.network.push({ method: 'GET', url: 'https://portal.example.test/api', status: 200 })
     pressSession.pageErrors.push({ timestamp: Date.now(), url: 'https://portal.example.test', message: 'boom' })
-    await expect(pressSession.press({ key: 'a' })).rejects.toThrow(/browser_fill_secret/i)
-    expect(pressedKeys).toEqual([])
+    // Typing a character is allowed whatever field has focus.
+    await expect(pressSession.press({ key: 'a' })).resolves.toMatchObject({ ok: true })
     const enterRes = await pressSession.press({ key: 'Enter' })
     expect(enterRes.ok).toBe(true)
-    expect(pressedKeys).toEqual(['Enter'])
+    expect(pressedKeys).toEqual(['a', 'Enter'])
 
     await pressSession.close()
     const netAfterClose = await pressSession.getNetwork()
     const errAfterClose = await pressSession.getPageErrors()
     expect(netAfterClose.entries).toEqual([])
     expect(errAfterClose.errors).toEqual([])
+  })
+
+  it('reads browser_fill secrets from .env keys or whole files without echoing their content', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'cairn-secret-file-'))
+    const profile = await mkdtemp(path.join(os.tmpdir(), 'cairn-secret-profile-'))
+    try {
+      const env = path.join(dir, '.env')
+      await writeFile(env, '# comment\nexport INDY_PASSWORD="p@ss \\"word\\""\nOTHER=plain value # note\nEMPTY=\n')
+      expect(await readSecretFile({ file: env, key: 'INDY_PASSWORD' })).toBe('p@ss "word"')
+      expect(await readSecretFile({ file: env, key: 'OTHER' })).toBe('plain value')
+      const whole = path.join(dir, 'token.txt')
+      await writeFile(whole, 'tok-123\n')
+      expect(await readSecretFile({ file: whole })).toBe('tok-123')
+      expect(parseEnvValue('A=\'x#y\'\nA=2', 'A')).toBe('2')
+
+      await writeFile(path.join(profile, 'Cookies'), 'cookie-secret')
+      await writeFile(path.join(dir, 'big'), 'x'.repeat(64 * 1024 + 1))
+      const failures = [
+        () => readSecretFile({ file: env, key: 'MISSING' }),
+        () => readSecretFile({ file: env, key: 'EMPTY' }),
+        () => readSecretFile({ file: env, key: 'bad key' }),
+        () => readSecretFile({ file: path.join(dir, 'nope') }),
+        () => readSecretFile({ file: dir }),
+        () => readSecretFile({ file: path.join(profile, 'Cookies') }, { forbiddenRoots: [profile] }),
+        () => readSecretFile({ file: path.join(dir, 'big') }),
+      ]
+      for (const failure of failures) {
+        const error = await failure().then(() => null, e => e)
+        expect(error).toBeInstanceOf(Error)
+        expect(error.message).not.toMatch(/p@ss|plain value|cookie-secret|tok-123/)
+      }
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+      await rm(profile, { recursive: true, force: true })
+    }
+  })
+
+  it('fills from a local secret file, masks it afterwards and never reads profile files', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'cairn-fill-file-'))
+    const page = new FakePage()
+    const session = new BrowserSession({
+      syncEnabled: false,
+      loadChromium: async () => ({ launchPersistentContext: async () => new FakeContext(page) }),
+      readSecret: vi.fn(),
+    })
+    try {
+      const env = path.join(dir, '.env')
+      await writeFile(env, 'INDY_PASSWORD=File-Secret-91\n')
+      const call = async (name, args) => (await createHandler(session).dispatch({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      })).result
+      await call('browser_navigate', { url: 'https://portal.example.test/login' })
+      const filled = await call('browser_fill', { selector: 'input[type="password"]', secret: { file: env, key: 'INDY_PASSWORD' } })
+      expect(filled.isError).toBeUndefined()
+      expect(page.filledValues.at(-1).value).toBe('File-Secret-91')
+      expect(session.readSecret).not.toHaveBeenCalled()
+      page._secretLeak = 'File-Secret-91'
+      const snap = await call('browser_snapshot', {})
+      expect(JSON.stringify(snap)).not.toContain('File-Secret-91')
+
+      await writeFile(path.join(session.tempBase, 'Cookies'), 'cookie')
+      const refused = await call('browser_fill', { selector: '#q', secret: { file: path.join(session.tempBase, 'Cookies') } })
+      expect(refused.isError).toBe(true)
+      expect(refused.content[0].text).toContain('forbidden')
+    }
+    finally {
+      await session.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('picks the only granted 1Password account, lists choices otherwise, and keeps TOTP references intact', async () => {
+    const calls = []
+    const reply = value => ({ ok: true, json: async () => value })
+    const fetchFor = accounts => vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body)
+      calls.push(body)
+      if (body.command === 'accounts')
+        return reply({ value: { accounts } })
+      return reply({ output: 'secret', value: '482913' })
+    })
+    const totp = 'op://Work vault/GitHub/one-time password?attribute=otp'
+    const code = await readSecretReference({
+      reference: totp,
+      origin: 'http://127.0.0.1:5202',
+      token: 't',
+      fetchImpl: fetchFor([{ id: 'acc-1', name: 'Prod' }]),
+    })
+    expect(code).toBe('482913')
+    expect(calls).toEqual([
+      { plugin: 'onepassword', command: 'accounts', args: [] },
+      { plugin: 'onepassword', command: 'read', args: ['--account', 'acc-1', totp] },
+    ])
+    await expect(readSecretReference({
+      reference: totp,
+      origin: 'http://127.0.0.1:5202',
+      token: 't',
+      fetchImpl: fetchFor([{ id: 'a', name: 'Prod' }, { id: 'b', name: 'Perso' }]),
+    }))
+      .rejects
+      .toThrow('secret.accountId to one of: a (Prod), b (Perso)')
+    await expect(readSecretReference({
+      reference: totp,
+      origin: 'http://127.0.0.1:5202',
+      token: 't',
+      fetchImpl: fetchFor([]),
+    }))
+      .rejects
+      .toThrow('No 1Password account')
+  })
+
+  it('retries a lost pull_start with the same acquisition key', async () => {
+    const bodies = []
+    let attempt = 0
+    const fetchImpl = vi.fn(async (_url, init) => {
+      bodies.push(JSON.parse(init.body))
+      attempt += 1
+      if (attempt === 1)
+        throw new TypeError('fetch failed')
+      return { ok: true, json: async () => ({ leaseId: 'lease-9', revision: null, totalBytes: 0 }) }
+    })
+    const pulled = await pullProfile({ origin: 'http://127.0.0.1:5202', token: 't', fetchImpl })
+    expect(pulled.leaseId).toBe('lease-9')
+    expect(bodies).toHaveLength(2)
+    expect(bodies[0].acquisitionKey).toMatch(/^[0-9a-f-]{36}$/)
+    expect(bodies[1].acquisitionKey).toBe(bodies[0].acquisitionKey)
+
+    // An HTTP refusal is final: no retry.
+    const refused = vi.fn(async () => ({ ok: false, status: 409, json: async () => ({ error: 'in use' }) }))
+    await expect(pullProfile({ origin: 'http://127.0.0.1:5202', token: 't', fetchImpl: refused })).rejects.toThrow('in use')
+    expect(refused).toHaveBeenCalledTimes(1)
+  })
+
+  it('masks encoded secret variants and URLs in text, and stages uploads under sanitized names', async () => {
+    const redactor = new SecretRedactor()
+    const secret = 'a b&c/d"e'
+    redactor.remember(secret)
+    for (const variant of [secret, encodeURIComponent(secret), encodeURI(secret), new URLSearchParams({ x: secret }).toString().slice(2), JSON.stringify(secret).slice(1, -1)])
+      expect(redactor.redactString(`<${variant}>`)).toBe('<[REDACTED]>')
+    expect(sanitizeUrlsInText('failed at https://x.test/cb?code=abc#t')).not.toContain('abc')
+
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'cairn-stage-'))
+    const staging = await mkdtemp(path.join(os.tmpdir(), 'cairn-stage-out-'))
+    try {
+      const odd = path.join(dir, 'bad:name?.txt')
+      await writeFile(odd, 'data')
+      const files = await validateUploadPaths([odd])
+      expect(files[0].fileName).toBe('bad_name_.txt')
+      const staged = await stageUploadFiles(files, staging)
+      expect(path.basename(staged[0])).toBe('bad_name_.txt')
+      expect(await readFile(staged[0], 'utf8')).toBe('data')
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+      await rm(staging, { recursive: true, force: true })
+    }
   })
 })

@@ -59,27 +59,29 @@ impl Service {
             Err(error) => return Err(error),
         };
         let held_resource_authority = resource_authority.clone();
-        let merged = self
-            .memberships
-            .merge_agents_live(
-                self,
-                input,
-                authorize.with_guard(move |db| {
-                    if let Some(authority) = &held_resource_authority {
-                        authority.authorize(db)?;
-                    }
-                    coverage.authorize(db)
-                }),
-                resource_authority.clone(),
-            )
-            .await?;
-        if merged.deleted {
-            crate::browser_profiles::BrowserProfiles::remove_file_sync(
-                &self.config.data_dir,
-                &source,
-            );
-        }
-        Ok(merged)
+        crate::browser_profiles::BrowserProfiles::remove_with_agent(
+            self,
+            source,
+            move |service| async move {
+                let merged = service
+                    .memberships
+                    .merge_agents_live(
+                        &service,
+                        input,
+                        authorize.with_guard(move |db| {
+                            if let Some(authority) = &held_resource_authority {
+                                authority.authorize(db)?;
+                            }
+                            coverage.authorize(db)
+                        }),
+                        resource_authority,
+                    )
+                    .await?;
+                let deleted = merged.deleted;
+                Ok((merged, deleted))
+            },
+        )
+        .await
     }
 }
 

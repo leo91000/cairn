@@ -109,6 +109,9 @@ impl Service {
         service.reconcile_attachments().await?;
         crate::delegation::snapshot::recover(&service).await?;
         tokio::spawn(crate::artifacts::preview::recover(service.clone()));
+        tokio::spawn(crate::browser_profiles::sweep_orphaned_profiles(
+            service.clone(),
+        ));
         Ok(service)
     }
 

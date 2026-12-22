@@ -27,23 +27,55 @@ const SENSITIVE_QUERY_KEYS = new Set([
   'totp',
 ])
 
+// Forms in which a remembered secret can reappear in page data, URLs and errors.
+function secretVariants(value) {
+  const variants = new Set([value])
+  try {
+    variants.add(JSON.stringify(value).slice(1, -1))
+  }
+  catch {}
+
+  try {
+    variants.add(encodeURIComponent(value))
+    variants.add(encodeURI(value))
+    // application/x-www-form-urlencoded (form submissions): spaces become "+".
+    variants.add(new URLSearchParams({ v: value }).toString().slice(2))
+    variants.add(encodeURIComponent(value).replace(/%20/g, '+'))
+  }
+  catch {}
+
+  return [...variants].filter(variant => variant.length >= 3)
+}
+
 export class SecretRedactor {
   constructor() {
     this.secrets = new Set()
+    this.patterns = []
   }
 
   remember(value) {
-    if (typeof value === 'string' && value.length >= 3)
-      this.secrets.add(value)
+    if (typeof value !== 'string' || value.length < 3 || this.secrets.has(value))
+      return
+    this.secrets.add(value)
+    const all = new Set(this.patterns)
+    for (const variant of secretVariants(value))
+      all.add(variant)
+    // Longest first so an encoded form is not partially masked by a shorter one.
+    this.patterns = [...all].sort((left, right) => right.length - left.length)
+  }
+
+  forget() {
+    this.secrets.clear()
+    this.patterns = []
   }
 
   redactString(text) {
-    if (typeof text !== 'string' || !text || this.secrets.size === 0)
+    if (typeof text !== 'string' || !text || this.patterns.length === 0)
       return text
     let output = text
-    for (const secret of this.secrets) {
-      if (output.includes(secret))
-        output = output.split(secret).join('[REDACTED]')
+    for (const pattern of this.patterns) {
+      if (output.includes(pattern))
+        output = output.split(pattern).join('[REDACTED]')
     }
 
     return output
@@ -63,6 +95,14 @@ export class SecretRedactor {
 
     return value
   }
+}
+
+// Sanitizes every http(s) URL embedded in free text (for example Playwright errors
+// such as "net::ERR_... at https://host/cb?token=...").
+export function sanitizeUrlsInText(text) {
+  if (typeof text !== 'string' || !text)
+    return text
+  return text.replace(/\bhttps?:\/\/[^\s"'<>]+/gi, match => sanitizeUrl(match))
 }
 
 export function sanitizeUrl(raw) {

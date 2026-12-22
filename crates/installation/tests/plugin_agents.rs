@@ -1965,3 +1965,35 @@ async fn registry_install_and_approve(s: &Service, package: Value) {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn totp_references_reach_op_read_unchanged_and_return_the_current_code() {
+    let f = fixture().await;
+    let saved = save(
+        &f.s,
+        json!({ "name": "Production", "enabled": true, "secrets": { "token": "ops_fixture" } }),
+        None,
+    )
+    .await;
+    let account = text(&saved, "id").to_owned();
+    f.s.agent_fixture(json!({ "plugins": [account] }), Some(MAIN_AGENT_ID))
+        .await
+        .unwrap();
+    // `op read` turns `?attribute=otp` into the current code; the seed never leaves 1Password.
+    write_program(
+        &f.program,
+        "#!/bin/sh\n\
+[ \"$OP_SERVICE_ACCOUNT_TOKEN\" = ops_fixture ] || exit 1\n\
+[ \"$1 $2\" = 'read --no-newline' ] || exit 2\n\
+[ \"$3\" = 'op://Work vault/GitHub/one-time password?attribute=otp' ] || exit 3\n\
+[ \"$#\" = 3 ] || exit 4\n\
+printf 482913\n",
+    );
+    let reference = "op://Work vault/GitHub/one-time password?attribute=otp";
+    assert_eq!(
+        run(&f, command("read", &["--account", &account, reference]))
+            .await
+            .unwrap(),
+        json!({ "output": "secret", "value": "482913" })
+    );
+}

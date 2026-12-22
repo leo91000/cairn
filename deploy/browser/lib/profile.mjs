@@ -3,7 +3,7 @@
 // preferences) and exclude caches, crashpads, lockfiles, and symlinks.
 
 import { Buffer } from 'node:buffer'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   chmod,
   lstat,
@@ -238,9 +238,19 @@ async function channelRequest({
     signal: AbortSignal.timeout(60000),
   })
   const payload = await response.json().catch(() => null)
-  if (!response.ok)
-    throw new Error(payload?.error || `Browser profile sync failed (HTTP ${response.status}).`)
+  if (!response.ok) {
+    const error = new Error(payload?.error || `Browser profile sync failed (HTTP ${response.status}).`)
+    error.httpStatus = response.status
+    throw error
+  }
+
   return payload
+}
+
+// A request that never produced an HTTP response (timeout, connection reset) may still
+// have been applied by the server.
+function isTransportFailure(error) {
+  return error?.httpStatus === undefined
 }
 
 export async function pullProfile({
@@ -248,12 +258,25 @@ export async function pullProfile({
   token = resolveChannelToken(),
   fetchImpl = globalThis.fetch,
 } = {}) {
-  const start = await channelRequest({
-    body: { action: 'pull_start' },
+  // One key per acquisition: if the response to pull_start is lost (timeout, reset),
+  // the retry with the same key takes back the lease the server already reserved.
+  const acquisitionKey = randomUUID()
+  const startRequest = () => channelRequest({
+    body: { action: 'pull_start', acquisitionKey },
     origin,
     token,
     fetchImpl,
   })
+  let start
+  try {
+    start = await startRequest()
+  }
+  catch (error) {
+    if (!isTransportFailure(error))
+      throw error
+    start = await startRequest()
+  }
+
   const leaseId = typeof start?.leaseId === 'string' && start.leaseId.trim() ? start.leaseId : null
   if (!leaseId)
     throw new Error('Malformed browser profile response: missing leaseId.')

@@ -391,7 +391,7 @@ async fn run_configuration_and_prompt_inject_cairn_browser_for_all_providers_and
         assert!(prompt.contains("cairn_browser"), "{provider}: {prompt}");
         assert!(prompt.contains("Patchright"), "{provider}: {prompt}");
         assert!(
-            prompt.contains("browser_fill_secret"),
+            prompt.contains("browser_fill secret"),
             "{provider}: {prompt}"
         );
         assert!(prompt.contains("CAPTCHA"), "{provider}: {prompt}");
@@ -752,6 +752,35 @@ async fn delegation_coverage_checks_browser_and_delete_agent_cleans_up_profile_f
     )
     .await;
     assert_eq!(chat_del, StatusCode::OK, "{chat_del_body}");
+
+    // If the profile cannot be set aside, the agent is not deleted and its profile stays.
+    let profiles_dir = s.config.data_dir.join("browser-profiles");
+    std::fs::set_permissions(
+        &profiles_dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o500),
+    )
+    .unwrap();
+    let enforced = std::fs::write(profiles_dir.join("probe"), b"").is_err();
+    if enforced {
+        let (blocked, blocked_body) = http_call(
+            &app,
+            None,
+            "DELETE",
+            &format!("/api/agents/{disp_id}"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(blocked, StatusCode::INTERNAL_SERVER_ERROR, "{blocked_body}");
+        assert!(s.store.agent(&disp_id).await.unwrap().is_some());
+        assert!(enc_path.exists());
+    }
+    std::fs::set_permissions(
+        &profiles_dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(profiles_dir.join("probe"));
+
     let (agent_del, _) = http_call(
         &app,
         None,
@@ -765,6 +794,90 @@ async fn delegation_coverage_checks_browser_and_delete_agent_cleans_up_profile_f
         !enc_path.exists(),
         "deleting agent must remove encrypted browser profile file"
     );
+
+    // Files left by an agent that no longer exists are removed at the next start.
+    let orphan = profiles_dir.join(format!("{disp_id}.{disp_rev}.enc.deleting"));
+    std::fs::write(&orphan, b"leftover").unwrap();
+    let kept = profiles_dir.join(format!("{}.enc", child_browser["id"].as_str().unwrap()));
+    std::fs::write(&kept, b"live-agent").unwrap();
+    let _restarted = service(root.path()).await;
+    for _ in 0..100 {
+        if !orphan.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        !orphan.exists(),
+        "orphaned profile files are swept at start"
+    );
+    assert!(kept.exists(), "a live agent's profile is kept");
+}
+
+#[tokio::test]
+async fn a_retried_pull_with_the_same_acquisition_key_takes_back_its_own_lease() {
+    let root = tempfile::tempdir().unwrap();
+    let s = service(root.path()).await;
+    let app = relay_fixture::router(s.clone()).await.unwrap();
+    let agent = s
+        .agent_fixture(
+            json!({ "name": "Retry Runner", "access": { "browser": true } }),
+            None,
+        )
+        .await
+        .unwrap();
+    let agent_id = agent["id"].as_str().unwrap().to_owned();
+    let (_, _, token) = start_active_run(&s, &agent_id, "codex", false).await;
+    let key = "6f1c2a4e-acquisition-key-0001";
+
+    let (first, first_body) = profile_channel(
+        &app,
+        &token,
+        json!({ "action": "pull_start", "acquisitionKey": key }),
+    )
+    .await;
+    assert_eq!(first, StatusCode::OK, "{first_body}");
+    // The response was lost: the same process retries with the same key.
+    let (retry, retry_body) = profile_channel(
+        &app,
+        &token,
+        json!({ "action": "pull_start", "acquisitionKey": key }),
+    )
+    .await;
+    assert_eq!(retry, StatusCode::OK, "{retry_body}");
+    assert_ne!(retry_body["leaseId"], first_body["leaseId"]);
+    // Without the key, or with another one, the lease stays exclusive.
+    for body in [
+        json!({ "action": "pull_start" }),
+        json!({ "action": "pull_start", "acquisitionKey": "another-acquisition-key-0002" }),
+    ] {
+        let (status, _) = profile_channel(&app, &token, body).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    // Another conversation never takes the lease, even with the same key.
+    let (_, _, other) = start_active_run(&s, &agent_id, "codex", false).await;
+    let (status, _) = profile_channel(
+        &app,
+        &other,
+        json!({ "action": "pull_start", "acquisitionKey": key }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // The first lease was replaced: only the retried one is valid.
+    let (stale, _) = profile_channel(
+        &app,
+        &token,
+        json!({ "action": "heartbeat", "leaseId": first_body["leaseId"] }),
+    )
+    .await;
+    assert_eq!(stale, StatusCode::CONFLICT);
+    let (live, live_body) = profile_channel(
+        &app,
+        &token,
+        json!({ "action": "heartbeat", "leaseId": retry_body["leaseId"] }),
+    )
+    .await;
+    assert_eq!(live, StatusCode::OK, "{live_body}");
 }
 
 #[tokio::test]

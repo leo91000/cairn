@@ -370,20 +370,24 @@ impl AgentOperation {
             "delete_agent" => {
                 let input: AgentInput = decode(input)?;
                 let id = input.agent_id.to_string();
-                let cleanup_id = id.clone();
-                s.store
-                    .transaction(move |db| {
-                        authorization.authorize(db)?;
-                        crate::error::required(db.agent(&id)?, "Agent not found")?;
-                        crate::service::ensure_removable(db, "agents", &id)?;
-                        crate::service::forget_agent(db, &id)?;
-                        db.remove_agent(&id)
-                    })
-                    .await?;
-                crate::browser_profiles::BrowserProfiles::remove_file_sync(
-                    &s.config.data_dir,
-                    &cleanup_id,
-                );
+                crate::browser_profiles::BrowserProfiles::remove_with_agent(
+                    s,
+                    id.clone(),
+                    move |service| async move {
+                        service
+                            .store
+                            .transaction(move |db| {
+                                authorization.authorize(db)?;
+                                crate::error::required(db.agent(&id)?, "Agent not found")?;
+                                crate::service::ensure_removable(db, "agents", &id)?;
+                                crate::service::forget_agent(db, &id)?;
+                                db.remove_agent(&id)
+                            })
+                            .await?;
+                        Ok(((), true))
+                    },
+                )
+                .await?;
                 Ok(serde_json::to_value(DeleteAgentOutput { deleted: true })?)
             }
             "get_agent_browser_profile" => {

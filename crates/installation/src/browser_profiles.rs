@@ -57,7 +57,6 @@ pub const BROWSER_TOOLS: &[&str] = &[
     "browser_snapshot",
     "browser_click",
     "browser_fill",
-    "browser_fill_secret",
     "browser_select",
     "browser_press",
     "browser_wait",
@@ -79,10 +78,12 @@ pub const INSTRUCTIONS: &str = "Browser (Patchright Chromium): cairn_browser is 
     Chrome, Playwright, or Puppeteer manually. Your agent's persistent browser profile is automatically loaded \
     and encrypted by Cairn between conversations—call browser_close or browser_save_session after signing in or \
     updating a session so it is persisted cleanly. Never expose, copy, dump, or publish cookies, browser storage, \
-    tokens, or profile files in messages, logs, or public artifacts. For credentials (passwords, OTP/TOTP, secrets), \
-    discover field references with your granted secret plugin (for example cairn_workspace.onepassword) and inject \
-    them directly with cairn_browser.browser_fill_secret; never type plaintext secrets into browser_fill or include \
-    them in prompts or output. If a site presents a CAPTCHA, human verification challenge, or passkey prompt, stop \
+    tokens, or profile files in messages, logs, or public artifacts. browser_fill types any text into any field, \
+    passwords and one-time codes included. When a credential is in 1Password or a local file, fill it with \
+    browser_fill secret (a 1Password op:// reference, such as op://vault/item/one-time password?attribute=otp for \
+    the current TOTP code, or a file path with an optional .env key) instead of reading the value yourself to pass \
+    as value; Cairn types it without showing it to you. Never repeat credentials in prompts or output. A two-factor \
+    code prompt is not a CAPTCHA. If a site presents a CAPTCHA, human verification challenge, or passkey prompt, stop \
     immediately without attempting to solve or bypass it, ask the user via cairn_workspace.ask_questions, and report \
     blocked with cairn_workspace.report_outcome. Patchright intentionally disables console log capture; verify page \
     behavior via browser_snapshot (DOM), browser_evaluate (JavaScript in the page), browser_network (redacted \
@@ -132,6 +133,32 @@ impl Drop for CommitGuard {
     }
 }
 
+/// Releases a lease reserved by `pull_start` unless the pull completed. Dropping the
+/// request future (client timeout, disconnect) must not strand the exclusive lease.
+struct LeaseReservation {
+    profiles: Arc<BrowserProfiles>,
+    agent_id: String,
+    lease_id: String,
+    armed: bool,
+}
+
+impl Drop for LeaseReservation {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut state) = self.profiles.state.lock()
+            && !state.committing.contains(&self.agent_id)
+            && state
+                .leases
+                .get(&self.agent_id)
+                .is_some_and(|lease| safe_equal(&lease.lease_id, &self.lease_id))
+        {
+            state.leases.remove(&self.agent_id);
+        }
+    }
+}
+
 struct TempFileGuard {
     path: Option<PathBuf>,
 }
@@ -157,6 +184,9 @@ impl Drop for TempFileGuard {
 struct ProfileLease {
     lease_id: String,
     chat_id: String,
+    /// Per-process key sent by the browser MCP so a retried `pull_start` whose first
+    /// response was lost replaces its own lease instead of conflicting with it.
+    acquisition_key: Option<String>,
     expires_at: i64,
     download: Option<Vec<u8>>,
     upload: Option<StagedUpload>,
@@ -303,6 +333,40 @@ fn finalize_delete_profile_files_sync(staged: &[(PathBuf, PathBuf)]) -> std::io:
         }
     }
     Ok(removed)
+}
+
+/// Removes encrypted profile files left behind by agents that no longer exist (an
+/// unlink that failed after the deletion committed, or a crash in between).
+pub async fn sweep_orphaned_profiles(s: Arc<Service>) {
+    let dir = profile_directory(&s.config.data_dir);
+    let names = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect::<Vec<_>>(),
+        Err(_) => return,
+    };
+    let mut agents = names
+        .iter()
+        .filter_map(|name| name.get(..36).filter(|id| uuid(id).is_ok()))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    agents.sort();
+    agents.dedup();
+    for agent_id in agents {
+        let id = agent_id.clone();
+        let exists = s.store.read(move |db| Ok(db.agent(&id)?.is_some())).await;
+        if !matches!(exists, Ok(false)) {
+            continue;
+        }
+        let data_dir = s.config.data_dir.clone();
+        let removed = tokio::task::spawn_blocking(move || {
+            remove_agent_profile_files_sync(&data_dir, &agent_id, None)
+        })
+        .await;
+        if let Ok(Err(error)) = removed {
+            tracing::warn!(%error, "could not remove an orphaned encrypted browser profile");
+        }
+    }
 }
 
 fn prune_expired(leases: &mut HashMap<String, ProfileLease>, timestamp: i64) {
@@ -544,8 +608,74 @@ impl BrowserProfiles {
         .map_err(Error::internal)?
     }
 
-    pub fn remove_file_sync(data_dir: &Path, agent_id: &str) {
-        let _ = remove_agent_profile_files_sync(data_dir, agent_id, None);
+    /// Runs `remove`, which may delete the agent, with the agent's encrypted profile
+    /// files staged aside (`.deleting`). They are unlinked once `remove` reports the
+    /// agent deleted, and restored when it fails or keeps the agent. Staging failure
+    /// aborts the removal, so an agent is never deleted while its profile silently
+    /// remains. Runs detached: a cancelled request cannot strand staged files.
+    pub(crate) async fn remove_with_agent<T, Fut>(
+        s: &Service,
+        agent_id: String,
+        remove: impl FnOnce(Service) -> Fut + Send + 'static,
+    ) -> Result<T>
+    where
+        Fut: std::future::Future<Output = Result<(T, bool)>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let guard = {
+            let mut state = s.browser_profiles.state.lock().unwrap();
+            if state.committing.contains(&agent_id) || state.deleting.contains(&agent_id) {
+                return Err(Error::conflict(
+                    "This agent's browser profile is being saved or deleted. Retry in a moment.",
+                ));
+            }
+            state.deleting.insert(agent_id.clone());
+            DeleteGuard {
+                profiles: Arc::clone(&s.browser_profiles),
+                agent_id: agent_id.clone(),
+            }
+        };
+        let service = s.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let data_dir = service.config.data_dir.clone();
+            let id = agent_id.clone();
+            let staged = tokio::task::spawn_blocking(move || {
+                stage_delete_profile_files_sync(&data_dir, &id)
+            })
+            .await
+            .map_err(Error::internal)?
+            .map_err(|error| {
+                Error::internal(format!(
+                    "Failed to stage the agent's encrypted browser profile for deletion; fix storage permissions and retry: {error}"
+                ))
+            })?;
+            let outcome = remove(service).await;
+            let deleted = matches!(outcome, Ok((_, true)));
+            let settled = tokio::task::spawn_blocking(move || {
+                if deleted {
+                    finalize_delete_profile_files_sync(&staged).map(|_| ())
+                } else {
+                    restore_staged_profile_files_sync(&staged);
+                    Ok(())
+                }
+            })
+            .await;
+            match settled {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    %error,
+                    "could not unlink a deleted agent's encrypted browser profile; it is removed at the next start"
+                ),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "could not settle a deleted agent's encrypted browser profile files"
+                ),
+            }
+            outcome.map(|(value, _)| value)
+        })
+        .await
+        .map_err(Error::internal)?
     }
 
     async fn authorize_run(&self, s: &Service, bearer: &str) -> Result<(Value, String)> {
@@ -609,7 +739,7 @@ impl BrowserProfiles {
         };
         let chat_id = text(&run, "chatId").to_owned();
         match action {
-            "pull_start" => self.pull_start(s, &agent_id, &chat_id).await,
+            "pull_start" => self.pull_start(s, &agent_id, &chat_id, body).await,
             "pull_chunk" => self.pull_chunk(&agent_id, &chat_id, body),
             "push_start" => self.push_start(&agent_id, &chat_id, body),
             "push_chunk" => self.push_chunk(&agent_id, &chat_id, body),
@@ -619,11 +749,21 @@ impl BrowserProfiles {
         }
     }
 
-    async fn pull_start(&self, s: &Service, agent_id: &str, chat_id: &str) -> Result<Value> {
+    async fn pull_start(
+        &self,
+        s: &Service,
+        agent_id: &str,
+        chat_id: &str,
+        body: &Value,
+    ) -> Result<Value> {
         self.prune_stale_lease(s, agent_id).await?;
         let path = profile_path(&s.config.data_dir, agent_id)?;
         let timestamp = now();
         let lease_id = id();
+        let acquisition_key = body["acquisitionKey"]
+            .as_str()
+            .filter(|key| (16..=128).contains(&key.len()))
+            .map(str::to_owned);
 
         // Reserve the exclusive lease before touching disk so concurrent pulls (even
         // overlapping MCP processes in the same conversation) and deletes cannot race
@@ -636,22 +776,39 @@ impl BrowserProfiles {
                     "This agent's browser profile is currently busy.",
                 ));
             }
-            if state.leases.contains_key(agent_id) {
-                return Err(Error::conflict(
-                    "This agent's browser profile is already in use by an active browser session.",
-                ));
+            if let Some(existing) = state.leases.get(agent_id) {
+                // The same MCP process retrying an acquisition whose response it never
+                // received takes its own lease back; anyone else still conflicts.
+                let same_acquirer = existing.chat_id == chat_id
+                    && existing.upload.is_none()
+                    && matches!(
+                        (&existing.acquisition_key, &acquisition_key),
+                        (Some(held), Some(sent)) if safe_equal(held, sent)
+                    );
+                if !same_acquirer {
+                    return Err(Error::conflict(
+                        "This agent's browser profile is already in use by an active browser session.",
+                    ));
+                }
             }
             state.leases.insert(
                 agent_id.to_owned(),
                 ProfileLease {
                     lease_id: lease_id.clone(),
                     chat_id: chat_id.to_owned(),
+                    acquisition_key: acquisition_key.clone(),
                     expires_at: timestamp + LEASE_TTL_MS,
                     download: None,
                     upload: None,
                 },
             );
         }
+        let mut reservation = LeaseReservation {
+            profiles: Arc::clone(&s.browser_profiles),
+            agent_id: agent_id.to_owned(),
+            lease_id: lease_id.clone(),
+            armed: true,
+        };
 
         let load_result: Result<(Option<ProfileRow>, Option<Vec<u8>>)> = async {
             let agent_for_db = agent_id.to_owned();
@@ -701,20 +858,8 @@ impl BrowserProfiles {
         }
         .await;
 
-        let (row, plain) = match load_result {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                let mut state = self.state.lock().unwrap();
-                if state
-                    .leases
-                    .get(agent_id)
-                    .is_some_and(|lease| safe_equal(&lease.lease_id, &lease_id))
-                {
-                    state.leases.remove(agent_id);
-                }
-                return Err(error);
-            }
-        };
+        // On error the reservation guard releases the lease.
+        let (row, plain) = load_result?;
 
         let total_bytes = plain.as_ref().map_or(0, Vec::len);
         let sha256 = plain
@@ -742,6 +887,7 @@ impl BrowserProfiles {
             lease.expires_at = now() + LEASE_TTL_MS;
             lease.download = cached_download;
         }
+        reservation.armed = false;
 
         if row.is_some() {
             let agent_for_touch = agent_id.to_owned();

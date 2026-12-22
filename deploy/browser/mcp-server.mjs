@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { accessSync, constants as fsConstants } from 'node:fs'
 import process from 'node:process'
 import readline from 'node:readline'
+import { sanitizeUrlsInText } from './lib/redaction.mjs'
 import { BrowserSession } from './lib/session.mjs'
 import { BROWSER_TOOL_DEFINITIONS } from './tools.mjs'
 
@@ -48,8 +49,6 @@ export function createHandler(session = new BrowserSession()) {
         return session.trackTabs(() => session.click(args), { settleMs: POPUP_SETTLE_MS })
       case 'browser_fill':
         return session.trackTabs(() => session.fill(args), { settleMs: args?.submit ? POPUP_SETTLE_MS : 0 })
-      case 'browser_fill_secret':
-        return session.trackTabs(() => session.fillSecret(args), { settleMs: args?.submit ? POPUP_SETTLE_MS : 0 })
       case 'browser_select':
         return session.trackTabs(() => session.select(args), { settleMs: POPUP_SETTLE_MS })
       case 'browser_press':
@@ -133,7 +132,7 @@ export function createHandler(session = new BrowserSession()) {
           return { jsonrpc: '2.0', id, result: successResult(result) }
         }
         catch (error) {
-          const safeMessage = session.redactor.redactString(error?.message || 'Browser action failed.')
+          const safeMessage = sanitizeUrlsInText(session.redactor.redactString(String(error?.message || 'Browser action failed.')))
           return { jsonrpc: '2.0', id, result: errorResult(safeMessage) }
         }
       }

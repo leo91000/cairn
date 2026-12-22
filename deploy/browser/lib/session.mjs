@@ -2,7 +2,8 @@
 // - Persistent encrypted profile synced via Cairn's private run channel.
 // - No console log capture (Patchright disables Console.enable).
 // - Automatic CAPTCHA / human-verification detection and click refusal.
-// - Direct Cairn secret reference injection without exposing plaintext to the model.
+// - browser_fill types plain text, or a secret (1Password reference or local file)
+//   read and typed without exposing it to the model.
 
 import { randomUUID } from 'node:crypto'
 import {
@@ -12,6 +13,8 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  readFile,
+  rm,
   stat,
   statfs,
   writeFile,
@@ -24,10 +27,12 @@ import {
   createDownloadStaging,
   MAX_DOWNLOAD_BYTES,
   MAX_DOWNLOAD_DURATION_MS,
+  readSecretFile,
   removeDirectory,
   reserveUniquePath,
   resolveDownloadDirectory,
   sanitizeFileName,
+  stageUploadFiles,
   validateUploadPaths,
 } from './files.mjs'
 import {
@@ -43,6 +48,7 @@ import {
 import {
   assertSafeNavigationUrl,
   sanitizeUrl,
+  sanitizeUrlsInText,
   SecretRedactor,
 } from './redaction.mjs'
 import { readSecretReference } from './secret-bridge.mjs'
@@ -55,28 +61,14 @@ const MAX_EVALUATE_TIMEOUT_MS = 60000
 const DEFAULT_EVALUATE_MAX_LENGTH = 20000
 const MAX_EVALUATE_MAX_LENGTH = 200000
 const MAX_EVALUATE_SOURCE_LENGTH = 20000
+// Upper bound on the JSON copied out of the page before masking and truncation.
+const MAX_EVALUATE_TRANSFER_LENGTH = 4 * 1024 * 1024
 // How long an action waits for downloads it started before reporting them in progress.
 const ACTION_DOWNLOAD_WAIT_MS = 60000
 const MAX_DOWNLOAD_WAIT_MS = 300000
 const MAX_DOWNLOAD_RECORDS = 100
 const CLOSE_DOWNLOAD_WAIT_MS = 30000
 const DOWNLOAD_ERROR_RE = /Download is starting|net::ERR_ABORTED/i
-const SAFE_SENSITIVE_KEYS = new Set([
-  'Enter',
-  'Tab',
-  'Shift+Tab',
-  'Escape',
-  'Backspace',
-  'Delete',
-  'ArrowLeft',
-  'ArrowRight',
-  'ArrowUp',
-  'ArrowDown',
-  'Home',
-  'End',
-  'PageUp',
-  'PageDown',
-])
 
 function sanitizeHref(rawHref, baseUrl) {
   if (typeof rawHref !== 'string' || !rawHref)
@@ -182,6 +174,61 @@ export async function resolveVolatileProfileRoot(options = {}) {
   return os.tmpdir()
 }
 
+// Chromium drops cookies without an expiry when it closes, which signs agents out of
+// sites at every save or restart. They are kept in the encrypted profile beside the
+// Cookies database and restored after launch.
+const SESSION_COOKIES_FILE = 'cairn-session-cookies.json'
+const MAX_SESSION_COOKIES = 2000
+
+async function saveSessionCookies(context, userDataDir) {
+  if (!context || !userDataDir || typeof context.cookies !== 'function')
+    return
+  const file = path.join(userDataDir, SESSION_COOKIES_FILE)
+  try {
+    const cookies = (await context.cookies()).filter(cookie => cookie.expires === -1).slice(0, MAX_SESSION_COOKIES)
+    if (cookies.length === 0)
+      await rm(file, { force: true })
+    else
+      await writeFile(file, JSON.stringify(cookies), { mode: 0o600 })
+  }
+  catch {
+    // A closed context keeps the cookies saved at the previous save.
+  }
+}
+
+async function restoreSessionCookies(context, userDataDir) {
+  if (!context || !userDataDir || typeof context.addCookies !== 'function')
+    return
+  let cookies
+  try {
+    cookies = JSON.parse(await readFile(path.join(userDataDir, SESSION_COOKIES_FILE), 'utf8'))
+  }
+  catch {
+    return
+  }
+
+  if (!Array.isArray(cookies))
+    return
+  const valid = cookies.filter(cookie => cookie && typeof cookie.name === 'string' && typeof cookie.value === 'string' && typeof cookie.domain === 'string' && typeof cookie.path === 'string').slice(0, MAX_SESSION_COOKIES)
+  for (const cookie of valid)
+    await context.addCookies([{ ...cookie, expires: -1 }]).catch(() => {})
+}
+
+// browser_fill secret: exactly one source, either a 1Password reference
+// ({ reference, accountId? }) or a local file ({ file, key? }).
+function validateSecretSource(secret) {
+  if (!secret || typeof secret !== 'object' || Array.isArray(secret))
+    throw new Error('secret must be an object: { reference, accountId? } or { file, key? }.')
+  const hasReference = secret.reference !== undefined
+  const hasFile = secret.file !== undefined
+  if (hasReference === hasFile)
+    throw new Error('secret needs exactly one source: reference (1Password op://...) or file (local path).')
+  if (hasReference && secret.key !== undefined)
+    throw new Error('secret.key applies only to secret.file.')
+  if (hasFile && secret.accountId !== undefined)
+    throw new Error('secret.accountId applies only to secret.reference.')
+}
+
 export class BrowserSession {
   constructor(options = {}) {
     this.loadChromium = options.loadChromium || loadPatchright
@@ -215,6 +262,51 @@ export class BrowserSession {
     this.downloadWaiters = new Set()
     this.documentSeq = 0
     this.lastDocuments = new WeakMap()
+    this.openers = new WeakMap()
+    this.navigationSeq = 0
+    this.pendingNavigations = new Map()
+    this.uploadStaging = null
+  }
+
+  // Tracks main-frame document requests across the context, including a popup's
+  // first request before its page is announced, so an action can wait for the
+  // navigation or download it started.
+  trackNavigations(context) {
+    const isMainDocument = (request) => {
+      try {
+        if (!request.isNavigationRequest())
+          return false
+      }
+      catch {
+        return false
+      }
+
+      try {
+        return !request.frame().parentFrame()
+      }
+      catch {
+        // A new tab's first document is requested before its frame exists.
+        return true
+      }
+    }
+
+    const settle = (request) => {
+      this.pendingNavigations.delete(request)
+    }
+
+    context.on('request', (request) => {
+      if (isMainDocument(request))
+        this.pendingNavigations.set(request, ++this.navigationSeq)
+    })
+    context.on('response', response => settle(response.request()))
+    context.on('requestfailed', settle)
+    context.on('requestfinished', settle)
+  }
+
+  async discardUploadStaging() {
+    const staging = this.uploadStaging
+    this.uploadStaging = null
+    await removeDirectory(staging)
   }
 
   async prepareDownloadStaging() {
@@ -390,6 +482,8 @@ export class BrowserSession {
   }
 
   async downloadsList({ waitMs = 0, clear = false } = {}) {
+    if (this.context)
+      await this.checkAuthority()
     const budget = Math.max(0, Math.min(Number(waitMs) || 0, MAX_DOWNLOAD_WAIT_MS))
     const deadline = Date.now() + budget
     if (budget > 0 && !this.downloads.some(record => record.state === 'in_progress')) {
@@ -422,13 +516,15 @@ export class BrowserSession {
   }) {
     const page = await this.ensureOpen()
     await this.requireNoCaptchaGate(page)
-    const files = await validateUploadPaths(paths, { forbiddenRoots: [this.tempBase, this.downloadStaging] })
+    const files = await validateUploadPaths(paths, { forbiddenRoots: [this.tempBase, this.downloadStaging, this.uploadStaging] })
     const locator = this.resolveLocator(page, { ref, selector })
     const targetInfo = await this.inspectTarget(locator, timeoutMs)
     if (targetInfo.isCaptcha)
       throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
     this.dirty = true
-    const filePaths = files.map(file => file.path)
+    if (files.some(file => file.fileName !== path.basename(file.path)) && !this.uploadStaging)
+      this.uploadStaging = await createDownloadStaging(path.join(os.tmpdir(), 'cairn-browser-uploads'))
+    const filePaths = await stageUploadFiles(files, this.uploadStaging)
     if (targetInfo.isFileInput) {
       await locator.setInputFiles(filePaths, { timeout: timeoutMs })
     }
@@ -478,11 +574,24 @@ export class BrowserSession {
       await this.profileOps.releaseProfileLease({ leaseId }).catch(() => {})
     await wipeProfileDirectory(tempBase)
     await this.discardDownloadStaging()
+    await this.discardUploadStaging()
+    this.downloads = []
+    this.pendingNavigations.clear()
   }
 
   async checkAuthority() {
-    if (!this.syncEnabled || !this.leaseId)
+    if (!this.syncEnabled)
       return
+    if (!this.leaseId) {
+      // A synced browser without its lease is never usable.
+      if (this.context) {
+        await this.terminateRevokedSession()
+        throw new Error('Browser profile lease is no longer held. Open the browser again.')
+      }
+
+      return
+    }
+
     const heartbeat = this.profileOps.heartbeatProfileLease
     if (typeof heartbeat !== 'function')
       return
@@ -527,11 +636,14 @@ export class BrowserSession {
     // Reopen existing local profile dir if a previous context closed without releasing the lease.
     if (this.userDataDir && this.tempBase) {
       await this.checkAuthority()
+      let context = null
       try {
         const chromium = await this.loadChromium()
-        const context = await launchPersistentContextWithFallback(chromium, this.userDataDir, await this.prepareDownloadStaging())
+        context = await launchPersistentContextWithFallback(chromium, this.userDataDir, await this.prepareDownloadStaging())
         context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
+        await restoreSessionCookies(context, this.userDataDir)
         await this.installPageErrorHook(context)
+        this.trackNavigations(context)
         this.context = context
         context.on('page', page => this.attachPage(page))
         for (const page of context.pages())
@@ -541,6 +653,9 @@ export class BrowserSession {
         return this.activePage
       }
       catch (error) {
+        this.context = null
+        this.activePage = null
+        await context?.close().catch(() => {})
         if (this.leaseId && this.syncEnabled)
           await this.profileOps.releaseProfileLease({ leaseId: this.leaseId }).catch(() => {})
         await wipeProfileDirectory(this.tempBase)
@@ -559,6 +674,7 @@ export class BrowserSession {
     await chmod(userDataDir, 0o700)
 
     let pulled = { leaseId: null, revision: null, archive: null }
+    let context = null
     try {
       if (this.syncEnabled) {
         pulled = await this.profileOps.pullProfile()
@@ -567,9 +683,11 @@ export class BrowserSession {
       }
 
       const chromium = await this.loadChromium()
-      const context = await launchPersistentContextWithFallback(chromium, userDataDir, await this.prepareDownloadStaging())
+      context = await launchPersistentContextWithFallback(chromium, userDataDir, await this.prepareDownloadStaging())
       context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
+      await restoreSessionCookies(context, userDataDir)
       await this.installPageErrorHook(context)
+      this.trackNavigations(context)
 
       this.userDataDir = userDataDir
       this.tempBase = tempBase
@@ -586,8 +704,17 @@ export class BrowserSession {
       return this.activePage
     }
     catch (error) {
+      if (this.context === context) {
+        this.context = null
+        this.activePage = null
+        this.userDataDir = null
+        this.tempBase = null
+        this.leaseId = null
+      }
+
+      await context?.close().catch(() => {})
       if (pulled.leaseId && this.syncEnabled)
-        await this.profileOps.releaseProfileLease({ leaseId: pulled.leaseId })
+        await this.profileOps.releaseProfileLease({ leaseId: pulled.leaseId }).catch(() => {})
       await wipeProfileDirectory(tempBase)
       throw error
     }
@@ -642,6 +769,10 @@ export class BrowserSession {
     if (this.attachedPages.has(page))
       return
     this.attachedPages.add(page)
+    page.opener?.().then((opener) => {
+      if (opener)
+        this.openers.set(page, opener)
+    }).catch?.(() => {})
 
     // Intentionally do NOT listen to 'console': Patchright omits Console.enable.
     page.on('pageerror', (error) => {
@@ -690,8 +821,12 @@ export class BrowserSession {
 
     page.on('close', () => {
       if (this.activePage === page && this.context) {
+        // A popup (for example a sign-in window) hands control back to its opener,
+        // even when it closes after the action that opened it has returned.
+        const opener = this.openers.get(page)
         const remaining = this.context.pages().filter(candidate => !candidate.isClosed())
-        this.activePage = remaining[remaining.length - 1] || null
+        this.activePage = opener && !opener.isClosed() ? opener : remaining[remaining.length - 1] || null
+        this.snapshotRefs.clear()
       }
     })
   }
@@ -721,6 +856,7 @@ export class BrowserSession {
     const before = new Set(context ? this.openPages() : [])
     const activeBefore = this.activePage
     const downloadsBefore = this.downloadSeq
+    const navigationsBefore = this.navigationSeq
     const documentsBefore = this.documentSeq
     const newDownloads = () => this.downloads.filter(record => Number(record.id.slice(2)) > downloadsBefore)
     let result
@@ -746,10 +882,22 @@ export class BrowserSession {
     const settle = downloadNavigation ? Math.max(settleMs, 2000) : settleMs
     const hasNewTab = () => this.openPages().some(page => !before.has(page))
     await waitForEvent(settle, () => hasNewTab() || newDownloads().length > 0)
+    // A slow server can delay a popup or a download: wait (bounded) for document
+    // requests this action started to get their response or fail.
+    const pendingFromAction = () => [...this.pendingNavigations.values()].some(seq => seq > navigationsBefore)
+    if (pendingFromAction()) {
+      const deadline = Date.now() + downloadWaitMs
+      while (pendingFromAction() && Date.now() < deadline)
+        await new Promise(resolve => setTimeout(resolve, 50))
+      await waitForEvent(Math.max(settleMs, 300), () => newDownloads().length > 0)
+    }
 
+    const isBlank = page => ['', 'about:blank'].includes(page.url())
     let opened = this.openPages().filter(page => !before.has(page))
     if (opened.length > 0) {
-      await Promise.all(opened.map(page => page.waitForLoadState?.('domcontentloaded', { timeout: 3000 })?.catch(() => {})))
+      // A blank tab left by a download that already started will never load.
+      const loading = newDownloads().length > 0 ? opened.filter(page => !isBlank(page)) : opened
+      await Promise.all(loading.map(page => page.waitForLoadState?.('domcontentloaded', { timeout: 3000 })?.catch(() => {})))
       // A tab opened for a download starts it after loading and may close itself.
       if (newDownloads().length === 0)
         await waitForEvent(Math.max(settleMs, 500), () => newDownloads().length > 0)
@@ -772,10 +920,10 @@ export class BrowserSession {
 
     const activeClosed = Boolean(activeBefore && activeBefore.isClosed())
     if (activeClosed) {
-      const opener = await activeBefore.opener?.().catch(() => null)
+      const opener = this.openers.get(activeBefore) || await activeBefore.opener?.().catch(() => null)
       if (opener && !opener.isClosed())
         this.activePage = opener
-      else
+      else if (!this.activePage || this.activePage.isClosed())
         this.activePage = this.openPages().at(-1) || null
       this.snapshotRefs.clear()
       await this.activePage?.bringToFront?.().catch(() => {})
@@ -784,19 +932,26 @@ export class BrowserSession {
       throw failure
     }
 
-    const pages = this.openPages()
     const extra = {}
+    if (downloads.length > 0) {
+      await this.waitForDownloads(downloads, downloadWaitMs)
+      extra.downloads = downloads.map(record => this.publicDownload(record))
+      // Tabs opened only to download a file stay blank: close them.
+      for (const page of opened) {
+        if (page !== this.activePage && isBlank(page))
+          await page.close().catch(() => {})
+      }
+
+      opened = opened.filter(page => !page.isClosed())
+    }
+
+    const pages = this.openPages()
     if (opened.length > 0) {
       extra.newTabs = await Promise.all(opened.map(async page => ({
         index: pages.indexOf(page),
         url: sanitizeUrl(page.url()),
         title: await page.title().catch(() => ''),
       })))
-    }
-
-    if (downloads.length > 0) {
-      await this.waitForDownloads(downloads, downloadWaitMs)
-      extra.downloads = downloads.map(record => this.publicDownload(record))
     }
 
     if (activeClosed) {
@@ -910,6 +1065,7 @@ export class BrowserSession {
       knownSecrets: secrets,
     }) => {
       const captchaWords = ['captcha', 'turnstile', 'recaptcha', 'hcaptcha', 'altcha', 'arkose']
+      const splitWords = input => String(input || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_.]+/g, ' ')
       const redactFull = (input) => {
         let out = String(input || '')
         for (const secret of secrets) {
@@ -953,7 +1109,8 @@ export class BrowserSession {
           || el.getAttribute('title')
           || ''
 
-        const signature = `${id} ${name} ${className} ${labelText}`.toLowerCase()
+        // Split snake_case and camelCase so "otp_code" or "otpCode" match word boundaries.
+        const signature = splitWords(`${id} ${name} ${className} ${labelText}`).toLowerCase()
         const isCaptcha = captchaWords.some(word => signature.includes(word))
 
         const isSensitiveInput = (() => {
@@ -987,7 +1144,7 @@ export class BrowserSession {
               const singleInputs = group.querySelectorAll('input[maxlength="1"]').length
               if (singleInputs >= 4)
                 return true
-              const groupMeta = `${group.id || ''} ${typeof group.className === 'string' ? group.className : ''} ${group.getAttribute('aria-label') || ''}`
+              const groupMeta = splitWords(`${group.id || ''} ${typeof group.className === 'string' ? group.className : ''} ${group.getAttribute('aria-label') || ''}`)
               if (sensitiveRe.test(groupMeta) || /\b(?:code|verif|auth|digit)\b/i.test(groupMeta))
                 return true
             }
@@ -1102,44 +1259,15 @@ export class BrowserSession {
         || el.getAttribute?.('placeholder')
         || el.getAttribute?.('title')
         || ''
-      const check = `${id} ${classAttr} ${el.getAttribute?.('name') || ''} ${labelText}`.toLowerCase()
+      const splitWords = input => String(input || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_.]+/g, ' ')
+      const check = splitWords(`${id} ${classAttr} ${el.getAttribute?.('name') || ''} ${labelText}`).toLowerCase()
       const isCaptcha = ['captcha', 'turnstile', 'recaptcha', 'hcaptcha', 'altcha', 'arkose'].some(word => check.includes(word))
         || Boolean(el.closest?.('.cf-turnstile, .g-recaptcha, .h-captcha, altcha-widget, #challenge-running, #challenge-stage, [data-captcha], [data-sitekey]'))
 
-      let isSensitive = type === 'password' || el.getAttribute?.('data-cairn-secret') === '1'
-      if (!isSensitive && (tag === 'input' || tag === 'textarea')) {
-        const ac = String(el.getAttribute?.('autocomplete') || '').toLowerCase()
-        const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
-        if (
-          ac.includes('one-time-code')
-          || ac.includes('password')
-          || ac.includes('cc-csc')
-          || ac.includes('cc-number')
-          || sensitiveRe.test(check)
-        ) {
-          isSensitive = true
-        }
-        else if (el.getAttribute?.('maxlength') === '1') {
-          const inputMode = String(el.getAttribute?.('inputmode') || '').toLowerCase()
-          const pattern = el.getAttribute?.('pattern') || ''
-          if (inputMode === 'numeric' || type === 'tel' || type === 'number' || /0-9|\\d/.test(pattern)) {
-            isSensitive = true
-          }
-          else {
-            const group = el.closest?.('fieldset, [role="group"], form, div, section')
-            if (group) {
-              const singleInputs = group.querySelectorAll('input[maxlength="1"]').length
-              const groupMeta = `${group.id || ''} ${typeof group.className === 'string' ? group.className : ''} ${group.getAttribute?.('aria-label') || ''}`
-              if (singleInputs >= 4 || sensitiveRe.test(groupMeta) || /\b(?:code|verif|auth|digit)\b/i.test(groupMeta))
-                isSensitive = true
-            }
-          }
-        }
-      }
-
+      // Owner decision (ADR-0101): any field accepts typed text, passwords and
+      // payment cards included. Sensitive-field detection only masks snapshots
+      // and screenshots.
       return {
-        isPassword: type === 'password',
-        isSensitive,
         isCaptcha,
         isFileInput: tag === 'input' && type === 'file',
       }
@@ -1170,71 +1298,58 @@ export class BrowserSession {
     ref,
     selector,
     value,
+    secret,
     submit = false,
     timeoutMs = DEFAULT_TIMEOUT_MS,
   }) {
+    if ((value === undefined) === (secret === undefined))
+      throw new Error('browser_fill needs exactly one of value (plain text) or secret (1Password reference or local file).')
+    if (secret !== undefined)
+      validateSecretSource(secret)
     const page = await this.ensureOpen()
     await this.requireNoCaptchaGate(page)
     const locator = this.resolveLocator(page, { ref, selector })
-    const targetInfo = await this.inspectTarget(locator, timeoutMs)
-    if (targetInfo.isCaptcha)
-      throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
-    if (targetInfo.isPassword || targetInfo.isSensitive)
-      throw new Error('Credential, password, OTP, and PIN inputs cannot be filled with browser_fill. Use browser_fill_secret with a Cairn secret reference (for example 1Password op://...).')
-
-    this.dirty = true
-    await locator.fill(value, { timeout: timeoutMs })
-    if (submit)
-      await locator.press('Enter', { timeout: timeoutMs })
-    const captcha = await inspectPageCaptcha(page)
-    return this.redactor.redactValue({
-      ok: true,
-      url: sanitizeUrl(page.url()),
-      ...(captcha ? { humanVerification: captcha } : {}),
-    })
-  }
-
-  async fillSecret({
-    ref,
-    selector,
-    plugin = 'onepassword',
-    accountId,
-    reference,
-    submit = false,
-    timeoutMs = DEFAULT_TIMEOUT_MS,
-  }) {
-    const page = await this.ensureOpen()
-    await this.requireNoCaptchaGate(page)
-    const locator = this.resolveLocator(page, { ref, selector })
-    // Verify target existence and reject CAPTCHA elements BEFORE consuming secret quota.
+    // Check the target before reading a secret, so a wrong target spends no quota.
     const targetInfo = await this.inspectTarget(locator, timeoutMs)
     if (targetInfo.isCaptcha)
       throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
 
-    const secretValue = await this.readSecret({ plugin, accountId, reference })
-    this.redactor.remember(secretValue)
+    let text = value
+    if (secret !== undefined) {
+      text = secret.file !== undefined
+        ? await readSecretFile(secret, { forbiddenRoots: [this.tempBase, this.downloadStaging, this.uploadStaging] })
+        : await this.readSecret({ accountId: secret.accountId, reference: secret.reference })
+      this.redactor.remember(text)
+    }
+
     this.dirty = true
 
     try {
-      await locator.evaluate((el) => {
-        if (typeof el.setAttribute === 'function')
-          el.setAttribute('data-cairn-secret', '1')
-      }, undefined, { timeout: timeoutMs }).catch(() => {})
-      await locator.fill(secretValue, { timeout: timeoutMs })
+      if (secret !== undefined) {
+        await locator.evaluate((el) => {
+          if (typeof el.setAttribute === 'function')
+            el.setAttribute('data-cairn-secret', '1')
+        }, undefined, { timeout: timeoutMs }).catch(() => {})
+      }
+
+      await locator.fill(text, { timeout: timeoutMs })
       if (submit) {
+        // Input can reveal a verification challenge: never submit through it.
+        await this.requireNoCaptchaGate(page)
         await locator.press('Enter', { timeout: timeoutMs })
         await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {})
       }
     }
-    catch {
-      throw new Error('Failed to inject secret into the target form field.')
+    catch (error) {
+      if (secret === undefined || /human[- ]verification|captcha/i.test(String(error?.message || '')))
+        throw error
+      throw new Error('Failed to fill the secret into the target field.')
     }
 
     const captcha = await inspectPageCaptcha(page)
     return this.redactor.redactValue({
       ok: true,
-      filled: true,
-      target: ref || selector,
+      ...(secret !== undefined ? { filledFromSecret: true } : {}),
       url: sanitizeUrl(page.url()),
       ...(captcha ? { humanVerification: captcha } : {}),
     })
@@ -1260,71 +1375,6 @@ export class BrowserSession {
   async press({ key }) {
     const page = await this.ensureOpen()
     await this.requireNoCaptchaGate(page)
-    if (!SAFE_SENSITIVE_KEYS.has(key) && typeof page.evaluate === 'function') {
-      const focusedSensitive = await page.evaluate(() => {
-        let active = document.activeElement
-        while (active && active.tagName === 'IFRAME') {
-          try {
-            const inner = active.contentDocument?.activeElement
-            if (!inner || inner === active)
-              break
-            active = inner
-          }
-          catch {
-            // Cross-origin iframe focus cannot be confirmed non-sensitive; fail closed.
-            return true
-          }
-        }
-
-        if (!active)
-          return false
-        if (active.getAttribute?.('data-cairn-secret') === '1')
-          return true
-        const tag = String(active.tagName || '').toLowerCase()
-        if (tag !== 'input' && tag !== 'textarea')
-          return false
-        const type = String(active.type || active.getAttribute?.('type') || '').toLowerCase()
-        if (type === 'password')
-          return true
-        const ac = String(active.getAttribute?.('autocomplete') || '').toLowerCase()
-        if (
-          ac.includes('one-time-code')
-          || ac.includes('password')
-          || ac.includes('cc-csc')
-          || ac.includes('cc-number')
-        ) {
-          return true
-        }
-
-        const id = active.id || ''
-        const label = id ? (document.querySelector(`label[for="${CSS.escape(id)}"]`)?.textContent?.trim() || '') : ''
-        const meta = `${id} ${active.getAttribute?.('name') || ''} ${typeof active.className === 'string' ? active.className : ''} ${active.getAttribute?.('aria-label') || ''} ${active.getAttribute?.('placeholder') || ''} ${active.getAttribute?.('title') || ''} ${label}`
-        const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
-        if (sensitiveRe.test(meta))
-          return true
-        if (active.getAttribute?.('maxlength') === '1') {
-          const inputMode = String(active.getAttribute?.('inputmode') || '').toLowerCase()
-          const pattern = active.getAttribute?.('pattern') || ''
-          if (inputMode === 'numeric' || type === 'tel' || type === 'number' || /0-9|\\d/.test(pattern))
-            return true
-          const group = active.closest?.('fieldset, [role="group"], form, div, section')
-          if (group) {
-            const singleInputs = group.querySelectorAll('input[maxlength="1"]').length
-            const groupMeta = `${group.id || ''} ${typeof group.className === 'string' ? group.className : ''} ${group.getAttribute?.('aria-label') || ''}`
-            if (singleInputs >= 4 || sensitiveRe.test(groupMeta) || /\b(?:code|verif|auth|digit)\b/i.test(groupMeta))
-              return true
-          }
-        }
-
-        return false
-      })
-      if (focusedSensitive) {
-        throw new Error(
-          'Keyboard text input into password, OTP, PIN, or secret fields is forbidden. Use browser_fill_secret with a Cairn secret reference.',
-        )
-      }
-    }
-
     this.dirty = true
     await page.keyboard.press(key)
     const captcha = await inspectPageCaptcha(page)
@@ -1510,9 +1560,7 @@ export class BrowserSession {
         continue
       if (typeof frame.evaluate !== 'function')
         continue
-      const frameUrl = typeof frame.url === 'function' ? frame.url() : ''
-      if (!frameUrl || frameUrl === 'about:blank')
-        continue
+      // Same-origin about:blank/srcdoc frames can hold fields too: inspect them as well.
       targets.push(frame)
     }
 
@@ -1522,13 +1570,14 @@ export class BrowserSession {
       for (const target of targets) {
         const count = await target.evaluate((knownSecrets) => {
           const restored = []
+          const splitWords = input => String(input || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_.]+/g, ' ')
           const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
           for (const el of document.querySelectorAll('input, textarea, [data-cairn-secret="1"]')) {
             const type = String(el.type || el.getAttribute('type') || '').toLowerCase()
             const ac = String(el.getAttribute('autocomplete') || '').toLowerCase()
             const id = el.id || ''
             const label = id ? (document.querySelector(`label[for="${CSS.escape(id)}"]`)?.textContent?.trim() || '') : ''
-            const meta = `${el.name || ''} ${id} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''} ${label}`
+            const meta = splitWords(`${el.name || ''} ${id} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''} ${label}`)
             const val = typeof el.value === 'string' ? el.value : ''
             const hasSecret = val.length > 0 && knownSecrets.some(s => val.includes(s))
             let isSplitCode = false
@@ -1537,7 +1586,7 @@ export class BrowserSession {
               const pattern = el.getAttribute('pattern') || ''
               const group = el.closest('fieldset, [role="group"], form, div, section')
               const singleInputs = group ? group.querySelectorAll('input[maxlength="1"]').length : 0
-              const groupMeta = group ? `${group.id || ''} ${typeof group.className === 'string' ? group.className : ''} ${group.getAttribute('aria-label') || ''}` : ''
+              const groupMeta = group ? splitWords(`${group.id || ''} ${typeof group.className === 'string' ? group.className : ''} ${group.getAttribute('aria-label') || ''}`) : ''
               isSplitCode = inputMode === 'numeric' || type === 'tel' || type === 'number' || /0-9|\\d/.test(pattern) || singleInputs >= 4 || sensitiveRe.test(groupMeta) || /\b(?:code|verif|auth|digit)\b/i.test(groupMeta)
             }
 
@@ -1608,6 +1657,8 @@ export class BrowserSession {
   // There is deliberately no API blocklist or script analysis: the controls are the
   // browser grant checked before every call (ensureOpen/checkAuthority), redaction
   // of known Cairn secrets in the result, and size/duration limits.
+  // Known secrets never enter the page: the main world belongs to page scripts, so
+  // masking happens in this process only.
   async evaluate({
     expression,
     world = 'isolated',
@@ -1625,30 +1676,17 @@ export class BrowserSession {
     const page = await this.ensureOpen()
     // Arbitrary JavaScript can change cookies, Web Storage or navigate.
     this.dirty = true
-    // Also mask the JSON-escaped and URL-encoded forms of known secrets, which a
-    // script can produce by accident (JSON.stringify, URL building).
-    const knownSecrets = [...new Set([...this.redactor.secrets].flatMap(secret => [
-      secret,
-      JSON.stringify(secret).slice(1, -1),
-      encodeURIComponent(secret),
-    ]))].sort((a, b) => b.length - a.length)
 
     let timer
+    // Attach before running: once a loop blocks the page's script thread, Chromium
+    // can no longer set up a new DevTools session, but an attached one can still
+    // terminate the running script.
+    const interrupter = await this.attachInterrupter(page)
     const evaluation = page.evaluate(async ({
       source,
       budget: limitMs,
-      secrets,
+      transferCap,
     }) => {
-      const redact = (input) => {
-        let out = input
-        for (const secret of secrets) {
-          if (secret && secret.length >= 3 && out.includes(secret))
-            out = out.split(secret).join('[REDACTED]')
-        }
-
-        return out
-      }
-
       // Indirect eval runs in global scope. Patchright evaluates through the
       // DevTools protocol, so this works under strict CSP (no 'unsafe-eval').
       // eslint-disable-next-line no-eval
@@ -1669,17 +1707,17 @@ export class BrowserSession {
         clearTimeout(deadline)
       }
 
-      const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value
-      const seen = new WeakSet()
-      const json = JSON.stringify(value, (key, entry) => {
-        // Redact each string before JSON escaping so secrets containing quotes or
-        // backslashes are still masked, then again on the serialized result.
-        if (typeof entry === 'string')
-          return redact(entry)
+      // JSON conversion that keeps shared references (only real ancestor cycles
+      // become "[Circular]") and bounds depth and node count.
+      const ancestors = new Set()
+      let nodes = 0
+      const convert = (entry, depth) => {
         if (typeof entry === 'bigint')
           return `${entry}n`
         if (typeof entry === 'function' || typeof entry === 'symbol')
           return `[${typeof entry}]`
+        if (entry === null || typeof entry !== 'object')
+          return entry
         if (typeof Node !== 'undefined' && entry instanceof Node) {
           if (entry.nodeType === 1) {
             const id = entry.id ? `#${entry.id}` : ''
@@ -1689,48 +1727,84 @@ export class BrowserSession {
           return `[Node ${entry.nodeName}]`
         }
 
-        if (entry && typeof entry === 'object') {
-          if (seen.has(entry))
-            return '[Circular]'
-          seen.add(entry)
-          if (entry instanceof Map)
-            return Object.fromEntries(entry)
-          if (entry instanceof Set)
-            return [...entry]
+        if (ancestors.has(entry))
+          return '[Circular]'
+        if (depth > 100 || ++nodes > 200000)
+          return '[Truncated]'
+        ancestors.add(entry)
+        try {
+          if (typeof entry.toJSON === 'function')
+            return convert(entry.toJSON(), depth + 1)
           if (entry instanceof Error)
             return { name: entry.name, message: entry.message }
-        }
+          if (entry instanceof Map)
+            return convert(Object.fromEntries(entry), depth + 1)
+          if (entry instanceof Set)
+            return convert([...entry], depth + 1)
+          if (Array.isArray(entry)) {
+            return entry.map((item) => {
+              const converted = convert(item, depth + 1)
+              return converted === undefined ? null : converted
+            })
+          }
 
-        return entry
-      })
-      return { type, json: json === undefined ? null : redact(json) }
-    }, { source: expression, budget, secrets: knownSecrets }, { isolatedContext: world === 'isolated' })
+          const output = {}
+          for (const key of Object.keys(entry)) {
+            let converted
+            try {
+              converted = convert(entry[key], depth + 1)
+            }
+            catch {
+              converted = '[Unreadable]'
+            }
+
+            if (converted !== undefined)
+              output[key] = converted
+          }
+
+          return output
+        }
+        finally {
+          ancestors.delete(entry)
+        }
+      }
+
+      const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value
+      const json = value === undefined ? undefined : JSON.stringify(convert(value, 0))
+      if (json === undefined)
+        return { type, json: null, length: 0 }
+      return { type, json: json.length > transferCap ? json.slice(0, transferCap) : json, length: json.length }
+    }, { source: expression, budget, transferCap: MAX_EVALUATE_TRANSFER_LENGTH }, { isolatedContext: world === 'isolated' })
 
     let raw
+    let blocked = false
     try {
       raw = await Promise.race([
         evaluation,
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`browser_evaluate timed out after ${budget} ms. A synchronous loop may still block this tab; close it with browser_tabs if it stays unresponsive.`)), budget + 1000)
+          // The in-page deadline did not fire: the tab's script thread is blocked.
+          timer = setTimeout(() => {
+            blocked = true
+            reject(new Error(`browser_evaluate timed out after ${budget} ms.`))
+          }, budget + 1000)
         }),
       ])
     }
     catch (error) {
       evaluation.catch(() => {})
+      if (blocked)
+        await interrupter.interrupt()
       const message = String(error?.message || error || 'browser_evaluate failed').split('\n')[0]
       throw new Error(this.redactor.redactString(message).slice(0, 2000))
     }
     finally {
       clearTimeout(timer)
+      interrupter.detach()
     }
 
-    let json = this.redactor.redactString(raw.json ?? 'null')
-    for (const variant of knownSecrets) {
-      if (variant.length >= 3 && json.includes(variant))
-        json = json.split(variant).join('[REDACTED]')
-    }
-
-    const truncated = json.length > limit
+    // Mask before truncating so a secret is never cut into an unmasked prefix.
+    const json = this.redactor.redactString(raw.json ?? 'null')
+    const truncated = raw.length > raw.json?.length || json.length > limit
     let result
     if (truncated) {
       result = json.slice(0, limit)
@@ -1749,9 +1823,31 @@ export class BrowserSession {
       url: sanitizeUrl(page.url()),
       world,
       type: raw.json === null ? 'undefined' : raw.type,
-      ...(truncated ? { truncated: true, resultLength: json.length, resultJsonPrefix: result } : { result }),
+      ...(truncated ? { truncated: true, resultLength: raw.length, resultJsonPrefix: result } : { result }),
       ...(captcha ? { humanVerification: captcha } : {}),
     })
+  }
+
+  // A timed-out synchronous script keeps the tab's JavaScript thread busy: stop it
+  // so the tab and later tool calls recover. Already-scheduled asynchronous work
+  // (timers, pending promises) cannot be cancelled from outside the page.
+  async attachInterrupter(page) {
+    const bounded = (promise, ms) => Promise.race([promise, new Promise(resolve => setTimeout(resolve, ms))])
+    let cdp = null
+    try {
+      cdp = await bounded(page.context().newCDPSession(page), 5000) || null
+    }
+    catch {}
+
+    return {
+      // Terminates the script blocking the page; the evaluation then rejects.
+      interrupt: async () => {
+        await bounded(cdp?.send('Runtime.terminateExecution').catch(() => {}), 5000)
+      },
+      detach: () => {
+        cdp?.detach().catch(() => {})
+      },
+    }
   }
 
   async saveSession() {
@@ -1779,6 +1875,7 @@ export class BrowserSession {
       activeRestoreIndex = tabsToRestore.length - 1
     // Flush Chromium SQLite cookie/storage WAL cleanly by closing pages and context,
     // waiting for NetworkService journals to commit, packing/uploading, then reopening.
+    await saveSessionCookies(this.context, this.userDataDir)
     for (const openPage of this.context.pages()) {
       if (typeof openPage.isClosed === 'function' && !openPage.isClosed() && typeof openPage.close === 'function')
         await openPage.close().catch(() => {})
@@ -1819,11 +1916,14 @@ export class BrowserSession {
       }
     }
 
+    const failedTabs = []
     try {
       const chromium = await this.loadChromium()
       this.context = await launchPersistentContextWithFallback(chromium, this.userDataDir, await this.prepareDownloadStaging())
       this.context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
+      await restoreSessionCookies(this.context, this.userDataDir)
       await this.installPageErrorHook(this.context)
+      this.trackNavigations(this.context)
       this.context.on('page', page => this.attachPage(page))
       for (const page of this.context.pages())
         this.attachPage(page)
@@ -1836,8 +1936,19 @@ export class BrowserSession {
         restored.push(created)
       }
 
-      for (const [index, url] of tabsToRestore.entries())
-        await restored[index].goto(url, { waitUntil: 'domcontentloaded' }).catch(() => {})
+      for (const [index, url] of tabsToRestore.entries()) {
+        try {
+          await restored[index].goto(url, { waitUntil: 'domcontentloaded' })
+        }
+        catch (error) {
+          failedTabs.push({
+            index,
+            url: sanitizeUrl(url),
+            error: sanitizeUrlsInText(this.redactor.redactString(String(error?.message || 'navigation failed'))).split('\n')[0].slice(0, 300),
+          })
+        }
+      }
+
       this.activePage = restored[Math.max(0, activeRestoreIndex)]
       await this.activePage.bringToFront?.().catch(() => {})
       // Re-navigating after reopening can rotate session cookies; ensure close() persists them.
@@ -1845,7 +1956,12 @@ export class BrowserSession {
         this.dirty = true
     }
     catch (relaunchError) {
-      // Never orphan plaintext profile files on disk if reopening fails.
+      // Never leave a usable browser without its lease, nor plaintext profile files.
+      const orphan = this.context
+      this.context = null
+      this.activePage = null
+      this.snapshotRefs.clear()
+      await orphan?.close().catch(() => {})
       if (this.leaseId && this.syncEnabled)
         await this.profileOps.releaseProfileLease({ leaseId: this.leaseId }).catch(() => {})
       await wipeProfileDirectory(this.tempBase)
@@ -1859,8 +1975,9 @@ export class BrowserSession {
       ok: true,
       saved: Boolean(persisted),
       revision: this.profileRevision,
-      restoredTabs: tabsToRestore.length,
+      restoredTabs: tabsToRestore.length - failedTabs.length,
       activeTabIndex: tabsToRestore.length > 0 ? Math.max(0, activeRestoreIndex) : 0,
+      ...(failedTabs.length > 0 ? { failedTabs } : {}),
     }
   }
 
@@ -1887,6 +2004,7 @@ export class BrowserSession {
       let saved = false
       try {
         if (context) {
+          await saveSessionCookies(context, userDataDir)
           for (const openPage of context.pages()) {
             if (typeof openPage.isClosed === 'function' && !openPage.isClosed() && typeof openPage.close === 'function')
               await openPage.close().catch(() => {})
@@ -1922,7 +2040,9 @@ export class BrowserSession {
       finally {
         await wipeProfileDirectory(tempBase)
         await this.discardDownloadStaging()
+        await this.discardUploadStaging()
         this.downloads = []
+        this.pendingNavigations.clear()
         this.closing = null
       }
 

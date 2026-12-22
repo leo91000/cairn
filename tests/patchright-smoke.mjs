@@ -28,7 +28,11 @@ import { createInterface } from 'node:readline'
 // 7. Downloads (link, attachment, new tab, direct navigation, PDF, duplicate name,
 //    failure) saved with sanitized names, and uploads through a file input and a
 //    button that opens the file chooser.
-// 8. CAPTCHA gate detection blocks mutations (including browser_press) before interacting.
+// 8. CAPTCHA gate detection blocks mutations (including browser_press) before interacting,
+//    while a two-factor code page is not a verification gate: browser_fill and
+//    browser_press type one-time codes (single field and six one-character fields),
+//    plain text goes into any field, and browser_fill secret reads a 1Password
+//    reference (TOTP ?attribute=otp included, account chosen implicitly) or a .env key.
 // 9. SIGTERM persists cookies + localStorage via /browser-profile, and a second fresh
 //    process restores the persisted session cleanly.
 async function main() {
@@ -41,6 +45,8 @@ async function main() {
   let storedRevision = null
   let activeLease = null
   let heartbeats = 0
+  const secretReads = []
+  const totpReference = 'op://Smoke/Portal/one-time password?attribute=otp'
 
   const server = createServer(async (req, res) => {
     if (req.url === '/browser-profile' && req.method === 'POST') {
@@ -118,26 +124,69 @@ async function main() {
         return
       }
 
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ output: 'secret', value: smokeSecret }))
+      let raw = ''
+      for await (const chunk of req)
+        raw += chunk
+      const command = JSON.parse(raw)
+      if (command.command === 'accounts') {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ value: { accounts: [{ id: 'smoke-account', name: 'Smoke', write: false }] } }))
+        return
+      }
+
+      secretReads.push(command.args)
+      const value = command.args?.[2] === totpReference ? '654321' : smokeSecret
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ output: 'secret', value }))
       return
     }
 
     const strictSelfCsp = 'default-src \'self\'; script-src \'self\''
     if (req.url === '/app' || req.url === '/app?signed=1') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': strictSelfCsp })
-      res.end(`<!doctype html><title>${req.url.endsWith('signed=1') ? 'Signed in' : 'App'}</title><h1>App</h1><input id="secret-field" type="password"><a id="docs" href="/docs" target="_blank">Docs</a><button id="signin">Sign in</button><script src="/app.js"></script>`)
+      res.end(`<!doctype html><title>${req.url.endsWith('signed=1') ? 'Signed in' : 'App'}</title><h1>App</h1><input id="secret-field" type="password"><a id="docs" href="/docs" target="_blank">Docs</a><button id="signin">Sign in</button><button id="signin-late">Sign in later</button><a id="dl-slow-tab" href="/slow.csv" target="_blank">Slow export</a><script src="/app.js"></script>`)
       return
     }
 
     if (req.url === '/app.js') {
       res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
-      res.end('window.appState = { user: "smoke", v: 42 }; document.getElementById("signin").addEventListener("click", () => { window.open("/popup", "signin", "width=480,height=640") })')
+      res.end('window.appState = { user: "smoke", v: 42 }; document.getElementById("signin").addEventListener("click", () => { window.open("/popup", "signin", "width=480,height=640") }); document.getElementById("signin-late").addEventListener("click", () => { window.open("/popup?late=1", "signin-late", "width=480,height=640") })')
       return
     }
 
     if (req.url === '/docs') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       res.end('<!doctype html><title>Docs</title><h1>Docs</h1>')
+      return
+    }
+
+    if (req.url === '/popup?late=1') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': strictSelfCsp })
+      res.end('<!doctype html><title>Identity provider</title><button id="done">Continue</button><script src="/popup-late.js"></script>')
+      return
+    }
+
+    if (req.url === '/popup-late.js') {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end('document.getElementById("done").addEventListener("click", () => { setTimeout(() => { window.opener.location.href = "/app?signed=1"; window.close() }, 700) })')
+      return
+    }
+
+    if (req.url === '/slow.csv') {
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="slow.csv"' })
+        res.end('late,1\n')
+      }, 1100)
+      return
+    }
+
+    if (req.url === '/otp') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': strictSelfCsp })
+      res.end('<!doctype html><title>Two-step verification</title><h1>Enter the verification code</h1><p>We sent a 6-digit login security code to your phone.</p><input id="code" name="otp" autocomplete="one-time-code" inputmode="numeric"><div id="split" role="group" aria-label="Verification code"><input class="digit" maxlength="1" inputmode="numeric"><input class="digit" maxlength="1" inputmode="numeric"><input class="digit" maxlength="1" inputmode="numeric"><input class="digit" maxlength="1" inputmode="numeric"><input class="digit" maxlength="1" inputmode="numeric"><input class="digit" maxlength="1" inputmode="numeric"></div><input id="totp" name="totp"><input id="pw" type="password"><input id="card" autocomplete="cc-number"><script src="/otp.js"></script>')
+      return
+    }
+
+    if (req.url === '/otp.js') {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end('const digits = [...document.querySelectorAll(".digit")]; digits.forEach((input, i) => input.addEventListener("input", () => { if (input.value && digits[i + 1]) digits[i + 1].focus() }))')
       return
     }
 
@@ -188,7 +237,7 @@ async function main() {
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
         'content-security-policy': 'default-src \'self\'; script-src \'none\'; style-src \'unsafe-inline\'',
-        'set-cookie': 'cairn_smoke_session=authenticated-ok; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax',
+        'set-cookie': ['cairn_smoke_session=authenticated-ok; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax', 'cairn_smoke_tab=session-only; Path=/; HttpOnly; SameSite=Lax'],
       })
       res.end('<!doctype html><title>Cairn Patchright Smoke</title><h1>Portal Ready</h1><script>window.__INIT__={sessionToken:"inline-script-secret-xyz"}</script><div style="display:none">hidden-dom-secret-xyz</div><div hidden>hidden-attr-secret-xyz</div><a id="next-link" href="/whoami?token=link-query-secret-xyz">Continue</a><input id="pw" type="password" value="never-leak"><div class="otp-group"><input id="otp1" maxlength="1" inputmode="numeric" value="4"><input id="otp2" maxlength="1" inputmode="numeric" value="2"></div>')
       return
@@ -215,7 +264,7 @@ async function main() {
     if (req.url === '/whoami') {
       const cookie = req.headers.cookie || ''
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>WhoAmI</title><p id="cookie">${cookie.includes('cairn_smoke_session=authenticated-ok') ? 'LOGGED_IN' : 'ANON'}</p><p id="ls"></p><script>document.getElementById("ls").textContent=localStorage.getItem("cairn_smoke_ls")||"MISSING"</script>`)
+      res.end(`<!doctype html><title>WhoAmI</title><p id="cookie">${cookie.includes('cairn_smoke_session=authenticated-ok') ? 'LOGGED_IN' : 'ANON'}</p><p id="session">${cookie.includes('cairn_smoke_tab=session-only') ? 'SESSION_KEPT' : 'SESSION_LOST'}</p><p id="ls"></p><script>document.getElementById("ls").textContent=localStorage.getItem("cairn_smoke_ls")||"MISSING"</script>`)
       return
     }
 
@@ -268,6 +317,8 @@ async function main() {
 
     function rpc(method, params = {}) {
       const id = nextId++
+      if (process.env.CAIRN_SMOKE_TRACE)
+        process.stderr.write(`[smoke] ${method} ${params?.name || ''} ${JSON.stringify(params?.arguments || {}).slice(0, 120)}\n`)
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(`RPC ${method} timed out; stderr=${stderr}`)), 60000)
         pending.set(id, (msg) => {
@@ -357,12 +408,18 @@ async function main() {
       assert.equal(evalBig.result?.structuredContent?.truncated, true, 'browser_evaluate enforces its size limit')
       assert.equal(evalBig.result?.structuredContent?.resultJsonPrefix?.length, 1000)
 
-      // Focusing a real password input must block printable browser_press characters while allowing Enter.
+      // A synchronous infinite loop is interrupted at the deadline, and the page stays usable.
+      const evalLoop = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '() => { for (;;) {} }', timeoutMs: 300 } })
+      assert.equal(evalLoop.result?.isError, true, `infinite loop times out: ${JSON.stringify(evalLoop)}`)
+      const evalAfterLoop = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.title' } })
+      assert.equal(evalAfterLoop.result?.structuredContent?.result, 'Cairn Patchright Smoke', `evaluate works after an interrupted loop: ${JSON.stringify(evalAfterLoop)}`)
+
+      // Owner decision (ADR-0101): browser_press types into a focused password field.
       await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#pw' } })
-      const blockedKey = await session1.rpc('tools/call', { name: 'browser_press', arguments: { key: 'a' } })
-      assert.equal(blockedKey.result?.isError, true, 'browser_press must refuse typing characters into focused password field')
+      const typedKey = await session1.rpc('tools/call', { name: 'browser_press', arguments: { key: 'a' } })
+      assert.equal(typedKey.result?.isError, undefined, `browser_press types into a password field: ${JSON.stringify(typedKey)}`)
       const allowedEnter = await session1.rpc('tools/call', { name: 'browser_press', arguments: { key: 'Enter' } })
-      assert.equal(allowedEnter.result?.isError, undefined, 'browser_press must allow Enter key on focused password field')
+      assert.equal(allowedEnter.result?.isError, undefined, 'browser_press allows Enter on a focused password field')
 
       // Persist a localStorage entry on the same origin to verify cross-session storage restore.
       const storageNav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/storage` } })
@@ -378,9 +435,11 @@ async function main() {
       const isolatedGlobals = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'typeof window.appState' } })
       assert.equal(isolatedGlobals.result?.structuredContent?.result, 'undefined', 'isolated world does not see page globals')
 
-      // Known Cairn secrets injected by browser_fill_secret are masked in browser_evaluate results.
-      const filledSecret = await session1.rpc('tools/call', { name: 'browser_fill_secret', arguments: { selector: '#secret-field', accountId: 'smoke-account', reference: 'op://Smoke/Portal/password' } })
-      assert.equal(filledSecret.result?.isError, undefined, `browser_fill_secret succeeded: ${JSON.stringify(filledSecret)}`)
+      // Secrets typed by browser_fill secret are masked in browser_evaluate results. With one
+      // granted 1Password account, accountId can be omitted.
+      const filledSecret = await session1.rpc('tools/call', { name: 'browser_fill', arguments: { selector: '#secret-field', secret: { reference: 'op://Smoke/Portal/password' } } })
+      assert.equal(filledSecret.result?.isError, undefined, `browser_fill secret succeeded: ${JSON.stringify(filledSecret)}`)
+      assert.deepEqual(secretReads.at(-1), ['--account', 'smoke-account', 'op://Smoke/Portal/password'])
       const secretRead = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '() => ({ value: document.querySelector("#secret-field").value, json: JSON.stringify(document.querySelector("#secret-field").value) })', world: 'main' } })
       assert.equal(secretRead.result?.structuredContent?.result?.value, '[REDACTED]', `browser_evaluate masks known secrets: ${JSON.stringify(secretRead)}`)
       assert.ok(!JSON.stringify(secretRead).includes('4242'), 'browser_evaluate result never contains the secret, even JSON-escaped')
@@ -409,6 +468,29 @@ async function main() {
       const afterPopup = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.title' } })
       assert.equal(afterPopup.result?.structuredContent?.result, 'Signed in', 'later actions run on the opener')
 
+      // A popup that closes itself later, with an unrelated tab in between, still hands control to its opener.
+      const lateClick = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#signin-late' } })
+      const lateTab = lateClick.result?.structuredContent?.newTabs?.[0]
+      assert.equal(lateTab?.url, `${baseUrl}/popup?late=1`, `late popup reported: ${JSON.stringify(lateClick)}`)
+      await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: lateTab.index } })
+      await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#done' } })
+      await new Promise(resolve => setTimeout(resolve, 1500))
+      const afterLate = (await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })).result?.structuredContent?.tabs ?? []
+      assert.equal(afterLate.length, 2, `late popup closed: ${JSON.stringify(afterLate)}`)
+      assert.equal(afterLate.findIndex(tab => tab.active), 0, `control returns to the opener, not the middle tab: ${JSON.stringify(afterLate)}`)
+
+      // A target=_blank link whose server answers late still saves the download.
+      const slowTab = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-slow-tab' } })
+      const slowDownload = slowTab.result?.structuredContent?.downloads?.[0]
+      assert.equal(slowDownload?.state, 'completed', `delayed download from a new tab saved: ${JSON.stringify(slowTab)}`)
+      assert.equal(slowDownload?.fileName, 'slow.csv')
+      await rm(slowDownload.path)
+      await session1.rpc('tools/call', { name: 'browser_downloads', arguments: { clear: true } })
+      const tabsAfterSlow = (await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })).result?.structuredContent?.tabs ?? []
+      for (const tab of tabsAfterSlow.slice(2).reverse())
+        await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'close', index: tab.index } })
+      await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: 0 } })
+
       // browser_save_session reopens every HTTP(S) tab in order with the same active tab.
       await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: 1 } })
       const savedTabs = await session1.rpc('tools/call', { name: 'browser_save_session', arguments: {} })
@@ -419,6 +501,43 @@ async function main() {
       assert.deepEqual(restoredTabs.map(tab => [tab.url, tab.active]), [[`${baseUrl}/app?signed=1`, false], [`${baseUrl}/docs`, true]], `tabs restored after save: ${JSON.stringify(restoredTabs)}`)
 
       // Child-frame human verification wording ("Verify that you are human") must be detected and block mutations.
+      // A two-factor page is not a human-verification gate: codes are typed.
+      const otpNav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/otp` } })
+      assert.equal(otpNav.result?.structuredContent?.humanVerification, undefined, `2FA page is not a CAPTCHA: ${JSON.stringify(otpNav)}`)
+      const singleCode = await session1.rpc('tools/call', { name: 'browser_fill', arguments: { selector: '#code', value: '123456' } })
+      assert.equal(singleCode.result?.isError, undefined, `one-time code typed in a single field: ${JSON.stringify(singleCode)}`)
+      assert.equal(singleCode.result?.structuredContent?.humanVerification, undefined)
+      await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '.digit >> nth=0' } })
+      for (const digit of '987654') {
+        const pressed = await session1.rpc('tools/call', { name: 'browser_press', arguments: { key: digit } })
+        assert.equal(pressed.result?.isError, undefined, `digit typed in a split code field: ${JSON.stringify(pressed)}`)
+      }
+
+      const typedCodes = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '({ single: document.querySelector("#code").value, split: [...document.querySelectorAll(".digit")].map(i => i.value).join("") })' } })
+      assert.deepEqual(typedCodes.result?.structuredContent?.result, { single: '123456', split: '987654' }, `codes typed: ${JSON.stringify(typedCodes)}`)
+      const otpSnap = JSON.stringify((await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })).result?.structuredContent)
+      assert.ok(!otpSnap.includes('123456'), 'snapshot masks the single-field code')
+      assert.ok(!/"value":"[4-9]"/.test(otpSnap), 'snapshot masks split code digits')
+      assert.equal(JSON.parse(otpSnap).humanVerification, undefined, 'snapshot does not flag the 2FA page')
+
+      // 1Password TOTP: the reference reaches the plugin unchanged and the current code is typed.
+      const totpFill = await session1.rpc('tools/call', { name: 'browser_fill', arguments: { selector: '#totp', secret: { reference: totpReference } } })
+      assert.equal(totpFill.result?.isError, undefined, `TOTP filled from 1Password: ${JSON.stringify(totpFill)}`)
+      assert.deepEqual(secretReads.at(-1), ['--account', 'smoke-account', totpReference])
+      const totpValue = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '({ totp: document.querySelector("#totp").value.length, masked: document.querySelector("#totp").value })' } })
+      assert.deepEqual(totpValue.result?.structuredContent?.result, { totp: 6, masked: '[REDACTED]' }, `TOTP code typed and masked: ${JSON.stringify(totpValue)}`)
+
+      // Plain text goes into password and card fields; a .env key fills a password without showing it.
+      const plainCard = await session1.rpc('tools/call', { name: 'browser_fill', arguments: { selector: '#card', value: '4111 1111 1111 1111' } })
+      assert.equal(plainCard.result?.isError, undefined, `card number typed: ${JSON.stringify(plainCard)}`)
+      const envFile = path.join(uploadDir, '.env')
+      await writeFile(envFile, 'SMOKE_PASSWORD="File Secret 77"\n')
+      const fileSecret = await session1.rpc('tools/call', { name: 'browser_fill', arguments: { selector: '#pw', secret: { file: envFile, key: 'SMOKE_PASSWORD' } } })
+      assert.equal(fileSecret.result?.isError, undefined, `browser_fill secret file succeeded: ${JSON.stringify(fileSecret)}`)
+      const fileSecretValue = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.querySelector("#pw").value' } })
+      assert.equal(fileSecretValue.result?.structuredContent?.result, '[REDACTED]', `file secret typed and masked: ${JSON.stringify(fileSecretValue)}`)
+      await rm(envFile)
+
       const frameCaptcha = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/captcha-frame` } })
       assert.equal(frameCaptcha.result?.structuredContent?.humanVerification?.humanVerificationRequired, true, 'child-frame verification challenge detected')
       const blockedFramePress = await session1.rpc('tools/call', { name: 'browser_press', arguments: { key: 'Enter' } })
@@ -496,7 +615,8 @@ async function main() {
       await session2.rpc('initialize', { protocolVersion: '2025-03-26' })
       const whoami = await session2.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
       assert.equal(whoami.result?.isError, undefined, `session 2 navigate succeeded: ${JSON.stringify(whoami)}`)
-      const check = await session2.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '() => ({ cookie: document.querySelector("#cookie").textContent, ls: localStorage.getItem("cairn_smoke_ls") })' } })
+      const check = await session2.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '() => ({ cookie: document.querySelector("#cookie").textContent, session: document.querySelector("#session").textContent, ls: localStorage.getItem("cairn_smoke_ls") })' } })
+      assert.equal(check.result?.structuredContent?.result?.session, 'SESSION_KEPT', `session 2 restored a cookie without expiry: ${JSON.stringify(check)}`)
       assert.equal(check.result?.structuredContent?.result?.cookie, 'LOGGED_IN', `session 2 restored HttpOnly cookie from persisted profile: ${JSON.stringify(check)}`)
       assert.equal(check.result?.structuredContent?.result?.ls, 'persisted-ls-ok', 'session 2 restored localStorage from persisted profile')
       const closed = await session2.rpc('tools/call', { name: 'browser_close', arguments: {} })
@@ -509,7 +629,7 @@ async function main() {
         await new Promise(resolve => session2.child.once('exit', resolve))
     }
 
-    process.stdout.write('Patchright offline MCP smoke passed (run-token guard, snapshot masking, strict-CSP browser_evaluate in both worlds, popup/new-tab reporting, multi-tab save restore, downloads and uploads, CAPTCHA press stop, SIGTERM persist + cross-session cookie restore).\n')
+    process.stdout.write('Patchright offline MCP smoke passed (run-token guard, snapshot masking, strict-CSP browser_evaluate in both worlds, popup/new-tab reporting, multi-tab save restore, downloads and uploads, one-time codes and secret fills, CAPTCHA press stop, SIGTERM persist + cross-session cookie restore).\n')
   }
   finally {
     server.close()

@@ -221,9 +221,7 @@ export async function inspectPageCaptcha(page, options = {}) {
       continue
     if (typeof frame.evaluate !== 'function')
       continue
-    const frameUrl = typeof frame.url === 'function' ? frame.url() : ''
-    if (!frameUrl || frameUrl === 'about:blank')
-      continue
+    // about:blank and srcdoc frames are often populated by script: inspect them too.
     try {
       const childSignals = await evaluateFrameCaptchaSignals(frame)
       if (Array.isArray(childSignals?.selectors))
