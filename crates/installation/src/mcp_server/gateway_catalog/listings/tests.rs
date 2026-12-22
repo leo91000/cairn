@@ -30,6 +30,7 @@ struct Upstream {
     refuses_renewal: AtomicBool,
     hold_call: AtomicBool,
     hold_prompts: AtomicBool,
+    hold_tools: AtomicBool,
     entered: Notify,
     release: Notify,
 }
@@ -58,6 +59,9 @@ impl Upstream {
             "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
             "tools/list" => {
                 self.tools.fetch_add(1, Ordering::SeqCst);
+                if self.hold_tools.load(Ordering::SeqCst) {
+                    self.hold().await;
+                }
                 json!({ "tools": [{ "name": "act", "inputSchema": { "type": "object" } }] })
             }
             "tools/call" => {
@@ -566,4 +570,43 @@ async fn a_renewal_that_fails_keeps_the_tools_found_while_it_waited() {
         crate::mcps::record::ConnectionState::NeedsAuth
     );
     assert_eq!(server.tools[0]["name"], "found");
+}
+
+#[tokio::test]
+async fn tools_discovered_for_a_waiting_engine_reach_it_during_another_agents_call() {
+    let fixture = Fixture::new().await;
+    fixture.upstream.hold_tools.store(true, Ordering::SeqCst);
+    fixture.upstream.hold_call.store(true, Ordering::SeqCst);
+    prepare(&fixture.s, &fixture.bearer, false);
+    fixture.upstream.entered().await;
+
+    let discoveries = &fixture.s.mcps.gateway_catalogs.discoveries;
+    // The call is polled first, so it queues for the connection behind discovery
+    // and starts as soon as the tools are known.
+    let mut call = std::pin::pin!(fixture.call());
+    let listing = async {
+        let mut listing = std::pin::pin!(fixture.request("tools/list", json!({})));
+        let waiting = async {
+            while discoveries.callers(&fixture.id, "tools/list") < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        tokio::select! {
+            _ = &mut listing => panic!("the discovery is still held"),
+            () = waiting => {}
+        }
+        fixture.upstream.release.notify_one();
+        // Only poll the listing once the call has reached the server.
+        fixture.upstream.entered().await;
+        listing.await.unwrap()
+    };
+    let listing = tokio::select! {
+        () = &mut call => panic!("the call is still held"),
+        listing = listing => listing,
+    };
+    assert_eq!(listing["tools"][0]["name"], "act");
+    assert_eq!(fixture.upstream.tools.load(Ordering::SeqCst), 1);
+    fixture.upstream.release.notify_one();
+    call.await;
 }

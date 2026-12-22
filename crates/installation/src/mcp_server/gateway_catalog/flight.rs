@@ -63,7 +63,8 @@ impl<T: Clone> Turn<'_, T> {
         current.then(|| landed.outcome.clone())
     }
 
-    /// Shares an outcome of the server, never of this caller's own authorization.
+    /// Shares an outcome with the callers already waiting. The caller rechecks its
+    /// own authorization first, so its revocation is not mistaken for a failure.
     pub(super) fn land(&mut self, identity: Identity, changes: u64, outcome: &Result<T>) {
         *self.0 = Some(Landed {
             identity,

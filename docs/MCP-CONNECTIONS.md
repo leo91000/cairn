@@ -208,8 +208,9 @@ is kept for up to one minute, under the same revision, credential, expiry and
 grant checks. Any tool call through the gateway drops the listings of its
 connection when it starts and when it ends, because it can change them. A change
 made outside Cairn can stay hidden for that minute. Partial listings, listings
-over 256 KiB and later pages always come from the server. Listing never waits for
-a tool call in progress on the same connection, unless OAuth credentials need renewal.
+over 256 KiB and later pages always come from the server. These three listings do
+not wait for a tool call in progress on the same connection, unless OAuth
+credentials need renewal; a cold or expired `tools/list` does.
 
 A launch requests these listings while its environment is being prepared: tools
 for every engine, prompts and resources for Claude Code, which reads them from
