@@ -419,13 +419,12 @@ fn measure_usage(
     let mut used = 0u64;
     let mut dedicated_pool = None;
     let mut commitments = AllowanceCommitments::default();
-    let inventory = if include_reservations {
-        ReceiptInventory::read(state)?
-    } else {
-        None
-    };
+    // Heartbeats sample unspent claims before actual usage. Once a ZIP
+    // earns physical credit it must stay visible somewhere throughout that
+    // walk too, even though the walk does not add the reservations.
+    let inventory = ReceiptInventory::read(state)?;
     let mut staged_roots = Vec::new();
-    if inventory.is_some() {
+    if include_reservations && inventory.is_some() {
         for (path, reservation) in preparations(state)? {
             let mut unspent_pool_staging = None;
             let materialized = match &reservation.staging {
@@ -1576,6 +1575,35 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn actual_usage_waits_for_linked_archive_retirement() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let state = root.path().join("state");
+        let receipts = state.join("native-preparations");
+        std::fs::create_dir_all(&receipts).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        let private = data.join("partial");
+        std::fs::write(&private, b"zip").unwrap();
+        std::fs::hard_link(&private, data.join("cache")).unwrap();
+        let exclusive = std::fs::File::open(receipts).unwrap();
+        exclusive.lock().unwrap();
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (done, measured) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            done.send(actual_usage_sync(&data, &state).unwrap())
+                .unwrap();
+        });
+        waiting.recv().unwrap();
+        let blocked = measured.recv_timeout(Duration::from_millis(100)).is_err();
+        std::fs::remove_file(private).unwrap();
+        exclusive.unlock().unwrap();
+        thread.join().unwrap();
+        assert!(blocked);
+        assert_eq!(measured.recv().unwrap(), 3);
+    }
+
     #[tokio::test]
     async fn recovery_removes_only_the_recorded_unpublished_seed_inode() {
         let data = tempfile::tempdir().unwrap();
@@ -1584,6 +1612,7 @@ mod tests {
         let receipts = state.path().join("native-preparations");
         std::fs::create_dir(&runs).unwrap();
         std::fs::create_dir(&receipts).unwrap();
+        let cache = data.path().join("archive.zip");
         let mut published = None;
         for (bytes, should_publish) in [(0, false), (0, true), (MIB, false), (MIB, true)] {
             let temp = tempfile::Builder::new()
@@ -1611,6 +1640,11 @@ mod tests {
                 serde_json::to_vec(&record).unwrap(),
             )
             .unwrap();
+            if bytes > 0 && !should_publish {
+                // A crash after linking a verified archive must only retire
+                // the private name. The published inode remains available.
+                std::fs::hard_link(temp.join("seed"), &cache).unwrap();
+            }
             if should_publish {
                 let target = runs.join(crate::config::id());
                 std::fs::rename(&temp, &target).unwrap();
@@ -1621,6 +1655,7 @@ mod tests {
             assert!(!temp.exists());
             assert_eq!(std::fs::read_dir(&receipts).unwrap().count(), 0);
         }
+        assert_eq!(std::fs::read(cache).unwrap(), b"staging data");
         assert_eq!(
             std::fs::read(published.unwrap().join("seed")).unwrap(),
             b"staging data"
