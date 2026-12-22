@@ -389,6 +389,7 @@ watch(showLatest, (shown) => {
 })
 let inputDirection: 'up' | 'down' | undefined
 let inputExpiry: ReturnType<typeof setTimeout> | undefined
+let expiryFrame: number | undefined
 let touchY: number | undefined
 let scrollEnd: ReturnType<typeof setTimeout> | undefined
 let pagingFrame: number | undefined
@@ -677,7 +678,7 @@ onBeforeUnmount(() => {
   arrivals?.disconnect()
   cancelIdle(settling)
   clearTimeout(scrollEnd)
-  clearTimeout(inputExpiry)
+  cancelInputExpiry()
   if (pagingFrame !== undefined)
     cancelAnimationFrame(pagingFrame)
 })
@@ -1116,14 +1117,30 @@ function reachedPausedEnd(el: HTMLElement, top: number, height: number, toleranc
   return movement > 0 && top >= end - 1 && Math.abs(movement - growth) > 1
 }
 
+function cancelInputExpiry() {
+  clearTimeout(inputExpiry)
+  if (expiryFrame !== undefined) {
+    cancelAnimationFrame(expiryFrame)
+    expiryFrame = undefined
+  }
+}
+
 // A native adjustment and a deliberate return can both land exactly at
 // the previous end. Keep input direction through the current gesture.
 function noteDirection(direction?: 'up' | 'down') {
-  clearTimeout(inputExpiry)
+  cancelInputExpiry()
   inputDirection = follow.value ? undefined : direction
   // Input consumed by a nested control may never start a feed scroll.
-  if (inputDirection)
-    inputExpiry = setTimeout(() => inputDirection = undefined, 150)
+  // A busy renderer may run the timer before delivering even the first
+  // scroll. Give that frame's scroll handlers a chance to claim the gesture.
+  if (inputDirection) {
+    inputExpiry = setTimeout(() => {
+      expiryFrame = requestAnimationFrame(() => {
+        inputDirection = undefined
+        expiryFrame = undefined
+      })
+    }, 150)
+  }
 }
 
 function scrollWheel(event: WheelEvent) {
@@ -1198,7 +1215,6 @@ function updateFollowing(el: HTMLElement) {
     // and the reply shrank together. A height comparison could hide an upward scroll.
     const movedUp = top < lastTop - 1
 
-    // A smooth jump to an older reply starts near the end and moves away from it.
     const returned = !follow.value && reachedPausedEnd(el, top, height, nearEnd ? 1 : followThreshold)
     if (inputDirection !== 'up' && ((nearEnd && movedTowardEnd(top)) || returned)) {
       pausePending.value = false
@@ -1251,7 +1267,7 @@ function scrolled() {
   if (!scrolling.value)
     refreshTimeContext()
   scrolling.value = true
-  clearTimeout(inputExpiry)
+  cancelInputExpiry()
   clearTimeout(scrollEnd)
   scrollEnd = setTimeout(() => {
     scrolling.value = false
@@ -1303,14 +1319,13 @@ function reveal(reference: { itemId: string, replyEventId: number | null }) {
   // The closing drawer restores its opener first. Focus the linked reply afterwards.
   void nextTick(() => {
     reply.focus({ preventScroll: true })
-    // Laying out older replies can move the browser's anchor. Start the smooth
-    // jump from that measured position so its first scroll never resumes following.
+    // A final layout adjustment as the drawer closes can cancel a smooth
+    // scroll in WebKit. Bring the focused reply into view in the same frame.
+    reply.scrollIntoView({ block: 'center', behavior: 'instant' })
     if (scroller.value) {
       assigned = scroller.value.scrollTop
       lastTop = assigned
     }
-
-    reply.scrollIntoView({ block: 'center', behavior: 'smooth' })
   })
   reply.classList.add('side-question-target')
   setTimeout(() => reply.classList.remove('side-question-target'), 1600)
