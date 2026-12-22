@@ -389,6 +389,7 @@ watch(showLatest, (shown) => {
 })
 let inputDirection: 'up' | 'down' | undefined
 let inputExpiry: ReturnType<typeof setTimeout> | undefined
+let inputFrame = 0
 let touchY: number | undefined
 let scrollEnd: ReturnType<typeof setTimeout> | undefined
 let pagingFrame: number | undefined
@@ -677,7 +678,7 @@ onBeforeUnmount(() => {
   arrivals?.disconnect()
   cancelIdle(settling)
   clearTimeout(scrollEnd)
-  clearTimeout(inputExpiry)
+  cancelInputExpiry()
   if (pagingFrame !== undefined)
     cancelAnimationFrame(pagingFrame)
 })
@@ -1116,19 +1117,35 @@ function reachedPausedEnd(el: HTMLElement, top: number, height: number, toleranc
   return movement > 0 && top >= end - 1 && Math.abs(movement - growth) > 1
 }
 
+function cancelInputExpiry() {
+  clearTimeout(inputExpiry)
+  cancelAnimationFrame(inputFrame)
+}
+
 // A native adjustment and a deliberate return can both land exactly at
 // the previous end. Keep input direction through the current gesture.
-function noteDirection(direction?: 'up' | 'down') {
-  clearTimeout(inputExpiry)
+function noteDirection(direction?: 'up' | 'down', wheel = false) {
+  cancelInputExpiry()
   inputDirection = follow.value ? undefined : direction
-  // Input consumed by a nested control may never start a feed scroll.
-  if (inputDirection)
+  if (!inputDirection)
+    return
+
+  // A nested control may consume the gesture. Keep the normal grace period
+  // for keyboard and touch. A wheel scroll can arrive after a slow layout,
+  // so let WebKit deliver a frame before starting its expiry timer.
+  const expire = () => {
     inputExpiry = setTimeout(() => inputDirection = undefined, 150)
+  }
+
+  if (wheel)
+    inputFrame = requestAnimationFrame(() => { inputFrame = requestAnimationFrame(expire) })
+  else
+    expire()
 }
 
 function scrollWheel(event: WheelEvent) {
   if (!event.ctrlKey && event.deltaY)
-    noteDirection(event.deltaY < 0 ? 'up' : 'down')
+    noteDirection(event.deltaY < 0 ? 'up' : 'down', true)
 }
 
 function scrollKey(event: KeyboardEvent) {
@@ -1251,7 +1268,7 @@ function scrolled() {
   if (!scrolling.value)
     refreshTimeContext()
   scrolling.value = true
-  clearTimeout(inputExpiry)
+  cancelInputExpiry()
   clearTimeout(scrollEnd)
   scrollEnd = setTimeout(() => {
     scrolling.value = false

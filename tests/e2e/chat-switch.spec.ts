@@ -546,6 +546,12 @@ for (const movement of ['already at the end', 'scrolling back down', 'scrolling 
       const paragraphs = movement === 'already at the end' ? 'A paragraph of streaming output.\n\n'.repeat(26) : ''
       stream(paragraphs ? `${table}\n{"passed":true}\n\n${paragraphs}` : table)
       await expect(scroller.getByRole('table')).toBeAttached()
+      // The old scroll range survives until ResizeObserver measures the shorter
+      // table. Wait for the actual content to meet the viewport before scrolling.
+      await expect.poll(() => scroller.evaluate((el) => {
+        const content = el.querySelector<HTMLElement>('.activity-conversation')!
+        return Math.abs(content.offsetHeight - el.clientHeight - el.scrollTop)
+      })).toBeLessThan(2)
       await expect.poll(gap).toBeLessThan(2)
 
       if (movement === 'already at the end') {
