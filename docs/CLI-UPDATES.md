@@ -13,7 +13,7 @@ before deciding whether to reuse an image. It prints JSON and, when
 | Claude Code | npm `@anthropic-ai/claude-code` | dist-tag `latest` | catalog, usage, turn, resumption, plan-turn boundary, side questions |
 | OpenCode | npm `@opencode/cli` | dist-tag `latest` | catalog, turn, resumption |
 | Antigravity | Google updater manifest `linux_amd64.json` | current release only | `tests/antigravity.rs` |
-| Patchright | npm `patchright` | dist-tag `latest` | `scripts/tests/browser-mcp.test.mjs` and container/native browser smoke |
+| Patchright | npm `patchright` | dist-tag `latest` | `scripts/tests/browser-mcp.test.mjs`, `tests/patchright-smoke.mjs` (offline Chromium MCP in `tests/container-smoke.mjs`) |
 | GitHub CLI | GitHub `cli/cli` latest release | not draft or prerelease | none |
 
 Tools configured with a dist-tag follow it into new minor and major releases.

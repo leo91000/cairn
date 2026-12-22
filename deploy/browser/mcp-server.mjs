@@ -61,8 +61,8 @@ export function createHandler(session = new BrowserSession()) {
         return session.getPageErrors(args)
       case 'browser_screenshot':
         return session.screenshot(args)
-      case 'browser_evaluate':
-        return session.evaluate(args)
+      case 'browser_query':
+        return session.query(args)
       case 'browser_save_session':
         return session.saveSession()
       case 'browser_close':

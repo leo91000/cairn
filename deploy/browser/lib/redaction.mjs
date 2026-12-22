@@ -27,20 +27,6 @@ const SENSITIVE_QUERY_KEYS = new Set([
   'totp',
 ])
 
-const BLOCKED_EVAL_PATTERNS = [
-  /\bdocument\s*\.\s*cookie\b/i,
-  /\bcookieStore\b/i,
-  /\blocalStorage\b/i,
-  /\bsessionStorage\b/i,
-  /\bindexedDB\b/i,
-  /\bwindow\s*\.\s*caches\b/i,
-  /\bself\s*\.\s*caches\b/i,
-  /\bglobalThis\s*\.\s*caches\b/i,
-  /\bcaches\s*\.\s*(?:open|keys|match)/i,
-  /\bdocument\s*\[\s*['"`]cookie['"`]\s*\]/i,
-  /\b(?:window|globalThis|self)\s*\[\s*['"`](?:localStorage|sessionStorage|indexedDB|cookieStore|caches)['"`]\s*\]/i,
-]
-
 export class SecretRedactor {
   constructor() {
     this.secrets = new Set()
@@ -98,15 +84,6 @@ export function sanitizeUrl(raw) {
   }
   catch {
     return '[invalid-url]'
-  }
-}
-
-export function assertSafeEvaluateExpression(expression) {
-  if (typeof expression !== 'string' || !expression.trim())
-    throw new Error('Evaluation expression must be non-empty.')
-  for (const pattern of BLOCKED_EVAL_PATTERNS) {
-    if (pattern.test(expression))
-      throw new Error('Access to browser cookies, localStorage, sessionStorage, indexedDB, or caches is forbidden.')
   }
 }
 

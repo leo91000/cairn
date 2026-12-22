@@ -114,8 +114,10 @@ porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
   console ; la vérification passe par le DOM (`browser_snapshot`), le journal réseau
   expurgé des en-têtes sensibles (`browser_network`, sans `Cookie`, `Set-Cookie`,
   `Authorization`, clés API ni corps de réponse) et les erreurs de page
-  (`browser_page_errors`). `browser_evaluate` bloque l’accès à `document.cookie`,
-  `localStorage`, `sessionStorage`, `indexedDB` et `caches`.
+  (`browser_page_errors`). L’inspection ciblée du DOM passe par `browser_query`
+  (requête structurée en lecture seule par sélecteur CSS, sans `eval` arbitraire), ce qui
+  fonctionne sous CSP stricte sans `'unsafe-eval'` et rend structurellement impossible la
+  lecture de `document.cookie`, `localStorage`, `sessionStorage`, `indexedDB` ou `caches`.
 - **Outil par défaut** : quand `access.browser` est actif hors tour de plan, les
   instructions système de Cairn désignent `cairn_browser` comme navigateur par défaut.
 

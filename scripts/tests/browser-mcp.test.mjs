@@ -25,7 +25,6 @@ import {
   unpackProfileArchive,
 } from '../../deploy/browser/lib/profile.mjs'
 import {
-  assertSafeEvaluateExpression,
   assertSafeNavigationUrl,
   sanitizeUrl,
   SecretRedactor,
@@ -79,10 +78,21 @@ class FakePage extends EventEmitter {
   async waitForLoadState() {}
 
   async evaluate(fn, arg) {
-    if (typeof arg === 'string') {
-      if (arg === '1 + 1')
-        return 2
-      return `echo:${this._secretLeak || ''}`
+    if (arg && typeof arg === 'object' && 'selector' in arg) {
+      return {
+        totalCount: 1,
+        truncated: false,
+        matches: [
+          {
+            tag: 'div',
+            id: 'status',
+            role: 'status',
+            name: '',
+            text: `Portal ready ${this._secretLeak || ''}`.trim(),
+            visible: true,
+          },
+        ],
+      }
     }
 
     if (arg && typeof arg === 'object' && 'maxLength' in arg) {
@@ -122,10 +132,12 @@ class FakePage extends EventEmitter {
     return {
       first() {
         return {
-          async evaluate() {
-            if (selector.includes('password') || selector.includes('@e2'))
-              return 'password'
-            return false
+          async evaluate(fn) {
+            const isPassword = selector.includes('password') || selector.includes('@e2')
+            const isCaptcha = selector.includes('captcha') || selector.includes('@e3')
+            if (String(fn).includes('isPassword'))
+              return { isPassword, isCaptcha }
+            return isCaptcha
           },
           async fill(value) {
             page.filledValues.push({ selector, value })
@@ -236,7 +248,7 @@ describe('patchright browser MCP helpers', () => {
     expect(isCaptchaSelector('button.submit')).toBe(false)
   })
 
-  it('sanitizes URLs, redacts secrets, and blocks cookie/storage evaluation', () => {
+  it('sanitizes URLs, redacts secrets, and omits arbitrary JavaScript eval tools', () => {
     const redactor = new SecretRedactor()
     redactor.remember('super-secret-password-99')
     expect(redactor.redactString('Failed for super-secret-password-99!')).toBe('Failed for [REDACTED]!')
@@ -244,11 +256,8 @@ describe('patchright browser MCP helpers', () => {
     expect(sanitizeUrl('https://user:pass@example.test/cb?code=123&tab=home#frag'))
       .toBe('https://redacted:redacted@example.test/cb?code=%5BREDACTED%5D&tab=home')
 
-    expect(() => assertSafeEvaluateExpression('document.cookie')).toThrow()
-    expect(() => assertSafeEvaluateExpression('window.localStorage.getItem("tok")')).toThrow()
-    expect(() => assertSafeEvaluateExpression('sessionStorage.clear()')).toThrow()
-    expect(() => assertSafeEvaluateExpression('indexedDB.databases()')).toThrow()
-    expect(() => assertSafeEvaluateExpression('document.title')).not.toThrow()
+    expect(BROWSER_TOOL_NAMES).toContain('browser_query')
+    expect(BROWSER_TOOL_NAMES).not.toContain('browser_evaluate')
 
     expect(() => assertSafeNavigationUrl('file:///etc/passwd')).toThrow()
     expect(() => assertSafeNavigationUrl('https://user:pass@example.test/')).toThrow()
@@ -546,5 +555,82 @@ describe('patchright browser MCP helpers', () => {
     expect(closed.result.isError).toBeUndefined()
     await expect(stat(firstDir)).rejects.toThrow()
     expect(releasedLease).toBeNull()
+  })
+
+  it('releases the exclusive profile lease if close fails while uploading and supports structured browser_query', async () => {
+    const page = new FakePage()
+    page._secretLeak = 'TopSecretPass!42'
+    const context = new FakeContext(page)
+    let releasedLease = null
+    let openedDir = null
+
+    const session = new BrowserSession({
+      syncEnabled: true,
+      loadChromium: async () => ({
+        async launchPersistentContext(userDataDir) {
+          openedDir = userDataDir
+          await writeFile(path.join(userDataDir, 'Local State'), '{"dirty":true}')
+          return context
+        },
+      }),
+      profileOps: {
+        async pullProfile() {
+          return { leaseId: 'lease-close-fail', revision: null, archive: null }
+        },
+        async pushProfile() {
+          throw new Error('Simulated 413 profile too large')
+        },
+        async releaseProfileLease({ leaseId }) {
+          releasedLease = leaseId
+        },
+      },
+      readSecret: async () => 'TopSecretPass!42',
+    })
+    const handler = createHandler(session)
+
+    await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'browser_navigate', arguments: { url: 'https://portal.example.test/login' } },
+    })
+    // Inject secret so redactor remembers it, then query structured DOM and verify redaction.
+    await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'browser_fill_secret',
+        arguments: { selector: 'input[type="password"]', accountId: 'acc-1', reference: 'op://Work/Portal/password' },
+      },
+    })
+    const queried = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'browser_query', arguments: { selector: '#status' } },
+    })
+    expect(queried.result.isError).toBeUndefined()
+    expect(queried.result.structuredContent.matches[0].text).toBe('Portal ready [REDACTED]')
+
+    // browser_fill refuses CAPTCHA elements as well as password inputs.
+    const captchaFill = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'browser_fill', arguments: { selector: '.cf-turnstile input[name="captcha"]', value: 'abc' } },
+    })
+    expect(captchaFill.result.isError).toBe(true)
+
+    // When close fails during pushProfile, it must release the manager lease and wipe tempDir.
+    const failedClose = await handler.dispatch({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'browser_close', arguments: {} },
+    })
+    expect(failedClose.result.isError).toBe(true)
+    expect(releasedLease).toBe('lease-close-fail')
+    await expect(stat(openedDir)).rejects.toThrow()
   })
 })

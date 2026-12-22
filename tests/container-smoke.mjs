@@ -164,6 +164,10 @@ async function main() {
     const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
     const browsers = await exec('docker', ['--context', 'default', 'exec', name, 'node', '--input-type=module', '-e', browserProbe, packageJson.devDependencies['@playwright/test']], { timeout: 240000, maxBuffer: 1024 * 1024 })
     process.stdout.write(browsers.stdout)
+
+    const patchrightProbe = await readFile(new URL('./patchright-smoke.mjs', import.meta.url), 'utf8')
+    const patchrightResult = await exec('docker', ['--context', 'default', 'exec', name, 'node', '--input-type=module', '-e', patchrightProbe], { timeout: 120000, maxBuffer: 1024 * 1024 })
+    process.stdout.write(patchrightResult.stdout)
     await docker('restart', name)
     await ready()
     let agents

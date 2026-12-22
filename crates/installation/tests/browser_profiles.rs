@@ -998,3 +998,143 @@ async fn hook_rule_launched_conversation_inherits_cairn_browser_and_instructions
         "hook-rule run prompt must instruct agent to use Patchright browser by default: {prompt}"
     );
 }
+
+#[tokio::test]
+async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_sandbox_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = service(dir.path()).await;
+    let app = cairn_installation::http::router(s.clone()).await.unwrap();
+
+    let parent = s
+        .agent_fixture(
+            json!({
+                "name": "Browser Coordinator",
+                "access": { "browser": true, "delegation": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let parent_id = parent["id"].as_str().unwrap().to_owned();
+    let child = s
+        .agent_fixture(
+            json!({
+                "name": "Browser Worker",
+                "access": { "browser": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let child_id = child["id"].as_str().unwrap().to_owned();
+
+    // 1. Firecracker VM runs propagate CAIRN_BROWSER_NO_SANDBOX=1 to cairn_browser MCP env.
+    let (parent_chat, _, parent_token) = start_active_run(&s, &parent_id, "codex", false).await;
+    let mut vm_run = s.store.run(&parent_chat).await.unwrap();
+    vm_run["snapshot"]["agent"]["access"]["nodes"] = Value::Null;
+    let vm_cfg = s.mcps.run_configuration(&s, &vm_run).await.unwrap();
+    assert_eq!(
+        vm_cfg["codexConfig"]["cairn_browser"]["env"]["CAIRN_BROWSER_NO_SANDBOX"], "1",
+        "Firecracker VM MCP config must pass CAIRN_BROWSER_NO_SANDBOX=1: {vm_cfg}"
+    );
+
+    // 2. Bogus bearer is rejected on /browser-profile.
+    let (bad_status, _) = profile_channel(
+        &app,
+        "not-a-valid-run-token",
+        json!({ "action": "pull_start" }),
+    )
+    .await;
+    assert_eq!(bad_status, StatusCode::UNAUTHORIZED);
+
+    // 3. Delegate a task from Browser Coordinator to Browser Worker.
+    let delegated = cairn_installation::delegation::delegate(
+        &s,
+        &parent_token,
+        &json!({
+            "task": "Verify portal status using Patchright",
+            "agentId": child_id,
+        }),
+    )
+    .await
+    .unwrap();
+    let child_chat = delegated["chatId"]
+        .as_str()
+        .expect("delegate_task must return child chatId")
+        .to_owned();
+
+    // Start the delegated child run and verify it can lease & commit its encrypted browser profile.
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    s.store
+        .change_run(
+            &child_chat,
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
+        )
+        .await
+        .unwrap();
+    let child_run = s.store.run(&child_chat).await.unwrap();
+    let child_cfg = s.mcps.run_configuration(&s, &child_run).await.unwrap();
+    let child_token = child_cfg["env"]["CAIRN_MCP_RUN_TOKEN"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (pull_ok, pull_body) =
+        profile_channel(&app, &child_token, json!({ "action": "pull_start" })).await;
+    assert_eq!(pull_ok, StatusCode::OK, "{pull_body}");
+    let lease_id = pull_body["leaseId"].as_str().unwrap().to_owned();
+
+    // Cross-run bearer: parent's token cannot release or commit child's lease.
+    let (cross_status, _) = profile_channel(
+        &app,
+        &parent_token,
+        json!({ "action": "release", "leaseId": lease_id }),
+    )
+    .await;
+    assert_eq!(cross_status, StatusCode::OK);
+    assert!(
+        s.browser_profiles.is_in_use(&child_id),
+        "parent token must not release child's browser profile lease"
+    );
+
+    // Revoke requester's (parent's) access.browser -> delegated child's live /browser-profile commit must fail 403.
+    let parent_current = s.store.agent(&parent_id).await.unwrap().unwrap();
+    let mut updated_settings = serde_json::to_value(&parent_current.settings).unwrap();
+    updated_settings["access"]["browser"] = json!(false);
+    let (revoke_status, revoke_body) = http_call(
+        &app,
+        None,
+        "PUT",
+        &format!("/api/agents/{parent_id}"),
+        json!({
+            "agentId": parent_id,
+            "revision": parent_current.revision,
+            "settings": updated_settings,
+            "review": {},
+        }),
+    )
+    .await;
+    assert_eq!(revoke_status, StatusCode::OK, "{revoke_body}");
+
+    let payload = b"delegated-profile-bytes";
+    let (denied_status, denied_body) = profile_channel(
+        &app,
+        &child_token,
+        json!({
+            "action": "push_commit",
+            "leaseId": lease_id,
+            "release": true,
+            "totalBytes": payload.len(),
+            "sha256": sha256_hex(payload),
+            "data": STANDARD.encode(payload),
+        }),
+    )
+    .await;
+    assert_eq!(
+        denied_status,
+        StatusCode::FORBIDDEN,
+        "revoking requester access.browser must block delegated child's /browser-profile commit: {denied_body}"
+    );
+}

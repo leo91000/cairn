@@ -18,7 +18,6 @@ import {
   wipeProfileDirectory,
 } from './profile.mjs'
 import {
-  assertSafeEvaluateExpression,
   assertSafeNavigationUrl,
   sanitizeUrl,
   SecretRedactor,
@@ -462,8 +461,16 @@ export class BrowserSession {
   }) {
     const page = await this.ensureOpen()
     const locator = this.resolveLocator(page, { ref, selector })
-    const inputType = await locator.evaluate(el => (el.getAttribute('type') || '').toLowerCase()).catch(() => '')
-    if (inputType === 'password')
+    const targetInfo = await locator.evaluate((el) => {
+      const type = String(el.type || el.getAttribute('type') || '').toLowerCase()
+      const check = `${el.id || ''} ${el.className || ''} ${el.getAttribute('name') || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase()
+      const isCaptcha = ['captcha', 'turnstile', 'recaptcha', 'hcaptcha', 'altcha', 'arkose'].some(word => check.includes(word))
+        || Boolean(el.closest('.cf-turnstile, .g-recaptcha, .h-captcha, altcha-widget, #challenge-running, [data-captcha], [data-sitekey]'))
+      return { isPassword: type === 'password', isCaptcha }
+    }).catch(() => ({ isPassword: false, isCaptcha: false }))
+    if (targetInfo.isCaptcha)
+      throw new Error('Interacting with CAPTCHA or human-verification widgets is forbidden. Ask the user via cairn_workspace.ask_questions.')
+    if (targetInfo.isPassword)
       throw new Error('Password inputs cannot be filled with browser_fill. Use browser_fill_secret with a Cairn secret reference (for example 1Password op://...).')
 
     this.dirty = true
@@ -704,15 +711,108 @@ export class BrowserSession {
     }
   }
 
-  async evaluate({ expression }) {
-    assertSafeEvaluateExpression(expression)
+  async query({
+    selector,
+    all = false,
+    limit = 20,
+    attributes = [],
+    includeHtml = false,
+  }) {
+    if (typeof selector !== 'string' || !selector.trim())
+      throw new Error('browser_query requires a non-empty CSS selector.')
+    const cappedLimit = Math.max(1, Math.min(Number(limit) || 20, 50))
+    const requestedAttributes = Array.isArray(attributes)
+      ? attributes.filter(name => typeof name === 'string' && name.trim()).slice(0, 20)
+      : []
     const page = await this.ensureOpen()
-    const result = await page.evaluate((source) => {
-      // eslint-disable-next-line no-new-func
-      const fn = new Function(`"use strict"; return (${source});`)
-      return fn()
-    }, expression)
-    return { result: this.redactor.redactValue(result ?? null) }
+    const raw = await page.evaluate(({
+      selector: sel,
+      all: matchAll,
+      limit: max,
+      attributes: attrNames,
+      includeHtml: withHtml,
+    }) => {
+      const nodes = matchAll
+        ? Array.from(document.querySelectorAll(sel))
+        : (() => {
+            const single = document.querySelector(sel)
+            return single ? [single] : []
+          })()
+      const matches = nodes.slice(0, max).map((el) => {
+        const tag = (el.tagName || '').toLowerCase()
+        const type = String(el.type || el.getAttribute?.('type') || '').toLowerCase()
+        const isPassword = type === 'password'
+        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null
+        const style = window.getComputedStyle ? window.getComputedStyle(el) : null
+        const visible = Boolean(
+          rect
+          && (rect.width > 0 || rect.height > 0)
+          && style?.visibility !== 'hidden'
+          && style?.display !== 'none',
+        )
+        const attrs = {}
+        for (const attr of attrNames) {
+          if (isPassword && attr.toLowerCase() === 'value')
+            continue
+          const val = el.getAttribute?.(attr)
+          if (val !== null && val !== undefined)
+            attrs[attr] = String(val).slice(0, 500)
+        }
+
+        const item = {
+          tag,
+          id: el.id || '',
+          role: el.getAttribute?.('role') || '',
+          name: (el.getAttribute?.('aria-label') || el.getAttribute?.('name') || '').slice(0, 200),
+          text: (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 2000),
+          visible,
+          ...(Object.keys(attrs).length ? { attributes: attrs } : {}),
+        }
+        if (el.getAttribute?.('href'))
+          item.href = el.getAttribute('href').slice(0, 500)
+        if ('value' in el && typeof el.value === 'string' && el.value.length > 0)
+          item.value = isPassword ? '[REDACTED]' : el.value.slice(0, 500)
+        if (typeof el.checked === 'boolean' && (type === 'checkbox' || type === 'radio'))
+          item.checked = el.checked
+        if (typeof el.disabled === 'boolean' && el.disabled)
+          item.disabled = true
+        if (withHtml) {
+          const clone = el.cloneNode(true)
+          if (clone instanceof Element) {
+            for (const pwd of [clone, ...clone.querySelectorAll('input[type="password"]')]) {
+              if (String(pwd.getAttribute?.('type') || '').toLowerCase() === 'password') {
+                pwd.removeAttribute('value')
+                if ('value' in pwd)
+                  pwd.value = ''
+              }
+            }
+
+            item.html = (clone.outerHTML || '').slice(0, 2000)
+          }
+        }
+
+        return item
+      })
+      return {
+        totalCount: nodes.length,
+        truncated: nodes.length > max,
+        matches,
+      }
+    }, {
+      selector: selector.trim(),
+      all: Boolean(all),
+      limit: cappedLimit,
+      attributes: requestedAttributes,
+      includeHtml: Boolean(includeHtml),
+    })
+
+    return this.redactor.redactValue({
+      url: sanitizeUrl(page.url()),
+      title: await page.title().catch(() => ''),
+      totalCount: raw.totalCount,
+      truncated: raw.truncated,
+      matches: raw.matches,
+    })
   }
 
   async saveSession() {
@@ -799,14 +899,21 @@ export class BrowserSession {
           await context.close().catch(() => {})
         if (this.syncEnabled && leaseId) {
           if (dirty && userDataDir) {
-            const archive = await packProfileDirectory(userDataDir)
-            const persisted = await this.profileOps.pushProfile({
-              leaseId,
-              archive,
-              release: true,
-            })
-            this.profileRevision = persisted?.revision || this.profileRevision
-            saved = true
+            try {
+              const archive = await packProfileDirectory(userDataDir)
+              const persisted = await this.profileOps.pushProfile({
+                leaseId,
+                archive,
+                release: true,
+              })
+              this.profileRevision = persisted?.revision || this.profileRevision
+              saved = true
+            }
+            catch (error) {
+              // Always release the manager's exclusive lease if packing or uploading fails.
+              await this.profileOps.releaseProfileLease({ leaseId }).catch(() => {})
+              throw error
+            }
           }
           else {
             await this.profileOps.releaseProfileLease({ leaseId })

@@ -325,11 +325,22 @@ impl RunConfiguration {
             ),
             (RUN_TOKEN_ENV.to_owned(), token.to_owned()),
         ]);
-        if propagate_dir
-            && let Ok(dir) = std::env::var(crate::browser_profiles::BROWSER_DIR_ENV)
-            && !dir.trim().is_empty()
-        {
-            env.insert(crate::browser_profiles::BROWSER_DIR_ENV.to_owned(), dir);
+        if !propagate_dir {
+            // Firecracker microVMs run without Chrome's SUID/userns sandbox; pass the
+            // hint explicitly so engines that filter stdio MCP env (like Codex) launch
+            // Chromium without a wasted failed-sandbox retry.
+            env.insert("CAIRN_BROWSER_NO_SANDBOX".to_owned(), "1".to_owned());
+        } else {
+            if let Ok(dir) = std::env::var(crate::browser_profiles::BROWSER_DIR_ENV)
+                && !dir.trim().is_empty()
+            {
+                env.insert(crate::browser_profiles::BROWSER_DIR_ENV.to_owned(), dir);
+            }
+            if let Ok(no_sandbox) = std::env::var("CAIRN_BROWSER_NO_SANDBOX")
+                && !no_sandbox.trim().is_empty()
+            {
+                env.insert("CAIRN_BROWSER_NO_SANDBOX".to_owned(), no_sandbox);
+            }
         }
         self.native.servers.insert(
             "cairn_browser".into(),

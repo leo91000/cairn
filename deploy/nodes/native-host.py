@@ -394,8 +394,11 @@ def artifact_name(release):
 
 def version_name(release):
     # Keep release.json immutable while the previous daemon drains. The 'r'
-    # distinguishes this suffix from the historical third tool digest.
-    return artifact_name(release) + '-r' + hashlib.sha256(release['runtimeId'].encode()).hexdigest()
+    # distinguishes this suffix from the historical third tool digest, and
+    # folds in browserSha256 so browser-only rebuilds at the same runtimeId
+    # receive a distinct version directory and reuse binary/tools artifacts.
+    identity = f"{release['runtimeId']}\0{release['browserSha256']}".encode()
+    return artifact_name(release) + '-r' + hashlib.sha256(identity).hexdigest()
 
 
 def validate_release(value):
@@ -555,7 +558,16 @@ def unpack_browser(archive, destination):
             if stat.S_ISLNK(record.external_attr >> 16) or record.is_dir() or record.file_size != entry.get('size'):
                 raise ValueError('Native browser entry is not a regular file.')
             target = destination / entry['path']
-            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            # Create and explicitly chmod every intermediate directory to 0755 so
+            # cairn-workload can traverse /opt/cairn-browser under systemd UMask=0077.
+            ancestors = []
+            current_dir = target.parent
+            while current_dir != destination:
+                ancestors.append(current_dir)
+                current_dir = current_dir.parent
+            for directory in reversed(ancestors):
+                directory.mkdir(mode=0o755, exist_ok=True)
+                directory.chmod(0o755)
             hasher = hashlib.sha256()
             with bundle.open(record) as source, target.open('xb') as output:
                 while True:

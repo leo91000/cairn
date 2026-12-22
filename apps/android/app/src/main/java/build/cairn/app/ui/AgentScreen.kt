@@ -153,6 +153,7 @@ private fun AgentPage(
     var browserProfileAttempt by remember { mutableIntStateOf(0) }
     var confirmDeleteBrowserProfile by remember { mutableStateOf(false) }
     var deletingBrowserProfile by remember { mutableStateOf(false) }
+    var deleteBrowserProfileError by remember { mutableStateOf<String?>(null) }
     // A new agent keeps one creation identity: retrying after a lost response never creates a
     // second agent.
     val creation = rememberResourceSave("")
@@ -752,7 +753,10 @@ private fun AgentPage(
                             browserProfileLoading,
                             browserProfileError,
                             deletingBrowserProfile,
-                            onDeleteBrowserProfile = { confirmDeleteBrowserProfile = true },
+                            onDeleteBrowserProfile = {
+                                deleteBrowserProfileError = null
+                                confirmDeleteBrowserProfile = true
+                            },
                             { section = it.name },
                             ::access,
                         )
@@ -875,12 +879,17 @@ private fun AgentPage(
             "Supprimer le profil navigateur ?",
             "Les cookies, sessions et données de sites chiffrés pour « ${baseline.name} » seront définitivement supprimés.",
             deletingBrowserProfile,
-            browserProfileError,
-            { if (!deletingBrowserProfile) confirmDeleteBrowserProfile = false },
+            deleteBrowserProfileError,
+            {
+                if (!deletingBrowserProfile) {
+                    confirmDeleteBrowserProfile = false
+                    deleteBrowserProfileError = null
+                }
+            },
         ) {
             scope.launch {
                 deletingBrowserProfile = true
-                browserProfileError = null
+                deleteBrowserProfileError = null
                 try {
                     val result = vm.api.deleteAgentBrowserProfile(AgentInput(agentId))
                     Analytics.track(
@@ -888,6 +897,7 @@ private fun AgentPage(
                         mapOf("had_profile" to result.deleted),
                     )
                     confirmDeleteBrowserProfile = false
+                    deleteBrowserProfileError = null
                     vm.notify(
                         if (result.deleted) "Profil navigateur supprimé"
                         else "Aucun profil navigateur enregistré"
@@ -895,7 +905,7 @@ private fun AgentPage(
                     browserProfileAttempt++
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    browserProfileError =
+                    deleteBrowserProfileError =
                         e.message ?: "Impossible de supprimer le profil navigateur."
                 } finally {
                     deletingBrowserProfile = false

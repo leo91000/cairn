@@ -66,7 +66,7 @@ pub const BROWSER_TOOLS: &[&str] = &[
     "browser_network",
     "browser_page_errors",
     "browser_screenshot",
-    "browser_evaluate",
+    "browser_query",
     "browser_save_session",
     "browser_close",
 ];
@@ -96,6 +96,8 @@ struct LeaseState {
     leases: HashMap<String, ProfileLease>,
     /// Agent IDs currently executing a profile deletion.
     deleting: HashSet<String>,
+    /// Agent IDs currently executing an encrypted profile commit.
+    committing: HashSet<String>,
 }
 
 struct DeleteGuard<'a> {
@@ -107,6 +109,19 @@ impl Drop for DeleteGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut state) = self.state.lock() {
             state.deleting.remove(&self.agent_id);
+        }
+    }
+}
+
+struct CommitGuard<'a> {
+    state: &'a Mutex<LeaseState>,
+    agent_id: String,
+}
+
+impl Drop for CommitGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.committing.remove(&self.agent_id);
         }
     }
 }
@@ -181,7 +196,7 @@ impl BrowserProfiles {
     pub fn is_in_use(&self, agent_id: &str) -> bool {
         let mut state = self.state.lock().unwrap();
         prune_expired(&mut state.leases, now());
-        state.leases.contains_key(agent_id)
+        state.leases.contains_key(agent_id) || state.committing.contains(agent_id)
     }
 
     pub(crate) async fn status(
@@ -237,7 +252,10 @@ impl BrowserProfiles {
         let _delete_guard = {
             let mut state = self.state.lock().unwrap();
             prune_expired(&mut state.leases, now());
-            if state.leases.contains_key(&id_str) || state.deleting.contains(&id_str) {
+            if state.leases.contains_key(&id_str)
+                || state.committing.contains(&id_str)
+                || state.deleting.contains(&id_str)
+            {
                 return Err(Error::conflict(
                     "This agent's browser profile is currently in use by an active conversation. Stop or finish it before deleting the profile.",
                 ));
@@ -248,6 +266,18 @@ impl BrowserProfiles {
                 agent_id: id_str.clone(),
             }
         };
+
+        // Remove the ciphertext file before dropping SQLite metadata while holding DeleteGuard,
+        // so a transient filesystem error leaves metadata intact for retry.
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::io_at("remove encrypted browser profile", &path)(
+                    error,
+                ));
+            }
+        }
 
         let id_for_tx = id_str.clone();
         let deleted = s
@@ -263,15 +293,6 @@ impl BrowserProfiles {
                 Ok(removed)
             })
             .await?;
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(Error::io_at("remove encrypted browser profile", &path)(
-                    error,
-                ));
-            }
-        }
         Ok(DeleteAgentBrowserProfileOutput { agent_id, deleted })
     }
 
@@ -315,9 +336,9 @@ impl BrowserProfiles {
         {
             let mut state = self.state.lock().unwrap();
             prune_expired(&mut state.leases, timestamp);
-            if state.deleting.contains(agent_id) {
+            if state.deleting.contains(agent_id) || state.committing.contains(agent_id) {
                 return Err(Error::conflict(
-                    "This agent's browser profile is currently being deleted.",
+                    "This agent's browser profile is currently busy.",
                 ));
             }
             if let Some(existing) = state.leases.get(agent_id)
@@ -539,7 +560,7 @@ impl BrowserProfiles {
         let release = body["release"] == true;
         let inline = body.get("data").and_then(Value::as_str);
 
-        let payload = if let Some(encoded) = inline {
+        let (payload, _commit_guard) = if let Some(encoded) = inline {
             let expected_bytes = body["totalBytes"]
                 .as_u64()
                 .and_then(|v| usize::try_from(v).ok())
@@ -559,18 +580,35 @@ impl BrowserProfiles {
             let mut state = self.state.lock().unwrap();
             let timestamp = now();
             prune_expired(&mut state.leases, timestamp);
+            if state.deleting.contains(agent_id) || state.committing.contains(agent_id) {
+                return Err(Error::conflict(
+                    "Browser profile update is already in progress.",
+                ));
+            }
             let lease = state
                 .leases
                 .get_mut(agent_id)
                 .filter(|lease| lease.chat_id == chat_id && safe_equal(&lease.lease_id, lease_id))
                 .ok_or_else(|| Error::conflict("Browser profile lease expired or invalid."))?;
             lease.expires_at = timestamp + LEASE_TTL_MS;
-            bytes
+            state.committing.insert(agent_id.to_owned());
+            (
+                bytes,
+                CommitGuard {
+                    state: &self.state,
+                    agent_id: agent_id.to_owned(),
+                },
+            )
         } else {
             let upload_id = text(body, "uploadId");
             let mut state = self.state.lock().unwrap();
             let timestamp = now();
             prune_expired(&mut state.leases, timestamp);
+            if state.deleting.contains(agent_id) || state.committing.contains(agent_id) {
+                return Err(Error::conflict(
+                    "Browser profile update is already in progress.",
+                ));
+            }
             let lease = state
                 .leases
                 .get_mut(agent_id)
@@ -588,7 +626,15 @@ impl BrowserProfiles {
             if !safe_equal(&actual_sha256, &upload.expected_sha256) {
                 return Err(Error::bad("Browser profile checksum mismatch."));
             }
-            upload.bytes
+            lease.expires_at = timestamp + LEASE_TTL_MS;
+            state.committing.insert(agent_id.to_owned());
+            (
+                upload.bytes,
+                CommitGuard {
+                    state: &self.state,
+                    agent_id: agent_id.to_owned(),
+                },
+            )
         };
 
         // Recheck live run authority before encrypting and staging to a private temp file.
@@ -649,6 +695,11 @@ impl BrowserProfiles {
     fn release(&self, agent_id: &str, chat_id: &str, body: &Value) -> Result<Value> {
         let lease_id = text(body, "leaseId");
         let mut state = self.state.lock().unwrap();
+        if state.committing.contains(agent_id) {
+            return Err(Error::conflict(
+                "Browser profile commit is currently in progress.",
+            ));
+        }
         if state
             .leases
             .get(agent_id)

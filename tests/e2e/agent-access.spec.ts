@@ -715,6 +715,75 @@ test('installation management is a reviewed power, and the main agent keeps its 
   await workspace.api(`/api/agents/${MAIN_AGENT_ID}`, 'PUT', { ...main, access: { ...main.access, installation: false } })
 })
 
+test('Patchright browser is a reviewed power and manages encrypted profile status and deletion', async ({ page, workspace }) => {
+  await signIn(page)
+  const agent = await workspace.api('/api/agents', 'POST', { name: 'Portal watcher' })
+  await useRelayForHttpMocks(page)
+
+  let profileState = {
+    agentId: agent.id,
+    enabled: false,
+    hasProfile: true,
+    inUse: true,
+    sizeBytes: 4096,
+    revision: 'rev-e2e-1',
+    updatedAt: 1_700_000_000_000,
+    lastUsedAt: 1_700_000_000_000,
+  }
+  let deleteCalls = 0
+  await page.route(`**/api/agents/${agent.id}/browser-profile`, async (route) => {
+    if (route.request().method() === 'DELETE') {
+      deleteCalls++
+      profileState = {
+        ...profileState,
+        hasProfile: false,
+        inUse: false,
+        sizeBytes: 0,
+        revision: null as unknown as string,
+        updatedAt: null as unknown as number,
+        lastUsedAt: null as unknown as number,
+      }
+      return route.fulfill({ json: { agentId: agent.id, deleted: true } })
+    }
+
+    return route.fulfill({ json: profileState })
+  })
+
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await openAgentSection(page, 'Elevated rights')
+  const browserSwitch = page.getByRole('switch', { name: 'Browser (Patchright)', exact: true })
+  await expect(browserSwitch).not.toBeChecked()
+  await expect(page.getByText('Encrypted archive: 4.0 KiB')).toBeVisible()
+  await expect(page.getByText('currently in use by an active conversation')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Delete profile', exact: true })).toBeDisabled()
+
+  // Enabling Patchright browser triggers the elevated-rights review dialog before saving.
+  await browserSwitch.check()
+  await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
+  const review = page.getByRole('dialog', { name: 'Review before saving' })
+  await expect(review).toContainText('Added: Patchright browser access.')
+  await expect(review.getByText('Power', { exact: true })).toBeVisible()
+  profileState = { ...profileState, enabled: true, inUse: false }
+  await review.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(review).toBeHidden()
+
+  const updated = (await workspace.api('/api/agents')).find((item: { id: string }) => item.id === agent.id)
+  expect(updated.access.browser).toBe(true)
+
+  // Once the active conversation releases the lease, the owner can delete the profile via confirmation modal.
+  await page.reload()
+  await openAgentSection(page, 'Elevated rights')
+  const deleteButton = page.getByRole('button', { name: 'Delete profile', exact: true })
+  await expect(deleteButton).toBeEnabled()
+  await deleteButton.click()
+  const confirm = page.getByRole('dialog', { name: 'Delete persistent browser profile?' })
+  await expect(confirm).toContainText(agent.name)
+  await confirm.getByRole('button', { name: 'Delete profile', exact: true }).click()
+  await expect(confirm).toBeHidden()
+  expect(deleteCalls).toBe(1)
+  await expect(page.getByText('No saved profile yet.')).toBeVisible()
+})
+
 test('exclusive reservation is granted per node from the agent page once the agent may run there', async ({ page, workspace }, testInfo) => {
   test.setTimeout(90000)
   // The shared application retains data; this multi-viewport journey needs its own request budget.

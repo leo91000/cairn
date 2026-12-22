@@ -177,14 +177,22 @@ export const BROWSER_TOOL_DEFINITIONS = [
     },
   },
   {
-    name: 'browser_evaluate',
-    description: 'Evaluate a bounded JavaScript expression in the page to inspect DOM state. Refuses expressions accessing cookies, localStorage, sessionStorage, indexedDB, or caches.',
+    name: 'browser_query',
+    description: 'Run a structured, read-only DOM query by CSS selector without executing arbitrary JavaScript (works under strict CSP and cannot access cookies or browser storage). Password input values are always redacted.',
     inputSchema: {
       type: 'object',
-      required: ['expression'],
+      required: ['selector'],
       additionalProperties: false,
       properties: {
-        expression: { type: 'string', minLength: 1, maxLength: 8000 },
+        selector: { type: 'string', minLength: 1, maxLength: 500 },
+        all: { type: 'boolean' },
+        limit: { type: 'integer', minimum: 1, maximum: 50 },
+        attributes: {
+          type: 'array',
+          items: { type: 'string', minLength: 1, maxLength: 100 },
+          maxItems: 20,
+        },
+        includeHtml: { type: 'boolean' },
       },
     },
   },

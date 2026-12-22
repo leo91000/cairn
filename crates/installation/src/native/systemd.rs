@@ -1064,12 +1064,13 @@ pub fn tools(runtime: &str) -> Result<PathBuf> {
 }
 
 pub fn browser_bundle() -> Result<Option<PathBuf>> {
-    let Ok(configured) = std::env::var("CAIRN_NATIVE_BROWSER") else {
+    browser_bundle_from(std::env::var("CAIRN_NATIVE_BROWSER").ok().as_deref())
+}
+
+fn browser_bundle_from(configured: Option<&str>) -> Result<Option<PathBuf>> {
+    let Some(configured) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    if configured.trim().is_empty() {
-        return Ok(None);
-    }
     let path = PathBuf::from(configured);
     if !path.join("manifest.json").is_file() || !path.join("mcp-server.mjs").is_file() {
         return Err(Error::conflict(
@@ -1491,5 +1492,26 @@ mod tests {
         )
         .await;
         assert_eq!(unexpected.unwrap_err().status, 503);
+    }
+
+    #[test]
+    fn browser_bundle_validates_env_and_required_files() {
+        // Unset or whitespace-only disables native browser mounting cleanly.
+        assert_eq!(browser_bundle_from(None).unwrap(), None);
+        assert_eq!(browser_bundle_from(Some("   ")).unwrap(), None);
+
+        // Incomplete bundle returns 409 Conflict.
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_str().unwrap();
+        let missing = browser_bundle_from(Some(dir_str)).unwrap_err();
+        assert_eq!(missing.status, 409);
+
+        // Complete bundle with manifest.json and mcp-server.mjs succeeds.
+        std::fs::write(dir.path().join("manifest.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("mcp-server.mjs"), "").unwrap();
+        assert_eq!(
+            browser_bundle_from(Some(dir_str)).unwrap(),
+            Some(dir.path().to_path_buf())
+        );
     }
 }
