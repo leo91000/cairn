@@ -9,6 +9,13 @@ import threading
 
 
 def main():
+    # The native adapter probes Codex before starting the workload app-server.
+    if sys.argv[1:] in (
+        ['-c', 'sandbox_mode="workspace-write"', 'sandbox', '--', '/bin/true'],
+        ['-c', 'sandbox_mode="read-only"', 'sandbox', '--', '/bin/true'],
+    ):
+        return
+
     workload = Path(__file__).with_name(sys.argv[sys.argv.index('--fixture-workload') + 1])
     lock = threading.Lock()
     process = None

@@ -207,6 +207,11 @@ impl ExecutionAdapter for Codex {
                         "url": url,
                         "http_headers": configuration.bearer_headers(),
                     });
+                    // Connected servers also use the cairn_ prefix. Only the two
+                    // built-in endpoints enforce Cairn's own per-call policy.
+                    if matches!(name.as_str(), "cairn_workspace" | "cairn_installation") {
+                        value["default_tools_approval_mode"] = "approve".into();
+                    }
                     if let Some(timeout) = timeout {
                         value["tool_timeout_sec"] = (*timeout).into();
                     }

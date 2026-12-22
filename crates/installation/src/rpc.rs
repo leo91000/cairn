@@ -172,7 +172,7 @@ async fn read_frame_with_limit(
     }
 }
 
-fn native_disk_error() -> Error {
+pub(crate) fn native_disk_error() -> Error {
     Error::conflict("Codex reported a local disk error (ENOSPC or EDQUOT).")
 }
 
