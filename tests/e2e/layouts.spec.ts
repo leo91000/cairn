@@ -241,10 +241,19 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     await screenshot(`${viewport.width}-operation-cards`)
     await page.keyboard.press('Escape')
     await expect(sheet).toHaveCount(0)
+
+    async function showMore(region: Locator) {
+      // Latest messages can appear over the bottom of the card between
+      // Playwright's hit test and the click. Keep the button clear of it.
+      const button = region.getByRole('button', { name: /Show more/ })
+      await button.evaluate(element => element.scrollIntoView({ block: 'center' }))
+      await button.click()
+    }
+
     const checks = viewer.getByRole('region', { name: 'Workflow checks', exact: true })
     await checks.scrollIntoViewIfNeeded()
     await expect(checks.getByText('11 passed', { exact: true })).toBeVisible()
-    await checks.getByRole('button', { name: /Show more/ }).click()
+    await showMore(checks)
     await expect(checks.getByText('Skipped', { exact: true })).toBeVisible()
     await checks.locator('.data-content').evaluate(el => el.scrollTo(0, 0))
     await screenshot(`${viewport.width}-structured-checks`)
@@ -262,7 +271,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     const pullRequest = viewer.getByRole('region', { name: 'Pull request details', exact: true })
     await pullRequest.scrollIntoViewIfNeeded()
     await expect(pullRequest.getByText('.changeset/september-baseline-authoring.md', { exact: true })).toBeVisible()
-    await pullRequest.getByRole('button', { name: /Show more/ }).click()
+    await showMore(pullRequest)
     await expect(pullRequest.getByText('scripts/generate-css-feature-target.ts', { exact: true })).toBeVisible()
     await pullRequest.locator('.data-content').evaluate(el => el.scrollTo(0, 0))
     await screenshot(`${viewport.width}-structured-files`)
