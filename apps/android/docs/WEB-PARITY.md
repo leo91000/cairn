@@ -1,5 +1,23 @@
 # Android 0.6.0 / web parity
 
+## Navigateur Patchright et profils persistants
+
+Dans les réglages de l’agent (section Pouvoirs spéciaux), le propriétaire peut
+activer ou retirer le navigateur géré Patchright (`access.browser`). L’activation
+passe par l’écran de revue des pouvoirs élevés et affiche un badge dédié dans
+l’aperçu. Sur le web et sur Android, la même section affiche l’état du profil
+persistant chiffré de l’agent (présence, taille de l’archive, utilisation en
+cours) et permet de le supprimer après confirmation lorsqu’aucune conversation
+active ne l’utilise. La suppression émet `agent_browser_profile_deleted` avec
+le seul booléen `had_profile`, sans identifiant ni donnée de navigation.
+
+Le MCP public et `cairn_installation` exposent les mêmes opérations
+(`get_agent_browser_profile`, `delete_agent_browser_profile`, et le champ
+`access.browser` sur `get_agent` / `replace_agent` / `save_agent`) avec les
+mêmes contrôles d’accès : un agent disposant de `cairn_installation` peut lire
+et retirer `access.browser` ou supprimer un profil inactif, mais ne peut jamais
+accorder `access.browser` ni élargir des droits.
+
 ## Messages envoyés en attente
 
 Dans le fil, les deux applications affichent une bulle neutre en pointillés,

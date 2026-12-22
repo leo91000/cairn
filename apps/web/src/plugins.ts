@@ -157,6 +157,8 @@ export function delegationRisks(agent: Agent, connections: Pick<PluginConnection
   const risks: string[] = []
   if (agent.access.installation === true)
     risks.push('manage your whole installation')
+  if (agent.access.browser === true)
+    risks.push('browse websites with its persistent browser profile')
   if (!Array.isArray(agent.access.projects))
     risks.push('open every project')
   else if (agent.access.projects.length > 1)

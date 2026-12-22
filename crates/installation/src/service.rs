@@ -25,6 +25,7 @@ pub struct Service {
     pub node_storage_operation: Arc<crate::nodes::coordination::Coordination>,
     pub node_transport: Arc<crate::nodes::transport::Transport>,
     pub avatars: Arc<crate::agent_avatars::AgentAvatars>,
+    pub browser_profiles: Arc<crate::browser_profiles::BrowserProfiles>,
     pub artifacts: Arc<crate::artifacts::Artifacts>,
     pub worker: Arc<crate::worker::Worker>,
     pub mcps: Arc<crate::mcps::Mcps>,
@@ -81,6 +82,7 @@ impl Service {
             node_storage_operation: Arc::default(),
             node_transport: Arc::default(),
             avatars: Arc::default(),
+            browser_profiles: Arc::default(),
             artifacts: Arc::default(),
             worker: Arc::default(),
             mcps: Arc::default(),
@@ -115,6 +117,9 @@ impl Service {
         service.reconcile_attachments().await?;
         crate::delegation::snapshot::recover(&service).await?;
         tokio::spawn(crate::artifacts::preview::recover(service.clone()));
+        tokio::spawn(crate::browser_profiles::sweep_orphaned_profiles(
+            service.clone(),
+        ));
         Ok(service)
     }
 
@@ -419,9 +424,11 @@ impl Service {
                     &agent,
                     owner.as_deref(),
                 )?;
+                let hook_rules = crate::rules::agent_audience_names(db, &id)?;
                 Ok(cairn_contracts::AgentPreview {
                     runs: cairn_contracts::AgentPreviewRuns { queued, running },
                     delegations: serde_json::from_value(serde_json::to_value(delegations)?)?,
+                    hook_rules,
                 })
             })
             .await
@@ -788,6 +795,7 @@ pub fn policy(agent: &Value) -> Value {
         "mcpTools": {},
         "installation": false,
         "delegation": false,
+        "browser": false,
         "sandbox": "yolo",
         "nodes": [crate::nodes::LOCAL_NODE_ID],
         "backend": "firecracker",

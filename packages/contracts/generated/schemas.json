@@ -9,6 +9,10 @@
           "pattern": "^(auto|firecracker|native)$",
           "type": "string"
         },
+        "browser": {
+          "default": false,
+          "type": "boolean"
+        },
         "delegation": {
           "default": false,
           "type": "boolean"
@@ -12252,6 +12256,7 @@
     "ActivatePluginPackageInput": "deserialize",
     "Agent": "serialize",
     "AgentAccountInput": "deserialize",
+    "AgentBrowserProfile": "serialize",
     "AgentInput": "deserialize",
     "AgentPluginGrants": "serialize",
     "AgentPreview": "serialize",
@@ -12322,6 +12327,7 @@
     "DelegatedTask": "deserialize",
     "DelegationProject": "deserialize",
     "DelegationWorkspace": "deserialize",
+    "DeleteAgentBrowserProfileOutput": "serialize",
     "DeleteAgentOutput": "serialize",
     "DeleteChatArtifactsInput": "deserialize",
     "DeleteChatArtifactsOutput": "deserialize",
@@ -12587,6 +12593,10 @@
           "pattern": "^(auto|firecracker|native)$",
           "type": "string"
         },
+        "browser": {
+          "default": false,
+          "type": "boolean"
+        },
         "delegation": {
           "default": false,
           "type": "boolean"
@@ -12676,6 +12686,7 @@
         "mcpTools",
         "installation",
         "delegation",
+        "browser",
         "sandbox"
       ],
       "type": "object"
@@ -12895,6 +12906,63 @@
       ],
       "type": "object"
     },
+    "AgentBrowserProfile": {
+      "additionalProperties": false,
+      "description": "Non-sensitive metadata for an agent's encrypted persistent browser profile (ADR-0101).",
+      "properties": {
+        "agentId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "hasProfile": {
+          "type": "boolean"
+        },
+        "inUse": {
+          "type": "boolean"
+        },
+        "lastUsedAt": {
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sizeBytes": {
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updatedAt": {
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agentId",
+        "enabled",
+        "hasProfile",
+        "inUse",
+        "sizeBytes"
+      ],
+      "type": "object"
+    },
     "AgentDelegationEffect": {
       "additionalProperties": false,
       "properties": {
@@ -12977,13 +13045,21 @@
           },
           "type": "array"
         },
+        "hookRules": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "runs": {
           "$ref": "#/definitions/AgentPreviewRuns"
         }
       },
       "required": [
         "runs",
-        "delegations"
+        "delegations",
+        "hookRules"
       ],
       "type": "object"
     },
@@ -14329,6 +14405,23 @@
         "path",
         "revision",
         "kind"
+      ],
+      "type": "object"
+    },
+    "DeleteAgentBrowserProfileOutput": {
+      "additionalProperties": false,
+      "properties": {
+        "agentId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "deleted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "agentId",
+        "deleted"
       ],
       "type": "object"
     },

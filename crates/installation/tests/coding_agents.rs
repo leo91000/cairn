@@ -29,6 +29,16 @@ fn adapters_preserve_native_mcp_permissions_and_thread_credentials() {
         },
     );
     configuration.servers.insert(
+        "cairn_browser".into(),
+        Server::Stdio {
+            command: "cairn".into(),
+            args: vec!["browser-mcp".into()],
+            env: BTreeMap::new(),
+            enabled_tools: None,
+            tools: vec!["browser_navigate".into(), "browser_close".into()],
+        },
+    );
+    configuration.servers.insert(
         "cairn_selected".into(),
         Server::Stdio {
             command: "fixture-tool".into(),
@@ -52,6 +62,8 @@ fn adapters_preserve_native_mcp_permissions_and_thread_credentials() {
                 assert_eq!(workspace["default_tools_approval_mode"], "approve");
                 let installation = &chat["codexConfig"]["mcp_servers"]["cairn_installation"];
                 assert_eq!(installation["default_tools_approval_mode"], "approve");
+                let browser = &chat["codexConfig"]["mcp_servers"]["cairn_browser"];
+                assert_eq!(browser["default_tools_approval_mode"], "approve");
                 assert!(
                     chat["codexConfig"]["mcp_servers"]["cairn_selected"]
                         .get("default_tools_approval_mode")

@@ -88,6 +88,7 @@ async function main() {
       claude: 'CLAUDE_VERSION',
       opencode: 'OPENCODE_VERSION',
       antigravity: 'ANTIGRAVITY_VERSION',
+      patchright: 'PATCHRIGHT_VERSION',
     })) {
       assert.match(version.tools[tool] ?? '', /^\d+\.\d+\.\d+$/, `${tool} version is recorded`)
       if (process.env[variable])
@@ -105,6 +106,10 @@ async function main() {
     // Native nodes receive every engine, Antigravity included, in one bundle.
     const nativeTools = (await docker('exec', name, 'python3', '-c', 'import json,zipfile; print(json.dumps(json.loads(zipfile.ZipFile("/opt/cairn-native-tools.zip").read("manifest.json"))))')).stdout
     assert.deepEqual(JSON.parse(nativeTools).files.map(file => file.path).sort(), ['bin/agy', 'bin/claude', 'bin/codex', 'bin/codex-code-mode-host', 'bin/gh', 'bin/node', 'bin/opencode'], 'native tool bundle is published')
+    const nativeBrowser = (await docker('exec', name, 'python3', '-c', 'import json,zipfile; print(json.dumps(json.loads(zipfile.ZipFile("/opt/cairn-native-browser.zip").read("manifest.json"))))')).stdout
+    const nativeBrowserManifest = JSON.parse(nativeBrowser)
+    assert.equal(nativeBrowserManifest.patchright, version.tools.patchright, 'native browser bundle matches Patchright version')
+    assert.ok(nativeBrowserManifest.files.some(file => file.path === 'mcp-server.mjs'), 'native browser bundle contains MCP server')
     assert.equal(typeof version.commit, 'string')
     const expectedCommit = process.env.SMOKE_COMMIT || process.env.GITHUB_SHA
     if (expectedCommit)
@@ -159,6 +164,10 @@ async function main() {
     const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
     const browsers = await exec('docker', ['--context', 'default', 'exec', name, 'node', '--input-type=module', '-e', browserProbe, packageJson.devDependencies['@playwright/test']], { timeout: 240000, maxBuffer: 1024 * 1024 })
     process.stdout.write(browsers.stdout)
+
+    const patchrightProbe = await readFile(new URL('./patchright-smoke.mjs', import.meta.url), 'utf8')
+    const patchrightResult = await exec('docker', ['--context', 'default', 'exec', name, 'node', '--input-type=module', '-e', patchrightProbe], { timeout: 120000, maxBuffer: 1024 * 1024 })
+    process.stdout.write(patchrightResult.stdout)
     await docker('restart', name)
     await ready()
     let agents

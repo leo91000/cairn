@@ -369,17 +369,22 @@ def json_request(manager, endpoint, payload=None, token=None):
         return json.loads(data)
 
 
-# The release contract with the manager (native/releases.rs). Version 3 ships
-# every coding engine in one tool bundle. Release requests name it, so the
-# manager can tell the owner when a supervisor is too old for its release.
-NATIVE_HOST_PROTOCOL = 3
+# The release contract with the manager (native/releases.rs). Version 4 ships
+# every coding engine in one tool bundle plus a content-addressed Patchright
+# Chromium browser bundle. Release requests name it, so the manager can tell
+# the owner when a supervisor is too old for its release.
+NATIVE_HOST_PROTOCOL = 4
 # The tool bundle limits that deploy/nodes/bundle-native-tools.mjs and the
 # manager also enforce.
 TOOLS_EXTRACTED = 1536 * 1024 * 1024
 TOOLS_COMPRESSED = 768 * 1024 * 1024
+BROWSER_EXTRACTED = 1024 * 1024 * 1024
+BROWSER_COMPRESSED = 512 * 1024 * 1024
+BROWSER_MANIFEST = 4 * 1024 * 1024
 ARTIFACTS = {
     'binary': ('sha256', 'size', 'binaryPath', 'cairn', 0o555),
     'tools': ('toolsSha256', 'toolsSize', 'toolsPath', 'tools.zip', 0o400),
+    'browser': ('browserSha256', 'browserSize', 'browserPath', 'browser.zip', 0o400),
 }
 
 
@@ -389,23 +394,28 @@ def artifact_name(release):
 
 def version_name(release):
     # Keep release.json immutable while the previous daemon drains. The 'r'
-    # distinguishes this suffix from the historical third tool digest.
-    return artifact_name(release) + '-r' + hashlib.sha256(release['runtimeId'].encode()).hexdigest()
+    # distinguishes this suffix from the historical third tool digest, and
+    # folds in browserSha256 so browser-only rebuilds at the same runtimeId
+    # receive a distinct version directory and reuse binary/tools artifacts.
+    identity = f"{release['runtimeId']}\0{release['browserSha256']}".encode()
+    return artifact_name(release) + '-r' + hashlib.sha256(identity).hexdigest()
 
 
 def validate_release(value):
     if not isinstance(value, dict):
         raise ValueError('Invalid native release metadata.')
-    for field in ('sha256', 'toolsSha256'):
+    for field in ('sha256', 'toolsSha256', 'browserSha256'):
         if not re.fullmatch('[0-9a-f]{64}', value.get(field, '')):
             raise ValueError('Invalid native release digest.')
     if value.get('nativeHostProtocol') != NATIVE_HOST_PROTOCOL:
         raise PrerequisiteError('protocol')
     if value.get('os') != 'linux' or value.get('arch') != 'x86_64':
         raise ValueError('Native release platform is incompatible.')
-    if value.get('binaryPath') != '/internal/nodes/native-binary' or value.get('toolsPath') != '/internal/nodes/native-tools':
+    if (value.get('binaryPath') != '/internal/nodes/native-binary'
+            or value.get('toolsPath') != '/internal/nodes/native-tools'
+            or value.get('browserPath') != '/internal/nodes/native-browser'):
         raise ValueError('Unexpected native artifact endpoint.')
-    for field, maximum in (('size', 256 * 1024 * 1024), ('toolsSize', TOOLS_COMPRESSED)):
+    for field, maximum in (('size', 256 * 1024 * 1024), ('toolsSize', TOOLS_COMPRESSED), ('browserSize', BROWSER_COMPRESSED)):
         if not isinstance(value.get(field), int) or not 0 < value[field] <= maximum:
             raise ValueError('Invalid native artifact size.')
     if not re.fullmatch('[A-Za-z0-9._-]{1,100}', value.get('runtimeId', '')):
@@ -413,8 +423,9 @@ def validate_release(value):
     return value
 
 
-def download(manager, release, directory, tools=False, code=None, token=None):
-    digest_field, size_field, endpoint_field, name, mode = ARTIFACTS['tools' if tools else 'binary']
+def download(manager, release, directory, tools=False, kind=None, code=None, token=None):
+    artifact_kind = kind or ('tools' if tools else 'binary')
+    digest_field, size_field, endpoint_field, name, mode = ARTIFACTS[artifact_kind]
     digest = release[digest_field]
     size = release[size_field]
     endpoint = release[endpoint_field]
@@ -509,11 +520,113 @@ def verify_installed(directory, release):
     return manifest
 
 
+def browser_inventory(manifest):
+    if not isinstance(manifest, dict) or manifest.get('version') != 1 or manifest.get('os') != 'linux' or manifest.get('arch') != 'x86_64':
+        raise ValueError('Unknown native browser manifest.')
+    entries = manifest.get('files', [])
+    if not isinstance(entries, list) or not entries or not all(isinstance(entry, dict) for entry in entries):
+        raise ValueError('Invalid native browser inventory.')
+    seen = set()
+    for entry in entries:
+        rel = entry.get('path')
+        if (not isinstance(rel, str) or not rel or rel.startswith('/') or '\x00' in rel
+                or any(part in ('', '.', '..') for part in rel.split('/')) or rel in seen):
+            raise ValueError('Invalid native browser inventory path.')
+        seen.add(rel)
+    if 'mcp-server.mjs' not in seen:
+        raise ValueError('Incomplete native browser inventory.')
+    return entries
+
+
+def unpack_browser(archive, destination):
+    destination.mkdir(mode=0o755, parents=True)
+    destination.chmod(0o755)
+    with zipfile.ZipFile(archive) as bundle:
+        records = [record for record in bundle.infolist() if not record.is_dir()]
+        if sum(record.file_size for record in records) > BROWSER_EXTRACTED:
+            raise ValueError('Native browser bundle exceeds extracted size budget.')
+        if bundle.getinfo('manifest.json').file_size > BROWSER_MANIFEST:
+            raise ValueError('Native browser manifest exceeds limit.')
+        manifest = json.loads(bundle.read('manifest.json'))
+        entries = browser_inventory(manifest)
+        expected = {entry['path'] for entry in entries}
+        names = [record.filename for record in records]
+        if len(names) != len(set(names)) or set(names) != expected | {'manifest.json'}:
+            raise ValueError('Unexpected native browser bundle files.')
+        for entry in entries:
+            record = bundle.getinfo(entry['path'])
+            if stat.S_ISLNK(record.external_attr >> 16) or record.is_dir() or record.file_size != entry.get('size'):
+                raise ValueError('Native browser entry is not a regular file.')
+            target = destination / entry['path']
+            # Create and explicitly chmod every intermediate directory to 0755 so
+            # cairn-workload can traverse /opt/cairn-browser under systemd UMask=0077.
+            ancestors = []
+            current_dir = target.parent
+            while current_dir != destination:
+                ancestors.append(current_dir)
+                current_dir = current_dir.parent
+            for directory in reversed(ancestors):
+                directory.mkdir(mode=0o755, exist_ok=True)
+                directory.chmod(0o755)
+            hasher = hashlib.sha256()
+            with bundle.open(record) as source, target.open('xb') as output:
+                while True:
+                    chunk = source.read(65536)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    output.write(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+            if hasher.hexdigest() != entry.get('sha256'):
+                raise ValueError('Native browser integrity check failed.')
+            target.chmod(0o555 if entry.get('mode') == '0555' else 0o444)
+        atomic_json(destination / 'manifest.json', manifest)
+
+
+def verify_browser(directory):
+    manifest = json.loads((directory / 'manifest.json').read_text())
+    for entry in browser_inventory(manifest):
+        path = directory / entry['path']
+        if path.is_symlink() or not path.is_file() or path.stat().st_size != entry['size']:
+            raise ValueError('Installed native browser file changed.')
+        hasher = hashlib.sha256()
+        with path.open('rb') as source:
+            for chunk in iter(lambda: source.read(65536), b''):
+                hasher.update(chunk)
+        if hasher.hexdigest() != entry['sha256']:
+            raise ValueError('Installed native browser integrity check failed.')
+    return manifest
+
+
+def ensure_browser(manager, release, code=None, token=None):
+    browsers = INSTALL / 'browsers'
+    browsers.mkdir(mode=0o755, parents=True, exist_ok=True)
+    browsers.chmod(0o755)
+    destination = browsers / release['browserSha256']
+    if destination.is_symlink():
+        raise ValueError('Invalid native browser directory.')
+    if destination.exists():
+        verify_browser(destination)
+        return destination
+    temporary = Path(tempfile.mkdtemp(dir=browsers, prefix='.browser-'))
+    try:
+        archive = download(manager, release, temporary, kind='browser', code=code, token=token)
+        unpacked = temporary / 'root'
+        unpack_browser(archive, unpacked)
+        archive.unlink()
+        os.rename(unpacked, destination)
+        return destination
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary)
+
+
 def installed_matches(current, release):
     installed = json.loads((current / 'release.json').read_text())
     if not isinstance(installed, dict):
         raise ValueError('Invalid installed native release metadata.')
-    return all(release[field] == installed.get(field) for field in ('sha256', 'toolsSha256', 'runtimeId')) \
+    return all(release[field] == installed.get(field) for field in ('sha256', 'toolsSha256', 'browserSha256', 'runtimeId')) \
         and current.name in (artifact_name(release), version_name(release))
 
 
@@ -528,6 +641,7 @@ def collect_versions(current, previous=None):
     keep = {current.resolve()}
     if previous:
         keep.add(previous.resolve())
+    keep_browsers = set()
     for directory in (INSTALL / 'versions').iterdir():
         # Releases that shipped a separate extra tool bundle named its digest too.
         if directory.is_symlink() or not directory.is_dir() or not re.fullmatch('[0-9a-f]{64}-[0-9a-f]{64}(-r?[0-9a-f]{64})?', directory.name):
@@ -535,6 +649,28 @@ def collect_versions(current, previous=None):
         release = json.loads((directory / 'release.json').read_text())
         if directory.resolve() not in keep and release['runtimeId'] not in pinned:
             shutil.rmtree(directory)
+        elif release.get('browserSha256'):
+            keep_browsers.add(release['browserSha256'])
+    browsers = INSTALL / 'browsers'
+    if browsers.exists():
+        for directory in browsers.iterdir():
+            if directory.is_symlink() or not directory.is_dir() or not re.fullmatch('[0-9a-f]{64}', directory.name):
+                continue
+            if directory.name not in keep_browsers:
+                shutil.rmtree(directory)
+
+
+REUSABLE_TOOL_RELEASE_FIELDS = (
+    'os',
+    'arch',
+    'nativeHostProtocol',
+    'binaryPath',
+    'sha256',
+    'size',
+    'toolsPath',
+    'toolsSha256',
+    'toolsSize',
+)
 
 
 def reuse_artifacts(versions, release, temporary):
@@ -545,7 +681,9 @@ def reuse_artifacts(versions, release, temporary):
         if source.is_symlink() or not source.is_dir():
             raise ValueError('Invalid native release directory.')
         installed = validate_release(json.loads((source / 'release.json').read_text()))
-        if source.name not in (name, version_name(installed)) or dict(installed, runtimeId=release['runtimeId']) != release:
+        installed_tools = {key: installed.get(key) for key in REUSABLE_TOOL_RELEASE_FIELDS}
+        release_tools = {key: release.get(key) for key in REUSABLE_TOOL_RELEASE_FIELDS}
+        if source.name not in (name, version_name(installed)) or installed_tools != release_tools:
             raise ValueError('Installed native release metadata changed.')
 
         # The archive was verified and discarded at install time. Recheck
@@ -575,6 +713,7 @@ def prepare(manager, release, code=None, token=None):
         if json.loads((destination / 'release.json').read_text()) != release:
             raise ValueError('Installed native release metadata changed.')
         verify_installed(destination, release)
+        ensure_browser(manager, release, code=code, token=token)
         return destination
     temporary = Path(tempfile.mkdtemp(dir=versions, prefix='.candidate-'))
     try:
@@ -583,6 +722,7 @@ def prepare(manager, release, code=None, token=None):
             archive = download(manager, release, temporary, tools=True, code=code, token=token)
             unpack_tools(archive, temporary)
             archive.unlink()
+        ensure_browser(manager, release, code=code, token=token)
         # Version checks catch ABI/library mismatches before stopping an active node.
         subprocess.run([str(temporary / 'cairn'), '--version'], check=True, timeout=15, stdout=subprocess.DEVNULL)
         atomic_json(temporary / 'release.json', release)
@@ -601,12 +741,20 @@ def verify_workload_tools(directory):
         os.chown(home, workload.pw_uid, workload.pw_gid)
         environment = {'PATH': str(directory / 'tools/bin') + ':/usr/bin:/bin', 'HOME': str(home), 'LANG': 'C.UTF-8',
                        'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}
-        executables = [(directory / 'cairn', '--version')]
+        commands = [[str(directory / 'cairn'), '--version']]
         for entry in tool_inventory(json.loads((directory / 'tools/manifest.json').read_text())):
             argument = '--help' if entry['path'] == 'bin/codex-code-mode-host' else '--version'
-            executables.append((directory / 'tools' / entry['path'], argument))
-        for executable, argument in executables:
-            subprocess.run([str(executable), argument], check=True, timeout=30, cwd=home,
+            commands.append([str(directory / 'tools' / entry['path']), argument])
+        release_path = directory / 'release.json'
+        if release_path.is_file():
+            release = json.loads(release_path.read_text())
+            browser_sha = release.get('browserSha256')
+            if browser_sha:
+                browser_dir = INSTALL / 'browsers' / browser_sha
+                environment['CAIRN_BROWSER_DIR'] = str(browser_dir)
+                commands.append([str(directory / 'cairn'), 'browser-mcp', '--check'])
+        for command in commands:
+            subprocess.run(command, check=True, timeout=30, cwd=home,
                            user=workload.pw_uid, group=workload.pw_gid, extra_groups=[], env=environment,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -625,11 +773,14 @@ def select(directory):
 
 def environment(directory):
     release = json.loads((directory / 'release.json').read_text())
-    return {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'DATA_DIR': str(ROOT / 'data'),
-            'RUNNER_STATE_DIR': str(ROOT / 'state'), 'RUNNER_URL': 'http://127.0.0.1:4311', 'RUNNER_BIND': '127.0.0.1:4311',
-            'CAIRN_NODE_BACKEND': 'native', 'CAIRN_NATIVE_TOOLS': str(directory / 'tools'),
-            'CAIRN_NATIVE_SUPERVISOR_UNIT': SERVICE, 'APP_RUNTIME_ID': release['runtimeId'],
-            'CAIRN_NATIVE_DOCKER_TOOLS': str(INSTALL / 'docker-tools/v2')}
+    env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'DATA_DIR': str(ROOT / 'data'),
+           'RUNNER_STATE_DIR': str(ROOT / 'state'), 'RUNNER_URL': 'http://127.0.0.1:4311', 'RUNNER_BIND': '127.0.0.1:4311',
+           'CAIRN_NODE_BACKEND': 'native', 'CAIRN_NATIVE_TOOLS': str(directory / 'tools'),
+           'CAIRN_NATIVE_SUPERVISOR_UNIT': SERVICE, 'APP_RUNTIME_ID': release['runtimeId'],
+           'CAIRN_NATIVE_DOCKER_TOOLS': str(INSTALL / 'docker-tools/v2')}
+    if release.get('browserSha256'):
+        env['CAIRN_NATIVE_BROWSER'] = str(INSTALL / 'browsers' / release['browserSha256'])
+    return env
 
 
 def require_storage_kernel():

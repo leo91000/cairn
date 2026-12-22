@@ -183,6 +183,7 @@ it('starts new agents restricted until the owner widens their access', () => {
     mcpTools: {},
     installation: false,
     delegation: false,
+    browser: false,
     sandbox: 'yolo',
   })
   expect(newAgentDraft()).toMatchObject({
@@ -194,6 +195,37 @@ it('starts new agents restricted until the owner widens their access', () => {
   })
   expect(issues(newAgentDraft(), context, false)).toEqual([])
   expect(reviewLines(newAgentDraft(), newAgentDraft(), context)).toEqual([])
+})
+
+it('treats Patchright browser access as a reviewed power and preserves it on rebase', () => {
+  const base = newAgentDraft()
+  const enabled = structuredClone(base)
+  enabled.access.browser = true
+  expect(changes(base, enabled)).toEqual(['powers'])
+  const added = reviewLines(base, enabled, context)
+  expect(added).toHaveLength(1)
+  expect(added[0]!.kind).toBe('power')
+  expect(added[0]!.text).toContain('Patchright browser')
+  expect(needsReview(added, null)).toBe(true)
+
+  const removed = reviewLines(enabled, base, context)
+  expect(removed).toHaveLength(1)
+  expect(removed[0]!.kind).toBe('reduction')
+  expect(removed[0]!.text).toContain('Patchright browser')
+
+  const theirs = structuredClone(base)
+  theirs.description = 'Updated remotely'
+  expect(rebaseDraft(base, enabled, theirs)).toMatchObject({
+    description: 'Updated remotely',
+    access: { browser: true },
+  })
+  expect(accessSummary({
+    id: 'b',
+    name: 'Browser',
+    access: enabled.access,
+    plugins: [],
+  } as unknown as Agent, context)).toContain('Patchright browser')
+  expect(errorSection('This agent\'s browser profile is currently in use.')).toBe('powers')
 })
 
 it('offers both node kinds automatically and retains the owner’s ordered preferences when rebasing', () => {
@@ -535,7 +567,7 @@ it('opens the review only for what this edit does', () => {
     blocked: null,
     alreadySuspended: true,
   }
-  const preview = { runs: { queued: 0, running: 0 }, delegations: [delegation] }
+  const preview = { runs: { queued: 0, running: 0 }, delegations: [delegation], hookRules: [] }
   expect(needsReview(reduction, null)).toBe(false)
   // Already suspended by an earlier change: listed if the review opens, but it does not open it.
   expect(needsReview(reduction, preview)).toBe(false)

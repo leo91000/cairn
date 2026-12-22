@@ -1277,6 +1277,8 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "delete_agent",
         "get_agent_avatar_configuration",
         "list_agent_accounts",
+        "get_agent_browser_profile",
+        "delete_agent_browser_profile",
         "generate_agent_avatar",
         "preview_schedule",
         "list_projects",

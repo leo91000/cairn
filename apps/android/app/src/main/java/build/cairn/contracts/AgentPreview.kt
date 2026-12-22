@@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class AgentPreview(
     val delegations: List<AgentDelegationEffect>,
+    val hookRules: List<String> = listOf(),
     val runs: AgentPreviewRuns,
 ) {
     init {}

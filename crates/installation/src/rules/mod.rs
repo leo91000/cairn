@@ -441,6 +441,9 @@ pub(crate) fn exposure(db: &Db<'_>, agent: &Agent) -> Result<Vec<&'static str>> 
     if access.delegation {
         rights.push("delegation");
     }
+    if access.browser {
+        rights.push("browser access");
+    }
     if access.backend != "firecracker" {
         rights.push("native execution");
     }
@@ -1225,6 +1228,10 @@ fn directs_by_key(db: &Db<'_>, row: &RuleRow, input: &ListHookRulesInput) -> Res
     let (Some(agent), None) = (input.agent_id, input.instance_id) else {
         return Ok(false);
     };
+    directs_by_key_for_agent(db, row, &agent.to_string())
+}
+
+fn directs_by_key_for_agent(db: &Db<'_>, row: &RuleRow, agent_id: &str) -> Result<bool> {
     let Some(version) = db.hook_rule_version(&row.id, row.version)? else {
         return Ok(false);
     };
@@ -1234,7 +1241,32 @@ fn directs_by_key(db: &Db<'_>, row: &RuleRow, input: &ListHookRulesInput) -> Res
     });
     Ok(directs
         && engine::conversations::keyed_agents(db, &row.creator_account_id)?
-            .contains(&agent.to_string()))
+            .iter()
+            .any(|id| id == agent_id))
+}
+
+/// Returns every live hook rule that can invoke, start, or direct conversations of `agent_id`
+/// (including rules directing conversations by key, per ADR-0075). Preserves distinct rule
+/// entries even when two rules share a display name.
+pub(crate) fn agent_audience_names(db: &Db<'_>, agent_id: &str) -> Result<Vec<String>> {
+    let direct_ids = db.hook_rules_using(Some(agent_id), None)?;
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for row in db.hook_rules()? {
+        if row.membership_ended_at.is_some() {
+            continue;
+        }
+        if !direct_ids.contains(&row.id) && !directs_by_key_for_agent(db, &row, agent_id)? {
+            continue;
+        }
+        let name = db
+            .hook_rule_version(&row.id, row.version)?
+            .map(|v| v.definition.name)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| row.id.clone());
+        entries.push((name, row.id));
+    }
+    entries.sort();
+    Ok(entries.into_iter().map(|(name, _)| name).collect())
 }
 
 pub(crate) async fn versions(
@@ -1710,4 +1742,59 @@ pub(crate) fn grant_uses(
         });
     }
     Ok(uses)
+}
+
+#[cfg(test)]
+mod browser_exposure_tests {
+    use super::exposure;
+    use crate::store::Store;
+    use cairn_contracts::{AccessPolicy, Agent, AgentId, AgentProvider, AgentSettings};
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn exposure_reports_browser_access_for_otherwise_restricted_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let agent = Agent {
+            id: AgentId(Uuid::new_v4()),
+            revision: "rev".into(),
+            created_at: 0,
+            avatar: None,
+            settings: AgentSettings {
+                name: "Restricted Browser".into(),
+                provider: AgentProvider::Codex,
+                description: String::new(),
+                model: String::new(),
+                reasoning: String::new(),
+                speed: String::new(),
+                instructions: String::new(),
+                timeout_minutes: 0,
+                access: AccessPolicy {
+                    backend: "firecracker".into(),
+                    nodes: Some(vec![]),
+                    projects: Some(vec![]),
+                    skills: Some(vec![]),
+                    mcps: Some(vec![]),
+                    mcp_tools: BTreeMap::new(),
+                    installation: false,
+                    delegation: false,
+                    browser: true,
+                    sandbox: "read-only".into(),
+                },
+                exclusive_nodes: vec![],
+                node_priorities: vec![],
+                plugins: vec![],
+            },
+            coding_agent_defaults: None,
+        };
+        let rights = store
+            .transaction(move |db| {
+                db.save_agent(&agent)?;
+                exposure(db, &agent)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rights, vec!["browser access"]);
+    }
 }

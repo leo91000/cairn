@@ -21,6 +21,7 @@ const config = {
     claude: '2.1.308',
     opencode: '1.19.4',
     antigravity: '1.5.14',
+    patchright: '1.66.1',
   },
   // The engine releases production serves, which rollbacks were qualified against.
   served: { codex: '0.158.0', claude: '2.1.280', opencode: '1.19.0' },
@@ -190,6 +191,8 @@ describe('release validation reuse', () => {
       { ...config.tools, antigravity: '1.5.15' },
       // Evidence recorded before Antigravity was resolved never vouches for it.
       { ...config.tools, antigravity: undefined },
+      { ...config.tools, patchright: '1.66.0' },
+      { ...config.tools, patchright: undefined },
     ]) {
       expect(await resolveRelease(config, {
         gh: github({ runs: () => [mainRun], evidence: { [mainRun.id]: evidenceFor(mainRun, config.commit, { tools }) } }),

@@ -326,6 +326,9 @@ abstract class AgentPageCases {
         val refreshWorkspace: AtomicReference<(() -> Unit)?> = AtomicReference(null),
         val failGrantWrites: AtomicBoolean = AtomicBoolean(false),
         val modelConnections: ConcurrentHashMap<String, Boolean>,
+        val browserProfiles: ConcurrentHashMap<String, build.cairn.contracts.AgentBrowserProfile> =
+            ConcurrentHashMap(),
+        val browserProfileDeletes: CopyOnWriteArrayList<String> = CopyOnWriteArrayList(),
     )
 
     private class GrantReadBarrier {
@@ -349,6 +352,8 @@ abstract class AgentPageCases {
         val failGrantReads = AtomicBoolean(false)
         val failGrantWrites = AtomicBoolean(false)
         val modelConnections = ConcurrentHashMap(mapOf("antigravity" to false))
+        val browserProfiles = ConcurrentHashMap<String, build.cairn.contracts.AgentBrowserProfile>()
+        val browserProfileDeletes = CopyOnWriteArrayList<String>()
         val grantReadBarrier = AtomicReference<GrantReadBarrier?>(null)
         val mcps = AtomicReference("[]")
         val allowed = AtomicReference<List<String>>(emptyList())
@@ -366,6 +371,53 @@ abstract class AgentPageCases {
                     val text = request.body.readUtf8()
                     val response = MockResponse().setHeader("Content-Type", "application/json")
                     // Like the installation: members allowed to use one agent, changed one by one.
+                    Regex("^/agents/([^/]+)/browser-profile$").find(path)?.let { match ->
+                        val (agent) = match.destructured
+                        val currentAgent = agents.get().find { it.id == agent }
+                        val current =
+                            browserProfiles[agent]
+                                ?: build.cairn.contracts.AgentBrowserProfile(
+                                    agentId = agent,
+                                    enabled = currentAgent?.access?.browser == true,
+                                    hasProfile = false,
+                                    inUse = false,
+                                    sizeBytes = 0,
+                                    revision = null,
+                                    updatedAt = null,
+                                    lastUsedAt = null,
+                                )
+                        if (request.method == "DELETE") {
+                            if (current.inUse)
+                                return response
+                                    .setResponseCode(409)
+                                    .setBody(
+                                        """{"error":"Browser profile is currently in use by an active conversation."}"""
+                                    )
+                            browserProfileDeletes += agent
+                            val deleted = current.hasProfile
+                            browserProfiles[agent] =
+                                current.copy(
+                                    hasProfile = false,
+                                    sizeBytes = 0,
+                                    revision = null,
+                                    updatedAt = null,
+                                    lastUsedAt = null,
+                                )
+                            return response.setBody(
+                                wireJson.encodeToString(
+                                    build.cairn.contracts.DeleteAgentBrowserProfileOutput(
+                                        agentId = agent,
+                                        deleted = deleted,
+                                    )
+                                )
+                            )
+                        }
+                        return response.setBody(
+                            wireJson.encodeToString(
+                                current.copy(enabled = currentAgent?.access?.browser == true)
+                            )
+                        )
+                    }
                     Regex("^/agents/([^/]+)/accounts(?:/([^/]+))?$").find(path)?.let { match ->
                         val (agent, account) = match.destructured
                         if (request.method != "GET")
@@ -747,6 +799,8 @@ abstract class AgentPageCases {
             AtomicReference(null),
             failGrantWrites,
             modelConnections,
+            browserProfiles,
+            browserProfileDeletes,
         )
     }
 
@@ -2656,6 +2710,80 @@ abstract class AgentPageCases {
                     .filter { it.id == "625c462a-fcff-5985-b84a-e212b3ac665d" }
                     .map { it.name },
             )
+        }
+    }
+
+    @Test
+    fun patchrightBrowserAccessReviewStatusAndProfileDeletion() {
+        journey(
+            release.id,
+            prepare = { fixture ->
+                fixture.browserProfiles[release.id] =
+                    build.cairn.contracts.AgentBrowserProfile(
+                        agentId = release.id,
+                        enabled = false,
+                        hasProfile = true,
+                        inUse = false,
+                        sizeBytes = 4096,
+                        revision = "rev-1",
+                        updatedAt = 1_700_000_000_000,
+                        lastUsedAt = 1_700_000_000_000,
+                    )
+            },
+        ) { fixture ->
+            open(AgentSection.Powers)
+            // Stored encrypted profile status and delete confirmation dialog.
+            waitForText("Archive chiffrée : 4.0 Kio", substring = true)
+            compose
+                .onNodeWithText("Supprimer le profil")
+                .performScrollTo()
+                .assertIsEnabled()
+                .performClick()
+            waitForText("Supprimer le profil navigateur ?", substring = true)
+            compose.onNodeWithText("Confirmer").performClick()
+            compose.waitUntil(15000) { fixture.browserProfileDeletes == listOf(release.id) }
+            waitForText("Aucun profil enregistré.", substring = true)
+
+            // Enabling Patchright browser is an elevated right that requires review before saving.
+            compose.onNodeWithText("Navigateur (Patchright)").performScrollTo().performClick()
+            waitForEnabled("Enregistrer")
+            compose.onNodeWithText("Enregistrer").performClick()
+            waitForText("Ajout : navigateur Patchright.", substring = true)
+            confirmReview()
+            compose.waitUntil(15000) { fixture.saved.isNotEmpty() }
+            assertEquals(
+                JsonPrimitive(true),
+                fixture.saved
+                    .last()
+                    .second["settings"]!!
+                    .jsonObject["access"]!!
+                    .jsonObject["browser"],
+            )
+        }
+    }
+
+    @Test
+    fun patchrightBrowserProfileDeleteDisabledWhileInUse() {
+        // While a conversation holds the profile lease, deletion stays disabled.
+        journey(
+            release.id,
+            prepare = { fixture ->
+                fixture.browserProfiles[release.id] =
+                    build.cairn.contracts.AgentBrowserProfile(
+                        agentId = release.id,
+                        enabled = true,
+                        hasProfile = true,
+                        inUse = true,
+                        sizeBytes = 2048,
+                        revision = "rev-2",
+                        updatedAt = 1_700_000_000_000,
+                        lastUsedAt = 1_700_000_000_000,
+                    )
+            },
+        ) { _ ->
+            open(AgentSection.Powers)
+            waitForText("en cours d’utilisation", substring = true)
+            compose.onNodeWithText("Supprimer le profil").performScrollTo().assertIsNotEnabled()
         }
     }
 }

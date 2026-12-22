@@ -92,6 +92,8 @@ const OUTSIDE_CONVERSATIONS: &[&str] = &[
     "generate_agent_avatar",
     "get_agent_avatar_configuration",
     "list_agent_accounts",
+    "get_agent_browser_profile",
+    "delete_agent_browser_profile",
     "create_chat",
     // Projects and skills
     "list_projects",

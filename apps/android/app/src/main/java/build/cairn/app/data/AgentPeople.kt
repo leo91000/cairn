@@ -99,6 +99,7 @@ fun agentAccessSummary(allowed: Int): String =
 fun agentReviewAudience(
     owner: String,
     rows: List<AgentAccessRow>,
+    hookRules: List<String> = emptyList(),
 ): AgentReviewAudience {
     val accounts = buildList {
         add(owner.ifBlank { "Propriétaire de l’installation" })
@@ -106,7 +107,7 @@ fun agentReviewAudience(
         if (rows.any { !it.known && it.allowed }) add("Ancien membre (accès jusqu’à vérification)")
     }
         .distinct()
-    return AgentReviewAudience(accounts)
+    return AgentReviewAudience(accounts, hookRules)
 }
 
 /** The overview's line: how many may use the agent, then the first members who may, by email. */

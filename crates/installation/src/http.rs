@@ -81,6 +81,10 @@ pub async fn router(service: Arc<Service>) -> Result<Router> {
             any(crate::native::releases::download),
         )
         .route(
+            "/internal/nodes/native-browser",
+            any(crate::native::releases::download),
+        )
+        .route(
             "/internal/nodes/native-host.py",
             any(crate::nodes::maintenance::downloads),
         )
@@ -116,6 +120,7 @@ pub async fn router(service: Arc<Service>) -> Result<Router> {
         .route("/api/mcp", any(crate::mcp_server::handle))
         .route("/mcp-workspace", any(crate::mcp_server::handle))
         .route("/plugin-command", any(crate::plugins::handle))
+        .route("/browser-profile", any(crate::browser_profiles::handle))
         .route("/mcp-installation", any(crate::mcp_server::handle))
         .route("/mcp-gateway/{id}", any(crate::mcp_server::handle))
         .route("/api/{*path}", any(api))
@@ -222,6 +227,7 @@ fn is_dynamic(path: &str) -> bool {
     path.starts_with("/api/")
         || path == "/mcp-workspace"
         || path == "/plugin-command"
+        || path == "/browser-profile"
         || path == "/mcp-installation"
         || path.starts_with("/mcp-gateway/")
         || path.starts_with("/internal/")
@@ -377,6 +383,7 @@ fn authenticate_installation(request: &Request) -> Result<()> {
         || path.starts_with("/internal/execution/")
         || path == "/mcp-workspace"
         || path == "/plugin-command"
+        || path == "/browser-profile"
         || path == "/mcp-installation"
         || path.starts_with("/mcp-gateway/");
     if machine {
@@ -488,6 +495,9 @@ impl Input {
                 || (parts.method == "PUT" && path.starts_with("/api/hook-rules/"))
             {
                 crate::rules::validation::MAX_RULE_WRITE_BYTES
+            } else if path == "/browser-profile" {
+                // Bounded to match mcps/channel.rs's 1 MB remote-node relay frame limit.
+                1_000_000
             } else if skill_batch
                 || path == "/api/skills/stage"
                 || path.ends_with("/avatar/upload")
@@ -571,6 +581,7 @@ struct Tools {
     claude: Option<String>,
     opencode: Option<String>,
     antigravity: Option<String>,
+    patchright: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -646,6 +657,7 @@ async fn health(State(app): State<App>, request: Request) -> Result<Response> {
             claude: env("APP_CLAUDE_VERSION"),
             opencode: env("APP_OPENCODE_VERSION"),
             antigravity: env("APP_ANTIGRAVITY_VERSION"),
+            patchright: env("APP_PATCHRIGHT_VERSION"),
         },
         toolkit: &app.toolkit,
         execution,

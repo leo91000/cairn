@@ -244,6 +244,7 @@ fun Agent.delegationRisks(
     draftGrants: List<String> = emptyList(),
 ): List<String> = buildList {
     if (access.installation) add("gérer toute votre installation")
+    if (access.browser) add("naviguer sur le web avec son profil navigateur persistant")
     when {
         access.projects == null -> add("ouvrir tous les projets")
         access.projects.size > 1 -> add("ouvrir ${access.projects.size} projets")

@@ -63,6 +63,8 @@ pub struct AccessPolicy {
     pub installation: bool,
     #[serde(default)]
     pub delegation: bool,
+    #[serde(default)]
+    pub browser: bool,
     #[serde(default = "yolo")]
     #[schemars(pattern("^(yolo|workspace-write|read-only)$"))]
     #[ts(type = "\"yolo\" | \"workspace-write\" | \"read-only\"")]
@@ -92,6 +94,7 @@ impl Default for AccessPolicy {
             mcp_tools: BTreeMap::new(),
             installation: false,
             delegation: false,
+            browser: false,
             sandbox: yolo(),
         }
     }
@@ -374,6 +377,8 @@ pub struct AgentDelegationEffect {
 pub struct AgentPreview {
     pub runs: AgentPreviewRuns,
     pub delegations: Vec<AgentDelegationEffect>,
+    #[serde(default)]
+    pub hook_rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -431,6 +436,46 @@ pub struct AgentAccountInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UsableAgentsOutput {
     pub agent_ids: Vec<AgentId>,
+}
+
+/// Non-sensitive metadata for an agent's encrypted persistent browser profile (ADR-0101).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentBrowserProfile {
+    pub agent_id: AgentId,
+    pub enabled: bool,
+    pub has_profile: bool,
+    pub in_use: bool,
+    #[serde(deserialize_with = "wire_integer")]
+    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
+    #[ts(type = "number")]
+    pub size_bytes: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_wire_integer"
+    )]
+    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
+    #[ts(optional, type = "number")]
+    pub updated_at: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_wire_integer"
+    )]
+    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
+    #[ts(optional, type = "number")]
+    pub last_used_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeleteAgentBrowserProfileOutput {
+    pub agent_id: AgentId,
+    pub deleted: bool,
 }
 
 fn agent_creation_id<'de, D: serde::Deserializer<'de>>(

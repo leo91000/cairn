@@ -232,6 +232,15 @@ pub(crate) async fn run_scoped(s: &Arc<Service>, run: &str, request: Request) ->
         }
         return crate::plugins::command_response(s, request).await;
     }
+    if request.uri().path() == "/browser-profile" {
+        let granted = crate::mcps::granted_run(s, &bearer(&request)).await?;
+        if granted.as_deref() != Some(run) {
+            return Err(Error::unauthorized(
+                "Browser profile access expired or was revoked.",
+            ));
+        }
+        return crate::browser_profiles::channel_response(s, request).await;
+    }
     let endpoint = Endpoint::of(request.uri().path());
     if !matches!(
         endpoint,
@@ -1160,5 +1169,99 @@ fn management_operation_names_are_unique() {
     for tool in operations() {
         let name = tool["name"].as_str().unwrap();
         assert!(names.insert(name), "duplicate operation {name}");
+    }
+}
+
+#[cfg(test)]
+mod run_scoped_browser_tests {
+    use super::run_scoped;
+    use crate::{config::Config, service::Service};
+    use axum::{body::Body, http::Request};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn run_scoped_browser_profile_enforces_same_run_bearer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_test(dir.path());
+        cfg.public_url = "http://localhost:4310".into();
+        let s = Arc::new(Service::new(cfg).await.unwrap());
+        std::fs::create_dir_all(&s.config.home).unwrap();
+
+        let agent = s
+            .store
+            .agent(crate::config::MAIN_AGENT_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut updated = agent.clone();
+        updated.settings.access.browser = true;
+        s.store
+            .transaction(move |db| db.save_agent(&updated))
+            .await
+            .unwrap();
+
+        let run_a = crate::config::id();
+        let run_b = crate::config::id();
+        for run_id in [&run_a, &run_b] {
+            let chat = s
+                .chat_create(json!({ "agentId": crate::config::MAIN_AGENT_ID }))
+                .await
+                .unwrap();
+            let _ = chat;
+            let _ = run_id;
+        }
+        let chats = s.store.read(|db| db.conversations()).await.unwrap();
+        let (chat_a, chat_b) = (chats[0].id.clone(), chats[1].id.clone());
+        for chat_id in [&chat_a, &chat_b] {
+            s.chat_send(
+                chat_id,
+                json!({ "id": crate::config::id(), "text": "Browse test" }),
+            )
+            .await
+            .unwrap();
+        }
+        s.chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        for chat_id in [&chat_a, &chat_b] {
+            s.store
+                .change_run(
+                    chat_id,
+                    crate::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
+                )
+                .await
+                .unwrap();
+        }
+        let run_val_a = s.store.run(&chat_a).await.unwrap();
+        let run_val_b = s.store.run(&chat_b).await.unwrap();
+        let tok_a =
+            s.mcps.run_configuration(&s, &run_val_a).await.unwrap()["env"]["CAIRN_MCP_RUN_TOKEN"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let tok_b =
+            s.mcps.run_configuration(&s, &run_val_b).await.unwrap()["env"]["CAIRN_MCP_RUN_TOKEN"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+        let make_req = |token: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/browser-profile")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(json!({ "action": "pull_start" }).to_string()))
+                .unwrap()
+        };
+
+        // Cross-run bearer on run_a's channel must be rejected with 401.
+        let cross = run_scoped(&s, &chat_a, make_req(&tok_b)).await.unwrap_err();
+        assert_eq!(cross.status, 401);
+
+        // Matching bearer on run_a's channel succeeds.
+        let ok = run_scoped(&s, &chat_a, make_req(&tok_a)).await.unwrap();
+        assert_eq!(ok.status(), axum::http::StatusCode::OK);
     }
 }

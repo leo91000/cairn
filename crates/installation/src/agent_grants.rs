@@ -255,6 +255,7 @@ pub(crate) fn covers(
         && tools
         && (current.installation || !granted.installation)
         && (current.delegation || !granted.delegation)
+        && (current.browser || !granted.browser)
         && rank(&current.sandbox) >= rank(&granted.sandbox)
 }
 
@@ -271,6 +272,7 @@ CREATE TABLE agent_permissions(
  sandbox TEXT NOT NULL CHECK(sandbox IN ('yolo','workspace-write','read-only')),
  installation INTEGER NOT NULL CHECK(installation IN (0,1)),
  delegation INTEGER NOT NULL CHECK(delegation IN (0,1)),
+ browser INTEGER NOT NULL DEFAULT 0 CHECK(browser IN (0,1)),
  all_projects INTEGER NOT NULL CHECK(all_projects IN (0,1)),
  all_skills INTEGER NOT NULL CHECK(all_skills IN (0,1)),
  all_nodes INTEGER NOT NULL CHECK(all_nodes IN (0,1)),
@@ -354,22 +356,23 @@ fn permission_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Permissi
                 sandbox: row.get(2)?,
                 installation: row.get(3)?,
                 delegation: row.get(4)?,
-                projects: if row.get::<_, bool>(5)? {
+                browser: row.get(5)?,
+                projects: if row.get::<_, bool>(6)? {
                     None
                 } else {
                     Some(Vec::new())
                 },
-                skills: if row.get::<_, bool>(6)? {
+                skills: if row.get::<_, bool>(7)? {
                     None
                 } else {
                     Some(Vec::new())
                 },
-                nodes: if row.get::<_, bool>(7)? {
+                nodes: if row.get::<_, bool>(8)? {
                     None
                 } else {
                     Some(Vec::new())
                 },
-                mcps: if row.get::<_, bool>(8)? {
+                mcps: if row.get::<_, bool>(9)? {
                     None
                 } else {
                     Some(Vec::new())
@@ -383,8 +386,7 @@ fn permission_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Permissi
     ))
 }
 
-const PERMISSION_COLUMNS: &str =
-    "agent_id,backend,sandbox,installation,delegation,all_projects,all_skills,all_nodes,all_mcps";
+const PERMISSION_COLUMNS: &str = "agent_id,backend,sandbox,installation,delegation,browser,all_projects,all_skills,all_nodes,all_mcps";
 
 impl Db<'_> {
     pub(crate) fn agent_permissions(&self, id: &str) -> rusqlite::Result<Permissions> {
@@ -559,7 +561,7 @@ impl Db<'_> {
     pub(crate) fn save_permissions(&self, agent: &cairn_contracts::Agent) -> Result<()> {
         let id = agent.id.to_string();
         let access = &agent.settings.access;
-        self.0.prepare_cached("INSERT INTO agent_permissions VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(agent_id) DO UPDATE SET backend=excluded.backend,sandbox=excluded.sandbox,installation=excluded.installation,delegation=excluded.delegation,all_projects=excluded.all_projects,all_skills=excluded.all_skills,all_nodes=excluded.all_nodes,all_mcps=excluded.all_mcps")?.execute(rusqlite::params![id,access.backend,access.sandbox,access.installation,access.delegation,access.projects.is_none(),access.skills.is_none(),access.nodes.is_none(),access.mcps.is_none()])?;
+        self.0.prepare_cached("INSERT INTO agent_permissions(agent_id,backend,sandbox,installation,delegation,browser,all_projects,all_skills,all_nodes,all_mcps) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agent_id) DO UPDATE SET backend=excluded.backend,sandbox=excluded.sandbox,installation=excluded.installation,delegation=excluded.delegation,browser=excluded.browser,all_projects=excluded.all_projects,all_skills=excluded.all_skills,all_nodes=excluded.all_nodes,all_mcps=excluded.all_mcps")?.execute(rusqlite::params![id,access.backend,access.sandbox,access.installation,access.delegation,access.browser,access.projects.is_none(),access.skills.is_none(),access.nodes.is_none(),access.mcps.is_none()])?;
         for (delete, insert, selection) in [
             (
                 "DELETE FROM agent_projects WHERE agent_id=?",

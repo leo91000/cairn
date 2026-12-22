@@ -16,12 +16,15 @@ use tokio::{io::AsyncReadExt, sync::OnceCell};
 
 static BINARY: OnceCell<(String, u64)> = OnceCell::const_new();
 static TOOLS: OnceCell<(String, u64)> = OnceCell::const_new();
+static BROWSER: OnceCell<(String, u64)> = OnceCell::const_new();
 /// The supervisors' download limit for the tool bundle (deploy/nodes/native-host.py).
 const TOOLS_SIZE: u64 = 768 * 1024 * 1024;
+/// The supervisors' download limit for the Patchright browser bundle (ADR-0101).
+const BROWSER_SIZE: u64 = 512 * 1024 * 1024;
 /// The release contract between this manager and the native host supervisor
 /// (deploy/nodes/native-host.py), which outlives the runtimes it installs.
-/// Version 3 ships every coding engine in one tool bundle.
-const NATIVE_HOST_PROTOCOL: u64 = 3;
+/// Version 4 adds the content-addressed Patchright Chromium browser bundle.
+const NATIVE_HOST_PROTOCOL: u64 = 4;
 // Nodes can still have this update error saved when the manager upgrades.
 const PREVIOUS_SUPERVISOR_MESSAGE: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command, then restart cairn-native-node when it is idle.";
 
@@ -67,12 +70,16 @@ pub async fn metadata() -> Result<Value> {
     let tools = TOOLS
         .get_or_try_init(|| artifact_digest("/opt/cairn-native-tools.zip", TOOLS_SIZE))
         .await?;
+    let browser = BROWSER
+        .get_or_try_init(|| artifact_digest("/opt/cairn-native-browser.zip", BROWSER_SIZE))
+        .await?;
     Ok(json!({
         "sha256": digest, "size": size, "version": env!("CARGO_PKG_VERSION"),
         "os": "linux", "arch": "x86_64", "nativeHostProtocol": NATIVE_HOST_PROTOCOL,
         "runtimeId": std::env::var("APP_RUNTIME_ID").unwrap_or_else(|_| "development".into()),
         "binaryPath": "/internal/nodes/native-binary",
         "toolsPath": "/internal/nodes/native-tools", "toolsSha256": tools.0, "toolsSize": tools.1,
+        "browserPath": "/internal/nodes/native-browser", "browserSha256": browser.0, "browserSize": browser.1,
     }))
 }
 
@@ -117,6 +124,12 @@ pub async fn download(State(app): State<App>, request: Request) -> Result<Respon
     }
     let artifact = if path.ends_with("native-tools") {
         Some(("toolsSize", "toolsSha256", "/opt/cairn-native-tools.zip"))
+    } else if path.ends_with("native-browser") {
+        Some((
+            "browserSize",
+            "browserSha256",
+            "/opt/cairn-native-browser.zip",
+        ))
     } else if path.ends_with("native-binary") {
         Some(("size", "sha256", "/proc/self/exe"))
     } else {

@@ -23,6 +23,7 @@ const registry = {
   [claudeRelease]: { version: claudeVersion },
   'https://registry.npmjs.org/@anthropic-ai/claude-code/stable': { version: '2.1.352' },
   'https://registry.npmjs.org/@opencode/cli/latest': { version: '2.6.5' },
+  'https://registry.npmjs.org/patchright/latest': { version: '1.66.1' },
   'https://api.github.com/repos/cli/cli/releases/latest': { tag_name: 'v2.101.0', draft: false, prerelease: false },
   [antigravityManifest]: { version: '1.5.14', url: antigravityUrl('1.5.14'), sha512: antigravitySha512 },
 }
@@ -32,6 +33,7 @@ const resolved = {
   'claude': claudeVersion,
   'opencode': '2.6.5',
   'antigravity': '1.5.14',
+  'patchright': '1.66.1',
   'antigravity-url': antigravityUrl('1.5.14'),
   'antigravity-sha512': antigravitySha512,
 }
@@ -51,7 +53,7 @@ describe('application image tool versions', () => {
   it('resolves every agent tool without Dockerfile version defaults', async () => {
     expect(await buildVersions({ request: fixture() })).toEqual(resolved)
     const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')
-    for (const name of ['CODEX_VERSION', 'GH_VERSION', 'CLAUDE_VERSION', 'OPENCODE_VERSION', 'ANTIGRAVITY_VERSION']) {
+    for (const name of ['CODEX_VERSION', 'GH_VERSION', 'CLAUDE_VERSION', 'OPENCODE_VERSION', 'ANTIGRAVITY_VERSION', 'PATCHRIGHT_VERSION']) {
       expect(dockerfile).toMatch(new RegExp(`^ARG ${name}$`, 'm'))
       expect(dockerfile).toContain(`APP_${name}=$${name}`)
     }
@@ -103,6 +105,7 @@ describe('application image tool versions', () => {
       claude: 'CLAUDE_VERSION',
       opencode: 'OPENCODE_VERSION',
       antigravity: 'ANTIGRAVITY_VERSION',
+      patchright: 'PATCHRIGHT_VERSION',
     })) {
       const output = `\${{ needs.resolve.outputs.${tool} }}`
       expect(jobs.resolve.outputs[tool]).toBe(`\${{ steps.tools.outputs.${tool} }}`)
@@ -242,13 +245,14 @@ describe('application image tool versions', () => {
       { url: 'https://registry.npmjs.org/@openai/codex/latest', options: undefined },
       { url: claudeRelease, options: undefined },
       { url: 'https://registry.npmjs.org/@opencode/cli/latest', options: undefined },
+      { url: 'https://registry.npmjs.org/patchright/latest', options: undefined },
       { url: antigravityManifest, options: undefined },
       {
         url: 'https://api.github.com/repos/cli/cli/releases/latest',
         options: { headers: { Accept: 'application/vnd.github+json', authorization: 'Bearer fixture-token' } },
       },
     ]))
-    expect(requests).toHaveLength(5)
+    expect(requests).toHaveLength(6)
   })
 
   it('rejects unstable releases and failed discovery before building', async () => {
@@ -331,7 +335,7 @@ describe('build-versions command', () => {
       expect(result.status).toBe(0)
       expect(result.stderr).toBe('')
       expect(JSON.parse(result.stdout)).toEqual(resolved)
-      expect(readFileSync(output, 'utf8')).toBe(`existing=value\ncodex=0.159.0\ngh=2.101.0\nclaude=${claudeVersion}\nopencode=2.6.5\nantigravity=1.5.14\nantigravity-url=${antigravityUrl('1.5.14')}\nantigravity-sha512=${antigravitySha512}\n`)
+      expect(readFileSync(output, 'utf8')).toBe(`existing=value\ncodex=0.159.0\ngh=2.101.0\nclaude=${claudeVersion}\nopencode=2.6.5\nantigravity=1.5.14\npatchright=1.66.1\nantigravity-url=${antigravityUrl('1.5.14')}\nantigravity-sha512=${antigravitySha512}\n`)
     }
     finally {
       rmSync(directory, { recursive: true, force: true })

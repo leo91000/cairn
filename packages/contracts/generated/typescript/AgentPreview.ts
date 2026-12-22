@@ -2,4 +2,4 @@
 import type { AgentDelegationEffect } from './AgentDelegationEffect'
 import type { AgentPreviewRuns } from './AgentPreviewRuns'
 
-export interface AgentPreview { runs: AgentPreviewRuns, delegations: Array<AgentDelegationEffect> }
+export interface AgentPreview { runs: AgentPreviewRuns, delegations: Array<AgentDelegationEffect>, hookRules: Array<string> }

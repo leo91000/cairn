@@ -35,6 +35,15 @@ export const engines = {
   },
 }
 
+// Managed browser automation runtime (ADR-0101), resolved and pinned alongside
+// the coding engines without participating in coding-engine session rollbacks.
+export const browserTool = {
+  name: 'Patchright',
+  package: 'patchright',
+  channel: 'latest',
+  minimum: '1.66.1',
+}
+
 async function json(url, options = {}) {
   try {
     const response = await fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(15000) })
@@ -96,11 +105,12 @@ async function antigravityRelease(engine, { request }) {
 
 export async function buildVersions({ request = json, githubToken } = {}) {
   const githubRelease = request('https://api.github.com/repos/cli/cli/releases/latest', { headers: { Accept: 'application/vnd.github+json', ...(githubToken ? { authorization: `Bearer ${githubToken}` } : {}) } })
-  const [codex, claude, opencode, antigravity, github] = await Promise.all([
+  const [codex, claude, opencode, antigravity, patchright, github] = await Promise.all([
     engineVersion(engines.codex, { request }),
     engineVersion(engines.claude, { request }),
     engineVersion(engines.opencode, { request }),
     antigravityRelease(engines.antigravity, { request }),
+    engineVersion(browserTool, { request }),
     githubRelease,
   ])
   if (github.draft || github.prerelease)
@@ -112,6 +122,7 @@ export async function buildVersions({ request = json, githubToken } = {}) {
     claude,
     opencode,
     antigravity: antigravity.version,
+    patchright,
   }
   for (const version of Object.values(versions)) {
     if (typeof version !== 'string' || !stable.test(version))

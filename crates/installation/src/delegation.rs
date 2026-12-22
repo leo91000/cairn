@@ -265,7 +265,16 @@ fn require_coverage(db: &Db<'_>, current: &Value, agent: &Value) -> Result<()> {
                 || !crate::nodes::native_mode::reviewed(node, agent)
                 || crate::nodes::native_mode::reviewed(node, current)
         });
-    if !covers(current, agent) || !nodes || !live_grants || !administrator_reviews {
+    // Each agent owns an isolated encrypted browser profile with potentially distinct
+    // authenticated website sessions; cross-agent delegation must not cross profile boundaries.
+    let same_agent = text(current, "id") == text(agent, "id");
+    let browser_profile_isolated = same_agent || target_access["browser"] != true;
+    if !covers(current, agent)
+        || !nodes
+        || !live_grants
+        || !administrator_reviews
+        || !browser_profile_isolated
+    {
         return Err(Error::forbidden(
             "This agent has access the requesting agent does not have.",
         ));

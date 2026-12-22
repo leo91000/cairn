@@ -18,7 +18,7 @@ command, including after changing directories in a noninteractive shell.
 | Files and archives | zip/unzip, tar, xz, zstd, bzip2, rsync, patch, diff, less |
 | Diagnostics | ps, lsof, strace (subject to the agent's sandbox) |
 | Documents and media | Poppler (`pdftotext`, `pdftoppm`), ImageMagick, ffmpeg |
-| Coding and browsers | Codex; existing Chromium, Firefox and WebKit provisioning |
+| Coding and browsers | Codex, Claude Code, OpenCode, Antigravity; managed Patchright Chromium MCP (`cairn_browser`, `/opt/cairn-browser`) when granted; existing Chromium, Firefox and WebKit OS dependencies |
 
 `deploy/toolkit/tools.json` defines the global update channels. Its sibling
 `versions.json` pins the initial build. The installer generates the global mise

@@ -76,6 +76,18 @@ fn wire_integer<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i64
     Ok(count)
 }
 
+pub(crate) fn optional_wire_integer<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    let value = Option::<i64>::deserialize(deserializer)?;
+    if let Some(count) = value
+        && !(0..=9_007_199_254_740_991).contains(&count)
+    {
+        return Err(serde::de::Error::custom("Integer exceeds the wire range"));
+    }
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

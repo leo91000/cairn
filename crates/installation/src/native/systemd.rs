@@ -859,6 +859,12 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
         path_property(launch.temporary)?
     ));
     property("ReadWritePaths=+/tmp".into());
+    if !administrator {
+        // Give each protected native unit its own RAM-backed tmpfs at /dev/shm so
+        // decrypted browser profiles never touch disk and are discarded on exit.
+        property("TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev".into());
+        property("ReadWritePaths=+/dev/shm".into());
+    }
     if let (Some(docker_data), Some(docker_runtime)) = (launch.docker_data, launch.docker_runtime) {
         for (source, target) in [
             (docker_data.to_owned(), "/var/lib/cairn-docker"),
@@ -923,6 +929,15 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
         "BindReadOnlyPaths={}:/opt/cairn-native-tools",
         path_property(&tools)?
     ));
+    let has_browser = if let Some(browser) = browser_bundle()? {
+        property(format!(
+            "BindReadOnlyPaths={}:/opt/cairn-browser",
+            path_property(&browser)?
+        ));
+        true
+    } else {
+        false
+    };
     property(format!(
         "BindReadOnlyPaths={}:/run/cairn-plan.json",
         path_property(&launch.root.with_extension("plan.json"))?
@@ -983,6 +998,9 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
         ]
         .map(String::from),
     );
+    if has_browser {
+        args.push("--setenv=CAIRN_BROWSER_DIR=/opt/cairn-browser".into());
+    }
     if launch.conversation.is_some() {
         args.extend(
             [
@@ -1053,6 +1071,23 @@ pub fn tools(runtime: &str) -> Result<PathBuf> {
         ));
     }
     Ok(current)
+}
+
+pub fn browser_bundle() -> Result<Option<PathBuf>> {
+    browser_bundle_from(std::env::var("CAIRN_NATIVE_BROWSER").ok().as_deref())
+}
+
+fn browser_bundle_from(configured: Option<&str>) -> Result<Option<PathBuf>> {
+    let Some(configured) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(configured);
+    if !path.join("manifest.json").is_file() || !path.join("mcp-server.mjs").is_file() {
+        return Err(Error::conflict(
+            "Native browser bundle is incomplete; reinstall the current component bundle.",
+        ));
+    }
+    Ok(Some(path))
 }
 
 const FREEZER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1467,5 +1502,26 @@ mod tests {
         )
         .await;
         assert_eq!(unexpected.unwrap_err().status, 503);
+    }
+
+    #[test]
+    fn browser_bundle_validates_env_and_required_files() {
+        // Unset or whitespace-only disables native browser mounting cleanly.
+        assert_eq!(browser_bundle_from(None).unwrap(), None);
+        assert_eq!(browser_bundle_from(Some("   ")).unwrap(), None);
+
+        // Incomplete bundle returns 409 Conflict.
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_str().unwrap();
+        let missing = browser_bundle_from(Some(dir_str)).unwrap_err();
+        assert_eq!(missing.status, 409);
+
+        // Complete bundle with manifest.json and mcp-server.mjs succeeds.
+        std::fs::write(dir.path().join("manifest.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("mcp-server.mjs"), "").unwrap();
+        assert_eq!(
+            browser_bundle_from(Some(dir_str)).unwrap(),
+            Some(dir.path().to_path_buf())
+        );
     }
 }

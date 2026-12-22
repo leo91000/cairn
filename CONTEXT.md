@@ -326,3 +326,9 @@ Un exécutable du serveur qu’un package liste dans son manifeste et que le pro
 approuve avec lui. Cairn le lance sans shell, avec un environnement vide et, au besoin,
 les secrets de l’instance en variables d’environnement. Il s’exécute hors du bac à
 sable Luau.
+
+**Profil navigateur d’un agent** :
+L’état persistant (cookies et stockage local) du navigateur Patchright d’un agent autorisé,
+chiffré au repos dans le stockage privé de l’installation et réutilisé entre ses
+conversations. Un seul tour actif le détient à la fois ; ni ses cookies ni son stockage
+n’apparaissent dans les conversations, les journaux ou les livrables publics.

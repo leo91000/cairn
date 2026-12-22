@@ -228,6 +228,10 @@ crate::capabilities::operations! {
         "Whether avatar generation is configured; no account details are returned.";
     "list_agent_accounts", "read", AgentInput => ListAgentAccountsOutput,
         "List the member accounts the owner allowed to use an agent; the owner uses every agent. Only the owner gives or removes this access, from the apps.";
+    "get_agent_browser_profile", "read", AgentInput => AgentBrowserProfile,
+        "Read non-sensitive status metadata for an agent's encrypted persistent Patchright browser profile (enabled, saved state, active use, size, timestamps). Never returns cookies or storage.";
+    "delete_agent_browser_profile", "manage", AgentInput => DeleteAgentBrowserProfileOutput,
+        "Delete an agent's encrypted persistent browser profile when not in use by an active conversation.";
     "generate_agent_avatar", "manage", AgentInput => Agent,
         "Schedule an agent portrait. Read get_agent for generation status.";
 }
@@ -366,16 +370,41 @@ impl AgentOperation {
             "delete_agent" => {
                 let input: AgentInput = decode(input)?;
                 let id = input.agent_id.to_string();
-                s.store
-                    .transaction(move |db| {
-                        authorization.authorize(db)?;
-                        crate::error::required(db.agent(&id)?, "Agent not found")?;
-                        crate::service::ensure_removable(db, "agents", &id)?;
-                        crate::service::forget_agent(db, &id)?;
-                        db.remove_agent(&id)
-                    })
-                    .await?;
+                crate::browser_profiles::BrowserProfiles::remove_with_agent(
+                    s,
+                    id.clone(),
+                    move |service| async move {
+                        service
+                            .store
+                            .transaction(move |db| {
+                                authorization.authorize(db)?;
+                                crate::error::required(db.agent(&id)?, "Agent not found")?;
+                                crate::service::ensure_removable(db, "agents", &id)?;
+                                crate::service::forget_agent(db, &id)?;
+                                db.remove_agent(&id)
+                            })
+                            .await?;
+                        Ok(((), true))
+                    },
+                )
+                .await?;
                 Ok(serde_json::to_value(DeleteAgentOutput { deleted: true })?)
+            }
+            "get_agent_browser_profile" => {
+                let input: AgentInput = decode(input)?;
+                Ok(serde_json::to_value(
+                    s.browser_profiles
+                        .status(s, input.agent_id, authorization)
+                        .await?,
+                )?)
+            }
+            "delete_agent_browser_profile" => {
+                let input: AgentInput = decode(input)?;
+                Ok(serde_json::to_value(
+                    s.browser_profiles
+                        .delete(s, input.agent_id, authorization)
+                        .await?,
+                )?)
             }
             "list_agent_accounts" => {
                 let input: AgentInput = decode(input)?;

@@ -316,6 +316,53 @@ impl RunConfiguration {
             },
         );
     }
+
+    fn add_browser(
+        &mut self,
+        origin: &str,
+        token: &str,
+        propagate_dir: bool,
+        firecracker_vm: bool,
+    ) {
+        let mut env = BTreeMap::from([
+            (
+                crate::plugins::cli::ORIGIN_ENV.to_owned(),
+                origin.to_owned(),
+            ),
+            (RUN_TOKEN_ENV.to_owned(), token.to_owned()),
+        ]);
+        if firecracker_vm {
+            // Firecracker microVMs run without Chrome's SUID/userns sandbox; pass the
+            // hint explicitly so engines that filter stdio MCP env (like Codex) launch
+            // Chromium without a wasted failed-sandbox retry. Native nodes leave this
+            // unset so Chromium keeps its inner sandbox whenever supported.
+            env.insert("CAIRN_BROWSER_NO_SANDBOX".to_owned(), "1".to_owned());
+        } else if propagate_dir {
+            if let Ok(dir) = std::env::var(crate::browser_profiles::BROWSER_DIR_ENV)
+                && !dir.trim().is_empty()
+            {
+                env.insert(crate::browser_profiles::BROWSER_DIR_ENV.to_owned(), dir);
+            }
+            if let Ok(no_sandbox) = std::env::var("CAIRN_BROWSER_NO_SANDBOX")
+                && !no_sandbox.trim().is_empty()
+            {
+                env.insert("CAIRN_BROWSER_NO_SANDBOX".to_owned(), no_sandbox);
+            }
+        }
+        self.native.servers.insert(
+            "cairn_browser".into(),
+            crate::coding_agent::mcp::Server::Stdio {
+                command: "cairn".into(),
+                args: vec!["browser-mcp".into()],
+                env,
+                enabled_tools: None,
+                tools: crate::browser_profiles::BROWSER_TOOLS
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect(),
+            },
+        );
+    }
 }
 
 /// Tools exposed to the agent: its per-connection selection, restricted to the
@@ -1316,6 +1363,11 @@ impl Mcps {
         if installation {
             configuration.add_internal(origin, "cairn_installation", "/mcp-installation", None);
         }
+        if access["browser"] == true && !planning {
+            let local_host = origin != crate::microvm::mcp::ORIGIN;
+            let firecracker_vm = !local_host && access["backend"] == "firecracker";
+            configuration.add_browser(origin, &token, local_host, firecracker_vm);
+        }
         configuration.env.insert(RUN_TOKEN_ENV, token.clone());
         let grant = RunGrant {
             run_id: text(run, "chatId").to_owned(),
@@ -1378,6 +1430,7 @@ impl Mcps {
     }
 
     pub async fn revoke_run(&self, s: &Service, id: &str) -> Result<()> {
+        s.browser_profiles.release_for_run(id);
         let id = id.to_owned();
         s.store.write(move |db| db.revoke_mcp_run(&id)).await
     }

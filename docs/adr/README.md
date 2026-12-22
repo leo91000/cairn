@@ -109,6 +109,7 @@ for current behavior.
 | 0098 | [Forker une conversation à partir de ses messages](0098-conversation-forks.md) |
 | 0099 | [La fin d'un tour vaut achèvement ; seul le blocage se déclare](0099-implicit-completion.md) |
 | 0100 | [Partager automatiquement le débit du pool natif](0100-native-io-sharing.md) |
+| 0101 | [Navigateur Patchright fourni par Cairn et profils persistants chiffrés](0101-patchright-browser-for-agents.md) |
 
 ## Renumbered collisions
 

@@ -11,6 +11,7 @@ const environment = {
   claude: 'APP_CLAUDE_VERSION',
   opencode: 'APP_OPENCODE_VERSION',
   antigravity: 'APP_ANTIGRAVITY_VERSION',
+  patchright: 'APP_PATCHRIGHT_VERSION',
 }
 const manifests = [
   'application/vnd.oci.image.index.v1+json',

@@ -18,12 +18,27 @@ SPEC.loader.exec_module(host)
 
 
 def release(**changes):
-    value = dict(sha256='a' * 64, toolsSha256='b' * 64, size=3, toolsSize=3,
-                 os='linux', arch='x86_64', nativeHostProtocol=3,
+    value = dict(sha256='a' * 64, toolsSha256='b' * 64, browserSha256='c' * 64,
+                 size=3, toolsSize=3, browserSize=3,
+                 os='linux', arch='x86_64', nativeHostProtocol=4,
                  runtimeId='synthetic-runtime',
-                 binaryPath='/internal/nodes/native-binary', toolsPath='/internal/nodes/native-tools')
+                 binaryPath='/internal/nodes/native-binary',
+                 toolsPath='/internal/nodes/native-tools',
+                 browserPath='/internal/nodes/native-browser')
     value.update(changes)
     return value
+
+
+def write_browser_bundle(archive, files=None, **manifest):
+    files = files or {'mcp-server.mjs': b'// mcp', 'browsers/chromium/chrome': b'bin'}
+    entries = []
+    with zipfile.ZipFile(archive, 'w') as bundle:
+        for rel, payload in files.items():
+            mode = '0555' if rel.endswith('chrome') else '0444'
+            entries.append(dict(path=rel, size=len(payload), mode=mode, sha256=hashlib.sha256(payload).hexdigest()))
+            bundle.writestr(rel, payload)
+        bundle.writestr('manifest.json', json.dumps(dict(version=1, os='linux', arch='x86_64', patchright='1.66.1', files=entries, **manifest)))
+    return entries
 
 
 def write_bundle(archive, files, **manifest):
@@ -190,10 +205,16 @@ class NativeHostTests(unittest.TestCase):
         stage.mkdir()
         binary = b'#!/bin/sh\nexit 0\n'
         write_bundle(stage / 'tools.zip', {**{name: b'tool' for name in TOOLS}, 'agy': b'antigravity'})
-        payloads = {'/internal/nodes/native-binary': binary, '/internal/nodes/native-tools': (stage / 'tools.zip').read_bytes()}
+        write_browser_bundle(stage / 'browser.zip')
+        payloads = {
+            '/internal/nodes/native-binary': binary,
+            '/internal/nodes/native-tools': (stage / 'tools.zip').read_bytes(),
+            '/internal/nodes/native-browser': (stage / 'browser.zip').read_bytes(),
+        }
         digest = lambda data: hashlib.sha256(data).hexdigest()
         metadata = release(sha256=digest(binary), size=len(binary),
-                         toolsSha256=digest(payloads['/internal/nodes/native-tools']), toolsSize=len(payloads['/internal/nodes/native-tools']))
+                         toolsSha256=digest(payloads['/internal/nodes/native-tools']), toolsSize=len(payloads['/internal/nodes/native-tools']),
+                         browserSha256=digest(payloads['/internal/nodes/native-browser']), browserSize=len(payloads['/internal/nodes/native-browser']))
         requested = []
 
         def request(_manager, endpoint, _payload=None, _token=None):
@@ -402,7 +423,7 @@ class NativeHostTests(unittest.TestCase):
         self.assertIn('restart cairn-native-node', error.exception.diagnostic)
         self.assertNotIn('synthetic-private-credential', error.exception.diagnostic)
         with self.assertRaises(host.PrerequisiteError):
-            host.validate_release(release(nativeHostProtocol=4))
+            host.validate_release(release(nativeHostProtocol=5))
         with patch.object(host.HTTP, 'open', side_effect=refusal), self.assertRaises(host.urllib.error.HTTPError):
             host.json_request('https://manager.test', '/internal/nodes/maintenance')
 
@@ -592,7 +613,7 @@ class NativeHostTests(unittest.TestCase):
 
             def open_release(request, timeout):
                 self.assertEqual(request.selector, '/internal/nodes/native-release')
-                self.assertEqual(json.loads(request.data), {'nativeHostProtocol': 3})
+                self.assertEqual(json.loads(request.data), {'nativeHostProtocol': 4})
                 if len(delays) == len(outcomes):
                     host.STOP = True
                     return io.BytesIO(json.dumps(current).encode())
@@ -669,7 +690,7 @@ class NativeHostTests(unittest.TestCase):
                     nonlocal maintenance
                     if path.endswith('/native-release'):
                         # The manager learns that this supervisor speaks the current protocol.
-                        self.assertEqual({'nativeHostProtocol': 3}, body)
+                        self.assertEqual({'nativeHostProtocol': 4}, body)
                         return candidate_release
                     self.assertEqual(token, 'synthetic-node-token')
                     if body['action'] == 'drain':
@@ -1678,6 +1699,235 @@ host.offline_pool_operation(lambda _: host.checked(sys.executable, '-c', *sys.ar
         host.save_migration(dict(phase='complete', activated=True))
         with self.assertRaisesRegex(host.MigrationError, 'opened the XFS pool'):
             host.rollback_pool(pool_arguments())
+
+    def _make_browser_zip(self, destination, files):
+        manifest_files = []
+        with zipfile.ZipFile(destination, 'w') as archive:
+            for rel_path, content, mode in files:
+                manifest_files.append(dict(
+                    path=rel_path,
+                    size=len(content),
+                    mode=mode,
+                    sha256=hashlib.sha256(content).hexdigest(),
+                ))
+                archive.writestr(rel_path, content)
+            manifest = dict(version=1, os='linux', arch='x86_64', patchright='1.66.1', files=manifest_files)
+            archive.writestr('manifest.json', json.dumps(manifest))
+        return hashlib.sha256(destination.read_bytes()).hexdigest(), destination.stat().st_size
+
+    def test_browser_bundle_unpack_verify_reuse_and_gc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive_a = root / 'browser-a.zip'
+            sha_a, size_a = self._make_browser_zip(archive_a, [
+                ('mcp-server.mjs', b'console.log("v1")\n', '0444'),
+                ('browsers/chromium/chrome', b'#!/bin/sh\n', '0555'),
+            ])
+            archive_b = root / 'browser-b.zip'
+            sha_b, size_b = self._make_browser_zip(archive_b, [
+                ('mcp-server.mjs', b'console.log("v2")\n', '0444'),
+                ('browsers/chromium/chrome', b'#!/bin/sh\n#v2\n', '0555'),
+            ])
+
+            install_dir = root / 'install'
+            with patch.object(host, 'INSTALL', install_dir):
+                # unpack_browser + verify_browser
+                target_a = install_dir / 'browsers' / sha_a
+                host.unpack_browser(archive_a, target_a)
+                host.verify_browser(target_a)
+                self.assertEqual((target_a / 'mcp-server.mjs').read_bytes(), b'console.log("v1")\n')
+
+                # Tampered file fails verify_browser
+                (target_a / 'mcp-server.mjs').chmod(0o644)
+                (target_a / 'mcp-server.mjs').write_bytes(b'tampered')
+                with self.assertRaises(ValueError):
+                    host.verify_browser(target_a)
+
+                # Re-install clean copy via ensure_browser and confirm cache reuse
+                host.shutil.rmtree(target_a)
+                release_a = dict(
+                    os='linux', arch='x86_64', nativeHostProtocol=host.NATIVE_HOST_PROTOCOL,
+                    runtimeId='1' * 64,
+                    binaryPath='/internal/nodes/native-binary', sha256='a' * 64, size=10,
+                    toolsPath='/internal/nodes/native-tools', toolsSha256='b' * 64, toolsSize=10,
+                    browserPath='/internal/nodes/native-browser', browserSha256=sha_a, browserSize=size_a,
+                )
+                downloads = []
+                def fake_download(manager, release, temporary, kind='browser', code=None, token=None):
+                    sha = release['browserSha256']
+                    downloads.append(sha)
+                    dest = temporary / 'browser.zip'
+                    host.shutil.copyfile(archive_a if sha == sha_a else archive_b, dest)
+                    return dest
+
+                with patch.object(host, 'download', side_effect=fake_download):
+                    first = host.ensure_browser('https://mgr.example', release_a)
+                    second = host.ensure_browser('https://mgr.example', release_a)
+                self.assertEqual(first, second)
+                self.assertEqual(downloads, [sha_a])
+
+                # Browser-only update reuses binary + tools artifacts instead of failing
+                versions = install_dir / 'versions'
+                v1_dir = versions / host.version_name(release_a)
+                (v1_dir / 'tools/bin').mkdir(parents=True)
+                (v1_dir / 'cairn').write_bytes(b'bin')
+                (v1_dir / 'release.json').write_text(json.dumps(release_a))
+                (v1_dir / 'tools/manifest.json').write_text(json.dumps(dict(version=1, os='linux', arch='x86_64', files=[])))
+
+                release_b = dict(release_a, runtimeId='2' * 64, browserSha256=sha_b, browserSize=size_b)
+                temp_dir = root / 'stage'
+                temp_dir.mkdir()
+                with patch.object(host, 'verify_installed', return_value=dict(version=1, os='linux', arch='x86_64', files=[])):
+                    reused = host.reuse_artifacts(versions, release_b, temp_dir)
+                self.assertTrue(reused)
+                self.assertTrue((temp_dir / 'cairn').is_file())
+
+                # collect_versions prunes unreferenced browser cache directories
+                v2_dir = versions / host.version_name(release_b)
+                v2_dir.mkdir(parents=True)
+                (v2_dir / 'release.json').write_text(json.dumps(release_b))
+                with patch.object(host, 'download', side_effect=fake_download):
+                    host.ensure_browser('https://mgr.example', release_b)
+                (install_dir / 'current').symlink_to(v2_dir)
+                with patch.object(host, 'ROOT', root / 'state-root'):
+                    host.collect_versions(v2_dir)
+                self.assertFalse((install_dir / 'browsers' / sha_a).exists())
+                self.assertTrue((install_dir / 'browsers' / sha_b).exists())
+
+    def test_unpack_browser_sets_0755_on_nested_dirs_under_umask_0077(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / 'browser.zip'
+            files = [
+                ('mcp-server.mjs', b'console.log("mcp")\n', '0444'),
+                ('lib/session.mjs', b'export const ok = true;\n', '0444'),
+                ('browsers/chromium-1/chrome', b'#!/bin/sh\nexit 0\n', '0555'),
+            ]
+            manifest = dict(
+                version=1,
+                os='linux',
+                arch='x86_64',
+                patchright='1.66.1',
+                files=[
+                    dict(path=p, size=len(c), mode=m, sha256=hashlib.sha256(c).hexdigest())
+                    for p, c, m in files
+                ],
+            )
+            with zipfile.ZipFile(archive, 'w') as zf:
+                zf.writestr('manifest.json', json.dumps(manifest))
+                for p, c, _ in files:
+                    zf.writestr(p, c)
+
+            destination = root / 'unpacked'
+            previous_umask = os.umask(0o077)
+            try:
+                host.unpack_browser(archive, destination)
+            finally:
+                os.umask(previous_umask)
+
+            for directory in (destination, destination / 'lib', destination / 'browsers', destination / 'browsers/chromium-1'):
+                self.assertEqual(host.stat.S_IMODE(directory.stat().st_mode), 0o755, f'{directory} must be traversable under UMask=0077')
+            self.assertEqual(host.stat.S_IMODE((destination / 'lib/session.mjs').stat().st_mode), 0o444)
+            self.assertEqual(host.stat.S_IMODE((destination / 'browsers/chromium-1/chrome').stat().st_mode), 0o555)
+
+    def test_prepare_handles_browser_only_update_at_same_runtime_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / 'install'
+
+            def make_browser_zip(name, body):
+                archive = root / name
+                content = body.encode()
+                manifest = dict(
+                    version=1,
+                    os='linux',
+                    arch='x86_64',
+                    patchright='1.66.1',
+                    files=[dict(path='mcp-server.mjs', size=len(content), mode='0444', sha256=hashlib.sha256(content).hexdigest())],
+                )
+                with zipfile.ZipFile(archive, 'w') as zf:
+                    zf.writestr('manifest.json', json.dumps(manifest))
+                    zf.writestr('mcp-server.mjs', content)
+                raw = archive.read_bytes()
+                return archive, hashlib.sha256(raw).hexdigest(), len(raw)
+
+            archive_a, sha_a, size_a = make_browser_zip('browser-a.zip', 'v1')
+            archive_b, sha_b, size_b = make_browser_zip('browser-b.zip', 'v2')
+            release_a = dict(
+                os='linux', arch='x86_64', nativeHostProtocol=host.NATIVE_HOST_PROTOCOL,
+                runtimeId='same-commit-sha',
+                binaryPath='/internal/nodes/native-binary', sha256='a' * 64, size=10,
+                toolsPath='/internal/nodes/native-tools', toolsSha256='b' * 64, toolsSize=10,
+                browserPath='/internal/nodes/native-browser', browserSha256=sha_a, browserSize=size_a,
+            )
+            release_b = dict(release_a, browserSha256=sha_b, browserSize=size_b)
+            self.assertNotEqual(host.version_name(release_a), host.version_name(release_b))
+
+            with patch.object(host, 'INSTALL', install_dir):
+                versions = install_dir / 'versions'
+                v1_dir = versions / host.version_name(release_a)
+                (v1_dir / 'tools/bin').mkdir(parents=True)
+                (v1_dir / 'cairn').write_bytes(b'bin')
+                (v1_dir / 'release.json').write_text(json.dumps(release_a))
+                (v1_dir / 'tools/manifest.json').write_text(json.dumps(dict(version=1, os='linux', arch='x86_64', files=[])))
+
+                downloads = []
+
+                def fake_download(manager, release, temporary, tools=False, kind=None, code=None, token=None):
+                    downloads.append(kind or ('tools' if tools else 'binary'))
+                    self.assertEqual(kind, 'browser')
+                    dest = temporary / 'browser.zip'
+                    host.shutil.copyfile(archive_b, dest)
+                    return dest
+
+                with patch.object(host, 'verify_installed', return_value=dict(version=1, os='linux', arch='x86_64', files=[])), \
+                     patch.object(host, 'download', side_effect=fake_download), \
+                     patch.object(host.subprocess, 'run') as mock_run:
+                    v2_dir = host.prepare('https://mgr.example', release_b)
+
+                self.assertEqual(v2_dir, versions / host.version_name(release_b))
+                self.assertEqual(downloads, ['browser'])
+                self.assertEqual(json.loads((v2_dir / 'release.json').read_text())['browserSha256'], sha_b)
+                self.assertTrue((install_dir / 'browsers' / sha_b / 'mcp-server.mjs').is_file())
+                mock_run.assert_called_once()
+
+    def test_workload_probe_qualifies_browser_runtime_under_workload_user(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            install_dir = root / 'install'
+            version_dir = install_dir / 'versions/v1'
+            (version_dir / 'tools').mkdir(parents=True)
+            (version_dir / 'tools/manifest.json').write_text(json.dumps(dict(
+                version=1, os='linux', arch='x86_64',
+                files=[{'path': 'bin/' + name} for name in TOOLS],
+            )))
+            browser_sha = 'e' * 64
+            (version_dir / 'release.json').write_text(json.dumps(release(browserSha256=browser_sha)))
+            with patch.object(host, 'INSTALL', install_dir), \
+                    patch.object(host.pwd, 'getpwnam', return_value=Mock(pw_uid=1234, pw_gid=5678)), \
+                    patch.object(host.os, 'chown'), \
+                    patch.object(host.subprocess, 'run') as run:
+                host.verify_workload_tools(version_dir)
+            browser_call = next(
+                call for call in run.call_args_list
+                if call.args[0] == [str(version_dir / 'cairn'), 'browser-mcp', '--check']
+            )
+            self.assertEqual(str(install_dir / 'browsers' / browser_sha), browser_call.kwargs['env']['CAIRN_BROWSER_DIR'])
+            self.assertEqual(1234, browser_call.kwargs['user'])
+            self.assertEqual(5678, browser_call.kwargs['group'])
+
+    def test_unpack_browser_rejects_traversal_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_zip = root / 'bad.zip'
+            with zipfile.ZipFile(bad_zip, 'w') as archive:
+                archive.writestr('manifest.json', json.dumps(dict(
+                    version=1, os='linux', arch='x86_64', patchright='1.66.1',
+                    files=[dict(path='../escape.mjs', size=1, mode='0444', sha256=hashlib.sha256(b'x').hexdigest())],
+                )))
+                archive.writestr('../escape.mjs', b'x')
+            with self.assertRaises(ValueError):
+                host.unpack_browser(bad_zip, root / 'out')
 
 
 if __name__ == '__main__':
