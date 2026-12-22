@@ -133,8 +133,8 @@ class DiagnosticsTests(unittest.TestCase):
                         )
                         connection = types.SimpleNamespace(request=lambda *a, **kw: requests.append((a, kw)),
                                                            getresponse=lambda: response, close=lambda: closures.append(True))
-                        host = types.SimpleNamespace(UnixControllerConnection=lambda *a, **kw: connection)
-                        namespace = dict(host=host, state=Path('/synthetic'), token='private-request-token', json=json, urllib=urllib)
+                        namespace = dict(FixtureControllerConnection=lambda *a, **kw: connection,
+                                         state=Path('/synthetic'), token='private-request-token', json=json, urllib=urllib)
                         exec(api, namespace)
                         output = io.StringIO()
                         with contextlib.redirect_stdout(output), patch('builtins.print', side_effect=failure) if failure else contextlib.nullcontext():
