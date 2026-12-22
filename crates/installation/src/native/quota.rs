@@ -381,6 +381,15 @@ fn probe_allocation_unit(path: &Path, device: u64) -> Option<u64> {
     (unit > 0).then_some(unit)
 }
 
+/// A private archive directory can have its own inherited XFS extent
+/// hint. Do not retain one cache entry per short-lived staging inode.
+pub(super) fn staging_allocation_unit(path: &Path) -> Option<u64> {
+    let directory = open(path).ok()?;
+    let device = directory.metadata().ok()?.dev();
+    probe_allocation_unit(path, device)
+        .or_else(|| read_allocation_unit(&directory, device, &pool_identity(&directory).ok()?))
+}
+
 /// Ordinary block size can understate an allocation cluster. Measure an extent
 /// when possible and recover geometry from the actual mount when it cannot allocate.
 pub(super) fn observed_allocation_unit(path: &Path) -> Option<u64> {

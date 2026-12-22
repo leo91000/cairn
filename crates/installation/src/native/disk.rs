@@ -46,6 +46,10 @@ async fn staging_lock_path(state: &Path, run: &str) -> Result<PathBuf> {
     Ok(locks.join(run))
 }
 
+pub(crate) fn archive_allocation_unit(directory: &Path) -> Result<u64> {
+    super::quota::staging_allocation_unit(directory).ok_or_else(super::ingress::capacity_refusal)
+}
+
 pub(crate) const METADATA_RESERVE: u64 = MIB;
 
 pub(crate) fn available(limit: u64, used: u64) -> u64 {
@@ -336,6 +340,31 @@ pub(crate) fn usage_scans_of(state: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+// A receipt and its staged inodes must be inventoried together. After a
+// hard-link publication, deleting the tree before the receipt could charge
+// both the promise and the cache object. This leaf lock is synchronous on
+// both sides. Never hold it across an await or acquire storage underneath it.
+struct ReceiptInventory(std::fs::File);
+
+impl ReceiptInventory {
+    fn read(state: &Path) -> Result<Option<Self>> {
+        let directory = match std::fs::File::open(state.join("native-preparations")) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        directory.lock_shared()?;
+        Ok(Some(Self(directory)))
+    }
+}
+
+impl Drop for ReceiptInventory {
+    fn drop(&mut self) {
+        // Release ownership even if a concurrent fork inherited the descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Count file-backed staging conservatively and charge retained files
 /// by allocated bytes. Mounted views refer to those same blocks and add no charge.
 /// Base contents live on the data pool and are counted there; `native-bases`
@@ -394,7 +423,12 @@ fn measure_usage(
     let mut used = 0u64;
     let mut dedicated_pool = None;
     let mut commitments = AllowanceCommitments::default();
-    if include_reservations {
+    // Heartbeats sample unspent claims before actual usage. Once a ZIP
+    // earns physical credit it must stay visible somewhere throughout that
+    // walk too, even though the walk does not add the reservations.
+    let inventory = ReceiptInventory::read(state)?;
+    let mut staged_roots = Vec::new();
+    if include_reservations && inventory.is_some() {
         for (path, reservation) in preparations(state)? {
             let mut unspent_pool_staging = None;
             let materialized = match &reservation.staging {
@@ -409,6 +443,18 @@ fn measure_usage(
                         // On this device the later statvfs includes written
                         // blocks, including non-pathname allocations.
                         0
+                    } else if reservation.bytes != 0
+                        && let Some(root) = staging.inventory_root()?
+                    {
+                        // A bounded tree may gain files or move into place
+                        // between passes. Count its maximum once and retain
+                        // the inode so it cannot be reused under the scan.
+                        use std::os::fd::AsRawFd;
+                        let pinned = PathBuf::from(format!("/proc/self/fd/{}/.", root.as_raw_fd()));
+                        let bytes = size(&pinned, false, &mut seen)?;
+                        seen.insert((root.metadata()?.dev(), staging.inode));
+                        staged_roots.push(root);
+                        bytes
                     } else {
                         size(&staging.path, false, &mut seen)?
                     }
@@ -432,6 +478,8 @@ fn measure_usage(
         }
     }
     used = used.saturating_add(size(data, false, &mut seen)?);
+    drop(staged_roots);
+    drop(inventory);
     for entry in std::fs::read_dir(state)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -540,6 +588,7 @@ pub(crate) struct Preparation {
     path: PathBuf,
     lease: PathBuf,
     _owner: crate::file_lock::Guard,
+    linked_publication: Option<ReceiptInventory>,
     pub bytes: u64,
     staging: Option<StagingReceipt>,
 }
@@ -592,6 +641,45 @@ impl StagingReceipt {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
         }
+    }
+
+    // Initial seed publication renames the tree before syncing the parent.
+    // Reconcile that window by the recorded identity, never by name alone.
+    fn inventory_root(&self) -> Result<Option<std::fs::File>> {
+        use std::os::unix::fs::DirEntryExt;
+        match self.open() {
+            Ok(root) => return Ok(self.owns(&root)?.then_some(root)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let entries = match std::fs::read_dir(self.path.parent().expect("validated staging parent"))
+        {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.ino() != self.inode
+                || !entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| crate::validation::uuid(name).is_ok())
+            {
+                continue;
+            }
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(entry.path())
+            {
+                Ok(root) if self.owns(&root)? => return Ok(Some(root)),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(None)
     }
 
     fn validate_location(&self, parent: &Path) -> Result<()> {
@@ -660,10 +748,13 @@ impl PreparationProgress {
             return Ok(());
         }
         claim.remaining = remaining;
-        // Progress is only needed by concurrent writers. A crash reaps the
-        // owner's reservation, so an atomic replacement needs no flush here.
         let mut file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
         file.write_all(&serde_json::to_vec(&record)?)?;
+        // Recovery can use either progress value, but both versions must
+        // contain a readable staging identity before the rename can persist.
+        if record.staging.is_some() {
+            file.as_file().sync_all()?;
+        }
         file.persist(&self.path).map_err(|error| error.error)?;
         Ok(())
     }
@@ -722,6 +813,22 @@ impl Preparation {
         staging: &Path,
         workload_attempt: Option<&str>,
     ) -> Result<Self> {
+        Self::reserve_staging_with_credit(state, attempt, bytes, data, staging, workload_attempt, 0)
+            .await
+    }
+
+    /// The caller has already measured this private directory's allocated
+    /// blocks. Keep the logical commitment intact while charging only the
+    /// unwritten portion physically from the very first durable receipt.
+    pub(crate) async fn reserve_staging_with_credit(
+        state: &Path,
+        attempt: &str,
+        bytes: u64,
+        data: &Path,
+        staging: &Path,
+        workload_attempt: Option<&str>,
+        directory_credit: u64,
+    ) -> Result<Self> {
         if let Some(attempt) = workload_attempt {
             crate::validation::uuid(attempt)?;
         }
@@ -740,7 +847,7 @@ impl Preparation {
             attempt,
             bytes,
             data,
-            Some(receipt),
+            Some((receipt, directory_credit)),
             workload_attempt.map(str::to_owned),
         )
         .await
@@ -751,19 +858,25 @@ impl Preparation {
         attempt: &str,
         bytes: u64,
         filesystem: &Path,
-        staging: Option<StagingReceipt>,
+        staging: Option<(StagingReceipt, u64)>,
         workload_attempt: Option<String>,
     ) -> Result<Self> {
         let device = std::fs::metadata(filesystem)?.dev();
+        let (staging, remaining) = match staging {
+            Some((receipt, credit)) => (
+                Some(receipt),
+                bytes
+                    .checked_sub(credit)
+                    .ok_or_else(|| Error::bad("Invalid native staging credit."))?,
+            ),
+            None => (None, bytes),
+        };
         Self::publish(
             state,
             attempt,
             PreparationRecord {
                 bytes,
-                physical: Some(PhysicalClaim {
-                    device,
-                    remaining: bytes,
-                }),
+                physical: Some(PhysicalClaim { device, remaining }),
                 staging,
                 workload_attempt,
             },
@@ -786,9 +899,23 @@ impl Preparation {
             path,
             lease,
             _owner: owner,
+            linked_publication: None,
             bytes: record.bytes,
             staging: record.staging,
         })
+    }
+
+    /// Arm retirement before creating any public links, including when a
+    /// subsequent pin or durability barrier fails. Drain scans that may
+    /// have started before all private inodes existed. New scans see the
+    /// complete staged set and deduplicate any public hard links by inode.
+    pub(crate) fn publishing_links(&mut self) -> Result<()> {
+        let receipts = self.path.parent().expect("preparation directory");
+        let directory = std::fs::File::open(receipts)?;
+        directory.lock()?;
+        directory.unlock()?;
+        self.linked_publication = Some(ReceiptInventory(directory));
+        Ok(())
     }
 
     /// Credit a cumulative, durably published portion of a multi-file copy.
@@ -811,6 +938,13 @@ impl Preparation {
 
 impl Drop for Preparation {
     fn drop(&mut self) {
+        if let Some(inventory) = &self.linked_publication
+            && let Err(error) = inventory.0.lock()
+        {
+            tracing::error!(%error, "Native linked staging cleanup deferred with its reservation");
+            return;
+        }
+
         if let Some(staging) = &self.staging
             && let Err(error) = staging.remove(staging.path.parent().expect("owned staging parent"))
         {
@@ -1406,6 +1540,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bounded_stage_is_counted_once_across_growth_and_seed_rename() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        let state = root.path().join("state");
+        let stage = data.join("runs/.cairn-seed-private");
+        std::fs::create_dir_all(&stage)?;
+        std::fs::create_dir(&state)?;
+        let seed =
+            Preparation::reserve_staging(&state, &crate::config::id(), MIB, &data, &stage, None)
+                .await?;
+        let peer = Preparation::reserve_on(&state, &crate::config::id(), MIB, &data).await?;
+        let receipt = seed.staging.as_ref().unwrap();
+        let tree = receipt.inventory_root()?.unwrap();
+        let mut seen = std::collections::HashSet::from([(tree.metadata()?.dev(), receipt.inode)]);
+        std::fs::write(stage.join("late"), b"new file after receipt scan")?;
+        std::fs::write(data.join("unrelated"), b"peer")?;
+        assert_eq!(
+            super::super::workspace::measure_unique(&data, false, &mut seen, None)?,
+            4
+        );
+
+        let published = data.join("runs").join(crate::config::id());
+        std::fs::rename(&stage, &published)?;
+        assert_eq!(usage_except(&data, &state, &peer.path)?, MIB + 4);
+        std::fs::File::create(published.join("larger"))?.set_len(2 * MIB)?;
+        assert!(usage_except(&data, &state, &peer.path)? > 2 * MIB);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_progress_replacements_retain_the_recovery_identity() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        let state = root.path().join("state");
+        let stage = data.join("runs/.cairn-seed-private");
+        std::fs::create_dir_all(&stage)?;
+        std::fs::create_dir(&state)?;
+        let claim = Preparation::reserve_staging_with_credit(
+            &state,
+            &crate::config::id(),
+            12288,
+            &data,
+            &stage,
+            None,
+            4096,
+        )
+        .await?;
+        assert_eq!(physical_preparations(&state, &data, None)?, 8192);
+        std::fs::write(stage.join("object"), [1; 2048])?;
+        claim.credit_completed(4096 + 2048)?;
+        let updated = read_preparation(&std::fs::read_to_string(&claim.path)?)?;
+        assert_eq!(updated.bytes, 12288);
+        assert_eq!(updated.physical.unwrap().remaining, 6144);
+        assert!(updated.staging.unwrap().owns_path()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn linked_archive_retirement_cannot_double_charge_a_peer_refresh() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        let state = root.path().join("state");
+        let stage = data.join("runs/.cairn-seed-archive");
+        std::fs::create_dir_all(&stage)?;
+        std::fs::create_dir(&state)?;
+        let mut archive =
+            Preparation::reserve_staging(&state, &crate::config::id(), MIB, &data, &stage, None)
+                .await?;
+        let peer = Preparation::reserve_on(&state, &crate::config::id(), MIB, &data).await?;
+        std::fs::write(stage.join("object"), b"zip")?;
+        archive.publishing_links()?;
+        std::fs::hard_link(stage.join("object"), data.join("cache"))?;
+        assert_eq!(usage_except(&data, &state, &peer.path)?, MIB);
+
+        let inventory = ReceiptInventory::read(&state)?.unwrap();
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (done, retired) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            drop(archive);
+            done.send(()).unwrap();
+        });
+        waiting.recv().unwrap();
+        let blocked = retired.recv_timeout(Duration::from_millis(100)).is_err();
+        let present = stage.join("object").exists();
+        drop(inventory);
+        thread.join().unwrap();
+        assert!(blocked && present);
+        assert_eq!(usage_except(&data, &state, &peer.path)?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn actual_usage_waits_for_linked_archive_retirement() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let state = root.path().join("state");
+        let receipts = state.join("native-preparations");
+        std::fs::create_dir_all(&receipts).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        let private = data.join("partial");
+        std::fs::write(&private, b"zip").unwrap();
+        std::fs::hard_link(&private, data.join("cache")).unwrap();
+        let exclusive = std::fs::File::open(receipts).unwrap();
+        exclusive.lock().unwrap();
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (done, measured) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            done.send(actual_usage_sync(&data, &state).unwrap())
+                .unwrap();
+        });
+        waiting.recv().unwrap();
+        let blocked = measured.recv_timeout(Duration::from_millis(100)).is_err();
+        std::fs::remove_file(private).unwrap();
+        exclusive.unlock().unwrap();
+        thread.join().unwrap();
+        assert!(blocked);
+        assert_eq!(measured.recv().unwrap(), 3);
+    }
+
+    #[tokio::test]
     async fn recovery_removes_only_the_recorded_unpublished_seed_inode() {
         let data = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
@@ -1413,6 +1669,7 @@ mod tests {
         let receipts = state.path().join("native-preparations");
         std::fs::create_dir(&runs).unwrap();
         std::fs::create_dir(&receipts).unwrap();
+        let cache = data.path().join("archive.zip");
         let mut published = None;
         for (bytes, should_publish) in [(0, false), (0, true), (MIB, false), (MIB, true)] {
             let temp = tempfile::Builder::new()
@@ -1440,6 +1697,11 @@ mod tests {
                 serde_json::to_vec(&record).unwrap(),
             )
             .unwrap();
+            if bytes > 0 && !should_publish {
+                // A crash after linking a verified archive must only retire
+                // the private name. The published inode remains available.
+                std::fs::hard_link(temp.join("seed"), &cache).unwrap();
+            }
             if should_publish {
                 let target = runs.join(crate::config::id());
                 std::fs::rename(&temp, &target).unwrap();
@@ -1450,6 +1712,7 @@ mod tests {
             assert!(!temp.exists());
             assert_eq!(std::fs::read_dir(&receipts).unwrap().count(), 0);
         }
+        assert_eq!(std::fs::read(cache).unwrap(), b"staging data");
         assert_eq!(
             std::fs::read(published.unwrap().join("seed")).unwrap(),
             b"staging data"
