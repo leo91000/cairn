@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import { Buffer } from 'node:buffer'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -620,6 +621,11 @@ test('Claude default names follow available metadata without pinning the model',
   expect(saved).toMatchObject({ provider: 'claude', model: '', reasoning: '' })
 })
 
+async function waitForClaudeModel(page: Page) {
+  // Model discovery widens the picker and moves Plan between pointer targeting and click.
+  await expect(page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })).toHaveAccessibleName(/Claude Code.*Opus Fixture/)
+}
+
 test('plan drafts keep their mode across conversation switches and reloads', async ({ page, workspace }) => {
   test.setTimeout(120000)
   await connectClaude(workspace, 'Draft restoration', 'fixture-code:plan-drafts@example.test')
@@ -753,6 +759,7 @@ test('a plan turn proposes without changes and Implement continues the same chat
   await authenticateWorkspace(page)
 
   await page.getByRole('textbox', { name: 'Message', exact: true }).focus()
+  await waitForClaudeModel(page)
   const toggle = page.getByRole('button', { name: 'Plan first' })
   await toggle.click()
   await expect(toggle).toHaveAttribute('aria-pressed', 'true')
@@ -914,6 +921,7 @@ for (const [status, content] of [['failed', 'Review is still incomplete'], ['can
     else
       await expect(page.getByTestId('proposed-plan').first()).toBeVisible()
     await page.getByRole('textbox', { name: 'Message', exact: true }).focus()
+    await waitForClaudeModel(page)
     const toggle = page.getByRole('button', { name: 'Plan first' })
     if (await toggle.getAttribute('aria-pressed') !== 'true')
       await toggle.click()
@@ -1045,7 +1053,7 @@ test('an attachment-only Plan request keeps its badge after server history reloa
   await page.goto(workspacePath(`/chats/${chat.slug}`))
   await authenticateWorkspace(page)
   await page.getByRole('textbox', { name: 'Message', exact: true }).focus()
-  await expect(page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })).toHaveAccessibleName(/Claude Code.*Opus Fixture/)
+  await waitForClaudeModel(page)
   await page.getByRole('button', { name: 'Plan first', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', 'true')
   await page.getByLabel('Attach files', { exact: true }).setInputFiles([{
@@ -1082,14 +1090,14 @@ for (const [fromPlan, toPlan] of [[true, false], [false, true]] as const) {
     const toggle = page.getByRole('button', { name: 'Plan first', exact: true })
     const message = page.getByRole('textbox', { name: 'Message', exact: true })
     const fil = filList(page)
-    await expect(page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })).toHaveAccessibleName(/Claude Code.*Opus Fixture/)
+    await waitForClaudeModel(page)
     if (toPlan)
       await toggle.click()
     await message.fill('Destination draft must remain unchanged')
     await showWholeFil(page)
     await fil.locator(`[data-fil-key="chat:${first.id}"]`).click()
     await expect(message).toHaveValue('')
-    await expect(page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })).toHaveAccessibleName(/Claude Code.*Opus Fixture/)
+    await waitForClaudeModel(page)
     if (fromPlan)
       await toggle.click()
     await expect(toggle).toHaveAttribute('aria-pressed', String(fromPlan))
