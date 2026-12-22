@@ -574,7 +574,7 @@ class AccountsJourneyTest {
     }
 
     @Test
-    fun `an Antigravity Google account signs in only after the terms warning`() {
+    fun `an Antigravity Google account signs in directly beside the terms notice`() {
         val server = Accounts()
         journey(
             server,
@@ -606,16 +606,9 @@ class AccountsJourneyTest {
             openAntigravity()
             compose.onNode(hasText("Compte Google") and hasClickAction()).performClick()
             compose.onNodeWithText("Nom").performTextInput("Perso")
-            waitText("Google peut suspendre le compte")
-            capture("antigravity-google-warning-light")
+            waitText("Gardez ce compte pour vous")
+            capture("antigravity-google-notice-light")
             compose.onNodeWithText("Continuer vers la connexion").performScrollTo().performClick()
-            waitText("Se connecter avec un compte Google ?")
-            compose.onNodeWithText("Annuler").performClick()
-            compose.waitForIdle()
-            assertTrue(server.requests.none { it.first.startsWith("POST") })
-            compose.onNodeWithText("Continuer vers la connexion").performScrollTo().performClick()
-            waitText("Se connecter avec un compte Google ?")
-            compose.onNodeWithText("J’accepte le risque, continuer").performClick()
             waitText("Collez le code affiché par Google")
             val added = savedAccount(server)
             assertEquals("antigravity", added["provider"]?.jsonPrimitive?.content)
@@ -634,15 +627,13 @@ class AccountsJourneyTest {
             compose.waitUntil(15000) {
                 compose.onAllNodesWithTag("account-sign-in").fetchSemanticsNodes().isEmpty()
             }
-            // Reconnecting a Google account signs in again, behind the same warning.
+            // Reconnecting a Google account signs in again directly.
             compose.onNode(hasContentDescription("Perso, ", substring = true)).performClick()
             waitText(
                 "Ces valeurs datent. Activez « Utiliser pour les nouvelles exécutions » pour vérifier le quota."
             )
             waitText("Reconnecter")
             compose.onNodeWithText("Reconnecter").performScrollTo().performClick()
-            waitText("Se connecter avec un compte Google ?")
-            compose.onNodeWithText("J’accepte le risque, continuer").performClick()
             compose.waitUntil(15000) {
                 server.requests.any {
                     it.first ==

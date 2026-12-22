@@ -164,11 +164,12 @@ open the account details to see the remaining quota and reset time by model
 group. The installation owner initiates the reading and Connections picks up
 the result on its next update. Readings last until the manager restarts or the
 account reconnects. Agents with installation
-management access can list the last reading through either MCP interface. Google
-does not support invoking this read-only CLI command from a third-party app with
-a consumer account. Gemini API keys and Google Cloud credentials use their
+management access can list the last reading through either MCP interface. Keep
+a Google account to yourself: Google's Antigravity terms let Cairn run the
+unmodified CLI with it but forbid sharing one account's access between several
+people. Gemini API keys and Google Cloud credentials use their
 respective Google dashboards. See [ADR 0090](adr/0090-antigravity-coding-agent.md#décision)
-and [Google’s guidance](https://discuss.ai.google.dev/t/tos-clarification-read-only-agy-p-usage-credits-from-acp-clients-or-native-quota-surface/203283/2).
+and [Google’s Antigravity terms](https://antigravity.google/terms).
 
 ## API
 
