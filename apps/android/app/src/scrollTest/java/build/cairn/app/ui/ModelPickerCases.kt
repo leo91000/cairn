@@ -232,7 +232,10 @@ abstract class ModelPickerCases {
         compose.onNode(result).assertDoesNotExist()
         fresh.complete(claude)
         compose.waitUntil(10000) { compose.onAllNodes(result).fetchSemanticsNodes().isNotEmpty() }
-        compose.onNode(result).performScrollTo().performClick()
+        // With the keyboard open on short screens, the whole list may be below the sheet viewport.
+        // Scroll the outer sheet first, then the result within the list.
+        compose.onNodeWithTag("model-list").performScrollTo()
+        compose.onNode(result).performScrollTo().assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals("claude", provider) }
     }
 
