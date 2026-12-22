@@ -1235,3 +1235,100 @@ async fn claude_individual_spend_limit_waits_for_capacity_and_remains_cancellabl
     assert_eq!(cancelled["workspace"], waiting["workspace"]);
     fixture.stop(false).await;
 }
+
+#[tokio::test]
+async fn manual_skills_use_the_frozen_copy_on_first_and_later_messages() {
+    use cairn_installation::native::policy::CALLER;
+
+    let mut fixture = Fixture::new().await;
+    let service = &fixture.service;
+    let skill =
+        "---\nname: deploy\ndescription: Publish\ndisable-model-invocation: true\n---\nRead notes.";
+    service.skills.save("deploy", skill, None).await.unwrap();
+    let request = "$deploy now";
+    let chat = CALLER
+        .scope(Some(id()), fixture.start_chat(message(request)))
+        .await;
+    let run_id = fixture.chat_run(&chat).await;
+    let first = fixture
+        .until(&run_id, |r| r["status"] == RunStatus::Succeeded)
+        .await;
+    let path = fixture
+        .run_directory(&run_id)
+        .join("skills/0/deploy/SKILL.md");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), skill);
+    let execution = text(&first, "summary");
+    assert!(execution.contains(path.to_str().unwrap()), "{execution}");
+    assert_eq!(
+        service.chat_detail(&chat).await.unwrap()["messages"][0]["text"],
+        request
+    );
+
+    service
+        .skills
+        .save("aaa", &skill.replace("deploy", "aaa"), None)
+        .await
+        .unwrap();
+    service
+        .skills
+        .save("deploy", &skill.replace("true", "false"), None)
+        .await
+        .unwrap();
+    service
+        .skills
+        .save(
+            "review",
+            &skill.replace("deploy", "review").replace("true", "false"),
+            None,
+        )
+        .await
+        .unwrap();
+    let source = service.config.home.join(".agents/skills/aaa/notes");
+    std::fs::write(&source, "before").unwrap();
+    let mut first_copy = None;
+    for (input, invoked) in [
+        ("$aaa", false),
+        ("again $deploy and $review and $aaa", true),
+    ] {
+        let next = message(input);
+        CALLER
+            .scope(Some(id()), service.chat_send(&chat, next.clone()))
+            .await
+            .unwrap();
+        let run = fixture
+            .until(&run_id, |r| {
+                r["status"] == RunStatus::Succeeded && r["chatExecution"]["messageId"] == next["id"]
+            })
+            .await;
+        let execution = text(&run, "summary");
+        assert_eq!(execution.contains("- review"), invoked);
+        let added = execution
+            .lines()
+            .map(str::trim)
+            .find(|line| line.ends_with("/aaa/SKILL.md"))
+            .map(Path::new)
+            .expect("manual path");
+        assert!(added.starts_with(fixture.run_directory(&run_id)));
+        assert_eq!(
+            first_copy.get_or_insert_with(|| added.to_owned()).as_path(),
+            added
+        );
+        assert_eq!(
+            std::fs::read_to_string(added.with_file_name("notes")).unwrap(),
+            "before"
+        );
+        std::fs::write(&source, "after").unwrap();
+        // Adding aaa shifts deploy's slot. The copied contents stay pinned.
+        let current = fixture
+            .run_directory(&run_id)
+            .join("skills/1/deploy/SKILL.md");
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), skill);
+        assert_eq!(
+            execution.contains(current.to_str().unwrap()),
+            invoked,
+            "{execution}"
+        );
+        assert!(!execution.contains(path.to_str().unwrap()));
+    }
+    fixture.stop(false).await;
+}

@@ -59,7 +59,8 @@ async fn repository_skills_follow_only_the_base_ref_and_freeze_one_granted_tree(
         std::fs::write(path, body).unwrap();
     };
     write("skills/review/SKILL.md", SKILL);
-    write("skills/test/SKILL.md", &SKILL.replace("review", "test"));
+    let manual = SKILL.replace("name: review", "name: test\ndisable-model-invocation: true");
+    write("skills/test/SKILL.md", &manual);
     write("references/guide.md", "old");
     write("lib/helper", "lib");
     write("scripts/check", "#!/bin/sh");
@@ -294,6 +295,22 @@ async fn repository_skills_follow_only_the_base_ref_and_freeze_one_granted_tree(
         .unwrap();
         assert!(text(&plan, "instructions").contains(wrapper.to_str().unwrap()));
         assert!(!text(&plan, "instructions").contains("repository:"));
+        let manual_path = Path::new(text(&prepared["skills"][1], "path"));
+        assert!(!text(&plan, "instructions").contains("/test/SKILL.md"));
+        assert_eq!(
+            plan["codexConfig"]["skills"]["config"],
+            json!([
+                { "name": "test", "enabled": false },
+            ])
+        );
+        assert_eq!(
+            manual_path.parent().unwrap().parent(),
+            wrapper.parent().unwrap().parent()
+        );
+        if isolated {
+            assert!(manual_path.starts_with("/home/node/.agents/skills/.manual"));
+        }
+
         let installed = if isolated {
             config
                 .data_dir
@@ -305,6 +322,10 @@ async fn repository_skills_follow_only_the_base_ref_and_freeze_one_granted_tree(
             wrapper.to_owned()
         };
         let dir = installed.parent().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("../test/SKILL.md")).unwrap(),
+            manual
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join("../review/SKILL.md")).unwrap(),
             SKILL

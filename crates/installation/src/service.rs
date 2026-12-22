@@ -574,7 +574,7 @@ impl Service {
         else {
             return Ok(None);
         };
-        let available = selection
+        let mut available = selection
             .items
             .into_iter()
             .filter(|s| s["valid"] == true)
@@ -585,6 +585,28 @@ impl Service {
                         .any(|p| Some(p.id.to_string().as_str()) == s["scope"].as_str())
             })
             .collect::<Vec<_>>();
+        // A manual skill keeps the revision the conversation received, even
+        // if a later edit enables automatic invocation. Only reuse a still
+        // authorized local source. Tracked projects already pin the whole tree.
+        if let Some(run) = previous {
+            let pinned = run["snapshot"]["skills"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|s| s["bundle"].is_string() && crate::skills::manual_only(s))
+                .map(|s| (text(s, "path"), s))
+                .collect::<std::collections::HashMap<_, _>>();
+            for skill in &mut available {
+                if skill["bundle"].is_null()
+                    && let Some(previous) = pinned.get(text(skill, "path"))
+                    && previous["name"] == skill["name"]
+                {
+                    skill["bundle"] = previous["bundle"].clone();
+                    skill["content"] = previous["content"].clone();
+                }
+            }
+        }
+
         let paths = available
             .iter()
             .filter(|skill| skill["bundle"].is_null())

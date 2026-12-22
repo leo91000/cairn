@@ -777,6 +777,35 @@ impl Execution<'_> {
             run = prepared;
             launch.wait_input = wait_input;
         }
+        // A live node grant change can move this turn between shared and
+        // isolated execution. Bind manual paths to the actual installed copies.
+        let execution = &run["chatExecution"];
+        if text(execution, "text").contains('$') && !run["waitInputId"].is_string() {
+            let id = self.id.clone();
+            let message = text(execution, "messageId").to_owned();
+            let source = s
+                .store
+                .read(move |db| {
+                    if crate::conversation_writers::person(db, &id, &message)?.is_none() {
+                        return Ok(None);
+                    }
+                    db.conversation_message(&id, &message)
+                })
+                .await?;
+            let input = text(execution, "text");
+            if let Some(source) = source.filter(|message| input.starts_with(&message.text)) {
+                let requested = crate::chats::manual_mentions(&run["snapshot"]["skills"], &source);
+                let annotated = crate::chats::manual_invocation(
+                    input,
+                    &requested,
+                    &workspace.prepared["skills"],
+                )
+                .ok_or_else(|| {
+                    Error::conflict("A requested skill revision is unavailable in this workspace.")
+                })?;
+                run["chatExecution"]["text"] = annotated.into();
+            }
+        }
         let mut chat = run_output::chat_plan(
             &run,
             &workspace.prepared,

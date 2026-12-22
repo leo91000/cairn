@@ -31,7 +31,7 @@ use crate::{
     store::Db,
     validation::text,
 };
-pub(crate) use handoff::handoff_context;
+pub(crate) use handoff::{handoff_context, manual_invocation, manual_mentions};
 use questions::{find_question, questions, save_question};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};

@@ -209,11 +209,27 @@ async fn copy_skills(
     visible: &Path,
     config: &Config,
 ) -> Result<()> {
+    // Hide the entire linked tree if it contains a manual skill. Splitting
+    // siblings across roots would break relative paths to skills and scripts.
+    let mut hidden = std::collections::HashSet::new();
+    if visible == Path::new(GUEST_SKILLS) {
+        for skill in skills.as_array().into_iter().flatten() {
+            if crate::skills::manual_only(skill) {
+                hidden.insert(text(skill, "bundle").to_owned());
+            }
+        }
+    }
+
     let mut groups = std::collections::HashMap::new();
     for (index, skill) in skills.as_array_mut().into_iter().flatten().enumerate() {
         let source = recorded_bundle(skill, config).await?;
         let name = text(skill, "name");
         crate::skills::name(name)?;
+        let prefix = if hidden.contains(text(skill, "bundle")) {
+            ".manual/"
+        } else {
+            ""
+        };
         let relative = if let Some(repository) = text(skill, "path").strip_prefix("repository:") {
             let group = repository
                 .split_once('/')
@@ -222,11 +238,11 @@ async fn copy_skills(
             let key = (group.to_owned(), source.clone());
             let first = *groups.entry(key).or_insert(index);
             if first == index {
-                copy_tree(&source, &root.join(index.to_string()), true).await?;
+                copy_tree(&source, &root.join(format!("{prefix}{index}")), true).await?;
             }
-            format!("{first}/skills/{name}")
+            format!("{prefix}{first}/skills/{name}")
         } else {
-            let relative = format!("{index}/{name}");
+            let relative = format!("{prefix}{index}/{name}");
             copy_tree(&source, &root.join(&relative), true).await?;
             relative
         };

@@ -780,6 +780,9 @@ pub fn chat_plan(
     });
     crate::store::merge(&mut plan, &provider.adapter().chat_mcp(mcp));
     crate::coding_agent_configuration::apply(&mut plan, &run["snapshot"]["nativeConfiguration"])?;
+    if provider == crate::provider::Provider::Codex {
+        disable_manual_codex_skills(&mut plan, &run["snapshot"]["skills"], &prepared["skills"])?;
+    }
     // The engine sandbox of a plan turn is read-only whatever the agent's access.
     if crate::chats::planning(run) {
         plan["planning"] = true.into();
@@ -807,6 +810,45 @@ pub fn chat_plan(
     Ok(plan)
 }
 
+/// A visible same-name skill can otherwise be injected by Codex when the
+/// person mentions a hidden project skill. Cairn resolves the scoped path.
+fn disable_manual_codex_skills(
+    plan: &mut Value,
+    selected: &Value,
+    installed: &Value,
+) -> crate::error::Result<()> {
+    let disabled = [selected, installed]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter(|s| crate::skills::manual_only(s))
+        .map(|s| text(s, "name"))
+        .collect::<std::collections::BTreeSet<_>>();
+    if disabled.is_empty() {
+        return Ok(());
+    }
+
+    let settings = &mut plan["codexConfig"]["skills"];
+    if settings.is_null() {
+        *settings = json!({});
+    }
+    let rules = settings
+        .as_object_mut()
+        .and_then(|object| {
+            object
+                .entry("config")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+        })
+        .ok_or_else(|| crate::error::Error::bad("Invalid Codex skills configuration."))?;
+    rules.extend(
+        disabled
+            .into_iter()
+            .map(|value| json!({ "name": value, "enabled": false })),
+    );
+    Ok(())
+}
+
 /// One line per selected skill: name, description and `SKILL.md` path. The
 /// agent reads the file itself, so supporting files load only when used.
 fn skill_index(skills: &Value) -> String {
@@ -814,6 +856,7 @@ fn skill_index(skills: &Value) -> String {
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|skill| !crate::skills::manual_only(skill))
         .map(|skill| {
             let description = text(skill, "description")
                 .split_whitespace()
@@ -1006,6 +1049,48 @@ mod tests {
             skill_index(&skills),
             "- review: Review a change.\n  /home/node/.agents/skills/0/review/SKILL.md"
         );
+    }
+
+    #[test]
+    fn shared_codex_hides_both_frozen_and_new_manual_skills() {
+        let manual = |name: &str| {
+            json!({
+                "name": name,
+                "content": format!("---\nname: {name}\ndescription: Publish\ndisable-model-invocation: true\n---\n"),
+            })
+        };
+        let run = json!({
+            "snapshot": {
+                "task": {},
+                "agent": { "provider": "codex" },
+                "skills": [manual("new"), { "name": "review", "description": "Review changes", "path": "/review/SKILL.md" }],
+            },
+        });
+        let prepared = json!({
+            "isolated": false,
+            "output": "/run/output/result.md",
+            "skills": [
+                manual("old"),
+                { "name": "review", "description": "Review changes", "path": "/review/SKILL.md" },
+            ],
+        });
+        let plan = chat_plan(
+            &run,
+            &prepared,
+            Path::new("/run"),
+            &json!({}),
+            Some("session"),
+        )
+        .unwrap();
+        assert_eq!(
+            plan["codexConfig"]["skills"]["config"],
+            json!([
+                { "name": "new", "enabled": false },
+                { "name": "old", "enabled": false },
+            ])
+        );
+        assert!(!text(&plan, "instructions").contains("Publish"));
+        assert!(text(&plan, "instructions").contains("/review/SKILL.md"));
     }
 
     #[test]
