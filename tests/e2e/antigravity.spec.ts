@@ -254,6 +254,15 @@ test('Antigravity notes Google’s terms and signs in with a Google account dire
   await expect(details.getByRole('progressbar', { name: 'Personal Google Weekly · Gemini Models remaining' })).toHaveAttribute('aria-valuenow', '75')
   await expect(details.getByText('5-hour window · Claude and GPT models')).toBeVisible()
   await expect(details.getByText(/\bResets\s+\S/)).toHaveCount(2)
+
+  // Reconnecting a Google account signs in again directly, without a key form.
+  await details.getByRole('button', { name: 'Reconnect', exact: true }).click()
+  await expect(flow.getByRole('link', { name: /Open Google sign-in/ })).toBeVisible()
+  await expect(page.getByRole('dialog', { name: /Replace API key|Reconnect Google account/ })).toHaveCount(0)
+  await expect.poll(async () => (await workspace.api('/api/accounts')).signIn).toMatchObject({ provider: 'antigravity', state: 'pending' })
+  await flow.getByRole('button', { name: 'Cancel sign-in' }).click()
+  await expect(flow).toHaveCount(0)
+  await expect(accountRow).toBeVisible()
   expect(errors).toEqual([])
 })
 

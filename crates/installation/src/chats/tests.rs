@@ -2068,33 +2068,45 @@ async fn antigravity_compaction_respects_frozen_terminal_restrictions() {
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            db.save_conversation_boundary(&json!({
-                "id": "chat",
-                "agentId": "agent",
-                "nativeProvenanceUnknown": false,
-            }))?;
-            let session = id();
-            db.add_run_fixture(&json!({
-                "chatId": "chat",
-                "createdAt": 0,
-                "status": "succeeded",
-                "sessionId": session,
-                "antigravityCompactSession": session,
-                "snapshot": {
-                    "agent": { "provider": "antigravity" },
-                    "nativeConfiguration": {
-                        "provider": "antigravity",
-                        "revision": id(),
-                        // Deny rules run through ACP from agy 1.6.2; the sandbox never does.
-                        "document": r#"{"enableTerminalSandbox":true}"#,
+            // Deny rules run through ACP from agy 1.6.2; the sandbox never does.
+            for (chat_id, document, available) in [
+                ("sandboxed", r#"{"enableTerminalSandbox":true}"#, false),
+                (
+                    "denying",
+                    r#"{"permissions":{"deny":["command(*)"]}}"#,
+                    true,
+                ),
+            ] {
+                db.save_conversation_boundary(&json!({
+                    "id": chat_id,
+                    "agentId": "agent",
+                    "nativeProvenanceUnknown": false,
+                }))?;
+                let session = id();
+                db.add_run_fixture(&json!({
+                    "chatId": chat_id,
+                    "createdAt": 0,
+                    "status": "succeeded",
+                    "sessionId": session,
+                    "antigravityCompactSession": session,
+                    "snapshot": {
+                        "agent": { "provider": "antigravity" },
+                        "nativeConfiguration": {
+                            "provider": "antigravity",
+                            "revision": id(),
+                            "document": document,
+                        },
                     },
-                },
-            }))?;
-            let state = view(db, chat(db, "chat")?)?["compaction"].clone();
-            assert_eq!(state["available"], false);
-            assert!(text(&state, "reason").contains("requires ACP"));
-            let error = compact(db, "chat", &crate::native::policy::Origin::default()).unwrap_err();
-            assert_eq!(state["reason"], error.message);
+                }))?;
+                let state = view(db, chat(db, chat_id)?)?["compaction"].clone();
+                assert_eq!(state["available"], available, "{chat_id}");
+                if !available {
+                    assert!(text(&state, "reason").contains("requires ACP"));
+                    let error = compact(db, chat_id, &crate::native::policy::Origin::default())
+                        .unwrap_err();
+                    assert_eq!(state["reason"], error.message);
+                }
+            }
             Ok(())
         })
         .await
