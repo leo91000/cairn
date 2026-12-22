@@ -430,7 +430,7 @@ async fn stage_files(
         // Only ordinary placements have an existing manager-side promise
         // for encoded objects. A private tree keeps partials out of cache
         // cleanup and binds crash recovery to this receipt's inode.
-        let reservation = Preparation::reserve_staging(
+        let mut reservation = Preparation::reserve_staging(
             &state,
             &crate::config::id(),
             peak,
@@ -482,6 +482,7 @@ async fn stage_files(
         // Take a fresh sample including this receipt. Its inventory counts
         // materialized ZIPs once and still covers any legacy expansion.
         admission.for_staging_commit(&staging)?.admit(0)?;
+        reservation.publishing_links()?;
         for descriptor in downloads {
             check_preparing(stop)?;
             prune(&data, descriptor.bytes).await?;

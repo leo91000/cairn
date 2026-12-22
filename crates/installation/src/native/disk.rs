@@ -336,6 +336,31 @@ pub(crate) fn usage_scans_of(state: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+// A receipt and its staged inodes must be inventoried together. After a
+// hard-link publication, deleting the tree before the receipt could charge
+// both the promise and the cache object. This leaf lock is synchronous on
+// both sides. Never hold it across an await or acquire storage underneath it.
+struct ReceiptInventory(std::fs::File);
+
+impl ReceiptInventory {
+    fn read(state: &Path) -> Result<Option<Self>> {
+        let directory = match std::fs::File::open(state.join("native-preparations")) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        directory.lock_shared()?;
+        Ok(Some(Self(directory)))
+    }
+}
+
+impl Drop for ReceiptInventory {
+    fn drop(&mut self) {
+        // Release ownership even if a concurrent fork inherited the descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Count file-backed staging conservatively and charge retained files
 /// by allocated bytes. Mounted views refer to those same blocks and add no charge.
 /// Base contents live on the data pool and are counted there; `native-bases`
@@ -394,7 +419,7 @@ fn measure_usage(
     let mut used = 0u64;
     let mut dedicated_pool = None;
     let mut commitments = AllowanceCommitments::default();
-    if include_reservations {
+    if include_reservations && let Some(_inventory) = ReceiptInventory::read(state)? {
         for (path, reservation) in preparations(state)? {
             let mut unspent_pool_staging = None;
             let materialized = match &reservation.staging {
@@ -540,6 +565,7 @@ pub(crate) struct Preparation {
     path: PathBuf,
     lease: PathBuf,
     _owner: crate::file_lock::Guard,
+    linked_publication: Option<ReceiptInventory>,
     pub bytes: u64,
     staging: Option<StagingReceipt>,
 }
@@ -786,9 +812,18 @@ impl Preparation {
             path,
             lease,
             _owner: owner,
+            linked_publication: None,
             bytes: record.bytes,
             staging: record.staging,
         })
+    }
+
+    /// Arm retirement before creating any public links, including when a
+    /// subsequent pin or durability barrier fails. Lock only during removal.
+    pub(crate) fn publishing_links(&mut self) -> Result<()> {
+        let receipts = self.path.parent().expect("preparation directory");
+        self.linked_publication = Some(ReceiptInventory(std::fs::File::open(receipts)?));
+        Ok(())
     }
 
     /// Credit a cumulative, durably published portion of a multi-file copy.
@@ -811,6 +846,13 @@ impl Preparation {
 
 impl Drop for Preparation {
     fn drop(&mut self) {
+        if let Some(inventory) = &self.linked_publication
+            && let Err(error) = inventory.0.lock()
+        {
+            tracing::error!(%error, "Native linked staging cleanup deferred with its reservation");
+            return;
+        }
+
         if let Some(staging) = &self.staging
             && let Err(error) = staging.remove(staging.path.parent().expect("owned staging parent"))
         {
@@ -1403,6 +1445,41 @@ mod tests {
                 .workloads
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn linked_archive_retirement_cannot_double_charge_a_peer_refresh() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        let state = root.path().join("state");
+        let stage = data.join("runs/.cairn-seed-archive");
+        std::fs::create_dir_all(&stage)?;
+        std::fs::create_dir(&state)?;
+        let mut archive =
+            Preparation::reserve_staging(&state, &crate::config::id(), MIB, &data, &stage, None)
+                .await?;
+        let peer = Preparation::reserve_on(&state, &crate::config::id(), MIB, &data).await?;
+        std::fs::write(stage.join("object"), b"zip")?;
+        archive.publishing_links()?;
+        std::fs::hard_link(stage.join("object"), data.join("cache"))?;
+        assert_eq!(usage_except(&data, &state, &peer.path)?, MIB);
+
+        let inventory = ReceiptInventory::read(&state)?.unwrap();
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (done, retired) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            drop(archive);
+            done.send(()).unwrap();
+        });
+        waiting.recv().unwrap();
+        let blocked = retired.recv_timeout(Duration::from_millis(100)).is_err();
+        let present = stage.join("object").exists();
+        drop(inventory);
+        thread.join().unwrap();
+        assert!(blocked && present);
+        assert_eq!(usage_except(&data, &state, &peer.path)?, 3);
+        Ok(())
     }
 
     #[tokio::test]
