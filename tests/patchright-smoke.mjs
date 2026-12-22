@@ -95,7 +95,7 @@ async function main() {
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
         'content-security-policy': 'default-src \'self\'; script-src \'none\'',
-        'set-cookie': 'cairn_smoke_session=authenticated-ok; Path=/; HttpOnly; SameSite=Lax',
+        'set-cookie': 'cairn_smoke_session=authenticated-ok; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax',
       })
       res.end('<!doctype html><title>Cairn Patchright Smoke</title><h1>Portal Ready</h1><input id="pw" type="password" value="never-leak">')
       return
