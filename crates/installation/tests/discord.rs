@@ -75,6 +75,7 @@ fn guild() -> Value {
 struct GatewayBot {
     info: Arc<std::sync::Mutex<Value>>,
     calls: Arc<std::sync::atomic::AtomicUsize>,
+    active_threads_requested: Arc<std::sync::atomic::AtomicBool>,
     /// Interactions acknowledged, by ID.
     acknowledged: Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -112,6 +113,7 @@ async fn rest_with_gateway() -> (String, tokio::task::JoinHandle<()>, GatewayBot
     let gateway = GatewayBot {
         info: Arc::default(),
         calls: Arc::default(),
+        active_threads_requested: Arc::default(),
         acknowledged: Arc::default(),
     };
     gateway.remaining(999, 86_400_000);
@@ -194,12 +196,21 @@ async fn rest_with_gateway() -> (String, tokio::task::JoinHandle<()>, GatewayBot
         )
         .route(
             "/api/v10/guilds/100/threads/active",
-            get(|| async {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                Json(json!({ "threads": [
-                    { "id": "700", "guild_id": "100", "parent_id": "200", "thread_metadata": { "archived": false } },
-                    { "id": "701", "guild_id": "100", "parent_id": "999" },
-                ], "members": [] }))
+            get({
+                let requested = gateway.active_threads_requested.clone();
+                move || {
+                    requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                    async {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Json(json!({
+                            "threads": [
+                                { "id": "700", "guild_id": "100", "parent_id": "200", "thread_metadata": { "archived": false } },
+                                { "id": "701", "guild_id": "100", "parent_id": "999" },
+                            ],
+                            "members": [],
+                        }))
+                    }
+                }
             }),
         );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1060,7 +1071,7 @@ async fn oversized_gateway_payloads_keep_threads_without_blocking_on_rest() {
     .await
     .unwrap();
     let connection: Connection = serde_json::from_value(saved).unwrap();
-    let (origin, server, _) = rest_with_gateway().await;
+    let (origin, server, gateway) = rest_with_gateway().await;
     s.plugins.route_http_to(Some(origin));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     s.plugins
@@ -1112,6 +1123,13 @@ async fn oversized_gateway_payloads_keep_threads_without_blocking_on_rest() {
         // A large server's GUILD_CREATE, well over what a script receives whole.
         phase.send_replace("sending_large_frame");
         socket.send(Message::Text(large.into())).await.unwrap();
+
+        // Confirm projection before timing thread routing. Otherwise parsing the
+        // large guild under CPU contention can consume the reply's entire budget.
+        phase.send_replace("acknowledging_large_frame");
+        send(&mut socket, json!({ "op": 1 })).await;
+        acknowledge_heartbeat(&mut socket, 2).await;
+
         // A reply in a thread retained by projection, without the slow REST endpoint.
         phase.send_replace("sending_thread_message");
         send(
@@ -1164,6 +1182,12 @@ async fn oversized_gateway_payloads_keep_threads_without_blocking_on_rest() {
     .await
     .unwrap_or_else(|_| panic!("gateway timed out during {}", *current_phase.borrow()));
     assert_eq!(result.unwrap_err().status, 403);
+    assert!(
+        !gateway
+            .active_threads_requested
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the gateway must retain threads without fetching them over REST"
+    );
     let events = common::plugin_events(&s.store).await.unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["payload"]["threadId"], "700");
