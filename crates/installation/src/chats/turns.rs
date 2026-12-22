@@ -107,6 +107,7 @@ pub(super) fn steering_candidates(
     }
     let held = held_answers(db, chat_id, paused)?;
     let mut steering = Vec::new();
+    let mut checkpoint = None;
     for mut message in db.conversation_messages(chat_id)? {
         let pending =
             message.status == MessageStatus::Queued || message.status == MessageStatus::Sending;
@@ -121,21 +122,23 @@ pub(super) fn steering_candidates(
             if message.text.contains('$') {
                 let selected = &run["snapshot"]["skills"];
                 let mut input = with_invoked_skills(&message.text, selected);
-                if crate::conversation_writers::person(db, chat_id, &message.id)?.is_some()
-                    && manual_invocation(&input, selected, &message) != input
+                let requested = manual_mentions(selected, &message);
+                if !requested.is_empty()
+                    && crate::conversation_writers::person(db, chat_id, &message.id)?.is_some()
                 {
-                    // A checkout or shared refresh may still be in flight. Never
-                    // publish a library path or a partial set of manual mentions.
-                    let checkpoint = RunCheckpoint::load_in(db, chat_id)?;
-                    let Some(prepared) = checkpoint.as_ref().and_then(|saved| saved.prepared())
+                    if checkpoint.is_none() {
+                        checkpoint = RunCheckpoint::load_in(db, chat_id)?;
+                    }
+                    // Keep the entire message queued until the workspace has
+                    // every requested revision, including during early steering.
+                    let Some(annotated) = checkpoint
+                        .as_ref()
+                        .and_then(|saved| saved.prepared())
+                        .and_then(|p| manual_invocation(&input, &requested, &p["skills"]))
                     else {
                         break;
                     };
-                    let skills = crate::run_output::prepared_skills(run, prepared);
-                    if skills.as_array().map(Vec::len) != selected.as_array().map(Vec::len) {
-                        break;
-                    }
-                    input = manual_invocation(&input, &skills, &message);
+                    input = annotated;
                 }
                 message.text = input;
             }

@@ -3260,7 +3260,8 @@ async fn only_person_steering_can_invoke_the_installed_manual_skill() {
             "snapshot": { "agent": { "provider": "codex" } },
         }))?;
         let mut run = db.run("chat")?.unwrap();
-        run["snapshot"]["skills"] = json!([skill]);
+        let ordinary = json!({ "name": "review", "bundle": "same" });
+        run["snapshot"]["skills"] = json!([skill, ordinary]);
         let writers = [
             ("person", EntryWriter::Person("alice".into())),
             ("agent", EntryWriter::Agent),
@@ -3273,7 +3274,11 @@ async fn only_person_steering_can_invoke_the_installed_manual_skill() {
         }
         let early = steering_candidates(db, "chat", false, &run)?;
         assert!(early.iter().all(|message| message["id"] != "person"));
-        db.save_checkpoint_boundary("chat", &json!({ "prepared": { "skills": [skill] } }))?;
+        // An unrelated global and project copy can share a revision even
+        // after one of those two entries leaves the current selection.
+        db.save_checkpoint_boundary("chat", &json!({
+            "prepared": { "skills": [ordinary, skill, ordinary] },
+        }))?;
 
         for (comment, invoked) in [("No", false), ("Yes, $release", true)] {
             let input = format!("Should I run $release? {comment}");
@@ -3282,7 +3287,8 @@ async fn only_person_steering_can_invoke_the_installed_manual_skill() {
                 "questionId": "question",
                 "answers": { "choice": { "selected": ["no"], "comment": comment } },
             }))?;
-            let annotated = manual_invocation(&input, &json!([skill]), &source);
+            let requested = manual_mentions(&run["snapshot"]["skills"], &source);
+            let annotated = manual_invocation(&input, &requested, &json!([skill])).unwrap();
             assert_eq!(annotated.contains(path), invoked);
         }
 

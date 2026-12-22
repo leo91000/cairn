@@ -224,14 +224,35 @@ fn request_text(plan: &Value) -> String {
     )
 }
 
-/// Implicitly available skills already have paths in the instructions.
-/// Manual paths are bound only after the actual workspace is known.
+/// Resolve names in catalog order, independently of the order of the mounts.
+fn mentioned<'a>(skills: &'a Value, inputs: &[&str]) -> Vec<&'a Value> {
+    let skills = skills.as_array().map_or(&[][..], Vec::as_slice);
+    let names = skills.iter().map(|s| text(s, "name")).collect::<Vec<_>>();
+    let mut seen = HashSet::new();
+    inputs
+        .iter()
+        .flat_map(|input| crate::skills::mentions(input, &names))
+        .filter_map(|name| names.iter().rposition(|candidate| *candidate == name))
+        .filter(|index| seen.insert(*index))
+        .map(|index| &skills[index])
+        .collect()
+}
+
 pub fn with_invoked_skills(message: &str, skills: &Value) -> String {
-    invoke(message, skills, &[message], false)
+    let list = mentioned(skills, &[message])
+        .into_iter()
+        .filter(|skill| !crate::skills::manual_only(skill))
+        .map(|skill| format!("- {}", text(skill, "name")))
+        .collect();
+    annotate(
+        message,
+        list,
+        "listed under \"Selected skills\" in your instructions",
+    )
 }
 
 /// Never treat a question or option label written by the model as a request.
-pub(crate) fn manual_invocation(message: &str, skills: &Value, source: &super::Message) -> String {
+pub(crate) fn manual_mentions<'a>(selected: &'a Value, source: &super::Message) -> Vec<&'a Value> {
     let inputs = if source.question_id.is_some() {
         source
             .answers
@@ -242,44 +263,39 @@ pub(crate) fn manual_invocation(message: &str, skills: &Value, source: &super::M
     } else {
         vec![source.text.as_str()]
     };
-    invoke(message, skills, &inputs, true)
+    mentioned(selected, &inputs)
+        .into_iter()
+        .filter(|skill| crate::skills::manual_only(skill))
+        .collect()
 }
 
-fn invoke(message: &str, skills: &Value, inputs: &[&str], manual: bool) -> String {
-    let skills = skills.as_array().map_or(&[][..], Vec::as_slice);
-    let names = skills.iter().map(|s| text(s, "name")).collect::<Vec<_>>();
+/// Return None while a requested revision still needs to be installed.
+pub(crate) fn manual_invocation(
+    message: &str,
+    requested: &[&Value],
+    installed: &Value,
+) -> Option<String> {
     let mut list = Vec::new();
-    let mut seen = HashSet::new();
-    for name in inputs
-        .iter()
-        .flat_map(|input| crate::skills::mentions(input, &names))
-    {
-        // The last matching project entry shadows the global one in both composers.
-        let Some(index) = names.iter().rposition(|candidate| *candidate == name) else {
-            continue;
-        };
-        let skill = &skills[index];
-        if manual != crate::skills::manual_only(skill) || !seen.insert(index) {
-            continue;
-        }
-        if manual {
-            list.push(format!(
-                "- {name} (manual only, for this request)\n  {}",
-                text(skill, "path")
-            ));
-        } else {
-            list.push(format!("- {name}"));
-        }
+    for skill in requested {
+        let copy = installed
+            .as_array()?
+            .iter()
+            .rev()
+            .find(|copy| copy["name"] == skill["name"] && copy["bundle"] == skill["bundle"])?;
+        let path = copy["path"].as_str()?;
+        list.push(format!(
+            "- {} (manual only, for this request)\n  {path}",
+            text(skill, "name")
+        ));
     }
+    Some(annotate(message, list, "at the path below"))
+}
+
+fn annotate(message: &str, list: Vec<String>, location: &str) -> String {
     if list.is_empty() {
         return message.to_owned();
     }
     let list = list.join("\n");
-    let location = if manual {
-        "at the path below"
-    } else {
-        "listed under \"Selected skills\" in your instructions"
-    };
     format!(
         "{message}\n\n<invoked_skills>\nThe user invoked these skills with $name in this message. Read each one's SKILL.md, {location}, and apply it to this request:\n{list}\n</invoked_skills>"
     )
@@ -580,15 +596,23 @@ mod tests {
     fn manual_mentions_require_a_person_and_follow_project_shadowing() {
         let manual = "---\r\nname: deploy\r\ndescription: Publish\r\ndisable-model-invocation: true\r\n---\r\n";
         let skills = json!([
-            { "name": "deploy", "path": "/global" },
-            { "name": "deploy", "path": "/project", "content": manual },
+            { "name": "deploy", "bundle": "a" },
+            { "name": "deploy", "bundle": "b", "content": manual },
             { "name": "review" },
         ]);
+        let source =
+            |text: &str| serde_json::from_value(json!({ "id": "person", "text": text })).unwrap();
         for message in ["Deploy now", "`$deploy`", "\\$deploy", "$deployment"] {
-            assert_eq!(invoke(message, &skills, &[message], true), message);
+            assert!(manual_mentions(&skills, &source(message)).is_empty());
         }
         let request = "$deploy and $review";
-        let explicit = invoke(request, &skills, &[request], true);
+        let requested = manual_mentions(&skills, &source(request));
+        let reversed = json!([
+            { "name": "deploy", "bundle": "b", "path": "/project" },
+            { "name": "deploy", "bundle": "a", "path": "/global" },
+        ]);
+        let explicit = manual_invocation(request, &requested, &reversed).unwrap();
+        assert!(manual_invocation(request, &requested, &json!([reversed[1]])).is_none());
         assert!(explicit.contains("/project"));
         assert!(!explicit.contains("/global"));
         let agent = with_invoked_skills(request, &skills);

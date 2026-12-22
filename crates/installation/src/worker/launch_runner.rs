@@ -794,9 +794,16 @@ impl Execution<'_> {
                 .await?;
             let input = text(execution, "text");
             if let Some(source) = source.filter(|message| input.starts_with(&message.text)) {
-                let skills = run_output::prepared_skills(&run, &workspace.prepared);
-                run["chatExecution"]["text"] =
-                    crate::chats::manual_invocation(input, &skills, &source).into();
+                let requested = crate::chats::manual_mentions(&run["snapshot"]["skills"], &source);
+                let annotated = crate::chats::manual_invocation(
+                    input,
+                    &requested,
+                    &workspace.prepared["skills"],
+                )
+                .ok_or_else(|| {
+                    Error::conflict("A requested skill revision is unavailable in this workspace.")
+                })?;
+                run["chatExecution"]["text"] = annotated.into();
             }
         }
         let mut chat = run_output::chat_plan(
