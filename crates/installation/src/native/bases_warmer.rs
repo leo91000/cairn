@@ -1,24 +1,77 @@
-//! A bounded, deduplicated queue. Waiting warmers never acquire foreground
-//! intent; interrupted builds keep their lease until all owned I/O has ended.
-use super::bases::Bases;
+//! Background preparation of bases and environments, most used projects first.
+//!
+//! Selection and publication are short steps under the storage gate. Copies run
+//! outside it at low priority, covered by a disk reservation, so a foreground
+//! operation neither waits for one nor has to cancel it. Work that lacks space
+//! or finds the gate busy backs off instead of polling.
+use super::{
+    bases::{Bases, BuildAdmission, CATALOGUE_MIB, Ready, base_sizes},
+    capacity::Capacity,
+    disk,
+    spares::{self, Spare, SpareUse},
+};
 use crate::{
     error::{Error, Result},
     project_archives::Archive,
+    storage::policy::Policy,
 };
 use serde_json::Value;
 use std::{
-    collections::{HashMap, VecDeque},
-    sync::Arc,
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::{Arc, Mutex as Lock, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
+
+const MAX_JOBS: usize = 64;
+const MAX_REMEMBERED: usize = 128;
+const DEMAND: &str = "native-base-demand.json";
+const FIRST_RETRY: Duration = Duration::from_millis(250);
+const LAST_RETRY: Duration = Duration::from_secs(30);
+/// Space rarely returns within one catalogue period.
+const NO_ROOM_RETRY: Duration = Duration::from_secs(60);
+/// After a foreground operation needed the space held by prepared environments.
+const PRESSURE_PAUSE: Duration = Duration::from_secs(300);
+const STOP_DEADLINE: Duration = Duration::from_secs(10);
+
+type Projects = [(String, String)];
 
 #[derive(Clone)]
 struct Job {
     archives: Vec<Archive>,
     disk_mib: u64,
+    /// The size a start asked for, when the catalogue size replaces it.
+    requested_mib: u64,
     key: String,
+    demand: String,
+}
+
+impl Job {
+    fn new(bases: &Bases, archives: Vec<Archive>, requested_mib: u64) -> Result<Self> {
+        let disk_mib = base_sizes(requested_mib).next().unwrap_or(requested_mib);
+        Ok(Self {
+            key: bases.key(&archives, disk_mib)?,
+            demand: demand_id(archives.iter().map(|archive| archive.project_id.as_str())),
+            archives,
+            disk_mib,
+            requested_mib,
+        })
+    }
+
+    /// A node smaller than the catalogue size prepares the requested size.
+    fn within(mut self, bases: &Bases, limit: u64) -> Result<Option<Self>> {
+        if self.disk_mib.saturating_mul(disk::MIB) > limit {
+            if self.requested_mib.saturating_mul(disk::MIB) > limit {
+                return Ok(None);
+            }
+            self.disk_mib = self.requested_mib;
+            self.key = bases.key(&self.archives, self.disk_mib)?;
+        }
+        Ok(Some(self))
+    }
 }
 
 struct Failure {
@@ -28,39 +81,144 @@ struct Failure {
 
 #[derive(Default)]
 struct Queue {
-    jobs: VecDeque<Job>,
+    jobs: Vec<Job>,
     running: bool,
+    relieving: bool,
     failures: HashMap<String, Failure>,
+    ranks: Ranks,
+    demand_loaded: bool,
+    demand_changed: bool,
+    /// Bases whose spare was claimed and has not been replaced yet.
+    claimed: HashSet<String>,
+    paused_until: Option<Instant>,
+    copying: Option<CancellationToken>,
+    /// Compare existing spares with the current room once per catalogue.
+    check_room: bool,
 }
 
-#[derive(Default)]
+/// Which projects deserve space. Starts on this node decide; the catalogue
+/// supplies current revisions and the order of never used projects.
+#[derive(Clone, Default)]
+struct Ranks {
+    demand: HashMap<String, u64>,
+    catalogue: HashMap<String, String>,
+}
+
+impl Ranks {
+    fn demand(&self, projects: &Projects) -> u64 {
+        let id = demand_id(projects.iter().map(|(project, _)| project.as_str()));
+        self.demand.get(&id).copied().unwrap_or(0)
+    }
+
+    fn outdated(&self, projects: &Projects) -> bool {
+        projects.iter().any(|(project, hash)| {
+            self.catalogue
+                .get(project)
+                .is_some_and(|current| current != hash)
+        })
+    }
+
+    /// Eviction order for making room at `demand`, or none to keep the entry.
+    /// Equal demand never evicts: that would only rotate ready environments.
+    fn evictable(&self, projects: &Projects, demand: u64) -> Option<u64> {
+        let missing = !self.catalogue.is_empty()
+            && projects
+                .iter()
+                .any(|(project, _)| !self.catalogue.contains_key(project));
+        if missing || self.outdated(projects) {
+            return Some(0);
+        }
+        let own = self.demand(projects);
+        (own < demand).then_some(own.saturating_add(1))
+    }
+}
+
+fn demand_id<'a>(projects: impl Iterator<Item = &'a str>) -> String {
+    let mut projects: Vec<_> = projects.collect();
+    projects.sort_unstable();
+    blake3::hash(projects.join("\n").as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+enum Step {
+    Settled,
+    /// A foreground operation owns or awaits the storage gate.
+    Busy,
+    NoRoom,
+    Interrupted,
+}
+
+enum Prepared {
+    Ready(Box<Ready>),
+    Stopped(Step),
+}
+
+/// Registered under the storage gate before a reservation becomes visible, and
+/// dropped after the copy and its cleanup have settled.
+struct Copying<'a> {
+    warmer: &'a Warmer,
+    stop: CancellationToken,
+}
+
+impl Drop for Copying<'_> {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.warmer.queue().copying = None;
+        self.warmer.settled.notify_waiters();
+    }
+}
+
+struct Gate {
+    _owner: disk::StorageOwnership,
+    limit: u64,
+}
+
 pub(crate) struct Warmer {
-    queue: Mutex<Queue>,
-    capacity: Arc<Mutex<super::capacity::Capacity>>,
+    queue: Lock<Queue>,
+    capacity: Arc<Mutex<Capacity>>,
+    wake: Notify,
+    settled: Notify,
     #[cfg(test)]
-    pub(super) foreground_deferred: tokio::sync::Notify,
-    #[cfg(test)]
-    pub(super) allowance_deferred: tokio::sync::Notify,
+    pub(super) foreground_deferred: Notify,
+}
+
+impl Default for Warmer {
+    fn default() -> Self {
+        Self::new(Arc::default())
+    }
 }
 
 impl Warmer {
-    pub(super) fn new(capacity: Arc<Mutex<super::capacity::Capacity>>) -> Self {
+    pub(super) fn new(capacity: Arc<Mutex<Capacity>>) -> Self {
         Self {
+            queue: Lock::default(),
             capacity,
-            queue: Mutex::default(),
+            wake: Notify::new(),
+            settled: Notify::new(),
             #[cfg(test)]
-            foreground_deferred: tokio::sync::Notify::new(),
-            #[cfg(test)]
-            allowance_deferred: tokio::sync::Notify::new(),
+            foreground_deferred: Notify::new(),
         }
     }
 
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub async fn wait_idle(&self) {
-        while self.queue.lock().await.running {
+        loop {
+            {
+                let queue = self.queue();
+                if !queue.running && !queue.relieving {
+                    return;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
+    /// `individual` marks the node's catalogue: one base per project, with the
+    /// current revisions. Any other request follows a start on this node.
     pub async fn enqueue(
         self: &Arc<Self>,
         bases: Bases,
@@ -72,56 +230,130 @@ impl Warmer {
         let disk_mib = value["diskMiB"]
             .as_u64()
             .ok_or_else(|| Error::bad("Missing native base size."))?;
-        let individual = value["individual"] == true;
-        let groups = if individual {
-            archives.into_iter().map(|archive| vec![archive]).collect()
+        let catalogue = value["individual"] == true;
+        let groups: Vec<Vec<Archive>> = if catalogue {
+            archives
+                .iter()
+                .cloned()
+                .map(|archive| vec![archive])
+                .collect()
         } else {
-            vec![archives]
+            vec![archives.clone()]
         };
-        let mut candidates = Vec::new();
-        for archives in groups {
-            if !Bases::eligible(&archives, disk_mib) {
-                continue;
+        let mut jobs = Vec::new();
+        for group in groups {
+            if Bases::eligible(&group, disk_mib) {
+                jobs.push(Job::new(&bases, group, disk_mib)?);
             }
-            let key = bases.key(&archives, disk_mib)?;
-            candidates.push(Job {
-                archives,
-                disk_mib,
-                key,
-            });
         }
-        if candidates.is_empty() {
+        if jobs.is_empty() {
             return Ok(());
         }
 
-        let mut queue = self.queue.lock().await;
-        for job in candidates {
-            if !individual {
-                queue.failures.remove(&job.key);
+        {
+            let mut queue = self.queue();
+            queue.accept(jobs, catalogue.then_some(archives.as_slice()));
+            if queue.running {
+                self.wake.notify_one();
+                return Ok(());
             }
-            if queue
-                .failures
-                .get(&job.key)
-                .is_some_and(|failure| failure.retry_at > Instant::now())
-            {
-                continue;
-            }
-            if queue.jobs.iter().any(|queued| queued.key == job.key) {
-                continue;
-            }
-            if queue.jobs.len() == 64 {
-                queue.jobs.pop_front();
-            }
-            queue.jobs.push_back(job);
+            queue.running = true;
         }
-        if queue.running {
-            return Ok(());
+        let warmer = self.clone();
+        tokio::spawn(async move { warmer.work(bases, budget, stop).await });
+        Ok(())
+    }
+
+    /// Remember that a start took this base's spare until its replacement is ready.
+    pub(super) fn claimed(&self, key: &str) {
+        let mut queue = self.queue();
+        if queue.claimed.len() >= MAX_REMEMBERED {
+            queue.claimed.clear();
         }
-        queue.running = true;
+        queue.claimed.insert(key.to_owned());
+    }
+
+    pub(super) async fn miss(
+        &self,
+        bases: &Bases,
+        archives: &[Archive],
+        disk_mib: u64,
+    ) -> Result<SpareUse> {
+        for size in base_sizes(disk_mib).filter(|size| Bases::eligible(archives, *size)) {
+            let key = bases.key(archives, size)?;
+            if self.queue().claimed.contains(&key) {
+                return Ok(SpareUse::Claimed);
+            }
+        }
+        spares::miss(&bases.state, &projects(archives))
+    }
+
+    /// Stop a running copy and wait until its files and reservation are gone.
+    /// Returns whether one was running. The caller may hold the storage gate.
+    pub(super) async fn interrupt(&self) -> bool {
+        let Some(copying) = self.queue().copying.clone() else {
+            return false;
+        };
+        copying.cancel();
+        let settled = async {
+            loop {
+                let notified = self.settled.notified();
+                if self.queue().copying.is_none() {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        if tokio::time::timeout(STOP_DEADLINE, settled).await.is_err() {
+            tracing::warn!("Background native preparation is still stopping");
+        }
+        true
+    }
+
+    /// As `interrupt`, and leave the space to foreground work for a while.
+    pub(super) async fn yield_space(&self) -> bool {
+        self.queue().paused_until = Some(Instant::now() + PRESSURE_PAUSE);
+        self.interrupt().await
+    }
+
+    /// Give back the space of every prepared environment, in the background.
+    pub(super) fn relieve(self: &Arc<Self>, bases: Bases, stop: CancellationToken) {
+        {
+            let mut queue = self.queue();
+            queue.paused_until = Some(Instant::now() + PRESSURE_PAUSE);
+            if queue.relieving {
+                return;
+            }
+            queue.relieving = true;
+        }
         let warmer = self.clone();
         tokio::spawn(async move {
-            warmer.work(bases, budget, stop).await;
+            if let Err(error) = warmer.remove_spares(&bases, &stop).await {
+                tracing::warn!(status = error.status, message = %error.message, "Prepared native environments could not make room");
+            }
+            warmer.queue().relieving = false;
         });
+    }
+
+    async fn remove_spares(&self, bases: &Bases, stop: &CancellationToken) -> Result<()> {
+        self.interrupt().await;
+        let mut delay = FIRST_RETRY;
+        while spares::any(&bases.state)? && !stop.is_cancelled() {
+            match storage_gate(bases, "") {
+                Ok(owner) => {
+                    let withdrawn = spares::withdraw_where(&bases.state, |_| true)?;
+                    drop(owner);
+                    let state = bases.state.clone();
+                    return low_priority(async move { spares::delete(&state, withdrawn).await })
+                        .await;
+                }
+                Err(error) if error.is_conflict() => {
+                    pause(delay, stop, None).await;
+                    delay = (delay * 2).min(LAST_RETRY);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         Ok(())
     }
 
@@ -131,162 +363,483 @@ impl Warmer {
         budget: Arc<Mutex<Value>>,
         stop: CancellationToken,
     ) {
+        let mut contention = FIRST_RETRY;
         loop {
-            let job = {
-                let mut queue = self.queue.lock().await;
-                if stop.is_cancelled() {
-                    queue.jobs.clear();
-                }
-                let Some(job) = queue.jobs.pop_front() else {
-                    queue.running = false;
-                    return;
-                };
-                job
+            self.synchronize_demand(&bases).await;
+            let Some(job) = self.next(&stop) else {
+                return;
             };
-            match bases.can_warm(&job.archives, job.disk_mib).await {
-                Ok(true) => {}
-                Ok(false) => continue,
+
+            let started = Instant::now();
+            let step = match &job {
+                Some(job) => self.prepare(&bases, &budget, &stop, job).await,
+                None => self.shrink(&bases, &budget).await,
+            };
+            let key = job.as_ref().map_or("", |job| job.key.as_str());
+            match step {
+                Ok(Step::Busy) => {
+                    self.retry(job);
+                    pause(contention, &stop, Some(&self.wake)).await;
+                    contention = (contention * 2).min(LAST_RETRY);
+                    continue;
+                }
+                Ok(Step::Settled) => {
+                    self.queue().failures.remove(key);
+                }
+                Ok(Step::NoRoom) => {
+                    tracing::debug!(key, "Native preparation deferred without spare capacity");
+                    self.queue().defer(key, NO_ROOM_RETRY);
+                }
+                Ok(Step::Interrupted) => self.retry(job),
                 Err(error) => {
-                    self.warming_failed(&job.key, &error).await;
-                    continue;
+                    let seconds = self.queue().back_off(key);
+                    tracing::warn!(key, retry_seconds = seconds, status = error.status, message = %error.message, "Native base warming failed; publication was not completed");
                 }
             }
-            let limits = budget.lock().await;
-            let limit = limits["limits"]["diskMiB"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_mul(super::disk::MIB);
-            if job.disk_mib.saturating_mul(super::disk::MIB) > limit || stop.is_cancelled() {
-                continue;
-            }
-            let priority = match crate::file_lock::exclusive(
-                &bases.state.join("storage-foreground.lock"),
-                "Foreground storage is waiting.",
-            ) {
-                Ok(probe) => probe,
-                Err(error) if error.status == 409 => {
-                    drop(limits);
-                    #[cfg(test)]
-                    self.foreground_deferred.notify_one();
-                    self.retry(job).await;
-                    continue;
-                }
-                Err(_) => continue,
-            };
-            let owner = match super::disk::try_storage_lock(
-                &bases.state,
-                "native_storage_base_warmer",
-                &job.key,
-                "Native storage is busy.",
-            ) {
-                Ok(owner) => owner,
-                Err(error) if error.status == 409 => {
-                    drop(priority);
-                    drop(limits);
-                    self.retry(job).await;
-                    continue;
-                }
-                Err(_) => continue,
-            };
-            drop(priority);
-            drop(limits);
-            // A foreground startup registers its allowance under this same
-            // storage gate. Speculative copies must leave active grants intact.
-            if super::disk::active_allowances_only(&bases.state)
+            contention = FIRST_RETRY;
+
+            // Keep most of the pool's bandwidth for conversations that run.
+            let elapsed = started.elapsed();
+            if elapsed > Duration::from_millis(100)
                 && !self.capacity.lock().await.attempts.is_empty()
             {
-                drop(owner);
-                #[cfg(test)]
-                self.allowance_deferred.notify_one();
-                self.retry(job).await;
-                continue;
+                pause((elapsed * 3).min(LAST_RETRY), &stop, None).await;
             }
-            let build_stop = stop.child_token();
-            let cancellation = build_stop.clone().drop_guard();
-            let (watched_state, watched_stop) = (bases.state.clone(), build_stop.clone());
-            let watcher = tokio::spawn(async move {
-                tokio::select! {
-                    () = watched_stop.cancelled() => {},
-                    () = crate::project_archives::foreground_waiter(&watched_state) => { watched_stop.cancel(); },
-                }
-            });
-            let (worker, work, worker_stop) = (bases.clone(), job.clone(), build_stop.clone());
-            let handle = tokio::runtime::Handle::current();
-            let result = tokio::task::spawn_blocking(move || {
-                let _owner = owner;
-                handle.block_on(async {
-                    if !worker.can_warm(&work.archives, work.disk_mib).await? {
-                        return Ok(());
-                    }
-                    let _background_write = worker.begin_build_write().await?;
-                    let policy =
-                        match tokio::fs::read(worker.state.join("storage-policy.json")).await {
-                            Ok(bytes) => crate::storage::policy::saved(&bytes)?,
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                                crate::storage::policy::Policy::default()
-                            }
-                            Err(error) => return Err(Error::from(error)),
-                        };
-                    worker
-                        .warm(&work.archives, work.disk_mib, limit, &policy, &worker_stop)
-                        .await?;
-                    if let Some(ready) = worker.lookup(&work.archives, work.disk_mib).await? {
-                        super::spares::warm(
-                            &worker,
-                            &ready.key,
-                            work.disk_mib,
-                            ready.allocated_for_clone(true),
-                            limit,
-                            &policy,
-                            &worker_stop,
-                        )
-                        .await?;
-                    }
-                    Ok::<(), Error>(())
-                })
-            })
-            .await;
-            watcher.abort();
-            let _ = watcher.await;
-            if build_stop.is_cancelled() && !stop.is_cancelled() {
-                self.retry(job).await;
-            } else {
-                match result {
-                    Ok(Err(error)) => self.warming_failed(&job.key, &error).await,
-                    Err(error) => {
-                        let seconds = self.backoff(&job.key).await;
-                        tracing::warn!(key = %job.key, retry_seconds = seconds, %error, "Native base warming worker did not finish");
-                    }
-                    Ok(Ok(())) => {
-                        self.queue.lock().await.failures.remove(&job.key);
-                    }
-                }
-            }
-            drop(cancellation);
         }
     }
 
-    async fn warming_failed(&self, key: &str, error: &Error) {
-        let seconds = self.backoff(key).await;
-        tracing::warn!(key, retry_seconds = seconds, status = error.status, message = %error.message, "Native base warming failed; publication was not completed");
+    /// The best job, `Some(None)` for a room check, or none once idle.
+    #[allow(clippy::option_option)]
+    fn next(&self, stop: &CancellationToken) -> Option<Option<Job>> {
+        let mut queue = self.queue();
+        if stop.is_cancelled() || queue.paused() {
+            queue.jobs.clear();
+        }
+        if stop.is_cancelled() {
+            queue.check_room = false;
+        }
+        if queue.jobs.is_empty() {
+            if std::mem::take(&mut queue.check_room) {
+                return Some(None);
+            }
+            queue.running = false;
+            return None;
+        }
+        let best = queue.best();
+        Some(Some(queue.jobs.remove(best)))
     }
 
-    async fn backoff(&self, key: &str) -> u64 {
-        let mut queue = self.queue.lock().await;
-        if queue.failures.len() >= 128 && !queue.failures.contains_key(key) {
-            let oldest = queue
+    fn retry(&self, job: Option<Job>) {
+        let mut queue = self.queue();
+        match job {
+            Some(job) => {
+                if !queue.jobs.iter().any(|queued| queued.key == job.key) {
+                    queue.jobs.insert(0, job);
+                }
+            }
+            None => queue.check_room = true,
+        }
+    }
+
+    async fn synchronize_demand(&self, bases: &Bases) {
+        let path = bases.state.join(DEMAND);
+        if !self.queue().demand_loaded {
+            let saved: HashMap<String, u64> = tokio::fs::read(&path)
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+            let mut queue = self.queue();
+            for (id, at) in saved {
+                queue.ranks.demand.entry(id).or_insert(at);
+            }
+            queue.demand_loaded = true;
+        }
+        let demand = {
+            let mut queue = self.queue();
+            if !std::mem::take(&mut queue.demand_changed) {
+                return;
+            }
+            queue.ranks.demand.clone()
+        };
+        // Losing this record only loses an ordering hint.
+        let saved = match serde_json::to_vec(&demand) {
+            Ok(bytes) => super::atomic_write(&path, &bytes).await,
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = saved {
+            tracing::debug!(status = error.status, "Native project demand was not saved");
+        }
+    }
+
+    async fn gate(&self, bases: &Bases, budget: &Mutex<Value>, key: &str) -> Result<Option<Gate>> {
+        // The budget lock orders this step with a node budget change.
+        let limits = budget.lock().await;
+        match storage_gate(bases, key) {
+            Ok(owner) => Ok(Some(Gate {
+                _owner: owner,
+                limit: disk_limit(&limits),
+            })),
+            Err(error) if error.is_conflict() => {
+                #[cfg(test)]
+                self.foreground_deferred.notify_one();
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn copying(&self, stop: &CancellationToken) -> Copying<'_> {
+        let stop = stop.child_token();
+        self.queue().copying = Some(stop.clone());
+        Copying { warmer: self, stop }
+    }
+
+    /// Room beyond every active grant. The caller owns the storage gate.
+    async fn room(&self, bases: &Bases, limit: u64, policy: &Policy) -> Result<u64> {
+        let capacity = self.capacity.lock().await.clone();
+        let (data, state, policy) = (bases.data.clone(), bases.state.clone(), policy.clone());
+        tokio::task::spawn_blocking(move || {
+            super::service::background_headroom(&data, &state, &capacity, limit, &policy)
+        })
+        .await
+        .map_err(Error::internal)?
+    }
+
+    async fn prepare(
+        &self,
+        bases: &Bases,
+        budget: &Mutex<Value>,
+        stop: &CancellationToken,
+        job: &Job,
+    ) -> Result<Step> {
+        if !bases.can_warm(&job.archives, job.disk_mib).await? {
+            return Ok(Step::Settled);
+        }
+        let limit = disk_limit(&*budget.lock().await);
+        let Some(job) = job.clone().within(bases, limit)? else {
+            return Ok(Step::Settled);
+        };
+
+        // The first lookup after a restart hashes the whole base.
+        let (reader, wanted) = (bases.clone(), job.clone());
+        let stored =
+            low_priority(async move { reader.lookup(&wanted.archives, wanted.disk_mib).await })
+                .await?;
+        let ready = match stored {
+            Some(ready) => ready,
+            None => match self.prepare_base(bases, budget, stop, &job).await? {
+                Prepared::Ready(ready) => *ready,
+                Prepared::Stopped(step) => return Ok(step),
+            },
+        };
+
+        // A start can still use an older revision than the catalogue. Its base
+        // is worth keeping, an environment nobody else will claim is not.
+        let ranks = self.queue().ranks.clone();
+        if ranks.outdated(ready.projects()) {
+            return Ok(Step::Settled);
+        }
+        if !spares::is_prepared(&bases.state, &ready.key)? {
+            let step = self
+                .prepare_spare(bases, budget, stop, &job, &ready)
+                .await?;
+            if !matches!(step, Step::Settled) {
+                return Ok(step);
+            }
+        }
+        self.queue().claimed.remove(&ready.key);
+        self.retire_superseded(bases, budget, &ready).await
+    }
+
+    async fn prepare_base(
+        &self,
+        bases: &Bases,
+        budget: &Mutex<Value>,
+        stop: &CancellationToken,
+        job: &Job,
+    ) -> Result<Prepared> {
+        let (reader, archives, reading) = (bases.clone(), job.archives.clone(), stop.clone());
+        let expansion =
+            low_priority(async move { reader.expansion(&archives, &reading).await }).await?;
+        let Some(expanded) = expansion else {
+            return Ok(Prepared::Stopped(Step::Settled));
+        };
+
+        let policy = saved_policy(bases).await?;
+        let ranks = self.queue().ranks.clone();
+        let demand = ranks.demand.get(&job.demand).copied().unwrap_or(0);
+        // One eviction round: freed extents may still back another clone.
+        for _ in 0..2 {
+            let Some(gate) = self.gate(bases, budget, &job.key).await? else {
+                return Ok(Prepared::Stopped(Step::Busy));
+            };
+            let room = self.room(bases, gate.limit, &policy).await?;
+            let copying = self.copying(stop);
+            let writing = bases.begin_build_write().await?;
+            let admission = bases
+                .admit_build(
+                    &job.archives,
+                    job.disk_mib,
+                    expanded,
+                    gate.limit,
+                    room,
+                    |base| {
+                        let replaced = gate.limit >= CATALOGUE_MIB * disk::MIB
+                            && base_sizes(base.disk_mib()).next() != Some(base.disk_mib());
+                        replaced || ranks.evictable(base.projects(), demand).is_some()
+                    },
+                )
+                .await?;
+            drop(gate);
+
+            let build = match admission {
+                BuildAdmission::Refused => return Ok(Prepared::Stopped(Step::NoRoom)),
+                BuildAdmission::Evicted(contents) => {
+                    let worker = bases.clone();
+                    low_priority(async move { worker.discard_contents(contents).await }).await?;
+                    continue;
+                }
+                BuildAdmission::Admitted(build) => build,
+            };
+            let (worker, archives, build_stop) =
+                (bases.clone(), job.archives.clone(), copying.stop.clone());
+            let build_policy = policy.clone();
+            let (build, filled) = low_priority(async move {
+                let filled = worker
+                    .fill_build(&build, &archives, &build_policy, &build_stop)
+                    .await;
+                Ok((build, filled))
+            })
+            .await?;
+
+            let published = match filled {
+                Ok(Some(ready)) => self.publish(bases, budget, &copying, &build, ready).await,
+                Ok(None) => Ok(Prepared::Stopped(Step::NoRoom)),
+                Err(error) => Err(error),
+            };
+            let worker = bases.clone();
+            low_priority(async move { worker.abandon_build(build).await }).await?;
+            drop(writing);
+            if copying.stop.is_cancelled() {
+                return Ok(Prepared::Stopped(Step::Interrupted));
+            }
+            return published;
+        }
+        Ok(Prepared::Stopped(Step::NoRoom))
+    }
+
+    async fn publish(
+        &self,
+        bases: &Bases,
+        budget: &Mutex<Value>,
+        copying: &Copying<'_>,
+        build: &super::bases::Build,
+        ready: Ready,
+    ) -> Result<Prepared> {
+        let mut delay = FIRST_RETRY / 4;
+        while !copying.stop.is_cancelled() {
+            if let Some(_gate) = self.gate(bases, budget, &ready.key).await? {
+                return Ok(if bases.publish_build(build, &ready).await? {
+                    Prepared::Ready(Box::new(ready))
+                } else {
+                    Prepared::Stopped(Step::NoRoom)
+                });
+            }
+            pause(delay, &copying.stop, None).await;
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+        Ok(Prepared::Stopped(Step::Interrupted))
+    }
+
+    async fn prepare_spare(
+        &self,
+        bases: &Bases,
+        budget: &Mutex<Value>,
+        stop: &CancellationToken,
+        job: &Job,
+        ready: &Ready,
+    ) -> Result<Step> {
+        if !spares::supported(&bases.state)? {
+            return Ok(Step::Settled);
+        }
+        let policy = saved_policy(bases).await?;
+        let ranks = self.queue().ranks.clone();
+        let demand = ranks.demand.get(&job.demand).copied().unwrap_or(0);
+        for _ in 0..2 {
+            let Some(gate) = self.gate(bases, budget, &ready.key).await? else {
+                return Ok(Step::Busy);
+            };
+            let room = self.room(bases, gate.limit, &policy).await?;
+            let copying = self.copying(stop);
+            let writing = bases.begin_build_write().await?;
+            let admission = spares::admit(bases, ready, room, |spare: &Spare| {
+                ranks.evictable(&spare.projects, demand)
+            })
+            .await?;
+            drop(gate);
+
+            match admission {
+                spares::Admission::Present => return Ok(Step::Settled),
+                spares::Admission::Refused => return Ok(Step::NoRoom),
+                spares::Admission::Evicted(withdrawn) => {
+                    let state = bases.state.clone();
+                    low_priority(async move { spares::delete(&state, withdrawn).await }).await?;
+                }
+                spares::Admission::Admitted(building) => {
+                    let (worker, copy_policy, copy_stop) =
+                        (bases.clone(), policy.clone(), copying.stop.clone());
+                    let filled = low_priority(async move {
+                        spares::fill(&worker, *building, &copy_policy, &copy_stop).await
+                    })
+                    .await;
+                    drop(writing);
+                    return match filled {
+                        Err(_) if copying.stop.is_cancelled() => Ok(Step::Interrupted),
+                        result => result.map(|()| Step::Settled),
+                    };
+                }
+            }
+        }
+        Ok(Step::NoRoom)
+    }
+
+    /// The previous revision's spare leaves only once this one is ready.
+    async fn retire_superseded(
+        &self,
+        bases: &Bases,
+        budget: &Mutex<Value>,
+        ready: &Ready,
+    ) -> Result<Step> {
+        if !spares::any_where(&bases.state, |spare| spares::superseded(spare, ready))? {
+            return Ok(Step::Settled);
+        }
+        let Some(gate) = self.gate(bases, budget, &ready.key).await? else {
+            return Ok(Step::Busy);
+        };
+        let withdrawn =
+            spares::withdraw_where(&bases.state, |spare| spares::superseded(spare, ready))?;
+        drop(gate);
+        let state = bases.state.clone();
+        low_priority(async move { spares::delete(&state, withdrawn).await }).await?;
+        Ok(Step::Settled)
+    }
+
+    /// Grants issued since preparation can leave less room than the spares
+    /// hold. Remove the least used ones until they hold no more than remains.
+    async fn shrink(&self, bases: &Bases, budget: &Mutex<Value>) -> Result<Step> {
+        if self.capacity.lock().await.attempts.is_empty() || !spares::any(&bases.state)? {
+            return Ok(Step::Settled);
+        }
+        let policy = saved_policy(bases).await?;
+        let ranks = self.queue().ranks.clone();
+        let Some(gate) = self.gate(bases, budget, "").await? else {
+            return Ok(Step::Busy);
+        };
+        let room = self.room(bases, gate.limit, &policy).await?;
+        let withdrawn = spares::withdraw_excess(&bases.state, room, |spare| {
+            ranks.evictable(&spare.projects, u64::MAX).unwrap_or(0)
+        })?;
+        drop(gate);
+        let state = bases.state.clone();
+        low_priority(async move { spares::delete(&state, withdrawn).await }).await?;
+        Ok(Step::Settled)
+    }
+}
+
+impl Queue {
+    fn paused(&self) -> bool {
+        self.paused_until
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    fn accept(&mut self, jobs: Vec<Job>, catalogue: Option<&[Archive]>) {
+        if let Some(archives) = catalogue {
+            self.ranks.catalogue = archives
+                .iter()
+                .map(|archive| (archive.project_id.clone(), archive.hash.clone()))
+                .collect();
+            self.check_room = true;
+        }
+        for job in jobs {
+            if catalogue.is_none() {
+                self.failures.remove(&job.key);
+                self.used(&job.demand);
+            }
+            let failed = self
+                .failures
+                .get(&job.key)
+                .is_some_and(|failure| failure.retry_at > Instant::now());
+            if !failed && !self.jobs.iter().any(|queued| queued.key == job.key) {
+                self.jobs.push(job);
+            }
+        }
+        while self.jobs.len() > MAX_JOBS {
+            let worst = self.worst();
+            self.jobs.remove(worst);
+        }
+    }
+
+    fn used(&mut self, id: &str) {
+        // Two starts in one millisecond still have an order.
+        let latest = self.ranks.demand.values().copied().max().unwrap_or(0);
+        let now = u64::try_from(crate::config::now()).unwrap_or(0);
+        self.ranks
+            .demand
+            .insert(id.to_owned(), now.max(latest.saturating_add(1)));
+        self.demand_changed = true;
+        while self.ranks.demand.len() > MAX_REMEMBERED {
+            let oldest = self
+                .ranks
+                .demand
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(id, _)| id.clone());
+            let Some(oldest) = oldest else { break };
+            self.ranks.demand.remove(&oldest);
+        }
+    }
+
+    fn order(&self, index: usize) -> (u64, Reverse<usize>) {
+        let demand = self.ranks.demand.get(&self.jobs[index].demand);
+        (demand.copied().unwrap_or(0), Reverse(index))
+    }
+
+    fn best(&self) -> usize {
+        (0..self.jobs.len())
+            .max_by_key(|index| self.order(*index))
+            .unwrap_or(0)
+    }
+
+    fn worst(&self) -> usize {
+        (0..self.jobs.len())
+            .min_by_key(|index| self.order(*index))
+            .unwrap_or(0)
+    }
+
+    fn failure(&mut self, key: &str) -> &mut Failure {
+        if self.failures.len() >= MAX_REMEMBERED && !self.failures.contains_key(key) {
+            let oldest = self
                 .failures
                 .iter()
                 .min_by_key(|(_, failure)| failure.retry_at)
                 .map(|(key, _)| key.clone());
             if let Some(key) = oldest {
-                queue.failures.remove(&key);
+                self.failures.remove(&key);
             }
         }
-        let failure = queue.failures.entry(key.to_owned()).or_insert(Failure {
+        self.failures.entry(key.to_owned()).or_insert(Failure {
             attempts: 0,
             retry_at: Instant::now(),
-        });
+        })
+    }
+
+    fn defer(&mut self, key: &str, delay: Duration) {
+        self.failure(key).retry_at = Instant::now() + delay;
+    }
+
+    fn back_off(&mut self, key: &str) -> u64 {
+        let failure = self.failure(key);
         failure.attempts = failure.attempts.saturating_add(1).min(6);
         let seconds = if failure.attempts >= 6 {
             3600
@@ -296,14 +849,198 @@ impl Warmer {
         failure.retry_at = Instant::now() + Duration::from_secs(seconds);
         seconds
     }
+}
 
-    async fn retry(&self, job: Job) {
-        {
-            let mut queue = self.queue.lock().await;
-            if !queue.jobs.iter().any(|entry| entry.key == job.key) && queue.jobs.len() < 64 {
-                queue.jobs.push_back(job);
+fn projects(archives: &[Archive]) -> Vec<(String, String)> {
+    let mut projects: Vec<_> = archives
+        .iter()
+        .map(|archive| (archive.project_id.clone(), archive.hash.clone()))
+        .collect();
+    projects.sort();
+    projects
+}
+
+fn disk_limit(budget: &Value) -> u64 {
+    budget["limits"]["diskMiB"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_mul(disk::MIB)
+}
+
+/// Yield to foreground intent before trying the gate itself.
+fn storage_gate(bases: &Bases, key: &str) -> Result<disk::StorageOwnership> {
+    let _priority = crate::file_lock::exclusive(
+        &bases.state.join("storage-foreground.lock"),
+        "Foreground storage is waiting.",
+    )?;
+    disk::try_storage_lock(
+        &bases.state,
+        "native_storage_base_warmer",
+        key,
+        "Native storage is busy.",
+    )
+}
+
+async fn saved_policy(bases: &Bases) -> Result<Policy> {
+    match tokio::fs::read(bases.state.join("storage-policy.json")).await {
+        Ok(bytes) => Ok(crate::storage::policy::saved(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Policy::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn pause(delay: Duration, stop: &CancellationToken, wake: Option<&Notify>) {
+    tokio::select! {
+        () = stop.cancelled() => {}
+        () = tokio::time::sleep(delay) => {}
+        () = async {
+            match wake {
+                Some(wake) => wake.notified().await,
+                None => std::future::pending().await,
             }
+        } => {}
+    }
+}
+
+/// Run copies and deletions on their own runtime. Its filesystem workers and
+/// child processes inherit the lowest CPU and disk priority of this thread; the
+/// controller's shared threads never change theirs.
+async fn low_priority<T: Send + 'static>(
+    operation: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+    const IOPRIO_IDLE: libc::c_int = 3 << 13;
+
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("native-prepare".into())
+        .spawn(move || {
+            // Priority is an optimization. Failure to lower it is harmless.
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_IDLE);
+            }
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(Error::from)
+                .and_then(|runtime| runtime.block_on(operation));
+            let _ = send.send(result);
+        })?;
+    receive.await.map_err(Error::internal)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(project: &str) -> Job {
+        Job {
+            archives: Vec::new(),
+            disk_mib: CATALOGUE_MIB,
+            requested_mib: CATALOGUE_MIB,
+            key: project.into(),
+            demand: demand_id([project].into_iter()),
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    fn archive(project: &str, hash: &str) -> Archive {
+        Archive {
+            project_id: project.into(),
+            revision: "a".repeat(40),
+            origin_hash: None,
+            key: "b".repeat(64),
+            hash: hash.into(),
+            bytes: 1,
+            logical_bytes: 1,
+        }
+    }
+
+    fn revision(project: &str, hash: &str) -> Vec<(String, String)> {
+        vec![(project.into(), hash.into())]
+    }
+
+    #[test]
+    fn started_projects_come_first_and_others_keep_the_catalogue_order() {
+        let mut queue = Queue::default();
+        let archives = ["a", "b", "c", "d"].map(|project| archive(project, "1"));
+        queue.accept(vec![job("c")], None);
+        queue.accept(vec![job("b")], None);
+        queue.jobs.clear();
+        let catalogue = ["a", "b", "c", "d"].map(job).to_vec();
+        queue.accept(catalogue.clone(), Some(&archives));
+        queue.accept(catalogue, Some(&archives));
+
+        let mut order = Vec::new();
+        while !queue.jobs.is_empty() {
+            let best = queue.best();
+            order.push(queue.jobs.remove(best).key);
+        }
+        assert_eq!(order, ["b", "c", "a", "d"]);
+    }
+
+    #[test]
+    fn only_less_used_or_outdated_projects_make_way() {
+        let mut queue = Queue::default();
+        let archives = ["a", "b", "c"].map(|project| archive(project, "2"));
+        queue.accept(vec![job("a")], Some(&archives));
+        queue.used(&demand_id(["a"].into_iter()));
+        queue.used(&demand_id(["b"].into_iter()));
+        let ranks = &queue.ranks;
+        let demand = |project: &str| ranks.demand(&revision(project, "2"));
+
+        assert_eq!(ranks.evictable(&revision("c", "2"), demand("c")), None);
+        assert_eq!(ranks.evictable(&revision("b", "2"), demand("a")), None);
+        let (unused, older) = (
+            ranks.evictable(&revision("c", "2"), demand("b")),
+            ranks.evictable(&revision("a", "2"), demand("b")),
+        );
+        assert!(unused.is_some() && unused < older);
+        assert_eq!(ranks.evictable(&revision("b", "1"), 0), Some(0));
+        assert_eq!(ranks.evictable(&revision("gone", "1"), 0), Some(0));
+    }
+
+    #[test]
+    fn refused_work_waits_and_a_start_retries_it_at_once() {
+        let mut queue = Queue::default();
+        let archives = [archive("a", "1")];
+        queue.defer("a", NO_ROOM_RETRY);
+        queue.accept(vec![job("a")], Some(&archives));
+        assert!(queue.jobs.is_empty());
+        queue.accept(vec![job("a")], None);
+        assert_eq!(queue.jobs.len(), 1);
+        assert_eq!([queue.back_off("a"), queue.back_off("a")], [10, 20]);
+    }
+
+    #[test]
+    fn the_queue_and_demand_stay_bounded_and_drop_the_least_used() {
+        let mut queue = Queue::default();
+        queue.accept(vec![job("used")], None);
+        queue.jobs.clear();
+        let mut jobs: Vec<_> = (0..MAX_JOBS).map(|index| job(&index.to_string())).collect();
+        jobs.push(job("used"));
+        queue.accept(jobs, Some(&[]));
+        assert_eq!(queue.jobs.len(), MAX_JOBS);
+        assert!(queue.jobs.iter().any(|job| job.key == "used"));
+
+        for index in 0..MAX_REMEMBERED {
+            queue.used(&index.to_string());
+        }
+        assert_eq!(queue.ranks.demand.len(), MAX_REMEMBERED);
+        assert!(!queue.ranks.demand.contains_key(&job("used").demand));
+    }
+
+    #[tokio::test]
+    async fn background_work_lowers_only_its_own_priority() {
+        let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let before = nice();
+        let inside = low_priority(async move {
+            let worker = tokio::task::spawn_blocking(nice).await.unwrap();
+            Ok((nice(), worker))
+        })
+        .await
+        .unwrap();
+        assert_eq!(inside, (19, 19));
+        assert_eq!(nice(), before);
     }
 }

@@ -11,7 +11,9 @@ pub(crate) use manager::{
     archiveable_workspaces, catalog, checkout, checkout_authorized, maintain, run_archives,
     serve_cached, serve_run,
 };
-pub(crate) use node::{abandon_stage, foreground_waiter, prefetch, stage};
+#[cfg(test)]
+pub(crate) use node::foreground_waiter;
+pub(crate) use node::{abandon_stage, prefetch, stage};
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};

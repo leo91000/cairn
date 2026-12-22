@@ -614,7 +614,7 @@ async fn background_preparation_yields_to_foreground_intent_and_then_finishes_ch
 }
 
 #[tokio::test]
-async fn active_background_build_releases_its_temporary_files_before_foreground_admission() {
+async fn a_background_build_runs_beside_foreground_work_and_yields_its_space_on_request() {
     use std::{sync::Arc, time::Duration};
     let (_root, mut bases, archive, policy) = fixture().await;
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -633,7 +633,7 @@ async fn active_background_build_releases_its_temporary_files_before_foreground_
         .lock()
         .await
         .register("active", "run", 1024 * disk::MIB);
-    let warmer = Arc::new(super::bases_warmer::Warmer::new(capacity.clone()));
+    let warmer = Arc::new(super::bases_warmer::Warmer::new(capacity));
     let budget = Arc::new(tokio::sync::Mutex::new(
         json!({ "limits": { "diskMiB": 16384 } }),
     ));
@@ -647,21 +647,28 @@ async fn active_background_build_releases_its_temporary_files_before_foreground_
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            biased;
-            () = entered.notified() => panic!("a background build started with an active allowance"),
-            () = warmer.allowance_deferred.notified() => {},
-        }
-        capacity.lock().await.attempts.clear();
-        entered.notified().await;
-    })
-    .await
-    .expect("native base warmer stalled during allowance deferral or build entry");
-    let foreground = tokio::time::timeout(Duration::from_secs(5), super::disk::lock(&bases.state))
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
         .await
-        .expect("foreground admission stalled while cancelling the background build")
+        .expect("an active allowance with ample room must not stop the build");
+
+    // The copy owns a reservation, not the gate.
+    let foreground = tokio::time::timeout(Duration::from_secs(1), super::disk::lock(&bases.state))
+        .await
+        .expect("foreground admission waited for a background build")
         .unwrap();
+    let entries = |path: std::path::PathBuf| std::fs::read_dir(path).unwrap().count();
+    let pool = super::workspace::data_root(&bases.state).join(POOL_DIRECTORY);
+    assert_eq!(entries(pool.clone()), 1);
+
+    // An admission that needs the space can take it while holding the gate.
+    assert!(warmer.yield_space().await);
+    assert_eq!(entries(pool), 0);
+    assert_eq!(entries(bases.state.join("environments")), 0);
+    assert_eq!(entries(bases.state.join("native-preparations")), 0);
+    drop(foreground);
+    tokio::time::timeout(Duration::from_secs(5), warmer.wait_idle())
+        .await
+        .expect("a yielding warmer must pause instead of restarting its build");
     assert!(
         bases
             .lookup(std::slice::from_ref(&archive), 128)
@@ -669,21 +676,6 @@ async fn active_background_build_releases_its_temporary_files_before_foreground_
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        std::fs::read_dir(bases.state.join("environments"))
-            .unwrap()
-            .count(),
-        0
-    );
-    assert_eq!(
-        std::fs::read_dir(super::workspace::data_root(&bases.state).join(POOL_DIRECTORY))
-            .unwrap()
-            .count(),
-        0
-    );
-    stop.cancel();
-    drop(foreground);
-    warmer.wait_idle().await;
 }
 
 #[tokio::test]
@@ -855,17 +847,9 @@ async fn measure_prepared_native_bases() {
             "storage": { "owner": run, "policy": policy }
         });
         let spare_inode = if spare {
-            super::spares::warm(
-                &bases,
-                &ready.key,
-                256,
-                ready.allocated_for_clone(true),
-                32 * 1024 * 1024 * 1024,
-                &policy,
-                &stop,
-            )
-            .await
-            .unwrap();
+            super::spares::warm(&bases, &ready, &policy, &stop)
+                .await
+                .unwrap();
             Some(
                 super::spares::ready_inode(&state, &ready.key)
                     .unwrap()

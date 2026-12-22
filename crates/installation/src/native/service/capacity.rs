@@ -1,6 +1,7 @@
 use super::super::capacity::Capacity;
 use super::super::disk_recovery::{Observation, Pressure};
 use super::super::quota::{RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES};
+use super::super::spares::SpareUse;
 use super::*;
 use crate::background_jobs::{
     Outcome, controller::NativeResumeAdmission, protocol::NativeStartupSpace,
@@ -555,6 +556,9 @@ impl Controller {
                 increase,
                 "Native disk growth deferred by current pool commitments"
             );
+            // The manager repeats an ungranted request. Free prepared
+            // environments for it without holding the gate during deletion.
+            self.base_warmer.relieve(self.bases(), self.stop.clone());
         }
         self.capacity
             .lock()
@@ -574,94 +578,7 @@ impl Controller {
     ) -> Result<AllowanceHeadroom> {
         let (data, state) = (self.data.clone(), self.state.clone());
         tokio::task::spawn_blocking(move || {
-            let filesystem = disk::work_filesystem(&state)?;
-            let usage = if let Some(start) = &start {
-                start.usage
-            } else {
-                disk::committed_usage(&data, &state, Some(&capacity))?
-            };
-            let pending_pool = usage.uncovered_pool_preparations;
-            let free = disk::physical_headroom_after_preparations(
-                &state,
-                &filesystem,
-                &storage::policy::Policy::default(),
-                0,
-            )?
-            .saturating_sub(disk::METADATA_RESERVE);
-            let raw_headroom = i128::from(free) - i128::from(pending_pool);
-            let charged = usage.used_with_uncovered_preparations();
-            let basis = usage.dedicated_pool.and_then(|pool_used| {
-                let owners = capacity
-                    .attempts
-                    .iter()
-                    .map(|(id, attempt)| (id.clone(), attempt.run.clone()));
-                super::super::quota::exclusive_usage_with_storage(
-                    &state,
-                    owners,
-                    pool_used,
-                    |_, _| {},
-                )
-                .ok()
-                .flatten()
-                .map(|basis| (basis, charged.saturating_sub(pool_used)))
-            });
-            let promised = capacity.promised_bytes();
-            let reflink = basis.is_some()
-                && std::fs::File::open(&filesystem)
-                    .ok()
-                    .and_then(|pool| super::super::quota::reflink(&pool).ok())
-                    .unwrap_or(true);
-            let partitioned = basis.is_some() && !reflink;
-            let (logical, physical) = match basis {
-                Some((mut basis, outside)) if reflink => {
-                    // Both observations exclude pending preparations. Charging those
-                    // before bounding the credit would let staging back a live grant.
-                    basis.outside_pool_bytes = outside;
-                    let backed = match &start {
-                        Some(start) => basis.start_backing(
-                            charged,
-                            free,
-                            promised.saturating_add(start.granted),
-                        ),
-                        None => basis.backed_bytes(charged, free),
-                    };
-                    let remaining = promised.saturating_sub(backed);
-                    (
-                        i128::from(limit) - i128::from(charged) - i128::from(remaining),
-                        raw_headroom - i128::from(remaining),
-                    )
-                }
-                Some((basis, outside)) => {
-                    let work = basis.unowned_pool_bytes.saturating_add(promised);
-                    (
-                        i128::from(limit) - i128::from(work) - i128::from(outside),
-                        raw_headroom.min(
-                            i128::from(basis.usable_pool_bytes)
-                                - i128::from(work)
-                                - i128::from(pending_pool),
-                        ),
-                    )
-                }
-                None => (
-                    i128::from(limit) - i128::from(charged) - i128::from(promised),
-                    raw_headroom - i128::from(promised),
-                ),
-            };
-            let mut headroom = AllowanceHeadroom {
-                logical,
-                physical,
-                used: usage.total,
-                reuse: 0,
-                work_device: std::fs::metadata(&filesystem)?.dev(),
-                pending_pool,
-            };
-            if let Some(start) = start
-                && headroom.fits(start.incoming)
-                && !headroom.fits(start.granted)
-            {
-                headroom.reuse = resumable_backing(&state, &start.run, partitioned).unwrap_or(0);
-            }
-            Ok(headroom)
+            measure_allowance_headroom(&data, &state, &capacity, limit, start)
         })
         .await
         .map_err(Error::internal)?
@@ -762,6 +679,14 @@ impl Controller {
         }))
     }
 
+    /// Caller holds the storage gate. Stops a running background copy, then
+    /// removes every spare except the one this start will claim.
+    async fn release_prepared_environments(&self, keep: Option<&str>) -> Result<bool> {
+        let stopped = self.base_warmer.yield_space().await;
+        let discarded = super::super::spares::discard_unclaimed(&self.state, keep).await?;
+        Ok(stopped || discarded)
+    }
+
     /// Ceilings are not preallocated reservations. Charge actual retained
     /// payloads, then bound every additional copy by the remaining shared pool.
     pub(super) async fn check_preparation_space(
@@ -781,6 +706,7 @@ impl Controller {
         let mut base_key = None;
         let mut spare_key = None;
         let mut project_bytes = None;
+        let mut spare_outcome = None;
         let prepared_base = retained && root.join("file-owner.json").exists();
         let seed = if !prepared_base
             && !root.join("initialized").exists()
@@ -800,16 +726,37 @@ impl Controller {
                 let size = plan["resources"]["diskMiB"]
                     .as_u64()
                     .ok_or_else(|| Error::bad("Missing native disk size."))?;
-                if !retained && let Some(base) = self.bases().lookup(&descriptors, size).await? {
+                let pinned = plan["nativeProjectBase"].as_str();
+                let base = if retained {
+                    None
+                } else {
+                    self.bases()
+                        .lookup_pinned(&descriptors, size, pinned)
+                        .await?
+                };
+                if let Some(base) = base {
                     base_key = Some(base.key.clone());
                     if self.bases().claimable_spare(run, &base.key)? {
                         spare_key = Some(base.key);
+                        spare_outcome = Some(SpareUse::Hit);
                         0
                     } else {
+                        spare_outcome = Some(
+                            self.base_warmer
+                                .miss(&self.bases(), &descriptors, size)
+                                .await?,
+                        );
                         project_bytes = Some(base.metadata_bytes);
                         base.allocated_for_clone(self.bases().reflink_enabled().await?)
                     }
                 } else {
+                    if !retained {
+                        spare_outcome = Some(
+                            self.base_warmer
+                                .miss(&self.bases(), &descriptors, size)
+                                .await?,
+                        );
+                    }
                     archives.iter().try_fold(0u64, |bytes, archive| {
                         bytes
                             .checked_add(
@@ -880,7 +827,9 @@ impl Controller {
         };
         let mut missing = shortfall(usage).await?;
         if (incoming > growth || missing > 0)
-            && super::super::spares::discard_unclaimed(&self.state, spare_key.as_deref()).await?
+            && self
+                .release_prepared_environments(spare_key.as_deref())
+                .await?
         {
             usage = load_usage().await?;
             missing = shortfall(usage).await?;
@@ -922,13 +871,27 @@ impl Controller {
                 0,
             ));
         }
-        if let Some(active) = active {
-            self.check_start_allowance(plan, incoming, usage, active)
-                .await?;
+        if let Some(active) = &active {
+            let admitted = self
+                .check_start_allowance(plan, incoming, usage, active.clone())
+                .await;
+            if let Err(refusal) = admitted {
+                // Prepared environments never outrank a real grant.
+                if !self
+                    .release_prepared_environments(spare_key.as_deref())
+                    .await?
+                {
+                    return Err(refusal);
+                }
+                usage = load_usage().await?;
+                self.check_start_allowance(plan, incoming, usage, active.clone())
+                    .await?;
+            }
         }
         Ok(PreparationSpace {
             incoming,
-            spare: spare_key.is_some(),
+            spare: spare_key.clone(),
+            spare_outcome,
             usage_sample: (usage, observed),
         })
     }
@@ -1425,6 +1388,116 @@ struct StartupCommitment {
     granted: u64,
     incoming: u64,
     usage: disk::Usage,
+}
+
+fn measure_allowance_headroom(
+    data: &Path,
+    state: &Path,
+    capacity: &Capacity,
+    limit: u64,
+    start: Option<StartupCommitment>,
+) -> Result<AllowanceHeadroom> {
+    let filesystem = disk::work_filesystem(state)?;
+    let usage = if let Some(start) = &start {
+        start.usage
+    } else {
+        disk::committed_usage(data, state, Some(capacity))?
+    };
+    let pending_pool = usage.uncovered_pool_preparations;
+    let free = disk::physical_headroom_after_preparations(
+        state,
+        &filesystem,
+        &storage::policy::Policy::default(),
+        0,
+    )?
+    .saturating_sub(disk::METADATA_RESERVE);
+    let raw_headroom = i128::from(free) - i128::from(pending_pool);
+    let charged = usage.used_with_uncovered_preparations();
+    let basis = usage.dedicated_pool.and_then(|pool_used| {
+        let owners = capacity
+            .attempts
+            .iter()
+            .map(|(id, attempt)| (id.clone(), attempt.run.clone()));
+        super::super::quota::exclusive_usage_with_storage(state, owners, pool_used, |_, _| {})
+            .ok()
+            .flatten()
+            .map(|basis| (basis, charged.saturating_sub(pool_used)))
+    });
+    let promised = capacity.promised_bytes();
+    let reflink = basis.is_some()
+        && std::fs::File::open(&filesystem)
+            .ok()
+            .and_then(|pool| super::super::quota::reflink(&pool).ok())
+            .unwrap_or(true);
+    let partitioned = basis.is_some() && !reflink;
+    let (logical, physical) = match basis {
+        Some((mut basis, outside)) if reflink => {
+            // Both observations exclude pending preparations. Charging those
+            // before bounding the credit would let staging back a live grant.
+            basis.outside_pool_bytes = outside;
+            let backed = match &start {
+                Some(start) => {
+                    basis.start_backing(charged, free, promised.saturating_add(start.granted))
+                }
+                None => basis.backed_bytes(charged, free),
+            };
+            let remaining = promised.saturating_sub(backed);
+            (
+                i128::from(limit) - i128::from(charged) - i128::from(remaining),
+                raw_headroom - i128::from(remaining),
+            )
+        }
+        Some((basis, outside)) => {
+            let work = basis.unowned_pool_bytes.saturating_add(promised);
+            (
+                i128::from(limit) - i128::from(work) - i128::from(outside),
+                raw_headroom.min(
+                    i128::from(basis.usable_pool_bytes)
+                        - i128::from(work)
+                        - i128::from(pending_pool),
+                ),
+            )
+        }
+        None => (
+            i128::from(limit) - i128::from(charged) - i128::from(promised),
+            raw_headroom - i128::from(promised),
+        ),
+    };
+    let mut headroom = AllowanceHeadroom {
+        logical,
+        physical,
+        used: usage.total,
+        reuse: 0,
+        work_device: std::fs::metadata(&filesystem)?.dev(),
+        pending_pool,
+    };
+    if let Some(start) = start
+        && headroom.fits(start.incoming)
+        && !headroom.fits(start.granted)
+    {
+        headroom.reuse = resumable_backing(state, &start.run, partitioned).unwrap_or(0);
+    }
+    Ok(headroom)
+}
+
+/// Bytes that background preparation can add without backing a promise twice:
+/// what stays free after the reserve, in-flight copies and the unused part of
+/// every active grant. The caller owns the storage gate.
+pub(in crate::native) fn background_headroom(
+    data: &Path,
+    state: &Path,
+    capacity: &Capacity,
+    limit: u64,
+    policy: &storage::policy::Policy,
+) -> Result<u64> {
+    if !disk::active_allowances_only(state) {
+        let used = disk::usage_sync(data, state)?;
+        return Ok(disk::available(limit, used).min(disk::data_pool_headroom(state, policy, None)?));
+    }
+
+    let headroom = measure_allowance_headroom(data, state, capacity, limit, None)?;
+    let room = u64::try_from(headroom.logical.min(headroom.physical).max(0)).unwrap_or(u64::MAX);
+    Ok(room.saturating_sub(disk::METADATA_RESERVE))
 }
 
 struct AllowanceHeadroom {

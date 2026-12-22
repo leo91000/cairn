@@ -91,8 +91,15 @@ the common storage lock and receiving the body. Older peers that omit the bound
 use serialized admission. The controller publishes the base pin before
 releasing the storage lock for an on-demand clone. A per-environment owner
 fences its preparation and launch. The remaining shared locks cover capacity,
-cache mutation and the cold project-archive path. The background warmer
-continues to yield to foreground waiters.
+cache mutation and the cold project-archive path.
+
+The background warmer holds the gate only to select, reserve and publish, and
+tries it only when no foreground operation waits. Extraction, verification,
+cloning and deletion run without the gate, on threads and child processes with
+the lowest CPU priority and idle disk priority. A disk reservation covers each
+copy, a hard link pins the base it reads, and a lock beside the control records
+says which builder owns a spare. When the gate is busy the warmer backs off from
+250 ms to 30 s; a new request wakes it. It records nothing while waiting.
 
 ### Seed cache
 
@@ -105,13 +112,48 @@ continue to use attempt-scoped transfers.
 ### Prepared environments
 
 Like the Firecracker ready pool of [ADR-0019](0019-booted-vms-with-ready-codex.md),
-the controller keeps up to two anonymous XFS environments, at most one per
-recently warmed base. They are cloned, verified and quota-limited. They contain
-no account, credentials or conversation data. The first attempt claims an
-environment by renaming its quota-owned root and transferring the ownership
-record. The intent and the original project/inode identity allow replay after
-interruption. Unclaimed environments are retired under pressure, on budget
-changes or at restart.
+the controller keeps anonymous XFS environments, at most one per base. They are
+cloned, verified and quota-limited. They contain no account, credentials or
+conversation data. The first attempt claims an environment by renaming its
+quota-owned root and transferring the ownership record. The intent and the
+original project/inode identity allow replay after interruption.
+
+Revised 2026-12-23. The first version kept two environments, replaced the oldest
+one on every catalogue refresh and prepared nothing while a conversation was
+active. With five projects, none of 46 observed first starts found a spare.
+
+- **One stable spare per project.** Every project in the node's catalogue gets a
+  spare while space allows. A catalogue refresh leaves ready spares alone. A
+  claimed spare is replaced after its start was submitted. When a project's
+  revision moves, the new base and spare are prepared before the old spare goes.
+- **Bounded by space, not by a count.** Room is what remains of the node's budget
+  and of physical space after the reserve, in-flight copies and the unused part
+  of every active grant. Spares are charged their full logical size, as XFS
+  charges their quota. A new one is admitted only while all of them stay near a
+  quarter of that room, and only with a quarter of the free inodes. Later grants
+  can shrink the room: the least used spares go once they hold more than remains.
+- **Ranked by use.** The controller remembers when each set of projects last
+  started here, in `native-base-demand.json`: a digest of project IDs and a time.
+  A spare or base makes way only for a project used more recently, or when its
+  revision is outdated or its project left the catalogue. Equal rank never
+  evicts.
+- **Prepared beside conversations.** The measured room already excludes every
+  active promise, so a copy cannot spend a grant. While conversations run, the
+  warmer rests for three times the duration of each step, up to 30 seconds.
+- **First to leave.** A start or a grant that lacks space stops the running copy,
+  removes every unclaimed spare and pauses preparation for five minutes. Budget
+  changes and restarts also remove them.
+- **One base per project.** Starts of 4 GiB or more use the 32 GiB catalogue base
+  when its full copy fits their grant. A plan that already pinned another base
+  keeps it. Separate bases per grant size had no spare and competed for the cache.
+
+A start reports whether it claimed a spare and, if not, why; see
+[bootstrap observations](../NATIVE-BOOTSTRAP-OBSERVATION.md).
+
+Turning the previous revision's spare into the new one was considered and
+rejected. The verified new base must exist first in either case. Once it does,
+the clone follows within seconds, while a patched spare would need the same full
+comparison against that base and a second writer of verified trees.
 
 ## Consequences
 

@@ -164,6 +164,9 @@ pub(super) struct Snapshot {
     phases: Vec<PhaseCost>,
     counters: Vec<Count>,
     costs: Vec<OperationCost>,
+    /// Whether a first start claimed a prepared environment, or why not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spare: Option<super::spares::SpareUse>,
     usage_scans: u64,
     export_drops: u64,
 }
@@ -191,6 +194,7 @@ struct OperationCost {
 
 struct State {
     run: Option<String>,
+    spare: Option<super::spares::SpareUse>,
     pinned_runtime: Option<String>,
     status: Status,
     started: Instant,
@@ -292,6 +296,7 @@ impl Observation {
                     elapsed_micros: self.costs[*operation as usize].1.load(Ordering::Relaxed),
                 })
                 .collect(),
+            spare: state.spare,
             usage_scans: if preparing {
                 self.usage_scans_since_start()
             } else {
@@ -355,6 +360,16 @@ impl Trace {
         };
         if export {
             observation.export();
+        }
+    }
+
+    pub(super) fn spare(&self, outcome: super::spares::SpareUse) {
+        if let Some(observation) = &self.0 {
+            observation
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .spare = Some(outcome);
         }
     }
 
@@ -593,6 +608,7 @@ impl Registry {
             state: Mutex::new(State {
                 run: None,
                 pinned_runtime: None,
+                spare: None,
                 status: Status::Preparing,
                 started: Instant::now(),
                 started_at: crate::config::now(),
@@ -687,6 +703,7 @@ impl Registry {
         let omitted = history.omitted;
         drop(history);
         let mut phases = BTreeMap::new();
+        let mut spares = BTreeMap::new();
         let mut unavailable = 0u64;
         let mut export_drops = 0u64;
         for observation in &observations {
@@ -694,6 +711,9 @@ impl Registry {
                 unavailable += 1;
                 continue;
             };
+            if let Some(outcome) = state.spare {
+                *spares.entry(outcome).or_insert(0u64) += 1;
+            }
             if state.status == Status::Preparing {
                 *phases.entry(state.phase).or_insert(0u64) += 1;
             }
@@ -705,6 +725,7 @@ impl Registry {
             "controllerSessionId": self.session,
             "retained": observations.len(),
             "preparingByPhase": phases,
+            "firstStartsBySpare": spares,
             "omitted": omitted,
             "busy": unavailable,
             "exportDrops": export_drops,

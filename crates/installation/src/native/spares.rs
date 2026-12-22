@@ -1,6 +1,14 @@
 //! Bounded, account-free native environments. Only a verified base enters a
 //! spare, and the conversation's ordinary ownership lease fences adoption.
-use super::{atomic_write, bases::Bases, directory, disk, quota, workspace};
+//!
+//! Selection, withdrawal and claims happen under the storage gate. Cloning and
+//! deleting trees do not: a builder owns its spare through a lock beside the
+//! control records, and a disk reservation keeps the copy visible to admission.
+use super::{
+    atomic_write,
+    bases::{Bases, Ready},
+    directory, disk, quota, workspace,
+};
 use crate::{
     error::{Error, Result},
     skills::private_dir,
@@ -13,14 +21,83 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const MAX_SPARES: usize = 2;
+/// Spares are a convenience: together they may take this share of the room
+/// left beyond every active grant, and they are the first thing to go.
+const ROOM_SHARE: u64 = 4;
+const OWNER: &str = "spare-owner.lock";
+const READY: &str = "spare-ready";
+const BASE_PIN: &str = "spare-base.pin";
 pub(super) const CLAIM: &str = "base-spare-claim.json";
 pub(super) const ADOPTED_BY: &str = "spare-adopted-by";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct Spare {
+#[serde(rename_all = "camelCase")]
+pub(super) struct Spare {
     run: String,
     key: String,
+    /// Project and archive hashes, as in the base.
+    #[serde(default)]
+    pub(super) projects: Vec<(String, String)>,
+    #[serde(default)]
+    disk_mib: u64,
+    /// The quota charge: every byte the clone could own after diverging.
+    #[serde(default)]
+    bytes: u64,
+}
+
+impl Spare {
+    fn new(ready: &Ready) -> Self {
+        Self {
+            run: crate::config::id(),
+            key: ready.key.clone(),
+            projects: ready.projects().to_vec(),
+            disk_mib: ready.disk_mib(),
+            bytes: ready.metadata_bytes,
+        }
+    }
+
+    fn same_projects(&self, projects: &[(String, String)]) -> bool {
+        self.projects.len() == projects.len()
+            && self
+                .projects
+                .iter()
+                .zip(projects)
+                .all(|((left, _), (right, _))| left == right)
+    }
+}
+
+/// Why a first start did or did not receive a prepared environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SpareUse {
+    Hit,
+    NoSpare,
+    RevisionMismatch,
+    DiskSizeMismatch,
+    /// An earlier start took it and its replacement is not ready.
+    Claimed,
+}
+
+/// An unclaimed spare nobody can select any more. Its files can be deleted
+/// without the storage gate; a crash leaves them to startup.
+pub(super) struct Withdrawn {
+    spare: Spare,
+    _owner: Option<crate::file_lock::Guard>,
+}
+
+pub(super) struct Building {
+    spare: Spare,
+    required: u64,
+    reservation: disk::Preparation,
+    _owner: crate::file_lock::Guard,
+}
+
+pub(super) enum Admission {
+    Admitted(Box<Building>),
+    /// Lower-ranked spares to delete before asking again.
+    Evicted(Vec<Withdrawn>),
+    Present,
+    Refused,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,7 +152,13 @@ fn files(state: &Path) -> Result<Vec<Spare>> {
         else {
             continue;
         };
-        let spare: Spare = serde_json::from_slice(&std::fs::read(file.path())?)?;
+        let record = match std::fs::read(file.path()) {
+            Ok(record) => record,
+            // A builder can delete its own spare without the storage gate.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let spare: Spare = serde_json::from_slice(&record)?;
         if spare.run != run {
             return Err(Error::conflict(
                 "Native spare index contains the wrong identity.",
@@ -126,42 +209,126 @@ async fn retire(state: &Path, spare: &Spare) -> Result<()> {
     forget(state, spare).await
 }
 
-/// Called only while no background builder can own the index.
-pub(super) async fn discard_unclaimed(state: &Path, keep: Option<&str>) -> Result<bool> {
-    let mut removed = false;
-    for spare in files(state)? {
-        if keep == Some(spare.key.as_str()) {
-            continue;
-        }
-        let control = workspace::directory(state, &spare.run)?;
-        if !control.join(ADOPTED_BY).exists() {
-            retire(state, &spare).await?;
-            removed = true;
-        }
+/// Caller holds the storage gate. Returns nothing for a spare that a claim or
+/// a builder owns.
+fn withdraw(state: &Path, spare: &Spare) -> Result<Option<Withdrawn>> {
+    let control = workspace::directory(state, &spare.run)?;
+    if control.join(ADOPTED_BY).exists() {
+        return Ok(None);
     }
-    Ok(removed)
+
+    // An interrupted preparation can leave an index entry without its directory.
+    if !control.exists() {
+        return Ok(Some(Withdrawn {
+            spare: spare.clone(),
+            _owner: None,
+        }));
+    }
+    let owner = match crate::file_lock::exclusive(
+        &control.join(OWNER),
+        "Native spare is being prepared.",
+    ) {
+        Ok(owner) => owner,
+        Err(error) if error.is_conflict() => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match std::fs::remove_file(control.join(READY)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Some(Withdrawn {
+        spare: spare.clone(),
+        _owner: Some(owner),
+    }))
 }
 
-pub(super) async fn retire_for_base(state: &Path, key: &str) -> Result<()> {
-    for spare in files(state)?.into_iter().filter(|spare| spare.key == key) {
-        let control = workspace::directory(state, &spare.run)?;
-        if !control.join(ADOPTED_BY).exists() {
-            retire(state, &spare).await?;
-        }
+pub(super) async fn delete(state: &Path, withdrawn: Vec<Withdrawn>) -> Result<()> {
+    for entry in withdrawn {
+        retire(state, &entry.spare).await?;
     }
     Ok(())
 }
 
+/// Caller holds the storage gate.
+pub(super) fn withdraw_where(
+    state: &Path,
+    mut selected: impl FnMut(&Spare) -> bool,
+) -> Result<Vec<Withdrawn>> {
+    let mut withdrawn = Vec::new();
+    for spare in files(state)? {
+        if selected(&spare) {
+            withdrawn.extend(withdraw(state, &spare)?);
+        }
+    }
+    Ok(withdrawn)
+}
+
+pub(super) fn any_where(state: &Path, selected: impl FnMut(&Spare) -> bool) -> Result<bool> {
+    Ok(files(state)?.iter().any(selected))
+}
+
+pub(super) fn any(state: &Path) -> Result<bool> {
+    any_where(state, |_| true)
+}
+
+/// Caller holds the storage gate. Withdraw spares in `order` until the rest
+/// hold no more than the `room` left beside them.
+pub(super) fn withdraw_excess(
+    state: &Path,
+    mut room: u64,
+    order: impl Fn(&Spare) -> u64,
+) -> Result<Vec<Withdrawn>> {
+    let mut existing = files(state)?;
+    existing.sort_by_key(|spare| order(spare));
+    let mut held = existing
+        .iter()
+        .fold(0u64, |total, spare| total.saturating_add(spare.bytes));
+    let mut withdrawn = Vec::new();
+    for spare in existing {
+        if held <= room {
+            break;
+        }
+        if let Some(entry) = withdraw(state, &spare)? {
+            held = held.saturating_sub(spare.bytes);
+            room = room.saturating_add(spare.bytes);
+            withdrawn.push(entry);
+        }
+    }
+    Ok(withdrawn)
+}
+
+/// Caller holds the storage gate. A running builder keeps its own spare; stop
+/// it first when its space is needed too.
+pub(super) async fn discard_unclaimed(state: &Path, keep: Option<&str>) -> Result<bool> {
+    let withdrawn = withdraw_where(state, |spare| keep != Some(spare.key.as_str()))?;
+    let removed = !withdrawn.is_empty();
+    delete(state, withdrawn).await?;
+    Ok(removed)
+}
+
+pub(super) async fn retire_for_base(state: &Path, key: &str) -> Result<()> {
+    let withdrawn = withdraw_where(state, |spare| spare.key == key)?;
+    delete(state, withdrawn).await
+}
+
+fn is_ready(state: &Path, spare: &Spare) -> Result<bool> {
+    let source = workspace::directory(state, &spare.run)?;
+    Ok(!source.join(ADOPTED_BY).exists()
+        && std::fs::read_to_string(source.join(READY)).is_ok_and(|ready| ready == spare.key))
+}
+
 fn ready(state: &Path, key: &str) -> Result<Option<Spare>> {
     for spare in files(state)?.into_iter().filter(|spare| spare.key == key) {
-        let source = workspace::directory(state, &spare.run)?;
-        if !source.join(ADOPTED_BY).exists()
-            && std::fs::read_to_string(source.join("spare-ready")).is_ok_and(|ready| ready == key)
-        {
+        if is_ready(state, &spare)? {
             return Ok(Some(spare));
         }
     }
     Ok(None)
+}
+
+pub(super) fn is_prepared(state: &Path, key: &str) -> Result<bool> {
+    Ok(ready(state, key)?.is_some())
 }
 
 #[cfg(test)]
@@ -174,96 +341,191 @@ pub(super) fn ready_inode(state: &Path, key: &str) -> Result<Option<u64>> {
         .transpose()
 }
 
+/// Spares for the same projects that the prepared `current` base replaces.
+pub(super) fn superseded(spare: &Spare, current: &Ready) -> bool {
+    spare.key != current.key && spare.same_projects(current.projects())
+}
+
+/// Explain a first start that found no spare for its own base.
+pub(super) fn miss(state: &Path, projects: &[(String, String)]) -> Result<SpareUse> {
+    let mut outcome = SpareUse::NoSpare;
+    for spare in files(state)? {
+        if !spare.same_projects(projects) || !is_ready(state, &spare)? {
+            continue;
+        }
+        if spare.projects == projects {
+            return Ok(SpareUse::DiskSizeMismatch);
+        }
+        outcome = SpareUse::RevisionMismatch;
+    }
+    Ok(outcome)
+}
+
+/// Only block-sharing clones are cheap enough to prepare speculatively.
+pub(super) fn supported(state: &Path) -> Result<bool> {
+    let pool = std::fs::File::open(workspace::data_root(state))?;
+    quota::reflink(&pool)
+}
+
+/// How many of `evictable`, in order, must go before a spare of `bytes` fits.
+/// `room` already excludes the `held` bytes of existing spares.
+fn evictions(room: u64, held: u64, bytes: u64, evictable: &[u64]) -> Option<usize> {
+    let share = room.saturating_add(held) / ROOM_SHARE;
+    let mut freed = 0u64;
+    let mut count = 0;
+    loop {
+        let kept = held.saturating_sub(freed);
+        if kept.saturating_add(bytes) <= share && bytes <= room.saturating_add(freed) {
+            return Some(count);
+        }
+        freed = freed.saturating_add(*evictable.get(count)?);
+        count += 1;
+    }
+}
+
+/// Caller owns the storage gate and sampled `room`, the bytes left beyond every
+/// active grant, under it. `rank` is none for a spare that must stay, otherwise
+/// its eviction order.
+pub(super) async fn admit(
+    bases: &Bases,
+    ready: &Ready,
+    room: u64,
+    rank: impl Fn(&Spare) -> Option<u64>,
+) -> Result<Admission> {
+    let state = &bases.state;
+    if is_prepared(state, &ready.key)? {
+        return Ok(Admission::Present);
+    }
+    let pool = workspace::data_root(state);
+    let existing = files(state)?;
+    let held = existing
+        .iter()
+        .fold(0u64, |total, spare| total.saturating_add(spare.bytes));
+    let mut evictable: Vec<_> = existing
+        .iter()
+        .filter_map(|spare| rank(spare).map(|order| (order, spare)))
+        .collect();
+    evictable.sort_by_key(|(order, _)| *order);
+    let sizes: Vec<_> = evictable.iter().map(|(_, spare)| spare.bytes).collect();
+    let required = ready.allocated_for_clone(true);
+    let bytes = ready
+        .metadata_bytes
+        .max(required.saturating_add(disk::METADATA_RESERVE));
+    let Some(count) = evictions(room, held, bytes, &sizes) else {
+        return Ok(Admission::Refused);
+    };
+    if count > 0 {
+        let mut withdrawn = Vec::new();
+        for (_, spare) in &evictable[..count] {
+            withdrawn.extend(withdraw(state, spare)?);
+        }
+        return Ok(if withdrawn.is_empty() {
+            Admission::Refused
+        } else {
+            Admission::Evicted(withdrawn)
+        });
+    }
+
+    // One inode per allocation unit is an upper bound for a clone's metadata.
+    let inodes = required.div_ceil(4096);
+    if inodes > workspace::filesystem(&pool)?.f_favail / ROOM_SHARE {
+        return Ok(Admission::Refused);
+    }
+    reserve(bases, ready, required, &pool)
+        .await
+        .map(|building| Admission::Admitted(Box::new(building)))
+}
+
+/// Admission and copy for a base alone on an empty pool.
+#[cfg(test)]
 pub(super) async fn warm(
     bases: &Bases,
-    key: &str,
-    disk_mib: u64,
-    required: u64,
-    limit: u64,
+    ready: &Ready,
     policy: &Policy,
     stop: &CancellationToken,
 ) -> Result<()> {
+    match admit(bases, ready, u64::MAX / 2, |_| None).await? {
+        Admission::Admitted(building) => fill(bases, *building, policy, stop).await,
+        _ => Err(Error::conflict("Native spare was not admitted.")),
+    }
+}
+
+async fn reserve(bases: &Bases, ready: &Ready, required: u64, pool: &Path) -> Result<Building> {
     let state = &bases.state;
-    let pool = workspace::data_root(state);
-    let prepared = files(state)?;
-    if stop.is_cancelled()
-        || !quota::reflink(&std::fs::File::open(&pool)?)?
-        || required > disk::available(limit, disk::used(&bases.data, state).await?)
-        || required.saturating_add(disk::MIB) > disk::data_pool_headroom(state, policy, None)?
-    {
-        return Ok(());
-    }
-    if let Some(existing) = prepared.iter().find(|spare| spare.key == key) {
-        let record = std::fs::File::open(index(state).join(&existing.run))?;
-        record.set_modified(std::time::SystemTime::now())?;
-        return Ok(());
-    }
-    if prepared.len() >= MAX_SPARES {
-        let Some(oldest) = oldest_unclaimed(state, &prepared)? else {
-            return Ok(());
-        };
-        retire(state, oldest).await?;
-    }
-    let spare = Spare {
-        run: crate::config::id(),
-        key: key.into(),
-    };
+    let spare = Spare::new(ready);
     let control = workspace::directory(state, &spare.run)?;
-    let workload = workspace::workload(state, &spare.run)?;
-    if control.try_exists()? || workload.try_exists()? {
+    if control.try_exists()? || workspace::workload(state, &spare.run)?.try_exists()? {
         return Err(Error::conflict("Native spare identity is occupied."));
     }
     private_dir(&index(state)).await?;
     private_dir(&state.join("native")).await?;
     tokio::fs::File::open(state).await?.sync_all().await?;
     atomic_write(&index(state).join(&spare.run), &serde_json::to_vec(&spare)?).await?;
-    let reservation = match disk::Preparation::reserve_on(state, &spare.run, required, &pool).await
-    {
-        Ok(reservation) => reservation,
-        Err(error) => {
-            forget(state, &spare).await?;
-            return Err(error);
-        }
-    };
-    let prepared = async {
+
+    let reserved = async {
         private_dir(&control).await?;
-        tokio::fs::File::open(control.parent().unwrap())
+        tokio::fs::File::open(state.join("native"))
             .await?
             .sync_all()
             .await?;
+        let owner =
+            crate::file_lock::exclusive(&control.join(OWNER), "Native spare is being prepared.")?;
+        // The base cannot be evicted while its clone runs without the gate.
+        tokio::fs::hard_link(bases.pin(&ready.key), control.join(BASE_PIN)).await?;
+        let reservation = disk::Preparation::reserve_on(state, &spare.run, required, pool).await?;
+        Ok((owner, reservation))
+    }
+    .await;
+    match reserved {
+        Ok((owner, reservation)) => Ok(Building {
+            spare,
+            required,
+            reservation,
+            _owner: owner,
+        }),
+        Err(error) => {
+            forget(state, &spare).await?;
+            Err(error)
+        }
+    }
+}
+
+/// Clone, verify and advertise a reserved spare without the storage gate. A
+/// failed or stopped clone is removed before its reservation is released.
+pub(super) async fn fill(
+    bases: &Bases,
+    building: Building,
+    policy: &Policy,
+    stop: &CancellationToken,
+) -> Result<()> {
+    let state = &bases.state;
+    let Building {
+        spare,
+        required,
+        reservation,
+        _owner,
+    } = building;
+    let control = workspace::directory(state, &spare.run)?;
+    let cloned = async {
+        let workload = workspace::workload(state, &spare.run)?;
         private_dir(&workload).await?;
-        quota::prepare(state, &workload, disk_mib * disk::MIB).await?;
+        quota::prepare(state, &workload, spare.disk_mib * disk::MIB).await?;
         let data = workload.join("data");
         private_dir(&data).await?;
         let capacity = directory::CopyCapacity::new(state, &workload, required, policy.clone())
             .with_reservation(Some(&reservation))?
             .with_shared_blocks(true);
-        directory::copy_verified(&bases.contents(key), &data, stop, &capacity, true).await?;
-        atomic_write(&control.join("spare-ready"), key.as_bytes()).await?;
-        Ok(())
+        directory::copy_verified(&bases.contents(&spare.key), &data, stop, &capacity, true).await?;
+        remove_file(&control.join(BASE_PIN)).await
     }
     .await;
-    if prepared.is_err() {
+    if let Err(error) = cloned {
         retire(state, &spare).await?;
+        return Err(error);
     }
-    prepared
-}
 
-fn oldest_unclaimed<'a>(state: &Path, prepared: &'a [Spare]) -> Result<Option<&'a Spare>> {
-    let mut oldest = None;
-    for spare in prepared {
-        if workspace::directory(state, &spare.run)?
-            .join(ADOPTED_BY)
-            .exists()
-        {
-            continue;
-        }
-        let modified = std::fs::metadata(index(state).join(&spare.run))?.modified()?;
-        if oldest.is_none_or(|(timestamp, _)| modified < timestamp) {
-            oldest = Some((modified, spare));
-        }
-    }
-    Ok(oldest.map(|(_, spare)| spare))
+    drop(reservation);
+    atomic_write(&control.join(READY), spare.key.as_bytes()).await
 }
 
 fn read_claim(control: &Path) -> Result<Option<Claim>> {
@@ -419,6 +681,93 @@ pub(super) async fn settle_for_retirement(state: &Path, run: &str) -> Result<()>
 mod tests {
     use super::*;
 
+    fn spare(key: &str) -> Spare {
+        Spare {
+            run: crate::config::id(),
+            key: key.repeat(64),
+            projects: Vec::new(),
+            disk_mib: 128,
+            bytes: disk::MIB,
+        }
+    }
+
+    async fn record(state: &Path, spare: &Spare, ready: bool) {
+        private_dir(&index(state)).await.unwrap();
+        let control = workspace::directory(state, &spare.run).unwrap();
+        private_dir(&control).await.unwrap();
+        if ready {
+            std::fs::write(control.join(READY), &spare.key).unwrap();
+        }
+        let contents = serde_json::to_vec(spare).unwrap();
+        std::fs::write(index(state).join(&spare.run), contents).unwrap();
+    }
+
+    #[test]
+    fn an_older_claim_without_project_details_still_replays() {
+        let saved = serde_json::json!({ "run": crate::config::id(), "key": "a".repeat(64) });
+        let spare: Spare = serde_json::from_value(saved).unwrap();
+        assert!(spare.projects.is_empty() && spare.bytes == 0);
+    }
+
+    #[test]
+    fn spares_share_a_bounded_part_of_the_room_and_only_needed_ones_leave() {
+        // 100 bytes in total allow 25 for spares.
+        assert_eq!(evictions(100, 0, 25, &[]), Some(0));
+        assert_eq!(evictions(100, 0, 26, &[]), None);
+        assert_eq!(evictions(80, 20, 5, &[10, 10]), Some(0));
+        assert_eq!(evictions(80, 20, 10, &[10, 10]), Some(1));
+        assert_eq!(evictions(80, 20, 20, &[10, 10]), Some(2));
+        // Eviction that cannot make enough room must not start.
+        assert_eq!(evictions(80, 20, 26, &[10, 10]), None);
+        assert_eq!(evictions(80, 20, 10, &[]), None);
+        assert_eq!(evictions(0, 0, 1, &[]), None);
+    }
+
+    #[tokio::test]
+    async fn a_miss_names_what_the_ready_spare_lacks() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let projects = |hash: &str| vec![("project".to_owned(), hash.to_owned())];
+        let mut old = spare("a");
+        old.projects = projects("old");
+
+        assert_eq!(miss(state, &projects("new")).unwrap(), SpareUse::NoSpare);
+        record(state, &old, false).await;
+        assert_eq!(miss(state, &projects("new")).unwrap(), SpareUse::NoSpare);
+        record(state, &old, true).await;
+        assert_eq!(
+            miss(state, &projects("new")).unwrap(),
+            SpareUse::RevisionMismatch
+        );
+        assert_eq!(
+            miss(state, &projects("old")).unwrap(),
+            SpareUse::DiskSizeMismatch
+        );
+        let other = [("other".to_owned(), "old".to_owned())];
+        assert_eq!(miss(state, &other).unwrap(), SpareUse::NoSpare);
+    }
+
+    #[tokio::test]
+    async fn a_spare_owned_by_its_builder_or_claimant_is_not_discarded() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let (building, claimed) = (spare("a"), spare("b"));
+        record(state, &building, false).await;
+        record(state, &claimed, true).await;
+        let control = |spare: &Spare| workspace::directory(state, &spare.run).unwrap();
+        let owner = crate::file_lock::exclusive(&control(&building).join(OWNER), "busy").unwrap();
+        std::fs::write(control(&claimed).join(ADOPTED_BY), b"claimant").unwrap();
+
+        assert!(!discard_unclaimed(state, None).await.unwrap());
+        assert_eq!(files(state).unwrap().len(), 2);
+
+        // The lock ends with its builder, including after a crash.
+        drop(owner);
+        assert!(discard_unclaimed(state, None).await.unwrap());
+        assert!(!control(&building).exists());
+        assert!(control(&claimed).exists());
+    }
+
     #[tokio::test]
     async fn startup_discards_spare_controls_without_workloads_or_quota_receipts() {
         let root = tempfile::tempdir().unwrap();
@@ -427,10 +776,7 @@ mod tests {
         let mut controls = Vec::new();
 
         for was_ready in [false, true] {
-            let spare = Spare {
-                run: crate::config::id(),
-                key: "a".repeat(64),
-            };
+            let spare = spare("a");
             let control = workspace::directory(state, &spare.run).unwrap();
             private_dir(&control).await.unwrap();
             if was_ready {
@@ -452,35 +798,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_base_replaces_the_least_recent_unclaimed_spare() {
-        use std::time::{Duration, UNIX_EPOCH};
-        let root = tempfile::tempdir().unwrap();
-        let state = root.path();
-        private_dir(&index(state)).await.unwrap();
-        let entries = [("a", 1), ("b", 3), ("c", 2)].map(|(key, modified)| {
-            let spare = Spare {
-                run: crate::config::id(),
-                key: key.repeat(64),
-            };
-            let file = std::fs::File::create(index(state).join(&spare.run)).unwrap();
-            file.set_modified(UNIX_EPOCH + Duration::from_secs(modified))
-                .unwrap();
-            spare
-        });
-        assert_eq!(
-            oldest_unclaimed(state, &entries).unwrap().unwrap().key,
-            "a".repeat(64)
-        );
-        let control = workspace::directory(state, &entries[0].run).unwrap();
-        private_dir(&control).await.unwrap();
-        std::fs::write(control.join(ADOPTED_BY), b"claimed").unwrap();
-        assert_eq!(
-            oldest_unclaimed(state, &entries).unwrap().unwrap().key,
-            "c".repeat(64)
-        );
-    }
-
-    #[tokio::test]
     #[ignore = "requires an explicitly disposable host and the native quota fixture"]
     async fn kernel_spare_claim_recovers_after_rename_before_quota_adoption() {
         assert_eq!(
@@ -488,10 +805,7 @@ mod tests {
             Ok("1")
         );
         let state = PathBuf::from(std::env::var("CAIRN_NATIVE_QUOTA_TEST_STATE").unwrap());
-        let ready = Spare {
-            run: crate::config::id(),
-            key: "a".repeat(64),
-        };
+        let ready = spare("a");
         let run = crate::config::id();
         let source = workspace::directory(&state, &ready.run).unwrap();
         let workload = workspace::workload(&state, &ready.run).unwrap();

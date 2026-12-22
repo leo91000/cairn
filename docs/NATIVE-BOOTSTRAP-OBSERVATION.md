@@ -55,6 +55,22 @@ If all slots contain active preparation, observation is omitted and counted. A
 in-memory observations and disables late updates. A controller restart clears
 the cache; session IDs prevent confusing later invocations with old reports.
 
+## Prepared environments
+
+`spare` tells whether a first start claimed a prepared environment. It is absent
+when the conversation already had storage or its plan names no project archives.
+
+| Value | Meaning |
+| --- | --- |
+| `hit` | The start was admitted to claim a ready spare. |
+| `no_spare` | No spare exists for these projects: not prepared yet, no room, or an ext4 pool. |
+| `revision_mismatch` | A ready spare has the same projects at another revision. |
+| `disk_size_mismatch` | A ready spare has this revision, but its base does not fit this grant. |
+| `claimed` | An earlier start took the spare and its replacement is not ready. |
+
+`/health` counts the retained observations by value in
+`bootstrapObservation.firstStartsBySpare`.
+
 ## Reconciliation cost
 
 The controller counts positive seed allocation requests admitted during

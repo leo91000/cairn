@@ -27,6 +27,10 @@ use tokio_util::sync::CancellationToken;
 const CLONE_RESERVE: u64 = 16 * disk::MIB;
 const MAX_BASE_BYTES: u64 = 64 * 1024 * disk::MIB;
 const FORMAT: u8 = 3;
+/// The catalogue prepares every project once, at this size. Larger and smaller
+/// grants reuse that base when its full copy fits them.
+pub(super) const CATALOGUE_MIB: u64 = 32768;
+const MIN_ELASTIC_MIB: u64 = 4096;
 
 /// Root-only directory on the data pool. Nothing below it is ever bound into
 /// a workload: environments receive private clones under their own run.
@@ -95,6 +99,14 @@ impl Inputs {
     }
 }
 
+/// Sizes that can serve a grant, best first: only the catalogue size keeps a
+/// prepared environment.
+pub(super) fn base_sizes(disk_mib: u64) -> impl Iterator<Item = u64> {
+    let catalogue =
+        (disk_mib >= MIN_ELASTIC_MIB && disk_mib != CATALOGUE_MIB).then_some(CATALOGUE_MIB);
+    catalogue.into_iter().chain([disk_mib])
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Ready {
@@ -111,7 +123,40 @@ pub(crate) struct Ready {
     inputs: Inputs,
 }
 
+/// A private build. Its reservation covers the extraction once the storage
+/// gate is released; nothing refers to its contents before publication.
+pub(super) struct Build {
+    control: PathBuf,
+    contents: PathBuf,
+    reservation: disk::Preparation,
+    key: String,
+    inputs: Inputs,
+    limit: u64,
+}
+
+pub(super) enum BuildAdmission {
+    Admitted(Box<Build>),
+    /// Unpublished contents to delete before asking again.
+    Evicted(Vec<PathBuf>),
+    Refused,
+}
+
+struct CacheEntry {
+    name: String,
+    ready: Option<Ready>,
+    bytes: u64,
+    reclaimable: u64,
+}
+
 impl Ready {
+    pub(super) fn projects(&self) -> &[(String, String)] {
+        &self.inputs.projects
+    }
+
+    pub(super) fn disk_mib(&self) -> u64 {
+        self.inputs.disk_mib
+    }
+
     pub(super) fn allocated_for_clone(&self, reflink: bool) -> u64 {
         if reflink {
             self.reflink_bytes.unwrap_or(self.metadata_bytes)
@@ -227,6 +272,10 @@ impl Bases {
         self.pool().join(key)
     }
 
+    pub(super) fn pin(&self, key: &str) -> PathBuf {
+        self.root().join(key).join("pin")
+    }
+
     pub(super) async fn reflink_enabled(&self) -> Result<bool> {
         let pool = self.pool();
         tokio::task::spawn_blocking(move || reflink_supported(&pool))
@@ -234,20 +283,27 @@ impl Bases {
             .map_err(Error::internal)
     }
 
+    /// `pinned` is a base this plan already selected; a replay must keep it.
     async fn stored(
         &self,
         archives: &[Archive],
         disk_mib: u64,
+        pinned: Option<&str>,
     ) -> Result<Option<(PathBuf, std::fs::Metadata, Ready)>> {
-        let exact = self.stored_exact(archives, disk_mib).await?;
-        if exact.is_some() || !matches!(disk_mib, 4096 | 8192 | 16384) {
-            return Ok(exact);
+        for size in base_sizes(disk_mib) {
+            let stored = self.stored_exact(archives, size).await?;
+
+            // After any spare claim quota::prepare applies the actual byte and
+            // inode grant, so only the full copy has to fit.
+            let usable = stored.filter(|(_, _, ready)| {
+                (size == disk_mib || ready.metadata_bytes <= disk_mib * disk::MIB)
+                    && pinned.is_none_or(|key| key == ready.key)
+            });
+            if usable.is_some() {
+                return Ok(usable);
+            }
         }
-        // The catalogue prewarms at 32 GiB. Keep an existing exact pin first,
-        // then allow that verified template if its full copy fits. After any
-        // spare claim quota::prepare applies the actual byte and inode grant.
-        let catalog = self.stored_exact(archives, 32768).await?;
-        Ok(catalog.filter(|(_, _, ready)| ready.metadata_bytes <= disk_mib * disk::MIB))
+        Ok(None)
     }
 
     async fn stored_exact(
@@ -333,7 +389,16 @@ impl Bases {
     }
 
     pub async fn lookup(&self, archives: &[Archive], disk_mib: u64) -> Result<Option<Ready>> {
-        let Some((root, contents, ready)) = self.stored(archives, disk_mib).await? else {
+        self.lookup_pinned(archives, disk_mib, None).await
+    }
+
+    pub(super) async fn lookup_pinned(
+        &self,
+        archives: &[Archive],
+        disk_mib: u64,
+        pinned: Option<&str>,
+    ) -> Result<Option<Ready>> {
+        let Some((root, contents, ready)) = self.stored(archives, disk_mib, pinned).await? else {
             return Ok(None);
         };
         let identity = (ready.key.clone(), contents.dev(), contents.ino());
@@ -360,13 +425,16 @@ impl Bases {
         Ok(Some(ready))
     }
 
-    /// Use the recorded allocation for sealed entries and measure incomplete builds.
-    fn entry_bytes(&self, name: &str, control: &Path) -> Result<(u64, u64)> {
-        let recorded = std::fs::read(control.join("ready.json"))
+    fn recorded(&self, name: &str, control: &Path) -> Option<Ready> {
+        std::fs::read(control.join("ready.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Ready>(&bytes).ok())
-            .filter(|ready| ready.inputs.format == FORMAT && ready.key == name);
-        if let Some(ready) = recorded {
+            .filter(|ready| ready.inputs.format == FORMAT && ready.key == name)
+    }
+
+    /// Use the recorded allocation for sealed entries and measure incomplete builds.
+    fn entry_bytes(&self, name: &str, control: &Path) -> Result<(u64, u64)> {
+        if let Some(ready) = self.recorded(name, control) {
             return Ok((ready.allocated_bytes, ready.allocated_bytes));
         }
 
@@ -399,28 +467,39 @@ impl Bases {
         Ok(total)
     }
 
-    /// Unpublish the control record first: a crash then leaves orphan pool
-    /// contents for startup cleanup, never a record naming partial contents.
     async fn remove_entry(&self, name: &str) -> Result<()> {
         if valid_key(name) {
             super::spares::retire_for_base(&self.state, name).await?;
         }
-        forget_verified(name);
-        match tokio::fs::remove_dir_all(self.root().join(name)).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        tokio::fs::File::open(self.root()).await?.sync_all().await?;
-        if valid_key(name) {
-            remove_tree(&self.contents(name)).await?;
+        if let Some(contents) = self.unpublish(name).await? {
+            remove_tree(&contents).await?;
         }
         Ok(())
     }
 
-    /// Caller owns storage.lock. Pinned staging attempts make cache admission
-    /// and execution atomic with respect to eviction, including across processes.
-    pub async fn trim(&self, maximum: u64, needed: u64, keep: Option<&str>) -> Result<u64> {
+    /// Unpublish the control record first: a crash then leaves orphan pool
+    /// contents for startup cleanup, never a record naming partial contents.
+    async fn unpublish(&self, name: &str) -> Result<Option<PathBuf>> {
+        forget_verified(name);
+        remove_tree(&self.root().join(name)).await?;
+        tokio::fs::File::open(self.root()).await?.sync_all().await?;
+        if !valid_key(name) {
+            return Ok(None);
+        }
+
+        // A private name lets a replacement publish while this tree is deleted.
+        let discarded = self
+            .pool()
+            .join(format!("{BUILD_PREFIX}{}", crate::config::id()));
+        match tokio::fs::rename(self.contents(name), &discarded).await {
+            Ok(()) => Ok(Some(discarded)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The cache total and its unpinned entries, least recently used first.
+    async fn unpinned_entries(&self) -> Result<(u64, Vec<CacheEntry>)> {
         private_dir(&self.root()).await?;
         let mut entries = tokio::fs::read_dir(self.root()).await?;
         let mut candidates = Vec::new();
@@ -432,39 +511,53 @@ impl Bases {
             let name = entry.file_name().to_string_lossy().into_owned();
             let (bytes, reclaimable) = self.entry_bytes(&name, &entry.path())?;
             total = total.saturating_add(bytes);
-            if keep == Some(name.as_str()) {
+            let pin = tokio::fs::metadata(entry.path().join("pin")).await;
+            if pin.as_ref().is_ok_and(|metadata| metadata.nlink() > 1) {
                 continue;
             }
-            let pin = entry.path().join("pin");
-            if tokio::fs::metadata(&pin)
-                .await
-                .is_ok_and(|metadata| metadata.nlink() > 1)
-            {
-                continue;
-            }
-            let recency = tokio::fs::metadata(&pin)
-                .await
-                .ok()
-                .and_then(|metadata| metadata.modified().ok());
-            candidates.push((recency, name, entry.path(), bytes, reclaimable));
+            let recency = pin.ok().and_then(|metadata| metadata.modified().ok());
+            candidates.push((
+                recency,
+                CacheEntry {
+                    ready: self.recorded(&name, &entry.path()),
+                    name,
+                    bytes,
+                    reclaimable,
+                },
+            ));
         }
-        candidates.sort();
+        candidates.sort_by(|(left, one), (right, other)| {
+            left.cmp(right).then_with(|| one.name.cmp(&other.name))
+        });
+        Ok((
+            total,
+            candidates.into_iter().map(|(_, entry)| entry).collect(),
+        ))
+    }
+
+    /// Caller owns storage.lock. Pinned staging attempts make cache admission
+    /// and execution atomic with respect to eviction, including across processes.
+    pub async fn trim(&self, maximum: u64, needed: u64, keep: Option<&str>) -> Result<u64> {
+        let (mut total, candidates) = self.unpinned_entries().await?;
         let mut freed = 0u64;
-        for (_, name, _, bytes, reclaimable) in candidates {
+        for entry in candidates {
+            if keep == Some(entry.name.as_str()) {
+                continue;
+            }
             if freed >= needed && total <= maximum {
                 break;
             }
-            self.remove_entry(&name).await?;
-            total = total.saturating_sub(bytes);
+            self.remove_entry(&entry.name).await?;
+            total = total.saturating_sub(entry.bytes);
             // Reflinked clones may still share these extents; callers sample
             // the pool again before relying on the space.
-            freed = freed.saturating_add(reclaimable);
+            freed = freed.saturating_add(entry.reclaimable);
         }
         Ok(freed)
     }
 
     pub(super) async fn can_warm(&self, archives: &[Archive], disk_mib: u64) -> Result<bool> {
-        if self.stored(archives, disk_mib).await?.is_some() {
+        if self.stored(archives, disk_mib, None).await?.is_some() {
             return Ok(true);
         }
         crate::project_archives::available(&self.data, archives).await
@@ -480,29 +573,13 @@ impl Bases {
         disk::begin_independent_storage_write(&self.state).await
     }
 
-    /// Runs inside an owning blocking worker: cancellation cannot drop its
-    /// storage lease or temporary directory while nested I/O still writes.
-    pub async fn warm(
+    /// Allocated bytes needed to extract these archives, or none when one was
+    /// evicted, the pool lacks inodes, or preparation stopped.
+    pub(super) async fn expansion(
         &self,
         archives: &[Archive],
-        disk_mib: u64,
-        limit: u64,
-        policy: &storage::policy::Policy,
         stop: &CancellationToken,
-    ) -> Result<()> {
-        policy.validate().map_err(Error::bad)?;
-        if self.stored(archives, disk_mib).await?.is_some() {
-            return Ok(());
-        }
-        let inputs = Inputs::new(archives, disk_mib, self.identity)?;
-        let key = inputs.key()?;
-        if tokio::fs::metadata(self.root().join(&key).join("pin"))
-            .await
-            .is_ok_and(|m| m.nlink() > 1)
-        {
-            return Ok(());
-        }
-
+    ) -> Result<Option<u64>> {
         // Contents are extracted on the data pool they will be cloned within;
         // its geometry, inodes and physical reserve bound the build.
         let pool = self.pool();
@@ -512,125 +589,230 @@ impl Bases {
         let mut expanded = 0u64;
         for archive in archives {
             if stop.is_cancelled() {
-                return Ok(());
+                return Ok(None);
             }
             match crate::project_archives::cached_allocation(&self.data, archive, unit, stop).await
             {
                 Ok(bytes) => expanded = expanded.saturating_add(bytes),
                 // A cold archive can be evicted after the worker's readiness check.
-                Err(error) if error.is_not_found() => return Ok(()),
+                Err(error) if error.is_not_found() => return Ok(None),
                 Err(error) => return Err(error),
             }
         }
+
         // Shared extracted caches may not exhaust the data pool's inodes.
         // Allocation rounded per entry is a conservative upper bound on
         // required inodes, including zero-length archive entries.
-        if expanded.div_ceil(unit) >= filesystem.f_favail.saturating_sub(1024) {
-            return Ok(());
+        let enough_inodes = expanded.div_ceil(unit) < filesystem.f_favail.saturating_sub(1024);
+        Ok(enough_inodes.then_some(expanded))
+    }
+
+    /// Caller owns the storage gate and sampled `room` under it. Only bases
+    /// accepted by `evictable` make way for this one.
+    pub(super) async fn admit_build(
+        &self,
+        archives: &[Archive],
+        disk_mib: u64,
+        expanded: u64,
+        limit: u64,
+        room: u64,
+        evictable: impl Fn(&Ready) -> bool,
+    ) -> Result<BuildAdmission> {
+        let inputs = Inputs::new(archives, disk_mib, self.identity)?;
+        let key = inputs.key()?;
+        if tokio::fs::metadata(self.root().join(&key).join("pin"))
+            .await
+            .is_ok_and(|pin| pin.nlink() > 1)
+        {
+            return Ok(BuildAdmission::Refused);
         }
-        let budget = cache_limit(limit);
-        let metadata = CLONE_RESERVE;
+
         // Archive inputs and extracted directory templates coexist while building.
         // Include per-entry allocation, not only sum(st_size).
-        let required = expanded.saturating_add(metadata);
-        let estimated_base = expanded.saturating_add(metadata);
-        if estimated_base > budget || stop.is_cancelled() {
-            return Ok(());
+        let required = expanded.saturating_add(CLONE_RESERVE);
+        let budget = cache_limit(limit);
+        if required > budget {
+            return Ok(BuildAdmission::Refused);
         }
-        let mut used = disk::used(&self.data, &self.state).await?;
-        let freed = self
-            .trim(
-                budget.saturating_sub(estimated_base),
-                required.saturating_sub(disk::available(limit, used)),
-                None,
-            )
-            .await?;
-        if freed > 0 {
-            used = disk::used(&self.data, &self.state).await?;
+
+        let (total, candidates) = self.unpinned_entries().await?;
+        let mut excess = total.saturating_add(required).saturating_sub(budget);
+        let mut missing = required.saturating_sub(room);
+        if excess > 0 || missing > 0 {
+            let mut evicted = Vec::new();
+            for entry in candidates {
+                if excess == 0 && missing == 0 {
+                    break;
+                }
+                if entry.name == key || entry.ready.as_ref().is_none_or(&evictable) {
+                    excess = excess.saturating_sub(entry.bytes);
+                    missing = missing.saturating_sub(entry.reclaimable);
+                    evicted.push(entry.name);
+                }
+            }
+            if excess > 0 || missing > 0 {
+                return Ok(BuildAdmission::Refused);
+            }
+
+            let mut contents = Vec::new();
+            for name in evicted {
+                super::spares::retire_for_base(&self.state, &name).await?;
+                contents.extend(self.unpublish(&name).await?);
+            }
+            return Ok(BuildAdmission::Evicted(contents));
         }
-        let capacity = workspace::filesystem(&pool)?;
-        let host_free = capacity.f_bavail.saturating_mul(capacity.f_frsize);
-        if required > disk::available(limit, used)
-            || required.saturating_add(disk::physical_reserve(
-                &self.state,
-                &workspace::data_root(&self.state),
-                policy,
-                capacity.f_blocks.saturating_mul(capacity.f_frsize),
-            )) > host_free
-            || self.cached_bytes()?.saturating_add(estimated_base) > budget
-        {
-            return Ok(());
-        }
-        private_dir(&self.state.join("environments")).await?;
+
         // Interrupted, unclaimed control records use the existing environment
         // recovery namespace; build contents use a private pool prefix that
         // startup removes. Both contain only disposable cache material.
+        let pool = self.pool();
+        private_dir(&pool).await?;
+        private_dir(&self.state.join("environments")).await?;
         let id = crate::config::id();
-        let control = self.state.join("environments").join(&id);
-        let contents = pool.join(format!("{BUILD_PREFIX}{id}"));
-        private_dir(&control).await?;
-        private_dir(&contents).await?;
-        let result = async {
-            self.build(&contents, archives, &inputs, limit, policy, stop)
-                .await?;
-            if stop.is_cancelled() {
-                return Ok(None);
-            }
-            let measured = contents.clone();
-            let reflink = self.reflink_enabled().await?;
-            let (allocated_bytes, footprint, reflink_bytes) =
-                tokio::task::spawn_blocking(move || {
-                    Ok::<_, Error>((
-                        workspace::measure(&measured, true)?,
-                        clone_footprint(&measured)?,
-                        if reflink {
-                            reflink_footprint(&measured)
-                                .ok()
-                                .filter(|bytes| *bytes <= MAX_BASE_BYTES)
-                        } else {
-                            None
-                        },
-                    ))
-                })
-                .await
-                .map_err(Error::internal)??;
-            let metadata_bytes = footprint.saturating_add(CLONE_RESERVE);
-            if self.cached_bytes()?.saturating_add(allocated_bytes) > budget
-                || disk::used(&self.data, &self.state).await? > limit
-                || metadata_bytes > budget
-            {
-                return Ok(None);
-            }
-            Ok(Some(Ready {
-                key: key.clone(),
-                metadata_bytes,
-                reflink_bytes,
-                allocated_bytes,
-                contents_inode: tokio::fs::symlink_metadata(&contents).await?.ino(),
-                inputs,
-            }))
+        let reservation = disk::Preparation::reserve_on(&self.state, &id, required, &pool).await?;
+        Ok(BuildAdmission::Admitted(Box::new(Build {
+            control: self.state.join("environments").join(&id),
+            contents: pool.join(format!("{BUILD_PREFIX}{id}")),
+            reservation,
+            key,
+            inputs,
+            limit,
+        })))
+    }
+
+    /// Extract and seal without the storage gate. The caller settles the build
+    /// with `publish_build` or `abandon_build`, including after an error.
+    pub(super) async fn fill_build(
+        &self,
+        build: &Build,
+        archives: &[Archive],
+        policy: &storage::policy::Policy,
+        stop: &CancellationToken,
+    ) -> Result<Option<Ready>> {
+        private_dir(&build.control).await?;
+        private_dir(&build.contents).await?;
+        self.build(build, archives, policy, stop).await?;
+        if stop.is_cancelled() {
+            return Ok(None);
         }
-        .await;
-        let published = match result {
-            Ok(Some(ready)) => self.publish(&control, &contents, &ready).await,
-            Ok(None) => Ok(()),
-            Err(error) => Err(error),
+        let measured = build.contents.clone();
+        let reflink = self.reflink_enabled().await?;
+        let (allocated_bytes, footprint, reflink_bytes, digest) =
+            tokio::task::spawn_blocking(move || {
+                Ok::<_, Error>((
+                    workspace::measure(&measured, true)?,
+                    clone_footprint(&measured)?,
+                    if reflink {
+                        reflink_footprint(&measured)
+                            .ok()
+                            .filter(|bytes| *bytes <= MAX_BASE_BYTES)
+                    } else {
+                        None
+                    },
+                    base_signature(&measured)?,
+                ))
+            })
+            .await
+            .map_err(Error::internal)??;
+        let metadata_bytes = footprint.saturating_add(CLONE_RESERVE);
+        if metadata_bytes > cache_limit(build.limit) {
+            return Ok(None);
+        }
+
+        let ready = Ready {
+            key: build.key.clone(),
+            metadata_bytes,
+            reflink_bytes,
+            allocated_bytes,
+            contents_inode: tokio::fs::symlink_metadata(&build.contents).await?.ino(),
+            inputs: build.inputs.clone(),
         };
-        remove_tree(&control).await?;
-        remove_tree(&contents).await?;
-        published
+        self.seal(&build.control, &ready, &digest).await?;
+        Ok(Some(ready))
+    }
+
+    /// Caller owns the storage gate again. The cache may have changed since
+    /// admission, so its budget and the node's usage are checked once more.
+    pub(super) async fn publish_build(&self, build: &Build, ready: &Ready) -> Result<bool> {
+        let used = disk::actual_used(&self.data, &self.state).await?;
+        if self.cached_bytes()?.saturating_add(ready.allocated_bytes) > cache_limit(build.limit)
+            || used > build.limit
+        {
+            return Ok(false);
+        }
+        self.expose(&build.control, &build.contents, ready).await?;
+        Ok(true)
+    }
+
+    /// Remove whatever publication did not move. The reservation is released
+    /// only after the tree is gone.
+    pub(super) async fn abandon_build(&self, build: Box<Build>) -> Result<()> {
+        remove_tree(&build.control).await?;
+        remove_tree(&build.contents).await?;
+        drop(build.reservation);
+        Ok(())
+    }
+
+    pub(super) async fn discard_contents(&self, contents: Vec<PathBuf>) -> Result<()> {
+        for tree in contents {
+            remove_tree(&tree).await?;
+        }
+        Ok(())
+    }
+
+    /// One complete preparation, without the background queue around it.
+    #[cfg(test)]
+    pub async fn warm(
+        &self,
+        archives: &[Archive],
+        disk_mib: u64,
+        limit: u64,
+        policy: &storage::policy::Policy,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        if self.stored_exact(archives, disk_mib).await?.is_some() {
+            return Ok(());
+        }
+        let Some(expanded) = self.expansion(archives, stop).await? else {
+            return Ok(());
+        };
+        loop {
+            let used = disk::used(&self.data, &self.state).await?;
+            let room = disk::available(limit, used).min(disk::data_pool_headroom(
+                &self.state,
+                policy,
+                None,
+            )?);
+            let build = match self
+                .admit_build(archives, disk_mib, expanded, limit, room, |_| true)
+                .await?
+            {
+                BuildAdmission::Admitted(build) => build,
+                BuildAdmission::Evicted(contents) => {
+                    self.discard_contents(contents).await?;
+                    continue;
+                }
+                BuildAdmission::Refused => return Ok(()),
+            };
+            let result = match self.fill_build(&build, archives, policy, stop).await {
+                Ok(Some(ready)) => self.publish_build(&build, &ready).await.map(|_| ()),
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            self.abandon_build(build).await?;
+            return result;
+        }
     }
 
     /// Seal every lookup input while still private. A lookup may run without
     /// storage.lock and must never invalidate a half-published candidate.
-    async fn publish(&self, control: &Path, contents: &Path, ready: &Ready) -> Result<()> {
+    async fn seal(&self, control: &Path, ready: &Ready, digest: &str) -> Result<()> {
         atomic_write(&control.join("pin"), b"").await?;
-        let measured = contents.to_owned();
-        let digest = tokio::task::spawn_blocking(move || base_signature(&measured))
-            .await
-            .map_err(Error::internal)??;
         atomic_write(&control.join("contents.digest"), digest.as_bytes()).await?;
-        atomic_write(&control.join("ready.json"), &serde_json::to_vec(ready)?).await?;
+        atomic_write(&control.join("ready.json"), &serde_json::to_vec(ready)?).await
+    }
+
+    async fn expose(&self, control: &Path, contents: &Path, ready: &Ready) -> Result<()> {
         private_dir(&self.root()).await?;
         if self.root().join(&ready.key).exists() || self.contents(&ready.key).exists() {
             self.remove_entry(&ready.key).await?;
@@ -652,10 +834,8 @@ impl Bases {
 
     async fn build(
         &self,
-        contents: &Path,
+        build: &Build,
         archives: &[Archive],
-        inputs: &Inputs,
-        limit: u64,
         policy: &storage::policy::Policy,
         stop: &CancellationToken,
     ) -> Result<()> {
@@ -665,18 +845,21 @@ impl Bases {
             stop.cancelled().await;
             return Err(Error::unavailable("Native base preparation stopped."));
         }
+        let contents = build.contents.as_path();
         let pool = workspace::data_root(&self.state);
         let writeback = tokio::fs::File::open(contents).await?.into_std().await;
         let filesystem = workspace::filesystem(&pool)?;
         let unit = filesystem.f_frsize.max(filesystem.f_bsize).max(4096);
-        let admission = std::sync::Arc::new(std::sync::Mutex::new(super::ingress::Admission::new(
+        let admission = super::ingress::Admission::new(
             &self.data,
             &self.state,
             contents,
             &pool,
-            limit,
+            build.limit,
             policy,
-        )?));
+        )?
+        .with_reservation(&build.reservation, true)?;
+        let admission = std::sync::Arc::new(std::sync::Mutex::new(admission));
         admission
             .lock()
             .map_err(Error::internal)?
@@ -705,7 +888,7 @@ impl Bases {
             .map_err(Error::internal)?
             .admit(unit.saturating_add(1024))?;
         atomic_write(&contents.join(".cairn-seed-complete"), b"native-base-v1").await?;
-        workspace::own_tree_with_stop(contents, inputs.uid, inputs.gid, stop)?;
+        workspace::own_tree_with_stop(contents, build.inputs.uid, build.inputs.gid, stop)?;
         admission.lock().map_err(Error::internal)?.admit(0)?;
         #[cfg(test)]
         if matches!(self.build_fixture, BuildFixture::DirectorySync) {
@@ -789,18 +972,15 @@ impl Bases {
         let size = plan["resources"]["diskMiB"]
             .as_u64()
             .ok_or_else(|| Error::bad("Missing native disk size."))?;
-        let Some(ready) = self.lookup(&archives, size).await? else {
+        let selected = plan["nativeProjectBase"]
+            .as_str()
+            .or_else(|| pending.as_ref().map(|pending| pending.key.as_str()));
+        let Some(ready) = self.lookup_pinned(&archives, size, selected).await? else {
             if plan.get("nativeProjectBase").is_some() || pending.is_some() {
                 return Err(Error::conflict("Pinned native base is unavailable."));
             }
             return Ok(false);
         };
-        if plan
-            .get("nativeProjectBase")
-            .is_some_and(|key| key != &ready.key)
-        {
-            return Err(Error::conflict("Pinned native base changed."));
-        }
         if stop.is_cancelled() {
             return Err(Error::unavailable("Native base clone stopped."));
         }
@@ -1446,7 +1626,7 @@ mod payload_size_tests {
             std::ffi::CString::new(contents.join("unsupported").as_os_str().as_encoded_bytes())
                 .unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        assert!(bases.publish(&control, &contents, &ready).await.is_err());
+        assert!(base_signature(&contents).is_err());
         assert!(
             !bases.root().join(&ready.key).exists() && !bases.contents(&ready.key).exists(),
             "An unsealed candidate must never become visible"
@@ -1463,7 +1643,9 @@ mod payload_size_tests {
             private_dir(&contents.join(name)).await.unwrap();
         }
         std::fs::write(contents.join("workspaces/file"), b"hello").unwrap();
-        bases.publish(&control, &contents, &ready).await.unwrap();
+        let digest = base_signature(&contents).unwrap();
+        bases.seal(&control, &ready, &digest).await.unwrap();
+        bases.expose(&control, &contents, &ready).await.unwrap();
         assert!(!control.exists() && !contents.exists());
         let source = bases.root().join(&ready.key);
         for _ in 0..3 {

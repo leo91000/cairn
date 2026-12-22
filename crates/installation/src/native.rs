@@ -3,6 +3,8 @@ pub(crate) mod bases;
 #[cfg(test)]
 mod bases_tests;
 mod bases_warmer;
+#[cfg(test)]
+mod bases_warmer_tests;
 mod bootstrap;
 mod capacity;
 mod cleanup;
