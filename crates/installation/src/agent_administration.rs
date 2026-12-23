@@ -22,6 +22,12 @@ CREATE TABLE IF NOT EXISTS administrator_instruction_digests(
  digest TEXT NOT NULL CHECK(length(digest)=64),
  PRIMARY KEY(agent_id,digest)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS administrator_skill_revisions(
+ root TEXT NOT NULL,
+ name TEXT NOT NULL,
+ revision TEXT NOT NULL,
+ PRIMARY KEY(root,name,revision)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS administrator_stdio_revisions(
  digest TEXT NOT NULL REFERENCES mcp_chat_grants(digest) ON DELETE CASCADE,
  server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,

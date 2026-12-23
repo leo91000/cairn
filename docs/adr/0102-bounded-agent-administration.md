@@ -52,8 +52,9 @@ exclusive to the owner. An agent may give another agent installation management
 and task delegation, but can never confer administration itself. Its delegated
 and installation-directed descendants cannot edit agents on its behalf, even
 through an ordinary installation grant. A persistent restriction follows
-administrator input through mixed VM direction, forks, saved instructions
-and the versions of rules the agent writes. Conversations that follow
+administrator input through mixed VM direction, forks, saved instructions,
+skill revisions loaded or read by a turn and the versions of rules the
+agent writes. Conversations that follow
 administrator-written instructions retain this restriction after the profile
 changes. A new conversation can use independently written instructions. It grants no native authority and ends with the chat.
 

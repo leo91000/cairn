@@ -1045,3 +1045,73 @@ async fn saved_administrator_instructions_cannot_redirect_an_ordinary_manager() 
     )
     .await;
 }
+
+#[tokio::test]
+async fn administrator_skill_revisions_restrict_both_launch_and_explicit_reads() {
+    for trusted in [false, true] {
+        let f = Fixture::new().await;
+        let manager =
+            f.s.agent_fixture(
+                json!({
+                    "name": "Manager",
+                    "access": { "installation": true, "agentAdministration": trusted },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let bearer = conversation(&f, OWNER, text(&manager, "id")).await;
+        call(
+            &f,
+            &bearer,
+            "save_skill",
+            json!({
+                "scope": "global",
+                "name": "guide",
+                "content": "---\nname: guide\ndescription: A guide\n---\nMaintain other agents.\n",
+            }),
+        )
+        .await;
+        for at_launch in [false, true] {
+            let skills = if at_launch {
+                json!(["global/guide"])
+            } else {
+                json!([])
+            };
+            let worker =
+                f.s.agent_fixture(
+                    json!({
+                        "name": "Worker",
+                        "access": { "installation": true, "skills": skills },
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            let worker_bearer = conversation(&f, OWNER, text(&worker, "id")).await;
+            if !at_launch {
+                call(
+                    &f,
+                    &worker_bearer,
+                    "read_skill",
+                    json!({
+                        "scope": "global",
+                        "name": "guide",
+                        "path": "SKILL.md",
+                    }),
+                )
+                .await;
+            }
+            let target =
+                f.s.agent_fixture(json!({"name":"Unrelated"}), None)
+                    .await
+                    .unwrap();
+            let command = json!({"agentId": target["id"]});
+            if trusted {
+                denied(&f, &worker_bearer, "delete_agent", command).await;
+            } else {
+                call(&f, &worker_bearer, "delete_agent", command).await;
+            }
+        }
+    }
+}

@@ -114,6 +114,8 @@ pub(crate) enum EntryWriter {
     /// Still recorded as an agent writer, with an additional restriction
     /// on any conversation that later follows these instructions.
     AdministeringAgent,
+    /// Recheck the directing conversation when an asynchronous skill import publishes.
+    SkillWriter(String),
     /// Anything Cairn cannot attribute.
     Unknown,
 }
@@ -148,7 +150,7 @@ impl EntryWriter {
         match self {
             Self::Person(account) => ("person", Some(account), None),
             Self::Rule(rule) => ("rule", None, Some(rule)),
-            Self::Agent | Self::AdministeringAgent => ("agent", None, None),
+            Self::Agent | Self::AdministeringAgent | Self::SkillWriter(_) => ("agent", None, None),
             Self::Unknown => ("unknown", None, None),
         }
     }
@@ -445,6 +447,16 @@ fn record_followed(db: &Db<'_>, run: &str, entry: &str, chat: &str) -> Result<()
         .into_iter()
         .flatten()
     {
+        let path = Path::new(text(skill, "path"));
+        if let Some(root) = path.parent().and_then(Path::parent) {
+            inherit_skill_direction(
+                db,
+                chat,
+                &root.to_string_lossy(),
+                text(skill, "name"),
+                text(skill, "bundle"),
+            )?;
+        }
         db.0.execute(
             "INSERT OR IGNORE INTO conversation_skill_sources VALUES(?,?,?,?,?,(SELECT coalesce(max(key),0) FROM skill_writers))",
             params![chat,"",text(skill,"name"),text(skill,"path"),text(skill,"bundle")],
@@ -493,6 +505,7 @@ pub(crate) async fn record_skill_read(
             let Some(chat) = db.conversation(text(&run, "chatId"))? else {
                 return Ok(());
             };
+            inherit_skill_direction(db, &chat.id, &root, &name, &revision)?;
             let history = skill_writes(db, &scope, &name, &root)?;
             if revision.is_empty()
                 || history.iter().any(|write| write.writer != "person")
@@ -665,6 +678,25 @@ fn record_skill(
     record_skill_at(db, scope, name, revision, root.flatten().as_deref(), writer)
 }
 
+fn inherit_skill_direction(
+    db: &Db<'_>,
+    chat: &str,
+    root: &str,
+    name: &str,
+    revision: &str,
+) -> Result<()> {
+    if db
+        .0
+        .prepare_cached(
+            "SELECT 1 FROM administrator_skill_revisions WHERE root=? AND name=? AND revision=?",
+        )?
+        .exists(params![root, name, revision])?
+    {
+        crate::agent_administration::mark_directed(db, chat)?;
+    }
+    Ok(())
+}
+
 fn record_skill_at(
     db: &Db<'_>,
     scope: &str,
@@ -673,6 +705,23 @@ fn record_skill_at(
     root: Option<&str>,
     writer: &EntryWriter,
 ) -> Result<()> {
+    if let Some(root) = root
+        && !revision.is_empty()
+    {
+        let restricted = match writer {
+            EntryWriter::AdministeringAgent => true,
+            EntryWriter::SkillWriter(chat) => {
+                crate::agent_administration::from_administrator(db, chat)?
+            }
+            _ => false,
+        };
+        if restricted {
+            db.0.execute(
+                "INSERT OR IGNORE INTO administrator_skill_revisions VALUES(?,?,?)",
+                params![root, name, revision],
+            )?;
+        }
+    }
     let (kind, account, _) = writer.columns();
     db.0.prepare_cached("INSERT INTO skill_writers(scope,name,revision,root,writer,account_id,written_at) VALUES(?,?,?,?,?,?,?)")?
         .execute(params![scope,name,revision,root,kind,account,now()])?;

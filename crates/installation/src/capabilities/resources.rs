@@ -94,7 +94,26 @@ impl ResourceOperation {
             ResumeContext::Installation(bearer) => Some(bearer.clone()),
             _ => None,
         };
-        let writer = crate::conversation_writers::EntryWriter::of_context(&context);
+        use crate::conversation_writers::EntryWriter;
+        let writer = if let Some(bearer) = &reader
+            && matches!(
+                self.name,
+                "save_skill" | "edit_skill_files" | "import_skill" | "update_skill_source"
+            ) {
+            let run = crate::installation_mcp::authorize(s, bearer).await?;
+            let chat = crate::validation::text(&run, "chatId").to_owned();
+            let origin = chat.clone();
+            if s.store
+                .read(move |db| crate::agent_administration::from_administrator(db, &origin))
+                .await?
+            {
+                EntryWriter::AdministeringAgent
+            } else {
+                EntryWriter::SkillWriter(chat)
+            }
+        } else {
+            EntryWriter::of_context(&context)
+        };
         let mut authority = Authority::new(s, context, self.scope, self.deferred()).await?;
         if self.deferred() {
             let result_authority = authority.retain_result_authority();
