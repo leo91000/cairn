@@ -644,6 +644,55 @@ pub struct Launch<'a> {
     pub startup_pool: &'a Path,
 }
 
+/// Host paths a protected workload sees read-only, when the host has them.
+/// Links inside these directories resolve within the sandbox, so their targets
+/// must be listed too.
+const SYSTEM_PATHS: [&str; 21] = [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/etc/ssl",
+    // Arch links the certificate bundles in /etc/ssl to files kept here.
+    "/etc/ca-certificates",
+    "/etc/alternatives",
+    "/etc/fonts",
+    "/etc/os-release",
+    "/etc/ld.so.cache",
+    "/etc/nsswitch.conf",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/subuid",
+    "/etc/subgid",
+    "/etc/hosts",
+    "/etc/resolv.conf",
+    "/etc/vulkan",
+    "/etc/OpenCL",
+    "/etc/nvidia",
+];
+
+fn system_paths(host: &Path) -> impl Iterator<Item = &'static str> {
+    SYSTEM_PATHS
+        .into_iter()
+        .filter(move |path| host.join(path.trim_start_matches('/')).exists())
+}
+
+fn docker_mounts(data: &Path, runtime: &Path, administrator: bool) -> Vec<(PathBuf, &'static str)> {
+    let mut mounts = vec![
+        (data.to_owned(), "/var/lib/cairn-docker"),
+        (runtime.join("runtime"), "/run/cairn-docker"),
+        (runtime.join("rootlesskit"), "/run/cairn-rootlesskit"),
+        (runtime.join("plugins"), "/run/docker/plugins"),
+    ];
+    if !administrator {
+        // containerd keeps its shim sockets at this fixed path. Recent systemd
+        // versions give the unit a /run that only host root can write.
+        mounts.push((runtime.join("containerd"), "/run/containerd"));
+    }
+    mounts
+}
+
 // Bubblewrap rejects the administrator capability. Codex and the supervisor
 // still need it to traverse private host paths. Forward the complete sandbox
 // command, including Codex's availability check, without a fallback.
@@ -789,29 +838,8 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
             path_property(Path::new(text(launch.plan, "cwd")))?
         }
     ));
-    for source in [
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/lib",
-        "/lib64",
-        "/etc/ssl",
-        "/etc/alternatives",
-        "/etc/fonts",
-        "/etc/os-release",
-        "/etc/ld.so.cache",
-        "/etc/nsswitch.conf",
-        "/etc/passwd",
-        "/etc/group",
-        "/etc/subuid",
-        "/etc/subgid",
-        "/etc/hosts",
-        "/etc/resolv.conf",
-        "/etc/vulkan",
-        "/etc/OpenCL",
-        "/etc/nvidia",
-    ] {
-        if !administrator && Path::new(source).exists() {
+    if !administrator {
+        for source in system_paths(Path::new("/")) {
             property(format!("BindReadOnlyPaths={source}"));
         }
     }
@@ -886,12 +914,7 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
         property("ReadWritePaths=+/dev/shm".into());
     }
     if let (Some(docker_data), Some(docker_runtime)) = (launch.docker_data, launch.docker_runtime) {
-        for (source, target) in [
-            (docker_data.to_owned(), "/var/lib/cairn-docker"),
-            (docker_runtime.join("runtime"), "/run/cairn-docker"),
-            (docker_runtime.join("rootlesskit"), "/run/cairn-rootlesskit"),
-            (docker_runtime.join("plugins"), "/run/docker/plugins"),
-        ] {
+        for (source, target) in docker_mounts(docker_data, docker_runtime, administrator) {
             property(format!("BindPaths={}:{}", path_property(&source)?, target));
             property(format!("ReadWritePaths=+{target}"));
         }
@@ -1226,6 +1249,55 @@ pub async fn set_paused(attempt: &str, paused: bool) -> Result<()> {
         || request_freezer_state(&unit, true),
     )
     .await
+}
+
+#[cfg(test)]
+mod system_path_tests {
+    use super::*;
+
+    #[test]
+    fn protected_workloads_can_read_the_arch_certificate_bundle() {
+        let host = tempfile::tempdir().unwrap();
+        let bundle = host
+            .path()
+            .join("etc/ca-certificates/extracted/tls-ca-bundle.pem");
+        let link = host.path().join("etc/ssl/certs/ca-certificates.crt");
+        for file in [&bundle, &link] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&bundle, "certificates").unwrap();
+        std::os::unix::fs::symlink("../../ca-certificates/extracted/tls-ca-bundle.pem", &link)
+            .unwrap();
+
+        let host_root = host.path().canonicalize().unwrap();
+        let target = link.canonicalize().unwrap();
+        let target = Path::new("/").join(target.strip_prefix(&host_root).unwrap());
+
+        let visible: Vec<_> = system_paths(&host_root).collect();
+        assert!(
+            visible.iter().any(|path| target.starts_with(path)),
+            "{} is not visible through {visible:?}",
+            target.display()
+        );
+        assert!(
+            !visible.contains(&"/etc/fonts"),
+            "Missing paths stay unbound."
+        );
+    }
+}
+
+#[cfg(test)]
+mod docker_mount_tests {
+    use super::*;
+
+    #[test]
+    fn only_protected_docker_gets_a_private_shim_directory() {
+        let (data, runtime) = (Path::new("/data"), Path::new("/runtime"));
+        let shim = (runtime.join("containerd"), "/run/containerd");
+
+        assert!(docker_mounts(data, runtime, false).contains(&shim));
+        assert!(!docker_mounts(data, runtime, true).contains(&shim));
+    }
 }
 
 #[cfg(test)]
