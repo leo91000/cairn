@@ -115,6 +115,8 @@ class SignalJourneyTest {
             ),
         )
 
+    @Volatile private var listedAgents = listOf(main, designer)
+
     @org.junit.Before
     fun prepare() {
         val app = ApplicationProvider.getApplicationContext<Application>()
@@ -190,9 +192,7 @@ class SignalJourneyTest {
                             path == "/api/installations/fixture/api/agents" ->
                                 json(
                                     wireJson.encodeToString(
-                                        build.cairn.contracts.ListAgentsOutput(
-                                            listOf(main, designer)
-                                        )
+                                        build.cairn.contracts.ListAgentsOutput(listedAgents)
                                     )
                                 )
                             path == "/api/installations/fixture/api/projects" ->
@@ -934,6 +934,14 @@ class SignalJourneyTest {
             }
             check(posts("/api/chats").size, ids())
         }
+    }
+
+    @Test
+    fun `an agent added elsewhere is there when its page opens`() = journey {
+        waitText("Choisir la pagination")
+        listedAgents = listedAgents + designer.copy(id = CREATED, name = "Ajouté ailleurs")
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitText("Ajouté ailleurs")
     }
 
     @Test

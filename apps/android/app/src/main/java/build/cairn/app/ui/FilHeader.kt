@@ -28,6 +28,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -208,12 +209,14 @@ internal fun FilCalm(empty: Boolean, agent: String?, oneProject: Boolean = false
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Image(
-            painterResource(R.drawable.ic_cairn),
-            null,
-            Modifier.size(112.dp).clip(RoundedCornerShape(24.dp)),
-            contentScale = CairnStones,
-        )
+        // Large text needs the whole width to keep its words in one piece.
+        if (LocalDensity.current.fontScale < 1.5f)
+            Image(
+                painterResource(R.drawable.ic_cairn),
+                null,
+                Modifier.size(112.dp).clip(RoundedCornerShape(24.dp)),
+                contentScale = CairnStones,
+            )
     }
 }
 

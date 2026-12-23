@@ -27,6 +27,7 @@ import build.cairn.contracts.getAgentPluginGrants
 import build.cairn.contracts.importProject
 import build.cairn.contracts.listPluginPackages
 import build.cairn.contracts.replaceProject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -46,6 +47,16 @@ fun ResourcesScreen(
     var deleting by rememberSaveable { mutableStateOf<String?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
     val kind = if (agents) "agents" else "projects"
+    // Agents may have been added elsewhere since the workspace loaded.
+    LaunchedEffect(agents) {
+        if (agents)
+            try {
+                vm.refreshAgentList()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                // The last known list stays.
+            }
+    }
     var selectedPluginAccess by remember { mutableStateOf<Map<String, Boolean?>>(emptyMap()) }
     LaunchedEffect(agents, state.isOwner, state.agents) {
         if (!agents || !state.isOwner) {

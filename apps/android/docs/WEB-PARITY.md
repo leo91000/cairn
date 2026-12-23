@@ -13,6 +13,7 @@ phone.
   and tapping the open tab goes back one page. A link to one of these pages, such
   as **Règles** in a conversation's drawer, selects its tab: Back then follows that
   tab and ends on the Fil. The web keeps its sidebar.
+- **Agents** reads its list again each time it opens, as it has no refresh button.
 - **Fil header**: the account and connection state on the left, the shown project
   in the middle, search on the right. The account opens the **Connexion** sheet,
   which leads to **Compte Cairn**. The Fil scrolls underneath, blurred.
