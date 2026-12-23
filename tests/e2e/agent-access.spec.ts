@@ -751,7 +751,7 @@ isolatedWorkspaceTest('a failed creation cannot replay a superseded administrati
   await submit.click()
   const review = page.getByRole('dialog', { name: 'Review before saving' })
   await review.getByRole('button', { name: 'Save', exact: true }).click()
-  await expect(review.getByRole('alert')).toBeVisible()
+  await expect(review.getByRole('alert')).toContainText('Could not confirm whether the agent was saved')
   await review.getByRole('button', { name: 'Back to editing' }).click()
   await administration.uncheck()
   await installation.uncheck()

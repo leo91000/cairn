@@ -1028,8 +1028,11 @@ async function commit(reapprove: string[]) {
       summary = 'Could not confirm whether the agent was saved. Retry to recover it safely.'
     else if (isNew.value)
       summary = 'Could not save the agent.'
-    if (summary)
+    if (summary) {
       serverError.value = detail ? `${summary} ${detail}` : summary
+      if (review.value)
+        reviewError.value = serverError.value
+    }
 
     busy.value = false
     return
