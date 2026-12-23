@@ -225,9 +225,19 @@ abstract class ConversationLifecycleCases {
                 CairnTheme {
                     if (fromFil) CairnApp(vm = vm)
                     else if (state.session.authenticated) {
-                        if (selected == null)
-                            ChatsScreen(vm, state, open = { selected = it }, create = {})
-                        else
+                        if (selected == null) {
+                            val live = rememberLive(vm, state, "/chats/stream")
+                            ConversationList(
+                                vm,
+                                state,
+                                live.state?.chats,
+                                null,
+                                live.error,
+                                open = { selected = it },
+                                create = {},
+                                navigate = {},
+                            )
+                        } else
                             ChatScreen(
                                 vm,
                                 state,
@@ -259,7 +269,6 @@ abstract class ConversationLifecycleCases {
                     compose
                         .onNodeWithContentDescription("Panneau de la conversation")
                         .performClick()
-                    compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
                     compose.onNodeWithText("Forker").performScrollTo().performClick()
                 }
                 val choice = if (fromReply) "Agent · Une réponse" else "Dernier message"

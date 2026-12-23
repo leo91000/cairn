@@ -169,6 +169,9 @@ dependencies {
 tasks.withType<Test>().configureEach {
     // A Robolectric activity can create the same default clients as the shipped APK.
     systemProperty("cairn.unitTest", "true")
+    // Mock servers listen on 127.0.0.1 while OkHttp tries ::1 first for "localhost": any other
+    // program holding the same port there would receive the request.
+    systemProperty("java.net.preferIPv4Stack", "true")
     maxHeapSize = "512m"
     maxParallelForks = 1
     // Recycle the worker before Robolectric's SDKs and UI fixtures fill the heap.

@@ -382,7 +382,7 @@ class HistoryScrollDeviceTest {
                 assertEquals("Reopening cached pages must not download them again", 5, pages.size)
 
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-                compose.onNodeWithText("Aller à un message").performClick()
+                compose.openPanelTab("Messages")
                 compose
                     .onNodeWithText("Question $turns :", substring = true)
                     .performScrollTo()
