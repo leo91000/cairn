@@ -1005,6 +1005,75 @@ async fn new_git_work_is_fresh_and_local_snapshots_preserve_the_registered_check
 }
 
 #[tokio::test]
+async fn opening_the_task_project_expands_its_pinned_archive_at_the_started_revision() {
+    let (root, mut s, _) = fixture().await;
+    let router = axum::Router::new().fallback(axum::routing::post(async || {
+        axum::Json(json!({ "ok": true, "reused": true }))
+    }));
+    let (listener, address) = common::bind().await;
+    reconfigure(&mut s, |config| {
+        config.runner_url = format!("http://{address}");
+    })
+    .await;
+    let server = common::serve(listener, router);
+    let origin = root.path().join("origin");
+    std::fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    std::fs::write(origin.join("file"), "started").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "started"]);
+    let source = root.path().join("source");
+    git(
+        root.path(),
+        &["clone", origin.to_str().unwrap(), source.to_str().unwrap()],
+    );
+    let project = s
+        .project_fixture(json!({ "name": "Git", "path": source }), None)
+        .await
+        .unwrap();
+    archive_seed(&s, &project, &root.path().join("warm")).await;
+
+    let (_, run) = run(&s, project["id"].clone(), MAIN_AGENT_ID).await;
+    let mut native = run.clone();
+    native["snapshot"]["agent"]["access"]["backend"] = "native".into();
+    let prepared = execution::prepare(&native, &s.config, &RunCredentials::default(), None, None)
+        .await
+        .unwrap();
+    let tree = PathBuf::from(text(&prepared, "cwd"));
+    assert!(!tree.exists());
+    patch_run(
+        &s,
+        &run,
+        json!({ "status": RunStatus::Running, "workspaces": prepared["workspaces"] }),
+    )
+    .await;
+    common::set_checkpoint(
+        &s.store,
+        text(&run, "chatId"),
+        json!({ "runnerId": id(), "prepared": prepared }),
+    )
+    .await;
+    std::fs::write(origin.join("file"), "newer").unwrap();
+    git(&origin, &["commit", "-am", "newer"]);
+
+    let token = &run_token(&s, &run).await;
+    let project_id = text(&project, "id");
+    let (first, second) = tokio::join!(
+        s.projects.open(&s, token, project_id),
+        s.projects.open(&s, token, project_id)
+    );
+    for opened in [first.unwrap(), second.unwrap()] {
+        assert_eq!(opened["path"], prepared["cwd"]);
+        assert_eq!(opened["revision"], prepared["workspaces"][0]["revision"]);
+    }
+    assert_eq!(
+        std::fs::read_to_string(tree.join("file")).unwrap(),
+        "started"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn partial_clone_missing_blobs_are_fetched_from_the_real_promisor() {
     let (root, s, _) = fixture().await;
     let origin = root.path().join("origin");

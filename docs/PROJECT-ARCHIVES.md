@@ -48,6 +48,47 @@ appears. The priority lock is visible across the connector and controller
 processes. Cancellation discards the incomplete download before releasing the
 mutation lock. Heartbeat and lease renewal do not await downloads.
 
+## Starting without a manager checkout
+
+A native node extracts the archive itself, so the manager does not. When the
+resolved revision is cached and the run can start on a native node (`native`, or
+an unplaced `auto`), the manager verifies the ZIP and hard-links it into the run's
+workspace generation:
+
+```text
+runs/<conversation>/workspace[-<generation>]/.cairn-seeds/<project>/
+  project.zip   the cached ZIP, linked
+  seed.json     its descriptor and content facts; written last, commits the pin
+```
+
+The project directory stays absent. The link holds the exact bytes through cache
+eviction and restarts, so later steps need neither the shared cache nor the remote.
+It never travels to a node with the home, configuration or project files.
+
+The descriptor also records what preparation used to read from the tree: the entry
+count for placement and any provider state (`.codex`, `.agents/skills`) that needs
+an empty mount over it. Both come from the ZIP's central directory when it is
+packed. Descriptors written by earlier versions have no such facts; the first run
+reads them from its verified ZIP.
+
+Anything that reads project files expands the pin first, once per run and project,
+from the verified link. The expansion is private until its final rename, then the
+pin is removed; an existing tree always wins over a pin. These readers expand it:
+
+- a node requesting the full seed because it cannot stage archives, or the project
+  seed;
+- `open_project` for the task's own project;
+- a launch on Firecracker, or on the manager's own local runner.
+
+Preparation still produces a tree directly for a cache miss, an evicted or damaged
+ZIP, an archive holding provider state, a delegated seed, local or originless
+sources, Firecracker and shared-process execution.
+
+The remote revision lookup and its authorization checks remain on every start. The
+run's private home, which needs no project files, is prepared during that lookup.
+A lookup result is not reused between starts: only the remote can confirm that the
+current Git credentials still have access.
+
 ## Storage and recovery
 
 Conversation filesystems, journals,
@@ -82,6 +123,17 @@ the current execution plan's `projectRoot`, including `workspace-<generation>`
 directories. The source must remain inside that run's managed workspace and cannot
 redirect through a symlink. Retained guest files remain authoritative on resume.
 
+A manager restart can land on any step of a pin. Before `seed.json` exists,
+preparation has not been checkpointed and starts over. After that the saved
+workspace is valid with only its pin. An interrupted expansion is discarded and
+repeated from the link. A tree published before its pin was removed is complete and
+is used as is. The pin shares its bytes with the cached ZIP, so the complete file seed is
+not an independent copy: if the disk damages them after preparation, a start that has
+not reached its node fails with a checksum error instead of using them or a newer
+commit. New conversations discard the damaged cache entry and clone again. A manager version older than pins cannot restore a conversation
+prepared with one; its node files are unaffected, but do not roll back past this
+change without expanding or expiring those environments.
+
 An interrupted seed HTTP body returns a transport error before replacing host
 staging. Its partial temporary tree is discarded and the previous tree is retained.
 Source and receive failures log the attempt and closed status/transport fields;
@@ -108,6 +160,19 @@ encoded bytes, installation latency, cold/warm reads of both representations and
 host load. Cold reads request eviction of only the synthetic file with
 `POSIX_FADV_DONTNEED` after synchronization; this is advisory and does not control
 other host or device caches. These local costs do not measure production network latency.
+
+Manager preparation is measured separately, through the production preparation,
+placement inspection and archive offer, with about 5,000 and 48,000 project entries:
+
+```sh
+mkdir -p "$HOME/.cache/cairn-archive-measurement"
+TMPDIR="$HOME/.cache/cairn-archive-measurement" pnpm test:backend --release \
+  -p cairn-installation --lib measure_native_manager_preparation -- --ignored --nocapture
+```
+
+It reports a miss, hits, four concurrent hits and an on-demand expansion with their
+elapsed time, process CPU and bytes written. The Git remote is a local directory, so
+the network part of the revision lookup is not included.
 
 Native nodes can also prepare [local disk bases](NATIVE-BASES.md) from verified
 ZIPs to avoid expanding the same project for each new conversation.
