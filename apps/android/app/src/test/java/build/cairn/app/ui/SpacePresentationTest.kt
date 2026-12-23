@@ -2,6 +2,7 @@ package build.cairn.app.ui
 
 import build.cairn.app.data.*
 import java.time.LocalDate
+import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -76,6 +77,75 @@ class SpacePresentationTest {
         val alert = spaceAlerts(none, null, emptyList(), listOf(broken)).single()
         assertEquals("nodes", alert.route)
         assertEquals("KVM indisponible", alert.detail)
+    }
+
+    @Test
+    fun `a server that cannot connect is an alert, a disabled one is not`() {
+        fun mcp(id: String, state: String, enabled: Boolean = true) =
+            Mcp(
+                id = id,
+                name = id,
+                enabled = enabled,
+                state = state,
+                auth = "none",
+                hasToken = false,
+                checkedAt = null,
+                enabledTools = null,
+                signedIn = false,
+                transport = "http",
+                url = "https://mcp.example.test/$id",
+            )
+        val servers =
+            listOf(mcp("ok", "connected"), mcp("off", "error", enabled = false), mcp("ko", "error"))
+        val alert = spaceAlerts(connections(emptyList()), null, servers, null).single()
+        assertEquals("mcps/ko", alert.route)
+    }
+
+    @Test
+    fun `a plugin asks for the owner only when someone requests access or it fails`() {
+        fun catalog(state: String, requests: Int) =
+            PluginCatalog(
+                capabilities = emptyList(),
+                connections =
+                    listOf(
+                        PluginConnection(
+                            id = "bot",
+                            pluginId = "discord",
+                            name = "Bot",
+                            enabled = true,
+                            settings = JsonObject(emptyMap()),
+                            status = PluginStatus(state = state),
+                            usage = PluginUsage(),
+                            requests = List(requests) { PluginRequest(id = "r$it", name = "U$it") },
+                        )
+                    ),
+                packages =
+                    listOf(
+                        PluginEntry(
+                            id = "discord",
+                            builtin = true,
+                            manifest =
+                                PluginManifest(
+                                    name = "Discord",
+                                    id = "discord",
+                                    version = "1.0.0",
+                                    apiVersion = 2,
+                                    capabilities = emptyList(),
+                                ),
+                            status = "active",
+                            active = null,
+                            setup = null,
+                            versions = emptyList(),
+                        )
+                    ),
+            )
+        fun alerts(state: String, requests: Int = 0) =
+            spaceAlerts(connections(emptyList()), catalog(state, requests), emptyList(), null)
+        assertEquals(0, alerts("connected").size)
+        val asked = alerts("connected", requests = 2).single()
+        assertEquals("plugins/discord", asked.route)
+        assertEquals("2 demandes d’accès", asked.detail)
+        assertEquals("plugins/discord", alerts("needs_review").single().route)
     }
 
     @Test

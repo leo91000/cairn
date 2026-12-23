@@ -111,7 +111,7 @@ internal fun AccessSettingsScreen(
         if (audit.isEmpty()) return@SignalPage
         SignalSection(
             "Dernières actions",
-            action = "Journal complet",
+            action = "Tout voir",
             onAction = { navigate("settings/audit") },
         )
         audit.take(RECENT_ACTIONS).forEachIndexed { index, entry ->
@@ -157,7 +157,7 @@ private fun GrantRow(grant: Grant, enabled: Boolean, revoke: () -> Unit) {
     )
 }
 
-/** Everything done on the installation, by day. Owner only. */
+/** The latest actions on the installation, by day, as many as the server lists. Owner only. */
 @Composable
 internal fun AuditScreen(vm: CairnViewModel, back: () -> Unit) {
     var audit by remember { mutableStateOf<List<AuditEntry>?>(null) }

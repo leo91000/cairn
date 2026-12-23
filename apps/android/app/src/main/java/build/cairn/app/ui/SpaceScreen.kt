@@ -1,6 +1,9 @@
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+
 package build.cairn.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.*
@@ -29,7 +32,6 @@ import build.cairn.contracts.listCodingAgentAccounts
 import build.cairn.contracts.listPluginPackages
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 
 /** The coding-agent account health shown in Espace. */
@@ -175,32 +177,49 @@ internal fun skillsSummary(skills: List<Skill>): String {
         .joinToString(" · ")
 }
 
-/** What the owner's rows read from the server; null until read, or when it cannot be read. */
+/** What the page reads from the server; null until read, or when it cannot be read. */
 private class SpaceResources(
     val accounts: AccountsView? = null,
     val plugins: PluginCatalog? = null,
     val nodes: List<ExecutionNode>? = null,
+    /** Lists the workspace holds: whether the last read answered. */
+    val projects: Boolean = false,
+    val skills: Boolean = false,
+    val mcps: Boolean = false,
     val loaded: Boolean = false,
-)
+) {
+    /** What stands for a row that has not been read. */
+    val pending
+        get() = if (loaded) "Indisponible" else "…"
+}
 
 @Composable
 private fun rememberSpaceResources(vm: CairnViewModel, state: Workspace): SpaceResources {
     var resources by remember { mutableStateOf(SpaceResources()) }
-    if (state.isOwner)
-        Poll("space", 30_000) {
-            coroutineScope {
-                val accounts = async {
-                    optional(vm) { vm.api.listCodingAgentAccounts(ListAccountsInput()) }
-                }
-                val plugins = async {
-                    optional(vm) { vm.api.listPluginPackages(ListPluginPackagesInput()) }
-                }
-                val nodes = async { optional(vm) { vm.api.get<List<ExecutionNode>>("/nodes") } }
-                awaitAll(accounts, plugins, nodes)
-                resources =
-                    SpaceResources(accounts.await(), plugins.await(), nodes.await(), loaded = true)
-            }
+    val owner = state.isOwner
+    Poll(owner, 30_000) {
+        coroutineScope {
+            fun <T> read(load: suspend () -> T) = async { optional(vm, load) }
+            val projects = read { vm.refreshProjects() }
+            val skills = read { vm.refreshSkills() }
+            val mcps = if (owner) read { vm.refreshMcps() } else null
+            val accounts =
+                if (owner) read { vm.api.listCodingAgentAccounts(ListAccountsInput()) } else null
+            val plugins =
+                if (owner) read { vm.api.listPluginPackages(ListPluginPackagesInput()) } else null
+            val nodes = if (owner) read { vm.api.get<List<ExecutionNode>>("/nodes") } else null
+            resources =
+                SpaceResources(
+                    accounts?.await(),
+                    plugins?.await(),
+                    nodes?.await(),
+                    projects.await() != null,
+                    skills.await() != null,
+                    mcps?.await() != null,
+                    loaded = true,
+                )
         }
+    }
     return resources
 }
 
@@ -238,49 +257,67 @@ internal fun SpaceScreen(
     var headerHeight by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     val bottom = LocalChatBottomInset.current
+    // The header and the dock float over the page: a focused row must stay between them.
+    val unobscured =
+        rememberUnobscured(
+            LocalBringIntoViewSpec.current,
+            headerHeight + with(density) { bottom.roundToPx() },
+            headerHeight,
+        )
     Box(Modifier.fillMaxSize()) {
-        Column(
-            Modifier.fillMaxSize()
-                .testTag("space")
-                .headerBackdrop(headerHeight, MaterialTheme.colorScheme.background, scroll)
-                .verticalScroll(scroll)
-                .padding(top = with(density) { headerHeight.toDp() }, bottom = bottom + 24.dp)
-                .widthIn(max = 760.dp)
-                .padding(horizontal = 20.dp)
-        ) {
-            if (alerts.isNotEmpty()) {
-                SignalSection("À voir", alerts.size)
-                alerts.forEachIndexed { index, alert ->
-                    if (index > 0) RowDivider()
-                    AlertRow(alert) { navigate(alert.route) }
-                }
-            }
-            if (state.isOwner && resources.accounts != null) {
-                SignalSection(
-                    "Quotas restants",
-                    action = "Détails",
-                    onAction = { navigate("connections") },
-                )
-                QuotaCard(connections)
-            }
-            SignalSection("Avec quoi vos agents travaillent")
-            SpaceRow(
-                "Projets",
-                if (state.projects.isEmpty()) "Aucun dépôt autorisé"
-                else namesSummary(state.projects.map { it.name }),
-                CairnIcons.Folder,
-                state.projects.size,
+        CompositionLocalProvider(LocalBringIntoViewSpec provides unobscured) {
+            Column(
+                Modifier.fillMaxSize()
+                    .testTag("space")
+                    .headerBackdrop(headerHeight, MaterialTheme.colorScheme.background, scroll)
+                    .verticalScroll(scroll)
+                    .padding(top = with(density) { headerHeight.toDp() }, bottom = bottom + 24.dp)
+                    .widthIn(max = 760.dp)
+                    .padding(horizontal = 20.dp)
             ) {
-                navigate("projects")
-            }
-            RowDivider()
-            SpaceRow("Skills", skillsSummary(state.skills), CairnIcons.Book, state.skills.size) {
-                navigate("skills")
-            }
-            if (state.isOwner) OwnerRows(state, connections, resources, navigate)
-            SignalSection("Application")
-            SpaceRow("Réglages", "Compte, installation et cet appareil", CairnIcons.Gear) {
-                openSettings()
+                if (alerts.isNotEmpty()) {
+                    SignalSection("À voir", alerts.size)
+                    alerts.forEachIndexed { index, alert ->
+                        if (index > 0) RowDivider()
+                        AlertRow(alert) { navigate(alert.route) }
+                    }
+                }
+                if (state.isOwner && resources.accounts != null) {
+                    SignalSection(
+                        "Quotas restants",
+                        action = "Détails",
+                        onAction = { navigate("connections") },
+                    )
+                    QuotaCard(connections)
+                }
+                SignalSection("Avec quoi vos agents travaillent")
+                SpaceRow(
+                    "Projets",
+                    when {
+                        state.projects.isNotEmpty() -> namesSummary(state.projects.map { it.name })
+                        resources.projects -> "Aucun dépôt autorisé"
+                        else -> resources.pending
+                    },
+                    CairnIcons.Folder,
+                    state.projects.size.takeIf { it > 0 || resources.projects },
+                ) {
+                    navigate("projects")
+                }
+                RowDivider()
+                val skillsKnown = state.skills.isNotEmpty() || resources.skills
+                SpaceRow(
+                    "Skills",
+                    if (skillsKnown) skillsSummary(state.skills) else resources.pending,
+                    CairnIcons.Book,
+                    state.skills.size.takeIf { skillsKnown },
+                ) {
+                    navigate("skills")
+                }
+                if (state.isOwner) OwnerRows(state, connections, resources, navigate)
+                SignalSection("Application")
+                SpaceRow("Réglages", "Compte, installation et cet appareil", CairnIcons.Gear) {
+                    openSettings()
+                }
             }
         }
         SignalTopHeader(
@@ -303,7 +340,8 @@ private fun OwnerRows(
     resources: SpaceResources,
     navigate: (String) -> Unit,
 ) {
-    val pending = if (resources.loaded) "Indisponible" else "…"
+    val pending = resources.pending
+    val mcpsKnown = state.mcps.isNotEmpty() || resources.mcps
     RowDivider()
     SpaceRow(
         "Connexions IA",
@@ -323,7 +361,12 @@ private fun OwnerRows(
         navigate("plugins")
     }
     RowDivider()
-    SpaceRow("Serveurs MCP", mcpsSummary(state.mcps), CairnIcons.Hub, state.mcps.size) {
+    SpaceRow(
+        "Serveurs MCP",
+        if (mcpsKnown) mcpsSummary(state.mcps) else pending,
+        CairnIcons.Hub,
+        state.mcps.size.takeIf { mcpsKnown },
+    ) {
         navigate("mcps")
     }
     RowDivider()

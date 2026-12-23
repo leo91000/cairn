@@ -376,6 +376,9 @@ internal constructor(
     private val agentReadSequence = AtomicLong()
     private val agentReadLock = Any()
     private var lastAgentRead = 0L
+    private val projectReadSequence = AtomicLong()
+    private val projectReadLock = Any()
+    private var lastProjectRead = 0L
     private var recovery: kotlinx.coroutines.Job? = null
     private var connection: CairnApi? = null
         set(value) {
@@ -1225,11 +1228,36 @@ internal constructor(
         applyAgentList(target, request, agents)
     }
 
+    /** An answer older than the one shown, such as from before a deletion, changes nothing. */
+    private fun applyProjectList(target: CairnApi, request: Long, projects: List<Project>) {
+        synchronized(projectReadLock) {
+            if (
+                connection !== target ||
+                    !state.value.session.authenticated ||
+                    request <= lastProjectRead
+            )
+                return
+            lastProjectRead = request
+            mutable.update {
+                if (connection === target && it.session.authenticated)
+                    it.copy(projects = projects, projectsLoaded = true)
+                else it
+            }
+        }
+    }
+
+    internal suspend fun refreshProjects() {
+        val target = api
+        val request = projectReadSequence.incrementAndGet()
+        applyProjectList(target, request, target.listProjects(ListProjectsInput()).projects)
+    }
+
     suspend fun refresh() = coroutineScope {
         val target = api
         val owner = state.value.isOwner
         val agentRequest = agentReadSequence.incrementAndGet()
         val agents = async { target.listAgents(build.cairn.contracts.ListAgentsInput()).agents }
+        val projectRequest = projectReadSequence.incrementAndGet()
         val projects = async { target.listProjects(ListProjectsInput()).projects }
         val skills = async { target.listSkills(ListSkillsInput()) }
         val mcpRequest = mcpReadSequence.incrementAndGet()
@@ -1270,10 +1298,9 @@ internal constructor(
             )
         if (connection === target && state.value.session.authenticated) {
             applyAgentList(target, agentRequest, updated.agents)
+            applyProjectList(target, projectRequest, updated.projects)
             mutable.update {
                 it.copy(
-                    projects = updated.projects,
-                    projectsLoaded = true,
                     skills = updated.skills,
                     usableAgents = updated.usableAgents,
                     modelCatalogs = updated.modelCatalogs,

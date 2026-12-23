@@ -15,6 +15,7 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -1287,6 +1288,76 @@ class SignalJourneyTest {
             waitSelected("Fil")
             compose.onNodeWithText("Choisir la pagination").assertDoesNotExist()
         }
+
+    @Test
+    fun `a focused row of espace stays clear of the floating bars`() {
+        inputMode =
+            object : InputModeManager {
+                override val inputMode = InputMode.Keyboard
+
+                override fun requestInputMode(inputMode: InputMode) = false
+            }
+        journey(claudeConnected = false) {
+            waitDescription("Espace")
+            compose.onNodeWithContentDescription("Espace").performClick()
+            waitText("Compte Claude Code requis")
+            fun row(name: String) = compose.onNode(hasText(name) and hasRequestFocusAction())
+            fun focus(name: String): SemanticsNode {
+                row(name).performSemanticsAction(SemanticsActions.RequestFocus)
+                compose.waitForIdle()
+                row(name).assertIsFocused()
+                return row(name).fetchSemanticsNode()
+            }
+            val last = focus("Réglages")
+            val dock = compose.onNodeWithTag("dock").fetchSemanticsNode().boundsInRoot
+            assertTrue(last.positionInRoot.y + last.size.height <= dock.top + 1)
+            val first = focus("Compte Claude Code requis")
+            val header = compose.onNodeWithTag("installation-header").fetchSemanticsNode()
+            assertTrue(first.positionInRoot.y >= header.boundsInRoot.bottom - 1)
+        }
+    }
+
+    @Test
+    fun `projects the server cannot list say so, then appear`() {
+        listedProjects = null
+        journey {
+            waitDescription("Espace")
+            compose.onNodeWithContentDescription("Espace").performClick()
+            waitTag("space")
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Projets") and hasText("Indisponible"))
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose.onNodeWithText("Aucun dépôt autorisé").assertDoesNotExist()
+            compose.onNodeWithText("Projets").performScrollTo().performClick()
+            waitText("Projets indisponibles", substring = true)
+            listedProjects = listOf(manager, site)
+            pressBack()
+            waitTag("space")
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Projets") and hasText("Cairn, Site vitrine"))
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h800dp-mdpi")
+    fun `the theme moves under its name on a narrow phone`() = journey {
+        waitDescription("Espace")
+        compose.onNodeWithContentDescription("Espace").performClick()
+        waitTag("space")
+        compose.openSettingsFromSpace()
+        waitTag("settings-home")
+        val name = compose.onNodeWithText("Apparence").fetchSemanticsNode().boundsInRoot
+        val choices = compose.onNodeWithTag("appearance").fetchSemanticsNode().boundsInRoot
+        assertTrue(choices.top >= name.bottom)
+        capture("settings-narrow")
+    }
 
     @Test
     fun `a deleted project leads back to the list without it`() = journey {

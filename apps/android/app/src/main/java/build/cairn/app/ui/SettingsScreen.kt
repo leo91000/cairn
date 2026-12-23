@@ -185,11 +185,15 @@ private fun NotificationRow(vm: CairnViewModel, busy: Boolean, open: () -> Unit)
     )
 }
 
-/** The theme is chosen in place, under its name when large text needs the width. */
+/** What the theme's choices take, then what surrounds its name in the row. */
+private val AppearanceChoices = 216.dp
+private val AppearanceRowEdges = 64.dp
+
+/** The theme is chosen in place, under its name when both do not fit on a line. */
 @Composable
 private fun AppearanceRow(vm: CairnViewModel) {
     val theme by vm.theme.collectAsStateWithLifecycle(initialValue = "system")
-    val beside = LocalDensity.current.fontScale <= 1.3f
+    val fontScale = LocalDensity.current.fontScale
     val choices: @Composable (Modifier) -> Unit = { modifier ->
         SignalTabs(
             listOf("system" to "Auto", "light" to "Clair", "dark" to "Sombre").map {
@@ -200,15 +204,21 @@ private fun AppearanceRow(vm: CairnViewModel) {
             vm::setTheme,
         )
     }
-    SignalRow(
-        "Apparence",
-        leading = { RowMark(CairnIcons.Contrast) },
-        trailing =
-            if (beside) {
-                { choices(Modifier.width(216.dp)) }
-            } else null,
-    )
-    if (!beside) choices(Modifier.padding(bottom = 12.dp))
+    BoxWithConstraints {
+        val name = 84.dp * fontScale
+        val beside = fontScale <= 1.3f && maxWidth >= AppearanceRowEdges + name + AppearanceChoices
+        Column {
+            SignalRow(
+                "Apparence",
+                leading = { RowMark(CairnIcons.Contrast) },
+                trailing =
+                    if (beside) {
+                        { choices(Modifier.width(AppearanceChoices)) }
+                    } else null,
+            )
+            if (!beside) choices(Modifier.padding(bottom = 12.dp))
+        }
+    }
 }
 
 @Composable

@@ -29,6 +29,7 @@ import build.cairn.contracts.deleteProject
 import build.cairn.contracts.importProject
 import build.cairn.contracts.listPluginPackages
 import build.cairn.contracts.replaceProject
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.*
 import kotlinx.serialization.json.decodeFromJsonElement
 
@@ -48,6 +49,35 @@ internal fun projectActivity(feed: Feed): String? {
 private fun Project.place() =
     listOf(origin.ifBlank { path }, baseBranch).filter { it.isNotBlank() }.joinToString(" · ")
 
+/**
+ * Reads the projects again while a page shows them, as they may change elsewhere. True while the
+ * server cannot list them.
+ */
+@Composable
+private fun rememberProjectsFailure(vm: CairnViewModel): Boolean {
+    var failed by remember { mutableStateOf(false) }
+    Poll("projects", 30_000) {
+        failed =
+            try {
+                vm.refreshProjects()
+                false
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                // A signed-out session must still return to the login screen.
+                if (e is ApiException && e.status == 401) vm.report(e)
+                true
+            }
+    }
+    return failed
+}
+
+/** Projects that were never listed: still on their way, or refused for now. */
+@Composable
+private fun UnlistedProjects(failed: Boolean) {
+    if (failed) Note("Projets indisponibles. Nouvel essai dans quelques instants.")
+    else LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 12.dp))
+}
+
 /** Enough projects to need a field to find one. */
 private const val SEARCHED_PROJECTS = 8
 
@@ -61,7 +91,9 @@ internal fun ProjectsScreen(
 ) {
     var creating by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
-    val chats = rememberFilConversations(vm, state).state?.chats.orEmpty()
+    val failed = rememberProjectsFailure(vm)
+    val live = rememberFilConversations(vm, state)
+    val chats = live.state?.chats.orEmpty()
     val now = rememberFeedClock()
     val activity =
         remember(chats, state.usableAgents, now) {
@@ -90,6 +122,7 @@ internal fun ProjectsScreen(
             else Spacer(Modifier.size(48.dp))
         },
     ) {
+        live.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (state.projects.size >= SEARCHED_PROJECTS)
             SearchField("Rechercher un projet", query) { query = it }
         val listed =
@@ -109,8 +142,7 @@ internal fun ProjectsScreen(
                 open(project.id)
             }
         }
-        if (state.knownProjects == null && state.projects.isEmpty())
-            LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 12.dp))
+        if (state.knownProjects == null) UnlistedProjects(failed)
         else
             Note(
                 when {
@@ -141,9 +173,10 @@ internal fun ProjectScreen(
     navigate: (String) -> Unit,
 ) {
     val project = state.projects.find { it.id == id }
+    val failed = rememberProjectsFailure(vm)
     if (project == null) {
         SignalPage("Projet", back) {
-            if (state.knownProjects == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (state.knownProjects == null) UnlistedProjects(failed)
             else Note("Ce projet n’existe plus.")
         }
         return
@@ -304,7 +337,11 @@ private fun ProjectAgents(agents: List<Agent>, owner: Boolean, open: (String) ->
     Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
         SignalSection("Agents avec accès", agents.size, SectionInset)
         if (agents.isEmpty()) {
-            Note("Aucun agent ne peut ouvrir ce projet.", Modifier.padding(horizontal = 20.dp))
+            Note(
+                if (owner) "Aucun agent ne peut ouvrir ce projet."
+                else "Aucun agent que vous pouvez utiliser n’ouvre ce projet.",
+                Modifier.padding(horizontal = 20.dp),
+            )
             return@Column
         }
         SignalCard(
