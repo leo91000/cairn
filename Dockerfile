@@ -169,7 +169,7 @@ ENV HOST=0.0.0.0 PORT=4310 DATA_DIR=/data AGENT_HOME=/home/node WORKSPACE_ROOTS=
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl wget git git-lfs openssh-client python3 python3-aiohttp awscli build-essential bubblewrap socat \
     binutils zip unzip xz-utils zstd bzip2 rsync file less tree sqlite3 postgresql-client util-linux \
     dnsutils iproute2 iputils-ping netcat-openbsd procps lsof strace patch diffutils \
-    pkg-config libssl-dev libffi-dev ninja-build poppler-utils imagemagick ffmpeg \
+    pkg-config libssl-dev libffi-dev ninja-build poppler-utils imagemagick ffmpeg xvfb \
     && rm -rf /var/lib/apt/lists/*
 # Resolve stable tool versions before building, then validate this exact image.
 ARG GH_VERSION
@@ -180,10 +180,13 @@ ARG ANTIGRAVITY_VERSION
 ARG ANTIGRAVITY_URL
 ARG ANTIGRAVITY_SHA512
 ARG PATCHRIGHT_VERSION
+ARG CHROME_VERSION
+ARG CHROME_URL
+ARG CHROME_SHA256
 ARG TARGETARCH
 RUN test -n "$CODEX_VERSION" && test -n "$GH_VERSION" && test -n "$CLAUDE_VERSION" && test -n "$OPENCODE_VERSION" \
     && test -n "$ANTIGRAVITY_VERSION" && test -n "$ANTIGRAVITY_URL" && test -n "$ANTIGRAVITY_SHA512" \
-    && test -n "$PATCHRIGHT_VERSION"
+    && test -n "$PATCHRIGHT_VERSION" && test -n "$CHROME_VERSION" && test -n "$CHROME_URL" && test -n "$CHROME_SHA256"
 RUN arch="${TARGETARCH:-amd64}" \
     && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz" -o /tmp/gh.tar.gz \
     && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_checksums.txt" -o /tmp/gh-checksums.txt \
@@ -210,12 +213,19 @@ RUN test "${TARGETARCH:-amd64}" = amd64 \
     && test "$(HOME=/tmp/antigravity-home agy --version)" = "$ANTIGRAVITY_VERSION" \
     && rm -rf /tmp/antigravity*
 COPY deploy/browser /opt/cairn-browser
-RUN mkdir -p /opt/cairn-browser/browsers \
-    && npm install --prefix /opt/cairn-browser --no-save --omit=dev "patchright@${PATCHRIGHT_VERSION}" \
+# Google Chrome is extracted beside its driver, not installed: no launcher, updater or
+# APT source. Native nodes receive the same directory in their browser bundle.
+RUN npm install --prefix /opt/cairn-browser --no-save --omit=dev "patchright@${PATCHRIGHT_VERSION}" \
     && test "$(node -p "require('/opt/cairn-browser/node_modules/patchright/package.json').version")" = "$PATCHRIGHT_VERSION" \
-    && PLAYWRIGHT_BROWSERS_PATH=/opt/cairn-browser/browsers /opt/cairn-browser/node_modules/.bin/patchright install chromium \
+    && curl -fsSL "$CHROME_URL" -o /tmp/chrome.deb \
+    && printf '%s  /tmp/chrome.deb\n' "$CHROME_SHA256" | sha256sum --check - \
+    && dpkg-deb --extract /tmp/chrome.deb /tmp/chrome \
+    && mv /tmp/chrome/opt/google/chrome /opt/cairn-browser/chrome \
+    && chmod u-s /opt/cairn-browser/chrome/chrome-sandbox \
     && chmod -R a+rX /opt/cairn-browser \
-    && rm -rf /root/.npm
+    && test "$(/opt/cairn-browser/chrome/chrome --version | xargs)" = "Google Chrome $CHROME_VERSION" \
+    && command -v Xvfb \
+    && rm -rf /root/.npm /tmp/chrome /tmp/chrome.deb
 ENV CAIRN_BROWSER_DIR=/opt/cairn-browser
 COPY deploy/codex-state/prepare.mjs /opt/cairn-codex-state-builder.mjs
 RUN --network=none node /opt/cairn-codex-state-builder.mjs /opt/cairn-codex-state
@@ -233,7 +243,7 @@ COPY --from=build --chown=node:node /app/package.json ./package.json
 RUN install -d -o node -g node /data /workspaces /home/node/.agents /home/node/.agents/skills /home/node/.codex \
     && chown node:node /home/node /app
 ENV APP_CODEX_VERSION=$CODEX_VERSION APP_GH_VERSION=$GH_VERSION APP_CLAUDE_VERSION=$CLAUDE_VERSION APP_OPENCODE_VERSION=$OPENCODE_VERSION \
-    APP_ANTIGRAVITY_VERSION=$ANTIGRAVITY_VERSION APP_PATCHRIGHT_VERSION=$PATCHRIGHT_VERSION
+    APP_ANTIGRAVITY_VERSION=$ANTIGRAVITY_VERSION APP_PATCHRIGHT_VERSION=$PATCHRIGHT_VERSION APP_CHROME_VERSION=$CHROME_VERSION
 USER node
 VOLUME ["/data", "/home/node", "/workspaces"]
 EXPOSE 4310

@@ -18,6 +18,7 @@ writeFileSync('release-evidence/image.json', JSON.stringify({
     opencode: process.env.OPENCODE_VERSION,
     antigravity: process.env.ANTIGRAVITY_VERSION,
     patchright: process.env.PATCHRIGHT_VERSION,
+    chrome: process.env.CHROME_VERSION,
   },
   served: qualifiedTargets(process.env),
 }))
