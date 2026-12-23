@@ -6,6 +6,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.ViewModelStore
@@ -16,6 +18,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
 import okhttp3.mockwebserver.*
 import org.junit.Assert.*
@@ -327,6 +330,7 @@ abstract class ConnectionLostCases {
         }
     }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     @Test
     fun aFailedAnswerRemainsVisibleInsideTheQuestionDialogWithoutReplayingIt() {
         val down = AtomicBoolean(false)
@@ -381,8 +385,12 @@ abstract class ConnectionLostCases {
                         LocalConnectionFeedback provides
                             ConnectionFeedback(state.connectionLost, state.notice)
                     ) {
-                        if (state.installation != null)
-                            QuestionDialog(model, state, question, listOf(question), {}) {}
+                        // Without the keyboard, which would move the button away from the press
+                        // while it opens.
+                        InterceptPlatformTextInput({ _, _ -> awaitCancellation() }) {
+                            if (state.installation != null)
+                                QuestionDialog(model, state, question, listOf(question), {}) {}
+                        }
                     }
                 }
             val models = ViewModelStore().apply { put("fixture", vm) }
