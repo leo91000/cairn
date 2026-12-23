@@ -883,6 +883,20 @@ time.sleep(60)
             script += "/usr/bin/python3 - <<'CAPS'\nfrom pathlib import Path\ns=dict(line.split(':',1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)\n"
             script += 'for k in ("CapEff", "CapAmb"): assert bool(int(s[k].strip(),16) & 4) == ' + str(administrator) + '\nCAPS\n'
             if administrator:
+                # The synthetic provider keeps its capabilities. Only the real
+                # bubblewrap process should lose them, including for --help.
+                script += '''
+daemon=/tmp/codex-daemon-$(id -u)
+mountpoint -q "$daemon"
+test "$(stat -c %u:%g:%a "$daemon")" = "$(id -u):$(id -g):700"
+if test -f /usr/bin/bwrap && test -f /usr/bin/setpriv; then
+    test "$(command -v bwrap)" = /run/cairn-entrypoint/bwrap
+    test ! -w /run/cairn-entrypoint/bwrap
+    bwrap --help >/dev/null
+else
+    test ! -e /run/cairn-entrypoint/bwrap
+fi
+'''
                 script += 'test "$(sudo -n id -u)" = 0\n'
                 # Admin's read/search capability preserves private logical
                 # workspace ancestors without chmod or path/session remapping.

@@ -2479,6 +2479,12 @@ impl Controller {
             private_dir(&activation).await?;
             std::os::unix::fs::lchown(&activation, Some(identity.uid()), Some(identity.gid()))?;
             atomic_write(&runtime.join("runtime/daemon.json"), b"{}").await?;
+            if plan["chat"]["provider"] == "codex" {
+                let bwrap = runtime.join("bwrap");
+                atomic_write(&bwrap, systemd::BWRAP).await?;
+                tokio::fs::set_permissions(bwrap, std::fs::Permissions::from_mode(0o755)).await?;
+            }
+
             let wrapper = runtime.join("docker");
             atomic_write(&wrapper, super::docker::administrator::WRAPPER.as_bytes()).await?;
             tokio::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o755)).await?;

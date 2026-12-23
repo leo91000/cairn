@@ -693,6 +693,26 @@ fn docker_mounts(data: &Path, runtime: &Path, administrator: bool) -> Vec<(PathB
     mounts
 }
 
+// Bubblewrap rejects the administrator capability. Codex and the supervisor
+// still need it to traverse private host paths. Forward the complete sandbox
+// command, including Codex's availability check, without a fallback.
+pub(super) const BWRAP: &[u8] = b"#!/bin/sh\nexec /usr/bin/setpriv --inh-caps=-all --ambient-caps=-all -- /usr/bin/bwrap \"$@\"\n";
+
+// Codex masks its daemon directory in every sandbox, including through bind
+// aliases. The host alias of managed /tmp has root-only ancestors. Give just
+// the socket directory its own filesystem so bwrap needs no host alias.
+// A retained Codex environment can enter Plan even after an unrestricted turn.
+fn codex_daemon_mount(plan: &Value, identity: &Identity) -> Option<String> {
+    if plan["nativeMode"]["mode"] != "administrator" || plan["chat"]["provider"] != "codex" {
+        return None;
+    }
+
+    let Identity { uid, gid, .. } = identity;
+    Some(format!(
+        "TemporaryFileSystem=/tmp/codex-daemon-{uid}:mode=0700,uid={uid},gid={gid},nosuid,nodev,size=1M"
+    ))
+}
+
 pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
     let resources = &launch.plan["resources"];
     let cpu = resources["cpu"]
@@ -909,6 +929,18 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
                 "BindReadOnlyPaths={}:/run/cairn-entrypoint/docker",
                 path_property(&docker_runtime.join("docker"))?
             ));
+
+            if let Some(mount) = codex_daemon_mount(launch.plan, launch.identity) {
+                property(mount);
+                // Keep PATH discovery intact on hosts with a different installation.
+                if Path::new("/usr/bin/bwrap").is_file() && Path::new("/usr/bin/setpriv").is_file()
+                {
+                    property(format!(
+                        "BindReadOnlyPaths={}:/run/cairn-entrypoint/bwrap",
+                        path_property(&docker_runtime.join("bwrap"))?
+                    ));
+                }
+            }
         }
         let channel = launch.root.with_extension("r").join("mcp.sock");
         if channel.exists() {
@@ -1326,6 +1358,32 @@ mod slice_path_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_administrator_codex_gets_a_private_daemon_mount() {
+        let identity = Identity {
+            user: "workload".into(),
+            uid: 987,
+            gid: 654,
+        };
+        let mut plan = serde_json::json!({
+            "nativeMode": { "mode": "administrator" },
+            "chat": { "provider": "codex", "sandbox": "yolo" },
+        });
+        assert_eq!(
+            codex_daemon_mount(&plan, &identity).as_deref(),
+            Some(
+                "TemporaryFileSystem=/tmp/codex-daemon-987:mode=0700,uid=987,gid=654,nosuid,nodev,size=1M"
+            )
+        );
+
+        plan["chat"]["provider"] = "claude".into();
+        assert_eq!(codex_daemon_mount(&plan, &identity), None);
+
+        plan["chat"]["provider"] = "codex".into();
+        plan["nativeMode"]["mode"] = "protected".into();
+        assert_eq!(codex_daemon_mount(&plan, &identity), None);
+    }
 
     #[test]
     fn concurrent_attempts_share_the_owner_budget() {
