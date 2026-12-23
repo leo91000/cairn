@@ -39,12 +39,17 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         return Ok(Json(health).into_response());
     }
 
-    // This read-only endpoint is local to the root-private controller socket.
+    // This endpoint is local to the root-private controller socket. It can only
+    // stop background preparation, when that holds space the caller needs.
     // Its caller retains storage ownership through the bounded staging write;
     // taking that same lock here would deadlock the caller.
     if path == "/staging-budget" && method == "GET" {
         let started = std::time::Instant::now();
-        let sample = controller.staging_sample().await;
+        let needed = request.uri().query().and_then(|query| {
+            let value = query.strip_prefix("needed=")?;
+            value.parse().ok()
+        });
+        let sample = controller.staging_sample(needed.unwrap_or(0)).await;
         let elapsed = started.elapsed();
         if elapsed >= Duration::from_secs(1) || sample.is_err() {
             tracing::info!(
@@ -104,7 +109,8 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 let _disk =
                     disk::observed_lock(&controller.state, "native_storage_node_budget", "")
                         .await?;
-                super::super::spares::discard_unclaimed(&controller.state, None).await?;
+                controller.base_warmer.interrupt().await;
+                super::super::spares::discard_unclaimed(&controller.state).await?;
                 let limit = budget.limits.disk_mi_b.saturating_mul(disk::MIB);
                 let used = disk::used(&controller.data, &controller.state).await?;
                 if let Err(error) = controller

@@ -12,7 +12,9 @@ pub(crate) use manager::{
     Checkout, archiveable_workspaces, catalog, checkout, maintain, run_archives, serve_cached,
     serve_run,
 };
-pub(crate) use node::{abandon_stage, foreground_waiter, prefetch, stage};
+#[cfg(test)]
+pub(crate) use node::foreground_waiter;
+pub(crate) use node::{abandon_stage, prefetch, stage, stop_prefetch};
 pub(crate) use seed::{is_pin, is_pinned_path, materialize, materialize_all, pinned_payload};
 
 use crate::error::{Error, Result};
@@ -54,7 +56,7 @@ impl Archive {
         Ok(())
     }
 
-    fn path(&self, root: &Path) -> PathBuf {
+    pub(crate) fn path(&self, root: &Path) -> PathBuf {
         root.join("project-archives")
             .join(format!("{}.zip", self.hash))
     }
@@ -289,7 +291,8 @@ async fn reclaim(root: &Path, needed: u64) -> Result<u64> {
     reclaim_except(root, needed, &[]).await
 }
 
-async fn reclaim_except(root: &Path, needed: u64, keep: &[String]) -> Result<u64> {
+/// Cached archives that nothing pins, with their size, oldest first.
+async fn unpinned(root: &Path, keep: &[String]) -> Result<Vec<(PathBuf, u64)>> {
     use std::os::unix::fs::MetadataExt;
     let directory = root.join("project-archives");
     crate::skills::private_dir(&directory).await?;
@@ -315,8 +318,23 @@ async fn reclaim_except(root: &Path, needed: u64, keep: &[String]) -> Result<u64
         }
     }
     files.sort_by_key(|(modified, _, _)| *modified);
+    Ok(files
+        .into_iter()
+        .map(|(_, path, bytes)| (path, bytes))
+        .collect())
+}
+
+/// What `reclaim_archives` could take from the archive cache.
+pub(crate) async fn reclaimable(root: &Path) -> Result<u64> {
+    let archives = unpinned(root, &[]).await?;
+    Ok(archives
+        .iter()
+        .fold(0, |total, (_, bytes)| total.saturating_add(*bytes)))
+}
+
+async fn reclaim_except(root: &Path, needed: u64, keep: &[String]) -> Result<u64> {
     let mut reclaimed = 0u64;
-    for (_, path, bytes) in files {
+    for (path, bytes) in unpinned(root, keep).await? {
         if reclaimed >= needed {
             break;
         }
@@ -326,15 +344,21 @@ async fn reclaim_except(root: &Path, needed: u64, keep: &[String]) -> Result<u64
     Ok(reclaimed)
 }
 
+/// Free interrupted downloads, then unpinned archives.
+pub(crate) async fn reclaim_archives(root: &Path, needed: u64, keep: &[String]) -> Result<u64> {
+    let _guard = lock().lock().await;
+    let freed = clean_interrupted_downloads(root).await?;
+    let removed = reclaim_except(root, needed.saturating_sub(freed), keep).await?;
+    Ok(freed.saturating_add(removed))
+}
+
+/// As `reclaim_archives`, then unused native bases.
 pub(crate) async fn reclaim_for_foreground(
     root: &Path,
     needed: u64,
     keep: &[String],
 ) -> Result<u64> {
-    let _guard = lock().lock().await;
-    let freed = clean_interrupted_downloads(root).await?;
-    let freed =
-        freed.saturating_add(reclaim_except(root, needed.saturating_sub(freed), keep).await?);
+    let freed = reclaim_archives(root, needed, keep).await?;
     if crate::native::enabled() && freed < needed {
         let bases = crate::native::bases::Bases {
             data: root.to_owned(),
@@ -343,7 +367,8 @@ pub(crate) async fn reclaim_for_foreground(
             #[cfg(test)]
             build_fixture: crate::native::bases::BuildFixture::Real,
         };
-        return Ok(freed.saturating_add(bases.trim(u64::MAX, needed - freed, None).await?));
+        let removed = bases.trim_covering(needed - freed, None, |_| 0).await?;
+        return Ok(freed.saturating_add(removed));
     }
     Ok(freed)
 }
