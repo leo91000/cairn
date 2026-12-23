@@ -10,6 +10,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -586,84 +589,97 @@ fun FilScreen(
 
     var headerHeight by remember { mutableIntStateOf(0) }
     val top = with(LocalDensity.current) { headerHeight.toDp() }
+    val bottom = LocalChatBottomInset.current
     val background = MaterialTheme.colorScheme.background
+    // The header and the dock float over the list: a focused row must stay between them.
+    val original = LocalBringIntoViewSpec.current
+    val hidden = headerHeight + with(LocalDensity.current) { bottom.roundToPx() }
+    val unobscured = rememberUnobscured(original, hidden, headerHeight)
     Box(Modifier.fillMaxSize()) {
-        LazyColumn(
-            Modifier.fillMaxSize()
-                .testTag("fil")
-                .headerBackdrop(headerHeight, background, listState),
-            state = listState,
-            contentPadding =
-                PaddingValues(top = top, bottom = LocalChatBottomInset.current + 24.dp),
-        ) {
-            item(key = "header") {
-                Column(Modifier.widthIn(max = 760.dp)) {
-                    val calm =
-                        feed.forYou.isEmpty() && feed.unread.isEmpty() && feed.running.isEmpty()
-                    if (chats != null && calm)
-                        FilCalm(
-                            feed.empty,
-                            state.agents
-                                .find { it.id == defaultAgent(state.usableAgents, state.agents) }
-                                ?.takeIf { canUseAgent(state.usableAgents, it.id) }
-                                ?.name,
-                            oneProject = selectedProject != null,
-                        )
-                    if (sections.size > 1)
-                        FilFilters(sections, filter) {
-                            Analytics.track(
-                                "fil_filtered",
-                                mapOf("section" to (it?.key ?: "all")),
+        CompositionLocalProvider(LocalBringIntoViewSpec provides unobscured) {
+            LazyColumn(
+                Modifier.fillMaxSize()
+                    .testTag("fil")
+                    .headerBackdrop(headerHeight, background, listState),
+                state = listState,
+                contentPadding = PaddingValues(top = top, bottom = bottom + 24.dp),
+            ) {
+                item(key = "header") {
+                    Column(Modifier.widthIn(max = 760.dp)) {
+                        val calm =
+                            feed.forYou.isEmpty() && feed.unread.isEmpty() && feed.running.isEmpty()
+                        if (chats != null && calm)
+                            FilCalm(
+                                feed.empty,
+                                state.agents
+                                    .find {
+                                        it.id == defaultAgent(state.usableAgents, state.agents)
+                                    }
+                                    ?.takeIf { canUseAgent(state.usableAgents, it.id) }
+                                    ?.name,
+                                oneProject = selectedProject != null,
                             )
-                            filterName = it?.name
-                            filtered()
+                        if (sections.size > 1)
+                            CompositionLocalProvider(LocalBringIntoViewSpec provides original) {
+                                FilFilters(sections, filter) {
+                                    Analytics.track(
+                                        "fil_filtered",
+                                        mapOf("section" to (it?.key ?: "all")),
+                                    )
+                                    filterName = it?.name
+                                    filtered()
+                                }
+                            }
+                        if (chats == null)
+                            LinearProgressIndicator(
+                                Modifier.fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                            )
+                        live.error?.let {
+                            Text(
+                                it,
+                                Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                                color = MaterialTheme.colorScheme.error,
+                            )
                         }
-                    if (chats == null)
-                        LinearProgressIndicator(
-                            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)
-                        )
-                    live.error?.let {
-                        Text(
-                            it,
-                            Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                            color = MaterialTheme.colorScheme.error,
-                        )
                     }
                 }
-            }
-            shownSections.forEach { section ->
-                // A chosen chip is an explicit request: its section never stays folded.
-                val isCollapsed = filter == null && collapsed.getValue(section.kind)
-                val unread = section.items.filter { it.unread }
-                item(key = "section:${section.kind.key}") {
-                    FilSectionHeader(
-                        section,
-                        isCollapsed,
-                        toggle =
-                            { setCollapsed(section.kind, !isCollapsed) }.takeIf { filter == null },
-                        readAll =
-                            if (unread.isNotEmpty()) {
-                                { vm.markRead(unread.map { it.read }) }
-                            } else null,
-                    )
-                }
-                if (!isCollapsed) {
-                    val rows = threadFeed(section.items, depths)
-                    itemsIndexed(rows, key = { _, row -> row.item.key }) { index, row ->
-                        val (item, nested, depth) = row
-                        FeedRow(
-                            item,
-                            { open(item) },
-                            onDelete = deletable(item)?.let { id -> { deletion.delete(id) } },
-                            now = now,
-                            nested = nested,
-                            depth = depth,
-                            onHold = { held = item },
-                            onMarkRead = { markRead(item) }.takeIf { item.readable },
-                            onPress = item.chatId?.let { id -> { vm.readAheadOnPress(id) } },
-                            divider = index < rows.lastIndex,
-                            canReconnect = state.isOwner,
+                shownSections.forEach { section ->
+                    // A chosen chip is an explicit request: its section never stays folded.
+                    val isCollapsed = filter == null && collapsed.getValue(section.kind)
+                    val unread = section.items.filter { it.unread }
+                    item(key = "section:${section.kind.key}") {
+                        FilSectionHeader(
+                            section,
+                            isCollapsed,
+                            toggle =
+                                { setCollapsed(section.kind, !isCollapsed) }.takeIf {
+                                    filter == null
+                                },
+                            readAll =
+                                if (unread.isNotEmpty()) {
+                                    { vm.markRead(unread.map { it.read }) }
+                                } else null,
                         )
+                    }
+                    if (!isCollapsed) {
+                        val rows = threadFeed(section.items, depths)
+                        itemsIndexed(rows, key = { _, row -> row.item.key }) { index, row ->
+                            val (item, nested, depth) = row
+                            FeedRow(
+                                item,
+                                { open(item) },
+                                onDelete = deletable(item)?.let { id -> { deletion.delete(id) } },
+                                now = now,
+                                nested = nested,
+                                depth = depth,
+                                onHold = { held = item },
+                                onMarkRead = { markRead(item) }.takeIf { item.readable },
+                                onPress = item.chatId?.let { id -> { vm.readAheadOnPress(id) } },
+                                divider = index < rows.lastIndex,
+                                canReconnect = state.isOwner,
+                            )
+                        }
                     }
                 }
             }
@@ -674,7 +690,10 @@ fun FilScreen(
             openConnection = { connection = true },
             chooseProject = { choosingProject = true },
             search = search,
-            Modifier.onSizeChanged { headerHeight = it.height },
+            // Between the controls, a drag still scrolls the list, but a press never reaches the
+            // row blurred behind them.
+            Modifier.onSizeChanged { headerHeight = it.height }
+                .scrollable(listState, Orientation.Vertical, reverseDirection = true),
         )
     }
 }

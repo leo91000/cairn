@@ -523,6 +523,8 @@ internal fun CairnDock(
 ) {
     Surface(
         modifier
+            .fillMaxWidth()
+            .wrapContentWidth()
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .widthIn(max = 560.dp)
             .fillMaxWidth()

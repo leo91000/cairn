@@ -3,12 +3,18 @@ package build.cairn.app.ui
 import android.app.Application
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -30,6 +36,7 @@ import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -52,6 +59,7 @@ class SignalJourneyTest {
 
     @get:Rule val compose = createComposeRule()
     private var pressBack: () -> Unit = {}
+    private var inputMode: InputModeManager? = null
     /** The target of a notification just opened. */
     private var notification by mutableStateOf("")
 
@@ -337,15 +345,19 @@ class SignalJourneyTest {
                 pressBack =
                     checkNotNull(LocalOnBackPressedDispatcherOwner.current)
                         .onBackPressedDispatcher::onBackPressed
-                CairnTheme("light") {
-                    CairnApp(
-                        vm = vm,
-                        targetChat = notification,
-                        targetCacheScope =
-                            if (notification.isEmpty()) ""
-                            else server.url("/").toString() + "fixture",
-                        consumedTarget = { notification = "" },
-                    )
+                CompositionLocalProvider(
+                    LocalInputModeManager provides (inputMode ?: LocalInputModeManager.current)
+                ) {
+                    CairnTheme("light") {
+                        CairnApp(
+                            vm = vm,
+                            targetChat = notification,
+                            targetCacheScope =
+                                if (notification.isEmpty()) ""
+                                else server.url("/").toString() + "fixture",
+                            consumedTarget = { notification = "" },
+                        )
+                    }
                 }
             }
             if (restoration != null) restoration.setContent(content)
@@ -1357,6 +1369,86 @@ class SignalJourneyTest {
         waitSelected("Fil")
         waitText("Choisir la pagination")
     }
+
+    private val manyQuestions =
+        List(30) {
+            Chat(
+                id = "question-$it",
+                title = "Question $it",
+                agentId = designer.id,
+                pendingQuestions = 1,
+                updatedAt = now - it * 60_000,
+            )
+        }
+
+    @Test
+    fun `a focused row stays between the header and the dock`() {
+        // Rows only take the focus of a keyboard.
+        inputMode =
+            object : InputModeManager {
+                override val inputMode = InputMode.Keyboard
+
+                override fun requestInputMode(inputMode: InputMode) = false
+            }
+        journey(feedChats = manyQuestions) {
+            fun bounds(tag: String) = compose.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
+            fun question(index: Int) =
+                compose.onNode(hasText("Question $index") and hasRequestFocusAction())
+            waitText("Question 0")
+            val dock = bounds("dock")
+            val behind =
+                (0 until 30).first {
+                    val row =
+                        compose.onAllNodes(hasText("Question $it") and hasRequestFocusAction())
+                    row.fetchSemanticsNodes().firstOrNull()?.let { node ->
+                        node.positionInRoot.y + node.size.height > dock.top + 1
+                    } ?: false
+                }
+            question(behind).performSemanticsAction(SemanticsActions.RequestFocus)
+            compose.waitForIdle()
+            question(behind).assertIsFocused()
+            val low = question(behind).fetchSemanticsNode()
+            println(
+                "DBG row=$behind y=${low.positionInRoot.y} h=${low.size.height} dockBefore=$dock dock=${bounds("dock")} fil=${bounds("fil")}"
+            )
+            assertTrue(low.positionInRoot.y + low.size.height <= bounds("dock").top + 1)
+
+            compose.onNodeWithTag("fil").performScrollToIndex(12)
+            compose.waitForIdle()
+            val header = bounds("fil-header")
+            val above =
+                (0 until 30).first {
+                    compose
+                        .onAllNodes(hasText("Question $it") and hasRequestFocusAction())
+                        .fetchSemanticsNodes()
+                        .firstOrNull()
+                        ?.let { node -> node.positionInRoot.y + node.size.height > 0 } ?: false
+                }
+            question(above).performSemanticsAction(SemanticsActions.RequestFocus)
+            compose.waitForIdle()
+            question(above).assertIsFocused()
+            assertTrue(question(above).fetchSemanticsNode().positionInRoot.y >= header.bottom - 1)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w640dp-h900dp-mdpi")
+    fun `a press between the header controls opens nothing and the dock is centred`() =
+        journey(feedChats = manyQuestions) {
+            waitText("Question 0")
+            val page = compose.onNodeWithTag("fil").fetchSemanticsNode().boundsInRoot
+            val dock = compose.onNodeWithTag("dock").fetchSemanticsNode().boundsInRoot
+            assertEquals(page.center.x, dock.center.x, 1f)
+
+            compose.onNodeWithTag("fil").performScrollToIndex(12)
+            val header = compose.onNodeWithTag("fil-header").fetchSemanticsNode().boundsInRoot
+            compose.onNodeWithTag("fil-header").performTouchInput {
+                click(Offset(width * .2f, header.height / 2))
+            }
+            compose.waitForIdle()
+            compose.onNodeWithTag("fil-header").assertExists()
+            waitSelected("Fil")
+        }
 
     @Test
     fun `the dock field folds while the fil scrolls down and comes back`() =

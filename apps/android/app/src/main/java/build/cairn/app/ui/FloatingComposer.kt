@@ -71,6 +71,30 @@ internal class HistoryRows(
     }
 }
 
+/**
+ * LazyColumn sees a taller viewport to paint the backdrop. Keyboard focus and paging must use only
+ * the unobscured height, even when the controls grow. [extra] is the height hidden by all the
+ * floating controls, [top] the part hidden at the top.
+ */
+@Composable
+internal fun rememberUnobscured(original: BringIntoViewSpec, extra: Int, top: Int) =
+    remember(original, extra, top) {
+        if (extra == 0) original
+        else
+            object : BringIntoViewSpec {
+                override fun calculateScrollDistance(
+                    offset: Float,
+                    size: Float,
+                    containerSize: Float,
+                ): Float =
+                    original.calculateScrollDistance(
+                        offset - top,
+                        size,
+                        (containerSize - extra).coerceAtLeast(0f),
+                    )
+            }
+    }
+
 @Composable
 internal fun ConversationHistory(
     modifier: Modifier,
@@ -86,25 +110,7 @@ internal fun ConversationHistory(
     val original = LocalBringIntoViewSpec.current
     val top = with(LocalDensity.current) { header.roundToPx() }
     val extra = with(LocalDensity.current) { overlap.roundToPx() } + top
-    // LazyColumn sees a taller viewport to paint the backdrop. Keyboard focus and paging
-    // must use only the unobscured height, even when the controls grow.
-    val relocation =
-        remember(original, extra, top) {
-            if (extra == 0) original
-            else
-                object : BringIntoViewSpec {
-                    override fun calculateScrollDistance(
-                        offset: Float,
-                        size: Float,
-                        containerSize: Float,
-                    ): Float =
-                        original.calculateScrollDistance(
-                            offset - top,
-                            size,
-                            (containerSize - extra).coerceAtLeast(0f),
-                        )
-                }
-        }
+    val relocation = rememberUnobscured(original, extra, top)
     // Bubble from each row so an embedded editor or scrollable gets the key first.
     val paging = Modifier.onKeyEvent { event ->
         if (extra == 0 || event.type != KeyEventType.KeyDown || event.isCtrlPressed)
