@@ -237,7 +237,11 @@ impl Service {
             let connection = crate::plugins::connections::load(self, connection).await?;
             crate::plugins::connections::ensure_owner(self, &connection).await?;
         }
-        let accepts_agents = self.instances_accepting_agents(&snapshot).await?;
+        let prepared = self.instances_accepting_agents(&snapshot).await?;
+        let accepts_agents = prepared
+            .iter()
+            .map(|(instance, _)| instance.id.clone())
+            .collect::<Vec<_>>();
         let creating = expected.is_none();
         let owner_review =
             editor == AgentEditor::Owner && crate::nodes::native_mode::owner().is_some();
@@ -259,6 +263,23 @@ impl Service {
         };
         let eligibility = if administrating {
             Some(crate::conversation_writers::Eligibility::observe(self).await?)
+        } else {
+            None
+        };
+        let publication = if administrating && !prepared.is_empty() {
+            let publication = self.plugins.package_publication.lock().await;
+            for (instance, digest) in &prepared {
+                if crate::plugins::registry::active(self, &instance.plugin_id)
+                    .await?
+                    .digest
+                    != *digest
+                {
+                    return Err(Error::conflict(
+                        "Plugin package changed. Reload the agent and retry.",
+                    ));
+                }
+            }
+            Some(publication)
         } else {
             None
         };
@@ -307,6 +328,9 @@ impl Service {
 
             if let (Some(bearer), Some(eligibility)) = (&bearer, &eligibility) {
                 let caller = crate::agent_administration::Administrator::load(db, bearer, eligibility)?;
+                for (instance, _) in &prepared {
+                    crate::plugins::connections::check_revision(db, instance)?;
+                }
                 if let Some(current) = &current {
                     caller.check_target(db, current)?;
                     if current.settings.plugins.iter().any(|id| !agent.settings.plugins.contains(id)) {
@@ -376,6 +400,7 @@ impl Service {
             }
             Ok((agent, creating))
         }).await?;
+        drop(publication);
         drop(authors);
         if reapproved {
             self.plugins.changed.notify_one();
@@ -392,7 +417,10 @@ impl Service {
 
     /// Plugin instances whose package gives agents access. A package that renders
     /// credentials into runs gives each agent one instance: its runs use that one.
-    async fn instances_accepting_agents(&self, agent: &Value) -> Result<Vec<String>> {
+    async fn instances_accepting_agents(
+        &self,
+        agent: &Value,
+    ) -> Result<Vec<(crate::plugins::connections::Connection, String)>> {
         let requested = crate::agent_grants::plugins(agent);
         let mut accepting = Vec::new();
         for instance in self.store.plugin_instances().await? {
@@ -407,7 +435,7 @@ impl Service {
             if package.manifest.agent_access.is_none() {
                 continue;
             }
-            accepting.push(id.to_owned());
+            accepting.push((instance, package.digest));
         }
         Ok(accepting)
     }

@@ -544,6 +544,14 @@ abstract class AgentPageCases {
                             )
                         )
                     }
+                    if (request.method == "GET" && Regex("^/agents/[^/]+$").matches(path)) {
+                        val profile =
+                            agents.get().find { it.id == path.removePrefix("/agents/") }
+                                ?: return response
+                                    .setResponseCode(404)
+                                    .setBody("""{"error":"Agent not found"}""")
+                        return response.setBody(wireJson.encodeToString(profile))
+                    }
                     if (request.method == "POST" && path == "/agents") {
                         val body = wireJson.parseToJsonElement(text).jsonObject
                         saved += path to body
@@ -2649,6 +2657,81 @@ abstract class AgentPageCases {
             assertTrue(profileSettings["plugins"]!!.jsonArray.isEmpty())
             assertTrue(savedGrants["runCredentialInstances"]!!.jsonArray.isEmpty())
             assertEquals(1, savedGrants["grants"]!!.jsonArray.size)
+        }
+    }
+
+    @Test
+    fun lostCreationCannotUndoAdministrationGrantedElsewhere() {
+        journey("") { fixture ->
+            fixture.loseCreation.set(true)
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Gestionnaire")
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+            fixture.agents.set(
+                fixture.agents.get().map {
+                    if (it.name == "Gestionnaire")
+                        it.copy(
+                            revision = "c2",
+                            access =
+                                it.access.copy(installation = true, agentAdministration = true),
+                        )
+                    else it
+                }
+            )
+            waitForEnabled("Créer l’agent")
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText("Cet agent a été modifié ailleurs", substring = true)
+            assertEquals(listOf("/agents", "/agents"), fixture.saved.map { it.first })
+            assertTrue(
+                fixture.agents
+                    .get()
+                    .single { it.name == "Gestionnaire" }
+                    .access
+                    .agentAdministration == true
+            )
+        }
+    }
+
+    @Test
+    fun aRetryNeverPostsAnAdministrationGrantThatWasTurnedOff() {
+        journey("") { fixture ->
+            fixture.loseCreation.set(true)
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Gestionnaire")
+            back()
+            open(AgentSection.Powers)
+            compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
+            compose
+                .onNodeWithText("Créer et administrer des agents")
+                .performScrollTo()
+                .performClick()
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            confirmReview()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+            // Model a lost request that never reached the durable store.
+            fixture.agents.set(fixture.agents.get().filterNot { it.name == "Gestionnaire" })
+            open(AgentSection.Powers)
+            compose
+                .onNodeWithText("Créer et administrer des agents")
+                .performScrollTo()
+                .performClick()
+            compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
+            back()
+            waitForEnabled("Créer l’agent")
+            compose.onNodeWithText("Créer l’agent").performClick()
+            compose.waitUntil(15000) { left.get() }
+            val grants =
+                fixture.saved
+                    .filter { it.first == "/agents" }
+                    .map {
+                        it.second["settings"]!!
+                            .jsonObject["access"]!!
+                            .jsonObject["agentAdministration"] == JsonPrimitive(true)
+                    }
+            assertEquals(listOf(true, false), grants)
         }
     }
 

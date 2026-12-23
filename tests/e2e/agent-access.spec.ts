@@ -699,6 +699,67 @@ test('the privilege review names every account that can use the agent', async ({
   await review.screenshot({ path: testInfo.outputPath('agent-rights-review-audience.png'), animations: 'disabled' })
 })
 
+isolatedWorkspaceTest('a lost creation reply cannot revoke a concurrent administration grant', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await signIn(page)
+  await page.goto(workspacePath('/agents/new'))
+  await page.getByLabel('Name', { exact: true }).fill('Recovered manager')
+  let createdId = ''
+  await page.route('**/api/agents', async (route) => {
+    if (createdId || route.request().method() !== 'POST')
+      return route.continue()
+    const response = await route.fetch()
+    createdId = (await response.json()).id
+    await route.abort('failed')
+  })
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  const submit = bar.getByRole('button', { name: 'Create agent', exact: true })
+  await submit.click()
+  await expect(bar.getByRole('alert')).toContainText('Could not confirm')
+  const path = `/api/agents/${createdId}`
+  const current = await workspace.api(path)
+  await workspace.api(path, 'PUT', {
+    ...current,
+    access: { ...current.access, installation: true, agentAdministration: true },
+  })
+  await submit.click()
+  await expect(bar.getByRole('alert')).toContainText('Agent administration changed elsewhere')
+  expect((await workspace.api(path)).access.agentAdministration).toBe(true)
+})
+
+isolatedWorkspaceTest('a failed creation cannot replay a superseded administration grant', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await signIn(page)
+  await page.goto(workspacePath('/agents/new'))
+  await page.getByLabel('Name', { exact: true }).fill('Corrected worker')
+  await openAgentSection(page, 'Elevated rights')
+  const installation = page.getByRole('switch', { name: 'Installation management', exact: true })
+  const administration = page.getByRole('switch', { name: 'Create and administer agents' })
+  await installation.check()
+  await administration.check()
+  const sent: boolean[] = []
+  await page.route('**/api/agents', async (route) => {
+    if (route.request().method() !== 'POST')
+      return route.continue()
+    sent.push(!!route.request().postDataJSON().settings.access.agentAdministration)
+    if (sent.length === 1)
+      return route.abort('failed')
+    await route.continue()
+  })
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  const submit = bar.getByRole('button', { name: 'Create agent', exact: true })
+  await submit.click()
+  const review = page.getByRole('dialog', { name: 'Review before saving' })
+  await review.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(review.getByRole('alert')).toBeVisible()
+  await review.getByRole('button', { name: 'Back to editing' }).click()
+  await administration.uncheck()
+  await installation.uncheck()
+  await submit.click()
+  await expect(page).toHaveURL(/\/agents\/[0-9a-f-]{36}$/)
+  expect(sent).toEqual([true, false])
+})
+
 isolatedWorkspaceTest('a pending model check cannot turn an unreviewed creation into an administrator', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await signIn(page)

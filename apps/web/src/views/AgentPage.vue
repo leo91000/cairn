@@ -904,6 +904,21 @@ async function requireCodingAgentConnection(value: AgentDraft['provider']) {
 async function retryAgentCreation(input: CreateAgentInput, latest: (id: string) => CreateAgentInput): Promise<Agent> {
   const agentId = input.creationId
   if (agentId) {
+    const reviewed = latest(agentId)
+    // Never replay a superseded grant, even briefly before the recovery PUT.
+    if (input.settings.access.agentAdministration || reviewed.settings.access.agentAdministration) {
+      try {
+        return await getAgent(api, { agentId })
+      }
+      catch (readError) {
+        if (!(readError instanceof ApiError && readError.status === 404))
+          throw readError
+      }
+
+      await requireCodingAgentConnection(reviewed.settings.provider)
+      return createAgent(api, reviewed)
+    }
+
     try {
       await requireCodingAgentConnection(input.settings.provider)
     }
@@ -967,6 +982,11 @@ async function commit(reapprove: string[]) {
         onCreated: (created) => {
           agent.value = created
           saved.value = draftOf(created)
+          if (replaying && !!created.access.agentAdministration !== !!draft.value.access.agentAdministration) {
+            draft.value.access.installation = created.access.installation
+            draft.value.access.agentAdministration = !!created.access.agentAdministration
+            throw new ApiError('Agent administration changed elsewhere. Reload the agent to review its current permissions.', 409)
+          }
         },
       })
     }

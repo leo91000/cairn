@@ -340,6 +340,19 @@ private fun AgentPage(
 
     suspend fun retryAgentCreation(input: CreateAgentInput, latest: () -> CreateAgentInput): Agent {
         val agentId = input.creationId ?: return vm.api.createAgent(input)
+        val reviewed = latest().copy(creationId = agentId)
+        if (
+            input.settings.access.agentAdministration == true ||
+                reviewed.settings.access.agentAdministration == true
+        ) {
+            try {
+                return vm.api.getAgent(AgentInput(agentId))
+            } catch (readError: ApiException) {
+                if (readError.status != 404) throw readError
+            }
+            requireCodingAgentConnection(reviewed.settings.provider)
+            return vm.api.createAgent(reviewed)
+        }
         try {
             requireCodingAgentConnection(input.settings.provider)
         } catch (connectionError: IllegalStateException) {
@@ -406,6 +419,24 @@ private fun AgentPage(
                                 createValue = createBody,
                                 onCreated = {
                                     baseline = wireJson.decodeFromJsonElement<Agent>(it)
+                                    if (
+                                        replaying &&
+                                            (baseline.access.agentAdministration == true) !=
+                                                (edited.access.agentAdministration == true)
+                                    ) {
+                                        val recovered =
+                                            draft.agent.access.copy(
+                                                installation = baseline.access.installation,
+                                                agentAdministration =
+                                                    baseline.access.agentAdministration,
+                                            )
+                                        draft =
+                                            draft.copy(agent = draft.agent.copy(access = recovered))
+                                        throw ApiException(
+                                            409,
+                                            "L’administration des agents a changé. Rechargez cet agent.",
+                                        )
+                                    }
                                 },
                                 request = { method, _, payload ->
                                     val saved =

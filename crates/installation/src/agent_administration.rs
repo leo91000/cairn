@@ -414,21 +414,85 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[tokio::test]
-    async fn detachment_while_merge_waits_for_the_worker_revokes_the_edit() {
-        use crate::{agent_fixture::AgentFixture, config::id, plugin_grant_fixture};
-        let f = plugin_grant_fixture::Fixture::new().await;
+    use crate::{agent_fixture::AgentFixture, config::id, plugin_grant_fixture};
+
+    async fn manager_bearer(f: &plugin_grant_fixture::Fixture, plugins: Value) -> String {
         let s = &f.s;
         let manager = s
             .agent_fixture(
                 json!({
                     "name": "Manager",
                     "access": { "installation": true, "agentAdministration": true },
+                    "plugins": plugins,
                 }),
                 None,
             )
             .await
             .unwrap();
+        crate::native::policy::CALLER
+            .scope(Some("fixture-owner".into()), async {
+                let chat = s
+                    .chat_create(json!({"agentId": manager["id"]}))
+                    .await
+                    .unwrap();
+                let chat = text(&chat, "id");
+                s.chat_send(chat, json!({"id": id(), "text": "Configure an agent."}))
+                    .await
+                    .unwrap();
+                plugin_grant_fixture::running_conversation(s, chat).await
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_profile_cannot_grant_an_instance_changed_while_waiting_for_publication() {
+        let f = plugin_grant_fixture::Fixture::new().await;
+        let bearer = manager_bearer(&f, json!([f.instance])).await;
+        let live = installation_mcp::management_authorization(&f.s, Some(&bearer))
+            .await
+            .unwrap();
+        let publication = f.s.plugins.package_publication.lock().await;
+        let service = f.s.clone();
+        let target = id();
+        let input = serde_json::from_value(json!({
+            "creationId": target,
+            "settings": {
+                "name": "Private",
+                "access": { "mcpTools": {} },
+                "plugins": [f.instance],
+                "exclusiveNodes": [],
+            },
+            "review": {},
+        }))
+        .unwrap();
+        let save = tokio::spawn(async move {
+            service
+                .save_profile_live(
+                    crate::agents::SaveProfile::Create(input),
+                    crate::service::AgentEditor::Installation,
+                    crate::conversation_writers::EntryWriter::Agent,
+                    live,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while f.s.memberships.authors.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        f.marker("changed").await;
+        drop(publication);
+        let error = save.await.unwrap().unwrap_err();
+        assert_eq!(error.status, 409, "{error}");
+        assert!(f.s.store.agent(&target).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn detachment_while_merge_waits_for_the_worker_revokes_the_edit() {
+        let f = plugin_grant_fixture::Fixture::new().await;
+        let s = &f.s;
         let source = s
             .agent_fixture(json!({"name":"Source"}), None)
             .await
@@ -442,19 +506,7 @@ mod tests {
             target_id: serde_json::from_value(target["id"].clone()).unwrap(),
             confirm: true,
         };
-        let bearer = crate::native::policy::CALLER
-            .scope(Some("fixture-owner".into()), async {
-                let chat = s
-                    .chat_create(json!({"agentId": manager["id"]}))
-                    .await
-                    .unwrap();
-                let chat = text(&chat, "id");
-                s.chat_send(chat, json!({"id": id(), "text": "Merge the two agents."}))
-                    .await
-                    .unwrap();
-                plugin_grant_fixture::running_conversation(s, chat).await
-            })
-            .await;
+        let bearer = manager_bearer(&f, json!([])).await;
         let live = installation_mcp::management_authorization(s, Some(&bearer))
             .await
             .unwrap();
