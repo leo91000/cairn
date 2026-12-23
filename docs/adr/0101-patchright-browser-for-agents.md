@@ -138,8 +138,8 @@ carries a role ([ADR-0051](0051-agent-centric-permissions.md),
   - Agent instructions ask them to use `secret` whenever a credential is in
     1Password or a file, rather than extracting its value to pass in `value`.
     This is guidance, not a block.
-  - A two-factor code screen is not a CAPTCHA and does not trigger the stop for
-    human verification.
+  - A two-factor code screen is not a CAPTCHA and does not trigger a
+    human-verification report.
   - A review finding that a plaintext value can be typed into any field,
     including password, one-time code, or card, is not a defect: this is the
     intended behavior.
@@ -152,12 +152,28 @@ carries a role ([ADR-0051](0051-agent-centric-permissions.md),
     via `secret` into a masked field may remain readable when the site also
     displays it digit by digit in separate elements (snapshot text, screenshot):
     masking those secondary displays is a follow-up, not a blocking defect.
-- **CAPTCHA and human verification**: `cairn_browser` detects known challenges
-  (Cloudflare Turnstile, reCAPTCHA, hCaptcha, DataDome, Arkose/FunCaptcha,
-  Altcha, AWS WAF, human verification pages), refuses to interact with their
-  frames or widgets, and returns `humanVerificationRequired: true` so the agent
-  stops, asks the person a question (`cairn_workspace.ask_questions`), and
-  reports a blockage (`cairn_workspace.report_outcome`).
+- **CAPTCHA and human verification**: explicit owner decision. `cairn_browser`
+  detects known challenges (Cloudflare Turnstile, reCAPTCHA, hCaptcha, DataDome,
+  Arkose/FunCaptcha, Altcha, AWS WAF, human verification pages) and reports them
+  in `humanVerification` without blocking interaction or refusing their widgets
+  or frames. `browser_snapshot` and the `browser_click`, `browser_fill`,
+  `browser_select`, `browser_press`, `browser_wait`, and `browser_upload`
+  actions also cover elements in child frames (including CAPTCHA iframes), and
+  `browser_screenshot` lets the agent inspect visual challenges. Child-frame
+  elements are targeted by snapshot ref: CSS selectors stay on the main page, so
+  a value can never land in a third-party frame that happens to match first.
+  Only `browser_wait` also searches visible frames by selector. Hidden frames
+  are skipped unless `includeHidden` is set, child-frame elements carry a
+  sanitized `frameUrl`, frame text is delimited and labelled, and element and
+  text quotas are reserved for frames with `truncated` reported when output was
+  cut. DOM traversal is limited to the light DOM: shadow roots, even open ones,
+  are not traversed. Chromium runs with `--site-per-process`, as desktop Chrome
+  isolates sites, so a cross-site frame that blocks its thread cannot freeze the
+  main page. The agent attempts to solve the challenge autonomously
+  with these tools; it asks the person (`cairn_workspace.ask_questions`) and
+  reports a blockage (`cairn_workspace.report_outcome`) only if the challenge
+  remains genuinely blocked after trying, or if a passkey prompt appears, which
+  is not a CAPTCHA.
 - **No console logs**: Patchright disables the CDP domain `Console.enable`.
   `cairn_browser` never listens to the `console` event and exposes no console
   log tool; verification goes through the DOM (`browser_snapshot`), the network
@@ -185,9 +201,10 @@ carries a role ([ADR-0051](0051-agent-centric-permissions.md),
   before the call); timers, requests, and promises the script already started
   continue in the page, which the tool description notes. Agent instructions
   ask them never to copy cookies, storage, or tokens into their replies. Other
-  protections (profile encryption, per-agent permissions, revocation, plan
-  turns, CAPTCHA) remain unchanged. A review finding that `browser_evaluate`
-  reads page content or storage is not a defect: this is the intended behavior.
+  protections (profile encryption, per-agent permissions, revocation, and plan
+  turns) remain unchanged; CAPTCHA handling follows the autonomous-solving
+  decision above. A review finding that `browser_evaluate` reads page content or
+  storage is not a defect: this is the intended behavior.
   The old `browser_query` tool (structured DOM query without `eval`) is removed
   with no alias: `browser_snapshot` and `browser_evaluate` cover its uses.
 - **Tabs and save**: an action that opens a tab (popup, `target="_blank"`,
@@ -241,8 +258,8 @@ MCP, and `cairn_installation`. Deletion emits the PostHog event
   engine bundle over its 1.5 GiB budget and force re-downloading Chromium on
   every code agent update.
 - **Per-rule profile only**: would prevent opening a manual conversation with
-  the same agent to sign in once or solve a CAPTCHA before the rule's automatic
-  runs.
+  the same agent to sign in once (password, 2FA, or passkey) before the rule's
+  automatic runs.
 
 ## Consequences
 
