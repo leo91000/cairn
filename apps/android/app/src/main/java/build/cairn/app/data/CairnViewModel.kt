@@ -874,13 +874,19 @@ internal constructor(
 
     private fun leaveSignIn(next: () -> Unit) {
         val waiting = signInJob ?: return
+        val provider = state.value.signInProvider
         viewModelScope.launch {
             waiting.cancelAndJoin()
             // The answer may have been accepted while the person was leaving: use that session,
             // since the server would take another attempt for linking a second provider.
             val accepted =
                 !state.value.session.authenticated && accountConnection?.hasSession == true
-            if (accepted) perform { retrySession() } else next()
+            if (accepted)
+                perform {
+                    retrySession()
+                    rememberSignIn(state.value.session, provider)
+                }
+            else next()
         }
     }
 

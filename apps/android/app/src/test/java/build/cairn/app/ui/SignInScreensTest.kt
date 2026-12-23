@@ -56,7 +56,7 @@ class SignInScreensTest {
         @Volatile var reachable = true
         @Volatile var throttled = false
         @Volatile var finished = false
-        val answered = CountDownLatch(1)
+        val answer = CountDownLatch(1)
         @Volatile var installations = "[]"
         @Volatile var methods = """{"id":"email","kind":"email","label":"alice@example.test"}"""
 
@@ -100,8 +100,8 @@ class SignInScreensTest {
                     )
                 "/account/oauth/github/native/finish" ->
                     if (finished) {
+                        answer.await(10, TimeUnit.SECONDS)
                         signedIn = true
-                        answered.countDown()
                         json(session).addHeader("Set-Cookie", "cairn_session=a; Path=/; HttpOnly")
                     } else json("""{"pending":true}""")
                 "/account/passkeys/register/start" ->
@@ -130,6 +130,7 @@ class SignInScreensTest {
 
     private val application = ApplicationProvider.getApplicationContext<Application>()
     private val credentials = Credentials()
+    private val vault = MemoryVault()
 
     private fun journey(
         beacon: Beacon = Beacon(),
@@ -140,7 +141,6 @@ class SignInScreensTest {
             server.dispatcher = beacon
             server.start()
             val origin = server.url("/").toString()
-            val vault = MemoryVault()
             if (beacon.signedIn) vault.write(origin, "cairn_session=a; Path=/; HttpOnly")
             if (last != null)
                 kotlinx.coroutines.runBlocking {
@@ -343,19 +343,28 @@ class SignInScreensTest {
         compose.waitForIdle()
         val reason = compose.onNodeWithText("Code refusé").assertIsDisplayed()
         assertEquals(reason.getUnclippedBoundsInRoot().height, reason.getBoundsInRoot().height)
+
+        // The corrected code waits for a tap, on a button that is in sight.
+        codeField.performTextReplacement("12345678")
+        val send = compose.onNodeWithText("Se connecter").assertIsDisplayed()
+        assertEquals(send.getUnclippedBoundsInRoot().height, send.getBoundsInRoot().height)
     }
 
     @Test
     fun aSignInAcceptedWhileLeavingGitHubStillOpensTheAccount() = journey { beacon, vm ->
         shown(hasContentDescription("Continuer avec GitHub"))
+        beacon.finished = true
         compose.onNodeWithContentDescription("Continuer avec GitHub").performClick()
         shown(hasText("Rouvrir GitHub"))
         until { credentials.opened.size == 1 }
-        beacon.finished = true
         // The answer reaches the phone, but the main thread handles the tap first.
         compose.runOnUiThread {
-            check(beacon.answered.await(10, TimeUnit.SECONDS))
-            Thread.sleep(300)
+            beacon.answer.countDown()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (vault.read(vm.state.value.origin) == null) {
+                check(System.nanoTime() < deadline) { "The session never reached the phone" }
+                Thread.sleep(10)
+            }
             vm.restartSignIn(AccountProvider.GitHub, credentials)
         }
         shown(hasText("Où vont travailler vos agents ?"))

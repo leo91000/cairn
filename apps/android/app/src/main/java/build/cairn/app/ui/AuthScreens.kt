@@ -610,6 +610,7 @@ private fun ReturningStep(
     forget: () -> Unit,
 ) {
     AuthPage(
+        scrollToEnd = state.error,
         bottom = {
             state.error?.let { ErrorNotice(it, dismissError) }
             Surface(
@@ -665,7 +666,7 @@ private fun ReturningStep(
                 enabled = !state.busy,
                 onClick = forget,
             )
-        }
+        },
     ) {
         CairnStones(
             3,
@@ -792,6 +793,11 @@ private fun CodeStep(
             }
         },
         dock = {
+            // Beside the field, above any keyboard: a corrected code only leaves with this tap.
+            if (!state.busy && code.length == EMAIL_CODE_LENGTH)
+                Box(Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp)) {
+                    MainAction("Se connecter") { verify(code) }
+                }
             DockFrame(attention = state.error != null) {
                 OtpCodeField(
                     "Code reçu par e-mail",
@@ -812,7 +818,6 @@ private fun CodeStep(
         },
         bottom = {
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            else if (code.length == EMAIL_CODE_LENGTH) MainAction("Se connecter") { verify(code) }
             else if (code.isEmpty())
                 SideChip("Coller le code", CairnIcons.Copy) {
                     val copied = copiedCode(context)
