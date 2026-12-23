@@ -206,7 +206,8 @@ execution settings replace the panel content and the context gauge opens
 detailed measurements. Android keeps native sheets for these details. The
 messages view groups requests by day, newest first. Filtering searches the text
 or timestamp of loaded messages. Web loads more on request. Android loads older
-messages as the end of the list comes near, and on request during a search. Both
+messages as the end of the list comes near, and on request during a search, after
+a failure or after five pages without a message. Both
 can jump back to the bottom of the thread. For a recognized GitHub origin, the GitHub link opens the remote
 repository. The agent’s local changes remain in its workspace.
 

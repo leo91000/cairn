@@ -367,6 +367,20 @@ internal fun rememberHistoryPosition(
     return ready
 }
 
+/**
+ * Brings one row to the top. An older page can arrive on the way and shift every index, so the row
+ * is looked up again at the end; a reader who takes over cancels the scroll.
+ */
+internal suspend fun LazyListState.animateScrollToRow(index: () -> Int) {
+    val target = index()
+    if (target < 0) return
+    animateScrollToItem(target)
+    // The page shows one frame after it arrived.
+    withFrameNanos {}
+    val moved = index()
+    if (moved >= 0 && moved != target) scrollToItem(moved)
+}
+
 /** Keep measuring during restoration without painting intermediate reading positions. */
 internal fun Modifier.historyVisibility(ready: Boolean): Modifier = graphicsLayer {
     alpha = if (ready) 1f else 0f

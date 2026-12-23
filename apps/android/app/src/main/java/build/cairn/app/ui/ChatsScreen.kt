@@ -424,6 +424,7 @@ internal fun ChatPage(
     var choosingTarget by rememberSaveable(id) { mutableStateOf(false) }
     var focusedComposerRequest by rememberSaveable(id) { mutableIntStateOf(-1) }
     val timeline = remember(history, chats) { history.followingDelegations(chats) }
+    val currentTimeline by rememberUpdatedState(timeline)
     // Approval uses the latest durable source, not the row chosen for reading.
     val implementable =
         remember(timeline, live.events, live.entries) {
@@ -1605,8 +1606,9 @@ internal fun ChatPage(
                             follow = false
                             sideScope.launch {
                                 withFrameNanos {}
-                                val index = timeline.indexOfFirst { it.key == key }
-                                if (index >= 0) listState.animateScrollToItem(index)
+                                listState.animateScrollToRow {
+                                    currentTimeline.indexOfFirst { it.key == key }
+                                }
                             }
                         },
                         error = state.error,

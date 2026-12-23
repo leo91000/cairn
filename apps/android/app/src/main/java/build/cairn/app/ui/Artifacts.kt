@@ -113,7 +113,7 @@ fun ArtifactsPanel(
     var query by rememberSaveable { mutableStateOf("") }
     var opening by remember { mutableStateOf<Deliverable?>(null) }
     // The field leaves with the last artifact, and its filter with it.
-    val term = if (artifacts.isEmpty()) "" else query
+    val term = if (artifacts.isEmpty()) "" else query.trim()
     var allSent by rememberSaveable { mutableStateOf(false) }
     val latest = latestArtifacts(artifacts)
     val chatId = artifacts.firstOrNull()?.chatId
