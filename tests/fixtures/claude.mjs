@@ -508,7 +508,7 @@ else {
       return
     }
 
-    if (prompt === 'fixture:subagent-unprojected-tools') {
+    if (prompt === 'fixture:subagent-unprojected-tools' || prompt === 'fixture:wait-result:stopped') {
       out(value)
       const child = (id, content, parent) => {
         out({
@@ -578,8 +578,10 @@ else {
         }
       }
 
-      complete('The children stopped', false, correlation)
-      return
+      if (prompt === 'fixture:subagent-unprojected-tools') {
+        complete('The children stopped', false, correlation)
+        return
+      }
     }
 
     if (prompt === 'fixture:foreground-child-tool-result') {
@@ -664,6 +666,145 @@ else {
       }
 
       complete('This different reply completes the turn', false, correlation)
+      return
+    }
+
+    if (prompt === 'fixture:wait-steering') {
+      question = value.uuid
+      out(value)
+      return
+    }
+
+    if (prompt.startsWith('fixture:wait-result:')) {
+      const mode = prompt.split(':').at(-1)
+      const name = mode === 'other' ? 'mcp__other__wait_for' : 'mcp__cairn_workspace__wait_for'
+      const parent = mode === 'child' ? { parent_tool_use_id: 'agent' } : {}
+      const call = {
+        type: 'tool_use',
+        id: 'wait',
+        name,
+        input: {},
+      }
+      const calls = [call]
+      if (mode === 'child-ready') {
+        calls.push({
+          type: 'tool_use',
+          id: 'worker',
+          name: 'Agent',
+          input: { description: 'Check build' },
+        })
+      }
+
+      if (mode === 'parallel') {
+        calls.push({
+          type: 'tool_use',
+          id: 'parallel',
+          name: 'Bash',
+          input: { command: 'echo done' },
+        })
+      }
+
+      if (mode === 'server') {
+        calls.push({
+          type: 'server_tool_use',
+          id: 'search',
+          name: 'web_search',
+          input: {},
+        })
+      }
+
+      const replay = mode === 'replay' || mode === 'overlap'
+      const remaining = mode === 'overlap' ? [{ task_id: 'second' }] : []
+      if (mode === 'notification' || replay)
+        out({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'build' }, ...remaining] })
+      if (mode === 'separate') {
+        out({
+          type: 'result',
+          subtype: 'success',
+          result: '',
+          user_message_uuid: question,
+        })
+      }
+
+      if (!['unacknowledged', 'stopped', 'during'].includes(mode))
+        out(value)
+      if (replay) {
+        out({
+          type: 'result',
+          subtype: 'success',
+          result: '',
+          ...correlation,
+        })
+        out({ type: 'system', subtype: 'background_tasks_changed', tasks: remaining })
+        out({ type: 'user', origin: { kind: 'task-notification' }, message: { content: [] } })
+      }
+
+      if (mode !== 'steered')
+        out({ type: 'assistant', ...parent, message: { id: 'calls', content: calls } })
+      if (mode === 'in-flight') {
+        question = value.uuid
+        return
+      }
+
+      if (mode === 'overlap')
+        out({ type: 'system', subtype: 'background_tasks_changed', tasks: [] })
+      if (mode === 'during')
+        out(value)
+      const wakeup = {
+        id: 'saved-wait',
+        messageId: mode === 'stale' ? 'previous' : 'original',
+        reason: 'Build',
+        createdAt: 1000,
+        seconds: 10,
+        wakeAt: 11000,
+      }
+      const result = mode === 'ready' ? { deferred: false, observation: { state: 'completed' } } : { deferred: true, wakeup }
+      const text = JSON.stringify(result)
+      const content = mode === 'blocks' ? [{ type: 'text', text }] : text
+      const block = {
+        type: 'tool_result',
+        tool_use_id: 'wait',
+        content,
+        is_error: mode === 'error',
+      }
+      out({ type: 'user', ...parent, message: { content: [block] } })
+      if (mode === 'parallel')
+        out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'parallel', content: 'done' }] } })
+
+      if (mode === 'server') {
+        const result = { type: 'web_search_tool_result', tool_use_id: 'search', content: [] }
+        out({ type: 'assistant', message: { id: 'search-result', content: [result] } })
+      }
+
+      if (mode === 'child-ready') {
+        const child = { parent_tool_use_id: 'worker' }
+        const check = { ...call, id: 'child-wait' }
+        const ready = JSON.stringify({ deferred: false, observation: { state: 'completed' } })
+        out({ type: 'assistant', ...child, message: { id: 'check', content: [check] } })
+        out({ type: 'user', ...child, message: { content: [{ type: 'tool_result', tool_use_id: check.id, content: ready }] } })
+        out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'worker', content: 'Finished' }] } })
+      }
+
+      if (mode === 'overlap') {
+        // The first task's native response also precedes the second echo.
+        out({ type: 'result', subtype: 'success', origin: { kind: 'task-notification' } })
+        out({ type: 'user', origin: { kind: 'task-notification' }, message: { content: [] } })
+        complete('Continued after the call', false, { origin: { kind: 'task-notification' } })
+        return
+      }
+
+      if (mode === 'replay')
+        return
+      if (mode === 'notification') {
+        out({ type: 'system', subtype: 'background_tasks_changed', tasks: [] })
+        out({ type: 'result', subtype: 'success', origin: { kind: 'task-notification' } })
+        return
+      }
+
+      // A model that ignores the instruction to end this turn.
+      if (mode === 'during' || mode === 'before' || mode === 'steered')
+        correlation.user_message_uuids = [question, value.uuid]
+      complete('Continued after the call', false, correlation)
       return
     }
 
