@@ -699,6 +699,7 @@ describe('patchright browser MCP helpers', () => {
       await writeChromePreferences(profile)
       expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({
         printing: { enabled: false, sticky: 1 },
+        hardware: { screen_capture_enabled: false },
         plugins: { always_open_pdf_externally: true },
         profile: {
           name: 'Agent',
@@ -706,11 +707,12 @@ describe('patchright browser MCP helpers', () => {
             images: 1,
             geolocation: 2,
             notifications: 2,
+            payment_handler: 2,
             automatic_downloads: 1,
           },
         },
       })
-      expect(JSON.parse(await readFile(path.join(profile, 'Local State'), 'utf8'))).toEqual({ os_crypt: { portable: true }, auth: { schemes: '' } })
+      expect(JSON.parse(await readFile(path.join(profile, 'Local State'), 'utf8'))).toEqual({ os_crypt: { portable: true }, auth: { schemes: '' }, select_file_dialogs: { allowed: false } })
     }
     finally {
       await rm(profile, { recursive: true, force: true })

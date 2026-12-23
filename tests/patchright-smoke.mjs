@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   mkdtemp,
@@ -1141,9 +1141,52 @@ async function main() {
       const inTab = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-newtab' } })
       assert.equal(inTab.result?.structuredContent?.downloads?.[0]?.state, 'completed', `download from a new tab: ${JSON.stringify(inTab)}`)
       assert.equal(inTab.result?.structuredContent?.downloads?.[0]?.fileName, 'export 2026_12 (2).csv')
-      // An unanswered passkey request does not hold later downloads.
-      await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '() => { navigator.credentials.get({ publicKey: { challenge: new Uint8Array(16), timeout: 60000 } }).catch(() => {}); return true }' } })
-      await new Promise(resolve => setTimeout(resolve, 500))
+      // Dialogs of Chrome itself neither stop the browser nor hold later downloads. The
+      // page keeps its state, which a restarted browser would lose. An IP address cannot
+      // ask for a passkey, hence the host name.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl.replace('127.0.0.1', 'localhost')}/files` } })
+      const dialogs = {
+        file: 'showOpenFilePicker()',
+        folder: 'showDirectoryPicker()',
+        save: 'showSaveFilePicker()',
+        screen: 'navigator.mediaDevices.getDisplayMedia()',
+        payment: 'new PaymentRequest([{ supportedMethods: location.origin + "/pay", data: {} }], { total: { label: "x", amount: { currency: "EUR", value: "1" } } }).show()',
+        passkey: 'navigator.credentials.get({ publicKey: { challenge: new Uint8Array(16), timeout: 60000 } })',
+      }
+      const dialogButtons = Object.entries(dialogs).map(([name, request]) => `["${name}", () => ${request}]`).join(',')
+      await session1.rpc('tools/call', {
+        name: 'browser_evaluate',
+        arguments: {
+          world: 'main',
+          expression: `() => {
+        window.answers = {}
+        for (const [name, request] of [${dialogButtons}]) {
+          const button = document.body.appendChild(document.createElement('button'))
+          button.id = 'ask-' + name
+          button.onclick = () => request().then(() => { window.answers[name] = 'accepted' }, (error) => { window.answers[name] = error.name })
+        }
+        const label = document.body.appendChild(document.createElement('label'))
+        label.id = 'ask-label'
+        label.htmlFor = 'hidden-file'
+        label.textContent = 'Attach'
+        return true
+      }`,
+        },
+      })
+      for (const name of ['label', ...Object.keys(dialogs)]) {
+        const asked = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: `#ask-${name}` } })
+        assert.equal(asked.result?.isError, undefined, `${name} request clicked: ${JSON.stringify(asked)}`)
+        await new Promise(resolve => setTimeout(resolve, 500))
+      }
+
+      const answers = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { world: 'main', expression: 'window.answers' } })
+      assert.deepEqual(answers.result?.structuredContent?.result, {
+        file: 'AbortError',
+        folder: 'AbortError',
+        save: 'AbortError',
+        screen: 'NotAllowedError',
+        payment: 'NotSupportedError',
+      }, 'every dialog but the passkey one is refused at once')
       const pdf = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-pdf' } })
       const pdfDownload = pdf.result?.structuredContent?.downloads?.[0]
       assert.equal(pdfDownload?.state, 'completed', `PDF saved (downloaded or captured inline): ${JSON.stringify(pdf)}`)
@@ -1219,6 +1262,24 @@ async function main() {
     assert.equal((await displayDirectories()).length, 1)
     killed.child.kill('SIGKILL')
     await displaysStopped('a killed server leaves no virtual screen behind')
+
+    // A native unit stops by signalling all its processes at once, the screen's included.
+    const stopped = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken })
+    await stopped.rpc('initialize', { protocolVersion: '2025-03-26' })
+    await stopped.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
+    assert.equal((await displayDirectories()).length, 1)
+    const processes = execFileSync('ps', ['-eo', 'pid=,ppid='], { encoding: 'utf8' }).trim().split('\n').map(line => line.trim().split(/\s+/).map(Number))
+    const unit = [stopped.child.pid]
+    for (const parent of unit)
+      unit.push(...processes.filter(([, ppid]) => ppid === parent).map(([pid]) => pid))
+    for (const pid of unit) {
+      try {
+        process.kill(pid, 'SIGTERM')
+      }
+      catch {}
+    }
+
+    await displaysStopped('a stopped unit leaves no virtual screen behind')
 
     // Node's own directory holds the server's runtime but not Xvfb.
     const headless = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken, PATH: path.dirname(process.execPath) })

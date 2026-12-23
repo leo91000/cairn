@@ -567,6 +567,7 @@ export class BrowserSession {
     this.documentSeq = 0
     this.lastDocuments = new WeakMap()
     this.openers = new WeakMap()
+    this.devtools = new WeakMap()
     this.navigationSeq = 0
     this.pendingNavigations = new Map()
     this.uploadStaging = null
@@ -1108,7 +1109,14 @@ export class BrowserSession {
     this.attachedPages.add(page)
     // A passkey request would open a Chrome dialog that nobody sees and that holds later
     // downloads. The page's request itself stays unanswered, as without a window.
-    page.context?.().newCDPSession?.(page).then(devtools => devtools.send('WebAuthn.enable', { enableUI: false })).catch(() => {})
+    // The setting ends when any DevTools session of the page detaches, so the page keeps
+    // this one for every use.
+    const devtools = Promise.resolve(page.context?.().newCDPSession?.(page)).catch(() => null)
+    this.devtools.set(page, devtools)
+    devtools.then(session => session?.send('WebAuthn.enable', { enableUI: false })).catch(() => {})
+    // While someone listens, Chrome hands file choosers over instead of opening its own
+    // dialog; browser_upload answers the ones it triggers.
+    page.on('filechooser', () => {})
     page.opener?.().then((opener) => {
       if (opener)
         this.openers.set(page, opener)
@@ -2268,10 +2276,10 @@ export class BrowserSession {
     this.dirty = true
 
     let timer
-    // Attach before running: once a loop blocks the page's script thread, Chromium
-    // can no longer set up a new DevTools session, but an attached one can still
+    // Wait for the page's DevTools session before running: once a loop blocks the page's
+    // script thread, Chrome can no longer set one up, but an attached one can still
     // terminate the running script.
-    const interrupter = await this.attachInterrupter(page)
+    const interrupter = await this.interrupterFor(page)
     const evaluation = page.evaluate(async ({
       source,
       budget: limitMs,
@@ -2389,7 +2397,6 @@ export class BrowserSession {
     }
     finally {
       clearTimeout(timer)
-      interrupter.detach()
     }
 
     // Mask before truncating so a secret is never cut into an unmasked prefix.
@@ -2421,21 +2428,14 @@ export class BrowserSession {
   // A timed-out synchronous script keeps the tab's JavaScript thread busy: stop it
   // so the tab and later tool calls recover. Already-scheduled asynchronous work
   // (timers, pending promises) cannot be cancelled from outside the page.
-  async attachInterrupter(page) {
+  async interrupterFor(page) {
     const bounded = (promise, ms) => Promise.race([promise, new Promise(resolve => setTimeout(resolve, ms))])
-    let cdp = null
-    try {
-      cdp = await bounded(page.context().newCDPSession(page), 5000) || null
-    }
-    catch {}
+    const cdp = await bounded(this.devtools.get(page), 5000)
 
     return {
       // Terminates the script blocking the page; the evaluation then rejects.
       interrupt: async () => {
         await bounded(cdp?.send('Runtime.terminateExecution').catch(() => {}), 5000)
-      },
-      detach: () => {
-        cdp?.detach().catch(() => {})
       },
     }
   }

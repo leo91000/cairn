@@ -96,11 +96,14 @@ earlier headless Chromium, whose user agent announces `HeadlessChrome`:
   fill the screen, since no window manager can maximize the window. Desktop
   Chrome already isolates sites, so `--site-per-process` is no longer passed: a
   cross-site frame that blocks its thread does not freeze the main page.
-- Chrome's own dialogs would be invisible and hold the page. Profile preferences
-  settle them in advance, as a browser without a window does: printing is off,
-  PDF files are downloaded, permission requests (notifications, location,
-  clipboard, devices) are refused, and an HTTP sign-in request is an ordinary 401
-  response. Passkey requests open no dialog (`WebAuthn.enable` without UI).
+- Chrome's own dialogs would be invisible and hold the page, or crash Chrome when
+  the machine cannot draw them. They are settled in advance, as a browser without
+  a window does. Profile preferences turn printing off, download PDF files, refuse
+  permission requests (notifications, location, clipboard, devices), screen
+  sharing, payment applications and file dialogs, and make an HTTP sign-in request
+  an ordinary 401 response. File choosers go to `browser_upload` only. Passkey
+  requests open no dialog: `WebAuthn.enable` without UI, on a DevTools session kept
+  for the life of the page, because detaching any session cancels the setting.
 - Without Xvfb (possible on a native node), Chrome runs headless and
   `browser_navigate` returns `displayWarning` with the reason. An update never
   removes a node's browser because of a missing package.
@@ -124,7 +127,7 @@ carries a role ([ADR-0051](0051-agent-centric-permissions.md),
   `last_used_at`). No cookies, tokens, URLs, or page content are stored in
   metadata, logged, or sent to metrics.
 - An exclusive per-agent lease binds profile access to a single active execution
-  at a time to prevent concurrent corruption of Chromium's SQLite databases;
+  at a time to prevent concurrent corruption of Chrome's SQLite databases;
   leases are renewed and verified live via `heartbeat` before every browser
   operation (and revoked contexts are closed immediately), and released on clean
   close, expiration, or run revocation.
@@ -251,10 +254,10 @@ carries a role ([ADR-0051](0051-agent-centric-permissions.md),
   then reopens all HTTP(S) tabs in the same order with the same active tab;
   unsaved page state (in-progress forms, `sessionStorage`, scroll position,
   per-tab history) is lost, which the tool description notes. Session cookies
-  (without an expiration date), which Chromium clears on close, are preserved in
+  (without an expiration date), which Chrome clears on close, are preserved in
   the encrypted profile and restored on the next launch, like a browser's
   session resume.
-- **Downloads and uploads**: Chromium accepts downloads. An action that
+- **Downloads and uploads**: Chrome accepts downloads. An action that
   triggers one—link, attachment, tab opened for download, direct navigation to a
   file, or a PDF displayed by the browser instead of downloaded—waits for it to
   finish (60 s, then `browser_downloads` allows waiting longer) and returns in
@@ -284,13 +287,13 @@ MCP, and `cairn_installation`. Deletion emits the PostHog event
 ## Rejected alternatives
 
 - **Manager-side Luau plugin**: Luau plugins run on the manager host to talk to
-  external services; running Chromium on the manager would weaken conversation
+  external services; running Chrome on the manager would weaken conversation
   isolation and would not cover isolated VM or native node executions.
 - **Globally installed binary without access control**: would bypass the
   per-agent permission model ([ADR-0051](0051-agent-centric-permissions.md)),
   plan turns, and delegated task checks.
-- **Baking Chromium into `/opt/cairn-native-tools.zip`**: would push the
-  engine bundle over its 1.5 GiB budget and force re-downloading Chromium on
+- **Baking Chrome into `/opt/cairn-native-tools.zip`**: would push the
+  engine bundle over its 1.5 GiB budget and force re-downloading Chrome on
   every code agent update.
 - **Per-rule profile only**: would prevent opening a manual conversation with
   the same agent to sign in once (password, 2FA, or passkey) before the rule's

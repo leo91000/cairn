@@ -44,10 +44,12 @@ export function xauthorityEntry(cookie) {
 // Runs Xvfb until this process closes the script's input, which also happens when this
 // process is killed: no screen outlives its browser. The script has its own process
 // group, so a signal sent to the MCP server's group cannot take the screen away before
-// Chrome has saved its session.
+// Chrome has saved its session. When the script itself is signalled, `wait` returns at
+// once and the cleanup below still runs.
 const SUPERVISOR = `
 directory=$1
 shift
+trap : TERM INT HUP
 exec 4<&0
 "$@" 4<&- </dev/null &
 server=$!
@@ -55,7 +57,7 @@ server=$!
 watcher=$!
 wait "$server"
 status=$?
-kill "$watcher" 2>/dev/null
+kill "$server" "$watcher" 2>/dev/null
 rm -rf "$directory"
 exit "$status"
 `
@@ -184,6 +186,8 @@ const BLOCKED_PERMISSIONS = [
   'usb_guard',
   'hid_guard',
   'bluetooth_guard',
+  'payment_handler',
+  'file_system_read_guard',
   'file_system_write_guard',
 ]
 
@@ -192,6 +196,7 @@ const BLOCKED_PERMISSIONS = [
 export async function writeChromePreferences(userDataDir) {
   await mergeJson(path.join(userDataDir, 'Default', 'Preferences'), (preferences) => {
     preferences.printing = { ...preferences.printing, enabled: false }
+    preferences.hardware = { ...preferences.hardware, screen_capture_enabled: false }
     // PDF files are saved instead of opening in a viewer.
     preferences.plugins = { ...preferences.plugins, always_open_pdf_externally: true }
     preferences.profile = {
@@ -203,8 +208,10 @@ export async function writeChromePreferences(userDataDir) {
       },
     }
   })
-  // Without a supported scheme, an HTTP sign-in request is an ordinary 401 response.
   await mergeJson(path.join(userDataDir, 'Local State'), (state) => {
+    // Only browser_upload and browser_downloads exchange files with the machine.
+    state.select_file_dialogs = { ...state.select_file_dialogs, allowed: false }
+    // Without a supported scheme, an HTTP sign-in request is an ordinary 401 response.
     state.auth = { ...state.auth, schemes: '' }
   })
 }
