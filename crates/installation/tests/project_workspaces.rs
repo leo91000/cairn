@@ -2036,3 +2036,90 @@ async fn plan_policy_read_failure_cannot_write_outcome_or_dispatch_plugin_comman
         }
     }
 }
+
+#[tokio::test]
+async fn two_shallow_tasks_integrate_non_default_branch_without_force_and_fetch_history_on_demand()
+{
+    let (root, s, _) = fixture().await;
+    let root = root.path();
+    let source = root.join("source");
+    git(root, &["init", "-b", "trunk", "source"]);
+    std::fs::write(source.join("old"), "historical").unwrap();
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-m", "root"]);
+    git(&source, &["tag", "v1"]);
+    git(&source, &["switch", "-c", "release/next"]);
+    git(&source, &["rm", "old"]);
+    git(&source, &["commit", "-m", "second"]);
+    std::fs::write(source.join("tip"), "current").unwrap();
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-m", "tip"]);
+    let tip = git(&source, &["rev-parse", "HEAD"]);
+    let remote = root.join("remote");
+    git(root, &["clone", "--bare", "source", "remote"]);
+    git(&remote, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+    git(
+        &source,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    let project = s
+        .project_fixture(
+            json!({
+                "name": "Git", "path": source, "baseBranch": "release/next",
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (a, b) = (root.join("first"), root.join("second"));
+    let (first, second) = tokio::join!(
+        archive_seed(&s, &project, &a),
+        archive_seed(&s, &project, &b)
+    );
+    for (task, name) in [(&first, "one"), (&second, "two")] {
+        assert_eq!(git(task, &["branch", "--show-current"]), "release/next");
+        assert_eq!(git(task, &["rev-list", "--all", "--count"]), "1");
+        assert_eq!(git(task, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git(task, &["rev-parse", "--is-shallow-repository"]), "true");
+        assert_eq!(git(task, &["tag"]), "");
+        assert_eq!(
+            std::fs::read_to_string(task.join("tip")).unwrap(),
+            "current"
+        );
+        std::fs::write(task.join(name), name).unwrap();
+        git(task, &["add", name]);
+        git(task, &["commit", "-m", name]);
+    }
+
+    git(&first, &["push"]);
+    let rejected = std::process::Command::new("git")
+        .current_dir(&second)
+        .arg("push")
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    git(&second, &["fetch", "origin"]);
+    assert_eq!(git(&second, &["merge-base", "HEAD", "@{u}"]), tip);
+    git(&second, &["rebase", "@{u}"]);
+    git(&second, &["push"]);
+    for name in ["one", "two"] {
+        assert_eq!(
+            git(&remote, &["show", &format!("release/next:{name}")]),
+            name
+        );
+    }
+
+    git(&second, &["fetch", "--deepen=1", "origin", "release/next"]);
+    assert_eq!(git(&second, &["rev-list", "--count", "HEAD"]), "4");
+    git(&second, &["fetch", "--unshallow", "origin"]);
+    git(&second, &["fetch", "origin", "--tags"]);
+    assert_eq!(git(&second, &["show", "v1:old"]), "historical");
+    assert_eq!(git(&second, &["rev-list", "--count", "HEAD"]), "5");
+    assert_eq!(git(&first, &["rev-list", "--count", "HEAD"]), "2");
+    assert_eq!(git(&source, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(
+        git(&source, &["rev-parse", "--is-shallow-repository"]),
+        "false"
+    );
+}

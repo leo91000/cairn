@@ -205,9 +205,9 @@ docker compose exec manager git config --global user.email 'your-address@example
 docker compose exec manager gh repo clone OWNER/REPOSITORY /workspaces/REPOSITORY
 ```
 
-Register `/workspaces/REPOSITORY` in Projects. Its base branch must already exist
-locally. Isolated runs branch from that local ref; tasks that need current remote
-state should fetch and update their isolated branch according to their instructions.
+Register `/workspaces/REPOSITORY` in Projects. Remote projects start at the
+configured remote branch with [history on demand](PROJECT-ARCHIVES.md#remote-project-history).
+For local snapshots the base branch must exist locally.
 The manager does not reset or update your primary checkout automatically.
 For a partial clone, workspace preparation downloads missing Git objects from its
 configured promisor remote before completing the independent run clone. That remote

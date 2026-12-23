@@ -184,6 +184,7 @@ pub(crate) async fn refresh_target(
     project: &Value,
     config: &Config,
     credentials: &[GitAccess],
+    authorization: &crate::plugins::run_credentials::Authorization,
 ) -> Result<RefreshTarget> {
     let Some(raw) = origin(source, config).await else {
         return Ok(RefreshTarget::Local);
@@ -191,14 +192,25 @@ pub(crate) async fn refresh_target(
     let origin = remote(&raw, credentials)?;
     let branch = format!("refs/heads/{}", text(project, "baseBranch"));
     git(config, credentials, &["check-ref-format", &branch]).await?;
-    let listing = git(config, credentials, &["ls-remote", "--", &origin, &branch]).await?;
-    let revision = listing.lines().find_map(|line| {
-        let (hash, name) = line.split_once('\t')?;
-        (name == branch).then(|| hash.to_owned())
-    });
+    let listing = git_authorized(
+        config,
+        credentials,
+        &["ls-remote", "--", &origin, &branch],
+        || authorization.recheck(),
+    )
+    .await?;
+    let revision = advertised_branch(&listing, &branch);
     Ok(match revision {
         Some(revision) => RefreshTarget::Remote { revision, origin },
         None => RefreshTarget::MissingBranch,
+    })
+}
+
+// ls-remote treats patterns as tail matches. Only accept the exact heads ref.
+fn advertised_branch(listing: &str, branch: &str) -> Option<String> {
+    listing.lines().find_map(|line| {
+        let (hash, name) = line.split_once('\t')?;
+        (name == branch).then(|| hash.to_owned())
     })
 }
 
@@ -261,11 +273,9 @@ where
         &authorize,
     )
     .await?;
-    let revision = result
-        .split_whitespace()
-        .next()
+    let revision = advertised_branch(&result, &branch)
         .ok_or_else(|| Error::bad("Project branch is missing."))?;
-    Ok(Some((revision.to_owned(), remote)))
+    Ok(Some((revision, remote)))
 }
 
 pub async fn clone(
@@ -318,23 +328,7 @@ where
     if project["sourceMode"] != "local"
         && let Some(origin) = origin.as_deref().filter(|s| !s.is_empty())
     {
-        return git_authorized(
-            config,
-            credentials,
-            &[
-                "clone",
-                "--no-local",
-                "--single-branch",
-                "--branch",
-                branch,
-                "--",
-                origin,
-                target,
-            ],
-            &authorize,
-        )
-        .await
-        .map(|_| ());
+        return clone_branch(config, credentials, origin, target, branch, authorize).await;
     }
     // Copy the object store first, then check out after restoring the real
     // promisor remote. upload-pack on a partial local clone cannot lazy-fetch.
@@ -435,22 +429,61 @@ where
         &authorize,
     )
     .await?;
+    clone_branch(
+        config,
+        credentials,
+        origin,
+        path(target)?,
+        branch,
+        authorize,
+    )
+    .await
+}
+
+/// Fetch the complete tip tree, including for filesystem-backed remotes where
+/// Git would otherwise ignore depth. Keep ordinary fetch and tag behavior.
+async fn clone_branch<F, Fut>(
+    config: &Config,
+    credentials: &[GitAccess],
+    origin: &str,
+    target: &str,
+    branch: &str,
+    authorize: F,
+) -> Result<()>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     git_authorized(
         config,
         credentials,
         &[
             "clone",
+            "--no-local",
+            "--depth=1",
             "--single-branch",
             "--branch",
             branch,
             "--",
             origin,
-            path(target)?,
+            target,
         ],
         &authorize,
     )
-    .await
-    .map(|_| ())
+    .await?;
+
+    // --branch can silently select a tag if the branch was deleted mid-clone.
+    let head = git_authorized(
+        config,
+        &[],
+        &["-C", target, "symbolic-ref", "HEAD"],
+        authorize,
+    )
+    .await?;
+    if head != format!("refs/heads/{branch}") {
+        return Err(Error::bad("Project branch changed during clone."));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
