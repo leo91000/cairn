@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -319,7 +320,7 @@ abstract class ResourceSaveCases {
                     compose
                         .onNodeWithText("Branche de base")
                         .performTextReplacement("invalid branch")
-                    compose.onNodeWithText("Enregistrer").performClick()
+                    compose.onNodeWithText("Enregistrer").performSaveAfterTyping()
                     compose
                         .onNodeWithText("Saisissez un nom de branche de base valide.")
                         .assertExists()
@@ -334,7 +335,7 @@ abstract class ResourceSaveCases {
                     .onNode(hasScrollAction() and hasAnyDescendant(hasText("Nom")))
                     .performTouchInput { swipeUp() }
                 if (editBranch) compose.onNodeWithText("Branche de base").assertIsFocused()
-                compose.onNodeWithText("Enregistrer").performClick()
+                compose.onNodeWithText("Enregistrer").performSaveAfterTyping()
                 waitFor { mutations.isNotEmpty() && !vm.state.value.busy }
                 assertFalse(closed.get())
                 if (!uncertainResponse) {
@@ -414,7 +415,7 @@ abstract class ResourceSaveCases {
                         compose.onNodeWithText("Dossier sur le serveur").assertIsNotEnabled()
                 }
                 compose.onNodeWithText("Nom").performScrollTo().performTextReplacement("Modifié")
-                compose.onNodeWithText("Enregistrer").performClick()
+                compose.onNodeWithText("Enregistrer").performSaveAfterTyping()
                 waitFor { closed.get() && !vm.state.value.busy }
                 val expected =
                     when {
@@ -499,4 +500,12 @@ abstract class ResourceSaveCases {
             // Keep delivery asynchronous after the latch release to expose a missing UI wait.
             if (delayBody) setBodyDelay(1, TimeUnit.SECONDS)
         }
+}
+
+/**
+ * Saves an editor right after typing in it. Its save bar follows the keyboard, which may still be
+ * opening: a tap aimed at where the button was a frame ago can land beside it.
+ */
+internal fun SemanticsNodeInteraction.performSaveAfterTyping() {
+    assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
 }

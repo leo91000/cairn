@@ -391,7 +391,7 @@ class SettingsRevampTest {
                 // What belongs to the installation stays with its owner.
                 compose.onNodeWithText("Projets").assertExists()
                 compose.onNodeWithText("Connexions").assertDoesNotExist()
-                compose.onNodeWithText("Nœuds").assertDoesNotExist()
+                compose.onNodeWithText("Machines").assertDoesNotExist()
                 compose.onNodeWithText("Quotas restants").assertDoesNotExist()
                 compose.openSettingsFromSpace()
                 compose.waitUntil(10000) {
