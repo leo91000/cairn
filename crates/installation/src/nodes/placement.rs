@@ -310,6 +310,17 @@ impl<'a> Request<'a> {
     }
 }
 
+/// Keep this controller-only observation out of the public inventory. A
+/// missing measurement (including after a downgrade) gives no disk credit.
+pub(super) fn report_ready_disk(db: &Db<'_>, node: &str, pool: &Value) -> Result<()> {
+    let key = format!("vm-ready-disk:{node}");
+    let mib = pool["ready_disk_mi_b"].as_u64().unwrap_or_default();
+    if mib == 0 || pool["ready"].as_u64().unwrap_or_default() == 0 {
+        return db.delete(&key);
+    }
+    db.set_as(&key, &mib, Some(now() + FRESH_HEARTBEAT_MS))
+}
+
 /// Current reservations across all nodes.
 struct Fleet<'a> {
     attempts: &'a [Attempt],
@@ -336,6 +347,7 @@ impl Fleet<'_> {
         node: &Value,
         resources: &Resources,
         storage_policy: &Policy,
+        ready_mib: u64,
     ) -> super::disk_capacity::DiskDeficit {
         use super::disk_capacity::{DiskDeficit, MIB};
         let id = text(node, "id");
@@ -378,14 +390,19 @@ impl Fleet<'_> {
                 .div_ceil(MIB);
             let limit = node["limits"]["diskMiB"].as_u64().unwrap_or(free);
             let used = node["usage"]["diskMiB"].as_u64().unwrap_or(0);
+            // Ready images contribute to both usage and physical occupancy.
+            // Credit them once across the fleet of active and pending images.
+            let reclaimable = ready_mib.min(used);
             return DiskDeficit {
                 budget: used
+                    .saturating_sub(reclaimable)
                     .saturating_add(minimum)
                     .saturating_sub(limit)
                     .saturating_mul(MIB),
                 physical: minimum
                     .saturating_add(reserve)
                     .saturating_sub(free)
+                    .saturating_sub(reclaimable)
                     .saturating_mul(MIB),
             };
         }
@@ -1059,7 +1076,10 @@ impl Snapshot {
                     model,
                 )
             } else {
-                fleet.vm_deficit(request, node, &resources, &storage_policy)
+                let ready_mib = db
+                    .kv_as::<u64>(&format!("vm-ready-disk:{}", text(node, "id")))?
+                    .unwrap_or_default();
+                fleet.vm_deficit(request, node, &resources, &storage_policy, ready_mib)
             };
             let active = fleet.active_on(text(node, "id")).next().is_some();
             let measured_staging = native
@@ -3054,7 +3074,7 @@ mod tests {
             reserve_mi_b: 10240,
         };
         let deficit = |node: &Value, volumes: &[Value], attempts: &[Attempt]| {
-            Fleet { volumes, attempts }.vm_deficit(&request, node, &defaults(), &policy)
+            Fleet { volumes, attempts }.vm_deficit(&request, node, &defaults(), &policy, 0)
         };
         let missing = (44905 + 32768 + VM_METADATA_MIB - 65509) * MIB;
         assert_eq!(deficit(&node, &[], &[]).physical, missing);
@@ -3130,6 +3150,17 @@ mod tests {
                 assert!(message.contains("VM reports disk pressure"), "{message}");
                 snapshot.nodes[0]["pressure"] = Value::Null;
                 assert!(snapshot.select(db, &request, true).is_ok());
+
+                // A healthy spare can stay resident indefinitely. Its blocks
+                // fit once, but charging them twice would prevent its own claim.
+                snapshot.nodes[0]["usage"]["diskMiB"] = 4352.into();
+                snapshot.nodes[0]["limits"]["diskMiB"] = 37064.into();
+                snapshot.nodes[0]["capabilities"]["diskMiB"] = 45_824.into();
+                assert!(snapshot.select(db, &request, true).is_err());
+                report_ready_disk(db, &id, &json!({"ready": 1, "ready_disk_mi_b": 256}))?;
+                assert!(snapshot.select(db, &request, true).is_ok());
+                report_ready_disk(db, &id, &json!({"ready": 0}))?;
+                assert!(snapshot.select(db, &request, true).is_err());
                 Ok(())
             })
             .await

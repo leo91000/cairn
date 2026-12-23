@@ -1683,16 +1683,8 @@ fn settle_capacity_refusal(
             .filter(|retry| *retry > at)
             .unwrap_or(at + super::execution::CONTROLLER_CAPACITY_RETRY_MS),
     );
-    let detail = saved.startup_capacity_error().message;
-    let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
-    if !state
-        .account_wait_reason
-        .as_deref()
-        .unwrap_or_default()
-        .starts_with(CAPACITY_WAIT_REASON)
-    {
-        db.event(id, &EventKind::Status, &reason, None)?;
-    }
+    let detail = controller_wait_detail(db, &saved, &saved.startup_capacity_error().message)?;
+    let nodes = saved.node_id.clone().flatten().into_iter().collect();
     db.change_run(
         id,
         crate::runs::RunChanges {
@@ -1701,12 +1693,12 @@ fn settle_capacity_refusal(
             finished_at: Some(None),
             error: Some(None),
             summary: Some(String::new()),
-            account_wait_reason: Some(Some(reason)),
             account_required: Some(None),
             retry: retry.map(Some),
             ..Default::default()
         },
     )?;
+    report_capacity_wait_in(db, id, &detail, nodes)?;
     saved.store_in(db, id)?;
     Ok(true)
 }

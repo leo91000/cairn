@@ -117,6 +117,8 @@ pub struct Health {
     /// Included in occupied; this slot can be claimed by a compatible chat.
     pub ready: usize,
     pub ready_memory_mi_b: Option<u64>,
+    /// Allocated blocks of anonymous spares that a foreground launch can reclaim.
+    pub ready_disk_mi_b: u64,
     pub preparing: bool,
     pub retained: usize,
     /// Completed disks still occupying a physical slot must remain monitored.
@@ -445,8 +447,16 @@ impl Pool {
     }
 
     pub async fn health(&self) -> Health {
+        use std::os::unix::fs::MetadataExt;
+
         let slots = self.slots.lock().await;
-        Health {
+        let spares: Vec<_> = slots
+            .ready
+            .iter()
+            .filter_map(|slot| slot.anonymous.clone())
+            .collect();
+        let mut health = Health {
+            ready_disk_mi_b: 0,
             quarantined: self.quarantined.load(Ordering::SeqCst),
             capacity: self.capacity.load(Ordering::SeqCst),
             occupied: slots.occupied.iter().filter(|v| **v).count(),
@@ -460,7 +470,19 @@ impl Pool {
                 .iter()
                 .try_fold(0u64, |total, idle| total.checked_add(idle.bytes()?))
                 .map(|bytes| bytes / 1_048_576),
+        };
+        drop(slots);
+
+        // A claim or eviction can race this sample. Admission still verifies
+        // physical capacity under the controller's image reservation lock.
+        for directory in spares {
+            if let Ok(file) = tokio::fs::symlink_metadata(directory.join("data.ext4")).await
+                && file.is_file()
+            {
+                health.ready_disk_mi_b += file.blocks() / 2048;
+            }
         }
+        health
     }
 
     pub async fn reserve(self: &Arc<Self>, plan: &Plan) -> Result<Reservation> {
@@ -1648,6 +1670,10 @@ mod tests {
                         reservation: idle,
                     });
             }
+            if anonymous {
+                std::fs::write(idle_directory.join("data.ext4"), vec![0x42; MIB as usize]).unwrap();
+            }
+            assert_eq!(pool.health().await.ready_disk_mi_b, u64::from(anonymous));
             let requested = state.join("disks").join(crate::config::id());
             assert_eq!(
                 crate::storage::reservation::reserve(state, &requested, 33 * MIB, &policy)

@@ -1411,6 +1411,9 @@ fn record_heartbeat(
     node.last_seen = Some(now());
     node.runtime_slots = decode(body["pool"]["capacity"].clone())?;
     node.retained_runs = decode(body["pool"]["retained_runs"].clone())?;
+    if node.capabilities.backend == NodeBackend::Firecracker {
+        placement::report_ready_disk(db, &node_id, &body["pool"])?;
+    }
     node.usage = decode(body["usage"].clone())?;
     node.pressure = decode(body["pressure"].clone())?;
     node.budget_error = decode(body["budgetError"].clone())?;
@@ -1671,6 +1674,7 @@ pub async fn refresh_local(s: &Service) -> Result<()> {
             record.last_seen = Some(now());
             record.runtime_slots = decode(health["pool"]["capacity"].clone())?;
             record.retained_runs = decode(health["pool"]["retained_runs"].clone())?;
+            placement::report_ready_disk(db, LOCAL_NODE_ID, &health["pool"])?;
             record.usage = decode(health["usage"].clone())?;
             record.pressure = decode(health["pressure"].clone())?;
             db.save_node(&record)?;

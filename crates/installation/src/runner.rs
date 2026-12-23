@@ -56,9 +56,11 @@ pub(crate) fn vm_disk_refusal(error: Error) -> Error {
     }
 }
 
+pub(crate) const VM_DISK_SHORTAGE: &str = " has enough disk space to start the VM.";
+
 pub(crate) fn vm_disk_wait_error() -> Error {
     Error::unavailable(format!(
-        "{} has enough disk space to start the VM. The existing environment is preserved.",
+        "{}{VM_DISK_SHORTAGE} The existing environment is preserved.",
         crate::nodes::placement::NO_CAPACITY
     ))
 }

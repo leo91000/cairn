@@ -339,10 +339,14 @@ Firecracker memory snapshots.
 
 Placement estimates how much each VM image can still grow, including concurrent
 attempts. It credits blocks already allocated to that conversation on the chosen
-node and keeps the physical reserve outside the shared disk budget. The controller
+node and keeps the physical reserve outside the shared disk budget. A fresh
+health report also credits allocated blocks of anonymous spares once per node,
+since foreground launches can claim or retire those images. The controller
 checks the actual image under its reservation lock. If the disk fills between
 placement and image preparation, a confirmed pre-dispatch refusal puts the request back in
-the capacity queue. A generic HTTP 507 cannot prove that replay is safe.
+the capacity queue. The disk wait identifies the selected node so a new
+heartbeat can trigger a capacity check. A generic HTTP 507 cannot prove
+that replay is safe.
 
 Firecracker attaches each retained `data.ext4` image through its asynchronous
 virtio-blk file backend. The controller reserves the image's writable capacity

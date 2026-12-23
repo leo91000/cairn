@@ -450,6 +450,40 @@ fn disk_wait_does_not_replace_a_slot_or_workspace_refusal_with_a_disk_check() {
 }
 
 #[tokio::test]
+async fn vm_refusal_identifies_the_node_and_rechecks_after_a_heartbeat() {
+    use crate::node_fixture::DbNodeFixture;
+
+    let (_root, service, id, _, _) = fixture().await;
+    service
+        .store
+        .transaction(move |db| {
+            let node = crate::config::id();
+            let refused = now() - 1000;
+            let mut saved = RunCheckpoint::fresh(None);
+            saved.node_id = Some(Some(node.clone()));
+            saved.capacity_retry_at =
+                Some(refused + super::super::execution::CONTROLLER_CAPACITY_RETRY_MS);
+            saved.store_in(db, &id)?;
+            for seen in [refused, refused + 1] {
+                db.put_node_fixture(&json!({"id": node, "name": "VM", "lastSeen": seen}))?;
+                let detail = controller_wait_detail(
+                    db,
+                    &saved,
+                    &crate::runner::vm_disk_wait_error().message,
+                )?;
+                report_capacity_wait_in(db, &id, &detail, vec![node.clone()])?;
+                let run = db.run(&id)?.unwrap();
+                assert_eq!(run["diskWait"]["nodeName"], "VM");
+                assert_eq!(run["diskWait"]["checking"], false);
+                assert_eq!(eligible_run(db, &id)?, seen > refused);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn disk_wait_rechecks_on_a_new_report_only_after_a_disk_refusal() {
     use crate::node_fixture::DbNodeFixture;
 
@@ -846,6 +880,9 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
                 "antigravityControllerTurn": "wire-turn",
                 "pendingPaidAdmission": (count > 0).then(|| json!({ "attempt": saved_attempt, "controller": true })),
             }))?;
+            if vm {
+                saved.node_id = Some(Some(crate::nodes::LOCAL_NODE_ID.into()));
+            }
             if expired {
                 // Initial observation missed the proof. Only the post-fence
                 // wait can recover it when DELETE fails after lease expiry.
@@ -954,6 +991,9 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
     assert!(!saved.startup_capacity_rejected());
     if vm {
         assert!(saved.last_error().contains("disk space"));
+        let restored = service.store.run(&run).await.unwrap();
+        assert_eq!(restored["diskWait"]["checking"], false);
+        assert!(restored["diskWait"]["nodeName"].is_string());
         assert!(!saved.wait_launch_claimed(&service.store.run(&run).await.unwrap()));
         service.shutdown.cancel();
         server.abort();
