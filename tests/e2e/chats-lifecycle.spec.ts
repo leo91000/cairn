@@ -1962,8 +1962,10 @@ test('an action pressed while the conversation panel is still appearing opens on
   // Hold the entrance at its start, so the press and the release fall on either side of it.
   // Lengthening whatever it animates keeps a stalled frame from skipping it.
   await page.addStyleTag({ content: '.conversation-panel-enter-active { transition-duration: 60s !important; }' })
-  await trigger.evaluate(async (button: HTMLElement) => {
+  const firstFrame = await trigger.evaluate(async (button: HTMLElement) => {
     button.click()
+    await Promise.resolve()
+    const { pointerEvents } = getComputedStyle(document.querySelector('aside[aria-label="Conversation panel"]')!)
     let entrance: Animation[] = []
     while (!entrance.length) {
       await new Promise(requestAnimationFrame)
@@ -1974,7 +1976,10 @@ test('an action pressed while the conversation panel is still appearing opens on
       animation.pause()
       animation.currentTime = 0
     }
+
+    return pointerEvents
   })
+  expect(firstFrame).toBe('auto')
   const panel = page.getByRole('complementary', { name: 'Conversation panel' })
   const rename = (await panel.getByRole('button', { name: 'Rename conversation' }).boundingBox())!
   // The edge nearest the window: any movement towards the panel's resting place leaves it behind.
