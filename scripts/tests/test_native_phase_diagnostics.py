@@ -58,7 +58,6 @@ def replay_readiness_boundary(source, role, observed=True, failed=False, local=F
                          read_controller_result=lambda path: json.loads(path.read_text()),
                          base64=base64, json=json, SECRET=runtime.SECRET, token='test-private-token',
                          redact_fixture_diagnostics=runtime.redact_fixture_diagnostics,
-                         workload_output=runtime.workload_output,
                          contexts={'run': context}, run='run', subprocess=SimpleNamespace(run=commands),
                          sys=SimpleNamespace(stderr=stderr), Path=Path, os=SimpleNamespace(environ={}), root=root)
         exec(compile(module, '<native-readiness-boundary>', 'exec'), namespace)

@@ -331,16 +331,24 @@ def redact_fixture_diagnostics(text, token, context):
     return text
 
 
-def workload_output(log, token, context):
-    """Only the synthetic workload's errors; plans and grants are never logged."""
-    chunks = []
-    for record in log.read_text().splitlines():
-        try:
-            chunks.append(base64.b64decode(json.loads(record).get('data') or ''))
-        except ValueError:
-            continue  # A running workload can leave its last record incomplete.
-    # A secret can span two records, so redact the joined text.
-    return redact_fixture_diagnostics(b''.join(chunks).decode(errors='replace'), token, context)
+def live_workload_output(state, attempts, token, contexts):
+    """A failed command leaves its environment running, and cleanup removes the
+    only log naming it. Plans and grants are never logged."""
+    for attempt in attempts:
+        log = state / (attempt + '.log')
+        if (state / (attempt + '.exit')).exists() or not log.exists():
+            continue
+        chunks = []
+        for record in log.read_text().splitlines():
+            try:
+                chunks.append(base64.b64decode(json.loads(record).get('data') or ''))
+            except ValueError:
+                continue  # A running workload can leave its last record incomplete.
+        # A secret can span two records, so redact the joined text.
+        text = b''.join(chunks).decode(errors='replace')
+        for context in contexts.values():
+            text = redact_fixture_diagnostics(text, token, context)
+        yield 'Live workload ' + attempt + ':\n' + text[-16384:]
 
 
 def command(*args, **options):
@@ -376,19 +384,6 @@ def eventually(check, timeout=60):
             pass
         time.sleep(0.1)
     raise AssertionError('Timed out waiting for native runtime evidence.')
-
-
-def eventually_or_explain(check, output, timeout=60):
-    """A failed turn leaves its environment running, so a timeout alone never
-    names the command that failed, and cleanup removes the log that does."""
-    try:
-        return eventually(check, timeout=timeout)
-    except AssertionError:
-        try:
-            print(output(), file=sys.stderr)
-        except (OSError, ValueError) as error:
-            print('Workload output unavailable: ' + type(error).__name__, file=sys.stderr)
-        raise
 
 
 def ready_controller_health(api):
@@ -993,9 +988,6 @@ time.sleep(60)
                 prepared_at = time.perf_counter()
                 relay('/runs/' + attempt)
             progress('run-admission-returned')
-            def attempt_output():
-                return workload_output(state / (attempt + '.log'), token, contexts[run])
-
             if not long and not environment:
                 turn_path = '/runs/' + attempt + '/turn/' + plan['turnId']
 
@@ -1005,7 +997,7 @@ time.sleep(60)
                     receipt = api(turn_path, method='GET', timeout=25)
                     return receipt if receipt.get('turnId') == plan['turnId'] else None
 
-                receipt = eventually_or_explain(completed_turn, attempt_output, timeout=600 if docker_script else 60)
+                receipt = eventually(completed_turn, timeout=600 if docker_script else 60)
                 if 'terminated' not in receipt:
                     assert receipt['code'] == 0, 'Synthetic provider turn failed.'
                     close_id = str(uuid.uuid4())
@@ -1019,7 +1011,7 @@ time.sleep(60)
                 # A preceding short execution can retain its readiness file.
                 return (managed(run) / 'ready').read_text() == attempt
 
-            eventually_or_explain(execution_ready, attempt_output, timeout=600 if docker_script else 60)
+            eventually(execution_ready, timeout=600 if docker_script else 60)
             startup_ms = (time.perf_counter() - startup) * 1000
             if connector_sample is not None:
                 shutil.rmtree(source)
@@ -1034,7 +1026,12 @@ time.sleep(60)
             # Close. The provider has already published its own success receipt.
             expected_codes = (0, 143) if attempt in completed_short_turns else (0,)
             if exit_file.exists() and read_controller_result(exit_file)['StatusCode'] not in expected_codes:
-                print(workload_output(state / (attempt + '.log'), token, contexts[run]), file=sys.stderr)
+                for record in (state / (attempt + '.log')).read_text().splitlines():
+                    event = json.loads(record)
+                    if event.get('data'):
+                        # Only the synthetic workload's errors; plans/grants never logged.
+                        text = base64.b64decode(event['data']).decode(errors='replace')
+                        print(redact_fixture_diagnostics(text, token, contexts[run]), file=sys.stderr)
                 diagnostics = ['Synthetic workload exit code: ' + (state / (attempt + '.exit')).read_text().strip()]
                 for unit in (supervisor, 'cairn-native-' + attempt + '.service'):
                     for args in [('systemctl', 'show', unit, '--property=Result,ExecMainStatus,ExecMainCode,ActiveState'),
@@ -1158,14 +1155,12 @@ fi
                     command='docker run -d --network=none --name=cairn-background alpine:3.22.2 sleep 300 && echo started > container-ready'))['jobId']
 
                 def docker_finished():
-                    result = api(control, dict(operation='job_status', requestId=str(uuid.uuid4()), jobId=docker_job))
-                    return result['outcome']['receipt'] if result['outcome']['state'] == 'finished' else None
+                    outcome = api(control, dict(operation='job_status', requestId=str(uuid.uuid4()), jobId=docker_job))['outcome']
+                    assert outcome['state'] != 'unknown', 'The Docker job was lost: ' + outcome['message']
+                    return outcome['receipt'] if outcome['state'] == 'finished' else None
 
-                ready = managed(run) / 'container-ready'
-                eventually_or_explain(lambda: ready.exists() or docker_finished(),
-                    lambda: 'The Docker command is still running.', timeout=180)
-                docker_result = eventually(docker_finished)
-                assert docker_result['exitCode'] == 0, 'Docker started no container: ' + redact_fixture_diagnostics(
+                docker_result = eventually(docker_finished, timeout=180)
+                assert (managed(run) / 'container-ready').exists() and docker_result['exitCode'] == 0, 'Docker started no container: ' + redact_fixture_diagnostics(
                     docker_result['logTail'], token, contexts[run])
                 api('/runs/' + attempt + '/lease', {'remainingMs': 300000})
                 assert api(control, dict(operation='activity', requestId=str(uuid.uuid4())))['containers'] is True
@@ -2125,6 +2120,10 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             print('PASS: real directory/project-quota ext4, unprivileged environment entry, read-only runtime secrets/skills, '
                   'environment eviction refusal, unrelated conversation retained, same-node resume without remote reads, '
                   'lease/descendant/guardian/controller fencing, crash recovery, concurrent disk retirement, final checkpoint, retry tombstone.')
+        except Exception:
+            for output in live_workload_output(state, attempts, token, contexts):
+                print(output, file=sys.stderr)
+            raise
         finally:
             # An impossible test reserve must not keep kernel writeback blocked
             # while fixture cleanup waits for the controller to stop.
