@@ -5,7 +5,7 @@
 //! operation neither waits for one nor has to cancel it. Work that lacks space
 //! or finds the gate busy backs off instead of polling.
 use super::{
-    bases::{Bases, BuildAdmission, CATALOGUE_MIB, Ready, base_sizes},
+    bases::{Bases, BuildAdmission, CATALOGUE_MIB, Eviction, Ready, base_sizes},
     capacity::Capacity,
     disk,
     spares::{self, Spare, SpareUse},
@@ -35,6 +35,8 @@ const LAST_RETRY: Duration = Duration::from_secs(30);
 const NO_ROOM_RETRY: Duration = Duration::from_secs(60);
 /// After a foreground operation needed the space held by prepared environments.
 const PRESSURE_PAUSE: Duration = Duration::from_secs(300);
+/// Eviction order of what no current project uses.
+const OBSOLETE: u64 = 0;
 const STOP_DEADLINE: Duration = Duration::from_secs(10);
 
 type Projects = [(String, String)];
@@ -121,14 +123,16 @@ impl Ranks {
     /// Eviction order for making room at `demand`, or none to keep the entry.
     /// Equal demand never evicts: that would only rotate ready environments.
     fn evictable(&self, projects: &Projects, demand: u64) -> Option<u64> {
-        let missing = !self.catalogue.is_empty()
+        // The catalogue also omits a project whose archive is not cached now,
+        // so absence alone does not outrank a recorded start.
+        let own = self.demand(projects);
+        let absent = !self.catalogue.is_empty()
             && projects
                 .iter()
                 .any(|(project, _)| !self.catalogue.contains_key(project));
-        if missing || self.outdated(projects) {
-            return Some(0);
+        if self.outdated(projects) || (absent && own == 0) {
+            return Some(OBSOLETE);
         }
-        let own = self.demand(projects);
         (own < demand).then_some(own.saturating_add(1))
     }
 }
@@ -538,6 +542,7 @@ impl Warmer {
         // is worth keeping, an environment nobody else will claim is not.
         let ranks = self.queue().ranks.clone();
         if ranks.outdated(ready.projects()) {
+            self.queue().claimed.remove(&ready.key);
             return Ok(Step::Settled);
         }
         if !spares::is_prepared(&bases.state, &ready.key)? {
@@ -569,14 +574,13 @@ impl Warmer {
         let policy = saved_policy(bases).await?;
         let ranks = self.queue().ranks.clone();
         let demand = ranks.demand.get(&job.demand).copied().unwrap_or(0);
-        // One eviction round: freed extents may still back another clone.
-        for _ in 0..2 {
+        // At most one round for free space and one for the cache budget.
+        for _ in 0..3 {
             let Some(gate) = self.gate(bases, budget, &job.key).await? else {
                 return Ok(Prepared::Stopped(Step::Busy));
             };
             let room = self.room(bases, gate.limit, &policy).await?;
             let copying = self.copying(stop);
-            let writing = bases.begin_build_write().await?;
             let admission = bases
                 .admit_build(
                     &job.archives,
@@ -587,7 +591,16 @@ impl Warmer {
                     |base| {
                         let replaced = gate.limit >= CATALOGUE_MIB * disk::MIB
                             && base_sizes(base.disk_mib()).next() != Some(base.disk_mib());
-                        replaced || ranks.evictable(base.projects(), demand).is_some()
+                        if replaced {
+                            return Some(Eviction::Obsolete);
+                        }
+                        ranks.evictable(base.projects(), demand).map(|order| {
+                            if order == OBSOLETE {
+                                Eviction::Obsolete
+                            } else {
+                                Eviction::LessUsed
+                            }
+                        })
                     },
                 )
                 .await?;
@@ -595,9 +608,9 @@ impl Warmer {
 
             let build = match admission {
                 BuildAdmission::Refused => return Ok(Prepared::Stopped(Step::NoRoom)),
-                BuildAdmission::Evicted(contents) => {
+                BuildAdmission::Evicted(evicted) => {
                     let worker = bases.clone();
-                    low_priority(async move { worker.discard_contents(contents).await }).await?;
+                    low_priority(async move { worker.delete_evicted(evicted).await }).await?;
                     continue;
                 }
                 BuildAdmission::Admitted(build) => build,
@@ -620,7 +633,6 @@ impl Warmer {
             };
             let worker = bases.clone();
             low_priority(async move { worker.abandon_build(build).await }).await?;
-            drop(writing);
             if copying.stop.is_cancelled() {
                 return Ok(Prepared::Stopped(Step::Interrupted));
             }
@@ -672,7 +684,6 @@ impl Warmer {
             };
             let room = self.room(bases, gate.limit, &policy).await?;
             let copying = self.copying(stop);
-            let writing = bases.begin_build_write().await?;
             let admission = spares::admit(bases, ready, room, |spare: &Spare| {
                 ranks.evictable(&spare.projects, demand)
             })
@@ -693,7 +704,6 @@ impl Warmer {
                         spares::fill(&worker, *building, &copy_policy, &copy_stop).await
                     })
                     .await;
-                    drop(writing);
                     return match filled {
                         Err(_) if copying.stop.is_cancelled() => Ok(Step::Interrupted),
                         result => result.map(|()| Step::Settled),
@@ -726,9 +736,16 @@ impl Warmer {
     }
 
     /// Grants issued since preparation can leave less room than the spares
-    /// hold. Remove the least used ones until they hold no more than remains.
+    /// hold. Remove the least used ones until they hold no more than remains,
+    /// and whatever an earlier removal could not finish.
     async fn shrink(&self, bases: &Bases, budget: &Mutex<Value>) -> Result<Step> {
-        if self.capacity.lock().await.attempts.is_empty() || !spares::any(&bases.state)? {
+        let idle = self.capacity.lock().await.attempts.is_empty();
+        let needed = if idle {
+            spares::any_unfinished(&bases.state)?
+        } else {
+            spares::any(&bases.state)?
+        };
+        if !needed {
             return Ok(Step::Settled);
         }
         let policy = saved_policy(bases).await?;
@@ -736,7 +753,11 @@ impl Warmer {
         let Some(gate) = self.gate(bases, budget, "").await? else {
             return Ok(Step::Busy);
         };
-        let room = self.room(bases, gate.limit, &policy).await?;
+        let room = if idle {
+            u64::MAX
+        } else {
+            self.room(bases, gate.limit, &policy).await?
+        };
         let withdrawn = spares::withdraw_excess(&bases.state, room, |spare| {
             ranks.evictable(&spare.projects, u64::MAX).unwrap_or(0)
         })?;
@@ -759,18 +780,14 @@ impl Queue {
                 .iter()
                 .map(|archive| (archive.project_id.clone(), archive.hash.clone()))
                 .collect();
-            self.check_room = true;
+            self.check_room = !self.failing("");
         }
         for job in jobs {
             if catalogue.is_none() {
                 self.failures.remove(&job.key);
                 self.used(&job.demand);
             }
-            let failed = self
-                .failures
-                .get(&job.key)
-                .is_some_and(|failure| failure.retry_at > Instant::now());
-            if !failed && !self.jobs.iter().any(|queued| queued.key == job.key) {
+            if !self.failing(&job.key) && !self.jobs.iter().any(|queued| queued.key == job.key) {
                 self.jobs.push(job);
             }
         }
@@ -778,6 +795,12 @@ impl Queue {
             let worst = self.worst();
             self.jobs.remove(worst);
         }
+    }
+
+    fn failing(&self, key: &str) -> bool {
+        self.failures
+            .get(key)
+            .is_some_and(|failure| failure.retry_at > Instant::now())
     }
 
     fn used(&mut self, id: &str) {
@@ -956,6 +979,10 @@ mod tests {
         }
     }
 
+    fn demand_of(ranks: &Ranks, project: &str) -> u64 {
+        ranks.demand(&revision(project, "2"))
+    }
+
     fn revision(project: &str, hash: &str) -> Vec<(String, String)> {
         vec![(project.into(), hash.into())]
     }
@@ -987,7 +1014,7 @@ mod tests {
         queue.used(&demand_id(["a"].into_iter()));
         queue.used(&demand_id(["b"].into_iter()));
         let ranks = &queue.ranks;
-        let demand = |project: &str| ranks.demand(&revision(project, "2"));
+        let demand = |project: &str| demand_of(ranks, project);
 
         assert_eq!(ranks.evictable(&revision("c", "2"), demand("c")), None);
         assert_eq!(ranks.evictable(&revision("b", "2"), demand("a")), None);
@@ -998,6 +1025,12 @@ mod tests {
         assert!(unused.is_some() && unused < older);
         assert_eq!(ranks.evictable(&revision("b", "1"), 0), Some(0));
         assert_eq!(ranks.evictable(&revision("gone", "1"), 0), Some(0));
+
+        // A cold archive cache can hide the most used project for a while.
+        queue.used(&demand_id(["cold"].into_iter()));
+        let ranks = &queue.ranks;
+        let cold = revision("cold", "1");
+        assert_eq!(ranks.evictable(&cold, demand_of(ranks, "b")), None);
     }
 
     #[test]

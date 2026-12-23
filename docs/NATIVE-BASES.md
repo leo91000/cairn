@@ -101,7 +101,8 @@ controller checks space, reserves and releases the lock, copies at low priority,
 then takes the lock again only to publish a base. A spare becomes claimable when
 its `spare-ready` record is written, after its clone is durable. A stopped or
 failed copy removes its files before its reservation. After a crash, startup
-removes unfinished builds and every unclaimed spare.
+removes unfinished builds and every unclaimed spare. A spare whose deletion
+failed can no longer be claimed; the next catalogue refresh deletes it again.
 
 ## Reproducible measurements
 

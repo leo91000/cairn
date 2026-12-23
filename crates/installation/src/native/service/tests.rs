@@ -220,6 +220,70 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     drop(owned);
 }
 
+#[tokio::test]
+async fn a_start_refused_beside_a_background_copy_takes_its_space() {
+    use crate::native::{
+        bases::{self, BuildFixture},
+        bases_tests,
+    };
+    const GRANT: u64 = 384;
+    let (_cache, mut bases, archive, policy) = bases_tests::fixture().await;
+    let (_root, mut controller) = fixture().await;
+    (controller.data, controller.state) = (bases.data.clone(), bases.state.clone());
+    controller.apply_growth(&json!({})).await.unwrap();
+    let project = controller.data.join("runs/new/workspace");
+    private_dir(&project).await.unwrap();
+    let plan = json!({
+        "runId": crate::config::id(),
+        "projectRoot": project,
+        "resources": { "diskMiB": GRANT },
+        "imports": [{ "source": project, "target": project }],
+    });
+
+    // The copy waits with its reservation of just over 16 MiB.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    bases.build_fixture = BuildFixture::WaitForCancellation(entered.clone());
+    let request = json!({ "archives": [archive], "diskMiB": 128 });
+    controller
+        .base_warmer
+        .enqueue(
+            bases,
+            request,
+            controller.budget.clone(),
+            controller.stop.clone(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap();
+
+    // Other work leaves the grant 8 MiB short until that copy yields.
+    let (sample, available) = controller
+        .reserve_copy(u64::MAX, &controller.state, &policy, None)
+        .await
+        .unwrap();
+    drop(sample);
+    let (_other, _) = controller
+        .reserve_copy(
+            available - (GRANT - 8) * disk::MIB,
+            &controller.state,
+            &policy,
+            None,
+        )
+        .await
+        .unwrap();
+    let pool = workspace::data_root(&controller.state).join(bases::POOL_DIRECTORY);
+    let copies = || std::fs::read_dir(&pool).unwrap().count();
+    assert_eq!(copies(), 1);
+    let _storage = disk::lock(&controller.state).await.unwrap();
+    controller
+        .check_preparation_space(&plan, true)
+        .await
+        .unwrap();
+    assert_eq!(copies(), 0, "the refused start must stop the copy");
+}
+
 #[test]
 fn interrupted_admission_recovers_without_workspace_attempt_and_preserves_quarantine() {
     let run = crate::config::id();

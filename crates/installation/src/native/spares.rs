@@ -90,6 +90,7 @@ pub(super) struct Building {
     required: u64,
     reservation: disk::Preparation,
     _owner: crate::file_lock::Guard,
+    _writing: crate::file_lock::Guard,
 }
 
 pub(super) enum Admission {
@@ -243,11 +244,15 @@ fn withdraw(state: &Path, spare: &Spare) -> Result<Option<Withdrawn>> {
     }))
 }
 
+/// One failure does not keep the others. What remains is no longer ready, so
+/// the next room check withdraws and deletes it again.
 pub(super) async fn delete(state: &Path, withdrawn: Vec<Withdrawn>) -> Result<()> {
+    let mut result = Ok(());
     for entry in withdrawn {
-        retire(state, &entry.spare).await?;
+        let retired = retire(state, &entry.spare).await;
+        result = result.and(retired);
     }
-    Ok(())
+    result
 }
 
 /// Caller holds the storage gate.
@@ -272,26 +277,48 @@ pub(super) fn any(state: &Path) -> Result<bool> {
     any_where(state, |_| true)
 }
 
-/// Caller holds the storage gate. Withdraw spares in `order` until the rest
-/// hold no more than the `room` left beside them.
+/// What a failed or interrupted removal left behind. A running builder's spare
+/// looks the same until `withdraw` finds its owner.
+fn is_unfinished(state: &Path, spare: &Spare) -> Result<bool> {
+    let control = workspace::directory(state, &spare.run)?;
+    Ok(!control.join(ADOPTED_BY).exists() && !control.join(READY).exists())
+}
+
+pub(super) fn any_unfinished(state: &Path) -> Result<bool> {
+    for spare in files(state)? {
+        if is_unfinished(state, &spare)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Caller holds the storage gate. Withdraw unfinished spares, then ready ones
+/// in `order` until the rest hold no more than `room`.
 pub(super) fn withdraw_excess(
     state: &Path,
-    mut room: u64,
+    room: u64,
     order: impl Fn(&Spare) -> u64,
 ) -> Result<Vec<Withdrawn>> {
-    let mut existing = files(state)?;
+    let mut withdrawn = Vec::new();
+    let mut existing = Vec::new();
+    for spare in files(state)? {
+        if is_unfinished(state, &spare)? {
+            withdrawn.extend(withdraw(state, &spare)?);
+        } else {
+            existing.push(spare);
+        }
+    }
     existing.sort_by_key(|spare| order(spare));
     let mut held = existing
         .iter()
         .fold(0u64, |total, spare| total.saturating_add(spare.bytes));
-    let mut withdrawn = Vec::new();
     for spare in existing {
         if held <= room {
             break;
         }
         if let Some(entry) = withdraw(state, &spare)? {
             held = held.saturating_sub(spare.bytes);
-            room = room.saturating_add(spare.bytes);
             withdrawn.push(entry);
         }
     }
@@ -307,9 +334,9 @@ pub(super) async fn discard_unclaimed(state: &Path, keep: Option<&str>) -> Resul
     Ok(removed)
 }
 
-pub(super) async fn retire_for_base(state: &Path, key: &str) -> Result<()> {
-    let withdrawn = withdraw_where(state, |spare| spare.key == key)?;
-    delete(state, withdrawn).await
+/// Caller holds the storage gate.
+pub(super) fn withdraw_for_base(state: &Path, key: &str) -> Result<Vec<Withdrawn>> {
+    withdraw_where(state, |spare| spare.key == key)
 }
 
 fn is_ready(state: &Path, spare: &Spare) -> Result<bool> {
@@ -367,15 +394,16 @@ pub(super) fn supported(state: &Path) -> Result<bool> {
     quota::reflink(&pool)
 }
 
-/// How many of `evictable`, in order, must go before a spare of `bytes` fits.
-/// `room` already excludes the `held` bytes of existing spares.
+/// How many of `evictable`, in order, must go before a spare of `bytes` fits
+/// beside the `held` bytes of the others. Spares share their blocks with a base,
+/// so removing one frees its part of the share but promises no more `room`.
 fn evictions(room: u64, held: u64, bytes: u64, evictable: &[u64]) -> Option<usize> {
-    let share = room.saturating_add(held) / ROOM_SHARE;
+    let share = room / ROOM_SHARE;
     let mut freed = 0u64;
     let mut count = 0;
     loop {
         let kept = held.saturating_sub(freed);
-        if kept.saturating_add(bytes) <= share && bytes <= room.saturating_add(freed) {
+        if kept.saturating_add(bytes) <= share {
             return Some(count);
         }
         freed = freed.saturating_add(*evictable.get(count)?);
@@ -472,16 +500,18 @@ async fn reserve(bases: &Bases, ready: &Ready, required: u64, pool: &Path) -> Re
             crate::file_lock::exclusive(&control.join(OWNER), "Native spare is being prepared.")?;
         // The base cannot be evicted while its clone runs without the gate.
         tokio::fs::hard_link(bases.pin(&ready.key), control.join(BASE_PIN)).await?;
+        let writing = bases.begin_build_write().await?;
         let reservation = disk::Preparation::reserve_on(state, &spare.run, required, pool).await?;
-        Ok((owner, reservation))
+        Ok((owner, writing, reservation))
     }
     .await;
     match reserved {
-        Ok((owner, reservation)) => Ok(Building {
+        Ok((owner, writing, reservation)) => Ok(Building {
             spare,
             required,
             reservation,
             _owner: owner,
+            _writing: writing,
         }),
         Err(error) => {
             forget(state, &spare).await?;
@@ -504,6 +534,7 @@ pub(super) async fn fill(
         required,
         reservation,
         _owner,
+        _writing,
     } = building;
     let control = workspace::directory(state, &spare.run)?;
     let cloned = async {
@@ -677,6 +708,18 @@ pub(super) async fn settle_for_retirement(state: &Path, run: &str) -> Result<()>
     Ok(())
 }
 
+/// A ready spare as far as its records tell, without a workload.
+#[cfg(test)]
+pub(super) async fn record_ready(state: &Path, base: &Ready) {
+    let spare = Spare::new(base);
+    let control = workspace::directory(state, &spare.run).unwrap();
+    private_dir(&index(state)).await.unwrap();
+    private_dir(&control).await.unwrap();
+    std::fs::write(control.join(READY), &spare.key).unwrap();
+    let contents = serde_json::to_vec(&spare).unwrap();
+    std::fs::write(index(state).join(&spare.run), contents).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,16 +754,73 @@ mod tests {
 
     #[test]
     fn spares_share_a_bounded_part_of_the_room_and_only_needed_ones_leave() {
-        // 100 bytes in total allow 25 for spares.
+        // A room of 100 bytes allows 25 for spares.
         assert_eq!(evictions(100, 0, 25, &[]), Some(0));
         assert_eq!(evictions(100, 0, 26, &[]), None);
-        assert_eq!(evictions(80, 20, 5, &[10, 10]), Some(0));
-        assert_eq!(evictions(80, 20, 10, &[10, 10]), Some(1));
-        assert_eq!(evictions(80, 20, 20, &[10, 10]), Some(2));
+        assert_eq!(evictions(100, 20, 5, &[10, 10]), Some(0));
+        assert_eq!(evictions(100, 20, 10, &[10, 10]), Some(1));
+        assert_eq!(evictions(100, 20, 20, &[10, 10]), Some(2));
         // Eviction that cannot make enough room must not start.
-        assert_eq!(evictions(80, 20, 26, &[10, 10]), None);
-        assert_eq!(evictions(80, 20, 10, &[]), None);
+        assert_eq!(evictions(100, 20, 26, &[10, 10]), None);
+        assert_eq!(evictions(100, 20, 10, &[]), None);
         assert_eq!(evictions(0, 0, 1, &[]), None);
+        // Three evicted clones would return shared blocks, not 6 bytes.
+        assert_eq!(evictions(7, 6, 2, &[2, 2, 2]), None);
+    }
+
+    #[tokio::test]
+    async fn a_smaller_room_removes_the_first_spares_in_order_and_unfinished_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let spares = ["a", "b", "c"].map(spare);
+        for entry in &spares {
+            record(state, entry, true).await;
+        }
+        let order = |spare: &Spare| u64::from(spare.key.as_bytes()[0]);
+        let kept = || {
+            let mut keys: Vec<_> = files(state).unwrap().iter().map(order).collect();
+            keys.sort_unstable();
+            keys
+        };
+
+        let withdrawn = withdraw_excess(state, 3 * disk::MIB, order).unwrap();
+        assert!(withdrawn.is_empty() && !any_unfinished(state).unwrap());
+        let withdrawn = withdraw_excess(state, 2 * disk::MIB, order).unwrap();
+        delete(state, withdrawn).await.unwrap();
+        assert_eq!(kept(), [u64::from(b'b'), u64::from(b'c')]);
+
+        record(state, &spare("d"), false).await;
+        assert!(any_unfinished(state).unwrap());
+        let withdrawn = withdraw_excess(state, u64::MAX, order).unwrap();
+        delete(state, withdrawn).await.unwrap();
+        assert_eq!(kept(), [u64::from(b'b'), u64::from(b'c')]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_deletion_does_not_keep_the_others_and_is_retried() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let spares = ["a", "b", "c"].map(spare);
+        for entry in &spares {
+            record(state, entry, true).await;
+        }
+        // Quota retirement refuses a workload it cannot identify.
+        let stuck = files(state).unwrap().remove(0);
+        let workload = workspace::workload(state, &stuck.run).unwrap();
+        std::fs::create_dir_all(workload.parent().unwrap()).unwrap();
+        std::fs::write(&workload, b"not a directory").unwrap();
+
+        let withdrawn = withdraw_where(state, |_| true).unwrap();
+        assert!(delete(state, withdrawn).await.is_err());
+        let left = files(state).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].run, stuck.run);
+        assert!(any_unfinished(state).unwrap());
+
+        std::fs::remove_file(&workload).unwrap();
+        let withdrawn = withdraw_excess(state, u64::MAX, |_| 0).unwrap();
+        delete(state, withdrawn).await.unwrap();
+        assert!(files(state).unwrap().is_empty());
     }
 
     #[tokio::test]

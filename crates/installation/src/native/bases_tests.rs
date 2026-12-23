@@ -8,7 +8,7 @@ use serde_json::json;
 use std::{io::Write, os::unix::fs::MetadataExt, path::Path};
 use tokio_util::sync::CancellationToken;
 
-async fn fixture() -> (tempfile::TempDir, Bases, Archive, storage::policy::Policy) {
+pub(super) async fn fixture() -> (tempfile::TempDir, Bases, Archive, storage::policy::Policy) {
     let root = tempfile::tempdir().unwrap();
     let bases = Bases {
         data: root.path().join("data"),
@@ -676,6 +676,91 @@ async fn a_background_build_runs_beside_foreground_work_and_yields_its_space_on_
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn a_base_makes_way_with_its_spare_only_when_that_is_known_to_help() {
+    let (_root, bases, archive, policy) = fixture().await;
+    let archives = std::slice::from_ref(&archive);
+    let stop = CancellationToken::new();
+    let limit = 16 * 1024 * disk::MIB;
+    bases
+        .warm(archives, 128, limit, &policy, &stop)
+        .await
+        .unwrap();
+    let ready = bases.lookup(archives, 128).await.unwrap().unwrap();
+    super::spares::record_ready(&bases.state, &ready).await;
+    let another = [Archive {
+        project_id: crate::config::id(),
+        ..archive.clone()
+    }];
+    let reserve = 16 * disk::MIB;
+    let budget = cache_limit(limit);
+    let prepared = || super::spares::is_prepared(&bases.state, &ready.key).unwrap();
+
+    // One block of free space is missing. Clones may still share the base's.
+    let admission = bases
+        .admit_build(&another, 128, 4096, limit, reserve, |_| {
+            Some(Eviction::LessUsed)
+        })
+        .await
+        .unwrap();
+    assert!(matches!(admission, BuildAdmission::Refused));
+    // The cache budget counts recorded sizes, but this base must stay.
+    let admission = bases
+        .admit_build(&another, 128, budget - reserve, limit, u64::MAX, |_| None)
+        .await
+        .unwrap();
+    assert!(matches!(admission, BuildAdmission::Refused));
+    assert!(prepared());
+    assert!(bases.lookup(archives, 128).await.unwrap().is_some());
+
+    let admission = bases
+        .admit_build(&another, 128, budget - reserve, limit, u64::MAX, |_| {
+            Some(Eviction::LessUsed)
+        })
+        .await
+        .unwrap();
+    let BuildAdmission::Evicted(evicted) = admission else {
+        panic!("a less used base must leave the cache budget");
+    };
+    assert!(!prepared());
+    assert!(bases.lookup(archives, 128).await.unwrap().is_none());
+
+    // Their files are deleted by the caller, once it has released the gate.
+    let pool = super::workspace::data_root(&bases.state).join(POOL_DIRECTORY);
+    let trees = || std::fs::read_dir(&pool).unwrap().count();
+    assert_eq!(trees(), 1);
+    assert!(super::spares::any(&bases.state).unwrap());
+    bases.delete_evicted(evicted).await.unwrap();
+    assert_eq!(trees(), 0);
+    assert!(!super::spares::any(&bases.state).unwrap());
+}
+
+#[tokio::test]
+async fn deferred_growth_removes_every_unclaimed_spare_in_the_background() {
+    let (_root, bases, archive, policy) = fixture().await;
+    let archives = std::slice::from_ref(&archive);
+    let stop = CancellationToken::new();
+    bases
+        .warm(archives, 128, 16 * 1024 * disk::MIB, &policy, &stop)
+        .await
+        .unwrap();
+    let ready = bases.lookup(archives, 128).await.unwrap().unwrap();
+    super::spares::record_ready(&bases.state, &ready).await;
+
+    // Growth decides under the gate, so removal waits until it is released.
+    let growth = disk::lock(&bases.state).await.unwrap();
+    let warmer = std::sync::Arc::new(super::bases_warmer::Warmer::default());
+    warmer.relieve(bases.clone(), stop.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(super::spares::is_prepared(&bases.state, &ready.key).unwrap());
+    drop(growth);
+    tokio::time::timeout(std::time::Duration::from_secs(20), warmer.wait_idle())
+        .await
+        .unwrap();
+    assert!(!super::spares::any(&bases.state).unwrap());
+    assert!(bases.lookup(archives, 128).await.unwrap().is_some());
 }
 
 #[tokio::test]

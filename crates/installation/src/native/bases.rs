@@ -132,13 +132,54 @@ pub(super) struct Build {
     key: String,
     inputs: Inputs,
     limit: u64,
+    _writing: crate::file_lock::Guard,
 }
 
 pub(super) enum BuildAdmission {
     Admitted(Box<Build>),
-    /// Unpublished contents to delete before asking again.
-    Evicted(Vec<PathBuf>),
+    /// Unpublished entries to delete before asking again.
+    Evicted(Evicted),
     Refused,
+}
+
+/// Nothing can select these any more, so they are deleted without the gate.
+pub(super) struct Evicted {
+    contents: Vec<PathBuf>,
+    spares: Vec<super::spares::Withdrawn>,
+}
+
+/// Why a cached base may make way for another one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Eviction {
+    /// No current project uses it.
+    Obsolete,
+    LessUsed,
+}
+
+/// The entries to remove, obsolete ones first and then least recently used.
+/// The cache budget counts recorded sizes, so eviction always restores it. A
+/// deleted base frees less space than recorded while clones share its blocks:
+/// only an obsolete one, which costs nothing to lose, goes for `missing` bytes.
+fn select_evictions(
+    mut candidates: Vec<(Eviction, CacheEntry)>,
+    excess: u64,
+    missing: u64,
+) -> Option<Vec<String>> {
+    candidates.sort_by_key(|(eviction, _)| *eviction != Eviction::Obsolete);
+    let mut needed = if missing > 0 { missing } else { excess };
+    let mut evicted = Vec::new();
+    for (eviction, entry) in candidates {
+        if needed == 0 || (missing > 0 && eviction != Eviction::Obsolete) {
+            break;
+        }
+        needed = needed.saturating_sub(if missing > 0 {
+            entry.reclaimable
+        } else {
+            entry.bytes
+        });
+        evicted.push(entry.name);
+    }
+    (needed == 0).then_some(evicted)
 }
 
 struct CacheEntry {
@@ -469,7 +510,8 @@ impl Bases {
 
     async fn remove_entry(&self, name: &str) -> Result<()> {
         if valid_key(name) {
-            super::spares::retire_for_base(&self.state, name).await?;
+            let spares = super::spares::withdraw_for_base(&self.state, name)?;
+            super::spares::delete(&self.state, spares).await?;
         }
         if let Some(contents) = self.unpublish(name).await? {
             remove_tree(&contents).await?;
@@ -616,7 +658,7 @@ impl Bases {
         expanded: u64,
         limit: u64,
         room: u64,
-        evictable: impl Fn(&Ready) -> bool,
+        evictable: impl Fn(&Ready) -> Option<Eviction>,
     ) -> Result<BuildAdmission> {
         let inputs = Inputs::new(archives, disk_mib, self.identity)?;
         let key = inputs.key()?;
@@ -636,30 +678,32 @@ impl Bases {
         }
 
         let (total, candidates) = self.unpinned_entries().await?;
-        let mut excess = total.saturating_add(required).saturating_sub(budget);
-        let mut missing = required.saturating_sub(room);
+        let excess = total.saturating_add(required).saturating_sub(budget);
+        let missing = required.saturating_sub(room);
         if excess > 0 || missing > 0 {
-            let mut evicted = Vec::new();
-            for entry in candidates {
-                if excess == 0 && missing == 0 {
-                    break;
-                }
-                if entry.name == key || entry.ready.as_ref().is_none_or(&evictable) {
-                    excess = excess.saturating_sub(entry.bytes);
-                    missing = missing.saturating_sub(entry.reclaimable);
-                    evicted.push(entry.name);
-                }
-            }
-            if excess > 0 || missing > 0 {
+            let candidates = candidates.into_iter().filter_map(|entry| {
+                let eviction = match &entry.ready {
+                    Some(ready) if entry.name != key => evictable(ready)?,
+                    _ => Eviction::Obsolete,
+                };
+                Some((eviction, entry))
+            });
+            let Some(evicted) = select_evictions(candidates.collect(), excess, missing) else {
                 return Ok(BuildAdmission::Refused);
-            }
+            };
 
-            let mut contents = Vec::new();
+            let mut removed = Evicted {
+                contents: Vec::new(),
+                spares: Vec::new(),
+            };
             for name in evicted {
-                super::spares::retire_for_base(&self.state, &name).await?;
-                contents.extend(self.unpublish(&name).await?);
+                if valid_key(&name) {
+                    let spares = super::spares::withdraw_for_base(&self.state, &name)?;
+                    removed.spares.extend(spares);
+                }
+                removed.contents.extend(self.unpublish(&name).await?);
             }
-            return Ok(BuildAdmission::Evicted(contents));
+            return Ok(BuildAdmission::Evicted(removed));
         }
 
         // Interrupted, unclaimed control records use the existing environment
@@ -669,6 +713,7 @@ impl Bases {
         private_dir(&pool).await?;
         private_dir(&self.state.join("environments")).await?;
         let id = crate::config::id();
+        let writing = self.begin_build_write().await?;
         let reservation = disk::Preparation::reserve_on(&self.state, &id, required, &pool).await?;
         Ok(BuildAdmission::Admitted(Box::new(Build {
             control: self.state.join("environments").join(&id),
@@ -677,6 +722,7 @@ impl Bases {
             key,
             inputs,
             limit,
+            _writing: writing,
         })))
     }
 
@@ -749,15 +795,16 @@ impl Bases {
     pub(super) async fn abandon_build(&self, build: Box<Build>) -> Result<()> {
         remove_tree(&build.control).await?;
         remove_tree(&build.contents).await?;
-        drop(build.reservation);
+        drop(build);
         Ok(())
     }
 
-    pub(super) async fn discard_contents(&self, contents: Vec<PathBuf>) -> Result<()> {
-        for tree in contents {
+    pub(super) async fn delete_evicted(&self, evicted: Evicted) -> Result<()> {
+        let deleted = super::spares::delete(&self.state, evicted.spares).await;
+        for tree in evicted.contents {
             remove_tree(&tree).await?;
         }
-        Ok(())
+        deleted
     }
 
     /// One complete preparation, without the background queue around it.
@@ -784,12 +831,14 @@ impl Bases {
                 None,
             )?);
             let build = match self
-                .admit_build(archives, disk_mib, expanded, limit, room, |_| true)
+                .admit_build(archives, disk_mib, expanded, limit, room, |_| {
+                    Some(Eviction::Obsolete)
+                })
                 .await?
             {
                 BuildAdmission::Admitted(build) => build,
-                BuildAdmission::Evicted(contents) => {
-                    self.discard_contents(contents).await?;
+                BuildAdmission::Evicted(evicted) => {
+                    self.delete_evicted(evicted).await?;
                     continue;
                 }
                 BuildAdmission::Refused => return Ok(()),

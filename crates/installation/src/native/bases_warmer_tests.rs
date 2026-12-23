@@ -330,9 +330,15 @@ async fn kernel_claimed_and_outdated_spares_are_replaced_alone() {
     assert_eq!(node.inode(&old), None, "the previous revision is retired");
 
     // A start pinned to that revision keeps its base but gets no spare.
+    let old_key = node
+        .bases
+        .key(std::slice::from_ref(&old), DISK_MIB)
+        .unwrap();
+    node.warmer.claimed(&old_key);
     node.used(&old).await;
     node.settle().await;
     assert_eq!(node.inode(&old), None);
+    assert_eq!(node.miss(&old).await, SpareUse::RevisionMismatch);
     assert_eq!(node.inodes(&projects), moved);
     node.finish().await;
 }
@@ -343,7 +349,7 @@ async fn kernel_scarce_room_goes_to_used_projects_without_rotation() {
     let node = Node::new().await;
     let projects: Vec<_> = (0..4).map(|_| node.project(32, "first")).collect();
     // A quarter of this room holds two spares of just over 16 MiB each.
-    node.leave_room(140).await;
+    node.leave_room(150).await;
     let ready = |inodes: &[Option<u64>]| -> Vec<usize> {
         (0..inodes.len())
             .filter(|index| inodes[*index].is_some())
@@ -366,6 +372,14 @@ async fn kernel_scarce_room_goes_to_used_projects_without_rotation() {
     node.catalogue(&projects).await;
     node.settle().await;
     assert_eq!(node.inodes(&projects), used);
+
+    // A later grant leaves less than both spares hold. The used one stays.
+    node.leave_room(24).await;
+    node.catalogue(&projects).await;
+    node.settle().await;
+    let shrunk = node.inodes(&projects);
+    assert_eq!(ready(&shrunk), [3]);
+    assert_eq!(shrunk[3], used[3]);
     node.finish().await;
 }
 

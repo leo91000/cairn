@@ -129,14 +129,16 @@ active. With five projects, none of 46 observed first starts found a spare.
 - **Bounded by space, not by a count.** Room is what remains of the node's budget
   and of physical space after the reserve, in-flight copies and the unused part
   of every active grant. Spares are charged their full logical size, as XFS
-  charges their quota. A new one is admitted only while all of them stay near a
+  charges their quota. A new one is admitted only while all of them stay within a
   quarter of that room, and only with a quarter of the free inodes. Later grants
   can shrink the room: the least used spares go once they hold more than remains.
 - **Ranked by use.** The controller remembers when each set of projects last
   started here, in `native-base-demand.json`: a digest of project IDs and a time.
   A spare or base makes way only for a project used more recently, or when its
-  revision is outdated or its project left the catalogue. Equal rank never
-  evicts.
+  revision is outdated or an unused project left the catalogue. Equal rank never
+  evicts, nor does eviction start when it could not make enough room. Deleted
+  clones and bases may share blocks with others, so only an obsolete base goes
+  for lack of free space; others go only to keep the cache within its budget.
 - **Prepared beside conversations.** The measured room already excludes every
   active promise, so a copy cannot spend a grant. While conversations run, the
   warmer rests for three times the duration of each step, up to 30 seconds.
