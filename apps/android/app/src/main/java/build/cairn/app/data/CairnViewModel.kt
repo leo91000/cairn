@@ -1310,7 +1310,15 @@ data class ChatDraft(
     /** The next messages are plan turns until the user turns it off or implements a plan. */
     val plan: Boolean = false,
     val speed: String = "",
-)
+    /** Where an unsent new conversation will start; null for an existing one. */
+    val target: ConversationTarget? = null,
+) {
+    val kept
+        get() = text.isNotBlank() || attachments.isNotEmpty()
+}
+
+/** Where a conversation starts: an agent, and a project or every project it may use. */
+data class ConversationTarget(val agent: String, val project: String)
 
 /** A conversation's first message, sent from this device when it opened the conversation. */
 data class FirstMessage(val message: ChatMessage, val openedAt: Long)

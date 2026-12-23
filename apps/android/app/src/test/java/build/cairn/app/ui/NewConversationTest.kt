@@ -6,6 +6,7 @@ import build.cairn.app.data.AccessPolicy
 import build.cairn.app.data.Agent
 import build.cairn.app.data.Chat
 import build.cairn.app.data.ChatDraft
+import build.cairn.app.data.ConversationTarget
 import build.cairn.app.data.Project
 import build.cairn.contracts.ChatRequester
 import build.cairn.contracts.McpTools
@@ -104,13 +105,13 @@ class NewConversationTest {
 
         assertEquals(
             listOf(ConversationTarget(main, web)),
-            otherNewDrafts(drafts, open, listOf(main)).map { it.first },
+            otherNewDrafts(drafts, open, listOf(main)).map { it.page },
         )
     }
 
     @Test
     fun `dock field folds on the way down only after a real scroll`() {
-        val scroll = DockScroll()
+        val scroll = DockScroll(48f)
         fun move(y: Float) =
             scroll.onPostScroll(Offset(0f, y), Offset.Zero, NestedScrollSource.UserInput)
 
@@ -122,5 +123,37 @@ class NewConversationTest {
         assertFalse(scroll.shown)
         move(60f)
         assertTrue(scroll.shown)
+    }
+
+    @Test
+    fun `dock field returns when nothing is left to scroll`() {
+        val scroll = DockScroll(48f)
+        scroll.onPostScroll(Offset(0f, -60f), Offset.Zero, NestedScrollSource.UserInput)
+        assertFalse(scroll.shown)
+        // The end of a long list keeps it folded.
+        scroll.onPostScroll(Offset.Zero, Offset(0f, -20f), NestedScrollSource.UserInput)
+        assertFalse(scroll.shown)
+        scroll.onPostScroll(Offset.Zero, Offset(0f, 1f), NestedScrollSource.UserInput)
+        assertTrue(scroll.shown)
+    }
+
+    @Test
+    fun `a draft card names the place chosen from the composer`() {
+        val chosen = ConversationTarget(site, web)
+        val drafts = mapOf(newDraftKey(main, "") to ChatDraft(text = "gardé", target = chosen))
+        val card = otherNewDrafts(drafts, newDraftKey(main, web), null).single()
+
+        assertEquals(chosen, card.target)
+        assertEquals(ConversationTarget(main, ""), card.page)
+        assertTrue(otherNewDrafts(drafts, "", listOf(main)).isEmpty())
+    }
+
+    @Test
+    fun `a project the agent may not use is dropped`() {
+        assertEquals(web, allowedProject(agents, projects, site, web))
+        assertEquals("", allowedProject(agents, projects, site, api))
+        assertEquals(api, allowedProject(agents, projects, main, api))
+        assertEquals("", allowedProject(agents, projects, main, "gone"))
+        assertEquals("", allowedProject(agents, projects, "gone", web))
     }
 }

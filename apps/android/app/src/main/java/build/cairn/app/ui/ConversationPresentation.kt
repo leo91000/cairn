@@ -596,7 +596,10 @@ internal fun PanelAction(
     Surface(
         onClick = onClick,
         modifier =
-            Modifier.size(48.dp).semantics { contentDescription = "Panneau de la conversation" },
+            Modifier.size(48.dp).semantics {
+                contentDescription = "Panneau de la conversation"
+                if (working) stateDescription = "$agentName travaille"
+            },
         color = androidx.compose.ui.graphics.Color.Transparent,
         shape = RoundedCornerShape(16.dp),
     ) {

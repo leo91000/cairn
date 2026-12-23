@@ -7,10 +7,10 @@ import android.app.Application
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.SoftwareKeyboardController
@@ -278,7 +278,7 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                 try {
                     compose.setContent {
                         // The composer meets the keyboard only in the app's own window setup.
-                        val activity = LocalContext.current as ComponentActivity
+                        val activity = LocalActivity.current as ComponentActivity
                         SideEffect {
                             activity.enableEdgeToEdge()
                             @Suppress("DEPRECATION")

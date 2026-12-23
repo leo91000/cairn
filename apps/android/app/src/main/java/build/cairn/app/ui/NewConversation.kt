@@ -45,12 +45,10 @@ import androidx.compose.ui.unit.dp
 import build.cairn.app.data.Agent
 import build.cairn.app.data.Chat
 import build.cairn.app.data.ChatDraft
+import build.cairn.app.data.ConversationTarget
 import build.cairn.app.data.Project
 import build.cairn.app.data.canUseAgent
 import kotlinx.coroutines.CancellationException
-
-/** Where a conversation starts: an agent, and a project or every project it may use. */
-internal data class ConversationTarget(val agent: String, val project: String)
 
 /** The latest distinct places the reader worked in, most recent first. */
 internal fun recentTargets(
@@ -80,19 +78,39 @@ internal fun recentTargets(
 private fun allows(agent: Agent, project: String) =
     agent.access?.projects.let { it == null || project in it }
 
+/** The project a conversation with [agentId] may start in: [project], else every allowed one. */
+internal fun allowedProject(
+    agents: List<Agent>,
+    projects: List<Project>,
+    agentId: String,
+    project: String,
+): String {
+    val agent = agents.find { it.id == agentId }
+    val allowed = projects.any { it.id == project } && agent != null && allows(agent, project)
+    return if (allowed) project else ""
+}
+
 internal fun newDraftKey(agent: String, project: String) = "new:$agent:$project"
 
-/** Unsent first messages kept for another agent or project than the open one. */
+/** An unsent first message: where its page opened, and where the reader then chose to start. */
+internal data class NewDraft(
+    val page: ConversationTarget,
+    val target: ConversationTarget,
+    val draft: ChatDraft,
+)
+
+/** Unsent first messages of the other new conversations. */
 internal fun otherNewDrafts(
     drafts: Map<String, ChatDraft>,
     currentKey: String,
     usable: List<String>?,
-): List<Pair<ConversationTarget, ChatDraft>> = drafts.mapNotNull { (key, draft) ->
+): List<NewDraft> = drafts.mapNotNull { (key, draft) ->
     val parts = key.split(':', limit = 3)
-    val kept = draft.text.isNotBlank() || draft.attachments.isNotEmpty()
-    if (parts.size != 3 || parts[0] != "new" || key == currentKey || !kept) return@mapNotNull null
+    if (parts.size != 3 || parts[0] != "new" || key == currentKey || !draft.kept)
+        return@mapNotNull null
 
-    (ConversationTarget(parts[1], parts[2]) to draft).takeIf { canUseAgent(usable, parts[1]) }
+    val page = ConversationTarget(parts[1], parts[2])
+    NewDraft(page, draft.target ?: page, draft).takeIf { canUseAgent(usable, it.target.agent) }
 }
 
 /** Above the composer: the open choice, else what the reader may want to pick up again. */
@@ -104,7 +122,7 @@ internal fun NewConversationIntro(
     project: String,
     allProjects: List<Project>,
     recents: List<ConversationTarget>,
-    drafts: List<Pair<ConversationTarget, ChatDraft>>,
+    drafts: List<NewDraft>,
     choosing: Boolean,
     enabled: Boolean,
     chooseAgent: (String) -> Unit,
@@ -156,7 +174,7 @@ internal fun NewConversationIntro(
         if (drafts.isNotEmpty())
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 IntroTitle(if (drafts.size > 1) "Brouillons" else "Brouillon")
-                drafts.forEach { (target, draft) ->
+                drafts.forEach { (page, target, draft) ->
                     val place =
                         listOfNotNull(
                                 agents.find { it.id == target.agent }?.name,
@@ -164,7 +182,7 @@ internal fun NewConversationIntro(
                             )
                             .joinToString(" · ")
                     DraftCard(draft.text.trim().ifEmpty { "Pièce jointe" }, place, enabled) {
-                        openDraft(target)
+                        openDraft(page)
                     }
                 }
             }

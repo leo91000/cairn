@@ -147,6 +147,8 @@ internal fun ChatPage(
     openChat: (String) -> Unit,
     back: () -> Unit = {},
     create: () -> Unit = back,
+    /** Closes a new conversation, back to the page it unfolded from. */
+    leave: () -> Unit = back,
     openConnections: () -> Unit = {},
     openSettings: () -> Unit = {},
     openRules: () -> Unit = {},
@@ -198,15 +200,22 @@ internal fun ChatPage(
             ?.let { "chat:${chat.id}" to it },
     )
     var createdId by rememberSaveable(id) { mutableStateOf<String?>(null) }
-    var agent by rememberSaveable(id) { mutableStateOf(initialAgent) }
+    // The page keeps its draft when the member's default agent loads after it.
+    val draftKey = rememberSaveable(id) { id ?: newDraftKey(initialAgent, initialProject) }
+    val savedDraft = remember(draftKey) { vm.chatDrafts[draftKey] ?: ChatDraft() }
+    val savedTarget = savedDraft.target?.takeIf { id == null && savedDraft.kept }
+    var agent by rememberSaveable(id) { mutableStateOf(savedTarget?.agent ?: initialAgent) }
     // The member's agents may load after the new conversation opened.
     LaunchedEffect(state.usableAgents, id) {
         if (id == null && !canUseAgent(state.usableAgents, agent))
             agent = defaultAgent(state.usableAgents, state.agents)
     }
-    var project by rememberSaveable(id) { mutableStateOf(initialProject) }
-    val draftKey = id ?: newDraftKey(initialAgent, initialProject)
-    val savedDraft = remember(draftKey) { vm.chatDrafts[draftKey] ?: ChatDraft() }
+    var project by rememberSaveable(id) { mutableStateOf(savedTarget?.project ?: initialProject) }
+    // The server refuses a project the chosen agent may not use.
+    LaunchedEffect(state.agents, state.projects, agent, id) {
+        if (id == null && state.agents.any { it.id == agent } && state.projects.isNotEmpty())
+            project = allowedProject(state.agents, state.projects, agent, project)
+    }
     // Keeps the caret and IME composition; `draft` reads its text live.
     val composer =
         rememberSaveable(id, saver = TextFieldState.Saver) {
@@ -319,6 +328,7 @@ internal fun ChatPage(
                     rejected,
                     planning,
                     speed,
+                    ConversationTarget(agent, project).takeIf { id == null },
                 )
     }
     SideEffect {
@@ -1275,7 +1285,7 @@ internal fun ChatPage(
                         if (id == null)
                             ({
                                 persistDraft()
-                                back()
+                                leave()
                             })
                         else null,
                 ) {

@@ -593,6 +593,73 @@ class SignalJourneyTest {
     }
 
     @Test
+    fun `a new conversation closes onto the page it unfolded from`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Règles").performClick()
+        waitSelected("Règles")
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitTag("composer-target")
+        compose.onNodeWithContentDescription("Fermer").performClick()
+        waitSelected("Règles")
+    }
+
+    @Test
+    fun `settings stay reachable after following their link to the agents`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Réglages").performClick()
+        waitTag("settings-home-title")
+        compose
+            .onNode(hasText("Agents") and hasAnyAncestor(hasTestTag("dock")).not())
+            .performScrollTo()
+            .performClick()
+        waitSelected("Agents")
+        compose.onNodeWithContentDescription("Réglages").performClick()
+        waitTag("settings-home-title")
+        waitSelected("Réglages")
+        compose.onNodeWithContentDescription("Fil").performClick()
+        waitText("Choisir la pagination")
+    }
+
+    @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `the rail never writes one unsent message over another`() = journey { vm ->
+        val designer =
+            newDraftKey(
+                "23fd6447-79ef-5b16-9e92-4e5efcc9a72d",
+                "e11e98cf-45bf-5364-83b7-7606435a2154",
+            )
+        waitText("Choisir la pagination")
+        compose.runOnIdle {
+            vm.chatDrafts[designer] = build.cairn.app.data.ChatDraft(text = "Message B")
+        }
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitTag("new-conversation-draft")
+        compose.onNode(hasSetTextAction()).performTextInput("Message A")
+        compose.onNodeWithTag("new-conversation-draft").performClick()
+        waitField("Message B")
+
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitField("Message A")
+        compose.runOnIdle { assertEquals("Message B", vm.chatDrafts[designer]?.text) }
+    }
+
+    private fun waitField(text: String) =
+        compose.waitUntil(15000) {
+            compose
+                .onAllNodes(hasSetTextAction() and hasText(text))
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+
+    private fun waitSelected(tab: String) =
+        compose.waitUntil(15000) {
+            compose
+                .onAllNodes(hasContentDescription(tab) and isSelected())
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+
+    @Test
     fun `new conversation chooses the agent and project on screen`() = journey {
         waitText("Choisir la pagination")
         compose.onNodeWithContentDescription("Nouvelle conversation").performClick()

@@ -447,6 +447,8 @@ fun FilScreen(
     /** Shows only this project's conversations. */
     project: String? = null,
     chooseProject: (String?) -> Unit = {},
+    /** Another part of the list is shown. */
+    filtered: () -> Unit = {},
 ) {
     val live = rememberFilConversations(vm, state)
     var connection by rememberSaveable { mutableStateOf(false) }
@@ -477,6 +479,10 @@ fun FilScreen(
     var filterName by rememberSaveable { mutableStateOf<String?>(null) }
     // A chip leaves with its last conversation: the whole list comes back.
     val filter = sections.find { it.kind.name == filterName }?.kind
+    // It would otherwise narrow the list again, unasked, when such a conversation returns.
+    LaunchedEffect(chats != null, filter) {
+        if (chats != null && filter == null) filterName = null
+    }
     val shownSections = if (filter == null) sections else sections.filter { it.kind == filter }
     val context = LocalContext.current
     val sectionPreferences =
@@ -569,7 +575,9 @@ fun FilScreen(
         ) {
             item(key = "header") {
                 Column(Modifier.widthIn(max = 760.dp)) {
-                    if (chats != null && feed.forYou.isEmpty() && feed.running.isEmpty())
+                    val calm =
+                        feed.forYou.isEmpty() && feed.unread.isEmpty() && feed.running.isEmpty()
+                    if (chats != null && calm)
                         FilCalm(
                             feed.empty,
                             state.agents
@@ -584,6 +592,7 @@ fun FilScreen(
                                 mapOf("section" to (it?.key ?: "all")),
                             )
                             filterName = it?.name
+                            filtered()
                         }
                     if (chats == null)
                         LinearProgressIndicator(
@@ -601,11 +610,7 @@ fun FilScreen(
             shownSections.forEach { section ->
                 // A chosen chip is an explicit request: its section never stays folded.
                 val isCollapsed = filter == null && collapsed.getValue(section.kind)
-                val unread =
-                    section.items.filter {
-                        it.unread &&
-                            section.kind in setOf(FeedSectionKind.NEEDS_YOU, FeedSectionKind.UNREAD)
-                    }
+                val unread = section.items.filter { it.unread }
                 item(key = "section:${section.kind.key}") {
                     FilSectionHeader(
                         section,

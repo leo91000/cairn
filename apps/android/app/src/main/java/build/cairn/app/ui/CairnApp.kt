@@ -25,6 +25,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -69,11 +70,15 @@ private fun WorkspaceBody(
 /** Top-level destinations reached from the dock; everything else is a pushed screen. */
 private val topLevel = setOf("fil", "agents", "rules", "atelier")
 private const val NEW_CHAT_ROUTE = "new-chat?agent={agent}&project={project}"
+private const val RULES_ROUTE = "rules?agent={agent}&instance={instance}&rule={rule}"
 private const val NEW_CHAT_FOCUS_REQUEST = "new-chat-focus-request"
 
 /** The dock's field folds away while the reader scrolls down, and returns on the way up. */
 @Stable
-internal class DockScroll : NestedScrollConnection {
+internal class DockScroll(
+    /** Pixels to travel before the field moves. */
+    private val distance: Float
+) : NestedScrollConnection {
     var shown by mutableStateOf(true)
         private set
 
@@ -89,18 +94,15 @@ internal class DockScroll : NestedScrollConnection {
         available: Offset,
         source: NestedScrollSource,
     ): Offset {
+        // Pulling down at the top, or on a list that became too short to scroll.
+        if (available.y > 0f) show()
         if (consumed.y == 0f) return Offset.Zero
 
         // A change of direction starts over, so a trembling finger never moves the field.
         if (consumed.y * travelled < 0) travelled = 0f
         travelled += consumed.y
-        if (travelled < -FOLD_DISTANCE) shown = false
-        else if (travelled > FOLD_DISTANCE) shown = true
+        if (travelled < -distance) shown = false else if (travelled > distance) shown = true
         return Offset.Zero
-    }
-
-    private companion object {
-        const val FOLD_DISTANCE = 48f
     }
 }
 
@@ -467,7 +469,9 @@ private fun WorkspaceApp(
     // Shared by the Fil and by the conversations started from it.
     var filProject by rememberSaveable { mutableStateOf<String?>(null) }
     val backdrop = rememberPageBackdrop()
-    val dockScroll = remember { DockScroll() }
+    val foldDistance = with(LocalDensity.current) { 24.dp.toPx() }
+    val dockScroll = remember(foldDistance) { DockScroll(foldDistance) }
+    LaunchedEffect(filProject) { dockScroll.show() }
     LaunchedEffect(route) {
         dockScroll.show()
         if (!route.startsWith("new-chat")) backdrop.clear()
@@ -484,15 +488,32 @@ private fun WorkspaceApp(
         )
     val attention = filAttention(feed)
     fun navigate(target: String) {
+        dockScroll.show()
+        // The Fil is always below: opening it again would restore the page just left.
+        if (target == "fil") {
+            nav.popBackStack("fil", inclusive = false, saveState = true)
+            return
+        }
+
+        // A page opened from this tab leads back to it.
+        if (nav.popBackStack(if (target == "rules") RULES_ROUTE else target, inclusive = false))
+            return
+
         nav.navigate(target) {
             popUpTo("fil") { saveState = true }
             launchSingleTop = true
             restoreState = true
         }
     }
+
+    /** Links to a dock destination select its tab instead of stacking it on another one. */
+    fun follow(target: String) {
+        if (target in topLevel) navigate(target) else nav.navigate(target)
+    }
+
     fun create() {
-        val project = filProject?.takeIf { id -> state.projects.any { it.id == id } }.orEmpty()
         val agent = defaultAgent(state.usableAgents, state.agents)
+        val project = allowedProject(state.agents, state.projects, agent, filProject.orEmpty())
         if (!route.startsWith("new-chat")) backdrop.request()
         nav.navigate("new-chat?agent=${segment(agent)}&project=${segment(project)}") {
             launchSingleTop = true
@@ -626,6 +647,7 @@ private fun WorkspaceApp(
                                     openSettings = ::openSettings,
                                     project = filProject,
                                     chooseProject = { filProject = it },
+                                    filtered = dockScroll::show,
                                 )
                             }
                             composable("search") {
@@ -639,7 +661,10 @@ private fun WorkspaceApp(
                                             popUpTo("fil")
                                         }
                                     },
-                                    open = { nav.navigate(it) { popUpTo("fil") } },
+                                    open = {
+                                        if (it in topLevel) navigate(it)
+                                        else nav.navigate(it) { popUpTo("fil") }
+                                    },
                                 )
                             }
                             composable("chat/{id}") { entry ->
@@ -649,7 +674,7 @@ private fun WorkspaceApp(
                                     entry.arguments?.getString("id"),
                                     openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
                                     back = { nav.popBackStack("fil", inclusive = false) },
-                                    create = { nav.navigate("new-chat") },
+                                    create = ::create,
                                     openConnections = ::openConnections,
                                     openSettings = ::openSettings,
                                     openRules = {
@@ -662,36 +687,43 @@ private fun WorkspaceApp(
                                     entry.savedStateHandle
                                         .getStateFlow(NEW_CHAT_FOCUS_REQUEST, 0)
                                         .collectAsStateWithLifecycle()
-                                ChatScreen(
-                                    vm,
-                                    state,
-                                    null,
-                                    initialAgent =
-                                        entry.arguments?.getString("agent")?.takeIf {
-                                            canUseAgent(state.usableAgents, it)
-                                        } ?: defaultAgent(state.usableAgents, state.agents),
-                                    initialProject =
-                                        entry.arguments?.getString("project").orEmpty(),
-                                    composerFocusRequest = composerFocusRequest,
-                                    openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
-                                    back = { nav.popBackStack("fil", inclusive = false) },
-                                    create = { nav.navigate("new-chat") },
-                                    openConnections = ::openConnections,
-                                    openSettings = ::openSettings,
-                                    openRules = {
-                                        nav.navigate("rules") { launchSingleTop = true }
-                                    },
-                                    openNew = { agent, project ->
-                                        nav.navigate(
-                                            "new-chat?agent=${segment(agent)}&project=${segment(project)}"
-                                        ) {
-                                            popUpTo(NEW_CHAT_ROUTE) { inclusive = true }
-                                        }
-                                    },
-                                )
+                                // Another draft is another page, even when the entry is reused.
+                                key(
+                                    entry.arguments?.getString("agent"),
+                                    entry.arguments?.getString("project"),
+                                ) {
+                                    ChatScreen(
+                                        vm,
+                                        state,
+                                        null,
+                                        initialAgent =
+                                            entry.arguments?.getString("agent")?.takeIf {
+                                                canUseAgent(state.usableAgents, it)
+                                            } ?: defaultAgent(state.usableAgents, state.agents),
+                                        initialProject =
+                                            entry.arguments?.getString("project").orEmpty(),
+                                        composerFocusRequest = composerFocusRequest,
+                                        openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
+                                        back = { nav.popBackStack("fil", inclusive = false) },
+                                        create = ::create,
+                                        leave = { nav.popBackStack() },
+                                        openConnections = ::openConnections,
+                                        openSettings = ::openSettings,
+                                        openRules = {
+                                            nav.navigate("rules") { launchSingleTop = true }
+                                        },
+                                        openNew = { agent, project ->
+                                            nav.navigate(
+                                                "new-chat?agent=${segment(agent)}&project=${segment(project)}"
+                                            ) {
+                                                popUpTo(NEW_CHAT_ROUTE) { inclusive = true }
+                                            }
+                                        },
+                                    )
+                                }
                             }
                             composable(
-                                "rules?agent={agent}&instance={instance}&rule={rule}",
+                                RULES_ROUTE,
                                 arguments =
                                     listOf(
                                         navArgument("agent") { defaultValue = "" },
@@ -748,7 +780,7 @@ private fun WorkspaceApp(
                                 )
                             }
                             composable("atelier") {
-                                AtelierScreen(vm, state) { nav.navigate(it) }
+                                AtelierScreen(vm, state, ::follow)
                             }
                             composable("agents") {
                                 ResourcesScreen(
@@ -773,7 +805,7 @@ private fun WorkspaceApp(
                                         if (id == "new") "" else id,
                                         back = { nav.popBackStack() },
                                         chat = { nav.navigate("new-chat?agent=$it&project=") },
-                                        navigate = { nav.navigate(it) },
+                                        navigate = ::follow,
                                         initialSection =
                                             entry.arguments?.getString("section").orEmpty(),
                                     )
@@ -791,7 +823,7 @@ private fun WorkspaceApp(
                                                 browserHost.capture(entry.id)
                                             }
                                     ) {
-                                        McpsScreen(vm, state) { nav.navigate(it) }
+                                        McpsScreen(vm, state, ::follow)
                                     }
                                 }
                             if (state.isOwner)
@@ -821,7 +853,7 @@ private fun WorkspaceApp(
                                                     .orEmpty()
                                                     .isNotEmpty(),
                                             back = { nav.popBackStack() },
-                                            navigate = { nav.navigate(it) },
+                                            navigate = ::follow,
                                         )
                                     }
                                 }
@@ -843,7 +875,7 @@ private fun WorkspaceApp(
                                         state,
                                         entry.arguments?.getString("id").orEmpty(),
                                         openChat = { nav.navigate("chat/$it") },
-                                        openAgents = { nav.navigate("agents") },
+                                        openAgents = { navigate("agents") },
                                         openRules = {
                                             nav.navigate("rules?instance=${segment(it)}")
                                         },
@@ -855,15 +887,15 @@ private fun WorkspaceApp(
                                         vm,
                                         state,
                                         openChat = { nav.navigate("chat/$it") },
-                                        openAgents = { nav.navigate("agents") },
+                                        openAgents = { navigate("agents") },
                                     )
                                 }
                             composable("settings") {
-                                SettingsScreen(vm, state) { nav.navigate(it) }
+                                SettingsScreen(vm, state, ::follow)
                             }
                             if (state.isOwner)
                                 composable("settings/access") {
-                                    AccessSettingsScreen(vm, state) { nav.navigate(it) }
+                                    AccessSettingsScreen(vm, state, ::follow)
                                 }
                             composable("settings/app") { AppDiagnosticsScreen(vm) }
                             composable("settings/search") {
