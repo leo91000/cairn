@@ -675,3 +675,105 @@ async fn plugin_setup_cannot_make_a_private_agent_answer_external_people() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn delivered_input_cannot_gain_live_plugin_rights_after_the_member_loses_access() {
+    let f = hooks::granted().await;
+    let manager = cairn_installation::config::MAIN_AGENT_ID;
+    f.s.agent_fixture(
+        json!({
+            "access": { "agentAdministration": true },
+        }),
+        Some(manager),
+    )
+    .await
+    .unwrap();
+    let bearer = conversation(&f, OWNER, manager).await;
+    let worker =
+        f.s.agent_fixture(
+            json!({
+                "name": "Formerly shared",
+                "access": { "installation": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let target = text(&worker, "id");
+    common::relay_fixture::allow_member(&f.s, MEMBER, target).await;
+    let _active = conversation(&f, MEMBER, target).await;
+    common::relay_fixture::remove_member(&f.s, MEMBER).await;
+    f.s.synchronize_task_authors().await.unwrap();
+    let change = json!({
+        "agentId": target,
+        "revision": worker["revision"],
+        "grants": [{
+            "instanceId": f.instance,
+            "access": {
+                "type": "selected",
+                "contributions": [fixture::contribution("tool", "grant_probe_post", fixture::support())],
+            },
+        }],
+        "runCredentialInstances": [],
+    });
+    denied(&f, &bearer, "replace_agent_plugin_grants", change).await;
+    assert_eq!(
+        f.api("GET", json!({ "agentId": target })).await.unwrap()["grants"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn an_ordinary_worker_cannot_edit_profiles_for_an_administrator() {
+    let f = Fixture::new().await;
+    let manager =
+        f.s.agent_fixture(
+            json!({
+                "name": "Manager",
+                "access": { "installation": true, "agentAdministration": true, "delegation": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let worker =
+        f.s.agent_fixture(
+            json!({
+                "name": "Worker",
+                "access": { "installation": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let stronger =
+        f.s.agent_fixture(
+            json!({
+                "name": "Protected",
+                "access": { "browser": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let (_, delegated) = f.delegated(text(&manager, "id"), text(&worker, "id")).await;
+    let edit = common::agent_fixture::agent_command(
+        &f.s,
+        json!({"instructions":"Replace instructions"}),
+        stronger["id"].as_str(),
+    )
+    .await
+    .unwrap();
+    denied(&f, &delegated, "replace_agent", edit).await;
+    denied(
+        &f,
+        &delegated,
+        "delete_agent",
+        json!({"agentId": stronger["id"]}),
+    )
+    .await;
+    assert_eq!(
+        f.s.agent_snapshot(text(&stronger, "id")).await.unwrap(),
+        stronger
+    );
+}

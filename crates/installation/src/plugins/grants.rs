@@ -602,6 +602,9 @@ pub(crate) async fn replace(
             }
 
             let mut agent = required(db.agent(&id)?, "Agent not found")?;
+            if let Some(bearer) = &bearer {
+                crate::agent_administration::check_parents(db, bearer)?;
+            }
             let administrator = if administrating {
                 let caller = crate::agent_administration::Administrator::load(
                     db, bearer.as_deref().ok_or_else(|| Error::forbidden("Missing execution."))?,

@@ -27,6 +27,19 @@ class AgentEditingTest {
         }
     }
 
+    @Test
+    fun togglingAdministrationBackOffPreservesAnIndependentGrant() {
+        val base =
+            agent.copy(access = agent.access.copy(installation = true, agentAdministration = null))
+        val mine =
+            base.copy(name = "Changed", access = base.access.copy(agentAdministration = false))
+        val newer = base.copy(access = base.access.copy(agentAdministration = true))
+        val result = rebaseAgent(base, mine, newer)
+        assertEquals(mine.name, result.name)
+        assertEquals(true, result.access.agentAdministration)
+        assertEquals(false, rebaseAgent(newer, mine, newer).access.agentAdministration)
+    }
+
     private val gpu =
         ExecutionNode(
             id = "475328ca-1491-5a74-abfb-fb52c2e04160",

@@ -876,7 +876,10 @@ fun rebaseAgent(
     val m = mine.access
     val t = theirs.access
     val installation = pick(a.installation, m.installation, t.installation)
-    val administration = pick(a.agentAdministration, m.agentAdministration, t.agentAdministration)
+    val administration =
+        if ((a.agentAdministration == true) == (m.agentAdministration == true))
+            t.agentAdministration
+        else m.agentAdministration == true
     val backend = pick(a.backend, m.backend, t.backend)
     val compatibleNodes = backend == "auto"
     val tools =

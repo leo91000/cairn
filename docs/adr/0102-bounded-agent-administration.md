@@ -40,12 +40,14 @@ Only the caller's own selected supplier can render credentials. Keep rule
 protections and instance revision checks. Setup cannot assign agents.
 
 Reject edits of self, other administrators and targets shared through member
-access, external bots, rules or delegated work. Also reject pending messages,
-wakeups and saved browser sessions, even after account access ends. Check
+access, external bots, rules or delegated work. Require an idle target with no pending messages, open questions, wakeups,
+recoveries or saved browser sessions, even after account access ends. Check
 retained references on creation too, since a creation ID can be reused. A merge and a native coding
 configuration edit must respect the same boundary. Account sharing remains
 exclusive to the owner. An agent may give another agent installation management
-and task delegation, but can never confer administration itself.
+and task delegation, but can never confer administration itself. Its delegated
+and installation-directed descendants cannot edit agents on its behalf, even
+through an ordinary installation grant.
 
 ## Consequences
 

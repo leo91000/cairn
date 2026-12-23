@@ -25,6 +25,37 @@ fn denied() -> Error {
     )
 }
 
+/// An administrator cannot escape its restrictions by asking an ordinary
+/// installation agent to edit a profile. Follow both kinds of directing edge
+/// at publication, including mixed task and installation lineages.
+pub(crate) fn check_parents(db: &Db<'_>, bearer: &str) -> Result<()> {
+    let run = installation_mcp::authorize_in(db, bearer)?;
+    let mut chat = text(&run, "chatId").to_owned();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if !seen.insert(chat.clone()) {
+            return Err(denied());
+        }
+        let directing = db.native_parent_run(&chat)?.map(|edge| edge.chat_id);
+        let requester = db.lineage(&chat)?.map(|edge| edge.chat_id);
+        if directing.is_some() && requester.is_some() && directing != requester {
+            return Err(denied());
+        }
+        let Some(parent) = directing.or(requester) else {
+            return Ok(());
+        };
+        let run = db.run(&parent)?.ok_or_else(denied)?;
+        let snapshot = &run["snapshot"]["agent"];
+        let current = db.agent(text(snapshot, "id"))?.ok_or_else(denied)?;
+        if snapshot["access"]["agentAdministration"] == true
+            || current.settings.access.agent_administration == Some(true)
+        {
+            return Err(denied());
+        }
+        chat = parent;
+    }
+}
+
 /// Reconstruct the principal from the execution grant at publication, after any
 /// package, membership or node waits. The placed snapshot can be narrower than
 /// today's profile. Live plugin grants and node reviews are checked separately.
@@ -91,9 +122,14 @@ impl Administrator {
             .iter()
             .filter(|chat| chat.agent_id == id)
         {
-            // Pending input survives a member's removal. It must not be
-            // dispatched under a more powerful profile than the sender saw.
-            if chat.requested_by.is_some()
+            // Member input can outlive access. A turn that has already
+            // received it could use new plugin or exclusive grants immediately.
+            let executing = db
+                .run_state(&chat.id)?
+                .is_some_and(|run| run.status.is_active() || run.recovery_pending);
+            if executing
+                || db.has_open_questions(&chat.id)?
+                || chat.requested_by.is_some()
                 || chat.wakeup.is_some()
                 || db.has_pending_messages(&chat.id)?
                 || !crate::agent_access::chat_members(db, chat)?.is_empty()
@@ -210,6 +246,9 @@ pub(crate) async fn guard_edit(
         None
     };
     Ok(authorization.with_guard(move |db| {
+        if let Some(bearer) = &bearer {
+            check_parents(db, bearer)?;
+        }
         let admin = match (&bearer, &eligibility) {
             (Some(token), Some(observed)) => Some(Administrator::load(db, token, observed)?),
             _ => None,

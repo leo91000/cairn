@@ -260,6 +260,9 @@ impl Service {
         authorize.recheck().await?;
         let (agent, created) = self.store.transaction(move |db| {
             authorize.authorize(db)?;
+            if let Some(bearer) = &bearer {
+                crate::agent_administration::check_parents(db, bearer)?;
+            }
             let current = db.agent(&agent.id.to_string())?;
             if creating {
                 if let Some(current) = &current {
