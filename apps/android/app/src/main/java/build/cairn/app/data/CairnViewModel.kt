@@ -101,6 +101,8 @@ data class Workspace(
     val projects: List<Project> = emptyList(),
     val projectsLoaded: Boolean = false,
     val skills: List<Skill> = emptyList(),
+    /** Whether [skills] was read: an empty list then means that there are none. */
+    val skillsLoaded: Boolean = false,
     val transportRoute: String = "relay",
     val protocolError: String? = null,
 ) {
@@ -379,8 +381,11 @@ internal constructor(
     private val agentReadLock = Any()
     private var lastAgentRead = 0L
     private val projectReadSequence = AtomicLong()
+    private val skillReadSequence = AtomicLong()
     private val projectReadLock = Any()
     private var lastProjectRead = 0L
+    private val skillReadLock = Any()
+    private var lastSkillRead = 0L
     private var recovery: kotlinx.coroutines.Job? = null
     private var connection: CairnApi? = null
         set(value) {
@@ -1249,6 +1254,19 @@ internal constructor(
         }
     }
 
+    /** A slow read never replaces what a later one, or the read after an edit, already showed. */
+    private fun applySkillList(target: CairnApi, request: Long, skills: List<Skill>) {
+        synchronized(skillReadLock) {
+            if (request <= lastSkillRead) return
+            lastSkillRead = request
+            mutable.update {
+                if (connection === target && it.session.authenticated)
+                    it.copy(skills = skills, skillsLoaded = true)
+                else it
+            }
+        }
+    }
+
     internal suspend fun refreshProjects() {
         val target = api
         val request = projectReadSequence.incrementAndGet()
@@ -1262,6 +1280,7 @@ internal constructor(
         val agents = async { target.listAgents(build.cairn.contracts.ListAgentsInput()).agents }
         val projectRequest = projectReadSequence.incrementAndGet()
         val projects = async { target.listProjects(ListProjectsInput()).projects }
+        val skillRequest = skillReadSequence.incrementAndGet()
         val skills = async { target.listSkills(ListSkillsInput()) }
         val mcpRequest = mcpReadSequence.incrementAndGet()
         val mcps = async {
@@ -1302,9 +1321,9 @@ internal constructor(
         if (connection === target && state.value.session.authenticated) {
             applyAgentList(target, agentRequest, updated.agents)
             applyProjectList(target, projectRequest, updated.projects)
+            applySkillList(target, skillRequest, updated.skills)
             mutable.update {
                 it.copy(
-                    skills = updated.skills,
                     usableAgents = updated.usableAgents,
                     modelCatalogs = updated.modelCatalogs,
                 )
@@ -1337,9 +1356,8 @@ internal constructor(
 
     suspend fun refreshSkills() {
         val target = api
-        val skills = target.listSkills(ListSkillsInput())
-        if (connection === target && state.value.session.authenticated)
-            mutable.update { it.copy(skills = skills) }
+        val request = skillReadSequence.incrementAndGet()
+        applySkillList(target, request, target.listSkills(ListSkillsInput()))
     }
 
     suspend fun refreshAgentPortraits() {

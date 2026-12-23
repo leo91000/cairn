@@ -1,5 +1,10 @@
 package build.cairn.app.data
 
+import build.cairn.app.ui.accepting
+import build.cairn.app.ui.fleetCapacity
+import build.cairn.app.ui.lastContact
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
@@ -9,6 +14,35 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NodesTest {
+    @Test
+    fun theLastContactFollowsTheServerClock() {
+        val seen = 1_700_000_000_000L
+        val remote = node.copy(lastSeen = seen)
+        // Whatever this device's clock says, the machine reported a moment ago.
+        assertEquals(
+            "Dernier contact il y a moins d’une minute",
+            lastContact(remote, live = true, clock = seen + 5_000),
+        )
+        assertEquals(
+            "Dernier contact il y a 2 min",
+            lastContact(remote, live = true, clock = seen + 120_000),
+        )
+        assertNull(lastContact(remote, live = false, clock = seen))
+        assertNull(lastContact(remote.copy(local = true), live = true, clock = seen))
+    }
+
+    @Test
+    fun switchingNewWorkLeavesPeopleSlotsAndNativeExecutionAlone() {
+        val sent = wireJson.encodeToJsonElement(node.accepting(false)).jsonObject
+        assertEquals(JsonPrimitive(false), sent["accepting"])
+        assertEquals(JsonPrimitive(node.name), sent["name"])
+        // The server keeps what is absent or null.
+        for (kept in listOf("slots", "nativeAccounts", "nativeEnabled")) assertTrue(
+            kept,
+            sent[kept].let { it == null || it == JsonNull },
+        )
+    }
+
     @Test
     fun legacyDiskCleanupAlreadyFinished() {
         var summary: LegacyCleanup? = null
@@ -247,6 +281,32 @@ class NodesTest {
     }
 
     @Test
+    fun aPendingPrivilegeRequestKeepsTheSlotsOfItsMachine() {
+        val asked =
+            node.copy(
+                slots = 4,
+                availableSlots = 3,
+                occupiedSlots = 1,
+                capabilities = node.capabilities.copy(backend = NATIVE_BACKEND),
+                nativeEnabled = true,
+                nativeAccounts = listOf("trusted"),
+                nativeModeProposal =
+                    build.cairn.contracts.NativeModeProposal(
+                        mode = "administrator",
+                        previewId = "preview",
+                        status = "pending",
+                    ),
+            )
+        val health = { it: ExecutionNode -> nodeHealth(it, 0) }
+        assertEquals(NodeHealthState.ATTENTION, health(asked).state)
+        assertEquals("3 slots libres maintenant", fleetCapacity(listOf(asked), health))
+        assertEquals(
+            "Aucune machine ne prend de nouveaux travaux",
+            fleetCapacity(listOf(asked.copy(accepting = false)), health),
+        )
+    }
+
+    @Test
     fun lastingUnreadyAndFleetSummaryMatchTheWeb() {
         val ready = node.copy(slots = 4, availableSlots = 3, occupiedSlots = 1)
         val waiting = ready.copy(executionReady = false)
@@ -311,7 +371,6 @@ class NodesTest {
         val unused =
             ready.copy(local = true, status = "local", lastSeen = null, agents = emptyList())
         assertEquals(NodeHealthState.SETUP, nodeHealth(unused).state)
-        assertEquals(0, fleetSummary(listOf(unused, switchedOff)).attention)
         // Revoked machines leave the summary.
         assertEquals(0, fleetSummary(listOf(ready.copy(revoked = true))).machines)
         assertEquals(3L, slotCapacity(ready.copy(slots = null, runtimeSlots = 3)))
@@ -341,11 +400,11 @@ class NodesTest {
                 lastSeen = 0,
             )
         assertEquals(
-            FleetSummary(machines = 4, connected = 2, usedSlots = 2, totalSlots = 8, attention = 3),
+            FleetSummary(machines = 4, connected = 2),
             fleetSummary(listOf(runner, online, setup, offline), 0, 120_000),
         )
         assertEquals(
-            FleetSummary(machines = 2, connected = 2, usedSlots = 3, totalSlots = 6, attention = 0),
+            FleetSummary(machines = 2, connected = 2),
             fleetSummary(listOf(runner.copy(lastSeen = 120_000), online), 0, 120_000),
         )
     }

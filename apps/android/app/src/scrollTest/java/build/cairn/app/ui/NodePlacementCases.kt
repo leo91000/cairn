@@ -197,7 +197,8 @@ abstract class NodePlacementCases {
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Bureau GPU").fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNodeWithText("2 / 3").assertIsDisplayed()
+            compose.onNodeWithText("2 sur 3 en contact").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("Bureau GPU").performScrollTo()
             compose.onNodeWithText("Natif · admin").assertIsDisplayed()
             compose.onNodeWithText("25 %").assertIsDisplayed()
             compose.onNodeWithText("78 %").assertIsDisplayed()
@@ -206,10 +207,9 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("100 %").assertDoesNotExist()
             capture("node-fleet")
             compose.onNodeWithText("Atelier").performScrollTo().performClick()
-            compose.onNode(hasText("Slots occupés") and hasText("3")).assertExists()
-            compose.onNode(hasText("Slots libres") and hasText("0 / 2")).assertExists()
+            compose.onNode(hasText("Slots occupés") and hasText("3 sur 2")).assertExists()
             compose.onNodeWithText("Aucune mesure récente", substring = true).assertExists()
-            compose.onNodeWithText("6 Gio / 8 Gio").assertExists()
+            compose.onNodeWithText("6 Gio sur 8 Gio").assertExists()
         }
     }
 
@@ -226,8 +226,9 @@ abstract class NodePlacementCases {
             }
             compose.onNode(recovery).performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Desktop").performScrollTo().performClick()
+            showDetails()
             compose
-                .onNodeWithText("4 Kio dédupliqués depuis le démarrage de la node")
+                .onNodeWithText("4 Kio dédupliqués depuis le démarrage de la machine")
                 .performScrollTo()
                 .assertIsDisplayed()
             compose
@@ -235,6 +236,17 @@ abstract class NodePlacementCases {
                 .performScrollTo()
                 .assertIsDisplayed()
         }
+    }
+
+    /** The section's action, beside its title. */
+    private fun showDetails() {
+        compose.onNodeWithText("Détails techniques").performScrollTo()
+        compose.onNodeWithText("Afficher").performScrollTo().performClick()
+    }
+
+    private fun machineAction(label: String) {
+        compose.onNodeWithContentDescription("Actions de la machine").performClick()
+        compose.onNodeWithText(label).performClick()
     }
 
     private fun withFleet(nodes: String, assertions: () -> Unit) {
@@ -406,11 +418,13 @@ abstract class NodePlacementCases {
                     .isNotEmpty()
             }
             compose.onNodeWithText("Natif protégé").performScrollTo().assertExists()
+            compose.onNodeWithContentDescription("Retour").performClick()
             // Zero available slots does not imply every slot is occupied.
             compose.onNodeWithText("Aucun slot disponible").performScrollTo().assertExists()
             compose.onNodeWithText("0 slots libres sur 4 · 1 occupés").assertExists()
             // Lowering the capacity does not erase the count of existing workloads.
             compose.onNodeWithText("0 slots libres sur 2 · 4 occupés").assertExists()
+            compose.onNodeWithText("Machine jetable").performScrollTo().performClick()
             compose
                 .onNodeWithText("privilèges actuels non confirmés", substring = true)
                 .performScrollTo()
@@ -671,11 +685,14 @@ abstract class NodePlacementCases {
                 CairnTheme { if (state.session.authenticated) NodesScreen(vm, state) }
             }
             compose.waitUntil(20000) {
-                compose.onAllNodesWithText("Ajouter une machine").fetchSemanticsNodes().isNotEmpty()
+                compose
+                    .onAllNodesWithContentDescription("Ajouter une machine")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
             }
-            compose.onNodeWithText("Ajouter une machine").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Ajouter une machine").performClick()
             compose.onNodeWithText("Nom de la machine").performTextInput("Desk")
-            compose.onNodeWithText("Exécution native sur l’hôte").performClick()
+            compose.onNodeWithText("Natif").performScrollTo().performClick()
 
             requestEnrollmentCode("native-enrollment", enrolled)
             // Once the machine connects, it is configured first: native execution and people.
@@ -699,7 +716,7 @@ abstract class NodePlacementCases {
             }
             if (!save) {
                 // Dismissed without saving: like the web, the last step is cancelled.
-                compose.onNodeWithContentDescription("Fermer").performClick()
+                compose.onNodeWithText("Annuler").performClick()
                 repeat(6) {
                     compose.mainClock.advanceTimeBy(2_000)
                     elapse(2_000)
@@ -757,8 +774,8 @@ abstract class NodePlacementCases {
             // The storage policy applies to native directories.
             compose.onNodeWithText("Desk").performScrollTo().performClick()
             compose.onNodeWithText("Stockage").performScrollTo().assertExists()
-            compose.onNodeWithText("Détails techniques").performScrollTo().performClick()
-            compose.onNodeWithText("Révoquer").performScrollTo().performClick()
+            showDetails()
+            machineAction("Révoquer")
             compose.onNodeWithText("grep ^/var/lib/cairn-native/", substring = true).assertExists()
             compose.onNodeWithText("Copier la commande").performScrollTo().assertIsDisplayed()
             compose.waitUntil(10000) {
@@ -1560,6 +1577,81 @@ abstract class NodePlacementCases {
     }
 
     @Test
+    fun anotherMachineNeverInheritsTheCodeOfABackendSwitch() {
+        MockWebServer().use { server ->
+            val codes = AtomicInteger()
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val path = request.path!!.substringBefore('?')
+                        val body =
+                            when {
+                                path.endsWith("/nodes/enrollments") -> {
+                                    val backend =
+                                        wireJson
+                                            .parseToJsonElement(request.body.readUtf8())
+                                            .jsonObject["backend"]
+                                    """{"code":"code-${codes.incrementAndGet()}","expiresAt":4102444800000,"installCommand":"curl https://fixture.invalid/install | bash","backend":$backend,"nodeId":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503"}"""
+                                }
+                                path.endsWith("/api/nodes") ->
+                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur test","status":"online","accepting":true,"agents":[]}]"""
+                                path == "/api/installations" -> beaconInstallationsFixture()
+                                path == "/api/account/session" -> beaconAccountFixture("fixture")
+                                path.endsWith("/api/overview") -> installationOverviewFixture()
+                                path.endsWith("/api/projects") -> """{"projects":[]}"""
+                                path.endsWith("/api/agents") -> """{"agents":[]}"""
+                                path.endsWith("/api/mcps") -> """{"mcps":[]}"""
+                                else -> "[]"
+                            }
+                        return MockResponse().setBody(nodeWireFixture(request.path, body))
+                    }
+                }
+            server.start()
+            val vm =
+                CairnViewModel(
+                    ApplicationProvider.getApplicationContext<Application>(),
+                    object : SessionVault {
+                        override fun read(origin: String): String? = null
+
+                        override fun write(origin: String, cookie: String?) {}
+                    },
+                    beaconOrigin = "",
+                )
+            val origin = server.url("/").toString()
+            compose.setContent {
+                val state by vm.state.collectAsStateWithLifecycle()
+                LaunchedEffect(Unit) {
+                    vm.state.first { it.ready }
+                    vm.connect(origin)
+                }
+                CairnTheme { if (state.session.authenticated) NodesScreen(vm, state) }
+            }
+            compose.waitUntil(20000) {
+                compose.onAllNodesWithText("Serveur test").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("Serveur test").performClick()
+            compose.onNodeWithContentDescription("Actions de la machine").performClick()
+            compose.onNodeWithText("Passer en natif").performClick()
+            requestEnrollmentCode("code-1", AtomicBoolean())
+            compose.onNodeWithText("Passer en natif").assertExists()
+
+            repeat(2) { compose.onNodeWithContentDescription("Retour").performClick() }
+            compose.onNodeWithContentDescription("Ajouter une machine").performClick()
+            compose.onNodeWithText("code-1").assertDoesNotExist()
+            compose.onNodeWithText("Ajouter une machine").assertExists()
+            compose.onNodeWithText("Créer un code d’inscription").assertIsNotEnabled()
+
+            // Its own pending code stays readable, under the name it was created for.
+            compose.onNodeWithText("Nom de la machine").performTextInput("Desk")
+            requestEnrollmentCode("code-2", AtomicBoolean())
+            compose.onNodeWithContentDescription("Retour").performClick()
+            compose.onNodeWithContentDescription("Ajouter une machine").performClick()
+            compose.onNodeWithText("code-2").assertExists()
+            compose.onNodeWithText("Desk · VM").assertExists()
+        }
+    }
+
+    @Test
     fun ownerCanEnrollConfigureAndRevokeANode() {
         MockWebServer().use { server ->
             val writes = CopyOnWriteArrayList<Pair<String, JsonObject>>()
@@ -1686,17 +1778,24 @@ abstract class NodePlacementCases {
                 CairnTheme { if (state.session.authenticated) NodesScreen(vm, state) }
             }
             compose.waitUntil(20000) {
-                compose.onAllNodesWithText("Ajouter une machine").fetchSemanticsNodes().isNotEmpty()
+                compose
+                    .onAllNodesWithContentDescription("Ajouter une machine")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
             }
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Serveur test").fetchSemanticsNodes().isNotEmpty()
             }
             // The fleet stays compact until a machine is opened.
+            compose.onNodeWithText("0 slots libres maintenant").assertDoesNotExist()
+            compose.onNodeWithText("Aucune machine ne prend de nouveaux travaux").assertExists()
+            compose.onNodeWithText("1 sur 1 en contact").assertExists()
             compose.onNodeWithText("Stockage").assertDoesNotExist()
             compose.onNodeWithText("Serveur test").performClick()
             compose.onNodeWithText("Stockage").assertExists()
-            compose.onNodeWithText("Serveur test").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Retour").performClick()
             compose.onNodeWithText("Stockage").assertDoesNotExist()
+            capture("nodes")
             compose.onNodeWithText("Serveur test").performScrollTo().performClick()
             compose
                 .onNodeWithText(
@@ -1704,16 +1803,14 @@ abstract class NodePlacementCases {
                     substring = true,
                 )
                 .assertExists()
-            // The fleet summary counts connected machines and slots in use.
-            compose.onNode(hasText("Connectées") and hasText("1 / 1")).assertExists()
-            compose.onNode(hasText("Slots utilisés") and hasText("0 / 4")).assertExists()
-            capture("nodes")
+            compose.onNode(hasText("Slots occupés") and hasText("0 sur 4")).assertExists()
+            capture("machine")
             compose.onNodeWithText("Stockage").performScrollTo().performClick()
             compose.onNodeWithText("Espace libre minimum (Mio)").performTextReplacement("2048")
             compose.onNodeWithText("Cache propre (Mio)").assertDoesNotExist()
             compose.onNodeWithText("Synchroniser toutes les (secondes)").assertDoesNotExist()
             capture("storage")
-            compose.onNodeWithText("Enregistrer").performClick()
+            compose.onNodeWithText("Enregistrer").performSaveAfterTyping()
             compose.waitUntil(10000) {
                 writes.any {
                     it.first ==
@@ -1740,7 +1837,7 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Choisir les agents").assertDoesNotExist()
             compose.onNodeWithText("Aucun agent ne peut exécuter ici.").assertExists()
             compose.onNodeWithText("Aucun agent ne peut la réserver en exclusivité.").assertExists()
-            compose.onNodeWithText("Gérer l’accès depuis les agents ›").assertExists()
+            compose.onNodeWithText("Gérer").assertExists()
             compose.onNodeWithText("Anciens disques : 2 Gio (1 conversation)").assertExists()
             compose.onNodeWithText("Libérer").performScrollTo().performClick()
             compose.waitUntil(10000) {
@@ -1776,8 +1873,8 @@ abstract class NodePlacementCases {
                         .fetchSemanticsNodes()
                         .isEmpty()
             }
-            compose.onNodeWithText("Avancé : délais des machines").performScrollTo().performClick()
-            compose.onNodeWithText("Configurer les délais").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Retour").performClick()
+            compose.onNodeWithText("Délais des machines").performScrollTo().performClick()
             compose.waitUntil(10000) {
                 compose
                     .onAllNodesWithText("Suspension après déconnexion (secondes)")
@@ -1791,11 +1888,11 @@ abstract class NodePlacementCases {
             compose
                 .onNodeWithText("Suspension après déconnexion (secondes)")
                 .performTextReplacement("30")
-            compose.onNodeWithText("Enregistrer").performClick()
+            compose.onNodeWithText("Enregistrer").performSaveAfterTyping()
             compose.waitUntil(10000) {
                 writes.any { it.first == "/api/installations/fixture/api/nodes/settings" } &&
                     compose
-                        .onAllNodesWithText("Délais des machines")
+                        .onAllNodesWithText("Suspension après déconnexion (secondes)")
                         .fetchSemanticsNodes()
                         .isEmpty()
             }
@@ -1807,11 +1904,12 @@ abstract class NodePlacementCases {
                     .jsonPrimitive
                     .int,
             )
+            compose.onNodeWithText("Serveur test").performScrollTo().performClick()
             compose.onNodeWithText("Configurer", substring = false).performScrollTo().performClick()
             compose.onNodeWithText("Budget CPU partagé").performTextReplacement("3")
             compose.onNodeWithText("Slots d’exécution").performTextReplacement("12")
             compose.onNodeWithText("Autoriser Agent test").assertDoesNotExist()
-            compose.onNodeWithText("Enregistrer").performClick()
+            compose.onNodeWithText("Enregistrer").performSaveAfterTyping()
             compose.waitUntil(10000) {
                 writes.any {
                     it.first ==
@@ -1840,7 +1938,10 @@ abstract class NodePlacementCases {
                         }
                         .second
             )
-            compose.onNodeWithText("Révoquer", substring = false).performScrollTo().performClick()
+            compose.waitUntil(10000) {
+                compose.onAllNodesWithText("Budget CPU partagé").fetchSemanticsNodes().isEmpty()
+            }
+            machineAction("Révoquer")
             compose.waitUntil(10000) {
                 compose
                     .onAllNodes(hasText("Confirmer") and isEnabled())
@@ -1856,17 +1957,14 @@ abstract class NodePlacementCases {
             capture("node-revoke-confirm")
             compose.onNodeWithText("Confirmer").assertIsEnabled().performClick()
             compose.waitUntil(10000) {
+                compose.onAllNodesWithText("Révoquées").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("Afficher").performScrollTo().performClick()
+            compose.waitUntil(10000) {
                 compose
-                    .onAllNodesWithText("Afficher les machines révoquées (1)")
+                    .onAllNodesWithText("N’a plus accès", substring = true)
                     .fetchSemanticsNodes()
                     .isNotEmpty()
-            }
-            compose
-                .onNodeWithText("Afficher les machines révoquées (1)")
-                .performScrollTo()
-                .performClick()
-            compose.waitUntil(10000) {
-                compose.onAllNodesWithText("Révoquée").fetchSemanticsNodes().isNotEmpty()
             }
             assertTrue(
                 writes.any {
@@ -1882,7 +1980,7 @@ abstract class NodePlacementCases {
                     ?.jsonPrimitive
                     ?.boolean,
             )
-            compose.onNodeWithText("Ajouter une machine").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Ajouter une machine").performClick()
             compose.onNodeWithText("Nom de la machine").performTextInput("Nouvelle node")
             requestEnrollmentCode("fixture-enrollment", enrolled)
             assertEquals(

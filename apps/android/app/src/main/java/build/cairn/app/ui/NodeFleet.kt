@@ -1,206 +1,99 @@
 package build.cairn.app.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
+import java.util.Date
 import kotlin.math.roundToInt
 
-@Composable
-internal fun FleetOverview(summary: FleetSummary) {
-    SignalCard(Modifier.fillMaxWidth()) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val stacked = maxWidth.value / LocalDensity.current.fontScale < 280
-            FlowRow(
-                Modifier.fillMaxWidth(),
-                maxItemsInEachRow = if (stacked) 1 else 3,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                FleetMetric(
-                    CairnIcons.Server,
-                    "Connectées",
-                    "${summary.connected} / ${summary.machines}",
-                    stacked,
-                    Modifier.weight(1f),
-                )
-                FleetMetric(
-                    CairnIcons.Layers,
-                    "Slots utilisés",
-                    "${summary.usedSlots} / ${summary.totalSlots}",
-                    stacked,
-                    Modifier.weight(1f),
-                )
-                FleetMetric(
-                    CairnIcons.CircleAlert,
-                    "À vérifier",
-                    summary.attention.toString(),
-                    stacked,
-                    Modifier.weight(1f),
-                    if (summary.attention > 0) signal.attention
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+private fun ExecutionNode.isNative() = capabilities.backend == NATIVE_BACKEND
+
+/** The confirmed privileges when known, otherwise the requested ones. */
+private fun ExecutionNode.isAdministrator() =
+    isNative() && (nativeModeObserved?.mode ?: nativeModeRequest?.mode) == "administrator"
+
+/** How conversations run on the machine. */
+internal fun machineRuntime(node: ExecutionNode): String {
+    val runtime =
+        when {
+            node.isAdministrator() -> "Natif · admin"
+            node.isNative() -> "Natif"
+            else -> "VM Firecracker"
         }
-    }
+    return if (node.local) "Runner du master · $runtime" else runtime
 }
 
-@Composable
-private fun FleetMetric(
-    icon: ImageVector,
-    label: String,
-    value: String,
-    stacked: Boolean,
-    modifier: Modifier,
-    tint: Color = MaterialTheme.colorScheme.primary,
-) {
-    FlowRow(
-        modifier.semantics(mergeDescendants = true) {},
-        maxItemsInEachRow = if (stacked) 3 else 1,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Icon(icon, null, Modifier.align(Alignment.CenterVertically).size(18.dp), tint)
-        Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        Text(
-            label,
-            Modifier.align(Alignment.CenterVertically),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
+private fun machineIcon(node: ExecutionNode) =
+    if (node.isNative()) CairnIcons.Terminal else CairnIcons.Server
 
+private fun NodeHealth.alarms() =
+    state == NodeHealthState.OFFLINE || state == NodeHealthState.ATTENTION
+
+private fun slotsLine(node: ExecutionNode) =
+    "${freeSlots(node)} slots libres sur ${slotCapacity(node)} · ${node.occupiedSlots} occupés"
+
+/** One machine of the fleet: its state, what it has left and who may use it. */
 @Composable
 internal fun MachineCard(
     node: ExecutionNode,
     health: NodeHealth,
     live: Boolean,
-    details: @Composable ColumnScope.() -> Unit,
+    open: () -> Unit,
 ) {
-    var expanded by remember(node.id, node.revoked) { mutableStateOf(false) }
-    val colors = MaterialTheme.colorScheme
-    val native = node.capabilities.backend == NATIVE_BACKEND
-    val admin =
-        native && (node.nativeModeObserved?.mode ?: node.nativeModeRequest?.mode) == "administrator"
-
-    val runtime =
-        when {
-            admin -> "Natif · admin"
-            native -> "Natif"
-            else -> "VM Firecracker"
-        }
-
-    val alert = health.state == NodeHealthState.OFFLINE || health.state == NodeHealthState.ATTENTION
-    val toggle =
-        if (node.revoked) Modifier
-        else
-            Modifier.clickable(
-                    role = Role.Button,
-                    onClickLabel = if (expanded) "Masquer les détails" else "Voir les détails",
-                ) {
-                    expanded = !expanded
-                }
-                .semantics { stateDescription = if (expanded) "Dépliée" else "Repliée" }
-
-    SignalCard(Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
-        Column(
-            Modifier.fillMaxWidth().then(toggle).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+    SignalCard(
+        Modifier.fillMaxWidth().testTag("machine-${node.id}"),
+        onClick = open,
+        padding = PaddingValues(16.dp),
+    ) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val stacked = maxWidth.value / LocalDensity.current.fontScale < 240
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (stacked) NodeHealthPill(health)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Column(
-                            Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
+                        // Large text needs the width of the mark.
+                        if (!stacked) RowMark(machineIcon(node))
+                        Column(Modifier.weight(1f)) {
                             Text(
                                 node.name,
                                 style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = FontWeight.SemiBold,
                             )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                val tint = if (admin) signal.warning else colors.onSurfaceVariant
-                                Icon(
-                                    if (native) CairnIcons.Terminal else CairnIcons.Server,
-                                    null,
-                                    Modifier.size(15.dp),
-                                    tint,
-                                )
-                                Text(
-                                    if (node.local) "Runner du master · $runtime" else runtime,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = tint,
-                                )
-                            }
+                            Text(
+                                machineRuntime(node),
+                                style = MaterialTheme.typography.bodySmall,
+                                color =
+                                    if (node.isAdministrator()) signal.warning
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                         if (!stacked) NodeHealthPill(health)
-                        if (!node.revoked)
-                            Icon(
-                                if (expanded) CairnIcons.Up else CairnIcons.Down,
-                                null,
-                                Modifier.size(18.dp),
-                                colors.onSurfaceVariant,
-                            )
                     }
                 }
             }
-
-            if (node.revoked) {
-                Text(
-                    "Cette machine n’a plus accès. Réinscrivez-la avec un nouveau code pour la reconnecter.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                return@Column
-            }
-
-            Text(
-                health.detail,
-                style = MaterialTheme.typography.bodyMedium.copy(lineBreak = LineBreak.Heading),
-                color = if (alert) signal.attention else colors.onSurface,
-            )
-            if (
-                live &&
-                    health.state != NodeHealthState.READY &&
-                    (health.state != NodeHealthState.FULL ||
-                        node.occupiedSlots != slotCapacity(node))
-            ) {
-                Text(
-                    "${freeSlots(node)} slots libres sur ${slotCapacity(node)} · ${node.occupiedSlots} occupés",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                )
-            }
-
+            HealthDetail(node, health, live)
             if (live)
                 node.usage?.let { usage ->
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         UsageMeter(
-                            "RAM",
+                            "Mémoire",
                             usage.memoryMiB,
                             node.limits.memoryMiB.toLong(),
                             Modifier.weight(1f),
@@ -213,50 +106,369 @@ internal fun MachineCard(
                         )
                     }
                 }
+            if (node.agents.isNotEmpty())
+                Text(
+                    if (node.agents.size == 1) "1 agent autorisé"
+                    else "${node.agents.size} agents autorisés",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+        }
+    }
+}
 
-            if (node.agents.isNotEmpty()) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    node.agents.take(3).forEach { AgentAvatar(it.name, it.id, size = 22.dp) }
-                    Text(
-                        if (node.agents.size == 1) "1 agent autorisé"
-                        else "${node.agents.size} agents autorisés",
-                        Modifier.padding(start = 4.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant,
-                    )
+/** Why the machine is in its state, then its slots when the sentence does not count them. */
+@Composable
+private fun HealthDetail(node: ExecutionNode, health: NodeHealth, live: Boolean) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            health.detail,
+            style = MaterialTheme.typography.bodyMedium.copy(lineBreak = LineBreak.Heading),
+            color = if (health.alarms()) signal.attention else MaterialTheme.colorScheme.onSurface,
+        )
+        if (
+            live &&
+                health.state != NodeHealthState.READY &&
+                (health.state != NodeHealthState.FULL || node.occupiedSlots != slotCapacity(node))
+        )
+            Note(slotsLine(node))
+    }
+}
+
+/**
+ * Free slots over the machines taking work, for the « Capacité » section. A pending privilege
+ * request asks for the owner without stopping placements.
+ */
+internal fun fleetCapacity(
+    nodes: List<ExecutionNode>,
+    health: (ExecutionNode) -> NodeHealth,
+): String {
+    val open = nodes.filter {
+        !it.revoked && health(it.copy(nativeModeProposal = null)).state == NodeHealthState.READY
+    }
+    val free = open.sumOf(::freeSlots)
+    return when {
+        open.isEmpty() -> "Aucune machine ne prend de nouveaux travaux"
+        free == 1L -> "1 slot libre maintenant"
+        else -> "$free slots libres maintenant"
+    }
+}
+
+/** What the page of a machine lets its owner do. */
+internal class MachineActions(
+    val configure: () -> Unit,
+    val accept: (Boolean) -> Unit,
+    val storage: () -> Unit,
+    val clean: () -> Unit,
+    val reviewAgents: () -> Unit,
+    val switchBackend: () -> Unit,
+    val revoke: () -> Unit,
+    val release: (ExclusiveReservation) -> Unit,
+    val openChat: (String) -> Unit,
+    val openAgents: () -> Unit,
+    val changed: suspend () -> Unit,
+)
+
+@Composable
+internal fun MachinePage(
+    vm: CairnViewModel,
+    state: Workspace,
+    node: ExecutionNode,
+    health: NodeHealth,
+    live: Boolean,
+    clock: Long?,
+    diagnostics: List<String>,
+    actions: MachineActions,
+    back: () -> Unit,
+) {
+    var menu by remember { mutableStateOf(false) }
+    val administrator = node.nativeModeRequest?.mode == "administrator"
+    SignalPage(
+        node.name,
+        back,
+        Modifier.testTag("machine"),
+        subtitle = machineRuntime(node),
+        action = {
+            if (node.local) Spacer(Modifier.size(48.dp))
+            else
+                Box {
+                    RoundAction("Actions de la machine", CairnIcons.More) { menu = true }
+                    DropdownMenu(menu, { menu = false }) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(if (node.isNative()) "Passer en VM" else "Passer en natif")
+                            },
+                            leadingIcon = { Icon(CairnIcons.Move, null) },
+                            onClick = {
+                                menu = false
+                                actions.switchBackend()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text("Révoquer", color = MaterialTheme.colorScheme.error)
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    CairnIcons.Trash,
+                                    null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                )
+                            },
+                            onClick = {
+                                menu = false
+                                actions.revoke()
+                            },
+                        )
+                    }
                 }
+        },
+    ) {
+        MachineState(node, health, live, clock, diagnostics)
+        node.exclusiveReservation?.let {
+            Spacer(Modifier.height(12.dp))
+            ReservationCard(it, state.busy, actions)
+        }
+
+        SignalSection("Réglages")
+        SwitchRow(
+            "Accepter de nouveaux travaux",
+            if (node.accepting) "" else "Aucune nouvelle exécution ne démarre ici",
+            node.accepting,
+            enabled = !state.busy,
+            change = actions.accept,
+        )
+        RowDivider(0.dp)
+        SignalRow(
+            "Configurer",
+            listOfNotNull(
+                    "${slotCapacity(node)} slots",
+                    "${node.limits.cpu} CPU",
+                    formatMiB(node.limits.memoryMiB.toLong()),
+                    node.tags.joinToString(", ").takeIf { it.isNotEmpty() },
+                )
+                .joinToString(" · "),
+            leading = { RowMark(CairnIcons.Tune) },
+            onClick = actions.configure,
+        )
+        RowDivider()
+        SignalRow(
+            "Stockage",
+            "Au moins ${formatMiB(node.storage.reserveMiB)} ou ${node.storage.reservePercent} % gardés libres",
+            leading = { RowMark(CairnIcons.Layers) },
+            onClick = actions.storage,
+        )
+        if (node.staleDisks.count > 0) {
+            RowDivider()
+            SignalRow(
+                "Anciens disques : ${formatMiB(node.staleDisks.diskMiB)} (${node.staleDisks.count} conversation${if (node.staleDisks.count > 1) "s" else ""})",
+                leading = { RowMark(CairnIcons.Trash) },
+                trailing = { TextButton(onClick = actions.clean) { Text("Libérer") } },
+            )
+        }
+
+        MachineAgents(node, state, actions.openAgents)
+
+        if (node.isNative()) {
+            SignalSection("Droits sur la machine")
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Note("Processus natif · GPU partagé · personnes de confiance")
+                NativeNodeMode(vm, node, actions.changed)
+                if (administrator)
+                    TextButton(onClick = actions.reviewAgents) {
+                        Text("Examiner l’accès administrateur des agents")
+                    }
             }
         }
 
-        if (expanded) {
-            HorizontalDivider()
-            Column(
-                Modifier.fillMaxWidth().padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                if (native)
-                    Text(
-                        "Processus natif · GPU partagé · personnes de confiance",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                details()
-            }
+        MachineDetails(node)
+    }
+}
+
+/** When a machine in contact last reported, on the server's [clock] rather than this phone's. */
+internal fun lastContact(node: ExecutionNode, live: Boolean, clock: Long?): String? =
+    node.lastSeen
+        ?.takeIf { live && !node.local }
+        ?.let { "Dernier contact ${relativeAge(it, clock ?: System.currentTimeMillis())}" }
+
+@Composable
+private fun MachineState(
+    node: ExecutionNode,
+    health: NodeHealth,
+    live: Boolean,
+    clock: Long?,
+    diagnostics: List<String>,
+) {
+    Panel {
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            NodeHealthPill(health)
+            lastContact(node, live, clock)?.let { Note(it) }
+        }
+        HealthDetail(node, health, live)
+        node.maintenance?.let {
+            Note(
+                if (it == "draining")
+                    "Mise en pause et sauvegarde des conversations pour une mise à jour"
+                else "Prête à redémarrer pour la mise à jour"
+            )
+        }
+        node.maintenanceError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        diagnostics.forEach {
+            Text(
+                "• $it",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        if (!live)
+            Note(
+                "Aucune mesure récente. Les valeurs d’utilisation affichées peuvent être anciennes."
+            )
+        CapacityMeter("Slots occupés", node.occupiedSlots, slotCapacity(node), live) {
+            it.toString()
+        }
+        val usage = node.usage
+        if (usage == null) {
+            CapacityLine("Mémoire", formatMiB(node.limits.memoryMiB.toLong()))
+            CapacityLine("Disque", formatMiB(node.limits.diskMiB))
+            Note("Utilisation indisponible")
+        } else {
+            CapacityMeter(
+                "Mémoire",
+                usage.memoryMiB,
+                node.limits.memoryMiB.toLong(),
+                live,
+                ::formatMiB,
+            )
+            CapacityMeter("Disque", usage.diskMiB, node.limits.diskMiB, live, ::formatMiB)
         }
     }
 }
 
 @Composable
-private fun UsageMeter(label: String, used: Long, limit: Long, modifier: Modifier) {
-    val fraction = (used.toFloat() / limit).coerceIn(0f, 1f)
-    val color =
-        when {
-            fraction >= 0.9f -> signal.attention
-            fraction >= 0.75f -> signal.warning
-            else -> MaterialTheme.colorScheme.primary
+private fun ReservationCard(
+    reservation: ExclusiveReservation,
+    busy: Boolean,
+    actions: MachineActions,
+) {
+    val paused = reservation.pausedChatIds.size
+    val s = if (paused == 1) "" else "s"
+    Panel {
+        Text("Réservation exclusive", style = MaterialTheme.typography.titleSmall)
+        Text(exclusiveReservationState(reservation.state))
+        Text(reservation.reason)
+        Text("$paused conversation$s suspendue$s")
+        Text(
+            reservation.expiresAt?.let { "Expire le ${date(it)}" }
+                ?: "Attente jusqu’au ${date(reservation.waitUntil)}"
+        )
+        if (reservation.renewalPending) Text("Prolongation en attente")
+        if (reservation.minimumAvailableMemoryMiB > 0)
+            Text("RAM disponible demandée : ${formatMiB(reservation.minimumAvailableMemoryMiB)}")
+        reservation.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = { actions.openChat(reservation.ownerChatId) }) {
+                Text("Ouvrir la conversation")
+            }
+            OutlinedButton(
+                enabled = !busy && reservation.state in listOf("queued", "acquiring", "acquired"),
+                onClick = { actions.release(reservation) },
+            ) {
+                Text("Libérer la réservation")
+            }
         }
+    }
+}
+
+/** Who can run here and reserve the machine, read-only: grants are set on each agent's page. */
+@Composable
+private fun MachineAgents(node: ExecutionNode, state: Workspace, openAgents: () -> Unit) {
+    // An agent may hold the exclusive grant without being listed as a runner any more.
+    val reservers =
+        node.exclusiveAgents.mapNotNull { id ->
+            node.agents.find { it.id == id }?.name ?: state.agents.find { it.id == id }?.name
+        }
+    SignalSection(
+        "Agents autorisés",
+        node.agents.size,
+        action = "Gérer",
+        onAction = openAgents,
+    )
+    if (node.agents.isEmpty()) Note("Aucun agent ne peut exécuter ici.")
+    node.agents.forEachIndexed { index, agent ->
+        if (index > 0) RowDivider()
+        SignalRow(
+            agent.name,
+            if (agent.allNodes) "Autorisé sur toutes les machines"
+            else "Autorisé sur cette machine",
+            leading = { AgentAvatar(agent.name, agent.id, size = 40.dp) },
+        )
+    }
+    Note(
+        if (reservers.isEmpty()) "Aucun agent ne peut la réserver en exclusivité."
+        else "Peut la réserver en exclusivité : ${reservers.joinToString(", ")}",
+        Modifier.padding(top = 8.dp),
+    )
+}
+
+@Composable
+private fun MachineDetails(node: ExecutionNode) {
+    var technical by rememberSaveable(node.id) { mutableStateOf(false) }
+    SignalSection(
+        "Détails techniques",
+        action = if (technical) "Masquer" else "Afficher",
+        onAction = { technical = !technical },
+    )
+    if (!technical) return
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        node.diskAccounting?.let { disk ->
+            Text(
+                "Capacité disque",
+                Modifier.semantics { heading() },
+                style = MaterialTheme.typography.titleSmall,
+            )
+            Note(
+                "${formatBytes(disk.localBytes)} stockés localement · ${formatBytes(disk.unusedGrantedBytes)} accordés mais inutilisés"
+            )
+            Note("${formatBytes(disk.hostFreeBytes)} libres sur l’hôte")
+            disk.deduplicatedBytes?.let {
+                Note("${formatBytes(it)} dédupliqués depuis le démarrage de la machine")
+            }
+            disk.estimatedStarts?.let {
+                Note("Démarrages estimés avant préparation (8 Gio chacun) · $it")
+            }
+            Note(
+                "Ces mesures se recoupent. Les disques restent sur cette machine ; expiration et suppression libèrent de l’espace. Les conversations en attente passent avant un nouvel agrandissement."
+            )
+        }
+        Note(
+            "Détecté : ${node.capabilities.cpu} CPU · ${formatMiB(node.capabilities.memoryMiB)} RAM · ${formatMiB(node.capabilities.diskMiB)} disque${if (node.isNative()) "" else " · KVM ${if (node.capabilities.kvm) "disponible" else "indisponible"}"}"
+        )
+        if (node.systemTags.isNotEmpty())
+            Note("Tags détectés : ${node.systemTags.joinToString(" · ")}")
+        node.lastSeen?.let { Note("Dernier contact : ${Date(it)}") }
+        node.imageDigest?.let { Note("Version : $it") }
+    }
+}
+
+@Composable
+private fun meterColor(fraction: Float) =
+    when {
+        fraction >= 0.9f -> signal.attention
+        fraction >= 0.75f -> signal.warning
+        else -> MaterialTheme.colorScheme.primary
+    }
+
+private fun share(used: Long, limit: Long) =
+    if (limit <= 0) 0f else (used.toFloat() / limit).coerceIn(0f, 1f)
+
+@Composable
+private fun UsageMeter(label: String, used: Long, limit: Long, modifier: Modifier) {
+    val fraction = share(used, limit)
     Column(modifier, verticalArrangement = Arrangement.spacedBy(5.dp)) {
         FlowRow(
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -270,23 +482,45 @@ private fun UsageMeter(label: String, used: Long, limit: Long, modifier: Modifie
             Text(
                 "${(fraction * 100).roundToInt()} %",
                 style = MaterialTheme.typography.labelMedium,
-                color = color,
+                color = meterColor(fraction),
             )
         }
-        Box(
-            Modifier.fillMaxWidth()
-                .height(5.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-        ) {
-            Spacer(
-                Modifier.fillMaxWidth(fraction).fillMaxHeight().clip(CircleShape).background(color)
-            )
-        }
+        MeterBar(fraction, meterColor(fraction))
     }
 }
 
-/** A node's health: green when it takes work, amber when it waits, coral when it needs you. */
+/** An amount against its limit. Without a recent report, the bar keeps no alarming colour. */
+@Composable
+private fun CapacityMeter(
+    label: String,
+    used: Long,
+    limit: Long,
+    live: Boolean,
+    format: (Long) -> String,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        CapacityLine(label, "${format(used)} sur ${format(limit)}")
+        val fraction = share(used, limit)
+        MeterBar(
+            fraction,
+            if (live) meterColor(fraction) else MaterialTheme.colorScheme.outline,
+        )
+    }
+}
+
+@Composable
+private fun MeterBar(fraction: Float, color: androidx.compose.ui.graphics.Color) {
+    Box(
+        Modifier.fillMaxWidth()
+            .height(5.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+    ) {
+        Spacer(Modifier.fillMaxWidth(fraction).fillMaxHeight().clip(CircleShape).background(color))
+    }
+}
+
+/** A machine's health: green when it takes work, amber when it waits, coral when it needs you. */
 @Composable
 private fun NodeHealthPill(health: NodeHealth) {
     val (container, content) =
@@ -304,7 +538,7 @@ private fun NodeHealthPill(health: NodeHealth) {
 }
 
 @Composable
-internal fun CapacityLine(label: String, value: String) {
+private fun CapacityLine(label: String, value: String) {
     FlowRow(
         Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
         horizontalArrangement = Arrangement.SpaceBetween,

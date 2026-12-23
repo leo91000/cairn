@@ -88,7 +88,7 @@ private fun rememberProjectsFailure(vm: CairnViewModel): Boolean {
 
 /** A list never read: still on its way, or refused for now. */
 @Composable
-private fun Unlisted(unavailable: String, failed: Boolean) {
+internal fun Unlisted(unavailable: String, failed: Boolean) {
     if (failed) Note("$unavailable Nouvel essai dans quelques instants.")
     else LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 12.dp))
 }
