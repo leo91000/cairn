@@ -3,6 +3,7 @@ package build.cairn.app.data
 import android.app.Application
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -195,7 +196,8 @@ internal constructor(
     val firstMessages = mutableMapOf<String, FirstMessage>()
 
     /** Drafts of the first messages being sent: no other page may pick them up meanwhile. */
-    val sendingDrafts = mutableSetOf<String>()
+    var sendingDrafts by mutableStateOf(emptySet<String>())
+        private set
 
     /** Changes when a message was sent after its page closed, so a reopened page drops it. */
     var sentDrafts by mutableIntStateOf(0)

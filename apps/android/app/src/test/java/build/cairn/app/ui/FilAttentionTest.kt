@@ -1,17 +1,22 @@
 package build.cairn.app.ui
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.Chat
 import build.cairn.contracts.ChatRequester
@@ -113,5 +118,31 @@ class FilAttentionTest {
                 }
             )
             .assertWidthIsEqualTo(760.dp)
+    }
+
+    @Test
+    fun `rows name who asks when there is no project`() {
+        val question = Chat(id = "1", title = "Un", agentName = "Designer", pendingQuestions = 1)
+        val items = buildFeed(listOf(question)).all
+        compose.setContent {
+            CairnTheme { Column { items.forEach { FeedRow(item = it, now = 5, onClick = {}) } } }
+        }
+
+        compose.onNodeWithText("Designer", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h700dp-mdpi")
+    fun `large text leaves the title its width`() {
+        val title = "Compte à reconnecter"
+        val item = buildFeed(listOf(Chat(id = "1", title = title, status = "failed"))).all.single()
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = 2f)) {
+                CairnTheme { Column { FeedRow(item = item, now = 5, onClick = {}) } }
+            }
+        }
+
+        compose.onNodeWithText(title, useUnmergedTree = true).assertWidthIsAtLeast(200.dp)
+        compose.onNodeWithContentDescription("Voir : $title").assertIsDisplayed()
     }
 }

@@ -830,7 +830,11 @@ internal fun ChatPage(
                         ?: api.createChat(
                                 CreateChatInput(
                                     agentId = agent,
-                                    projectId = project.ifEmpty { null },
+                                    // A project deleted since is shown, and sent, as every project.
+                                    projectId =
+                                        project.takeIf { chosen ->
+                                            state.projects.any { it.id == chosen }
+                                        },
                                 )
                             )
                             .id
@@ -1200,7 +1204,7 @@ internal fun ChatPage(
                 )
         }
     val otherDrafts =
-        remember(draftKey, usableAgents) {
+        remember(draftKey, usableAgents, vm.sendingDrafts) {
             if (id != null) emptyList()
             else otherNewDrafts(vm.chatDrafts - vm.sendingDrafts, draftKey)
         }

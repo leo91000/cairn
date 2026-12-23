@@ -537,19 +537,24 @@ private fun WorkspaceApp(
     }
 
     /**
-     * A link to a dock destination selects its tab instead of stacking it on another one, and shows
-     * that very page: what was open in the tab only returns when the tab itself is tapped.
+     * A link to a dock destination selects its tab and shows that very page, above whatever was
+     * left open there: an unsaved editor stays one step back.
      */
     fun follow(target: String) {
-        when {
-            target !in topLevel -> nav.navigate(target)
-            target == "fil" -> navigate(target)
-            nav.currentDestination?.route != tabRoot(target) ->
-                nav.navigate(target) {
-                    popUpTo("fil") { saveState = true }
-                    launchSingleTop = true
-                }
+        if (target !in topLevel || target == "fil") {
+            if (target == "fil") navigate(target) else nav.navigate(target)
+            return
         }
+
+        val root = tabRoot(target)
+        if (nav.currentDestination?.route == root) return
+        dockScroll.show()
+        nav.navigate(target) {
+            popUpTo("fil") { saveState = true }
+            launchSingleTop = true
+            restoreState = true
+        }
+        if (nav.currentDestination?.route != root) nav.navigate(target)
     }
 
     /** Every new conversation unfolds over the page behind it, in the Fil's project by default. */
@@ -930,7 +935,7 @@ private fun WorkspaceApp(
                                         state,
                                         entry.arguments?.getString("id").orEmpty(),
                                         openChat = { nav.navigate("chat/$it") },
-                                        openAgents = { navigate("agents") },
+                                        openAgents = { follow("agents") },
                                         openRules = {
                                             nav.navigate("rules?instance=${segment(it)}")
                                         },
@@ -942,7 +947,7 @@ private fun WorkspaceApp(
                                         vm,
                                         state,
                                         openChat = { nav.navigate("chat/$it") },
-                                        openAgents = { navigate("agents") },
+                                        openAgents = { follow("agents") },
                                     )
                                 }
                             composable("settings") {

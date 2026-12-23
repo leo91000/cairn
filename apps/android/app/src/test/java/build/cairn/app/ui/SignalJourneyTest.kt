@@ -1,6 +1,7 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -34,6 +35,7 @@ class SignalJourneyTest {
     }
 
     @get:Rule val compose = createComposeRule()
+    private var pressBack: () -> Unit = {}
 
     private val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
     private val now = System.currentTimeMillis()
@@ -282,6 +284,9 @@ class SignalJourneyTest {
                     vm.state.first { it.ready }
                     vm.connect(server.url("/").toString())
                 }
+                pressBack =
+                    checkNotNull(LocalOnBackPressedDispatcherOwner.current)
+                        .onBackPressedDispatcher::onBackPressed
                 CairnTheme("light") { CairnApp(vm = vm) }
             }
             try {
@@ -370,7 +375,7 @@ class SignalJourneyTest {
         ) {
             waitText("Attendre le quota")
             compose.onNodeWithTag("fil-section-waiting").assertTextContains("Prévues")
-            compose.onNodeWithText("En attente de quota").assertExists()
+            compose.onNodeWithText("En attente de quota · Agent").assertExists()
             compose.onNodeWithTag("fil-section-live").assertDoesNotExist()
             compose
                 .onAllNodesWithTag("chat-working-avatar", useUnmergedTree = true)
@@ -722,6 +727,49 @@ class SignalJourneyTest {
         compose.onAllNodes(result).onLast().performClick()
         waitDescription("Discuter avec cet agent")
         waitSelected("Agents")
+        // The tab now keeps the list; the page left open is one step back.
+        compose.onNodeWithContentDescription("Fil").performClick()
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitDescription("Discuter avec cet agent")
+    }
+
+    @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `a link to the agents drops neither editor`() = journey {
+        fun tab(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
+        fun rename(agent: String, name: String) {
+            compose.onNodeWithText(agent).performClick()
+            waitText("Identité & instructions")
+            compose.onNodeWithText("Identité & instructions").performScrollTo().performClick()
+            waitField(agent)
+            compose.onNode(hasSetTextAction() and hasText(agent)).performTextReplacement(name)
+        }
+        waitText("Choisir la pagination")
+        tab("Agents")
+        waitDescription("Discuter avec cet agent")
+        rename("Designer", "Atelier graphique")
+        tab("Réglages")
+        waitTag("settings-home-title")
+        compose
+            .onNode(hasText("Agents") and hasClickAction() and isSelectable().not())
+            .performScrollTo()
+            .performClick()
+        waitDescription("Discuter avec cet agent")
+        rename("Agent principal", "Chef")
+        tab("Fil")
+        waitText("Choisir la pagination")
+        tab("Agents")
+        waitField("Chef")
+
+        tab("Agents")
+        waitText("Règles utilisant cet agent ›")
+        tab("Agents")
+        waitText("Quitter sans enregistrer ?")
+        compose.onNodeWithText("Quitter").performClick()
+        waitDescription("Discuter avec cet agent")
+        compose.runOnUiThread { pressBack() }
+        waitField("Atelier graphique")
     }
 
     @Test

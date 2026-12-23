@@ -940,14 +940,14 @@ private fun FeedKind.action(canReconnect: Boolean): String? =
 
 /** The line under a title: the reason first when the row has one, then where the work happens. */
 private fun FeedItem.detail(): Pair<String?, String?> {
-    val place = project?.ifBlank { null }
+    val place = project?.ifBlank { null } ?: agent
     return when (kind) {
         FeedKind.QUESTION,
         FeedKind.RECONNECT,
         FeedKind.FAILED_CHAT,
         FeedKind.REVIEW -> subtitle to place
         FeedKind.WAITING_CHAT,
-        FeedKind.SNOOZED -> null to subtitle
+        FeedKind.SNOOZED -> null to if (place in subtitle) subtitle else "$subtitle · $place"
         FeedKind.UNREAD_CHAT ->
             statusLabel.takeUnless { finished } to
                 (preview?.ifBlank { null } ?: context(agent, project))
@@ -1002,6 +1002,9 @@ internal fun FeedRow(
     canReconnect: Boolean = true,
 ) {
     val haptics = LocalHapticFeedback.current
+    val action = item.kind.action(canReconnect)
+    // Beside the title, a large button would leave it only a few letters.
+    val largeText = LocalDensity.current.fontScale >= 1.5f
     val line = MaterialTheme.colorScheme.outlineVariant
     val avatar = if (nested) 30.dp else 40.dp
     val start = if (nested) 48.dp else 20.dp
@@ -1032,6 +1035,10 @@ internal fun FeedRow(
                     val descriptions =
                         listOfNotNull(
                             item.statusLabel.takeIf { item.finished },
+                            // The result's first lines take the place of who worked, and where.
+                            context(item.agent, item.project).takeIf {
+                                item.kind == FeedKind.UNREAD_CHAT && !item.preview.isNullOrBlank()
+                            },
                             requesterLabel.takeIf { nested && depth == 1 },
                         )
                     if (descriptions.isNotEmpty())
@@ -1093,9 +1100,11 @@ internal fun FeedRow(
                     requesterLabel?.let {
                         FeedNote("↳ $it", Modifier.testTag("fil-requester"))
                     }
+                if (action != null && largeText)
+                    RowAction(action, item.title, item.kind == FeedKind.QUESTION, onClick)
             }
-            val action = item.kind.action(canReconnect)
-            if (action != null)
+            if (action != null && largeText) Unit
+            else if (action != null)
                 RowAction(action, item.title, item.kind == FeedKind.QUESTION, onClick)
             else {
                 Spacer(Modifier.width(8.dp))
