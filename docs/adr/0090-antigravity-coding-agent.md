@@ -260,18 +260,19 @@ requires explicit action. A structured violation of the Gemini API daily quota
 also constitutes a confirmed quota refusal.
 
 For a temporary capacity refusal or rate limit, Cairn keeps the validated
-`AGY_ERROR` diagnostic fields. If ACP surfaces the error in a response chunk, Cairn
-verifies that the same diagnostic arrived on the `agy` process's error stream
-during the prompt. It redirects native diagnostics to that stream with
-`--log-file /dev/stderr`. Starting with 1.6.3, the chunk can replace the error with
-a message for the user, such as "You have exhausted your quota on this model.";
-Cairn then reads the reason and reset time from the last executor error logged for
-that prompt. A logged executor error that no warning accounts for fails the turn
-and requires a new message. So does a final warning without a logged error when
-the reply has no token usage or the log was cut after it. With usage and an intact
-log, that text is an answer. Subagents share the log, and a failed one can wake the
-main agent after its own refusal. Once one starts, any warning in the turn can
-be a refusal, and an unaccounted error does not fail an answered turn. Confirming a refusal or account exhaustion requires
+`AGY_ERROR` diagnostic fields. If ACP surfaces the error in a response chunk,
+Cairn verifies that the same diagnostic arrived on the `agy` process's error
+stream during the prompt. It redirects native diagnostics to that stream with
+`--log-file /dev/stderr`. Starting with 1.6.3, the chunk can replace the error
+with a message for the user, such as "You have exhausted your quota on this
+model."; Cairn then reads the reason and reset time from the last executor error
+logged for that prompt. A logged executor error that no warning accounts for fails
+the turn and requires a new message. So does a final warning without a logged
+error when the reply has no token usage or the log was cut after it. With usage
+and an intact log, that text is an answer. Subagents share the log, and a failed
+one can wake the main agent after its own refusal. Once one starts or resumes, any
+warning in the turn can be a refusal, and an unaccounted error does not fail a
+turn that ends with an answer. Confirming a refusal or account exhaustion requires
 this native diagnostic. A corrupted structured diagnostic prevents automatic
 retry. A warning corroborated by a truncated diagnostic signals turn failure and
 requires a new message. Cairn tracks bounded retry of a confirmed failed turn. An

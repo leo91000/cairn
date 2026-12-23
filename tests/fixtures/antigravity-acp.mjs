@@ -137,14 +137,20 @@ async function main() {
           const quota = warning.replace('reason:MODEL_CAPACITY_EXHAUSTED', 'metadata:map[quotaResetTimeStamp:2030-11-28T08:35:49Z] reason:QUOTA_EXHAUSTED')
           const log = error => process.stderr.write(record.replace(warning, error))
           const usage = { inputTokens: 3, outputTokens: 4 }
-          const launch = status => update({
+          const launch = (status, name = 'invoke_subagent') => update({
             sessionUpdate: 'tool_call',
             toolCallId: 'launch-1',
-            name: 'invoke_subagent',
+            // Real releases name native tools only in the title.
+            title: `Run ${name}`,
             kind: 'other',
             status,
             rawInput: { Role: 'Reviewer', Prompt: 'Review the diff.' },
           })
+          const overflow = () => {
+            for (let i = 0; i < 200; i++)
+              process.stderr.write(`E1201 12:00:00.000001   321 noise.go:1] ${'x'.repeat(1000)}\n`)
+          }
+
           const cases = {
             'quota': () => {
               log(quota)
@@ -185,10 +191,16 @@ async function main() {
               say('All done.')
             },
             'late-silent': () => {},
-            'early-overflow': () => {
-              for (let i = 0; i < 200; i++)
-                process.stderr.write(`E1201 12:00:00.000001   321 noise.go:1] ${'x'.repeat(1000)}\n`)
+            'early-overflow': async () => {
+              overflow()
+              // Cairn reads both streams at once: let it drain the log first.
+              await delay(500)
               say(`\n⚠ ${message}\n`)
+            },
+            'late-overflow': async () => {
+              say(`\n⚠ ${message}\n`)
+              await delay(200)
+              overflow()
             },
             'failed-launch': () => {
               launch('failed')
@@ -201,9 +213,9 @@ async function main() {
             },
             'subagent-woke-main': () => {
               launch('completed')
-              log(quota)
+              log(quota.replace('map[quota', 'map[quotaResetDelay:2h1.5s quota'))
               say(`\n⚠ ${message}\n`)
-              log(quota)
+              log(quota.replace('map[quota', 'map[quotaResetDelay:2h1.1s quota'))
               say(`\n⚠ ${message}\n`)
             },
             'subagent-then-answer': () => {
@@ -212,15 +224,45 @@ async function main() {
               say(`\n⚠ ${message}\n`)
               say('The reviewer finished.')
             },
+            'subagent-late-log': () => {
+              launch('completed')
+              say(`\n⚠ ${message}\n`)
+              say('The reviewer finished.')
+            },
+            'subagent-unmatched': () => {
+              launch('completed')
+              log(quota)
+              say(`\n⚠ agent executor error: ${warning}\n`)
+            },
+            'subagent-resumed': () => {
+              launch('completed', 'send_message')
+              log(quota)
+              say('The reviewer failed.')
+            },
+            // The delay lets the test queue a second prompt.
+            'start-swarm': async () => {
+              launch('completed', 'swarm')
+              await delay(1500)
+              say('Started.')
+            },
+            'start-subagent': async () => {
+              launch('completed')
+              await delay(1500)
+              say('Started.')
+            },
+            'earlier-subagent': () => {
+              log(quota)
+              say('Second answer.')
+            },
             'subagent': () => {
               launch('completed')
               log(quota)
               say('The reviewer failed.')
             },
           }
-          cases[presented]()
+          await cases[presented]()
           respond({ stopReason: 'end_turn', ...(['unrecorded', 'late-silent'].includes(presented) ? {} : { usage }) })
-          if (presented === 'late-silent') {
+          if (['late-silent', 'subagent-late-log'].includes(presented)) {
             await delay(200)
             log(quota)
           }
@@ -1161,6 +1203,9 @@ async function main() {
     // The worker can flush its last diagnostic when the ACP client finishes writing.
     if (interruptedPrompt?.compact && existsSync('compact-late-quota'))
       reportCompactQuota()
+    // A slow exit must still fit in the stop budget.
+    if (interruptedPrompt?.compact && existsSync('compact-completed'))
+      await delay(500)
   }
 }
 

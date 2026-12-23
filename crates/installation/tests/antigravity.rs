@@ -3262,6 +3262,7 @@ async fn presented_acp_warnings_report_the_logged_provider_error() {
         ("after-literal", "usage_limit_reached"),
         ("subagent-woke-main", "usage_limit_reached"),
         ("subagent-then-answer", "usage_limit_reached"),
+        ("subagent-late-log", "usage_limit_reached"),
         ("detailed", "antigravity_model_capacity"),
     ] {
         let root = TempDir::new().unwrap();
@@ -3301,8 +3302,10 @@ async fn unproven_acp_provider_errors_fail_closed() {
         "unknown-format",
         "silent",
         "late-silent",
+        "late-overflow",
         "failed-launch",
         "subagent-silent",
+        "subagent-unmatched",
     ] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
@@ -3334,6 +3337,7 @@ async fn acp_answers_that_resemble_provider_warnings_complete() {
         ),
         ("literal-then-tool", "All done."),
         ("subagent", "The reviewer failed."),
+        ("subagent-resumed", "The reviewer failed."),
     ] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
@@ -3342,7 +3346,7 @@ async fn acp_answers_that_resemble_provider_warnings_complete() {
 
         let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", &prompt)).await;
 
-        result.unwrap();
+        assert!(result.is_ok(), "{case}: {result:?}");
         assert!(!events.iter().any(|e| e["type"] == "turn.failed"));
         let items: Vec<_> = events
             .iter()
@@ -3353,6 +3357,55 @@ async fn acp_answers_that_resemble_provider_warnings_complete() {
         if case == "literal-then-tool" {
             assert!(text(items[0], "text").contains("You have exhausted"));
             assert_eq!(items[1]["type"], "command_execution");
+        }
+    }
+}
+
+#[tokio::test]
+async fn acp_subagents_that_outlive_a_prompt_explain_later_provider_errors() {
+    for (version, start, outlives) in [
+        ("1.6.2", "start-swarm", true),
+        ("1.5.21", "start-subagent", true),
+        ("1.6.2", "start-subagent", false),
+    ] {
+        let root = TempDir::new().unwrap();
+        let wrapper = root.path().join("agy-version.sh");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nCAIRN_AGY_FIXTURE_VERSION={version} exec '{}' \"$@\"\n",
+                common::fixture("antigravity-acp.mjs")
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let s = service_with(&root, &wrapper.to_string_lossy()).await;
+        connect(&s, "gemini", KEY).await;
+        let prompt = format!("fixture:acp-presented={start}");
+
+        let mut steered = false;
+        let (result, events) = run_with(&s, plan(&root, "gemini-4-neon-high", &prompt), |event| {
+            if event["type"] == "item.started" && !steered {
+                steered = true;
+                write_inbox(
+                    &root,
+                    &json!([{ "id": "steer", "text": "fixture:acp-presented=earlier-subagent" }]),
+                );
+            }
+        })
+        .await;
+
+        assert!(delivered(&events, "steer"), "{version} {start}: {events:?}");
+        if outlives {
+            result.unwrap();
+            let answers = completed(&events, "agent_message");
+            assert_eq!(text(answers.last().unwrap(), "text"), "Second answer.");
+        } else {
+            assert_eq!(
+                result.unwrap_err().code.as_deref(),
+                Some("antigravity_error"),
+                "{version} {start}"
+            );
         }
     }
 }

@@ -2020,7 +2020,10 @@ async fn execute(
             )
             .await;
             let session = match opened {
-                Ok(session) => session,
+                Ok(mut session) => {
+                    session.settles_subagents = launched.settles_subagents;
+                    session
+                }
                 Err(error) => {
                     group.stop();
                     let _ = child.wait().await;

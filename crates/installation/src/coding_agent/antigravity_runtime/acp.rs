@@ -1,4 +1,4 @@
-use super::{GEMINI, GOOGLE_CLOUD, hook::Mode, turn};
+use super::{GEMINI, GOOGLE_CLOUD, failure, hook::Mode, turn};
 use crate::{
     attachments,
     coding_agent::acp::{Client, Message, PreparedRequest, RequestResult, SESSION_ID_MISMATCH},
@@ -67,19 +67,25 @@ pub(super) enum Compaction {
     Refused(Value),
 }
 
-#[derive(PartialEq, Eq)]
 pub(super) enum NativeWarning {
     Complete(String),
     Incomplete,
 }
 
 impl NativeWarning {
-    /// A prompt that keeps failing the same way still has one known reason.
-    fn after(self, later: Option<Self>) -> Self {
-        match later {
-            Some(later) if later != self => Self::Incomplete,
-            _ => self,
-        }
+    /// Combines a warning with a later one from the same prompt. Repeated quota
+    /// refusals can differ in their countdown, so the latest one applies.
+    fn followed_by(self, later: Option<Self>) -> Self {
+        let Some(later) = later else {
+            return self;
+        };
+        let same = match (&self, &later) {
+            (Self::Complete(first), Self::Complete(last)) => {
+                first == last || (failure::reports_quota(first) && failure::reports_quota(last))
+            }
+            _ => false,
+        };
+        if same { later } else { Self::Incomplete }
     }
 }
 
@@ -180,8 +186,10 @@ pub(super) struct Session {
     next_step: i64,
     stderr: Arc<WorkerStderr>,
     native_disk_diagnostics: bool,
-    /// Swarm workers can outlive the prompt that started them.
-    launched_swarm: bool,
+    /// Whether agy keeps a prompt open until its `invoke_subagent` children end.
+    pub settles_subagents: bool,
+    /// Whether subagents can still work after the prompt that started them.
+    lasting_subagents: bool,
 }
 
 /// The subprocess stderr pipe corroborates native warnings rendered into ACP
@@ -267,7 +275,9 @@ impl WorkerStderr {
             }
         }
         // A presented warning cannot show whether its record is complete.
-        let presented = matches!(text.last(), Some(DeferredText::Presented(_)));
+        let presented = text
+            .iter()
+            .any(|chunk| matches!(chunk, DeferredText::Presented(_)));
         let total = expected.values().sum::<usize>() + usize::from(presented || text.is_empty());
         // The two subprocess pipes are drained independently. A reply can
         // arrive just before the corresponding stderr records are read.
@@ -314,6 +324,8 @@ struct Prompt {
     /// Subagents share the worker log, and can wake the main agent after a
     /// provider error ended its own work.
     subagents: bool,
+    /// A summary has no answer text, and must release the worker promptly.
+    compacting: bool,
 }
 
 impl Prompt {
@@ -589,7 +601,8 @@ impl Session {
             next_step: 0,
             stderr,
             native_disk_diagnostics: plan["backend"] == "native",
-            launched_swarm: false,
+            settles_subagents: true,
+            lasting_subagents: false,
         })
     }
 
@@ -608,6 +621,9 @@ impl Session {
         // Discard setup diagnostics before correlating the single prompt.
         while errors.try_recv().is_ok() {}
         self.dispatch(request).await?;
+        if let Some(prompt) = &mut self.pending {
+            prompt.compacting = true;
+        }
         let mut cancelling = false;
         let mut unexpected_activity = false;
         loop {
@@ -733,7 +749,8 @@ impl Session {
             deferred_text: Vec::new(),
             deferred_bytes: 0,
             evictions: 0,
-            subagents: self.launched_swarm,
+            subagents: self.lasting_subagents,
+            compacting: false,
         });
         Ok(())
     }
@@ -830,7 +847,7 @@ impl Session {
                 && let Some(warning) = executor_warning(delta)
                 && let Some(matched) = take_worker_warning(&mut errors, warning)
             {
-                refusal = Some(matched.after(refusal));
+                refusal = Some(matched.followed_by(refusal));
                 delta.clear();
             }
         }
@@ -841,7 +858,7 @@ impl Session {
             if let DeferredText::Presented(delta) = chunk
                 && let Some(error) = errors.pop()
             {
-                refusal = Some(error.into_warning().after(refusal));
+                refusal = Some(error.into_warning().followed_by(refusal));
                 delta.clear();
             }
         }
@@ -858,7 +875,8 @@ impl Session {
                 && (!reply["usage"].is_object() || self.stderr.evictions() > prompt.evictions);
             // An unclaimed error means agy reported it in an unknown format,
             // unless a subagent failed and the main agent still answered.
-            let answered = !prompt.answer.trim().is_empty() || !prompt.deferred_text.is_empty();
+            let answered = !ends_with_warning
+                && (!prompt.answer.trim().is_empty() || !prompt.deferred_text.is_empty());
             let unclaimed = !errors.is_empty() && !(prompt.subagents && answered);
             if unverifiable || unclaimed {
                 refusal = Some(NativeWarning::Incomplete);
@@ -1039,11 +1057,14 @@ impl Session {
                         }
 
                         let step = tool_step(tool.index, call, self.native_disk_diagnostics);
-                        // The call completes once its child starts.
+                        // These calls complete once the child starts or resumes.
                         if step["state"] == "DONE" {
                             let tool_name = text(&step, "tool_name");
-                            self.launched_swarm |= tool_name == "swarm";
-                            prompt.subagents |= matches!(tool_name, "invoke_subagent" | "swarm");
+                            let starts =
+                                matches!(tool_name, "invoke_subagent" | "send_message" | "swarm");
+                            prompt.subagents |= starts;
+                            self.lasting_subagents |=
+                                starts && (tool_name == "swarm" || !self.settles_subagents);
                         }
                         let changes = if !was_terminal || update["content"].is_array() {
                             file_changes(tool.index, call, &mut tool.file_changes)
@@ -1123,7 +1144,7 @@ impl Session {
                 let completed = result.as_ref().ok().filter(|_| status == "SUCCESS");
                 let answered = !prompt.answer.trim().is_empty()
                     && completed.is_some_and(|reply| reply["usage"].is_object());
-                let wait = if answered && prompt.deferred_text.is_empty() {
+                let wait = if (answered || prompt.compacting) && prompt.deferred_text.is_empty() {
                     Duration::from_millis(50)
                 } else {
                     Duration::from_secs(1)
@@ -1594,7 +1615,7 @@ fn titled_tool(title: &str) -> &str {
         .find_map(|prefix| title.strip_prefix(prefix))
         .map(|rest| rest.strip_suffix('?').unwrap_or(rest));
     match tool {
-        Some(tool @ ("invoke_subagent" | "swarm")) => tool,
+        Some(tool @ ("invoke_subagent" | "send_message" | "swarm")) => tool,
         _ => title,
     }
 }
@@ -1759,6 +1780,7 @@ mod tests {
             ("Run invoke_subagent", "invoke_subagent"),
             ("Running invoke_subagent", "invoke_subagent"),
             ("Run invoke_subagent?", "invoke_subagent"),
+            ("Run send_message", "send_message"),
             ("Run swarm", "swarm"),
             ("Run view_file", "Run view_file"),
             ("Run the tests", "Run the tests"),
