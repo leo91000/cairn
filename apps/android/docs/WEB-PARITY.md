@@ -880,7 +880,7 @@ Android's pages outside the workspace (`AuthScreens.kt`) differ from the web's i
   offer the same way back in. « Autre compte » forgets them. No credential is kept.
 - While GitHub is open in the browser, a page waits for it. Its link works once, so
   « Rouvrir GitHub » starts the sign-in over.
-- After a first sign-in with a code, a passkey is proposed when the server supports them and
+- After a sign-in with a code, a passkey is proposed when the server supports them and
   the account has none. « Plus tard » is remembered for that account on the device.
 - An account without an installation gets three ways in, which open Beacon in the browser:
   install Cairn, link an installation, or accept an invitation. Sign-in methods,

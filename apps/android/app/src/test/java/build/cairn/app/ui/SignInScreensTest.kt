@@ -51,6 +51,7 @@ class SignInScreensTest {
         @Volatile var passkeys = false
         @Volatile var proven = true
         @Volatile var reachable = true
+        @Volatile var throttled = false
         @Volatile var installations = "[]"
         @Volatile var methods = """{"id":"email","kind":"email","label":"alice@example.test"}"""
 
@@ -76,7 +77,9 @@ class SignInScreensTest {
                         methods = methods.substringBefore(",{")
                         json("{}")
                     } else refused(403, "Confirm your identity before continuing")
-                "/account/email-code" -> json("""{"challenge":"challenge"}""")
+                "/account/email-code" ->
+                    if (throttled) refused(429, "Trop de demandes")
+                    else json("""{"challenge":"challenge"}""")
                 "/account/reauth/email" -> {
                     proven = true
                     json("{}")
@@ -85,7 +88,7 @@ class SignInScreensTest {
                     if ("12345678" in body) {
                         signedIn = true
                         json(session).addHeader("Set-Cookie", "cairn_session=a; Path=/; HttpOnly")
-                    } else refused(400, "Code refusé")
+                    } else refused(401, "Code refusé")
                 "/account/oauth/github/start" ->
                     json(
                         """{"challenge":"c","secret":"s","url":"${request.requestUrl!!.resolve("/api/account/oauth/github/native/browser?token=launch")}"}"""
@@ -286,6 +289,7 @@ class SignInScreensTest {
                 installations = """[{"id":"home","name":"Maison","role":"owner","online":true}]"""
             }
         ) { beacon, vm ->
+            shown(hasContentDescription("Continuer avec une passkey"))
             askForACode()
             codeField.performTextInput("12345678")
             shown(hasText("Créer ma passkey") and isEnabled())
@@ -301,6 +305,23 @@ class SignInScreensTest {
             compose.onNodeWithText("Créer ma passkey").performClick()
             until { vm.passkeyOffer.value == null }
             compose.onNodeWithText("La prochaine fois, sans code").assertDoesNotExist()
+            assertEquals(
+                "Le délai est passé. Créez votre passkey depuis Compte et connexion.",
+                vm.state.value.notice,
+            )
+        }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xhdpi", fontScale = 1.5f)
+    fun aRefusedCodeRequestIsReadableOnASmallScreen() =
+        journey(Beacon().apply { throttled = true }) { _, _ ->
+            shown(hasContentDescription("Adresse e-mail"))
+            compose
+                .onNodeWithContentDescription("Adresse e-mail")
+                .performTextInput("alice@example.test")
+            compose.onNodeWithContentDescription("Recevoir un code").performClick()
+            shown(hasText("Trop de demandes"))
+            compose.onNodeWithText("Trop de demandes").assertIsDisplayed()
         }
 
     @Test

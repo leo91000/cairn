@@ -392,6 +392,8 @@ private fun WelcomeStep(
         header = {
             if (typing) RoundAction("Retour", CairnIcons.Back) { focus.clearFocus() }
         },
+        // An answer that arrives under the fold comes into view.
+        scrollToEnd = state.error,
         dock = {
             EmailDock(
                 email,
@@ -1020,7 +1022,9 @@ internal fun NoInstallationScreen(vm: CairnViewModel, state: Workspace) {
                 }
             }
         },
+        scrollToEnd = state.error,
         bottom = {
+            if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             state.error?.let { ErrorNotice(it, vm::clearMessage) }
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1059,7 +1063,7 @@ internal fun NoInstallationScreen(vm: CairnViewModel, state: Workspace) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             FirstStep(
                 "Installer Cairn sur une machine",
-                "Linux x86-64 avec Docker. Une seule commande, à copier dans le navigateur.",
+                "Linux x86-64 avec Docker et KVM. Une seule commande, à copier dans le navigateur.",
                 CairnIcons.Terminal,
                 advised = true,
             ) {

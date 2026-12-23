@@ -119,7 +119,10 @@ fun AccountSettings(vm: CairnViewModel, state: Workspace) {
                 leading = { ProviderMark(provider) },
                 enabled = !state.busy,
             ) {
-                change { signIn(provider, credentials) }
+                change {
+                    signIn(provider, credentials)
+                    methods = accountMethods()
+                }
             }
         }
         if (state.signInProvider != null)
