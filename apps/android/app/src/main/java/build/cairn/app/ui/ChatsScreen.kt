@@ -150,6 +150,7 @@ internal fun ChatPage(
     openConnections: () -> Unit = {},
     openSettings: () -> Unit = {},
     openRules: () -> Unit = {},
+    openNew: (agent: String, project: String) -> Unit = { _, _ -> },
 ) {
     // A new conversation uses the Fil stream until it receives an id. Keep the
     // stream, reading position and activity reader on the same path for this page.
@@ -204,7 +205,7 @@ internal fun ChatPage(
             agent = defaultAgent(state.usableAgents, state.agents)
     }
     var project by rememberSaveable(id) { mutableStateOf(initialProject) }
-    val draftKey = id ?: "new:$initialAgent:$initialProject"
+    val draftKey = id ?: newDraftKey(initialAgent, initialProject)
     val savedDraft = remember(draftKey) { vm.chatDrafts[draftKey] ?: ChatDraft() }
     // Keeps the caret and IME composition; `draft` reads its text live.
     val composer =
@@ -381,6 +382,7 @@ internal fun ChatPage(
     val composerFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     var writing by rememberSaveable(id) { mutableStateOf(false) }
+    var choosingTarget by rememberSaveable(id) { mutableStateOf(false) }
     var focusedComposerRequest by rememberSaveable(id) { mutableIntStateOf(-1) }
     val timeline = remember(history, chats) { history.followingDelegations(chats) }
     // Approval uses the latest durable source, not the row chosen for reading.
@@ -1143,6 +1145,27 @@ internal fun ChatPage(
     var footerHeight by remember(id) { mutableIntStateOf(0) }
     val overlap =
         if (floating) with(LocalDensity.current) { footerHeight.toDp() } + bottomInset else 0.dp
+    val usableAgents =
+        remember(state.agents, state.usableAgents) {
+            state.agents.filter { canUseAgent(state.usableAgents, it.id) }
+        }
+    val recents =
+        remember(chats, usableAgents, state.projects, agent, project) {
+            if (id != null) emptyList()
+            else
+                recentTargets(
+                    chats.orEmpty(),
+                    usableAgents,
+                    state.projects,
+                    state.usableAgents,
+                    ConversationTarget(agent, project),
+                )
+        }
+    val otherDrafts =
+        remember(draftKey, usableAgents) {
+            if (id != null) emptyList()
+            else otherNewDrafts(vm.chatDrafts, draftKey, state.usableAgents)
+        }
     fun beginWriting() {
         if (compact && !writing) Analytics.track("conversation_composer_expanded")
         writing = true
@@ -1204,6 +1227,7 @@ internal fun ChatPage(
                     val top = historyTop - headerTop
                     top until (top + historyHeight)
                 }
+            if (id == null) BlurredPage(visible = !launching)
             Column(
                 Modifier.fillMaxSize()
                     .padding(bottom = bottomInset)
@@ -1247,11 +1271,19 @@ internal fun ChatPage(
                         headerHeight = height
                     },
                     choose = ::openNavigation,
+                    leave =
+                        if (id == null)
+                            ({
+                                persistDraft()
+                                back()
+                            })
+                        else null,
                 ) {
                     Box(Modifier.focusRequester(sideFocusFallback)) {
-                        RoundAction(
-                            "Panneau de la conversation",
-                            CairnIcons.PanelRight,
+                        PanelAction(
+                            agentName,
+                            chat?.agentId ?: agent,
+                            working = running && pendingWakeup == null,
                             onClick = ::openPanel,
                         )
                     }
@@ -1945,24 +1977,43 @@ internal fun ChatPage(
                                     bottomSpacing =
                                         if (workingRow && (id != null || launching)) 4.dp
                                         else 16.dp,
+                                    // A new conversation keeps its choices next to the field.
+                                    alignment =
+                                        if (id == null && !launching) Alignment.Bottom
+                                        else Alignment.Top,
                                 ) {
                                     if (id == null && !launching)
                                         item(key = "new-conversation") {
                                             NewConversationIntro(
                                                 // Members start conversations only with the
                                                 // agents the owner lets them use.
-                                                state.agents.filter {
-                                                    canUseAgent(state.usableAgents, it.id)
-                                                },
+                                                usableAgents,
                                                 agent,
                                                 projects,
                                                 project,
+                                                state.projects,
+                                                recents,
+                                                otherDrafts,
+                                                choosing = choosingTarget,
                                                 enabled = createdId == null && !state.busy,
                                                 chooseAgent = {
-                                                    agent = it
-                                                    project = ""
+                                                    if (agent != it) {
+                                                        agent = it
+                                                        project = ""
+                                                    }
                                                 },
-                                                chooseProject = { project = it },
+                                                chooseProject = {
+                                                    project = it
+                                                    choosingTarget = false
+                                                },
+                                                chooseRecent = {
+                                                    agent = it.agent
+                                                    project = it.project
+                                                },
+                                                openDraft = {
+                                                    persistDraft()
+                                                    openNew(it.agent, it.project)
+                                                },
                                             )
                                         }
                                     items(timeline, key = { messageKey(it) }) {
@@ -2414,6 +2465,16 @@ internal fun ChatPage(
                                         color = MaterialTheme.colorScheme.outlineVariant,
                                     )
                                 }
+                                if (id == null && !noAgent)
+                                    ComposerTarget(
+                                        agentName,
+                                        agent,
+                                        state.projects.find { it.id == project },
+                                        open = choosingTarget,
+                                        enabled = createdId == null && !state.busy,
+                                    ) {
+                                        choosingTarget = !choosingTarget
+                                    }
                                 if (planBlocked)
                                     Text(
                                         if (planAllowed)
@@ -2557,6 +2618,11 @@ internal fun ChatPage(
                                                         else if (steers)
                                                             "Écrire à l’agent pendant qu’il travaille…"
                                                         else if (active) "Ajouter un message…"
+                                                        else if (id == null)
+                                                            "Que doit faire $agentName ?" +
+                                                                if (skillOptions.isNotEmpty())
+                                                                    " $ pour les skills"
+                                                                else ""
                                                         else if (skillOptions.isNotEmpty())
                                                             "Votre message… $ pour les skills"
                                                         else "Votre message…",

@@ -20,6 +20,10 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -63,8 +67,42 @@ private fun WorkspaceBody(
 }
 
 /** Top-level destinations reached from the dock; everything else is a pushed screen. */
-private val topLevel = setOf("fil", "rules", "atelier")
+private val topLevel = setOf("fil", "agents", "rules", "atelier")
+private const val NEW_CHAT_ROUTE = "new-chat?agent={agent}&project={project}"
 private const val NEW_CHAT_FOCUS_REQUEST = "new-chat-focus-request"
+
+/** The dock's field folds away while the reader scrolls down, and returns on the way up. */
+@Stable
+internal class DockScroll : NestedScrollConnection {
+    var shown by mutableStateOf(true)
+        private set
+
+    private var travelled = 0f
+
+    fun show() {
+        shown = true
+        travelled = 0f
+    }
+
+    override fun onPostScroll(
+        consumed: Offset,
+        available: Offset,
+        source: NestedScrollSource,
+    ): Offset {
+        if (consumed.y == 0f) return Offset.Zero
+
+        // A change of direction starts over, so a trembling finger never moves the field.
+        if (consumed.y * travelled < 0) travelled = 0f
+        travelled += consumed.y
+        if (travelled < -FOLD_DISTANCE) shown = false
+        else if (travelled > FOLD_DISTANCE) shown = true
+        return Offset.Zero
+    }
+
+    private companion object {
+        const val FOLD_DISTANCE = 48f
+    }
+}
 
 /** Screens that take the whole height: no dock, no generic top bar. */
 private fun focusedRoute(route: String) =
@@ -81,6 +119,7 @@ internal fun dockSelection(route: String): String {
     val page = route.substringBefore('?')
     return when {
         page in topLevel -> page
+        page.startsWith("agents/") -> "agents"
         page.startsWith("chat/") || page.startsWith("new-chat") || page == "search" -> "fil"
         else -> "atelier"
     }
@@ -425,6 +464,14 @@ private fun WorkspaceApp(
             consumedTarget()
         }
     }
+    // Shared by the Fil and by the conversations started from it.
+    var filProject by rememberSaveable { mutableStateOf<String?>(null) }
+    val backdrop = rememberPageBackdrop()
+    val dockScroll = remember { DockScroll() }
+    LaunchedEffect(route) {
+        dockScroll.show()
+        if (!route.startsWith("new-chat")) backdrop.clear()
+    }
     var focusedContent by remember(route) { mutableStateOf(false) }
     val focused = focusedContent || focusedRoute(route)
     val selected = dockSelection(route)
@@ -444,7 +491,12 @@ private fun WorkspaceApp(
         }
     }
     fun create() {
-        nav.navigate("new-chat") { launchSingleTop = true }
+        val project = filProject?.takeIf { id -> state.projects.any { it.id == id } }.orEmpty()
+        val agent = defaultAgent(state.usableAgents, state.agents)
+        if (!route.startsWith("new-chat")) backdrop.request()
+        nav.navigate("new-chat?agent=${segment(agent)}&project=${segment(project)}") {
+            launchSingleTop = true
+        }
         val savedState = nav.currentBackStackEntry?.savedStateHandle ?: return
         savedState[NEW_CHAT_FOCUS_REQUEST] = (savedState.get<Int>(NEW_CHAT_FOCUS_REQUEST) ?: 0) + 1
     }
@@ -453,6 +505,8 @@ private fun WorkspaceApp(
         LocalSnackbar provides snackbar,
         LocalAgentPortraits provides rememberAgentPortraits(vm, state),
         LocalFilSnapshot provides FilSnapshot(conversations),
+        LocalFilAttention provides attention,
+        LocalPageBackdrop provides backdrop.picture,
     ) {
         BoxWithConstraints(
             Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
@@ -533,10 +587,17 @@ private fun WorkspaceApp(
                                 ::create,
                                 Modifier.navigationBarsPadding(),
                                 attention,
+                                state.agents
+                                    .find {
+                                        it.id == defaultAgent(state.usableAgents, state.agents)
+                                    }
+                                    ?.let { DockAgent(it.name, it.id) },
+                                showField =
+                                    route.substringBefore('?') in topLevel && dockScroll.shown,
                             )
                     },
                 ) { padding ->
-                    WorkspaceBody(padding, chat = route.startsWith("chat/")) {
+                    WorkspaceBody(padding, chat = route.startsWith("chat/") || route == "fil") {
                         if (pushReenrollmentRequired) PushReenrollmentNotice()
                         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         ConnectionLostNotice(state.connectionLost)
@@ -545,7 +606,7 @@ private fun WorkspaceApp(
                         NavHost(
                             nav,
                             "fil",
-                            Modifier.weight(1f),
+                            Modifier.weight(1f).nestedScroll(dockScroll).then(backdrop.modifier),
                             // The default predictive back only scales the leaving screen, so its
                             // content stayed opaque while the screen below faded in.
                             predictivePopExitTransition = {
@@ -563,6 +624,8 @@ private fun WorkspaceApp(
                                         nav.navigate("settings/account") { launchSingleTop = true }
                                     },
                                     openSettings = ::openSettings,
+                                    project = filProject,
+                                    chooseProject = { filProject = it },
                                 )
                             }
                             composable("search") {
@@ -594,7 +657,7 @@ private fun WorkspaceApp(
                                     },
                                 )
                             }
-                            composable("new-chat?agent={agent}&project={project}") { entry ->
+                            composable(NEW_CHAT_ROUTE) { entry ->
                                 val composerFocusRequest by
                                     entry.savedStateHandle
                                         .getStateFlow(NEW_CHAT_FOCUS_REQUEST, 0)
@@ -617,6 +680,13 @@ private fun WorkspaceApp(
                                     openSettings = ::openSettings,
                                     openRules = {
                                         nav.navigate("rules") { launchSingleTop = true }
+                                    },
+                                    openNew = { agent, project ->
+                                        nav.navigate(
+                                            "new-chat?agent=${segment(agent)}&project=${segment(project)}"
+                                        ) {
+                                            popUpTo(NEW_CHAT_ROUTE) { inclusive = true }
+                                        }
                                     },
                                 )
                             }

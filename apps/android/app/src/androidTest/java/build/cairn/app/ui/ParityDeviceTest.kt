@@ -5,8 +5,12 @@ package build.cairn.app.ui
 import android.Manifest
 import android.app.Application
 import android.provider.Settings
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.SoftwareKeyboardController
@@ -272,7 +276,18 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                     )
                 val vm = fixture(server, filChats)
                 try {
-                    compose.setContent { CairnTheme("light") { CairnApp(vm = vm) } }
+                    compose.setContent {
+                        // The composer meets the keyboard only in the app's own window setup.
+                        val activity = LocalContext.current as ComponentActivity
+                        SideEffect {
+                            activity.enableEdgeToEdge()
+                            @Suppress("DEPRECATION")
+                            activity.window.setSoftInputMode(
+                                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                            )
+                        }
+                        CairnTheme("light") { CairnApp(vm = vm) }
+                    }
                     compose.waitUntil(30000) {
                         compose
                             .onAllNodesWithTag("fil-section-needs_you")
@@ -286,9 +301,7 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                             SemanticsProperties.StateDescription,
                             "Repliée",
                         )
-                    compose
-                        .onNodeWithTag("fil-section-needs_you")
-                        .assertTextContains("Besoin de vous")
+                    compose.onNodeWithTag("fil-section-needs_you").assertTextContains("À traiter")
                     list.performScrollToNode(hasTestTag("fil-section-unread"))
                     compose.onNodeWithTag("fil-section-unread").assertTextContains("À lire")
                     compose.onNodeWithText("Tout marquer lu").assertExists()
@@ -299,6 +312,38 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                     compose.onNodeWithText(chat.title).assertDoesNotExist()
                     list.performScrollToIndex(0)
                     capture("fil-sections")
+
+                    // The page stays visible, blurred, under the conversation it unfolds into.
+                    compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+                    compose.waitUntil(15000) {
+                        compose
+                            .onAllNodesWithTag("page-backdrop")
+                            .fetchSemanticsNodes()
+                            .isNotEmpty()
+                    }
+                    compose.waitUntil(15000) {
+                        compose.onAllNodesWithTag("fil").fetchSemanticsNodes().isEmpty()
+                    }
+                    compose
+                        .onNode(
+                            hasContentDescription("Agent : ", substring = true) and
+                                hasAnyAncestor(hasTestTag("composer-target"))
+                        )
+                        .performClick()
+                    compose.onNodeWithTag("new-conversation-target").assertExists()
+                    capture("new-conversation-target")
+                    compose
+                        .onNode(
+                            hasContentDescription("Agent : ", substring = true) and
+                                hasAnyAncestor(hasTestTag("composer-target"))
+                        )
+                        .performClick()
+                    compose.onNodeWithTag("new-conversation-target").assertDoesNotExist()
+                    capture("new-conversation-backdrop")
+                    compose.onNodeWithContentDescription("Fermer").performClick()
+                    compose.waitUntil(15000) {
+                        compose.onAllNodesWithTag("page-backdrop").fetchSemanticsNodes().isEmpty()
+                    }
 
                     val waiting = compose.onNodeWithTag("fil-section-waiting")
                     list.performScrollToNode(hasTestTag("fil-section-waiting"))

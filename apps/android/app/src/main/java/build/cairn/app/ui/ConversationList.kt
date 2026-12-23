@@ -17,7 +17,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
@@ -258,50 +257,6 @@ internal fun ConversationList(
             }
         }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
-    }
-}
-
-/**
- * A saved conversation is current when the Fil shows nothing new since it was saved: the same
- * finished turn, no work in progress and no later change, as on the web.
- */
-@Composable
-internal fun NewConversationIntro(
-    agents: List<Agent>,
-    agent: String,
-    projects: List<Project>,
-    project: String,
-    enabled: Boolean,
-    chooseAgent: (String) -> Unit,
-    chooseProject: (String) -> Unit,
-) {
-    Column(Modifier.fillMaxWidth().testTag("new-conversation")) {
-        Text("On lance quoi ?", style = MaterialTheme.typography.headlineLarge)
-        Eyebrow("Avec", Modifier.padding(top = 20.dp, bottom = 10.dp))
-        androidx.compose.foundation.lazy.LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            items(agents, key = { it.id }) { item ->
-                AgentTile(item, item.id == agent, enabled) { chooseAgent(item.id) }
-            }
-        }
-        Eyebrow("Dans", Modifier.padding(top = 20.dp, bottom = 4.dp))
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SignalChip("Tous les projets autorisés", project.isEmpty()) {
-                if (enabled) chooseProject("")
-            }
-            projects.forEach {
-                SignalChip(it.name, project == it.id, leading = identityColor(it.id)) {
-                    if (enabled) chooseProject(it.id)
-                }
-            }
-        }
-        Text(
-            "Écrivez votre message ou joignez un fichier pour commencer.",
-            Modifier.padding(top = 12.dp),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 

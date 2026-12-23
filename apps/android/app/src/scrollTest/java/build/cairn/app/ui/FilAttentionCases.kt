@@ -41,9 +41,9 @@ internal class FilAttentionCases(private val compose: ComposeContentTestRule) {
         compose.setContent { CairnTheme { FilAvatar(item, 28.dp) } }
         compose.mainClock.advanceTimeByFrame()
         compose.onNodeWithContentDescription(item.statusLabel).assertIsDisplayed()
-        val first = markPixels()
+        val first = workingPixels()
         compose.mainClock.advanceTimeBy(256)
-        assertFalse("The working badge must visibly rotate", first.contentEquals(markPixels()))
+        assertFalse("The working comet must visibly turn", first.contentEquals(workingPixels()))
 
         compose.runOnIdle { item = item.copy(working = false, statusLabel = "En attente") }
         compose.mainClock.advanceTimeByFrame()
@@ -58,7 +58,36 @@ internal class FilAttentionCases(private val compose: ComposeContentTestRule) {
         compose.onNodeWithTag("fil-mark").assertDoesNotExist()
     }
 
-    fun conversationReadCheck() {
+    /** The dock keeps its four destinations while its field folds away. */
+    fun dockFieldFoldsAway() {
+        var shown by mutableStateOf(true)
+        var created = 0
+        val opened = mutableListOf<String>()
+        compose.setContent {
+            CairnTheme {
+                CairnDock(
+                    "fil",
+                    { opened += it },
+                    { created++ },
+                    agent = DockAgent("Designer", "designer"),
+                    showField = shown,
+                )
+            }
+        }
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        compose.onNodeWithContentDescription("Agents").performClick()
+        compose.runOnIdle {
+            assertEquals(1, created)
+            assertEquals(listOf("agents"), opened)
+            shown = false
+        }
+        compose.onNodeWithContentDescription("Nouvelle conversation").assertDoesNotExist()
+        for (tab in listOf("Fil", "Agents", "Règles", "Réglages")) compose
+            .onNodeWithContentDescription(tab)
+            .assertIsDisplayed()
+    }
+
+    fun conversationActions() {
         var item by
             mutableStateOf(
                 FeedItem(
@@ -69,31 +98,57 @@ internal class FilAttentionCases(private val compose: ComposeContentTestRule) {
                     agent = "Agent",
                     agentKey = "agent",
                     chatId = "result",
+                    unread = true,
                     readAt = 1000,
                 )
             )
-        var reads = 0
-        var snoozes = 0
+        val done = mutableListOf<String>()
+        var shown by mutableStateOf(true)
         compose.setContent {
             CairnTheme {
-                FilRowActions(
-                    item,
-                    markRead = {
-                        reads++
-                        item = item.copy(unread = false)
-                    },
-                    snooze = { snoozes++ },
-                    restore = {},
-                )
+                if (shown)
+                    FilActionsSheet(
+                        item,
+                        now = 0,
+                        close = { shown = false },
+                        open = { done += "open" },
+                        markRead = { done += "read" },
+                        snooze = { done += "snooze" },
+                        restore = { done += "restore" },
+                        delete = { done += "delete" },
+                    )
             }
         }
-        compose.onNodeWithContentDescription("Autres actions pour Résultat à lire").performClick()
-        compose.onNodeWithText("Marquer comme lu").performClick()
-        compose.runOnIdle { assertEquals(1, reads) }
-        compose.onNodeWithContentDescription("Autres actions pour Résultat à lire").performClick()
-        compose.onNodeWithText("Marquer comme lu").assertDoesNotExist()
-        compose.onNodeWithText("Reporter jusqu’à…").performClick()
-        compose.runOnIdle { assertEquals(1, snoozes) }
+        fun choose(label: String) {
+            compose.onNodeWithText(label).performScrollTo().performClick()
+            compose.runOnIdle {
+                assertFalse("An action closes the sheet", shown)
+                shown = true
+            }
+        }
+        choose("Marquer comme lue")
+        compose.runOnIdle { item = item.copy(unread = false) }
+        compose.onNodeWithText("Marquer comme lue").assertDoesNotExist()
+        choose("Reporter jusqu’à…")
+        choose("Supprimer")
+        compose.runOnIdle { item = item.copy(kind = FeedKind.SNOOZED) }
+        compose.onNodeWithText("Reporter jusqu’à…").assertDoesNotExist()
+        choose("Rétablir")
+        choose("Ouvrir la conversation")
+        compose.runOnIdle {
+            assertEquals(listOf("read", "snooze", "delete", "restore", "open"), done)
+        }
+    }
+
+    private fun workingPixels(): IntArray {
+        val bitmap =
+            compose
+                .onNodeWithTag("chat-working-avatar", useUnmergedTree = true)
+                .captureToImage()
+                .asAndroidBitmap()
+        return IntArray(bitmap.width * bitmap.height).also {
+            bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        }
     }
 
     private fun markPixels(): IntArray {

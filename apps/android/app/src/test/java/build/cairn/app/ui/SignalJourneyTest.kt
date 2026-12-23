@@ -287,6 +287,11 @@ class SignalJourneyTest {
                 .isNotEmpty()
         }
 
+    private fun waitTag(tag: String) =
+        compose.waitUntil(15000) {
+            compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
+        }
+
     private fun waitDescription(value: String, substring: Boolean = false) =
         compose.waitUntil(15000) {
             compose
@@ -322,7 +327,7 @@ class SignalJourneyTest {
     @Test
     fun `finished rows retain their completion status for accessibility`() =
         journey(feedChats = listOf(chats.last().copy(status = "succeeded"))) {
-            waitText("Récent")
+            waitText("Récentes")
             compose.onNodeWithTag("fil-section-recent").performClick()
             waitText("Relecture de la PR")
             compose
@@ -347,7 +352,7 @@ class SignalJourneyTest {
                 )
         ) {
             waitText("Attendre le quota")
-            compose.onNodeWithTag("fil-section-waiting").assertTextContains("En attente")
+            compose.onNodeWithTag("fil-section-waiting").assertTextContains("Prévues")
             compose.onNodeWithText("En attente de quota").assertExists()
             compose.onNodeWithTag("fil-section-live").assertDoesNotExist()
             compose
@@ -408,7 +413,7 @@ class SignalJourneyTest {
     @Test
     fun `fil groups what needs the user, live work and recent conversations`() = journey {
         waitText("Choisir la pagination")
-        compose.onNodeWithTag("fil-section-needs_you").assertTextContains("Besoin de vous")
+        compose.onNodeWithTag("fil-section-needs_you").assertTextContains("À traiter")
         compose.onNodeWithText("Répondre").assertExists()
         compose.onNodeWithTag("fil-section-live").assertTextContains("En cours")
         compose
@@ -504,17 +509,112 @@ class SignalJourneyTest {
         }
 
     @Test
+    fun `fil shows one kind of conversation, then all of them again`() = journey {
+        waitText("Choisir la pagination")
+        compose
+            .onNodeWithTag("fil-filters")
+            .onChildren()
+            .filterToOne(hasText("Récentes"))
+            .performClick()
+        // A chosen chip opens its section even though it is folded in the whole list.
+        waitText("Relecture de la PR")
+        compose.onNodeWithTag("fil-section-needs_you").assertDoesNotExist()
+        compose.onNodeWithTag("fil-section-live").assertDoesNotExist()
+
+        compose
+            .onNodeWithTag("fil-filters")
+            .onChildren()
+            .filterToOne(hasText("Tout"))
+            .performClick()
+        waitTag("fil-section-needs_you")
+        compose.onNodeWithText("Relecture de la PR").assertDoesNotExist()
+    }
+
+    @Test
+    fun `a project narrows the fil and becomes the new conversation's project`() =
+        journey(
+            feedChats =
+                chats.mapIndexed { index, chat ->
+                    chat.copy(
+                        projectId = "e11e98cf-45bf-5364-83b7-7606435a2154".takeIf { index == 0 }
+                    )
+                }
+        ) {
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodesWithText("Refonte de l’application")
+                    .fetchSemanticsNodes()
+                    .isEmpty()
+            }
+            compose.onNodeWithText("Choisir la pagination").assertExists()
+            compose.onNodeWithContentDescription("Fil · Site vitrine").assertExists()
+
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            compose
+                .onNode(
+                    hasContentDescription("Projet : Site vitrine") and
+                        hasAnyAncestor(hasTestTag("composer-target"))
+                )
+                .assertExists()
+        }
+
+    @Test
+    fun `an unsent first message can be picked up from another new conversation`() = journey { vm ->
+        waitText("Choisir la pagination")
+        compose.runOnIdle {
+            vm.chatDrafts[
+                    newDraftKey(
+                        "23fd6447-79ef-5b16-9e92-4e5efcc9a72d",
+                        "e11e98cf-45bf-5364-83b7-7606435a2154",
+                    )] = build.cairn.app.data.ChatDraft(text = "Reprendre la page d’accueil")
+        }
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitTag("new-conversation-draft")
+        compose.onNode(hasSetTextAction()).performTextInput("Autre idée")
+        compose.onNodeWithTag("new-conversation-draft").performClick()
+        compose.waitUntil(15000) {
+            compose
+                .onAllNodes(hasSetTextAction() and hasText("Reprendre la page d’accueil"))
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        compose.onNodeWithContentDescription("Agent : Designer").assertExists()
+        // The message left behind is kept the same way.
+        compose.onNodeWithTag("new-conversation-draft").assertTextContains("Autre idée")
+        compose.onNodeWithContentDescription("Fermer").performClick()
+        waitTag("fil")
+    }
+
+    @Test
     fun `new conversation chooses the agent and project on screen`() = journey {
         waitText("Choisir la pagination")
         compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
-        waitText("On lance quoi ?")
-        compose.onNodeWithTag("new-conversation").assertExists()
+        waitTag("composer-target")
+        compose.onNodeWithTag("new-conversation-target").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Agent : Agent principal").performClick()
+        compose.onNodeWithTag("new-conversation-target").assertExists()
         // The main agent may use every project.
         compose.onNodeWithText("Cairn").assertExists()
         compose.onNodeWithText("Designer").performClick()
         // The designer's access policy only allows the site project.
         compose.onNodeWithText("Cairn").assertDoesNotExist()
         compose.onNodeWithText("Site vitrine").performClick()
+        // The project ends the choice; the composer keeps showing it.
+        compose.onNodeWithTag("new-conversation-target").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Agent : Designer").assertExists()
+        compose
+            .onNode(
+                hasContentDescription("Projet : Site vitrine") and
+                    hasAnyAncestor(hasTestTag("composer-target"))
+            )
+            .assertExists()
         compose.onNode(hasSetTextAction()).performTextInput("Préparer la nouvelle page d’accueil")
         capture("new-conversation-light")
         compose.onNodeWithContentDescription("Envoyer").performClick()

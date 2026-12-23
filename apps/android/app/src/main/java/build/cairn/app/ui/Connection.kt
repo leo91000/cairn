@@ -73,16 +73,14 @@ internal fun ConnectionDot(
 }
 
 /**
- * Top-level header: the installation replaces the wordmark. Touching it opens the Connexion sheet;
- * search and the account stay on the right.
+ * Header of the page shown while the installation cannot be used: touching it opens the Connexion
+ * sheet.
  */
 @Composable
 internal fun InstallationHeader(
     state: Workspace,
     openConnection: () -> Unit,
     modifier: Modifier = Modifier,
-    search: (() -> Unit)? = null,
-    account: (() -> Unit)? = null,
 ) {
     val installation = state.installation ?: return
     val route = connectionRoute(installation, state.transportRoute)
@@ -133,41 +131,11 @@ internal fun InstallationHeader(
                 }
             }
         }
-        if (search != null) RoundAction("Rechercher", CairnIcons.Search, onClick = search)
-        if (account != null) {
-            Spacer(Modifier.width(4.dp))
-            AccountButton(state.session.account?.email.orEmpty(), account)
-        }
     }
 }
 
 internal fun installationDescription(name: String, route: ConnectionRoute) =
     "Installation : $name, ${route.summary}"
-
-@Composable
-private fun AccountButton(email: String, open: () -> Unit) {
-    Surface(
-        onClick = open,
-        modifier = Modifier.size(48.dp).semantics { contentDescription = "Compte et paramètres" },
-        color = Color.Transparent,
-        shape = CircleShape,
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Box(
-                Modifier.size(40.dp)
-                    .background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    initial(email.substringBefore('@')),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-            }
-        }
-    }
-}
 
 /** What a conversation adds to the Connexion sheet. */
 internal data class ConversationConnection(
@@ -188,6 +156,7 @@ internal fun ConnectionSheet(
     close: () -> Unit,
     openSettings: (() -> Unit)? = null,
     conversation: ConversationConnection? = null,
+    openAccount: (() -> Unit)? = null,
 ) {
     val installation = state.installation ?: return
     val route = connectionRoute(installation, state.transportRoute)
@@ -311,30 +280,32 @@ internal fun ConnectionSheet(
                         )
                     }
                 }
-                if (state.isOwner && openSettings != null) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Surface(
-                        onClick = {
-                            close()
-                            openSettings()
-                        },
-                        color = Color.Transparent,
-                        modifier = Modifier.fillMaxWidth().semantics { role = Role.Button },
-                    ) {
-                        Row(
-                            Modifier.heightIn(min = 52.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                "Réglages de l’installation",
-                                Modifier.weight(1f),
-                                style = MaterialTheme.typography.bodyLarge,
-                            )
-                            Icon(CairnIcons.Right, null, Modifier.size(18.dp))
-                        }
+                if (openAccount != null)
+                    ConnectionLink("Compte Cairn") {
+                        close()
+                        openAccount()
                     }
-                }
+                if (state.isOwner && openSettings != null)
+                    ConnectionLink("Réglages de l’installation") {
+                        close()
+                        openSettings()
+                    }
             }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionLink(label: String, open: () -> Unit) {
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    Surface(
+        onClick = open,
+        color = Color.Transparent,
+        modifier = Modifier.fillMaxWidth().semantics { role = Role.Button },
+    ) {
+        Row(Modifier.heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+            Icon(CairnIcons.Right, null, Modifier.size(18.dp))
         }
     }
 }

@@ -342,15 +342,16 @@ class SettingsRevampTest {
                     CairnTheme(theme) { CairnApp(vm = vm) }
                 }
 
-                // Tapping Fil's account avatar opens Compte Cairn directly.
+                // Fil's account avatar shows the connection, then leads to Compte Cairn.
                 compose.waitUntil(10000) {
                     compose
-                        .onAllNodesWithContentDescription("Compte et paramètres")
+                        .onAllNodesWithTag("installation-header")
                         .fetchSemanticsNodes()
                         .isNotEmpty() && !vm.state.value.busy
                 }
                 assertNull(vm.state.value.error)
-                compose.onNodeWithContentDescription("Compte et paramètres").performClick()
+                compose.onNodeWithTag("installation-header").performClick()
+                compose.onNodeWithText("Compte Cairn").performScrollTo().performClick()
                 compose.waitUntil(10000) {
                     compose
                         .onAllNodesWithText("Recevoir un code de confirmation")

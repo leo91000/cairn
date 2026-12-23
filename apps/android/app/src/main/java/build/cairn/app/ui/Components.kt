@@ -211,6 +211,7 @@ internal fun ConnectionFeedbackNotice() {
 internal fun statusLabel(value: String): String =
     when (value) {
         "suspended-exclusive" -> "Suspendue (exclusivité)"
+        "idle" -> "Pas encore démarrée"
         "running" -> "En cours"
         "queued" -> "En attente"
         "waiting" -> "Attente programmée"

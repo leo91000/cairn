@@ -1,0 +1,329 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
+package build.cairn.app.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.ripple
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import build.cairn.app.R
+import build.cairn.app.data.Project
+import build.cairn.app.data.Workspace
+
+internal const val ALL_PROJECTS = "Tous les projets"
+
+/**
+ * Three floating controls, as in a conversation: the account with its connection, the page with its
+ * project, and the search. The list scrolls behind them.
+ */
+@Composable
+internal fun FilHeader(
+    state: Workspace,
+    project: Project?,
+    openConnection: () -> Unit,
+    chooseProject: () -> Unit,
+    search: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier.fillMaxWidth().testTag("fil-header").padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        ConnectionAvatar(state, openConnection)
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            Surface(
+                onClick = chooseProject,
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surface.copy(alpha = .94f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                shadowElevation = 2.dp,
+                modifier =
+                    Modifier.testTag("fil-project").semantics(mergeDescendants = true) {
+                        heading()
+                        contentDescription = "Fil · ${project?.name ?: ALL_PROJECTS}"
+                    },
+            ) {
+                Row(
+                    Modifier.heightIn(min = 48.dp).padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("Fil", style = MaterialTheme.typography.titleMedium)
+                    if (project != null)
+                        Box(Modifier.size(8.dp).background(identityColor(project.id), CircleShape))
+                    Text(
+                        project?.name ?: ALL_PROJECTS,
+                        Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.titleSmall,
+                        color =
+                            if (project != null) MaterialTheme.colorScheme.onSurface
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Icon(
+                        CairnIcons.Down,
+                        null,
+                        Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        RoundAction(
+            "Rechercher",
+            CairnIcons.Search,
+            container = MaterialTheme.colorScheme.surface.copy(alpha = .93f),
+            outlined = true,
+            onClick = search,
+        )
+    }
+}
+
+/** The account's initial with the route to its installation. */
+@Composable
+private fun ConnectionAvatar(state: Workspace, open: () -> Unit) {
+    val installation = state.installation ?: return
+    val route = connectionRoute(installation, state.transportRoute)
+    val several = state.session.installations.size > 1
+    Box(
+        Modifier.size(48.dp)
+            .testTag("installation-header")
+            // The connection dot overflows the circle, so only the ripple is bounded by it.
+            .clickable(
+                interactionSource = null,
+                indication = ripple(bounded = false, radius = 24.dp),
+                onClickLabel = if (several) "Choisir une installation" else "Voir la connexion",
+                role = Role.Button,
+                onClick = open,
+            )
+            .semantics { contentDescription = installationDescription(installation.name, route) },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier.size(44.dp)
+                .background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                initial(state.session.account?.email.orEmpty().substringBefore('@')),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+        }
+        Box(
+            Modifier.align(Alignment.BottomEnd)
+                .background(MaterialTheme.colorScheme.background, CircleShape)
+                .padding(2.5.dp)
+        ) {
+            ConnectionDot(route, Modifier.size(10.dp), description = null)
+        }
+    }
+}
+
+/** One chip per kind of conversation present; the whole list when none is chosen. */
+@Composable
+internal fun FilFilters(
+    sections: List<FeedSection>,
+    selected: FeedSectionKind?,
+    select: (FeedSectionKind?) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .testTag("fil-filters")
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SignalChip("Tout", selected == null) { select(null) }
+        sections.forEach { section ->
+            SignalChip(section.kind.label, selected == section.kind, section.items.size) {
+                select(section.kind)
+            }
+        }
+    }
+}
+
+/** Nothing asks for the reader and no agent is working. */
+@Composable
+internal fun FilCalm(empty: Boolean, agent: String?) {
+    Row(
+        Modifier.widthIn(max = 760.dp)
+            .fillMaxWidth()
+            .testTag("fil-calm")
+            .padding(start = 20.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                "Tout est\nen équilibre",
+                Modifier.semantics {
+                    heading()
+                    contentDescription = "Tout est en équilibre"
+                },
+                style = MaterialTheme.typography.headlineLarge,
+            )
+            Text(
+                when {
+                    !empty -> "Rien ne vous attend."
+                    agent != null -> "Confiez une première tâche à $agent."
+                    else -> "Aucune conversation pour l’instant."
+                },
+                Modifier.padding(top = 6.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Image(
+            painterResource(R.drawable.ic_cairn),
+            null,
+            Modifier.size(112.dp).clip(RoundedCornerShape(24.dp)),
+            contentScale = CairnStones,
+        )
+    }
+}
+
+/** The launcher artwork keeps a wide safe margin: draw the stones at the size of their box. */
+private val CairnStones =
+    object : ContentScale {
+        override fun computeScaleFactor(
+            srcSize: androidx.compose.ui.geometry.Size,
+            dstSize: androidx.compose.ui.geometry.Size,
+        ) =
+            (dstSize.minDimension / srcSize.minDimension * 2f).let {
+                androidx.compose.ui.layout.ScaleFactor(it, it)
+            }
+    }
+
+@Composable
+internal fun FilProjectSheet(
+    projects: List<Project>,
+    selected: String?,
+    counts: Map<String, Int>,
+    close: () -> Unit,
+    choose: (String?) -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = close,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        modifier = Modifier.testTag("fil-projects"),
+    ) {
+        Column(
+            Modifier.verticalScroll(rememberScrollState())
+                .padding(start = 20.dp, end = 20.dp, bottom = 24.dp)
+        ) {
+            Text(
+                "Afficher un projet",
+                Modifier.padding(bottom = 8.dp).semantics { heading() },
+                style = MaterialTheme.typography.titleLarge,
+            )
+            ProjectChoice(
+                ALL_PROJECTS,
+                CairnIcons.Layers,
+                null,
+                counts.values.sum(),
+                selected == null,
+            ) {
+                choose(null)
+            }
+            projects.forEach { project ->
+                HorizontalDivider(
+                    Modifier.padding(start = 52.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                )
+                ProjectChoice(
+                    project.name,
+                    CairnIcons.Folder,
+                    identityColor(project.id),
+                    counts[project.id] ?: 0,
+                    selected == project.id,
+                ) {
+                    choose(project.id)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProjectChoice(
+    name: String,
+    icon: ImageVector,
+    tint: Color?,
+    count: Int,
+    selected: Boolean,
+    choose: () -> Unit,
+) {
+    val color = tint ?: MaterialTheme.colorScheme.onSurfaceVariant
+    Row(
+        Modifier.fillMaxWidth()
+            .heightIn(min = 60.dp)
+            .selectable(selected, role = Role.RadioButton, onClick = choose)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(40.dp).background(color.copy(alpha = .12f), RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, null, Modifier.size(20.dp), tint = color)
+        }
+        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+            Text(
+                name,
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                when (count) {
+                    0 -> "Rien en cours"
+                    1 -> "1 conversation à suivre"
+                    else -> "$count conversations à suivre"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (selected)
+            Icon(
+                CairnIcons.Check,
+                null,
+                Modifier.size(20.dp),
+                tint = MaterialTheme.colorScheme.primary,
+            )
+    }
+}

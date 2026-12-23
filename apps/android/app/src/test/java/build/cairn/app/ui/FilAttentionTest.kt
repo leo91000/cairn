@@ -29,7 +29,9 @@ class FilAttentionTest {
     fun avatarLoaderAnimatesOnlyWhileWorking() =
         FilAttentionCases(compose).avatarLoaderAnimatesOnlyWhileWorking()
 
-    @Test fun conversationReadCheck() = FilAttentionCases(compose).conversationReadCheck()
+    @Test fun conversationActions() = FilAttentionCases(compose).conversationActions()
+
+    @Test fun dockFieldFoldsAway() = FilAttentionCases(compose).dockFieldFoldsAway()
 
     @Test
     fun nestedDelegatedRowAnnouncesRequester() {
@@ -46,7 +48,7 @@ class FilAttentionTest {
             CairnTheme {
                 Column {
                     for ((item, nested) in threadFeed(section.items)) {
-                        FeedRow(item = item, nested = nested, now = 0, onClick = {}) {}
+                        FeedRow(item = item, nested = nested, now = 0, onClick = {})
                     }
                 }
             }

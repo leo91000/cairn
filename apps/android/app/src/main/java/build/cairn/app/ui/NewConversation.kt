@@ -1,0 +1,424 @@
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+
+package build.cairn.app.ui
+
+import android.os.Build
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import build.cairn.app.data.Agent
+import build.cairn.app.data.Chat
+import build.cairn.app.data.ChatDraft
+import build.cairn.app.data.Project
+import build.cairn.app.data.canUseAgent
+import kotlinx.coroutines.CancellationException
+
+/** Where a conversation starts: an agent, and a project or every project it may use. */
+internal data class ConversationTarget(val agent: String, val project: String)
+
+/** The latest distinct places the reader worked in, most recent first. */
+internal fun recentTargets(
+    chats: List<Chat>,
+    agents: List<Agent>,
+    projects: List<Project>,
+    usable: List<String>?,
+    current: ConversationTarget,
+    limit: Int = 4,
+): List<ConversationTarget> =
+    chats
+        .sortedByDescending { it.updatedAt }
+        // A delegated task was started by an agent, not by the reader.
+        .filter { it.requester == null }
+        .map { ConversationTarget(it.agentId, it.projectId.orEmpty()) }
+        .distinct()
+        .filter { target ->
+            val agent = agents.find { it.id == target.agent }
+            target != current &&
+                agent != null &&
+                canUseAgent(usable, target.agent) &&
+                (target.project.isEmpty() ||
+                    (projects.any { it.id == target.project } && allows(agent, target.project)))
+        }
+        .take(limit)
+
+private fun allows(agent: Agent, project: String) =
+    agent.access?.projects.let { it == null || project in it }
+
+internal fun newDraftKey(agent: String, project: String) = "new:$agent:$project"
+
+/** Unsent first messages kept for another agent or project than the open one. */
+internal fun otherNewDrafts(
+    drafts: Map<String, ChatDraft>,
+    currentKey: String,
+    usable: List<String>?,
+): List<Pair<ConversationTarget, ChatDraft>> = drafts.mapNotNull { (key, draft) ->
+    val parts = key.split(':', limit = 3)
+    val kept = draft.text.isNotBlank() || draft.attachments.isNotEmpty()
+    if (parts.size != 3 || parts[0] != "new" || key == currentKey || !kept) return@mapNotNull null
+
+    (ConversationTarget(parts[1], parts[2]) to draft).takeIf { canUseAgent(usable, parts[1]) }
+}
+
+/** Above the composer: the open choice, else what the reader may want to pick up again. */
+@Composable
+internal fun NewConversationIntro(
+    agents: List<Agent>,
+    agent: String,
+    projects: List<Project>,
+    project: String,
+    allProjects: List<Project>,
+    recents: List<ConversationTarget>,
+    drafts: List<Pair<ConversationTarget, ChatDraft>>,
+    choosing: Boolean,
+    enabled: Boolean,
+    chooseAgent: (String) -> Unit,
+    chooseProject: (String) -> Unit,
+    chooseRecent: (ConversationTarget) -> Unit,
+    openDraft: (ConversationTarget) -> Unit,
+) {
+    fun projectName(id: String) =
+        if (id.isEmpty()) ALL_PROJECTS else allProjects.find { it.id == id }?.name ?: "Projet"
+
+    Column(
+        Modifier.fillMaxWidth().testTag("new-conversation"),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        if (choosing) {
+            Surface(
+                Modifier.fillMaxWidth().testTag("new-conversation-target"),
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)),
+                shadowElevation = 4.dp,
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    IntroTitle("À qui")
+                    LazyRow(
+                        Modifier.padding(top = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(agents, key = { it.id }) { item ->
+                            AgentTile(item, item.id == agent, enabled) { chooseAgent(item.id) }
+                        }
+                    }
+                    IntroTitle("Dans quel projet", Modifier.padding(top = 18.dp, bottom = 4.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SignalChip(ALL_PROJECTS, project.isEmpty()) {
+                            if (enabled) chooseProject("")
+                        }
+                        projects.forEach {
+                            SignalChip(it.name, project == it.id, leading = identityColor(it.id)) {
+                                if (enabled) chooseProject(it.id)
+                            }
+                        }
+                    }
+                }
+            }
+            return@Column
+        }
+
+        if (drafts.isNotEmpty())
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                IntroTitle(if (drafts.size > 1) "Brouillons" else "Brouillon")
+                drafts.forEach { (target, draft) ->
+                    val place =
+                        listOfNotNull(
+                                agents.find { it.id == target.agent }?.name,
+                                projectName(target.project),
+                            )
+                            .joinToString(" · ")
+                    DraftCard(draft.text.trim().ifEmpty { "Pièce jointe" }, place, enabled) {
+                        openDraft(target)
+                    }
+                }
+            }
+        if (recents.isNotEmpty())
+            Column {
+                IntroTitle("Récents", Modifier.padding(bottom = 4.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    recents.forEach { target ->
+                        val name = agents.find { it.id == target.agent }?.name.orEmpty()
+                        TargetChip(
+                            description = "Récent : $name · ${projectName(target.project)}",
+                            enabled = enabled,
+                            open = null,
+                            onClick = { chooseRecent(target) },
+                        ) {
+                            AgentAvatar(name, target.agent, 24.dp)
+                            Text(name, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                            Text(
+                                projectName(target.project),
+                                Modifier.widthIn(max = 160.dp),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+    }
+}
+
+@Composable
+private fun IntroTitle(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text,
+        modifier.semantics { heading() },
+        style = MaterialTheme.typography.titleSmall,
+    )
+}
+
+@Composable
+private fun DraftCard(text: String, place: String, enabled: Boolean, open: () -> Unit) {
+    Surface(
+        onClick = open,
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth().testTag("new-conversation-draft"),
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Row(
+            Modifier.heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Icon(CairnIcons.Pencil, null, Modifier.size(18.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    place,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                CairnIcons.Right,
+                null,
+                Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** First line of a new conversation's composer: who gets the task, and where. */
+@Composable
+internal fun ComposerTarget(
+    agentName: String,
+    agent: String,
+    project: Project?,
+    open: Boolean,
+    enabled: Boolean,
+    toggle: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .testTag("composer-target")
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        TargetChip("Agent : $agentName", enabled, open, toggle) {
+            AgentAvatar(agentName, agent, 24.dp)
+            Text(
+                agentName,
+                Modifier.widthIn(max = 160.dp),
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        val projectName = project?.name ?: ALL_PROJECTS
+        TargetChip("Projet : $projectName", enabled, open, toggle) {
+            Icon(
+                if (project == null) CairnIcons.Layers else CairnIcons.Folder,
+                null,
+                Modifier.size(16.dp),
+                tint =
+                    project?.let { identityColor(it.id) }
+                        ?: MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                projectName,
+                Modifier.widthIn(max = 180.dp),
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TargetChip(
+    description: String,
+    enabled: Boolean,
+    /** Null for a chip that applies its value instead of opening the choice. */
+    open: Boolean?,
+    onClick: () -> Unit,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = CircleShape,
+        color = androidx.compose.ui.graphics.Color.Transparent,
+        modifier =
+            Modifier.heightIn(min = 48.dp).semantics {
+                contentDescription = description
+                if (open != null) stateDescription = if (open) "Choix ouvert" else "Choix fermé"
+            },
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Surface(
+                shape = CircleShape,
+                color = colors.surface,
+                border =
+                    BorderStroke(1.dp, if (open == true) colors.primary else colors.outlineVariant),
+            ) {
+                Row(
+                    Modifier.heightIn(min = 36.dp).padding(start = 7.dp, end = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    content()
+                    if (open != null)
+                        Icon(
+                            if (open) CairnIcons.Up else CairnIcons.Down,
+                            null,
+                            Modifier.size(13.dp),
+                            tint = colors.onSurfaceVariant,
+                        )
+                }
+            }
+        }
+    }
+}
+
+// ---------- The page left behind, blurred under a new conversation ----------
+
+/** Keeps one picture of the page a new conversation unfolds from. */
+@Stable
+internal class PageBackdrop(private val layer: GraphicsLayer) {
+    var picture by mutableStateOf<ImageBitmap?>(null)
+        private set
+
+    private var requested by mutableStateOf(false)
+    private var recorded by mutableStateOf(false)
+
+    /** The next frame is kept; the page may already be leaving. */
+    fun request() {
+        picture = null
+        recorded = false
+        requested = Build.VERSION.SDK_INT >= 31
+    }
+
+    fun clear() {
+        requested = false
+        recorded = false
+        picture = null
+    }
+
+    val modifier = Modifier.drawWithContent {
+        if (!requested || !drawContext.canvas.nativeCanvas.isHardwareAccelerated) {
+            drawContent()
+            return@drawWithContent
+        }
+
+        layer.record { this@drawWithContent.drawContent() }
+        drawLayer(layer)
+        requested = false
+        recorded = true
+    }
+
+    @Composable
+    fun Capture() {
+        LaunchedEffect(recorded) {
+            if (!recorded) return@LaunchedEffect
+
+            // The picture is decoration: without it the page keeps its plain background.
+            picture =
+                try {
+                    layer.toImageBitmap()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            recorded = false
+        }
+    }
+}
+
+@Composable
+internal fun rememberPageBackdrop(): PageBackdrop {
+    val layer = rememberGraphicsLayer()
+    val backdrop = remember(layer) { PageBackdrop(layer) }
+    backdrop.Capture()
+    return backdrop
+}
+
+internal val LocalPageBackdrop = compositionLocalOf<ImageBitmap?> { null }
+
+@Composable
+internal fun BlurredPage(visible: Boolean) {
+    val picture = LocalPageBackdrop.current ?: return
+    val alpha by animateFloatAsState(if (visible) .45f else 0f, label = "page backdrop")
+    if (alpha == 0f) return
+
+    Canvas(
+        Modifier.fillMaxSize()
+            .testTag("page-backdrop")
+            .graphicsLayer { this.alpha = alpha }
+            .blur(18.dp)
+    ) {
+        drawImage(picture)
+    }
+}

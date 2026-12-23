@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.test.core.app.ApplicationProvider
@@ -134,6 +135,13 @@ class FilUnreadJourneyTest {
             )
     }
 
+    private fun hold(title: String) {
+        compose.onNodeWithText(title).performTouchInput { longClick() }
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithTag("fil-actions").fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
     @Test
     fun `finished work stays under unread until read and then moves to recent`() {
         val reads = Collections.synchronizedList(mutableListOf<String>())
@@ -207,21 +215,14 @@ class FilUnreadJourneyTest {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                compose
-                    .onNodeWithText("Le changelog est prêt", substring = true)
-                    .assertDoesNotExist()
-                compose.onNodeWithText("Trois nouveautés", substring = true).assertDoesNotExist()
+                compose.onNodeWithText("Le changelog est prêt", substring = true).assertExists()
                 compose.onNodeWithTag("fil-section-unread").assertTextContains("2")
                 capture("fil-unread-dark")
                 theme = "light"
                 capture("fil-unread-light")
                 theme = "dark"
-                compose
-                    .onNodeWithContentDescription("Autres actions pour Rédiger le changelog 0.53")
-                    .assertExists()
-                compose
-                    .onNodeWithContentDescription("Marquer comme lu : Rédiger le changelog 0.53")
-                    .performClick()
+                hold("Rédiger le changelog 0.53")
+                compose.onNodeWithText("Marquer comme lue").performClick()
                 compose.waitUntil(10000) {
                     compose.onAllNodes(isRoot()).fetchSemanticsNodes()
                     reads.isNotEmpty()
@@ -234,14 +235,17 @@ class FilUnreadJourneyTest {
                 compose.onNodeWithTag("fil-section-unread").assertTextContains("1")
                 compose.onNodeWithTag("fil-section-recent").performClick()
                 compose.onNodeWithText("Rédiger le changelog 0.53").assertExists()
+                hold("Rédiger le changelog 0.53")
+                compose.onNodeWithText("Marquer comme lue").assertDoesNotExist()
+                compose.onNodeWithText("Reporter jusqu’à…").assertExists()
                 compose
-                    .onNodeWithContentDescription("Marquer comme lu : Rédiger le changelog 0.53")
-                    .assertDoesNotExist()
-                compose
-                    .onNodeWithContentDescription("Autres actions pour Rédiger le changelog 0.53")
-                    .assertExists()
+                    .onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
+                    .performSemanticsAction(SemanticsActions.Dismiss)
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithTag("fil-actions").fetchSemanticsNodes().isEmpty()
+                }
                 compose.onNodeWithText("Répondre").assertExists()
-                compose.onNodeWithText("Tout marquer lu").performClick()
+                compose.onNodeWithTag("read-all-unread").performClick()
                 compose.waitUntil(10000) {
                     compose.onAllNodes(isRoot()).fetchSemanticsNodes()
                     reads.size == 2
@@ -253,9 +257,8 @@ class FilUnreadJourneyTest {
                 compose.onNodeWithTag("fil-section-unread").assertDoesNotExist()
                 compose.onNodeWithText("Répondre").assertExists()
                 compose.onNodeWithText("Notes de version hebdomadaires").assertExists()
-                // The global header bulk-read action stays available for unread items in Besoin de
-                // vous.
-                compose.onNodeWithContentDescription("Tout marquer comme lu").performClick()
+                // Unread items waiting for the user keep their own bulk-read action.
+                compose.onNodeWithTag("read-all-needs_you").performClick()
                 compose.waitUntil(10000) {
                     compose.onAllNodes(isRoot()).fetchSemanticsNodes()
                     reads.size == 3
@@ -264,7 +267,7 @@ class FilUnreadJourneyTest {
                     "{\"items\":[{\"finishedAt\":${chats[1].updatedAt},\"target\":{\"kind\":\"chat\",\"chatId\":\"${chats[1].id}\"}}]}",
                     reads[2],
                 )
-                compose.onNodeWithContentDescription("Tout marquer comme lu").assertDoesNotExist()
+                compose.onNodeWithTag("read-all-needs_you").assertDoesNotExist()
                 capture("fil-read-dark")
             } finally {
                 vm.api.closeStreams()
@@ -594,9 +597,8 @@ class FilUnreadJourneyTest {
                         .isNotEmpty()
                 }
                 // Mark the unread result read locally; the mock stream never re-emits unread=false.
-                compose
-                    .onNodeWithContentDescription("Marquer comme lu : Résultat terminé")
-                    .performClick()
+                hold("Résultat terminé")
+                compose.onNodeWithText("Marquer comme lue").performClick()
                 compose.waitUntil(10000) {
                     compose.onAllNodesWithTag("fil-section-unread").fetchSemanticsNodes().isEmpty()
                 }

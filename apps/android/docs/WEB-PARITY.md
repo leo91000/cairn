@@ -1,5 +1,38 @@
 # Android 0.6.0 / web parity
 
+## Refonte mobile, première étape : base commune et Fil (23 décembre 2026)
+
+Android change de présentation, sans nouvelle donnée ni nouvelle opération : les
+deux outils MCP et le web gardent leurs contrats. Les différences sont propres
+au téléphone.
+
+- **Barre du bas** : elle reprend la matière du champ de message et mène à
+  **Fil**, **Agents**, **Règles** et **Réglages**. Au-dessus, un champ
+  « Confier une tâche à… » ouvre une nouvelle conversation ; il se replie quand
+  on descend dans la page. Le web garde sa barre latérale.
+- **En-tête du Fil** : le compte et l’état de la connexion à gauche, le projet
+  affiché au centre, la recherche à droite. Le compte ouvre la fiche
+  **Connexion**, qui mène à **Compte Cairn**. Le Fil passe dessous, flouté.
+- **Projet affiché** : il filtre le Fil et devient le projet proposé aux
+  nouvelles conversations. Le badge du dock compte toujours tous les projets.
+  Sur le web, le filtre textuel de la barre latérale couvre déjà les projets.
+- **Sections** : **À traiter**, **À lire**, **En cours**, **Prévues** et
+  **Récentes**, dans le même ordre et avec les mêmes règles que le web, qui
+  garde ses libellés anglais. Une puce par section présente n’affiche qu’elle.
+- **Lignes** : l’action attendue est un bouton (**Répondre**, **Reconnecter** ou
+  **Voir**), un résultat non lu montre ses deux premières lignes. Un appui long
+  ouvre l’aperçu et toutes les actions : marquer comme lue, reporter, supprimer.
+- **Nouvelle conversation** : l’agent et le projet se choisissent depuis le
+  champ, sans quitter la saisie. Les derniers couples agent et projet, ainsi que
+  les premiers messages non envoyés, se reprennent en un appui. La page
+  précédente reste visible, floutée (Android 12 et suivants).
+- **Conversation** : le bouton des conversations porte le nombre d’éléments à
+  lire ; l’avatar de l’agent ouvre le panneau et s’anime quand il travaille.
+
+`fil_filtered` (section choisie ou `all`) et `fil_project_filtered` (booléen
+`filtered`) n’existent que sur Android, comme les commandes qu’ils mesurent.
+Ils ne contiennent ni titre, ni nom, ni identifiant.
+
 ## Édition de l’identité d’un agent
 
 Sur le web, le champ actif reste visible au-dessus de la barre d’enregistrement
@@ -431,12 +464,10 @@ and `cairn_installation` are unchanged.
 ## Navigation, Fil et Réglages (2026-11-29)
 
 Le Fil affiche une liste de conversations actives en sections repliables
-**Besoin de vous**, **À lire**, **En cours**, **En attente** et **Récent**.
-Les sections vides sont masquées. **Récent** est repliée par défaut et Android
-mémorise l’état des sections sur l’appareil. L’en-tête du Fil propose une action
-globale pour tout marquer comme lu (y compris les éléments non lus de
-**Besoin de vous**), et la section **À lire** propose une action dédiée aux
-résultats terminés, en réutilisant les marques de lecture du compte. Une
+**À traiter**, **À lire**, **En cours**, **Prévues** et **Récentes**.
+Les sections vides sont masquées. **Récentes** est repliée par défaut et Android
+mémorise l’état des sections sur l’appareil. **À lire**, et **À traiter** quand
+elle contient des éléments non lus, proposent de tout marquer comme lu, en réutilisant les marques de lecture du compte. Une
 conversation déléguée reste sous la conversation qui
 l’a lancée lorsque les deux figurent dans la même section. Le lecteur d’écran
 annonce le demandeur sur les lignes imbriquées sur les deux plateformes. La recherche du Fil
@@ -495,7 +526,7 @@ grand écran. Ses destinations principales s’affichent sans barre supérieure 
 les réglages s’ouvrent sur leur propre écran. Sur les deux plateformes, une
 conversation en cours ou en file qui attend un compte reste dans **Besoin de
 vous** même si sa file de messages est en pause. Sur une ligne signalant un compte
-à reconnecter dans **Besoin de vous**, Android ouvre **Connexions** pour le
+à reconnecter dans **À traiter**, Android ouvre **Connexions** pour le
 propriétaire et la conversation pour un membre, tandis que le web ouvre la
 conversation dans les deux cas.
 
@@ -1798,8 +1829,8 @@ journeys, and native `PluginGrantsTest` / shared agent-page JVM and device cases
 
 ## Fil avatar activity badge
 
-Android rotates the bottom-right progress glyph only while the agent is actually
-working. Queued and exclusively suspended work stays still, and finished work has
+Android runs the same comet around the avatar as in a conversation, only while the
+agent is actually working. Queued and exclusively suspended work stays still, and finished work has
 no badge. The Compose animation follows the system animation scale. Web already
 animates the working avatar's orbit (with its reduced-motion fallback). Status
 labels and all action/tool interfaces are unchanged. Shared JVM/device

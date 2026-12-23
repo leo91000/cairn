@@ -80,6 +80,7 @@ internal fun ConversationHistory(
     bottomSpacing: Dp,
     header: Dp = 0.dp,
     readableTopInRoot: Int = 0,
+    alignment: Alignment.Vertical = Alignment.Top,
     rows: HistoryRows.() -> Unit,
 ) {
     val original = LocalBringIntoViewSpec.current
@@ -132,14 +133,15 @@ internal fun ConversationHistory(
                     end = 16.dp,
                     bottom = overlap + bottomSpacing,
                 ),
-            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Top),
+            verticalArrangement = Arrangement.spacedBy(12.dp, alignment),
         ) {
             HistoryRows(this, original, paging).rows()
         }
     }
 }
 
-private fun Modifier.headerBackdrop(top: Int, background: Color, state: LazyListState): Modifier {
+/** Rows passing under floating controls blur and fade progressively towards the top. */
+internal fun Modifier.headerBackdrop(top: Int, background: Color, state: LazyListState): Modifier {
     if (top == 0) return this
 
     return drawWithCache {

@@ -23,6 +23,7 @@ fun ChatScreen(
     openConnections: () -> Unit = {},
     openSettings: () -> Unit = {},
     openRules: () -> Unit = {},
+    openNew: (agent: String, project: String) -> Unit = { _, _ -> },
 ) {
     val conversations = rememberFilConversations(vm, state)
     key(id) {
@@ -41,6 +42,7 @@ fun ChatScreen(
                 openConnections = openConnections,
                 openSettings = openSettings,
                 openRules = openRules,
+                openNew = openNew,
             )
         }
     }
