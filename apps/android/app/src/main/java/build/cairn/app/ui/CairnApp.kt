@@ -703,7 +703,9 @@ private fun WorkspaceApp(
                 ) { padding ->
                     WorkspaceBody(
                         padding,
-                        chat = route.startsWith("chat/") || route == "fil" || route == "agents",
+                        chat =
+                            route.startsWith("chat/") ||
+                                route.substringBefore('?') in setOf("fil", "agents", "rules"),
                     ) {
                         if (pushReenrollmentRequired) PushReenrollmentNotice()
                         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -757,6 +759,8 @@ private fun WorkspaceApp(
                                     },
                                     open = {
                                         if (it in topLevel) follow(it)
+                                        // A rule is a page to read: Back returns to the results.
+                                        else if (it.startsWith("rules?")) nav.navigate(it)
                                         else nav.navigate(it) { popUpTo("fil") }
                                     },
                                 )
@@ -846,6 +850,12 @@ private fun WorkspaceApp(
                                     agent,
                                     instance,
                                     openConversation = { nav.navigate("chat/${segment(it)}") },
+                                    search = { nav.navigate("search") },
+                                    openAccount = {
+                                        nav.navigate("settings/account") { launchSingleTop = true }
+                                    },
+                                    openSettings = ::openSettings,
+                                    leave = { nav.popBackStack() },
                                 ) { id ->
                                     nav.navigate(
                                         "rules/edit/${id.ifBlank { "new" }}?agent=${segment(agent)}&instance=${segment(instance)}"

@@ -1,8 +1,8 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -71,92 +71,49 @@ abstract class RulesCreationCases {
             )
         val toggled = AtomicReference<String>()
         val opened = AtomicReference<String>()
+        var tab by mutableStateOf(RuleTab.Week)
         compose.setContent {
             CairnTheme {
                 RuleAgenda(
-                    Modifier,
+                    tab,
                     rules,
                     null,
+                    { "Agent" },
                     "",
                     false,
                     opened::set,
                     { toggled.set(it.text("id")) },
-                ) {}
+                    null,
+                )
             }
         }
-        compose.onNodeWithText("À venir").assertExists()
-        compose.onNodeWithText("Avant").performClick()
+        // What does not run by itself comes first, and cannot be started from here.
+        compose.onNodeWithText("À corriger").assertExists()
+        compose.onNodeWithText("Limite horaire atteinte").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Activer Revue").assertDoesNotExist()
+        compose.onNodeWithText("Avant").performScrollTo().performClick()
         assertEquals("Avant", opened.get())
+        val list = compose.onNodeWithTag("rules")
+        list.performScrollToNode(hasContentDescription("Semaine suivante"))
         compose.onNodeWithContentDescription("Semaine suivante").performClick()
         compose.onNodeWithText("Avant").assertDoesNotExist()
-        compose.onNodeWithText("Après").assertExists()
+        list.performScrollToNode(hasText("Après"))
+        list.performScrollToNode(hasText("Toutes les dates"))
         compose.onNodeWithText("Toutes les dates").performClick()
-        compose.onNodeWithText("Avant").assertExists()
-        compose.onNodeWithContentDescription("Activer Messages").performScrollTo().performClick()
+        list.performScrollToNode(hasText("Avant"))
+        list.performScrollToNode(hasContentDescription("Activer Messages"))
+        compose.onNodeWithContentDescription("Activer Messages").performClick()
         assertEquals("event", toggled.get())
-        compose.onNodeWithText("Limite horaire atteinte").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithContentDescription("Activer Revue").assertDoesNotExist()
+
+        compose.runOnIdle { tab = RuleTab.All }
+        list.performScrollToNode(hasText("Actives"))
+        list.performScrollToNode(hasContentDescription("Activer Messages"))
+        compose.onNodeWithContentDescription("Semaine suivante").assertDoesNotExist()
     }
 
     // The editor keeps its save button enabled so assistive technologies can activate it
     // and hear what is missing: a rule is ready once it no longer reads as incomplete.
     private val ruleReady = !hasStateDescription("Règle incomplète")
-
-    protected fun rootSchemaCatalog(composed: Boolean = false): HookRuleCatalog {
-        val schema =
-            wireJson.parseToJsonElement(
-                """{"type":"object","${'$'}ref":"#/${'$'}defs/Input","${'$'}defs":{"Input":{"type":"object","required":["text"],"properties":{"text":{"type":"string","title":"Message","minLength":1}}}}}"""
-            )
-        return HookRuleCatalog(
-            actions = emptyList(),
-            agents = emptyList(),
-            conditions = emptyList(),
-            functions = emptyList(),
-            hooks = emptyList(),
-            limits =
-                RuleCatalogLimits(
-                    defaultLimits =
-                        HookRuleLimits(conversationsPerHour = 5, triggeringsPerHour = 60),
-                    maxConversationsPerHour = 10,
-                    maxChainDepth = 8,
-                    maxConversationValuesBytes = 262144,
-                    maxNodes = 100,
-                    maxSteps = 500,
-                    maxToolCalls = 100,
-                    maxTriggeringsPerHour = 100,
-                    maxWaitSeconds = 604800,
-                ),
-            operators = emptyList(),
-            tools =
-                listOf(
-                    RuleCatalogTool(
-                        agentIds = listOf(MAIN_AGENT_ID),
-                        description = "",
-                        inputSchema =
-                            if (composed)
-                                JsonObject(
-                                    schema.jsonObject.filterKeys { it != "\$ref" } +
-                                        ("allOf" to
-                                            JsonArray(
-                                                listOf(
-                                                    ruleObject(
-                                                        "\$ref" to
-                                                            schema.jsonObject.getValue("\$ref")
-                                                    )
-                                                )
-                                            ))
-                                )
-                            else schema,
-                        instanceId = "00000000-0000-4000-8000-000000000015",
-                        instanceName = "Root schema",
-                        pluginId = "root",
-                        resourceFields = emptyList(),
-                        tool = "root_post",
-                    )
-                ),
-            variables = emptyList(),
-        )
-    }
 
     @Test
     fun openingAOneShotKeepsTheExactSavedInstant() {
@@ -169,8 +126,35 @@ abstract class RulesCreationCases {
                 }
             }
         }
-        compose.onNodeWithText("Date unique").assertIsDisplayed()
+        compose.onNodeWithText("Une fois").assertIsSelected()
         compose.runOnIdle { assertFalse(changes.get()) }
+    }
+
+    @Test
+    fun aWeeklyScheduleIsChosenWithoutWritingCron() {
+        val edited = AtomicReference<HookRuleTrigger.C>()
+        compose.setContent {
+            CairnTheme {
+                Column {
+                    ClockScheduleFields(
+                        HookRuleTrigger.C(cron = "30 7 * * *", timezone = "UTC"),
+                        changed = edited::set,
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("Chaque jour").assertIsSelected()
+        compose.onNodeWithText("Chaque semaine").performClick()
+        compose.runOnIdle { assertEquals("30 7 * * 1", edited.get().cron) }
+        compose.onNodeWithContentDescription("dimanche").performClick()
+        compose.runOnIdle { assertEquals("30 7 * * 1,0", edited.get().cron) }
+        compose.onNodeWithContentDescription("lundi").performClick()
+        // The last day stays: a week without any would never run.
+        compose.onNodeWithContentDescription("dimanche").performClick().assertIsOn()
+        compose.runOnIdle { assertEquals("30 7 * * 0", edited.get().cron) }
+        compose.onNodeWithText("Cron").performClick()
+        compose.onNodeWithText("Cron (cinq champs)").performTextReplacement("*/5 * * * *")
+        compose.runOnIdle { assertEquals("*/5 * * * *", edited.get().cron) }
     }
 
     @Test
@@ -261,7 +245,8 @@ abstract class RulesCreationCases {
                 }
                 assertTrue(requests.contains("agentId=$target"))
                 compose.onNodeWithText("Autre règle").assertDoesNotExist()
-                compose.onNodeWithText("Afficher toutes les règles").performClick()
+                compose.onNodeWithTag("rules-scope").performClick()
+                compose.onNodeWithText("Toutes les règles").performClick()
                 compose.waitUntil(20000) {
                     compose.onAllNodesWithText("Autre règle").fetchSemanticsNodes().isNotEmpty()
                 }
@@ -593,4 +578,58 @@ abstract class RulesCreationCases {
             }
         }
     }
+}
+
+internal fun rootSchemaCatalog(composed: Boolean = false): HookRuleCatalog {
+    val schema =
+        wireJson.parseToJsonElement(
+            """{"type":"object","${'$'}ref":"#/${'$'}defs/Input","${'$'}defs":{"Input":{"type":"object","required":["text"],"properties":{"text":{"type":"string","title":"Message","minLength":1}}}}}"""
+        )
+    return HookRuleCatalog(
+        actions = emptyList(),
+        agents = emptyList(),
+        conditions = emptyList(),
+        functions = emptyList(),
+        hooks = emptyList(),
+        limits =
+            RuleCatalogLimits(
+                defaultLimits = HookRuleLimits(conversationsPerHour = 5, triggeringsPerHour = 60),
+                maxConversationsPerHour = 10,
+                maxChainDepth = 8,
+                maxConversationValuesBytes = 262144,
+                maxNodes = 100,
+                maxSteps = 500,
+                maxToolCalls = 100,
+                maxTriggeringsPerHour = 100,
+                maxWaitSeconds = 604800,
+            ),
+        operators = emptyList(),
+        tools =
+            listOf(
+                RuleCatalogTool(
+                    agentIds = listOf(MAIN_AGENT_ID),
+                    description = "",
+                    inputSchema =
+                        if (composed)
+                            JsonObject(
+                                schema.jsonObject.filterKeys { it != "\$ref" } +
+                                    ("allOf" to
+                                        JsonArray(
+                                            listOf(
+                                                ruleObject(
+                                                    "\$ref" to schema.jsonObject.getValue("\$ref")
+                                                )
+                                            )
+                                        ))
+                            )
+                        else schema,
+                    instanceId = "00000000-0000-4000-8000-000000000015",
+                    instanceName = "Root schema",
+                    pluginId = "root",
+                    resourceFields = emptyList(),
+                    tool = "root_post",
+                )
+            ),
+        variables = emptyList(),
+    )
 }

@@ -147,6 +147,28 @@ class SignalJourneyTest {
         return """{"id":"night","name":"Sauvegarde de nuit","description":"","trigger":{"type":"clock","cron":"0 2 * * *","timezone":"UTC"},"blocks":[$blocks],"allowed":{"enable":true,"disable":true,"edit":true}}"""
     }
 
+    /** Rules beside [listedRules]: one per section of the page. */
+    @Volatile private var otherRules = ""
+
+    private fun scheduled(id: String, name: String, inDays: Long, agent: Agent, cron: String) =
+        """{"id":"$id","name":"$name","description":"","startedAgentIds":["${agent.id}"],"creatorAccountId":"${if (agent == main) "someone" else "fixture-account"}","version":3,"trigger":{"type":"clock","cron":"$cron","timezone":"UTC"},"blocks":[],"nextRun":${
+            java.time.ZonedDateTime.now().plusDays(inDays).withHour(9).withMinute(0).toInstant().toEpochMilli()
+        },"allowed":{"disable":true,"edit":true,"runNow":true,"duplicate":true,"delete":true}}"""
+
+    private fun ruleSections() =
+        listOf(
+                scheduled("deps", "Veille des dépendances", 1, designer, "0 9 * * 1"),
+                scheduled("reviews", "Réponses aux avis", 3, main, "0 9 * * 2,5"),
+                """{"id":"mails","name":"Résumé des mails","description":"","executionAgentId":"${main.id}","trigger":{"type":"clock","cron":"0 8 * * *","timezone":"UTC"},"blocks":[{"kind":"budgetExhausted"}],"allowed":{}}""",
+                """{"id":"pr","name":"Relire chaque nouvelle PR","description":"","startedAgentIds":["${designer.id}"],"trigger":{"type":"cairn","hook":"replyReady"},"blocks":[],"allowed":{"disable":true}}""",
+                """{"id":"clean","name":"Nettoyage des branches","description":"","executionAgentId":"${main.id}","trigger":{"type":"clock","cron":"0 8 1 * *","timezone":"UTC"},"blocks":[{"kind":"disabled"}],"allowed":{"enable":true}}""",
+            )
+            .joinToString("") { ",$it" }
+
+    private fun openRule() =
+        """{"id":"deps","creatorAccountId":"fixture-account","revision":"r","version":3,"nextRun":1796000000000,"blocks":[],"warnings":[],"allowed":{"disable":true,"edit":true,"runNow":true,"duplicate":true,"delete":true,"emergencyPause":true,"viewDetails":true},
+           "definition":{"name":"Veille des dépendances","description":"Ouvre une PR par mise à jour majeure.","executionAgentId":"${designer.id}","trigger":{"type":"clock","cron":"0 9 * * 1","timezone":"UTC"},"steps":[]}}"""
+
     @org.junit.Before
     fun prepare() {
         val app = ApplicationProvider.getApplicationContext<Application>()
@@ -310,7 +332,34 @@ class SignalJourneyTest {
                                 )
                             path == "/api/installations/fixture/api/onepassword" -> json("[]")
                             path == "/api/installations/fixture/api/hook-rules" ->
-                                json("""{"rules":[${listedRules()}]}""")
+                                json("""{"rules":[${listedRules()}$otherRules]}""")
+                            path == "/api/installations/fixture/api/hook-rules/catalog" &&
+                                otherRules.isNotEmpty() ->
+                                json(
+                                    wireJson.encodeToString(
+                                        rootSchemaCatalog()
+                                            .copy(
+                                                agents =
+                                                    listOf(main, designer).map {
+                                                        build.cairn.contracts.RuleCatalogAgent(
+                                                            it.id,
+                                                            it.name,
+                                                            false,
+                                                        )
+                                                    }
+                                            )
+                                    )
+                                )
+                            path == "/api/installations/fixture/api/hook-rules/reviews" ->
+                                json("""{"error":"Règle introuvable."}""").setResponseCode(404)
+                            path == "/api/installations/fixture/api/hook-rules/deps" ->
+                                json(openRule())
+                            path == "/api/installations/fixture/api/hook-rules/deps/triggerings" ->
+                                json(
+                                    """{"triggerings":[{"id":"t2","status":"running","actions":0,"version":3,"createdAt":1795900000000},{"id":"t1","status":"completed","actions":1,"version":3,"createdAt":1795000000000,"finishedAt":1795000660000}],"withoutEffect":0}"""
+                                )
+                            path == "/api/installations/fixture/api/hook-rules/schedule/preview" ->
+                                json("""{"timezone":"UTC","occurrences":[1796000000000]}""")
                             path == "/api/installations/fixture/api/hook-rules/night/enabled" -> {
                                 ruleRuns = calls.last().third.contains("true")
                                 json(listedRules())
@@ -1652,18 +1701,121 @@ class SignalJourneyTest {
         compose.onNodeWithContentDescription("Conversations").performClick()
         waitTag("conversation-list-drawer")
         compose.openDrawerTab("Règles")
-        waitDescription("Rechercher une règle")
-        compose.onNodeWithContentDescription("Rechercher une règle").performClick()
-        compose.waitUntil(15000) {
-            compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty()
-        }
-        compose.onNode(hasSetTextAction()).performTextInput("Veille")
+        waitText("Sauvegarde de nuit")
+        compose.onNodeWithText("Toutes 1").performClick()
+        waitText("Actives")
         rail("Fil")
         waitText("Choisir la pagination")
         rail("Règles")
-        waitField("Veille")
+        waitText("Actives")
         compose.runOnUiThread { pressBack() }
         waitText("Choisir la pagination")
+    }
+
+    @Test
+    fun `the rules tab gives the coming days, every rule by state and the page of each`() {
+        otherRules = ruleSections()
+        journey {
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Règles").performClick()
+            waitText("Demain")
+            val list = compose.onNodeWithTag("rules")
+            compose.onNodeWithText("À corriger").assertExists()
+            compose.onNodeWithText("Limite horaire atteinte").assertExists()
+            capture("rules-week")
+            list.performScrollToNode(hasText("À chaque événement"))
+            list.performScrollToNode(hasText("Relire chaque nouvelle PR"))
+            // Only the days to come and the events: a stopped rule waits on the other tab.
+            compose.onNodeWithText("Nettoyage des branches").assertDoesNotExist()
+
+            list.performScrollToIndex(0)
+            compose.onNodeWithText("Toutes 6").performClick()
+            waitText("Actives")
+            capture("rules-all")
+            list.performScrollToNode(hasText("Nettoyage des branches"))
+            compose.onNodeWithText("Arrêtées").assertExists()
+
+            compose.onNodeWithTag("rules-scope").performClick()
+            compose.onNodeWithText("Les miennes").performClick()
+            waitDescription("Règles · Les miennes")
+            compose.onNodeWithText("Nettoyage des branches").assertDoesNotExist()
+            compose.onNodeWithText("Veille des dépendances").performScrollTo().performClick()
+
+            waitTag("rule-detail")
+            waitText("Terminé en 11 min")
+            compose.onNodeWithText("Chaque lundi", substring = true).assertExists()
+            capture("rule-detail")
+            compose.onNodeWithText("Voir le code").performScrollTo().performClick()
+            waitText("Code")
+            capture("rule-code")
+            compose.runOnUiThread { pressBack() }
+            waitTag("rule-detail")
+            compose.runOnUiThread { pressBack() }
+            // Back on the same rules as before.
+            waitText("Actives")
+            waitDescription("Règles · Les miennes")
+        }
+    }
+
+    @Test
+    fun `a rule that no longer opens says so and leaves the list one step back`() {
+        otherRules = ruleSections()
+        journey {
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Règles").performClick()
+            waitText("Réponses aux avis")
+            // The fixture answers this rule with a refusal.
+            compose.onNodeWithText("Réponses aux avis").performClick()
+            waitText("Règle introuvable.")
+            compose.onNodeWithTag("dock").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Retour").performClick()
+            waitText("Demain")
+        }
+    }
+
+    @Test
+    fun `a rule is created from a schedule or from its code`() {
+        otherRules = ruleSections()
+        journey {
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Règles").performClick()
+            waitText("Créer")
+            compose.onNodeWithText("Créer").performClick()
+            waitText("Programmer un agent")
+            capture("rule-create")
+            compose.onNodeWithText("Programmer un agent").performClick()
+            waitTag("rule-schedule")
+            compose.onNodeWithText("Chaque semaine").performClick()
+            compose.onNodeWithText("Nom").performTextInput("Veille")
+            capture("rule-schedule")
+            compose.onNodeWithText("Créer la règle").performScrollTo().assertIsNotEnabled()
+            compose.onNodeWithText("Brief").performScrollTo().performTextInput("Vérifie tout.")
+            compose.onNodeWithText("Créer la règle").performScrollTo().assertIsEnabled()
+            compose.runOnUiThread { pressBack() }
+            waitText("Créer")
+            compose.onNodeWithText("Créer").performClick()
+            waitText("Écrire une règle")
+            compose.onNodeWithText("Écrire une règle").performClick()
+            waitTag("rule-code")
+            capture("rule-editor")
+        }
+    }
+
+    @Test
+    fun `the search finds a rule and comes back from it`() {
+        otherRules = ruleSections()
+        journey {
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Rechercher").performClick()
+            waitCall("GET", "/api/installations/fixture/api/hook-rules")
+            compose.onNode(hasSetTextAction()).performTextInput("dépendances")
+            waitText("Veille des dépendances")
+            compose.onNodeWithText("Veille des dépendances").performClick()
+            waitTag("rule-detail")
+            compose.onNodeWithContentDescription("Retour").performClick()
+            waitText("Veille des dépendances")
+            compose.onNodeWithTag("rule-detail").assertDoesNotExist()
+        }
     }
 
     @Test

@@ -2,22 +2,21 @@ package build.cairn.app.ui
 
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
@@ -32,12 +31,17 @@ import build.cairn.contracts.SchedulePreviewInput
 import build.cairn.contracts.createHookRule
 import build.cairn.contracts.previewSchedule
 import build.cairn.contracts.replaceHookRule
+import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.ZoneId
+import java.time.format.TextStyle
+import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
@@ -76,19 +80,94 @@ private fun DateAndTime(
         ) {
             Text(value.toLocalDate().toString())
         }
-        TextButton(
-            onClick = {
-                TimePickerDialog(
-                        context,
-                        { _, hour, minute -> changed(value.withHour(hour).withMinute(minute)) },
-                        value.hour,
-                        value.minute,
-                        true,
-                    )
-                    .show()
+        TimeOfDay(value.toLocalTime()) {
+            changed(value.withHour(it.hour).withMinute(it.minute))
+        }
+    }
+}
+
+@Composable
+private fun TimeOfDay(value: LocalTime, changed: (LocalTime) -> Unit) {
+    val context = LocalContext.current
+    TextButton(
+        onClick = {
+            TimePickerDialog(
+                    context,
+                    { _, hour, minute -> changed(LocalTime.of(hour, minute)) },
+                    value.hour,
+                    value.minute,
+                    true,
+                )
+                .show()
+        }
+    ) {
+        Text(value.toString())
+    }
+}
+
+internal enum class ClockMode(val label: String) {
+    Once("Une fois"),
+    Daily("Chaque jour"),
+    Weekly("Chaque semaine"),
+    Custom("Cron"),
+}
+
+/** A recurrence simple enough to be chosen without writing a cron expression. */
+internal data class ClockPreset(
+    val mode: ClockMode,
+    val time: LocalTime,
+    val days: Set<DayOfWeek> = setOf(DayOfWeek.MONDAY),
+) {
+    fun cron(): String {
+        val on =
+            if (mode == ClockMode.Weekly) days.sorted().joinToString(",") { "${it.value % 7}" }
+            else "*"
+        return "${time.minute} ${time.hour} * * $on"
+    }
+}
+
+/** Reads back what [ClockPreset.cron] writes; null for anything else. */
+internal fun clockPreset(cron: String): ClockPreset? {
+    val fields = cron.trim().split(Regex("\\s+"))
+    if (fields.size != 5 || fields[2] != "*" || fields[3] != "*") return null
+    val minute = fields[0].toIntOrNull()?.takeIf { it in 0..59 } ?: return null
+    val hour = fields[1].toIntOrNull()?.takeIf { it in 0..23 } ?: return null
+    val time = LocalTime.of(hour, minute)
+    if (fields[4] == "*") return ClockPreset(ClockMode.Daily, time)
+    val days =
+        fields[4].split(',').map { day ->
+            day.toIntOrNull()?.takeIf { it in 0..7 }?.let { DayOfWeek.of(if (it == 0) 7 else it) }
+                ?: return null
+        }
+    return ClockPreset(ClockMode.Weekly, time, days.toSet())
+}
+
+/** The days of the week a schedule runs on; at least one stays chosen. */
+@Composable
+private fun ClockDays(days: Set<DayOfWeek>, changed: (Set<DayOfWeek>) -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (day in DayOfWeek.entries) {
+            val chosen = day in days
+            val name = day.getDisplayName(TextStyle.FULL, Locale.FRENCH)
+            Surface(
+                checked = chosen,
+                onCheckedChange = {
+                    val next = if (chosen) days - day else days + day
+                    if (next.isNotEmpty()) changed(next)
+                },
+                modifier =
+                    Modifier.weight(1f).heightIn(min = 48.dp).semantics {
+                        contentDescription = name
+                    },
+                shape = CircleShape,
+                color =
+                    if (chosen) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(name.take(1).uppercase(), Modifier.clearAndSetSemantics {})
+                }
             }
-        ) {
-            Text(value.toLocalTime().toString())
         }
     }
 }
@@ -96,7 +175,6 @@ private fun DateAndTime(
 @Composable
 internal fun ClockScheduleFields(
     initial: HookRuleTrigger.C,
-    api: CairnApi? = null,
     changed: (HookRuleTrigger.C) -> Unit,
 ) {
     var recurring by rememberSaveable { mutableStateOf(initial.cron != null) }
@@ -144,31 +222,51 @@ internal fun ClockScheduleFields(
             .getOrElse { HookRuleTrigger.C(timezone = timezone.trim()) }
         changed(draft)
     }
-    Choice(
-        "Fréquence",
-        if (recurring) "cron" else "once",
-        listOf("cron" to "Récurrente", "once" to "Date unique"),
-    ) {
-        recurring = it == "cron"
+    var mode by rememberSaveable {
+        mutableStateOf(
+            if (initial.cron == null) ClockMode.Once
+            else clockPreset(cron)?.mode ?: ClockMode.Custom
+        )
+    }
+    val preset = clockPreset(cron) ?: ClockPreset(ClockMode.Daily, LocalTime.of(9, 0))
+    fun apply(next: ClockPreset) {
+        cron = next.cron()
         update()
     }
-    if (recurring)
-        OutlinedTextField(
-            cron,
-            {
-                cron = it
-                update()
-            },
-            Modifier.fillMaxWidth(),
-            label = { Text("Cron (cinq champs)") },
-            singleLine = true,
-        )
-    else {
-        if (clockDisplayZone(timezone.trim()).id != timezone.trim()) Text("Date et heure en UTC")
-        DateAndTime(local, maximumDate = LocalDate.of(9999, 12, 31)) {
-            date = it.toString()
-            update()
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        for (choice in ClockMode.entries) SignalChip(choice.label, mode == choice) {
+            mode = choice
+            recurring = choice != ClockMode.Once
+            if (choice == ClockMode.Daily || choice == ClockMode.Weekly)
+                apply(preset.copy(mode = choice))
+            else update()
         }
+    }
+    if (mode == ClockMode.Weekly) ClockDays(preset.days) { apply(preset.copy(days = it)) }
+    when (mode) {
+        ClockMode.Custom ->
+            OutlinedTextField(
+                cron,
+                {
+                    cron = it
+                    update()
+                },
+                Modifier.fillMaxWidth(),
+                label = { Text("Cron (cinq champs)") },
+                singleLine = true,
+            )
+        ClockMode.Once -> {
+            if (clockDisplayZone(timezone.trim()).id != timezone.trim())
+                Text("Date et heure en UTC")
+            DateAndTime(local, maximumDate = LocalDate.of(9999, 12, 31)) {
+                date = it.toString()
+                update()
+            }
+        }
+        else -> TimeOfDay(preset.time) { apply(preset.copy(time = it)) }
     }
     OutlinedTextField(
         timezone,
@@ -180,44 +278,43 @@ internal fun ClockScheduleFields(
         label = { Text("Fuseau horaire (IANA)") },
         singleLine = true,
     )
-    if (recurring && api != null) ClockPreview(cron, timezone, api)
 }
 
 @Composable
 internal fun ClockPreview(cron: String, timezone: String, api: CairnApi) {
-    val scope = rememberCoroutineScope()
     var previews by remember(cron, timezone, api) { mutableStateOf<List<String>>(emptyList()) }
-    var previewError by remember(cron, timezone, api) { mutableStateOf("") }
-    var previewing by remember(cron, timezone, api) { mutableStateOf(false) }
-    OutlinedButton(
-        enabled = !previewing && cron.isNotBlank() && timezone.isNotBlank(),
-        onClick = {
-            val input =
-                SchedulePreviewInput(cron = cron.trim(), timezone = timezone.trim(), count = 5)
-            scope.launch {
-                previewing = true
-                previewError = ""
-                previews = emptyList()
-                try {
-                    val result = api.previewSchedule(input)
-                    previews = result.occurrences.map(clockTimeFormatter(result.timezone))
-                } catch (error: Exception) {
-                    if (error is CancellationException) throw error
-                    previewError = error.message.orEmpty()
-                } finally {
-                    previewing = false
-                }
-            }
-        },
-    ) {
-        Text("Prévisualiser les prochaines dates")
+    var error by remember(cron, timezone, api) { mutableStateOf("") }
+    var attempt by remember(cron, timezone, api) { mutableIntStateOf(0) }
+    LaunchedEffect(cron, timezone, api, attempt) {
+        if (cron.isBlank() || timezone.isBlank()) return@LaunchedEffect
+        // Wait for a pause in the typing.
+        delay(500)
+        error = ""
+        try {
+            val result =
+                api.previewSchedule(
+                    SchedulePreviewInput(cron = cron.trim(), timezone = timezone.trim(), count = 5)
+                )
+            previews = result.occurrences.map(clockTimeFormatter(result.timezone))
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            error = failure.message.orEmpty().ifBlank { "Impossible de calculer les dates." }
+        }
     }
-    if (previewError.isNotBlank()) Text(previewError)
-    for (time in previews) Text(time)
+    if (previews.isNotEmpty()) {
+        SignalSection("Prochaines dates")
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (time in previews) Text(time, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+    if (error.isNotEmpty()) {
+        Text(error, color = MaterialTheme.colorScheme.error)
+        TextButton(onClick = { attempt++ }) { Text("Recalculer les dates") }
+    }
 }
 
 @Composable
-internal fun ScheduleAgentDialog(
+internal fun ScheduleAgentPage(
     vm: CairnViewModel,
     state: Workspace,
     catalog: HookRuleCatalog,
@@ -255,43 +352,63 @@ internal fun ScheduleAgentDialog(
         name.isNotBlank() &&
             brief.isNotBlank() &&
             (trigger.cron?.isNotBlank() == true || (trigger.at ?: 0) > System.currentTimeMillis())
-    AlertDialog(
-        onDismissRequest = { if (!busy) dismiss() },
-        title = { Text("Programmer un agent") },
-        text = {
-            Column(
-                Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+    BackHandler { if (!busy) dismiss() }
+    Column(Modifier.fillMaxSize().testTag("rule-schedule").imePadding()) {
+        SignalPageHeader(
+            "Nouvelle règle",
+            "Selon un horaire",
+            back = { if (!busy) dismiss() },
+        )
+        RuleBody {
+            OutlinedTextField(
+                name,
+                { name = it },
+                Modifier.fillMaxWidth(),
+                label = { Text("Nom") },
+                singleLine = true,
+            )
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
-                OutlinedTextField(
-                    name,
-                    { name = it },
-                    Modifier.fillMaxWidth(),
-                    label = { Text("Nom") },
-                    singleLine = true,
-                )
-                Choice("Agent", agent, catalog.agents.map { it.agentId to it.name }) { agent = it }
-                Choice(
+                Column(
+                    Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    ClockScheduleFields(trigger) { triggerJson = wireJson.encodeToString(it) }
+                }
+            }
+            Column {
+                val agents = catalog.agents.map { it.agentId to it.name }
+                val agentName = agents.first { it.first == agent }.second
+                PickRow("Agent", agentName, agents, { AgentAvatar(agentName, agent, 40.dp) }) {
+                    agent = it
+                }
+                RowDivider()
+                val places = listOf("" to "Espace de l’agent") + projects.map { it.id to it.name }
+                PickRow(
                     "Projet",
-                    project,
-                    listOf("" to "Espace de l’agent") + projects.map { it.id to it.name },
+                    places.firstOrNull { it.first == project }?.second.orEmpty(),
+                    places,
+                    { RowMark(CairnIcons.Folder) },
                 ) {
                     project = it
                 }
-                OutlinedTextField(
-                    brief,
-                    { brief = it },
-                    Modifier.fillMaxWidth(),
-                    label = { Text("Brief") },
-                    minLines = 3,
-                )
-                ClockScheduleFields(trigger, vm.api) { triggerJson = wireJson.encodeToString(it) }
-                if (error.isNotBlank()) Text(error)
             }
-        },
-        confirmButton = {
+            OutlinedTextField(
+                brief,
+                { brief = it },
+                Modifier.fillMaxWidth(),
+                label = { Text("Brief") },
+                minLines = 3,
+            )
+            Note("Un lancement est ignoré tant que la conversation précédente travaille encore.")
+            trigger.cron?.let { ClockPreview(it, trigger.timezone, vm.api) }
+            if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
             Button(
                 enabled = ready && !busy,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                 onClick = {
                     scope.launch {
                         busy = true
@@ -371,11 +488,34 @@ internal fun ScheduleAgentDialog(
                     }
                 },
             ) {
-                Text("Créer la programmation")
+                Text("Créer la règle")
             }
-        },
-        dismissButton = { TextButton(onClick = dismiss, enabled = !busy) { Text("Annuler") } },
-    )
+        }
+    }
+}
+
+/** A row naming the current choice, which opens the others. */
+@Composable
+private fun PickRow(
+    label: String,
+    value: String,
+    options: List<Pair<String, String>>,
+    leading: @Composable () -> Unit,
+    choose: (String) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        SignalRow(value, label, leading = leading) { open = true }
+        DropdownMenu(open, { open = false }) {
+            for ((id, name) in options) DropdownMenuItem(
+                text = { Text(name) },
+                onClick = {
+                    open = false
+                    choose(id)
+                },
+            )
+        }
+    }
 }
 
 @Composable

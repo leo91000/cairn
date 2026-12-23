@@ -33,10 +33,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 
 internal enum class SearchKind(val label: String) {
     CHAT("Conversations"),
     AGENT("Agents"),
+    RULE("Règles"),
     PROJECT("Projets"),
     SKILL("Skills"),
 }
@@ -52,7 +56,12 @@ internal data class SearchHit(
 )
 
 /** Matches titles, agents, projects and descriptions; titles first. */
-internal fun searchWorkspace(query: String, chats: List<Chat>, state: Workspace): List<SearchHit> {
+internal fun searchWorkspace(
+    query: String,
+    chats: List<Chat>,
+    state: Workspace,
+    rules: List<JsonObject> = emptyList(),
+): List<SearchHit> {
     val q = query.trim()
     if (q.isEmpty()) return emptyList()
     fun String.hit() = contains(q, ignoreCase = true)
@@ -88,6 +97,19 @@ internal fun searchWorkspace(query: String, chats: List<Chat>, state: Workspace)
                                 .joinToString(" · "),
                         )
         }
+    rules.forEach {
+        val name = it.text("name")
+        val description = it.text("description")
+        if (name.hit() || description.hit())
+            hits +=
+                (if (name.hit()) 0 else 1) to
+                    SearchHit(
+                        SearchKind.RULE,
+                        it.text("id"),
+                        name,
+                        description.ifBlank { ruleSummary(it, null) },
+                    )
+    }
     state.projects.forEach {
         if (it.name.hit() || it.description.hit())
             hits +=
@@ -121,11 +143,21 @@ fun SearchScreen(
     val live = rememberLive(vm, state, "/chats/stream")
     var query by rememberSaveable { mutableStateOf("") }
     var scope by rememberSaveable { mutableStateOf<String?>(null) }
+    var rules by remember { mutableStateOf(emptyList<JsonObject>()) }
+    LaunchedEffect(vm.api.cacheScope) {
+        try {
+            val output: JsonObject = vm.api.get("/hook-rules")
+            rules = output.list("rules").map { it.jsonObject }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            // The rest of the workspace can still be searched.
+        }
+    }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     val hits =
-        remember(query, live.state?.chats, state) {
-            searchWorkspace(query, live.state?.chats.orEmpty(), state)
+        remember(query, live.state?.chats, state, rules) {
+            searchWorkspace(query, live.state?.chats.orEmpty(), state, rules)
         }
     val shown = hits.filter { scope == null || it.kind.name == scope }
     val topAgent = hits.firstOrNull { it.kind == SearchKind.AGENT }
@@ -210,7 +242,7 @@ fun SearchScreen(
             if (query.isBlank())
                 item {
                     Text(
-                        "Conversations, agents, projets et skills.",
+                        "Conversations, agents, règles, projets et skills.",
                         Modifier.padding(horizontal = 4.dp, vertical = 16.dp),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -256,6 +288,7 @@ fun SearchScreen(
                             when (hit.kind) {
                                 SearchKind.CHAT -> openChat(hit.id)
                                 SearchKind.AGENT -> openAgent(hit.id)
+                                SearchKind.RULE -> open("rules?rule=${segment(hit.id)}")
                                 SearchKind.PROJECT -> open("projects")
                                 SearchKind.SKILL -> open("skills")
                             }
