@@ -109,7 +109,7 @@ internal fun LazyListScope.agentActivity(activity: AgentActivity) {
     )
 }
 
-private fun LazyListScope.conversations(browser: FeedBrowser, items: List<FeedItem>) {
+internal fun LazyListScope.conversations(browser: FeedBrowser, items: List<FeedItem>) {
     itemsIndexed(items, key = { _, item -> item.key }) { index, item ->
         FeedRow(
             item,

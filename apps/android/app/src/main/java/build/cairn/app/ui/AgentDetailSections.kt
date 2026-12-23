@@ -278,7 +278,7 @@ internal fun McpTools(
                     }
                 }
             if (enabled.isEmpty())
-                Note("Testez la connexion dans Serveurs MCP pour découvrir ses outils.")
+                Note("Testez la connexion depuis Espace › Connexions pour découvrir ses outils.")
         }
     }
 }

@@ -15,6 +15,7 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -267,6 +268,11 @@ class SignalJourneyTest {
                                 )
                             path == "/api/installations/fixture/api/schedule/preview" ->
                                 json("{\"occurrences\":[${now + 3_600_000},${now + 90_000_000}]}")
+                            request.method == "DELETE" &&
+                                path == "/api/installations/fixture/api/projects/${manager.id}" -> {
+                                listedProjects = listOf(site)
+                                json("""{"deleted":true}""")
+                            }
                             path == "/api/installations/fixture/api/skills" ->
                                 json(
                                     wireJson.encodeToString(
@@ -1024,16 +1030,16 @@ class SignalJourneyTest {
     @Test
     fun `settings stay reachable after following their link to the agents`() = journey {
         waitText("Choisir la pagination")
-        compose.onNodeWithContentDescription("Réglages").performClick()
-        waitTag("settings-home-title")
-        compose
-            .onNode(hasText("Agents") and hasAnyAncestor(hasTestTag("dock")).not())
-            .performScrollTo()
-            .performClick()
+        compose.onNodeWithContentDescription("Espace").performClick()
+        waitTag("space")
+        openAgentsFromSettings()
         waitSelected("Agents")
-        compose.onNodeWithContentDescription("Réglages").performClick()
-        waitTag("settings-home-title")
-        waitSelected("Réglages")
+        // The tab comes back where it was left.
+        compose.onNodeWithContentDescription("Espace").performClick()
+        waitTag("settings-home")
+        compose.onNodeWithContentDescription("Retour").performClick()
+        waitTag("space")
+        waitSelected("Espace")
         compose.onNodeWithContentDescription("Fil").performClick()
         waitText("Choisir la pagination")
     }
@@ -1156,6 +1162,8 @@ class SignalJourneyTest {
             waitTag("agent-activity")
             compose.onNodeWithTag("agent-overview").performScrollToKey("activity:recent")
             compose.onNodeWithText("Tout voir").performClick()
+            compose.onNodeWithTag("agent-overview").performScrollToKey("activity:rules")
+            waitText("Sauvegarde de nuit")
             compose.onNodeWithTag("agent-overview").performScrollToNode(hasText("Terminée 40"))
             val laidOut =
                 compose.onAllNodes(hasText("Terminée", substring = true)).fetchSemanticsNodes().size
@@ -1239,21 +1247,165 @@ class SignalJourneyTest {
         waitText("Quitter sans enregistrer ?")
     }
 
+    private fun openProject(name: String) {
+        waitDescription("Espace")
+        compose.onNodeWithContentDescription("Espace").performClick()
+        waitTag("space")
+        compose.onNodeWithText("Projets").performScrollTo().performClick()
+        waitTag("projects")
+        compose.onNode(hasText(name) and hasTestTag("project-row")).performClick()
+        waitTag("project")
+    }
+
     @Test
-    fun `settings stay reachable after finding the agents by search`() = journey {
-        waitText("Choisir la pagination")
-        compose.onNodeWithContentDescription("Réglages").performClick()
-        waitTag("settings-home-title")
+    fun `a project shows its conversations and starts one there`() =
+        journey(
+            feedChats =
+                chats.map {
+                    if (it.projectName == "Cairn") it.copy(projectId = manager.id)
+                    else it.copy(projectId = site.id)
+                }
+        ) {
+            openProject("Cairn")
+            waitText("Refonte de l’application")
+            compose.onNodeWithText("Choisir la pagination").assertDoesNotExist()
+            compose.onNodeWithText("Agents avec accès").assertExists()
+            // The designer only works on the other project.
+            compose.onNodeWithText("Designer").assertDoesNotExist()
+            capture("project-light")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            compose
+                .onNode(
+                    hasText("Cairn", substring = true) and
+                        hasAnyAncestor(hasTestTag("composer-target"))
+                )
+                .assertExists()
+            pressBack()
+            waitTag("project")
+            compose.onNodeWithText("Ouvrir dans le Fil").performClick()
+            waitText("Refonte de l’application")
+            waitSelected("Fil")
+            compose.onNodeWithText("Choisir la pagination").assertDoesNotExist()
+        }
+
+    @Test
+    fun `a focused row of espace stays clear of the floating bars`() {
+        inputMode =
+            object : InputModeManager {
+                override val inputMode = InputMode.Keyboard
+
+                override fun requestInputMode(inputMode: InputMode) = false
+            }
+        journey(claudeConnected = false) {
+            waitDescription("Espace")
+            compose.onNodeWithContentDescription("Espace").performClick()
+            waitText("Compte Claude Code requis")
+            fun row(name: String) = compose.onNode(hasText(name) and hasRequestFocusAction())
+            fun focus(name: String): SemanticsNode {
+                row(name).performSemanticsAction(SemanticsActions.RequestFocus)
+                compose.waitForIdle()
+                row(name).assertIsFocused()
+                return row(name).fetchSemanticsNode()
+            }
+            val last = focus("Réglages")
+            val dock = compose.onNodeWithTag("dock").fetchSemanticsNode().boundsInRoot
+            assertTrue(last.positionInRoot.y + last.size.height <= dock.top + 1)
+            val first = focus("Compte Claude Code requis")
+            val header = compose.onNodeWithTag("installation-header").fetchSemanticsNode()
+            assertTrue(first.positionInRoot.y >= header.boundsInRoot.bottom - 1)
+        }
+    }
+
+    @Test
+    fun `projects the server cannot list say so, then appear`() {
+        listedProjects = null
+        journey {
+            waitDescription("Espace")
+            compose.onNodeWithContentDescription("Espace").performClick()
+            waitTag("space")
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Projets") and hasText("Indisponible"))
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose.onNodeWithText("Aucun dépôt autorisé").assertDoesNotExist()
+            compose.onNodeWithText("Projets").performScrollTo().performClick()
+            waitText("Projets indisponibles", substring = true)
+            listedProjects = listOf(manager, site)
+            pressBack()
+            waitTag("space")
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Projets") and hasText("Cairn, Site vitrine"))
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            // The agents came with the first reading that failed: they are read again here.
+            compose.onNodeWithText("Projets").performScrollTo().performClick()
+            waitTag("projects")
+            compose.onNode(hasText("Cairn") and hasTestTag("project-row")).performClick()
+            waitTag("project")
+            waitText("Agent principal")
+            compose.onNodeWithContentDescription("Nouvelle conversation").assertExists()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h800dp-mdpi")
+    fun `the theme moves under its name on a narrow phone`() = journey {
+        waitDescription("Espace")
+        compose.onNodeWithContentDescription("Espace").performClick()
+        waitTag("space")
+        compose.openSettingsFromSpace()
+        waitTag("settings-home")
+        val name = compose.onNodeWithText("Apparence").fetchSemanticsNode().boundsInRoot
+        val choices = compose.onNodeWithTag("appearance").fetchSemanticsNode().boundsInRoot
+        assertTrue(choices.top >= name.bottom)
+        capture("settings-narrow")
+    }
+
+    @Test
+    fun `a deleted project leads back to the list without it`() = journey {
+        openProject("Cairn")
+        compose.onNodeWithContentDescription("Plus d’actions").performClick()
+        compose.onNodeWithText("Supprimer").performClick()
+        waitText("Supprimer ce projet ?")
+        compose.onNodeWithText("Confirmer").performClick()
+        waitCall("DELETE", "/api/installations/fixture/api/projects/${manager.id}")
+        waitTag("projects")
+        compose.waitUntil(15000) {
+            compose.onAllNodesWithTag("project-row").fetchSemanticsNodes().size == 1
+        }
+        compose.onNodeWithText("Site vitrine").assertExists()
+    }
+
+    /** The settings search is the one link from Espace to another tab. */
+    private fun openAgentsFromSettings() {
+        compose.openSettingsFromSpace()
+        waitTag("settings-home")
         compose.onNodeWithContentDescription("Rechercher dans les réglages").performClick()
         waitTag("settings-search-input")
         compose.onNodeWithTag("settings-search-input").performTextInput("assistant modele")
-        waitText("Espace de travail · Liste et édition des agents")
-        compose.onNodeWithText("Espace de travail · Liste et édition des agents").performClick()
+        waitText("Liste et édition des agents")
+        compose.onNodeWithText("Liste et édition des agents").performClick()
+    }
+
+    @Test
+    fun `settings stay reachable after finding the agents by search`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Espace").performClick()
+        waitTag("space")
+        openAgentsFromSettings()
         waitSelected("Agents")
         waitTag("agent-row")
-        compose.onNodeWithContentDescription("Réglages").performClick()
-        waitSelected("Réglages")
-        waitTag("settings-home-title")
+        // The tab comes back where it was left.
+        compose.onNodeWithContentDescription("Espace").performClick()
+        waitTag("settings-home")
+        compose.onNodeWithContentDescription("Retour").performClick()
+        waitTag("space")
+        waitSelected("Espace")
     }
 
     @Test
@@ -1337,12 +1489,9 @@ class SignalJourneyTest {
         tab("Agents")
         waitTag("agent-row")
         rename("Designer", "Atelier graphique")
-        tab("Réglages")
-        waitTag("settings-home-title")
-        compose
-            .onNode(hasText("Agents") and hasClickAction() and isSelectable().not())
-            .performScrollTo()
-            .performClick()
+        tab("Espace")
+        waitTag("space")
+        openAgentsFromSettings()
         waitTag("agent-row")
         rename("Agent principal", "Chef")
         tab("Fil")
@@ -2050,12 +2199,12 @@ class SignalJourneyTest {
     @Config(qualifiers = "w780dp-h320dp-land-mdpi")
     fun `every tab fits beside a phone on its side`() = journey {
         waitTag("fil")
-        for (tab in listOf("Fil", "Agents", "Règles", "Réglages")) compose
+        for (tab in listOf("Fil", "Agents", "Règles", "Espace")) compose
             .onNode(hasText(tab) and isSelectable())
             .assertIsDisplayed()
             .assertHeightIsAtLeast(48.dp)
-        compose.onNode(hasText("Réglages") and isSelectable()).performClick()
-        waitTag("settings-home-title")
+        compose.onNode(hasText("Espace") and isSelectable()).performClick()
+        waitTag("space")
     }
 
     @Test
@@ -2491,35 +2640,41 @@ class SignalJourneyTest {
     @Test
     fun `settings groups owner resources and opens the existing destinations`() =
         journey(claudeConnected = false) {
-            waitDescription("Réglages")
-            compose.onNodeWithContentDescription("Réglages").performClick()
+            waitDescription("Espace")
+            compose.onNodeWithContentDescription("Espace").performClick()
             waitText("Compte Claude Code requis")
             waitText("64 %", substring = true)
-            waitText("1Password · À configurer")
-            compose.onNodeWithText("Espace de travail").assertExists()
-            compose.onNodeWithText("Intégrations et infrastructure").assertExists()
+            waitText("1 compte IA", substring = true)
+            compose.onNodeWithText("Avec quoi vos agents travaillent").assertExists()
+            capture("space-light")
+            compose.openSettingsFromSpace()
+            waitTag("settings-home")
             compose.onNodeWithText("Installation").performScrollTo().assertExists()
             compose.onNodeWithText("Cet appareil").performScrollTo().assertExists()
             capture("settings-light")
             compose.onNodeWithText("Notifications").performScrollTo().performClick()
             waitText("Notifications push")
             compose.onNodeWithContentDescription("Retour").performClick()
-            waitText("Compte Claude Code requis")
-            waitText("1Password · À configurer")
+            waitTag("settings-home")
             compose.onNodeWithText("Compte Cairn").performScrollTo().performClick()
             waitText("Recevoir un code de confirmation")
             compose.onNodeWithContentDescription("Retour").performClick()
-            waitText("Compte Claude Code requis")
-            waitText("1Password · À configurer")
-            compose.onNodeWithText("Apparence").performScrollTo().performClick()
-            waitText("Choisissez le thème de Cairn sur cet appareil.")
-            compose.onNodeWithTag("theme-option-light").performClick()
-            compose.waitUntil(10000) {
-                compose.onAllNodesWithTag("appearance-sheet").fetchSemanticsNodes().isEmpty()
+            waitTag("settings-home")
+            compose.onNodeWithText("Clair").performScrollTo().performClick()
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Clair") and isSelected())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
             }
-            compose.onNodeWithText("Accès et assistants").performScrollTo().performClick()
+            compose.onNodeWithText("Assistants et jetons").performScrollTo().performClick()
             waitText("Autoriser un assistant")
             compose.onNodeWithContentDescription("Retour").performClick()
+            waitTag("settings-home")
+            compose.onNodeWithContentDescription("Retour").performClick()
+            waitTag("space")
+            waitText("Compte Claude Code requis")
+            waitText("1 compte IA", substring = true)
             compose.onNodeWithText("Journal des exécutions").assertDoesNotExist()
         }
 }

@@ -604,7 +604,7 @@ class SignalPresentationTest {
         assertEquals(listOf("claude"), summary.missing)
         assertEquals(2, summary.ready("codex").size)
         assertEquals(3, summary.total("codex"))
-        assertEquals(70.0, summary.remaining("codex")!!, 0.0)
+        assertEquals(70.0, summary.remaining("codex")!!.percent, 0.0)
         // The server says which coding agents wait for the user; only those in use matter.
         assertEquals(
             emptyList<String>(),

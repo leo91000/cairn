@@ -22,7 +22,7 @@ button; they are not stable device identifiers. Beacon retains at most 256 windo
 per account for 14 days, with account-deletion cascade and scheduled cleanup.
 Opting out stops future uploads; it does not immediately delete existing reports.
 
-Open **Settings → Performance diagnostics**, reset the measurements, reproduce
+Open **Espace → Réglages → Mises à jour et diagnostic**, reset the measurements, reproduce
 the lag by opening conversations from the drawer, then return and copy or
 share the report. Reopening the settings refreshes the report; **Refresh
 measurements** refreshes it while the panel remains open.

@@ -154,34 +154,29 @@ class WorkspaceJourneyTest {
             compose.onNodeWithText("Se connecter").performClick()
             compose.waitUntil(10000) {
                 compose
-                    .onAllNodesWithContentDescription("Réglages")
+                    .onAllNodesWithContentDescription("Espace")
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithContentDescription("Réglages").performClick()
-            compose.onNodeWithText("Apparence").performScrollTo().performClick()
-            compose.waitUntil(10000) {
-                compose.onAllNodesWithTag("theme-option-dark").fetchSemanticsNodes().isNotEmpty()
-            }
-            compose.onNodeWithTag("theme-option-dark").performClick()
+            compose.onNodeWithContentDescription("Espace").performClick()
+            compose.openSettingsFromSpace()
+            compose.onNodeWithText("Sombre").performScrollTo().performClick()
             val preferences = Preferences(ApplicationProvider.getApplicationContext<Application>())
             // Query semantics while waiting so Robolectric also drains the Android main looper.
             compose.waitUntil(10000) {
-                compose.onAllNodesWithText("Sombre").fetchSemanticsNodes().size == 1 &&
-                    runBlocking { preferences.theme.first() == "dark" }
+                compose.onAllNodes(hasText("Sombre") and isSelected()).fetchSemanticsNodes().size ==
+                    1 && runBlocking { preferences.theme.first() == "dark" }
             }
             compose.waitForIdle()
             screenshot("settings-dark")
-            compose.onNodeWithText("Configuration").performScrollTo().performClick()
+            compose.onNodeWithText("Agents de code").performScrollTo().performClick()
             compose.waitUntil(10000) {
-                compose
-                    .onAllNodesWithText("Configuration des agents de code")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
+                compose.onAllNodesWithText("Mode Plan du chat").fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNodeWithText("Configuration des agents de code").performScrollTo()
-            compose.waitForIdle()
+            compose.onNodeWithText("Claude Code").assertIsDisplayed()
             screenshot("settings-installation")
+            compose.onNodeWithContentDescription("Retour").performClick()
+            compose.onNodeWithText("Stockage et nettoyage").performScrollTo().performClick()
             compose.onNodeWithText("Stockage par tâche").performScrollTo()
             compose.waitForIdle()
             screenshot("settings-task-storage")
@@ -195,7 +190,7 @@ class WorkspaceJourneyTest {
             compose.onAllNodesWithText("Configurer un S3 externe").assertCountEquals(0)
             compose.onAllNodesWithText("Vérifier le stockage").assertCountEquals(0)
             assertTrue(obsoleteRequests.isEmpty())
-            compose.onNodeWithContentDescription("Retour").performClick()
+            repeat(2) { compose.onNodeWithContentDescription("Retour").performClick() }
             compose.onNodeWithContentDescription("Fil").performClick()
             compose.waitForIdle()
             screenshot("overview-dark")

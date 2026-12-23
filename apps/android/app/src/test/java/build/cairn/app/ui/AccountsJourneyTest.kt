@@ -13,6 +13,7 @@ import build.cairn.app.data.*
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
@@ -22,6 +23,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowLooper
 
 private const val WORK_ACCOUNT_ID = "00000000-0000-4000-8000-000000000001"
 private const val WORK_REVISION = "00000000-0000-4000-8000-000000000002"
@@ -58,6 +60,7 @@ class AccountsJourneyTest {
     private fun journey(
         server: Accounts,
         respond: (RecordedRequest, String) -> String?,
+        start: ConnectionKind = ConnectionKind.Accounts,
         body: (CairnViewModel) -> Unit,
     ) {
         MockWebServer().use { mock ->
@@ -121,7 +124,12 @@ class AccountsJourneyTest {
                     vm.connect(mock.url("/").toString())
                 }
                 CairnTheme("light") {
-                    if (state.session.authenticated) ConnectionsScreen(vm, state)
+                    if (state.session.authenticated)
+                        CompositionLocalProvider(
+                            LocalMcpBrowserTarget provides { error("No browser") }
+                        ) {
+                            ConnectionsScreen(vm, state, start = start)
+                        }
                 }
             }
             body(vm)
@@ -174,10 +182,8 @@ class AccountsJourneyTest {
                 }
             },
         ) {
-            waitText("AGENTS DE CODE")
             waitText("Work")
-            compose.onNodeWithText("Aucun compte Claude Code", substring = true).assertExists()
-            // GitHub accounts are plugin instances now: Connections lists coding agents only.
+            // GitHub accounts are plugin instances: this view lists coding agents only.
             compose.onNodeWithText("GitHub").assertDoesNotExist()
             capture("connections-light")
             compose.onNodeWithContentDescription("Ajouter un compte").performClick()
@@ -224,7 +230,7 @@ class AccountsJourneyTest {
     }
 
     @Test
-    fun `the detail sheet changes parallel runs and pauses the account`() {
+    fun `the account page changes parallel runs and pauses the account`() {
         val server = Accounts().apply { accounts += work }
         journey(
             server,
@@ -266,14 +272,24 @@ class AccountsJourneyTest {
             },
         ) {
             waitText("Work")
-            compose.onNodeWithText("1 en cours").assertExists()
-            compose.onNodeWithText("Work", substring = true).performClick()
-            waitText("USAGE RESTANT")
-            compose.onNodeWithText("3 réinitialisations en réserve").assertExists()
-            compose.onNodeWithText("5 heures · 96 %").assertExists()
-            compose.onNodeWithText("Semaine · 82 %").assertExists()
+            compose.onNodeWithText("82 % restants · 1 en cours", substring = true).assertExists()
+            // A screen reader hears what the row shows.
+            compose
+                .onNodeWithTag("account-$WORK_ACCOUNT_ID")
+                .assertContentDescriptionContains("82 % restants · 1 en cours", substring = true)
+                .performClick()
+            compose.onNodeWithTag("account-page").assertExists()
+            compose
+                .onNodeWithText("3 réinitialisations en réserve", substring = true)
+                .assertExists()
+            // The window that runs out first leads.
+            val week =
+                compose.onNodeWithContentDescription("Semaine : 82 % restants", substring = true)
+            val hours =
+                compose.onNodeWithContentDescription("5 heures : 96 % restants", substring = true)
+            assertTrue(week.getUnclippedBoundsInRoot().top < hours.getUnclippedBoundsInRoot().top)
             waitText("Revue des dépendances")
-            capture("account-sheet-light")
+            capture("account-page-light")
             compose
                 .onNodeWithContentDescription("Plus d’exécutions parallèles")
                 .performScrollTo()
@@ -301,7 +317,7 @@ class AccountsJourneyTest {
                     .jsonPrimitive
                     .int,
             )
-            waitText("EN COURS · 1 SUR 5")
+            waitText("1 en cours sur 5")
             compose
                 .onNodeWithText("Utiliser pour les nouvelles exécutions")
                 .performScrollTo()
@@ -378,6 +394,109 @@ class AccountsJourneyTest {
         }
     }
 
+    private val elsewhere =
+        """{"accountId":"$WORK_ACCOUNT_ID","provider":"codex","state":"pending","phase":"authorizing","code":"ABCD-12345","url":"https://auth.openai.com/codex/device"}"""
+
+    /** Two more reads asked for: the answer to the first of them has been shown. */
+    private fun waitForAnotherRead(server: Accounts) =
+        repeat(2) {
+            fun reads() = server.requests.count { it.first.startsWith("GET ") }
+            val before = reads()
+            compose.waitUntil(15000) {
+                // Polling waits on the main looper, whose clock only moves on demand.
+                ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+                reads() > before
+            }
+            compose.waitForIdle()
+        }
+
+    private fun waitTag(tag: String) =
+        compose.waitUntil(15000) {
+            compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
+        }
+
+    @Test
+    fun `a sign-in started elsewhere waits for the open form to close`() {
+        val server = Accounts().apply { accounts += work }
+        journey(server, { _, _ -> null }, start = ConnectionKind.All) {
+            waitText("Work")
+            val add = hasContentDescription("Ajouter une connexion") and isEnabled()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(add).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(add).performClick()
+            waitTag("add-connection")
+            server.signIn = elsewhere
+            waitForAnotherRead(server)
+            compose.onNodeWithTag("add-connection").assertExists()
+            compose.onNodeWithTag("account-sign-in").assertDoesNotExist()
+
+            compose.onNodeWithText("Serveur MCP").performClick()
+            waitTag("mcp-add-sheet")
+            waitForAnotherRead(server)
+            compose.onNodeWithTag("mcp-add-sheet").assertExists()
+            compose.onNodeWithTag("account-sign-in").assertDoesNotExist()
+            assertTrue(server.requests.none { it.first.startsWith("DELETE") })
+        }
+    }
+
+    @Test
+    fun `a sign-in started elsewhere shows with the accounts, not on the MCP servers`() {
+        val server =
+            Accounts().apply {
+                accounts += work
+                signIn = elsewhere
+            }
+        journey(server, { _, _ -> null }, start = ConnectionKind.Mcp) {
+            waitForAnotherRead(server)
+            compose.onNodeWithTag("account-sign-in").assertDoesNotExist()
+            compose.onNodeWithText("Comptes IA").performClick()
+            waitTag("account-sign-in")
+            compose.onNodeWithText("ABCD-12345", substring = true).assertExists()
+        }
+    }
+
+    @Test
+    fun `the search opens in view wherever the page is scrolled`() {
+        val server =
+            Accounts().apply {
+                repeat(20) {
+                    accounts +=
+                        """{"id":"extra-$it","provider":"codex","name":"Compte $it","state":"ready","status":"next"}"""
+                }
+            }
+        journey(server, { _, _ -> null }, start = ConnectionKind.All) {
+            waitText("Compte 19")
+            compose.onNodeWithText("Compte 19").performScrollTo()
+            compose.onNodeWithContentDescription("Rechercher").performClick()
+            compose.onNode(hasSetTextAction()).assertIsDisplayed().assertIsFocused()
+        }
+    }
+
+    @Test
+    fun `a search finds nothing only once every kind was read`() {
+        val server = Accounts().apply { accounts += work }
+        journey(
+            server,
+            { request, _ ->
+                "not json".takeIf { request.path!!.endsWith("/api/plugins") }
+            },
+            start = ConnectionKind.All,
+        ) {
+            waitText("Work")
+            waitText("Indisponible pour l’instant.")
+            compose.onNodeWithContentDescription("Rechercher").performClick()
+            compose.onNode(hasSetTextAction()).assertIsFocused().performTextInput("github")
+            compose.waitForIdle()
+            compose.onNodeWithText("Work").assertDoesNotExist()
+            compose.onNodeWithText("Aucune connexion ne correspond").assertDoesNotExist()
+            compose
+                .onNode(hasText("MCP") and hasAnyAncestor(hasTestTag("connection-kinds")))
+                .performClick()
+            waitText("Aucune connexion ne correspond")
+        }
+    }
+
     @Test
     fun `OpenCode saves a model-provider key through the shared account sheet`() {
         val server = Accounts()
@@ -398,7 +517,7 @@ class AccountsJourneyTest {
                 }
             },
         ) {
-            waitText("AGENTS DE CODE")
+            waitText("Ajouter votre premier compte")
             compose.waitUntil(15000) {
                 compose
                     .onAllNodes(hasContentDescription("Ajouter un compte") and isEnabled())
@@ -447,7 +566,7 @@ class AccountsJourneyTest {
     }
 
     private fun openAntigravity() {
-        waitText("AGENTS DE CODE")
+        waitText("Ajouter votre premier compte")
         compose.waitUntil(15000) {
             compose
                 .onAllNodes(hasContentDescription("Ajouter un compte") and isEnabled())
@@ -465,6 +584,8 @@ class AccountsJourneyTest {
             .performClick()
         waitText("Une clé API Gemini, des identifiants Google Cloud ou un compte Google.")
     }
+
+    private fun openMenu() = compose.onNodeWithContentDescription("Plus d’actions").performClick()
 
     private fun savedAccount(server: Accounts) =
         wireJson
@@ -514,6 +635,7 @@ class AccountsJourneyTest {
             waitText("Usage non consulté")
             compose.onNode(hasContentDescription("Gemini, ", substring = true)).performClick()
             waitText("Consultez l’usage de votre projet dans le tableau de bord Google.")
+            openMenu()
             compose.onNodeWithText("Remplacer la clé API").assertExists()
         }
     }
@@ -569,6 +691,7 @@ class AccountsJourneyTest {
                 compose.onAllNodesWithTag("account-sign-in").fetchSemanticsNodes().isEmpty()
             }
             compose.onNode(hasContentDescription("Cloud, ", substring = true)).performClick()
+            openMenu()
             waitText("Remplacer les identifiants")
         }
     }
@@ -632,14 +755,108 @@ class AccountsJourneyTest {
             waitText(
                 "Ces valeurs datent. Activez « Utiliser pour les nouvelles exécutions » pour vérifier le quota."
             )
-            waitText("Reconnecter")
-            compose.onNodeWithText("Reconnecter").performScrollTo().performClick()
+            openMenu()
+            compose.onNodeWithText("Reconnecter").performClick()
             compose.waitUntil(15000) {
                 server.requests.any {
                     it.first ==
                         "POST /api/installations/fixture/api/accounts/00000000-0000-4000-8000-00000000a6c1/sign-in"
                 }
             }
+        }
+    }
+
+    @Test
+    fun `one page gathers every connection, what waits for the owner first`() {
+        val linear =
+            Mcp(
+                id = "00000000-0000-4000-8000-00000000b001",
+                name = "Linear",
+                enabled = true,
+                state = "needs-auth",
+                auth = "oauth",
+                transport = "http",
+                url = "https://mcp.linear.app/mcp",
+                checkedAt = null,
+                enabledTools = null,
+                signedIn = false,
+            )
+        val docs = linear.copy(id = "docs", name = "Docs", state = "connected", auth = "none")
+        val server = Accounts().apply { accounts += work }
+        journey(
+            server,
+            { request, _ ->
+                when (request.path!!.substringBefore('?')) {
+                    "/api/installations/fixture/api/accounts" ->
+                        """{"accounts":[$work],"signIn":null,"required":["claude","opencode"]}"""
+                    "/api/installations/fixture/api/agents" ->
+                        """{"agents":[${wireJson.encodeToString(newAgent().copy(id = WORK_REVISION, name = "A", provider = "claude"))}]}"""
+                    "/api/installations/fixture/api/mcps" ->
+                        """{"mcps":[${wireJson.encodeToString(linear)},${wireJson.encodeToString(docs)}]}"""
+                    "/api/installations/fixture/api/plugins" ->
+                        """{"packages":[{"id":"github","status":"active","active":"1.0.0","manifest":{"id":"github","name":"GitHub","version":"1.0.0","apiVersion":2,"capabilities":[]},"builtin":true,"versions":[],"setup":null}],"connections":[],"capabilities":[]}"""
+                    else -> null
+                }
+            },
+            start = ConnectionKind.All,
+        ) {
+            waitText("Work")
+            waitText("GitHub")
+            waitText("Linear")
+            waitText("Vos agents ont besoin d’un compte")
+            fun top(tag: String) = compose.onNodeWithTag(tag).getUnclippedBoundsInRoot().top
+            // An agent runs on Claude Code; none runs on OpenCode.
+            val attention = hasAnyAncestor(hasTestTag("connections-attention"))
+            compose.onNode(hasText("Claude Code") and attention).assertExists()
+            compose.onNode(hasText("OpenCode") and attention).assertDoesNotExist()
+            compose.onNode(hasText("Linear") and attention).assertExists()
+            assertTrue(top("connections-attention") < top("connections-accounts"))
+            assertTrue(top("connections-accounts") < top("plugin-github"))
+            assertTrue(top("plugin-github") < top("mcps-Connected"))
+            capture("connections-all")
+
+            compose.onNodeWithContentDescription("Rechercher").performClick()
+            compose
+                .onNodeWithText("Rechercher un nom, une URL ou un outil")
+                .performTextInput("linear")
+            compose.onNodeWithTag("connections-accounts").assertDoesNotExist()
+            compose.onNodeWithTag("plugin-github").assertDoesNotExist()
+            compose.onNode(hasText("Linear") and attention).assertExists()
+            compose.onNodeWithContentDescription("Fermer la recherche").performClick()
+            compose.onNodeWithTag("plugin-github").assertExists()
+
+            compose
+                .onNode(
+                    hasText("Services", substring = true) and
+                        hasAnyAncestor(hasTestTag("connection-kinds"))
+                )
+                .performClick()
+            compose.onNodeWithTag("connections-attention").assertDoesNotExist()
+            compose.onNodeWithTag("connections-accounts").assertDoesNotExist()
+            compose.onNodeWithTag("plugin-github").assertExists()
+
+            compose.onNodeWithContentDescription("Ajouter une connexion").performClick()
+            compose.onNodeWithTag("add-connection").assertExists()
+            capture("connections-add")
+            compose.onNodeWithText("Serveur MCP").performScrollTo().performClick()
+            compose.onNodeWithTag("add-connection").assertDoesNotExist()
+            waitText("Ajouter un MCP")
+        }
+    }
+
+    @Test
+    fun `a kind that cannot be read says so instead of looking empty`() {
+        val server = Accounts().apply { accounts += work }
+        journey(
+            server,
+            { request, _ ->
+                "not json".takeIf { request.path!!.endsWith("/api/plugins") }
+            },
+            start = ConnectionKind.All,
+        ) {
+            waitText("Work")
+            waitText("Indisponible pour l’instant.")
+            compose.onNodeWithText("Aucun service installé.").assertDoesNotExist()
         }
     }
 }

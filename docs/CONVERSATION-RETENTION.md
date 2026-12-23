@@ -2,7 +2,7 @@
 
 The installation owner sets **Days of inactivity** under web **Settings →
 Installation → Automatic environment cleanup**, or **Inactive days** in
-Android **Settings → Automatic environment cleanup**. The setting
+Android **Réglages → Stockage et nettoyage**. The setting
 applies to every conversation, including existing conversations, and is saved
 server-side. The default remains **7 days**; whole numbers from 0 to 36500 are
 accepted. **0 disables future automatic expiration**. Both apps confirm the

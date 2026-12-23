@@ -12,7 +12,7 @@ Version 0.30.1 shows waiting reasons in conversations and links to Connections w
 Version 0.30.0 adds in-app APK updates from stable Git tags. See [update distribution](docs/UPDATES.md).
 
 Native Kotlin / Jetpack Compose client for the Cairn API in this repository.
-Performance reports are available in **Settings → Performance diagnostics**.
+Performance reports are available in **Espace → Réglages → Mises à jour et diagnostic**.
 Automatic sharing of technical performance reports with Beacon is enabled by default and can be disabled there.
 See [performance diagnostics](docs/PERFORMANCE.md) for collection scope and reproduction steps.
 
@@ -114,7 +114,7 @@ are configured; tag CI uses a persistent release key. Never commit a signing key
 - Semantic colors match `src/styles/theme.css` at `207ca4f`: blue-violet accent
   `#14365a`, ink `#28283c`, canvas `#fdfcfe`; dark accent `#8db8e8`, canvas `#1b1b20`,
   surface `#222228`. Material roles also map borders, muted text and error colors.
-  Settings → Appearance offers System, Light and Dark, saved on the device.
+  Réglages offers System, Light and Dark, saved on the device.
   Status/navigation bar contrast follows the selected appearance. Native typography,
   controls and touch targets retain Android behavior. UI text is French. Conversations use native sheets, focus modes and typography.
 - An AndroidViewModel exposes immutable workspace state through StateFlow;
@@ -170,10 +170,11 @@ See [validation](VALIDATION.md).
 | Run detail | SSE activity with follow/reconnection, original brief and snapshot, skills, usage, cancellation, retry, resume, recovery/account waiting states, multiple workspaces and guarded cleanup; chat runs link back to their conversation |
 | Agents | List by work state with each agent's current conversation, for the shown project; an agent page with its activity (conversations and the rules that use it), its access and its settings, for creation and editing: projects, skills, MCP servers and tools, plugin grants (GitHub accounts, 1Password), nodes and exclusive reservations, execution mode, installation management, model/reasoning, instructions and timeout, saved as one reviewed draft |
 | Rules | Coming week and full list by state, own or linked rules, creation from a schedule or in JavaScript, page with run now, switch, budget reset, history, code and versions; found from the global search |
-| Projects | List/search, plugin project picker (such as GitHub repositories) with filtering/pagination and automatic cloning, register/edit/delete, server path, description, base branch and origin |
+| Projects | List with what happens in each, search from eight projects, a page with conversations, agents and repository, plugin project picker (such as GitHub repositories) with filtering/pagination and automatic cloning, register/edit/delete, server path, description, base branch and origin |
 | Skills | Search, global/project filters, create/edit/delete, validation errors, Markdown preview, supporting file list/read/create/edit |
 | Connections | Codex multi-account creation, renaming, reconnect, removal, pause, concurrency, quota windows, refresh, reset-credit status and active run links |
-| Settings | Saved light/dark/system appearance, server/MCP details, grant list, scoped personal token creation, one-time token copying, revocation, 100 most recent audit entries |
+| Espace | What needs the owner, remaining quotas, and the projects, skills, connections (accounts, plugins and MCP servers) and nodes agents work with |
+| Settings | From Espace: account, installation, saved light/dark/system appearance, server/MCP details, grant list, scoped personal token creation, one-time token copying, revocation, 100 most recent audit entries |
 | OAuth authorization | Share/paste an authorization link, verify its origin, preview client/scopes, explicit allow/deny, return to client |
 | Chats | Native list/search, creation from agent/project, model/effort selection, streamed messages, queue editing/removal, steering, pause/resume/stop, blocking and optional questions, choices/custom/private answers |
 | Attachments | Android file/photo picker, pasted images and keyboard image insertion, up to 8 files, 10 MiB per file / 40 MiB per message, stable upload/message identifiers for explicit retries |
@@ -330,7 +331,7 @@ The same Compose gesture regression cases run as JVM tests and device instrument
 
 ## 1Password
 
-**Atelier → Plugins → 1Password** includes service account creation, token rotation,
+**Espace → Connexions → 1Password** includes service account creation, token rotation,
 connection testing and disabling/deleting accounts. Agents are granted an account on
 their own page, in **Secrets & plugins**; the account screen only lists them. No agent
 receives access by default, Main included. Tokens use masked input and are not saved

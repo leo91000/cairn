@@ -245,7 +245,7 @@ internal fun AgentsScreen(
                     item(key = "none") {
                         NoAgent(
                             // Without the list, nothing tells that there is no agent.
-                            loading = state.agents.isEmpty() && state.knownProjects == null,
+                            loading = !state.agentsLoaded,
                             filtered = selectedProject != null,
                             create,
                         )

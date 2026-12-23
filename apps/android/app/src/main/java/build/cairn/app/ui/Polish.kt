@@ -989,11 +989,16 @@ internal fun ActionIcon(
 }
 
 @Composable
-internal fun SearchField(label: String, value: String, change: (String) -> Unit) {
+internal fun SearchField(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    change: (String) -> Unit,
+) {
     TextField(
         value,
         change,
-        Modifier.fillMaxWidth(),
+        modifier.fillMaxWidth(),
         placeholder = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         keyboardOptions = InputKeyboards.Search,
         singleLine = true,

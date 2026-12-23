@@ -686,54 +686,25 @@ internal fun PluginReview(
     }
 }
 
+/** What a plugin is for, and what it brings. */
 @Composable
-internal fun PluginHeader(
-    id: String,
-    name: String,
-    builtin: Boolean,
-    version: String?,
-    description: String,
-    capabilities: List<String>,
-    brand: PluginBrand? = null,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            PluginMark(id, 56.dp, brand)
-            Spacer(Modifier.width(14.dp))
-            Column {
-                Text(name, style = MaterialTheme.typography.headlineMedium)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Pill(
-                        if (builtin) "Intégré" else "Installé",
-                        MaterialTheme.colorScheme.primaryContainer,
-                        MaterialTheme.colorScheme.primary,
-                    )
-                    if (version != null)
-                        Text(
-                            "  v$version · bac à sable Luau",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                }
-            }
-        }
-        if (description.isNotBlank())
-            Text(
-                description,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+internal fun PluginSummaryText(description: String, capabilities: List<String>) {
+    if (description.isNotBlank())
+        Text(
+            description,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        capabilities.forEach {
+            Pill(
+                it,
+                MaterialTheme.colorScheme.surfaceVariant,
+                MaterialTheme.colorScheme.onSurfaceVariant,
             )
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            capabilities.forEach {
-                Pill(
-                    it,
-                    MaterialTheme.colorScheme.surfaceVariant,
-                    MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
         }
     }
 }

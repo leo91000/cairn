@@ -466,7 +466,7 @@ internal val DockItems =
         DockItem("fil", "Fil", CairnIcons.Home),
         DockItem("agents", "Agents", SignalIcons.Agents),
         DockItem("rules", "Règles", CairnIcons.Orbit),
-        DockItem("atelier", "Réglages", CairnIcons.Gear),
+        DockItem("atelier", "Espace", SignalIcons.Space),
     )
 
 internal data class FilAttention(val needsYou: Int = 0, val toRead: Int = 0) {
@@ -522,7 +522,7 @@ internal fun CairnDock(
     showField: Boolean = true,
 ) {
     DockSurface(modifier, "dock") {
-        AnimatedVisibility(showField) { DockField(agent, create) }
+        AnimatedVisibility(showField) { DockField(agent, create = create) }
         Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).height(IntrinsicSize.Min)) {
             DockItems.forEach { item ->
                 DockTab(
@@ -565,14 +565,22 @@ internal fun DockSurface(
 /** The agent a new conversation starts with. */
 internal data class DockAgent(val name: String, val id: String)
 
-/** The dock's field alone, for a page about one agent. */
+/** The dock's field alone, for a page about one agent or one project. */
 @Composable
-internal fun AgentTaskField(agent: DockAgent, create: () -> Unit) {
-    DockSurface(tag = "agent-task") { DockField(agent, create) }
+internal fun AgentTaskField(
+    agent: DockAgent,
+    prompt: String = "Confier une tâche à ${agent.name}…",
+    create: () -> Unit,
+) {
+    DockSurface(tag = "agent-task") { DockField(agent, prompt, create) }
 }
 
 @Composable
-private fun DockField(agent: DockAgent?, create: () -> Unit) {
+private fun DockField(
+    agent: DockAgent?,
+    prompt: String = agent?.let { "Confier une tâche à ${it.name}…" } ?: "Confier une tâche…",
+    create: () -> Unit,
+) {
     Row(
         Modifier.fillMaxWidth()
             .heightIn(min = 52.dp)
@@ -594,7 +602,7 @@ private fun DockField(agent: DockAgent?, create: () -> Unit) {
             Spacer(Modifier.width(10.dp))
         }
         Text(
-            if (agent != null) "Confier une tâche à ${agent.name}…" else "Confier une tâche…",
+            prompt,
             Modifier.weight(1f),
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -673,6 +681,22 @@ internal object SignalIcons {
             moveTo(18.5f, 14.4f)
             arcToRelative(5f, 5f, 0f, false, true, 3f, 4.6f)
             verticalLineToRelative(1f)
+        }
+
+    val Space =
+        line("space") {
+            moveTo(12f, 3f)
+            lineTo(20f, 7.5f)
+            verticalLineToRelative(9f)
+            lineTo(12f, 21f)
+            lineTo(4f, 16.5f)
+            verticalLineToRelative(-9f)
+            close()
+            moveTo(4f, 7.5f)
+            lineTo(12f, 12f)
+            lineTo(20f, 7.5f)
+            moveTo(12f, 12f)
+            verticalLineToRelative(9f)
         }
 
     val List =

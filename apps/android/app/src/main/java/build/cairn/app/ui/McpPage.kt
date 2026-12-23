@@ -22,7 +22,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontFamily
@@ -88,7 +87,7 @@ fun McpScreen(
             it.outcome.connectionId == id && it.outcome.result == McpSignIn.Result.MISSING
         }
         Column(Modifier.fillMaxSize()) {
-            DetailHeader("MCP", "", back) {}
+            SignalPageHeader("MCP", back = back)
             if (!loaded) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (loaded || missingNotice != null) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -308,13 +307,17 @@ private fun McpPage(
                     removing = it
                 },
             )
-        else DetailHeader(current.title, draft.name.ifBlank { connection.name }, ::leave) {}
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        else
+            SignalPageHeader(
+                current.title,
+                draft.name.ifBlank { connection.name },
+                back = ::leave,
+            )
         Column(
             Modifier.weight(1f)
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             oauthNotice?.let { notice ->
@@ -548,46 +551,23 @@ private fun McpHeader(
     remove: (String) -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            ActionIcon("Retour", CairnIcons.Back, onClick = back)
-            McpMark(
-                draft.name.ifBlank { connection.name },
-                connection.id,
-                44.dp,
-                muted = !connection.enabled,
-            )
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    connection.name,
-                    Modifier.semantics { heading() },
-                    style = MaterialTheme.typography.titleLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+    Column(Modifier.fillMaxWidth()) {
+        SignalPageHeader(
+            connection.name,
+            if (connection.transport == "stdio") "S’exécute dans la VM de l’agent"
+            else connection.signInLabel(),
+            back = back,
+            leading = {
+                McpMark(
+                    draft.name.ifBlank { connection.name },
+                    connection.id,
+                    32.dp,
+                    muted = !connection.enabled,
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    itemVerticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(Modifier.testTag("mcp-state")) { ToneChip(health.badge()) }
-                    connection.checkedAt?.let {
-                        Text(
-                            checkedLabel(it),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Text(
-                        if (connection.transport == "stdio") "S’exécute dans la VM de l’agent"
-                        else connection.signInLabel(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
+            },
+        ) {
             Box {
-                ActionIcon("Plus d’actions", CairnIcons.More) { menu = true }
+                RoundAction("Plus d’actions", CairnIcons.More) { menu = true }
                 DropdownMenu(menu, { menu = false }) {
                     if (connection.auth == "oauth")
                         DropdownMenuItem(
@@ -622,8 +602,22 @@ private fun McpHeader(
                 }
             }
         }
+        FlowRow(
+            Modifier.padding(start = 20.dp, end = 20.dp, top = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.testTag("mcp-state")) { ToneChip(health.badge()) }
+            connection.checkedAt?.let {
+                Text(
+                    checkedLabel(it),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         Row(
-            Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {

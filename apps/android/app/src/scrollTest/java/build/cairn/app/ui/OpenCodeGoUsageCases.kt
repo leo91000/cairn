@@ -10,7 +10,7 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 
-/** The real native sheet consumes the same normalized payload as the browser. */
+/** The real native page consumes the same normalized payload as the browser. */
 abstract class OpenCodeGoUsageCases {
     @get:Rule val compose = createComposeRule()
 
@@ -33,13 +33,19 @@ abstract class OpenCodeGoUsageCases {
             )
         compose.setContent {
             CairnTheme {
-                AccountSheet(vm, Workspace(), account, {}, {}, {}, {})
+                AccountPage(vm, Workspace(), account, emptyList(), {}, {}, {}, {}, {}, {})
             }
         }
-        compose.onNodeWithText("5 heures · 75 %").assertExists()
-        compose.onNodeWithText("Semaine · 40 %").assertExists()
-        compose.onNodeWithText("Mois · 15 %").assertExists()
-        compose.onAllNodesWithText("Reprise ", substring = true).assertCountEquals(3)
+        compose
+            .onNodeWithContentDescription("5 heures : 75 % restants", substring = true)
+            .assertExists()
+        compose
+            .onNodeWithContentDescription("Semaine : 40 % restants", substring = true)
+            .assertExists()
+        compose
+            .onNodeWithContentDescription("Mois : 15 % restants", substring = true)
+            .assertExists()
+        compose.onAllNodesWithContentDescription("Reprise ", substring = true).assertCountEquals(3)
         compose.onAllNodesWithText("crédits Zen payants", substring = true).assertCountEquals(0)
         compose.runOnIdle {
             val usage = initial.usage!!
@@ -56,7 +62,7 @@ abstract class OpenCodeGoUsageCases {
                         ),
                 )
         }
-        compose.onNodeWithText("Mois · 0 %").assertExists()
+        compose.onNodeWithContentDescription("Mois : 0 % restants", substring = true).assertExists()
         compose
             .onNodeWithText("crédits Zen payants", substring = true)
             .performScrollTo()

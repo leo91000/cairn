@@ -82,7 +82,7 @@ internal class FilAttentionCases(private val compose: ComposeContentTestRule) {
             shown = false
         }
         compose.onNodeWithContentDescription("Nouvelle conversation").assertDoesNotExist()
-        for (tab in listOf("Fil", "Agents", "Règles", "Réglages")) compose
+        for (tab in listOf("Fil", "Agents", "Règles", "Espace")) compose
             .onNodeWithContentDescription(tab)
             .assertIsDisplayed()
     }
