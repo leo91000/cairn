@@ -1960,6 +1960,8 @@ test('an action pressed while the conversation panel is still appearing opens on
   await expect(trigger).toBeVisible()
 
   // Hold the entrance at its start, so the press and the release fall on either side of it.
+  // Lengthening whatever it animates keeps a stalled frame from skipping it.
+  await page.addStyleTag({ content: '.conversation-panel-enter-active { transition-duration: 60s !important; }' })
   await trigger.evaluate(async (button: HTMLElement) => {
     button.click()
     let entrance: Animation[] = []
