@@ -716,11 +716,21 @@ internal fun PowersSection(
         Text("Droits élevés", color = content, style = MaterialTheme.typography.titleSmall)
         SwitchRow(
             "Gérer l’installation Cairn",
-            "Créer et modifier les agents (y compris leurs permissions), projets, skills, connexions MCP et conversations de toute l’installation au nom du propriétaire. S’applique même si les accès ci-dessus sont restreints. Vous gardez le contrôle des réservations exclusives et des accès aux plugins.",
+            "Gérer les projets, skills, connexions MCP et conversations de toute l’installation, même avec des accès restreints. Ce droit seul permet de créer des profils vides et de réduire les permissions.",
             access.installation,
+            enabled = access.agentAdministration != true,
             power = true,
         ) { on ->
             change { it.copy(installation = on) }
+        }
+        SwitchRow(
+            "Créer et administrer des agents",
+            "Nécessite la gestion de l’installation. Dans une nouvelle conversation dont vous êtes le seul auteur, cet agent peut accorder ses propres droits à des agents privés sans nouvelle confirmation, y compris les identifiants de plugins et sudo sans mot de passe sur les machines natives approuvées. Le retrait de ce pouvoir laisse les droits déjà accordés en place.",
+            access.agentAdministration == true,
+            enabled = access.installation,
+            power = true,
+        ) { on ->
+            change { it.copy(agentAdministration = on) }
         }
         SwitchRow(
             "Déléguer des tâches",
@@ -796,7 +806,7 @@ internal fun PowersSection(
         TextButton(onClick = { open(AgentSection.Nodes) }) { Text("Régler par node ›") }
     }
     Note(
-        "La réservation exclusive et les accès aux plugins restent réservés au propriétaire : un agent qui gère l’installation ne peut pas les accorder."
+        "Seul le propriétaire peut accorder ou retirer le pouvoir d’administrer des agents et les accès des comptes."
     )
     Panel {
         Text("Toujours disponible", style = MaterialTheme.typography.titleMedium)

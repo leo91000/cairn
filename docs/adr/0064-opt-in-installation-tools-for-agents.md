@@ -1,3 +1,5 @@
+> [ADR-0102](0102-bounded-agent-administration.md) adds an owner-authorized exception for granting access to private agents within an execution’s own permissions.
+
 > Status: clarified by [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md): having access to an agent with installation access is equivalent to having access to all agents; such an agent may neither grant nor revoke an account's access to an agent, and it only writes rules in a conversation whose every input since creation comes from the same person, on that person's behalf, and subject to the other limits listed in ADR-0075.
 
 # Explicit agent access to the current installation

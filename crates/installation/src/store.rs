@@ -38,7 +38,7 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-pub(crate) const DATABASE_VERSION: i64 = 48;
+pub(crate) const DATABASE_VERSION: i64 = 49;
 
 /// Connections that take their next job from one queue. A slow read occupies
 /// only its own connection: the next job goes to whichever is free.
@@ -250,6 +250,16 @@ INSERT INTO agent_permissions(\n\
 DROP TABLE agent_permissions_v47;"
                 ))?;
                 tx.execute_batch(crate::browser_profiles::SCHEMA)?;
+            }
+
+            if version != 0 && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_permissions') WHERE name='agent_administration')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+                tx.execute_batch(
+                    "ALTER TABLE agent_permissions ADD COLUMN agent_administration INTEGER NOT NULL DEFAULT 0 CHECK(agent_administration IN (0,1))",
+                )?;
             }
 
             tx.pragma_update(None, "user_version", DATABASE_VERSION)?;

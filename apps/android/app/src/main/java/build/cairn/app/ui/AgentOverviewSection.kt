@@ -597,6 +597,7 @@ internal fun AgentOverview(
             divider = false,
             chips = {
                 if (exclusive.isNotEmpty()) PowerChip("Exclusivité")
+                if (access.agentAdministration == true) PowerChip("Administration des agents")
                 if (access.installation) PowerChip("Gestion de l’installation")
                 if (access.delegation == true) PowerChip("Délégation de tâches")
                 if (access.browser) PowerChip("Navigateur (Patchright)")

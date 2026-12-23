@@ -182,6 +182,7 @@ it('starts new agents restricted until the owner widens their access', () => {
     mcps: [],
     mcpTools: {},
     installation: false,
+    agentAdministration: false,
     delegation: false,
     browser: false,
     sandbox: 'yolo',

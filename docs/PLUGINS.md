@@ -564,8 +564,10 @@ only removes local credentials and data.
 Public MCP and the opted-in installation tool expose `list_plugins` and
 `manage_plugin` for setup, sign-in, forms, instance lifecycle and panels. Public
 MCP with manage access may set full instance grants through `agentIds`.
-Installation agents refuse `agentIds` and may only reduce existing grants through
-the grant API (ADR 0075). Both accept `data.sharedFrom`; agent callers may reuse
+Installation agents refuse `agentIds` and normally can only reduce existing
+grants through the grant API (ADR-0075). An [authorized administrator](adr/0102-bounded-agent-administration.md)
+can also pass on its own grants and selected credential suppliers to private agents
+with `replace_agent_plugin_grants`. Both accept `data.sharedFrom`; agent callers may reuse
 shared setup only from a fully granted instance.
 An installation management agent also needs the separate enabled instance grant
 before using its saved credentials in a form, panel, test or reconnect. Management

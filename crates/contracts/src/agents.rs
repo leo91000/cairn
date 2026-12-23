@@ -61,6 +61,11 @@ pub struct AccessPolicy {
     pub mcp_tools: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub installation: bool,
+    /// Only the owner can change this in the apps. Omission preserves an existing grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    #[ts(optional)]
+    pub agent_administration: Option<bool>,
     #[serde(default)]
     pub delegation: bool,
     #[serde(default)]
@@ -93,6 +98,7 @@ impl Default for AccessPolicy {
             mcps: None,
             mcp_tools: BTreeMap::new(),
             installation: false,
+            agent_administration: None,
             delegation: false,
             browser: false,
             sandbox: yolo(),

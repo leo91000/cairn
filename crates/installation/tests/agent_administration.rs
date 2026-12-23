@@ -1,0 +1,466 @@
+//! Real HTTP and execution-grant paths with disposable installation and GitHub fixtures.
+mod common;
+#[path = "fixtures/plugin_grants.rs"]
+mod fixture;
+#[path = "fixtures/hook_rules.rs"]
+mod hooks;
+
+use axum::http::StatusCode;
+use cairn_installation::{
+    config::{id, now},
+    native::policy,
+    plugins::run_credentials,
+    validation::text,
+};
+use common::{AgentFixture, ProjectFixture, github, node_fixture::StoreNodeFixture};
+use fixture::Fixture;
+use hooks::{MEMBER, OWNER, mcp_result};
+use serde_json::{Value, json};
+
+async fn conversation(f: &Fixture, account: &str, agent: &str) -> String {
+    let (status, chat) = f
+        .post(account, "/api/chats", json!({ "agentId": agent }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    let chat = text(&chat, "id");
+    let (status, sent) = f
+        .post(
+            account,
+            &format!("/api/chats/{chat}/messages"),
+            json!({
+                "id": id(),
+                "text": "Configure a private assistant.",
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    fixture::running_conversation(&f.s, chat).await
+}
+
+async fn call(f: &Fixture, bearer: &str, name: &str, input: Value) -> Value {
+    let response = f.mcp("/mcp-installation", bearer, name, input).await;
+    assert_ne!(response["result"]["isError"], true, "{response}");
+    mcp_result(&response).clone()
+}
+
+async fn denied(f: &Fixture, bearer: &str, name: &str, input: Value) {
+    let response = f.mcp("/mcp-installation", bearer, name, input).await;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+}
+
+fn create(name: &str) -> Value {
+    json!({
+        "creationId": id(),
+        "settings": {
+            "name": name,
+            "access": {
+                "projects": [],
+                "mcps": [],
+                "mcpTools": {},
+                "skills": [],
+                "nodes": [],
+                "installation": true,
+            },
+            "plugins": [],
+            "exclusiveNodes": [],
+        },
+        "review": {},
+    })
+}
+
+#[tokio::test]
+async fn omni_creates_and_administers_a_private_native_claude_agent() {
+    let f = Fixture::new().await;
+    let github = github::Github::start(f._root.path()).await;
+    github.attach(&f.s);
+    let path = f._root.path().join("project");
+    std::fs::create_dir(&path).unwrap();
+    let project =
+        f.s.project_fixture(
+            json!({
+                "name": "Marnuit",
+                "sourceMode": "local",
+                "path": path,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let omni =
+        f.s.agent_fixture(json!({"name": "Omni"}), None)
+            .await
+            .unwrap();
+    let omni = text(&omni, "id");
+    let supplier = github::instance(&f.s, "GitHub", "synthetic-github", &[omni]).await;
+    let nodes = [id(), id()];
+    f.s.store
+        .set(
+            "native-authority",
+            json!({
+                "observedAt": now(),
+                "accounts": { (OWNER): { "accessId": "fixture-owner" } },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    for node in &nodes {
+        let generation = id();
+        f.s.store.put_node_fixture(json!({
+            "id": node,
+            "name": node,
+            "accepting": true,
+            "nativeEnabled": true,
+            "nativeAccounts": [OWNER],
+            "lastSeen": now(),
+            "runtimeId": "development",
+            "executionReady": true,
+            "capabilities": { "backend": "native", "kvm": false },
+            "nativeModeRequest": { "mode": "administrator", "generation": generation },
+            "nativeModeObserved": { "mode": "administrator", "generation": generation, "status": "applied" },
+        })).await.unwrap();
+    }
+    let access = json!({
+        "backend": "native",
+        "nodes": nodes,
+        "projects": [project["id"]],
+        "skills": ["grill-me", "review-until-clean"],
+        "mcps": [],
+        "mcpTools": {},
+        "delegation": true,
+        "installation": true,
+        "browser": true,
+    });
+    let mut setup = common::agent_fixture::agent_command(
+        &f.s,
+        json!({
+            "access": access,
+            "nativeNodeReviews": nodes,
+        }),
+        Some(omni),
+    )
+    .await
+    .unwrap();
+    setup["settings"]["access"]["agentAdministration"] = true.into();
+    let (status, saved) = f.put(OWNER, &format!("/api/agents/{omni}"), setup).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let bearer = conversation(&f, OWNER, omni).await;
+    let mut input = create("Marnuit");
+    input["settings"]["provider"] = "claude".into();
+    input["settings"]["model"] = "claude-opus-4-6".into();
+    input["settings"]["reasoning"] = "high".into();
+    input["settings"]["access"] = access.clone();
+    input["settings"]["nodePriorities"] = json!(nodes);
+    input["settings"]["plugins"] = json!([supplier]);
+    input["review"]["nativeNodeReviews"] = json!(nodes);
+    for (field, value) in [
+        ("projects", Value::Null),
+        ("skills", json!(["unapproved"])),
+        ("mcps", Value::Null),
+        ("nodes", Value::Null),
+        ("agentAdministration", true.into()),
+        ("backend", "auto".into()),
+    ] {
+        let mut attempt = input.clone();
+        attempt["settings"]["access"][field] = value;
+        denied(&f, &bearer, "save_agent", attempt).await;
+    }
+    let mut unapproved = f.s.node_boundary(&nodes[1]).await.unwrap();
+    let original = unapproved.clone();
+    unapproved["nativeReviewedAgents"] = json!([]);
+    f.s.store.put_node_fixture(unapproved).await.unwrap();
+    denied(&f, &bearer, "save_agent", input.clone()).await;
+    f.s.store.put_node_fixture(original).await.unwrap();
+
+    let mut missing = input.clone();
+    missing["review"] = json!({});
+    denied(&f, &bearer, "save_agent", missing).await;
+    let created = call(&f, &bearer, "save_agent", input.clone()).await;
+    let target = text(&created, "id");
+    assert_eq!(created["id"], input["creationId"]);
+    assert_eq!(
+        call(&f, &bearer, "save_agent", input.clone()).await,
+        created
+    );
+    let grants = call(
+        &f,
+        &bearer,
+        "replace_agent_plugin_grants",
+        json!({
+            "agentId": target,
+            "revision": created["revision"],
+            "grants": [{ "instanceId": supplier, "access": { "type": "full" } }],
+            "runCredentialInstances": [supplier],
+        }),
+    )
+    .await;
+    assert_eq!(grants["runCredentialInstances"], json!([supplier]));
+    let mut replace = json!({
+        "agentId": target,
+        "revision": grants["revision"],
+        "settings": input["settings"],
+        "review": {},
+    });
+    replace["settings"]["instructions"] = "Maintain the selected project.".into();
+    let updated = call(&f, &bearer, "replace_agent", replace.clone()).await;
+    denied(&f, &bearer, "replace_agent", replace.clone()).await;
+    let persisted = f.s.agent_snapshot(target).await.unwrap();
+    assert_eq!(persisted, updated);
+    assert_eq!(persisted["nodePriorities"], json!(nodes));
+    for field in ["provider", "model", "reasoning", "instructions", "plugins"] {
+        assert_eq!(persisted[field], replace["settings"][field]);
+    }
+    let mut expected = access;
+    expected["sandbox"] = "yolo".into();
+    assert_eq!(persisted["access"], expected);
+    let credentials = run_credentials::for_run(&f.s, target, &[]).await.unwrap();
+    assert!(
+        credentials
+            .files
+            .iter()
+            .any(|(path, _)| path.ends_with("gh/hosts.yml"))
+    );
+    f.s.store
+        .read(move |db| {
+            let run = json!({
+                "snapshot": { "agent": persisted },
+                "nativePrincipals": [OWNER],
+                "nativeAuthorityNodes": nodes,
+                "nativeProvenanceUnknown": false,
+            });
+            for node in nodes {
+                assert!(policy::allows(
+                    db,
+                    &run,
+                    &db.node_boundary(&node)?.unwrap()
+                )?);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    common::relay_fixture::allow_member(&f.s, MEMBER, target).await;
+    replace["revision"] = updated["revision"].clone();
+    denied(&f, &bearer, "replace_agent", replace).await;
+}
+
+#[tokio::test]
+async fn only_an_owner_can_enable_administration_and_only_a_new_owner_turn_can_use_it() {
+    let f = Fixture::new().await;
+    let manager =
+        f.s.agent_fixture(
+            json!({
+                "name": "Manager",
+                "access": { "installation": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let manager = text(&manager, "id");
+    let old = conversation(&f, OWNER, manager).await;
+    let grant = common::agent_fixture::agent_command(
+        &f.s,
+        json!({
+            "access": { "agentAdministration": true },
+        }),
+        Some(manager),
+    )
+    .await
+    .unwrap();
+    denied(&f, &old, "replace_agent", grant.clone()).await;
+    let public = common::relay_fixture::grant(&f.s, &["manage", "read"]).await;
+    let result = f.mcp("/mcp", &public, "replace_agent", grant.clone()).await;
+    assert_eq!(result["result"]["isError"], true);
+    let path = format!("/api/agents/{manager}");
+    assert_eq!(
+        f.put(MEMBER, &path, grant.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(f.put(OWNER, &path, grant).await.0, StatusCode::OK);
+    let input = create("Worker");
+    denied(&f, &old, "save_agent", input.clone()).await;
+    let bearer = conversation(&f, OWNER, manager).await;
+    let worker = call(&f, &bearer, "save_agent", input.clone()).await;
+    let stronger =
+        f.s.agent_fixture(
+            json!({
+                "name": "More powerful",
+                "access": { "browser": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let edit = common::agent_fixture::agent_command(
+        &f.s,
+        json!({ "instructions": "Replace instructions" }),
+        stronger["id"].as_str(),
+    )
+    .await
+    .unwrap();
+    denied(&f, &bearer, "replace_agent", edit).await;
+    denied(
+        &f,
+        &bearer,
+        "delete_agent",
+        json!({ "agentId": stronger["id"] }),
+    )
+    .await;
+    denied(
+        &f,
+        &bearer,
+        "merge_agents",
+        json!({
+            "sourceId": worker["id"],
+            "targetId": manager,
+            "confirm": true,
+        }),
+    )
+    .await;
+    let mut revoke = common::agent_fixture::agent_command(
+        &f.s,
+        json!({
+            "access": { "agentAdministration": false },
+        }),
+        Some(manager),
+    )
+    .await
+    .unwrap();
+    denied(&f, &bearer, "replace_agent", revoke.clone()).await;
+    let mut omitted = revoke.clone();
+    omitted["settings"]["access"]
+        .as_object_mut()
+        .unwrap()
+        .remove("agentAdministration");
+    let (status, saved) = f.put(OWNER, &path, omitted).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["access"]["agentAdministration"], true);
+    revoke["revision"] = saved["revision"].clone();
+    assert_eq!(f.put(OWNER, &path, revoke).await.0, StatusCode::OK);
+    let mut attempt = input;
+    attempt["creationId"] = id().into();
+    let app = common::relay_fixture::router(f.s.clone()).await.unwrap();
+    let request = common::request("POST", "/mcp-installation")
+        .header("authorization", format!("Bearer {bearer}"))
+        .body(axum::body::Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "id": 1,
+                "params": common::mcp_arguments("save_agent", &attempt),
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        common::send(&app, request).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        f.s.agent_snapshot(text(&worker, "id")).await.unwrap()["access"]["installation"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn selected_grants_keep_their_roots_and_their_credential_supplier() {
+    let f = Fixture::new().await;
+    let github = github::Github::start(f._root.path()).await;
+    github.attach(&f.s);
+    let manager =
+        f.s.agent_fixture(
+            json!({
+                "name": "Scoped manager",
+                "access": { "installation": true, "agentAdministration": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let manager = text(&manager, "id");
+    let first = github::instance(&f.s, "First", "synthetic-first", &[]).await;
+    let second = github::instance(&f.s, "Second", "synthetic-second", &[]).await;
+    let full = |id: &str| json!({"instanceId": id, "access": {"type": "full"}});
+    let scoped = |resources: Value| {
+        json!({
+            "instanceId": f.instance,
+            "access": {
+                "type": "selected",
+                "contributions": [fixture::contribution("tool", "grant_probe_post", resources)],
+            },
+        })
+    };
+    let grant = json!({
+        "agentId": manager,
+        "revision": f.s.agent_snapshot(manager).await.unwrap()["revision"],
+        "grants": [full(&first), full(&second), scoped(fixture::support())],
+        "runCredentialInstances": [first],
+    });
+    f.api("PUT", grant).await.unwrap();
+    let bearer = conversation(&f, OWNER, manager).await;
+    let worker = call(&f, &bearer, "save_agent", create("Private")).await;
+    let command = |scope: Value, supplier: &str| {
+        json!({
+            "agentId": worker["id"],
+            "revision": worker["revision"],
+            "grants": [full(&first), full(&second), scope],
+            "runCredentialInstances": [supplier],
+        })
+    };
+    let operation = "replace_agent_plugin_grants";
+    for scope in [
+        full(&f.instance),
+        scoped(json!([])),
+        scoped(json!([{ "resourceType": "channel", "id": "general" }])),
+    ] {
+        denied(&f, &bearer, operation, command(scope, &first)).await;
+    }
+    denied(
+        &f,
+        &bearer,
+        operation,
+        command(scoped(fixture::support()), &second),
+    )
+    .await;
+    let saved = call(
+        &f,
+        &bearer,
+        operation,
+        command(scoped(fixture::support()), &first),
+    )
+    .await;
+    assert_eq!(saved["runCredentialInstances"], json!([first]));
+    assert!(
+        saved["grants"]
+            .as_array()
+            .unwrap()
+            .contains(&scoped(fixture::support()))
+    );
+    f.remove_for(manager).await;
+    let mut stale = command(scoped(fixture::support()), &first);
+    stale["revision"] = saved["revision"].clone();
+    denied(&f, &bearer, operation, stale).await;
+}
+
+#[tokio::test]
+async fn a_member_or_delegated_turn_cannot_use_an_administrators_power() {
+    let f = Fixture::new().await;
+    let manager =
+        f.s.agent_fixture(
+            json!({
+                "name": "Manager",
+                "access": { "installation": true, "agentAdministration": true, "delegation": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let manager = text(&manager, "id");
+    common::relay_fixture::allow_member(&f.s, MEMBER, manager).await;
+    let member = conversation(&f, MEMBER, manager).await;
+    denied(&f, &member, "save_agent", create("By member")).await;
+    let (_, delegated) = f.delegated(manager, manager).await;
+    denied(&f, &delegated, "save_agent", create("By delegate")).await;
+}

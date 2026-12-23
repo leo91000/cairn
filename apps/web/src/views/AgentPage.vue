@@ -265,7 +265,7 @@ const pluginSummary = computed(() => {
 
   return [...counts].map(([name, count]) => name === '1Password' ? `1Password: ${count} ${count === 1 ? 'account' : 'accounts'}` : count > 1 ? `${name} (${count})` : name).join(' · ')
 })
-const powers = computed(() => exclusiveNodes.value.length + Number(access.value.installation) + Number(access.value.delegation) + Number(access.value.browser))
+const powers = computed(() => exclusiveNodes.value.length + Number(access.value.installation) + Number(!!access.value.agentAdministration) + Number(access.value.delegation) + Number(access.value.browser))
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024)
@@ -326,7 +326,7 @@ const summaries = computed<Record<SectionId, { short: string, long: string }>>((
     ? { short: 'Unavailable', long: 'Not loaded' }
     : { short: `${backend.value === 'native' ? 'Native · ' : ''}${short(access.value.nodes, availableNodes.value.length)}`, long: `${backend.value === 'native' ? 'Native process · ' : ''}${selectionSummary(access.value.nodes, availableNodes.value.length)}${exclusiveNodes.value.length ? ` · exclusive on ${exclusiveNodes.value.length}` : ''}` },
   sandbox: { short: sandbox.value.label, long: sandbox.value.label },
-  powers: { short: powers.value ? String(powers.value) : nodesError.value ? 'Unavailable' : 'None', long: [nodesError.value ? 'Exclusive reservation not loaded' : exclusiveNodes.value.length ? 'Exclusive reservation' : '', access.value.installation ? 'Installation management' : '', access.value.delegation ? 'Task delegation' : '', access.value.browser ? 'Patchright browser' : ''].filter(Boolean).join(' · ') || 'None' },
+  powers: { short: powers.value ? String(powers.value) : nodesError.value ? 'Unavailable' : 'None', long: [nodesError.value ? 'Exclusive reservation not loaded' : exclusiveNodes.value.length ? 'Exclusive reservation' : '', access.value.installation ? 'Installation management' : '', access.value.agentAdministration ? 'Agent administration' : '', access.value.delegation ? 'Task delegation' : '', access.value.browser ? 'Patchright browser' : ''].filter(Boolean).join(' · ') || 'None' },
   advanced: { short: draft.value.timeoutMinutes ? `${draft.value.timeoutMinutes} min` : '', long: draft.value.timeoutMinutes ? `Time limit: ${draft.value.timeoutMinutes} minutes` : 'No time limit' },
 }))
 
@@ -399,6 +399,15 @@ const overview = computed(() => [
         summary: access.value.installation ? 'On' : 'Off',
         detail: access.value.installation ? 'Manages agents, projects, skills, MCP connections and conversations' : 'Cannot manage agents or projects',
         chip: access.value.installation ? { tone: 'power' as const, label: 'Power' } : undefined,
+        power: true,
+      },
+      {
+        id: 'agentAdministration',
+        section: 'powers' as const,
+        title: 'Create and administer agents',
+        summary: access.value.agentAdministration ? 'On' : 'Off',
+        detail: access.value.agentAdministration ? 'Can grant its own rights to private agents' : 'Cannot expand agent permissions',
+        chip: access.value.agentAdministration ? { tone: 'power' as const, label: 'Power' } : undefined,
         power: true,
       },
       {
@@ -1019,7 +1028,7 @@ async function commit(reapprove: string[]) {
   try {
     await refresh()
     completed = true
-    analytics.track(isNew.value ? 'agent_created' : 'agent_updated', { coding_agent: result.provider })
+    analytics.track(isNew.value ? 'agent_created' : 'agent_updated', { coding_agent: result.provider, agent_administration: !!result.access.agentAdministration })
     notify(isNew.value ? 'Agent created' : 'Agent saved')
   }
   catch (e) {
@@ -1608,10 +1617,32 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                     </AccessChip>
                   </p>
                   <p class="mt-1 text-xs leading-relaxed text-muted">
-                    Create and change agents (including their permissions), projects, skills, MCP connections and conversations across the whole installation, on behalf of the owner. Applies even when the access above is restricted. Exclusive reservations and plugin grants stay with you.
+                    Manage projects, skills, MCP connections and conversations across the installation, even with restricted access. This alone allows creating empty profiles and reducing permissions.
                   </p>
                 </div>
-                <UiSwitch v-model="draft.access.installation" power label="Installation management" />
+                <UiSwitch
+                  v-model="draft.access.installation"
+                  :disabled="!!access.agentAdministration"
+                  power
+                  label="Installation management"
+                />
+              </div>
+              <div v-if="state.installationRole === 'owner'" class="flex items-center justify-between gap-4 rounded-xl border border-power/30 bg-surface px-5 py-4 phone:px-4">
+                <div class="min-w-0">
+                  <p class="text-sm font-semibold">
+                    Create and administer agents
+                  </p>
+                  <p class="mt-1 text-xs leading-relaxed text-muted">
+                    Requires installation management. In a new conversation written only by you, this agent can give private agents any of its own rights without further approval, including plugin credentials and passwordless sudo on approved native hosts. Only you can grant this power or share agents with accounts. Turning it off leaves earlier grants in place.
+                  </p>
+                </div>
+                <UiSwitch
+                  :model-value="!!access.agentAdministration"
+                  :disabled="!access.installation"
+                  power
+                  label="Create and administer agents"
+                  @update:model-value="draft.access.agentAdministration = $event"
+                />
               </div>
               <div class="flex items-center justify-between gap-4 rounded-xl border border-power/30 bg-surface px-5 py-4 phone:px-4">
                 <div class="min-w-0">

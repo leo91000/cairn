@@ -150,6 +150,8 @@ fun agentChanges(original: Agent, draft: AgentDraft): List<AgentSection> {
             add(AgentSection.Nodes)
         if (edited.nodePriorities != original.nodePriorities) add(AgentSection.Nodes)
         if (after.sandbox != before.sandbox) add(AgentSection.Sandbox)
+        if ((after.agentAdministration == true) != (before.agentAdministration == true))
+            add(AgentSection.Powers)
         if (after.installation != before.installation) add(AgentSection.Powers)
         if ((after.delegation == true) != (before.delegation == true)) add(AgentSection.Powers)
         if (after.browser != before.browser) add(AgentSection.Powers)
@@ -691,6 +693,8 @@ fun agentReductions(
     original.plugins
         .filter { it !in edited.plugins }
         .forEach { id -> add(pluginGrantLabel(id, resources.catalog)) }
+    if (before.agentAdministration == true && after.agentAdministration != true)
+        add("administration des agents")
     if (before.installation && !after.installation) add("gestion de l’installation")
     if (before.delegation == true && after.delegation != true) add("délégation de tâches")
     if (before.browser && !after.browser) add("navigateur Patchright")
@@ -774,7 +778,14 @@ fun agentReview(
         add(
             ReviewLine(
                 ReviewKind.Power,
-                "Ajout : gestion de l’installation. Cet agent pourra créer et modifier les agents (y compris leurs permissions), projets, skills, connexions MCP et conversations de toute l’installation.",
+                "Ajout : gestion de l’installation. Cet agent pourra créer des profils vides, réduire des permissions et gérer les projets, skills, connexions MCP et conversations de toute l’installation.",
+            )
+        )
+    if (after.agentAdministration == true && before.agentAdministration != true)
+        add(
+            ReviewLine(
+                ReviewKind.Power,
+                "Ajout : administration des agents. Cet agent pourra accorder ses propres droits à des agents privés sans nouvelle confirmation, y compris la gestion de l’installation, les identifiants de plugins et sudo sans mot de passe sur les machines natives approuvées. Les droits accordés resteront en place après révocation.",
             )
         )
     if (after.delegation == true && before.delegation != true)
@@ -909,6 +920,8 @@ fun rebaseAgent(
                 skills = mergeList(a.skills, m.skills, t.skills),
                 mcps = mergeList(a.mcps, m.mcps, t.mcps),
                 mcpTools = build.cairn.contracts.McpTools(tools),
+                agentAdministration =
+                    pick(a.agentAdministration, m.agentAdministration, t.agentAdministration),
                 installation = pick(a.installation, m.installation, t.installation),
                 delegation = pick(a.delegation, m.delegation, t.delegation),
                 browser = pick(a.browser, m.browser, t.browser),

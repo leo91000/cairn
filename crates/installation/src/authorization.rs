@@ -98,6 +98,10 @@ impl Authorization {
         authorization
     }
 
+    pub(crate) fn installation_bearer(&self) -> Option<&str> {
+        self.job_bearer.as_deref()
+    }
+
     pub(crate) fn with_guard<F>(self, guard: F) -> Self
     where
         F: Fn(&Db<'_>) -> Result<()> + Send + 'static,

@@ -1,0 +1,274 @@
+//! A bounded exception for installation executions, never a transport-level owner role.
+use crate::{
+    agent_grants::{covers, selection_covers},
+    conversation_writers::Eligibility,
+    error::{Error, Result, required},
+    installation_mcp,
+    service::Service,
+    store::Db,
+    validation::text,
+};
+use cairn_contracts::{Agent, AgentPluginGrants, AgentSettings};
+use serde_json::Value;
+
+pub(crate) async fn requested(s: &Service, bearer: Option<&str>) -> Result<bool> {
+    let Some(bearer) = bearer else {
+        return Ok(false);
+    };
+    let run = installation_mcp::authorize(s, bearer).await?;
+    Ok(run["snapshot"]["agent"]["access"]["agentAdministration"] == true)
+}
+
+fn denied() -> Error {
+    Error::forbidden(
+        "Agent administration requires a direct conversation written only by the owner and an unshared target within the calling agent's permissions.",
+    )
+}
+
+/// Reconstruct the principal from the execution grant at publication, after any
+/// package, membership or node waits. The placed snapshot can be narrower than
+/// today's profile. Live plugin grants and node reviews are checked separately.
+pub(crate) struct Administrator {
+    run: Value,
+    current: Agent,
+    frozen: AgentSettings,
+    plugins: AgentPluginGrants,
+}
+
+impl Administrator {
+    pub(crate) fn load(db: &Db<'_>, bearer: &str, eligibility: &Eligibility) -> Result<Self> {
+        let run = installation_mcp::authorize_in(db, bearer)?;
+        let snapshot = &run["snapshot"]["agent"];
+        let id = text(snapshot, "id");
+        let current = required(db.agent(id)?, "Calling agent no longer exists.")?;
+        let frozen = serde_json::from_value::<Agent>(snapshot.clone())?.settings;
+        if current.settings.access.agent_administration != Some(true)
+            || frozen.access.agent_administration != Some(true)
+            || !run["nativeParentChatId"].is_null()
+            || !eligibility
+                .check(db, bearer)
+                .is_ok_and(|person| person.owner)
+        {
+            return Err(denied());
+        }
+        let plugins = db.agent_plugin_grants(id)?;
+        Ok(Self {
+            run,
+            current,
+            frozen,
+            plugins,
+        })
+    }
+
+    pub(crate) fn check_target(&self, db: &Db<'_>, target: &Agent) -> Result<()> {
+        let id = target.id.to_string();
+        // Browser sessions are per identity. Even an administrator with its
+        // own browser must not redirect an authenticated profile.
+        let has_session = db.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_browser_profiles WHERE agent_id=?)",
+            [&id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if self.current.id == target.id
+            || has_session
+            || !db.agent_accounts(&id)?.is_empty()
+            || db
+                .plugin_instances()?
+                .iter()
+                .any(|instance| instance.agent_id == id)
+            || !crate::rules::agent_audience_names(db, &id)?.is_empty()
+        {
+            return Err(denied());
+        }
+        for chat in db
+            .conversations()?
+            .iter()
+            .filter(|chat| chat.agent_id == id)
+        {
+            if chat.requested_by.is_some()
+                || !crate::agent_access::chat_members(db, chat)?.is_empty()
+            {
+                return Err(denied());
+            }
+        }
+        self.check_settings(db, &target.settings, &[])?;
+        let grants = db.agent_plugin_grants(&id)?;
+        if grants.grants.iter().any(|grant| {
+            !self.plugins.grants.iter().any(|held| {
+                held.instance_id == grant.instance_id
+                    && crate::plugins::grants::access_covers(&held.access, &grant.access)
+            })
+        }) || grants
+            .run_credential_instances
+            .iter()
+            .any(|supplier| !self.plugins.run_credential_instances.contains(supplier))
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_settings(
+        &self,
+        db: &Db<'_>,
+        settings: &AgentSettings,
+        reviews: &[String],
+    ) -> Result<()> {
+        let access = &settings.access;
+        if access.agent_administration == Some(true)
+            || !within(&self.current.settings, settings)
+            || !within(&self.frozen, settings)
+            || settings
+                .plugins
+                .iter()
+                .any(|id| !self.current.settings.plugins.contains(id))
+            || settings
+                .exclusive_nodes
+                .iter()
+                .any(|id| !self.current.settings.exclusive_nodes.contains(id))
+        {
+            return Err(denied());
+        }
+        for instance in &settings.plugins {
+            if !db
+                .plugin_instance(instance)?
+                .is_some_and(|instance| instance.enabled)
+            {
+                return Err(denied());
+            }
+        }
+        if access.backend == "firecracker" {
+            return if reviews.is_empty() {
+                Ok(())
+            } else {
+                Err(denied())
+            };
+        }
+
+        // A wildcard is not a review of future native machines. Only an
+        // explicitly selected, currently applied generation can be passed on.
+        let nodes = access.nodes.as_ref().ok_or_else(denied)?;
+        let mut administrative = Vec::new();
+        for id in nodes {
+            if id == crate::nodes::LOCAL_NODE_ID {
+                continue;
+            }
+            let node = required(db.node_boundary(id)?, "Node not found")?;
+            if !crate::native::policy::node_native(&node) {
+                continue;
+            }
+            if !crate::native::policy::allows(db, &self.run, &node)? {
+                return Err(denied());
+            }
+            if crate::nodes::native_mode::administrator(&node) {
+                administrative.push(id);
+            }
+        }
+        if reviews.iter().any(|id| !administrative.contains(&id)) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
+fn within(held: &AgentSettings, proposed: &AgentSettings) -> bool {
+    let mut ceiling = held.access.clone();
+    let access = &proposed.access;
+    // Dropping an MCP also drops its tool selection. An omitted selection
+    // on a retained MCP would instead authorize every tool, including future ones.
+    ceiling
+        .mcp_tools
+        .retain(|id, _| access.mcps.as_ref().is_none_or(|ids| ids.contains(id)));
+    covers(&ceiling, access) && selection_covers(ceiling.nodes.as_deref(), access.nodes.as_deref())
+}
+
+/// Alternate management writes can replace instructions, move conversations
+/// or remove the profile (and hence its owner-only grants). Guard the typed
+/// destination identities, including both sides of a merge, at publication.
+pub(crate) async fn guard_edit(
+    s: &Service,
+    authorization: crate::authorization::Authorization,
+    bearer: Option<String>,
+    targets: Vec<cairn_contracts::AgentId>,
+) -> Result<crate::authorization::Authorization> {
+    let eligibility = if requested(s, bearer.as_deref()).await? {
+        let _authors = s.memberships.authors.lock().await;
+        Some(Eligibility::observe(s).await?)
+    } else {
+        None
+    };
+    Ok(authorization.with_guard(move |db| {
+        let admin = match (&bearer, &eligibility) {
+            (Some(token), Some(observed)) => Some(Administrator::load(db, token, observed)?),
+            _ => None,
+        };
+        // An installation-wide coding configuration can affect every profile.
+        let profiles = if targets.is_empty() {
+            db.agents()?
+        } else {
+            targets
+                .iter()
+                .map(|id| required(db.agent(&id.to_string())?, "Agent not found"))
+                .collect::<Result<Vec<_>>>()?
+        };
+        for profile in profiles {
+            if profile.settings.access.agent_administration == Some(true) {
+                return Err(Error::forbidden(
+                    "Only the owner can change an agent administrator.",
+                ));
+            }
+            if let Some(admin) = &admin {
+                admin.check_target(db, &profile)?;
+            }
+        }
+        Ok(())
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn omitted_tool_filters_widen_retained_connections_but_not_removed_ones() {
+        let held: AgentSettings = serde_json::from_value(json!({
+            "name": "Manager",
+            "access": {
+                "mcps": ["one", "two"],
+                "mcpTools": { "one": ["read"], "two": [] },
+                "sandbox": "read-only",
+            },
+            "exclusiveNodes": [],
+            "plugins": [],
+        }))
+        .unwrap();
+        let mut next = held.clone();
+        next.access.mcps = Some(vec!["one".into()]);
+        next.access.mcp_tools.remove("two");
+        assert!(within(&held, &next));
+        next.access.mcp_tools.clear();
+        assert!(!within(&held, &next));
+        next.access
+            .mcp_tools
+            .insert("one".into(), vec!["write".into()]);
+        assert!(!within(&held, &next));
+        next.access.mcp_tools.insert("one".into(), vec![]);
+        assert!(within(&held, &next));
+        for (field, value) in [
+            ("installation", true.into()),
+            ("browser", true.into()),
+            ("delegation", true.into()),
+            ("sandbox", "workspace-write".into()),
+            ("mcps", Value::Null),
+            ("nodes", Value::Null),
+        ] {
+            let mut attempted = serde_json::to_value(&next).unwrap();
+            attempted["access"][field] = value;
+            assert!(
+                !within(&held, &serde_json::from_value(attempted).unwrap()),
+                "{field}"
+            );
+        }
+    }
+}

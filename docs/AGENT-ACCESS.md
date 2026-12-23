@@ -21,8 +21,25 @@ a server URL, personal access token, or OAuth setup. This delegates the complete
 public management catalogue across the installation: agents, projects, global
 and project skills, MCP connections, conversations and run history. This authority applies
 even when the agent's direct resource, plugin or node permissions are restricted.
-It includes changing other agents' permissions and managing their work. Account
-administration remains outside the public MCP catalogue.
+It includes creating empty profiles, reducing permissions and managing other
+agents' work. Account administration remains outside the public MCP catalogue.
+
+**Create and administer agents** is a separate owner decision. Open **Agents**,
+select the trusted agent, open **Elevated rights** and enable **Installation
+management** followed by **Create and administer agents**. Review and save.
+Start a new conversation as the owner. Use a direct conversation that meets the
+[writer requirements](HOOK-RULES.md#agents-with-installation-access).
+
+The agent can now use `save_agent` and revision-guarded `replace_agent` to
+configure private agents within its own permissions. Include specific native
+nodes in `settings.access.nodes`, list preferences in `settings.nodePriorities`
+and explicitly list approved administrator machines in `review.nativeNodeReviews`.
+Use `replace_agent_plugin_grants` with the returned revision for selected
+contributions and `runCredentialInstances`. A full grant alone supplies no
+credentials. The agent cannot grant administration, give account access, change
+host mode or reapprove a bot. Turning off administration prevents further grants.
+Review existing agents separately to remove rights already issued.
+See [ADR-0102](adr/0102-bounded-agent-administration.md).
 
 **Task delegation** is a narrower opt-in power in the same section. It gives a
 conversation's agent the `cairn_workspace` tools `delegate_task`, `task_status` and

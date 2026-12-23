@@ -489,7 +489,10 @@ private fun AgentPage(
         if (profilePending || grantChanges) {
             Analytics.track(
                 if (creating) "agent_created" else "agent_updated",
-                mapOf("coding_agent" to saved.provider),
+                mapOf(
+                    "coding_agent" to saved.provider,
+                    "agent_administration" to (saved.access.agentAdministration == true),
+                ),
             )
         }
         try {

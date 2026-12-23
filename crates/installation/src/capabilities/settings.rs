@@ -125,9 +125,22 @@ impl SettingsOperation {
                 | "save_coding_agent_configuration"
         ) {
             let writer = crate::conversation_writers::EntryWriter::of_context(&context);
+            let guard = self.name == "save_coding_agent_configuration"
+                && !matches!(&context, ResumeContext::Human(_));
             let authority =
                 super::plugin_packages::Authority::for_grants(s, context, self.scope).await?;
-            let authorize = crate::authorization::Authorization::live(s, authority);
+            let bearer = authority.bearer.clone();
+            let mut authorize = crate::authorization::Authorization::live(s, authority);
+            if guard {
+                let command: EditCodingAgentConfigurationInput = decode(input.clone())?;
+                authorize = crate::agent_administration::guard_edit(
+                    s,
+                    authorize,
+                    bearer,
+                    command.agent_id.into_iter().collect(),
+                )
+                .await?;
+            }
             let name = self.name;
             return s
                 .store

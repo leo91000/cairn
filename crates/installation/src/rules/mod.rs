@@ -1780,6 +1780,7 @@ mod browser_exposure_tests {
                     installation: false,
                     delegation: false,
                     browser: true,
+                    agent_administration: None,
                     sandbox: "read-only".into(),
                 },
                 exclusive_nodes: vec![],
