@@ -677,6 +677,21 @@ fn system_paths(host: &Path) -> impl Iterator<Item = &'static str> {
         .filter(move |path| host.join(path.trim_start_matches('/')).exists())
 }
 
+fn docker_mounts(data: &Path, runtime: &Path, administrator: bool) -> Vec<(PathBuf, &'static str)> {
+    let mut mounts = vec![
+        (data.to_owned(), "/var/lib/cairn-docker"),
+        (runtime.join("runtime"), "/run/cairn-docker"),
+        (runtime.join("rootlesskit"), "/run/cairn-rootlesskit"),
+        (runtime.join("plugins"), "/run/docker/plugins"),
+    ];
+    if !administrator {
+        // containerd keeps its shim sockets at this fixed path. Recent systemd
+        // versions give the unit a /run that only host root can write.
+        mounts.push((runtime.join("containerd"), "/run/containerd"));
+    }
+    mounts
+}
+
 pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
     let resources = &launch.plan["resources"];
     let cpu = resources["cpu"]
@@ -878,12 +893,7 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
         property("ReadWritePaths=+/dev/shm".into());
     }
     if let (Some(docker_data), Some(docker_runtime)) = (launch.docker_data, launch.docker_runtime) {
-        for (source, target) in [
-            (docker_data.to_owned(), "/var/lib/cairn-docker"),
-            (docker_runtime.join("runtime"), "/run/cairn-docker"),
-            (docker_runtime.join("rootlesskit"), "/run/cairn-rootlesskit"),
-            (docker_runtime.join("plugins"), "/run/docker/plugins"),
-        ] {
+        for (source, target) in docker_mounts(docker_data, docker_runtime, administrator) {
             property(format!("BindPaths={}:{}", path_property(&source)?, target));
             property(format!("ReadWritePaths=+{target}"));
         }
@@ -1240,6 +1250,20 @@ mod system_path_tests {
             !visible.contains(&"/etc/fonts"),
             "Missing paths stay unbound."
         );
+    }
+}
+
+#[cfg(test)]
+mod docker_mount_tests {
+    use super::*;
+
+    #[test]
+    fn only_protected_docker_gets_a_private_shim_directory() {
+        let (data, runtime) = (Path::new("/data"), Path::new("/runtime"));
+        let shim = (runtime.join("containerd"), "/run/containerd");
+
+        assert!(docker_mounts(data, runtime, false).contains(&shim));
+        assert!(!docker_mounts(data, runtime, true).contains(&shim));
     }
 }
 

@@ -2456,7 +2456,7 @@ impl Controller {
         if runtime.exists() {
             tokio::fs::remove_dir_all(&runtime).await?;
         }
-        for name in ["runtime", "rootlesskit", "plugins"] {
+        for name in ["runtime", "rootlesskit", "plugins", "containerd"] {
             let path = runtime.join(name);
             private_dir(&path).await?;
             std::os::unix::fs::lchown(

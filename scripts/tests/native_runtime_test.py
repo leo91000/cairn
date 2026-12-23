@@ -1154,6 +1154,11 @@ fi
                     return result['outcome']['receipt'] if result['outcome']['state'] == 'finished' else None
 
                 assert eventually(docker_finished)['exitCode'] == 0
+                if not administrator:
+                    # systemd 255 leaves the unit's /run writable by everyone and
+                    # hides a missing bind. Newer versions refuse the shim socket.
+                    mounted = {line.split()[4] for line in Path('/proc', str(pid), 'mountinfo').read_text().splitlines()}
+                    assert '/run/containerd' in mounted, 'Protected Docker has no private shim directory.'
             turn = resume_turn(attempt, plan)
             second = eventually(lambda: receipt(turn))
             assert second['code'] == 0, f"Second provider turn exited with {second['code']}."
