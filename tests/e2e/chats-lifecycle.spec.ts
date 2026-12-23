@@ -1346,8 +1346,7 @@ test('deletion from another client removes the open transcript', async ({ page, 
 
 test('an explicit immediate result replaces the wait despite changed wording', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Check the review' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Check the review')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   const wakeup = {
     id: randomUUID(),
@@ -1528,8 +1527,16 @@ test('context usage shows the latest request and an explicit compaction keeps th
   await expect(action('Compact context')).toBeEnabled()
   await page.screenshot({ path: testInfo.outputPath('context-details-phone.png'), animations: 'disabled' })
   await closeChatDetails(page)
+})
 
-  // A nearly full window reaches the desktop header, and compaction is one click away.
+test('a nearly full context is measured on desktop, and its compaction dialog returns focus to the panel button', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Measure the context')
+  await page.setViewportSize({ width: 1280, height: 844 })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+
+  // The panel keeps the exact measurement and compaction close at hand.
   workspace.service.store.updateRun(chat.id, {
     contextUsage: {
       contextTokens: 227400,
@@ -1538,7 +1545,6 @@ test('context usage shows the latest request and an explicit compaction keeps th
       estimated: false,
     },
   } as any)
-  await page.setViewportSize({ width: 1280, height: 844 })
   await page.reload()
   const indicator = page.getByTestId('context-usage')
   await openChatDetails(page)
@@ -1553,7 +1559,7 @@ test('context usage shows the latest request and an explicit compaction keeps th
     },
   } as any)
   await page.reload()
-  await openChatDetails(page)
+  let { action } = await openChatDetails(page)
   await indicator.click()
   await expect(page.getByTestId('conversation-panel')).toContainText('Estimated by the coding agent')
   await action('Conversation').click()
@@ -1948,6 +1954,46 @@ isolatedWorkspaceTest('the floating composer expands on focus and keeps a draft 
   await page.keyboard.insertText(' More')
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled()
   await expectSingleScroll(page)
+})
+
+test('an action pressed while the conversation panel is still appearing opens on release', async ({ page, workspace }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const trigger = page.getByRole('button', { name: 'Conversation panel', exact: true })
+  await expect(trigger).toBeVisible()
+
+  // Hold the entrance at its start, so the press and the release fall on either side of it.
+  // Lengthening whatever it animates keeps a stalled frame from skipping it.
+  await page.addStyleTag({ content: '.conversation-panel-enter-active { transition-duration: 60s !important; }' })
+  const firstFrame = await trigger.evaluate(async (button: HTMLElement) => {
+    button.click()
+    await Promise.resolve()
+    const { pointerEvents } = getComputedStyle(document.querySelector('aside[aria-label="Conversation panel"]')!)
+    let entrance: Animation[] = []
+    while (!entrance.length) {
+      await new Promise(requestAnimationFrame)
+      entrance = document.querySelector('aside[aria-label="Conversation panel"]')?.getAnimations() ?? []
+    }
+
+    for (const animation of entrance) {
+      animation.pause()
+      animation.currentTime = 0
+    }
+
+    return pointerEvents
+  })
+  expect(firstFrame).toBe('auto')
+  const panel = page.getByRole('complementary', { name: 'Conversation panel' })
+  const rename = (await panel.getByRole('button', { name: 'Rename conversation' }).boundingBox())!
+  // The edge nearest the window: any movement towards the panel's resting place leaves it behind.
+  await page.mouse.move(rename.x + rename.width - 4, rename.y + rename.height / 2)
+  await page.mouse.down()
+  await panel.evaluate(element => element.getAnimations().forEach(animation => animation.finish()))
+  await page.mouse.up()
+  await expect(page.getByRole('dialog', { name: 'Rename conversation' })).toBeVisible()
 })
 
 for (const dismissal of ['Escape', 'transcript click'] as const) {

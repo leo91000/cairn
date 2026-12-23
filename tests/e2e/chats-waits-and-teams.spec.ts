@@ -716,9 +716,9 @@ test('working subagents open from the conversation panel on desktop and phones',
     await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeInViewport()
     await panel.getByRole('button', { name: 'Close subagent activity' }).click()
     await expect(chip).toBeFocused()
-    // Vue applies the starting transform before the browser registers a transition.
+    // Let the panel finish fading back in, so the longer duration only applies to its exit.
     const desktopPanel = page.locator('aside[aria-label="Conversation panel"]')
-    await expect(desktopPanel).toHaveCSS('transform', 'none')
+    await expect(desktopPanel).toHaveCSS('opacity', '1')
 
     // Make a second desktop exit on resize outlast the assertion timeout.
     await desktopPanel.evaluate(el => el.style.transitionDuration = '10s')

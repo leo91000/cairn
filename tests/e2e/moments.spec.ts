@@ -208,15 +208,28 @@ test('an outcome appearing live marks its warning, and its evidence opens and cl
   await open(page)
   await opened(page)
 
-  await page.evaluate(() => window.moments.outcome(true))
-  await expect(page.locator('.outcome-mark')).toHaveCount(1)
+  // Sample each motion in the browser task that starts it, as for the question banner.
+  const marks = await page.evaluate(async () => {
+    window.moments.outcome(true)
+    await Promise.resolve()
+    return document.querySelectorAll('.outcome-mark').length
+  })
+  expect(marks).toBe(1)
 
   const evidence = page.getByText('The deploy key was revoked.')
-  await page.getByRole('button', { name: 'View evidence' }).click()
+  const toggled = (button: HTMLElement) => {
+    button.click()
+    return Promise.resolve().then(() => [...document.querySelectorAll('.chat-outcome [id]')]
+      .flatMap(element => element.getAnimations())
+      .filter(animation => animation.playState === 'running')
+      .length)
+  }
+
+  expect(await page.getByRole('button', { name: 'View evidence' }).evaluate(toggled)).toBe(1)
   await expect(evidence).toBeVisible()
-  expect(await running(page, '.chat-outcome [id]')).toBe(1)
-  await page.getByRole('button', { name: 'Hide evidence' }).click()
-  await expect(evidence).toHaveCount(1)
+  await expect.poll(() => running(page, '.chat-outcome [id]')).toBe(0)
+  // Leaving, the evidence stays while its height closes.
+  expect(await page.getByRole('button', { name: 'Hide evidence' }).evaluate(toggled)).toBe(1)
   await expect(evidence).toHaveCount(0)
 })
 
