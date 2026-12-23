@@ -699,6 +699,34 @@ test('the privilege review names every account that can use the agent', async ({
   await review.screenshot({ path: testInfo.outputPath('agent-rights-review-audience.png'), animations: 'disabled' })
 })
 
+isolatedWorkspaceTest('a pending model check cannot turn an unreviewed creation into an administrator', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await signIn(page)
+  await page.goto(workspacePath('/agents/new'))
+  await page.getByLabel('Name', { exact: true }).fill('Ordinary worker')
+  await openAgentSection(page, 'Elevated rights')
+  const release = Promise.withResolvers<void>()
+  await page.route('**/codex/model-availability', async (route) => {
+    await release.promise
+    await route.fulfill({ json: { connected: true, models: [] } })
+  })
+  const checking = page.waitForRequest('**/codex/model-availability')
+  try {
+    await page.getByRole('button', { name: 'Create agent', exact: true }).click()
+    await checking
+    await expect(page.getByRole('switch', { name: 'Installation management', exact: true })).toBeDisabled()
+    await expect(page.getByRole('switch', { name: 'Create and administer agents' })).toBeDisabled()
+  }
+  finally {
+    release.resolve()
+  }
+
+  await expect(page).toHaveURL(/\/agents\/[0-9a-f-]{36}$/)
+  const agent = (await workspace.api('/api/agents')).find((item: { name: string }) => item.name === 'Ordinary worker')
+  expect(agent.access.installation).toBe(false)
+  expect(agent.access.agentAdministration).toBeFalsy()
+})
+
 test('installation management is a reviewed power, and the main agent keeps its fixed access', async ({ page, workspace }, testInfo) => {
   await signIn(page)
   await page.goto(workspacePath('/agents/new'))

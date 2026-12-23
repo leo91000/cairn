@@ -1622,7 +1622,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 </div>
                 <UiSwitch
                   v-model="draft.access.installation"
-                  :disabled="!!access.agentAdministration"
+                  :disabled="busy || !!access.agentAdministration"
                   power
                   label="Installation management"
                 />
@@ -1638,7 +1638,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 </div>
                 <UiSwitch
                   :model-value="!!access.agentAdministration"
-                  :disabled="!access.installation"
+                  :disabled="busy || !access.installation"
                   power
                   label="Create and administer agents"
                   @update:model-value="draft.access.agentAdministration = $event"
@@ -1655,7 +1655,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                     Hand tasks from a conversation to new conversations that report back to it, on any coding agent and model. Each runs as this agent, or as another agent whose access this one covers, in its own workspace. Agents with this permission can delegate further. The whole tree shares a limit of 5 concurrent delegated tasks by default. Stopping a task stops its active descendants.
                   </p>
                 </div>
-                <UiSwitch v-model="draft.access.delegation" power label="Task delegation" />
+                <UiSwitch
+                  v-model="draft.access.delegation"
+                  :disabled="busy"
+                  power
+                  label="Task delegation"
+                />
               </div>
               <div class="grid gap-3 rounded-xl border border-power/30 bg-surface px-5 py-4 phone:px-4">
                 <div class="flex items-center justify-between gap-4">
@@ -1669,7 +1674,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                       Provides the managed cairn_browser MCP server (Patchright Chromium) as the default browser in Firecracker VMs and native nodes, with an encrypted persistent profile shared across this agent’s conversations. The agent can type any text, passwords included; credentials kept in 1Password or a file are typed by Cairn without being shown to the agent, and the agent can attempt to solve CAPTCHA challenges itself with the browser tools. The agent can run JavaScript in pages, so it can read the cookies and web storage of sites where its profile is signed in.
                     </p>
                   </div>
-                  <UiSwitch v-model="draft.access.browser" power label="Browser (Patchright)" />
+                  <UiSwitch
+                    v-model="draft.access.browser"
+                    :disabled="busy"
+                    power
+                    label="Browser (Patchright)"
+                  />
                 </div>
                 <div v-if="!isNew" class="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
                   <div class="min-w-0">
