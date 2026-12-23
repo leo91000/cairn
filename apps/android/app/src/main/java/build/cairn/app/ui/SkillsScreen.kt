@@ -83,6 +83,8 @@ fun SkillsScreen(
         },
         scroll = scroll,
         pinned = {
+            if (searching || query.isNotEmpty())
+                PinnedSearch("Rechercher un skill", query) { query = it }
             Row(
                 Modifier.horizontalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 6.dp),
@@ -111,8 +113,6 @@ fun SkillsScreen(
             }
         },
     ) {
-        if (searching || query.isNotEmpty())
-            SearchField("Rechercher un skill", query) { query = it }
         val (broken, sound) = skills.partition { !it.valid }
         @Composable
         fun rows(listed: List<Skill>) = listed.forEachIndexed { index, skill ->
