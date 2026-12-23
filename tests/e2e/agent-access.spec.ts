@@ -727,6 +727,45 @@ isolatedWorkspaceTest('a lost creation reply cannot revoke a concurrent administ
   expect((await workspace.api(path)).access.agentAdministration).toBe(true)
 })
 
+isolatedWorkspaceTest('recovering an administrator cannot restore browser access revoked elsewhere', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await signIn(page)
+  await page.goto(workspacePath('/agents/new'))
+  await page.getByLabel('Name', { exact: true }).fill('Recovered administrator')
+  await openAgentSection(page, 'Elevated rights')
+  await page.getByRole('switch', { name: 'Installation management', exact: true }).check()
+  await page.getByRole('switch', { name: 'Create and administer agents' }).check()
+  await page.getByRole('switch', { name: 'Browser (Patchright)', exact: true }).check()
+  let createdId = ''
+  await page.route('**/api/agents', async (route) => {
+    if (createdId || route.request().method() !== 'POST')
+      return route.continue()
+    const response = await route.fetch()
+    createdId = (await response.json()).id
+    await route.abort('failed')
+  })
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  const review = page.getByRole('dialog', { name: 'Review before saving' })
+  const submit = async () => {
+    await bar.getByRole('button', { name: 'Create agent', exact: true }).click()
+    await review.getByRole('button', { name: 'Save', exact: true }).click()
+  }
+
+  await submit()
+  await expect(review.getByRole('alert')).toContainText('Could not confirm')
+  await review.getByRole('button', { name: 'Back to editing' }).click()
+  const path = `/api/agents/${createdId}`
+  const current = await workspace.api(path)
+  expect(current.access.browser).toBe(true)
+  await workspace.api(path, 'PUT', {
+    ...current,
+    access: { ...current.access, browser: false },
+  })
+  await submit()
+  await expect(bar.getByRole('alert')).toContainText('Agent administration changed elsewhere')
+  expect((await workspace.api(path)).access).toMatchObject({ agentAdministration: true, browser: false })
+})
+
 isolatedWorkspaceTest('a failed creation cannot replay a superseded administration grant', async ({ page }) => {
   await useRelayForHttpMocks(page)
   await signIn(page)

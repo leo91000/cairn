@@ -982,9 +982,15 @@ async function commit(reapprove: string[]) {
         onCreated: (created) => {
           agent.value = created
           saved.value = draftOf(created)
-          if (replaying && !!created.access.agentAdministration !== !!draft.value.access.agentAdministration) {
-            draft.value.access.installation = created.access.installation
-            draft.value.access.agentAdministration = !!created.access.agentAdministration
+          const trusted = created.access.agentAdministration || draft.value.access.agentAdministration
+          if (replaying && trusted && (changes(saved.value, draft.value).length || grantsChanged.value)) {
+            // The recovered revision may include a subsequent owner edit. Never
+            // replay older rights over it, even when administration stayed on.
+            const recovered = draftOf(created)
+            draft.value.access = recovered.access
+            draft.value.exclusiveNodes = recovered.exclusiveNodes
+            draft.value.nodePriorities = recovered.nodePriorities
+            draft.value.plugins = recovered.plugins
             throw new ApiError('Agent administration changed elsewhere. Reload the agent to review its current permissions.', 409)
           }
         },

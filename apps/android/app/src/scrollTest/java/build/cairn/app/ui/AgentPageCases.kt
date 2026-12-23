@@ -2695,6 +2695,47 @@ abstract class AgentPageCases {
     }
 
     @Test
+    fun recoveringAnAdministratorCannotRestoreBrowserAccessRevokedElsewhere() {
+        journey("") { fixture ->
+            fixture.loseCreation.set(true)
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Gestionnaire")
+            back()
+            open(AgentSection.Powers)
+            for (label in
+                listOf(
+                    "Gérer l’installation Cairn",
+                    "Créer et administrer des agents",
+                    "Navigateur (Patchright)",
+                )) {
+                compose.onNodeWithText(label).performScrollTo().performClick()
+            }
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            confirmReview()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+            val id = fixture.saved.single().second["creationId"]!!.jsonPrimitive.content
+            val createdAgent = fixture.agents.get().single { it.name == "Gestionnaire" }
+            assertTrue(createdAgent.access.browser)
+            fixture.agents.set(
+                fixture.agents.get().map {
+                    if (it.id == createdAgent.id)
+                        it.copy(id = id, revision = "c2", access = it.access.copy(browser = false))
+                    else it
+                }
+            )
+            waitForEnabled("Créer l’agent")
+            compose.onNodeWithText("Créer l’agent").performClick()
+            confirmReview()
+            waitForText("Cet agent a été modifié ailleurs", substring = true)
+            assertEquals(1, fixture.saved.size)
+            val recovered = fixture.agents.get().single { it.id == id }
+            assertTrue(recovered.access.agentAdministration == true)
+            assertFalse(recovered.access.browser)
+        }
+    }
+
+    @Test
     fun aRetryNeverPostsAnAdministrationGrantThatWasTurnedOff() {
         journey("") { fixture ->
             fixture.loseCreation.set(true)

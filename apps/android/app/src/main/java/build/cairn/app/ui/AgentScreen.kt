@@ -419,19 +419,27 @@ private fun AgentPage(
                                 createValue = createBody,
                                 onCreated = {
                                     baseline = wireJson.decodeFromJsonElement<Agent>(it)
+                                    val trusted =
+                                        baseline.access.agentAdministration == true ||
+                                            edited.access.agentAdministration == true
                                     if (
                                         replaying &&
-                                            (baseline.access.agentAdministration == true) !=
-                                                (edited.access.agentAdministration == true)
+                                            trusted &&
+                                            (agentChanges(baseline, AgentDraft(edited))
+                                                .isNotEmpty() || grantChanges)
                                     ) {
-                                        val recovered =
-                                            draft.agent.access.copy(
-                                                installation = baseline.access.installation,
-                                                agentAdministration =
-                                                    baseline.access.agentAdministration,
-                                            )
+                                        // Another owner edit may have narrowed other rights
+                                        // without touching the administration switch.
                                         draft =
-                                            draft.copy(agent = draft.agent.copy(access = recovered))
+                                            draft.copy(
+                                                agent =
+                                                    draft.agent.copy(
+                                                        access = baseline.access,
+                                                        exclusiveNodes = baseline.exclusiveNodes,
+                                                        nodePriorities = baseline.nodePriorities,
+                                                        plugins = baseline.plugins,
+                                                    )
+                                            )
                                         throw ApiException(
                                             409,
                                             "L’administration des agents a changé. Rechargez cet agent.",
