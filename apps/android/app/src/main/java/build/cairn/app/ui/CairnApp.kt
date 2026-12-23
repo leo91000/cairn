@@ -35,6 +35,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
+import androidx.navigation.NavGraphBuilder
 import androidx.navigation.compose.*
 import androidx.navigation.navArgument
 import build.cairn.app.analytics.Analytics
@@ -116,8 +117,16 @@ private fun focusedRoute(route: String) =
         route.startsWith("mcps/") ||
         route.startsWith("coding-agent-configuration/") ||
         route == "search" ||
-        route == "settings/search" ||
+        route.startsWith("settings") ||
+        route.startsWith("projects/") ||
         route.startsWith("rules/edit/")
+
+/** Pages that draw their own header: no generic top bar above them. */
+private fun ownsHeader(route: String) =
+    focusedRoute(route) || route.substringBefore('?') in topLevel || route == "projects"
+
+/** Pages that scroll behind the dock and take its height themselves. */
+private val behindDock = topLevel + "projects"
 
 internal fun dockSelection(route: String): String {
     val page = route.substringBefore('?')
@@ -667,7 +676,7 @@ private fun WorkspaceApp(
                     containerColor = MaterialTheme.colorScheme.background,
                     snackbarHost = { SnackbarHost(snackbar) },
                     topBar = {
-                        if (!focused && route.substringBefore('?') !in topLevel)
+                        if (!focused && !ownsHeader(route))
                             TopAppBar(
                                 title = {},
                                 navigationIcon = {
@@ -710,8 +719,7 @@ private fun WorkspaceApp(
                     WorkspaceBody(
                         padding,
                         chat =
-                            route.startsWith("chat/") ||
-                                route.substringBefore('?') in setOf("fil", "agents", "rules"),
+                            route.startsWith("chat/") || route.substringBefore('?') in behindDock,
                     ) {
                         if (pushReenrollmentRequired) PushReenrollmentNotice()
                         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -918,7 +926,16 @@ private fun WorkspaceApp(
                                 )
                             }
                             composable("atelier") {
-                                AtelierScreen(vm, state, ::follow)
+                                SpaceScreen(
+                                    vm,
+                                    state,
+                                    search = { nav.navigate("search") },
+                                    openAccount = {
+                                        nav.navigate("settings/account") { launchSingleTop = true }
+                                    },
+                                    openSettings = ::openSettings,
+                                    navigate = ::follow,
+                                )
                             }
                             composable("agents") {
                                 AgentsScreen(
@@ -958,10 +975,27 @@ private fun WorkspaceApp(
                                             entry.arguments?.getString("section").orEmpty(),
                                     )
                                 }
-                            composable("projects") {
-                                ProjectsScreen(vm, state) { agent, project ->
-                                    startNew(agent, project)
+                            composable("projects") { entry ->
+                                ProjectsScreen(vm, state, back = { close(entry) }) {
+                                    nav.navigate("projects/${segment(it)}")
                                 }
+                            }
+                            composable("projects/{id}") { entry ->
+                                val id = entry.arguments?.getString("id").orEmpty()
+                                ProjectScreen(
+                                    vm,
+                                    state,
+                                    id,
+                                    back = { close(entry) },
+                                    openChat = { nav.navigate("chat/${segment(it)}") },
+                                    openConnections = ::openConnections,
+                                    showInFil = {
+                                        filProject = id
+                                        follow("fil")
+                                    },
+                                    chat = { startNew(it, id) },
+                                    navigate = ::follow,
+                                )
                             }
                             if (state.isOwner)
                                 composable("mcps") { entry ->
@@ -1038,14 +1072,13 @@ private fun WorkspaceApp(
                                         openAgents = { follow("agents") },
                                     )
                                 }
-                            composable("settings") {
-                                SettingsScreen(vm, state, ::follow)
+                            composable("settings") { entry ->
+                                SettingsScreen(vm, state, back = { close(entry) }, ::follow)
                             }
-                            if (state.isOwner)
-                                composable("settings/access") {
-                                    AccessSettingsScreen(vm, state, ::follow)
-                                }
-                            composable("settings/app") { AppDiagnosticsScreen(vm) }
+                            if (state.isOwner) ownerSettings(vm, state, ::close, ::follow)
+                            composable("settings/app") { entry ->
+                                AppDiagnosticsScreen(vm) { close(entry) }
+                            }
                             composable("settings/search") {
                                 SettingsSearchScreen(
                                     vm = vm,
@@ -1057,14 +1090,22 @@ private fun WorkspaceApp(
                                     back = { nav.popBackStack() },
                                 )
                             }
-                            composable("settings/notifications") {
-                                Page { NotificationSettings(vm) }
+                            composable("settings/notifications") { entry ->
+                                SignalPage(
+                                    "Notifications",
+                                    back = { close(entry) },
+                                    subtitle = "Cet appareil",
+                                ) {
+                                    NotificationSettings(vm)
+                                }
                             }
-                            composable("settings/account") {
-                                Page { AccountSettings(vm, state) }
-                            }
-                            composable("settings/appearance") {
-                                Page { AppearanceSettings(vm) }
+                            composable("settings/account") { entry ->
+                                SignalPage(
+                                    "Compte et connexion",
+                                    back = { close(entry) },
+                                ) {
+                                    AccountSettings(vm, state)
+                                }
                             }
                             if (state.isOwner)
                                 composable("coding-agent-configuration/{provider}") { entry ->
@@ -1096,6 +1137,25 @@ private fun WorkspaceApp(
             }
         }
     }
+}
+
+/** The installation's own settings, one page per subject. */
+private fun NavGraphBuilder.ownerSettings(
+    vm: CairnViewModel,
+    state: Workspace,
+    close: (NavBackStackEntry) -> Unit,
+    navigate: (String) -> Unit,
+) {
+    composable("settings/coding-agents") { entry ->
+        CodingAgentSettingsScreen(vm, back = { close(entry) }, navigate)
+    }
+    composable("settings/storage") { entry -> StorageSettingsScreen(vm) { close(entry) } }
+    composable("settings/address") { entry -> WebAddressScreen(vm, state) { close(entry) } }
+    composable("settings/server") { entry -> ServerScreen(vm, state) { close(entry) } }
+    composable("settings/access") { entry ->
+        AccessSettingsScreen(vm, state, back = { close(entry) }, navigate)
+    }
+    composable("settings/audit") { entry -> AuditScreen(vm) { close(entry) } }
 }
 
 @Composable

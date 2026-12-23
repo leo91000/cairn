@@ -349,17 +349,20 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                     val waiting = compose.onNodeWithTag("fil-section-waiting")
                     list.performScrollToNode(hasTestTag("fil-section-waiting"))
                     waiting.performClick().assert(collapsed)
-                    compose.onNodeWithContentDescription("Réglages").performClick()
-                    compose.onNodeWithTag("settings-home-title").assertIsDisplayed()
+                    compose.onNodeWithContentDescription("Espace").performClick()
+                    compose.onNodeWithTag("space").assertIsDisplayed()
                     compose.waitUntil(15000) {
                         compose
                             .onAllNodesWithText("64 %", substring = true)
                             .fetchSemanticsNodes()
                             .isNotEmpty()
                     }
+                    capture("space")
+                    compose.openSettingsFromSpace()
                     compose.onNodeWithText("Installation").performScrollTo().assertExists()
                     compose.onNodeWithText("Cet appareil").performScrollTo().assertExists()
                     capture("settings-grouped")
+                    compose.onNodeWithContentDescription("Retour").performClick()
                     compose.onNodeWithContentDescription("Fil").performClick()
                     list.performScrollToNode(hasTestTag("fil-section-waiting"))
                     waiting.assert(collapsed)

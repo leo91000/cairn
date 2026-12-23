@@ -5,6 +5,7 @@ package build.cairn.app.ui
 import android.os.Build
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -147,7 +148,11 @@ internal fun ConversationHistory(
 }
 
 /** Rows passing under floating controls blur and fade progressively towards the top. */
-internal fun Modifier.headerBackdrop(top: Int, background: Color, state: LazyListState): Modifier {
+internal fun Modifier.headerBackdrop(
+    top: Int,
+    background: Color,
+    state: ScrollableState,
+): Modifier {
     if (top == 0) return this
 
     return drawWithCache {

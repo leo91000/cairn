@@ -289,7 +289,7 @@ fun SearchScreen(
                                 SearchKind.CHAT -> openChat(hit.id)
                                 SearchKind.AGENT -> openAgent(hit.id)
                                 SearchKind.RULE -> open("rules?rule=${segment(hit.id)}")
-                                SearchKind.PROJECT -> open("projects")
+                                SearchKind.PROJECT -> open("projects/${segment(hit.id)}")
                                 SearchKind.SKILL -> open("skills")
                             }
                         }

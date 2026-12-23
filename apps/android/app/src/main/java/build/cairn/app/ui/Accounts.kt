@@ -203,16 +203,32 @@ private fun UsageBar(remaining: Double, muted: Boolean, modifier: Modifier = Mod
     }
 }
 
+/** The Gemini quota of a Google account, by period: the one its runs count on. */
+internal fun Account.geminiWindows() =
+    listOf("5-hour window · Gemini Models" to "5 h", "Weekly · Gemini Models" to "7 j")
+        .mapNotNull { (label, period) ->
+            antigravityQuota?.windows?.firstOrNull { it.label == label }?.let { period to it }
+        }
+
+/** What is left on an account, and whether that figure is out of date; null when unknown. */
+internal data class QuotaLeft(val percent: Double, val stale: Boolean)
+
+internal fun Account.quotaLeft(): QuotaLeft? {
+    val gemini = geminiWindows().minOfOrNull { (_, window) -> window.remainingPercent }
+    if (gemini != null)
+        return QuotaLeft(
+            gemini,
+            antigravityQuota?.stale == true || antigravityQuota?.error != null,
+        )
+    return remainingPercent?.let { QuotaLeft(it, stale) }
+}
+
 /** One account in its coding agent's card. */
 @Composable
 internal fun AccountRow(account: Account, open: () -> Unit) {
     val windows = account.usage?.general.orEmpty().take(2)
     val quota = account.antigravityQuota
-    val geminiWindows =
-        listOf("5-hour window · Gemini Models" to "5 h", "Weekly · Gemini Models" to "7 j")
-            .mapNotNull { (label, period) ->
-                quota?.windows?.firstOrNull { it.label == label }?.let { period to it }
-            }
+    val geminiWindows = account.geminiWindows()
     val remaining =
         geminiWindows.minOfOrNull { (_, window) -> window.remainingPercent }?.roundToInt()
             ?: account.remainingPercent?.toInt()

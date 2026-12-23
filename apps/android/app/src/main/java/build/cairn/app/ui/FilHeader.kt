@@ -1,4 +1,7 @@
-@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@file:OptIn(
+    androidx.compose.material3.ExperimentalMaterial3Api::class,
+    androidx.compose.foundation.ExperimentalFoundationApi::class,
+)
 
 package build.cairn.app.ui
 
@@ -6,6 +9,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -22,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -155,6 +160,67 @@ internal fun PagePill(
                 null,
                 Modifier.size(16.dp),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** The name of a dock page that has nothing to narrow. */
+@Composable
+internal fun TitlePill(page: String) {
+    Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = .94f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        shadowElevation = 2.dp,
+    ) {
+        Box(
+            Modifier.heightIn(min = 48.dp).padding(horizontal = 20.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                page,
+                Modifier.semantics { heading() },
+                style = MaterialTheme.typography.titleMedium,
+            )
+        }
+    }
+}
+
+/** A pushed page that scrolls under its header. */
+@Composable
+internal fun SignalPage(
+    title: String,
+    back: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String = "",
+    action: @Composable () -> Unit = { Spacer(Modifier.size(48.dp)) },
+    /** Between the parts of the page; rows bring their own. */
+    spacing: androidx.compose.ui.unit.Dp = 0.dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val bottom = LocalChatBottomInset.current
+    // The dock floats over the page: a focused row must stay above it.
+    val unobscured =
+        rememberUnobscured(
+            LocalBringIntoViewSpec.current,
+            with(LocalDensity.current) { bottom.roundToPx() },
+            0,
+        )
+    Column(modifier.fillMaxSize()) {
+        SignalPageHeader(title, subtitle, back, action)
+        CompositionLocalProvider(LocalBringIntoViewSpec provides unobscured) {
+            Column(
+                Modifier.weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .wrapContentWidth(Alignment.Start)
+                    .widthIn(max = 760.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(top = 8.dp, bottom = bottom + 32.dp),
+                verticalArrangement = Arrangement.spacedBy(spacing),
+                content = content,
             )
         }
     }

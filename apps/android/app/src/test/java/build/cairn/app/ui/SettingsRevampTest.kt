@@ -15,7 +15,6 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -89,7 +88,9 @@ class SettingsRevampTest {
     @Test
     fun `settings search filters accent-insensitively and hides owner entries from members`() {
         val ownerPlan = filterSettingsSearch("plan", isOwner = true)
-        assertTrue(ownerPlan.any { it.route == "settings" && it.title.contains("Plan") })
+        assertTrue(
+            ownerPlan.any { it.route == "settings/coding-agents" && it.title.contains("Plan") }
+        )
 
         val memberPlan = filterSettingsSearch("plan", isOwner = false)
         assertTrue(memberPlan.isEmpty())
@@ -104,10 +105,18 @@ class SettingsRevampTest {
         assertTrue(memberNodes.isEmpty())
 
         val ownerTokens = filterSettingsSearch("jeton", isOwner = true)
-        assertEquals(listOf("settings/access"), ownerTokens.map { it.route })
+        assertEquals(listOf("settings/access", "authorize"), ownerTokens.map { it.route })
 
-        val ownerApostrophe = filterSettingsSearch("l'installation", isOwner = true)
-        assertTrue(ownerApostrophe.any { it.route == "settings" })
+        val ownerApostrophe = filterSettingsSearch("journal d'audit", isOwner = true)
+        assertEquals(listOf("settings/audit"), ownerApostrophe.map { it.route })
+        assertTrue(
+            filterSettingsSearch("adresse web", isOwner = true).any {
+                it.route == "settings/address"
+            }
+        )
+        assertTrue(
+            filterSettingsSearch("adresse web", isOwner = true, webAddress = false).isEmpty()
+        )
 
         val ownerQuick = filterSettingsSearch("", isOwner = true)
         assertTrue(ownerQuick.isNotEmpty())
@@ -116,7 +125,7 @@ class SettingsRevampTest {
     }
 
     @Test
-    fun `summarizePlugins aligns pill and subtitle for requests, attention, muted and ready`() {
+    fun `the plugins row names what needs someone, or every plugin`() {
         fun entry(id: String, name: String) =
             PluginEntry(
                 id = id,
@@ -166,10 +175,8 @@ class SettingsRevampTest {
                         connection("dc-1", "discord", "Bot", state = "connected", requests = 2),
                     ),
             )
-        val requestSummary = summarizePlugins(catalogWithRequests, "…")
-        assertEquals("2 demandes", requestSummary.pill?.label)
-        assertEquals(SettingsTone.ATTENTION, requestSummary.pill?.tone)
-        assertTrue(requestSummary.subtitle.startsWith("Discord · 2 demandes"))
+        val requestSummary = pluginsSummary(catalogWithRequests)
+        assertTrue(requestSummary.startsWith("Discord · 2 demandes"))
 
         val readyCatalog =
             PluginCatalog(
@@ -181,11 +188,8 @@ class SettingsRevampTest {
                         connection("gh-1", "github", "Work", state = "ready"),
                     ),
             )
-        val readySummary = summarizePlugins(readyCatalog, "…")
-        assertEquals("2 prêts", readySummary.pill?.label)
-        assertEquals(SettingsTone.SUCCESS, readySummary.pill?.tone)
-        assertEquals(SettingsTone.SUCCESS, readySummary.iconTone)
-        assertEquals("Discord, GitHub", readySummary.subtitle)
+        val readySummary = pluginsSummary(readyCatalog)
+        assertEquals("Discord, GitHub", readySummary)
 
         val pausedCatalog =
             PluginCatalog(
@@ -202,11 +206,8 @@ class SettingsRevampTest {
                         )
                     ),
             )
-        val pausedSummary = summarizePlugins(pausedCatalog, "…")
-        assertEquals("En pause", pausedSummary.pill?.label)
-        assertEquals(SettingsTone.NEUTRAL, pausedSummary.pill?.tone)
-        assertEquals(SettingsTone.NEUTRAL, pausedSummary.iconTone)
-        assertEquals("Discord · En pause", pausedSummary.subtitle)
+        val pausedSummary = pluginsSummary(pausedCatalog)
+        assertEquals("Discord · En pause", pausedSummary)
 
         val connectingCatalog =
             PluginCatalog(
@@ -214,58 +215,50 @@ class SettingsRevampTest {
                 capabilities = emptyList(),
                 connections = listOf(connection("dc-1", "discord", "Bot", state = "connecting")),
             )
-        val connectingSummary = summarizePlugins(connectingCatalog, "…")
-        assertEquals("Connexion…", connectingSummary.pill?.label)
-        assertEquals(SettingsTone.NEUTRAL, connectingSummary.iconTone)
-        assertEquals("Discord · Connexion…", connectingSummary.subtitle)
-
-        val loadingSummary = summarizePlugins(null, "…")
-        assertEquals(SettingsTone.NEUTRAL, loadingSummary.iconTone)
+        val connectingSummary = pluginsSummary(connectingCatalog)
+        assertEquals("Discord · Connexion…", connectingSummary)
+        assertEquals(
+            "Aucun plugin installé",
+            pluginsSummary(PluginCatalog(emptyList(), emptyList(), emptyList())),
+        )
     }
 
     @Test
-    fun `summarizeMcps reflects real connection health instead of enabled flag alone`() {
-        val empty = summarizeMcps(emptyList())
-        assertEquals("Aucun serveur configuré", empty.subtitle)
-        assertEquals(SettingsTone.NEUTRAL, empty.iconTone)
+    fun `the servers row reflects real connection health instead of enabled flag alone`() {
+        val empty = mcpsSummary(emptyList())
+        assertEquals("Aucun serveur configuré", empty)
 
         val failing =
-            summarizeMcps(
+            mcpsSummary(
                 listOf(
                     testMcp("m1", "GitHub", enabled = true, state = "connected"),
                     testMcp("m2", "Linear", enabled = true, state = "error"),
                 )
             )
-        assertEquals("1 serveur à vérifier", failing.subtitle)
-        assertEquals(SettingsTone.ATTENTION, failing.subtitleTone)
-        assertEquals("1 à vérifier", failing.pill?.label)
+        assertEquals("1 serveur à vérifier", failing)
 
-        val singleConnected = summarizeMcps(listOf(testMcp("m1", "GitHub", state = "connected")))
-        assertEquals("Connecté", singleConnected.subtitle)
-        assertEquals("1 / 1", singleConnected.pill?.label)
+        val singleConnected = mcpsSummary(listOf(testMcp("m1", "GitHub", state = "connected")))
+        assertEquals("Connecté", singleConnected)
 
         val allConnected =
-            summarizeMcps(
+            mcpsSummary(
                 listOf(
                     testMcp("m1", "GitHub", state = "connected"),
                     testMcp("m2", "Sentry", state = "connected"),
                 )
             )
-        assertEquals("Tous connectés", allConnected.subtitle)
-        assertEquals("2 / 2", allConnected.pill?.label)
+        assertEquals("Tous connectés", allConnected)
 
-        val untested = summarizeMcps(listOf(testMcp("m1", "Local", state = "untested")))
-        assertEquals("1 actif sur 1", untested.subtitle)
-        assertEquals("1 / 1", untested.pill?.label)
+        val untested = mcpsSummary(listOf(testMcp("m1", "Local", state = "untested")))
+        assertEquals("1 actif sur 1", untested)
 
         val disabled =
-            summarizeMcps(listOf(testMcp("m1", "Off", enabled = false, state = "untested")))
-        assertEquals("Désactivé", disabled.subtitle)
-        assertEquals("0 / 1", disabled.pill?.label)
+            mcpsSummary(listOf(testMcp("m1", "Off", enabled = false, state = "untested")))
+        assertEquals("Désactivé", disabled)
     }
 
     @Test
-    fun `owner settings shows hero installation switcher, summaries, search, appearance sheet and no duplicate rules`() {
+    fun `owner settings leads from the space to the installation switcher, theme, search and access`() {
         val application = ApplicationProvider.getApplicationContext<Application>()
         val preferences = Preferences(application)
         runBlocking { preferences.setTheme("system") }
@@ -362,42 +355,29 @@ class SettingsRevampTest {
 
                 compose.waitUntil(10000) {
                     compose
-                        .onAllNodesWithContentDescription("Réglages")
+                        .onAllNodesWithContentDescription("Espace")
                         .fetchSemanticsNodes()
                         .isNotEmpty() && !vm.state.value.busy
                 }
-                compose.onNodeWithContentDescription("Réglages").performClick()
+                compose.onNodeWithContentDescription("Espace").performClick()
                 compose.waitUntil(10000) {
-                    compose
-                        .onAllNodesWithTag("settings-hero-card")
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
+                    compose.onAllNodesWithTag("space").fetchSemanticsNodes().isNotEmpty()
                 }
                 assertNull(vm.state.value.error)
-                compose.onNodeWithTag("settings-hero-card").assertIsDisplayed()
-                compose.onNodeWithText("Maison").assertIsDisplayed()
-                compose.onNodeWithText("Changer").assertIsDisplayed()
-                // Real workspace summaries and connected MCP pill are populated.
-                compose.onNodeWithText("1 agent · Codex").performScrollTo().assertIsDisplayed()
-                compose.onNodeWithText("1 dépôt autorisé").performScrollTo().assertIsDisplayed()
-                compose
-                    .onNodeWithText("1 compétence disponible")
-                    .performScrollTo()
-                    .assertIsDisplayed()
+                compose.onNodeWithText("Cairn").performScrollTo().assertIsDisplayed()
+                compose.onNodeWithText("1 global").performScrollTo().assertIsDisplayed()
                 compose.onNodeWithText("Connecté").performScrollTo().assertIsDisplayed()
-                compose.onNodeWithText("1 / 1").performScrollTo().assertIsDisplayed()
                 // Low quota (< 10 %) is surfaced clearly in the quota grid.
                 compose.waitUntil(10000) {
                     compose.onAllNodesWithText("8 %").fetchSemanticsNodes().isNotEmpty()
                 }
-                // Rules lives in the dock and must not be duplicated inside Réglages.
-                assertEquals(
-                    1,
-                    compose.onAllNodesWithContentDescription("Règles").fetchSemanticsNodes().size,
-                )
-                assertFalse(compose.onAllNodesWithText("Règles").fetchSemanticsNodes().isNotEmpty())
+                compose.openSettingsFromSpace()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithTag("settings-home").fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNodeWithText("Changer").assertIsDisplayed()
 
-                // Installation switcher sheet opens directly from the hero card.
+                // Installation switcher sheet opens from its row.
                 compose
                     .onNodeWithTag("settings-installation-switcher")
                     .performScrollTo()
@@ -431,15 +411,13 @@ class SettingsRevampTest {
                 }
                 compose.onNodeWithContentDescription("Retour").performClick()
 
-                // Appearance sheet switches theme live and persists to DataStore.
-                compose.onNodeWithText("Apparence").performScrollTo().performClick()
+                // The theme is chosen in place and persists to DataStore.
+                compose.onNodeWithText("Sombre").performScrollTo().performClick()
                 compose.waitUntil(10000) {
-                    compose.onAllNodesWithTag("appearance-sheet").fetchSemanticsNodes().isNotEmpty()
-                }
-                compose.onNodeWithTag("theme-option-dark").performClick()
-                compose.waitUntil(10000) {
-                    compose.onAllNodesWithTag("appearance-sheet").fetchSemanticsNodes().isEmpty() &&
-                        runBlocking { preferences.theme.first() == "dark" }
+                    compose
+                        .onAllNodes(hasText("Sombre") and isSelected())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty() && runBlocking { preferences.theme.first() == "dark" }
                 }
 
                 // Dedicated settings search finds and navigates to Access & Assistants.
@@ -451,7 +429,7 @@ class SettingsRevampTest {
                         .isNotEmpty()
                 }
                 compose.onNodeWithTag("settings-search-input").performTextInput("jeton")
-                compose.onNodeWithText("Accès et assistants").performClick()
+                compose.onNodeWithText("Assistants et jetons").performClick()
                 // The access screen loads the audit log after the grants.
                 compose.waitUntil(10000) {
                     vm.state.value.error != null ||
@@ -528,25 +506,27 @@ class SettingsRevampTest {
 
                 compose.waitUntil(10000) {
                     compose
-                        .onAllNodesWithContentDescription("Réglages")
+                        .onAllNodesWithContentDescription("Espace")
                         .fetchSemanticsNodes()
                         .isNotEmpty() && !vm.state.value.busy
                 }
                 assertNull(vm.state.value.error)
-                compose.onNodeWithContentDescription("Réglages").performClick()
+                compose.onNodeWithContentDescription("Espace").performClick()
                 compose.waitUntil(10000) {
-                    compose
-                        .onAllNodesWithTag("settings-hero-card")
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
+                    compose.onAllNodesWithTag("space").fetchSemanticsNodes().isNotEmpty()
                 }
-                compose.onNodeWithText("Membre").performScrollTo().assertIsDisplayed()
-                // Only the member's usable agent (Codex) is counted in the Agents summary.
-                compose.onNodeWithText("1 agent · Codex").performScrollTo().assertIsDisplayed()
-                compose.onNodeWithText("Journal des exécutions").assertDoesNotExist()
-                compose.onNodeWithText("Activité").assertDoesNotExist()
+                // What belongs to the installation stays with its owner.
+                compose.onNodeWithText("Projets").assertExists()
+                compose.onNodeWithText("Plugins").assertDoesNotExist()
+                compose.onNodeWithText("Nœuds").assertDoesNotExist()
+                compose.onNodeWithText("Quotas restants").assertDoesNotExist()
+                compose.openSettingsFromSpace()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithTag("settings-home").fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNodeWithText("Membre · ", substring = true).assertIsDisplayed()
                 compose.onNodeWithText("Installation").assertDoesNotExist()
-                compose.onNodeWithText("Intégrations et infrastructure").assertDoesNotExist()
+                compose.onNodeWithText("Accès").assertDoesNotExist()
 
                 compose.onNodeWithContentDescription("Rechercher dans les réglages").performClick()
                 compose.waitUntil(10000) {
@@ -624,17 +604,18 @@ class SettingsRevampTest {
                 compose.setContent { CairnTheme("dark") { CairnApp(vm = vm) } }
                 compose.waitUntil(10000) {
                     compose
-                        .onAllNodesWithContentDescription("Réglages")
+                        .onAllNodesWithContentDescription("Espace")
                         .fetchSemanticsNodes()
                         .isNotEmpty() && !vm.state.value.busy
                 }
                 assertNull(vm.state.value.error)
-                compose.onNodeWithContentDescription("Réglages").performClick()
+                compose.onNodeWithContentDescription("Espace").performClick()
                 compose.waitUntil(10000) {
-                    compose
-                        .onAllNodesWithTag("settings-hero-card")
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
+                    compose.onAllNodesWithTag("space").fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.openSettingsFromSpace()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithTag("settings-home").fetchSemanticsNodes().isNotEmpty()
                 }
                 compose
                     .onNodeWithContentDescription("Notifications push")

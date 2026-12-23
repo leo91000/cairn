@@ -161,13 +161,20 @@ class CompactFilTest {
 
     @Test
     fun `direct settings destinations keep settings diagnostic classification`() {
-        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("atelier"))
-        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings"))
-        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/access"))
-        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/app"))
-        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/notifications"))
-        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/account"))
-        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/appearance"))
-        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/search"))
+        listOf(
+                "atelier",
+                "settings",
+                "settings/access",
+                "settings/account",
+                "settings/address",
+                "settings/app",
+                "settings/audit",
+                "settings/coding-agents",
+                "settings/notifications",
+                "settings/search",
+                "settings/server",
+                "settings/storage",
+            )
+            .forEach { assertEquals(it, PerfScreen.SETTINGS, PerfScreen.fromRoute(it)) }
     }
 }

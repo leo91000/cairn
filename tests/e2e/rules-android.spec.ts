@@ -82,7 +82,7 @@ async function tap(text: string, preferEditable = false) {
     if (!position)
       return false
 
-    const diagnostic = ['Modifier', 'Terminé · 1 actions'].includes(text) ? ++diagnosticTap : 0
+    const diagnostic = ['Modifier', '1 action · v1'].includes(text) ? ++diagnosticTap : 0
     if (diagnostic) {
       await writeFile(test.info().outputPath(`tap-${diagnostic}-before.xml`), current)
       await writeFile(test.info().outputPath(`tap-${diagnostic}.json`), JSON.stringify({ text, position }))
@@ -110,7 +110,31 @@ async function scrollTo(text: string, preferEditable = false) {
       await adb('shell', 'input', 'swipe', '360', '900', '360', '450', '450')
   }
 
+  await writeFile(test.info().outputPath('missing-target.xml'), await screen())
   throw new Error(`The native screen did not expose ${text}.`)
+}
+
+/**
+ * Opens a rule from the tab that also lists the ones switched off. The list refreshes every 10
+ * seconds, so a rule another client just created arrives later. The tab carries its count: the
+ * header's « Toutes » alone chooses whose rules the page shows.
+ */
+async function openListedRule(name: string) {
+  await expect.poll(async () => {
+    const current = await screen()
+    const tab = nativeNodes(current).map(node => node.attributes.text ?? '').find(text => /^Toutes \d+$/.test(text))
+    const position = tab && positionIn(current, tab)
+    if (!position)
+      return false
+    await tapPosition(position)
+    return (await screen()).includes(name)
+  }, { timeout: 25000 }).toBe(true)
+  await scrollTo(name)
+}
+
+async function ruleOption(label: string) {
+  await tap('Options de la règle')
+  await tap(label)
 }
 
 async function fill(label: string, value: string | (() => string)) {
@@ -210,7 +234,6 @@ test('native rules persist edits, integer waits and every creator control agains
   await tap('Recevoir un code')
   await fill('Code reçu par e-mail', () => workspace.emailProof().code)
   await tap('Se connecter')
-  await tap('Réglages')
   await tap('Règles')
   await expect.poll(async () => (await screen()).includes('Support messages')).toBe(true)
   await capture(info.outputPath('android-list.png'))
@@ -227,13 +250,13 @@ test('native rules persist edits, integer waits and every creator control agains
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).version).toBe(2)
   expect((await workspace.api(`/api/hook-rules/${rule.id}`)).definition.name).toBe('Support messages mobile')
   expect((await workspace.api(`/api/hook-rules/${rule.id}`)).definition.code).toBe(source)
-  await scrollTo('Désactiver')
+  await tap('Activer Support messages mobile')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).blocks.map((block: any) => block.kind)).toContain('disabled')
-  await scrollTo('Réactiver')
+  await tap('Activer Support messages mobile')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).blocks).toEqual([])
-  await scrollTo('Pause d’urgence')
+  await ruleOption('Pause d’urgence')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).blocks.map((block: any) => block.kind)).toContain('emergencyPaused')
-  await scrollTo('Lever la pause')
+  await ruleOption('Lever la pause d’urgence')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).blocks).toEqual([])
   workspace.service.emitHook(fixture.instanceId, 'message', { author: 'alice', channel: 'support', content: 'Exhaust this actual hourly budget' }, 'native-second')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).blocks.map((block: any) => block.kind), { timeout: 20000 }).toContain('budgetExhausted')
@@ -244,12 +267,12 @@ test('native rules persist edits, integer waits and every creator control agains
   await scrollTo('Relancer le budget')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).revision).not.toBe(exhaustedRevision)
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).blocks).toEqual([])
-  await scrollTo('Dupliquer')
+  await ruleOption('Dupliquer')
   await expect.poll(async () => (await workspace.api('/api/hook-rules')).rules.length).toBe(2)
   const copy = (await workspace.api('/api/hook-rules')).rules.find((item: any) => item.id !== rule.id)
   expect(copy.blocks.map((block: any) => block.kind)).toContain('disabled')
   await expect.poll(async () => (await screen()).includes(copy.name)).toBe(true)
-  await scrollTo('Supprimer')
+  await ruleOption('Supprimer')
   await tap('Supprimer')
   await expect.poll(async () => (await workspace.api('/api/hook-rules')).rules.map((item: any) => item.id)).toEqual([rule.id])
   const waiting = await workspace.api('/api/hook-rules', 'POST', {
@@ -262,7 +285,7 @@ test('native rules persist edits, integer waits and every creator control agains
     },
     enabled: false,
   })
-  await scrollTo('Native wait')
+  await openListedRule('Native wait')
   await scrollTo('Modifier')
   const waitSource = 'await cairn.wait(900); await cairn.storeValue("last","done")'
   await editCode(waitSource)
@@ -279,14 +302,14 @@ test('native rules persist edits, integer waits and every creator control agains
   await expect.poll(async () => {
     const nodes = nativeNodes(await screen())
     return nodes.some(node => node.attributes.text === 'Native wait' && node.attributes.class === 'android.widget.TextView')
-      && nodes.some(node => node.attributes['content-desc'] === 'Close sheet')
+      && nodes.some(node => node.attributes['content-desc'] === 'Options de la règle')
       && !nodes.some(node => node.attributes.text === 'Enregistrer')
   }, { timeout: 25000 }).toBe(true)
   await adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')
-  await expect.poll(async () => (await screen()).includes('content-desc="Close sheet"'), { timeout: 25000 }).toBe(false)
+  await expect.poll(async () => (await screen()).includes('content-desc="Options de la règle"'), { timeout: 25000 }).toBe(false)
   await tap('Support messages mobile')
   await scrollTo('Historique')
-  await scrollTo('Terminé · 1 actions')
+  await scrollTo('1 action · v1')
   await scrollTo('Résultat ⌄')
   await adb('shell', 'input', 'swipe', '360', '1000', '360', '500', '450')
   await expect.poll(async () => (await screen()).includes('Received: A real local rule execution')).toBe(true)
@@ -366,9 +389,8 @@ test('a native member codes a person condition and a channel through the executi
     await expect.poll(() => workspace.emailProof().code).not.toBe(firstCode)
     await fill('Code reçu par e-mail', () => workspace.emailProof().code)
     await tap('Se connecter')
-    await tap('Réglages')
     await tap('Règles')
-    await scrollTo('Member choices')
+    await openListedRule('Member choices')
     await scrollTo('Modifier')
     const tool = fixture.definition.steps[0].then[0].action.tool
     const code = program(fixture.agent.id, fixture.instanceId, 'Member choices', `when("trusted",authorIn(cel("author"),[{resourceType:"person",id:"bob"}]),[callTool("post",id,"${tool}",{channel:"general",text:"OK"})])`)
@@ -386,7 +408,7 @@ test('a native member codes a person condition and a channel through the executi
     }, { timeout: 25000 }).toBe(true)
     await capture(info.outputPath('android-member-saved.png'))
     await adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')
-    await expect.poll(async () => (await screen()).includes('content-desc="Close sheet"'), { timeout: 25000 }).toBe(false)
+    await expect.poll(async () => (await screen()).includes('content-desc="Options de la règle"'), { timeout: 25000 }).toBe(false)
     await scrollTo('Member conversation author')
     await scrollTo('Modifier')
     await expect.poll(async () => nativeNodes(await screen()).some(node => node.attributes.text === 'Enregistrer'), { timeout: 25000 }).toBe(true)

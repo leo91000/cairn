@@ -34,9 +34,7 @@ internal class ResourceSave(
         createPath: String = path,
         createValue: () -> JsonElement = value,
         onCreated: (JsonElement) -> Unit = {},
-        request: suspend (String, String, JsonElement) -> JsonElement = { method, route, payload ->
-            api.send(method, route, payload)
-        },
+        request: suspend (String, String, JsonElement) -> JsonElement = sender(api),
     ): JsonElement {
         if (id.isNotBlank()) return request("PUT", "$path/${segment(id)}", value())
 
@@ -97,6 +95,11 @@ internal class ResourceSave(
             )
     }
 }
+
+private fun sender(api: CairnApi): suspend (String, String, JsonElement) -> JsonElement =
+    { method, route, payload ->
+        api.send(method, route, payload)
+    }
 
 @Composable
 internal fun rememberResourceSave(id: String): ResourceSave =
