@@ -213,7 +213,9 @@ internal fun ChatPage(
     var agent by rememberSaveable(id) { mutableStateOf(savedTarget?.agent ?: initialAgent) }
     var project by rememberSaveable(id) { mutableStateOf(savedTarget?.project ?: initialProject) }
     var agentProposed by
-        rememberSaveable(id) { mutableStateOf(proposeAgent && savedTarget == null) }
+        rememberSaveable(id) {
+            mutableStateOf(if (savedTarget == null) proposeAgent else savedDraft.agentProposed)
+        }
     // The member's agents may load after the new conversation opened, and a kept message may be
     // meant for an agent deleted since.
     LaunchedEffect(state.usableAgents, state.agents, id) {
@@ -229,7 +231,8 @@ internal fun ChatPage(
         if (id == null && state.agents.any { it.id == agent } && state.knownProjects != null) {
             val refused =
                 allowedProject(state.agents, state.knownProjects, agent, project) != project
-            if (agentProposed && refused) agent = proposedAgent(state, project)
+            // A conversation already created keeps its agent.
+            if (agentProposed && refused && createdId == null) agent = proposedAgent(state, project)
             agentProposed = false
             project = allowedProject(state.agents, state.knownProjects, agent, project)
         }
@@ -353,6 +356,7 @@ internal fun ChatPage(
                     ConversationTarget(agent, project).takeIf { id == null },
                     page.takeIf { id == null },
                     createdId.takeIf { id == null },
+                    agentProposed && id == null,
                 )
             // The last draft written comes last, so its place picks it up again.
             if (previous?.text != next.text || previous.target != next.target)

@@ -778,6 +778,51 @@ class SignalJourneyTest {
     }
 
     @Test
+    fun `a message written before the projects load still goes to the shown project`() {
+        val restoration = StateRestorationTester(compose)
+        listedAgents =
+            listOf(
+                main.copy(access = checkNotNull(main.access).copy(projects = listOf(manager.id))),
+                designer,
+            )
+        journey(
+            feedChats = chats.map { it.copy(projectId = site.id) },
+            restoration = restoration,
+        ) {
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Site vitrine")
+            listedProjects = null
+            val vm = endProcess()
+            waitDescription("Fil · Tous les projets")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitDescription("Agent : Agent")
+            compose.onNode(hasSetTextAction()).performTextInput("Refaire la page d’accueil")
+            compose.onNodeWithContentDescription("Fermer").performClick()
+            waitTag("fil")
+
+            listedProjects = listOf(manager, site)
+            compose.runOnIdle { vm.perform { refresh() } }
+            waitDescription("Fil · Site vitrine")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("new-conversation-draft")
+            compose.onNodeWithTag("new-conversation-draft").performClick()
+            waitField("Refaire la page d’accueil")
+            waitDescription("Agent : Designer")
+            compose
+                .onNode(
+                    hasContentDescription("Projet : Site vitrine") and
+                        hasAnyAncestor(hasTestTag("composer-target"))
+                )
+                .assertExists()
+        }
+    }
+
+    @Test
     fun `deleting the shown project shows and proposes every project again`() {
         listedProjects = listOf(site)
         journey(feedChats = chats.map { it.copy(projectId = site.id) }) { vm ->

@@ -1403,6 +1403,8 @@ data class ChatDraft(
     val page: String? = null,
     /** The conversation already created for this first message, which has yet to reach it. */
     val created: String? = null,
+    /** Nobody chose the target's agent: it was only proposed, before the lists loaded. */
+    val agentProposed: Boolean = false,
 ) {
     val kept
         get() = text.isNotBlank() || attachments.isNotEmpty()
