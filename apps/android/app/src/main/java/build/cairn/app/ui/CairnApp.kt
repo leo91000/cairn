@@ -486,6 +486,9 @@ private fun WorkspaceApp(
         // A page opened over a new conversation leaves the same page behind it.
         if (!nav.holds(NEW_CHAT_ROUTE)) backdrop.clear()
     }
+    LaunchedEffect(backStack?.id) {
+        backStack?.let { if (it.destination.route == NEW_CHAT_ROUTE) backdrop.shownBy(it.id) }
+    }
     var focusedContent by remember(route) { mutableStateOf(false) }
     val focused = focusedContent || focusedRoute(route)
     val selected = remember(backStack) { nav.openTab(route) }
@@ -783,6 +786,7 @@ private fun WorkspaceApp(
                                         initialDraft =
                                             entry.arguments?.getString("draft").orEmpty(),
                                         openDraft = { draft ->
+                                            backdrop.handOver()
                                             nav.navigate(
                                                 "new-chat?agent=&project=&draft=${segment(draft)}"
                                             ) {

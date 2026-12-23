@@ -15,6 +15,8 @@ import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
+import build.cairn.app.analytics.Analytics
+import build.cairn.app.analytics.PostHogOptions
 import build.cairn.app.data.*
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
@@ -23,9 +25,11 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.*
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -964,6 +968,51 @@ class SignalJourneyTest {
         rail("Fil").assertIsSelected()
         rail("Agents").performClick()
         waitDescription("Discuter avec cet agent")
+    }
+
+    @Test
+    fun `filtering the fil reports neither a project nor a title`() = journey { vm ->
+        waitText("Choisir la pagination")
+        val client = OkHttpClient()
+        try {
+            Analytics.configure(
+                vm.state.value.origin.toHttpUrl(),
+                PostHogOptions(apiKey = "fixture"),
+                client,
+            )
+            compose
+                .onNodeWithTag("fil-filters")
+                .onChildren()
+                .filterToOne(hasText("Récentes"))
+                .performClick()
+            waitText("Relecture de la PR")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            compose.waitForIdle()
+            Analytics.client.flushNow()
+
+            val sent =
+                calls
+                    .filter { "/analytics/posthog/batch" in it.second }
+                    .flatMap {
+                        wireJson.parseToJsonElement(it.third).jsonObject["batch"]!!.jsonArray
+                    }
+                    .map { it.jsonObject }
+                    .associate {
+                        it["event"]!!.jsonPrimitive.content to it["properties"]!!.jsonObject
+                    }
+            assertEquals("recent", sent["fil_filtered"]!!["section"]!!.jsonPrimitive.content)
+            assertEquals("true", sent["fil_project_filtered"]!!["filtered"]!!.jsonPrimitive.content)
+            val payload = sent.values.joinToString()
+            listOf(site.id, site.name, "Relecture de la PR").forEach {
+                assertFalse(it, it in payload)
+            }
+        } finally {
+            Analytics.client.close()
+        }
     }
 
     @Test

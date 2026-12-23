@@ -423,17 +423,33 @@ internal class PageBackdrop(private val layer: GraphicsLayer) {
     private var requested by mutableStateOf(false)
     private var recorded by mutableStateOf(false)
 
+    /** The back stack entry the picture was taken for. */
+    private var owner: String? = null
+
     /** The next frame is kept; the page may already be leaving. */
     fun request() {
+        owner = null
         picture = null
         recorded = false
         requested = Build.VERSION.SDK_INT >= 31
     }
 
     fun clear() {
+        owner = null
         requested = false
         recorded = false
         picture = null
+    }
+
+    /** The first new conversation shown after a request keeps the picture, and no other. */
+    fun shownBy(entry: String) {
+        if (owner != null && owner != entry) clear()
+        owner = entry
+    }
+
+    /** Another draft takes the place of the open one, over the same page. */
+    fun handOver() {
+        owner = null
     }
 
     val modifier = Modifier.drawWithContent {

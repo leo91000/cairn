@@ -29,8 +29,9 @@ phone.
 - **New conversation**: the agent and project are chosen from the composer,
   without leaving the text. Recent agent and project pairs, and unsent first
   messages, are picked up with one tap. A new conversation resumes the unsent
-  message last meant for the same agent and project; the others stay listed. The previous page stays visible, blurred
-  (Android 12 and later).
+  message last meant for the same agent and project; the others stay listed. They
+  last until the app is closed or shows another installation. The previous page
+  stays visible, blurred (Android 12 and later).
 - **Conversation**: the conversations button carries the number of items to read;
   the agent's avatar opens the panel and moves while the agent works.
 
