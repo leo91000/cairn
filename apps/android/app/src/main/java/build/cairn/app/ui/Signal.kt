@@ -162,34 +162,6 @@ internal fun AgentAvatar(
 }
 
 @Composable
-internal fun ProjectLabel(name: String, key: String?, modifier: Modifier = Modifier) {
-    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        // No project means "every allowed project": a neutral outline rather than an identity
-        // colour.
-        Box(
-            Modifier.size(7.dp)
-                .then(
-                    if (key != null) Modifier.background(identityColor(key), CircleShape)
-                    else
-                        Modifier.border(
-                            1.dp,
-                            MaterialTheme.colorScheme.onSurfaceVariant,
-                            CircleShape,
-                        )
-                )
-        )
-        Spacer(Modifier.width(6.dp))
-        Text(
-            name,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-@Composable
 internal fun Eyebrow(text: String, modifier: Modifier = Modifier) {
     Text(
         text.uppercase(Locale.FRENCH),
@@ -199,29 +171,6 @@ internal fun Eyebrow(text: String, modifier: Modifier = Modifier) {
         letterSpacing = 1.2.sp,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
-}
-
-/** Large bold screen title with an optional one-line summary. */
-@Composable
-internal fun ScreenTitle(
-    title: String,
-    summary: String = "",
-    modifier: Modifier = Modifier,
-    action: @Composable () -> Unit = {},
-) {
-    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.headlineLarge)
-            if (summary.isNotBlank())
-                Text(
-                    summary,
-                    Modifier.padding(top = 4.dp),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-        }
-        action()
-    }
 }
 
 /** A circular action with a 48 dp touch target. */

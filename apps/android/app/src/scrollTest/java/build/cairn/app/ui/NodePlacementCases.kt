@@ -1577,6 +1577,81 @@ abstract class NodePlacementCases {
     }
 
     @Test
+    fun anotherMachineNeverInheritsTheCodeOfABackendSwitch() {
+        MockWebServer().use { server ->
+            val codes = AtomicInteger()
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val path = request.path!!.substringBefore('?')
+                        val body =
+                            when {
+                                path.endsWith("/nodes/enrollments") -> {
+                                    val backend =
+                                        wireJson
+                                            .parseToJsonElement(request.body.readUtf8())
+                                            .jsonObject["backend"]
+                                    """{"code":"code-${codes.incrementAndGet()}","expiresAt":4102444800000,"installCommand":"curl https://fixture.invalid/install | bash","backend":$backend,"nodeId":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503"}"""
+                                }
+                                path.endsWith("/api/nodes") ->
+                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur test","status":"online","accepting":true,"agents":[]}]"""
+                                path == "/api/installations" -> beaconInstallationsFixture()
+                                path == "/api/account/session" -> beaconAccountFixture("fixture")
+                                path.endsWith("/api/overview") -> installationOverviewFixture()
+                                path.endsWith("/api/projects") -> """{"projects":[]}"""
+                                path.endsWith("/api/agents") -> """{"agents":[]}"""
+                                path.endsWith("/api/mcps") -> """{"mcps":[]}"""
+                                else -> "[]"
+                            }
+                        return MockResponse().setBody(nodeWireFixture(request.path, body))
+                    }
+                }
+            server.start()
+            val vm =
+                CairnViewModel(
+                    ApplicationProvider.getApplicationContext<Application>(),
+                    object : SessionVault {
+                        override fun read(origin: String): String? = null
+
+                        override fun write(origin: String, cookie: String?) {}
+                    },
+                    beaconOrigin = "",
+                )
+            val origin = server.url("/").toString()
+            compose.setContent {
+                val state by vm.state.collectAsStateWithLifecycle()
+                LaunchedEffect(Unit) {
+                    vm.state.first { it.ready }
+                    vm.connect(origin)
+                }
+                CairnTheme { if (state.session.authenticated) NodesScreen(vm, state) }
+            }
+            compose.waitUntil(20000) {
+                compose.onAllNodesWithText("Serveur test").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("Serveur test").performClick()
+            compose.onNodeWithContentDescription("Actions de la machine").performClick()
+            compose.onNodeWithText("Passer en natif").performClick()
+            requestEnrollmentCode("code-1", AtomicBoolean())
+            compose.onNodeWithText("Passer en natif").assertExists()
+
+            repeat(2) { compose.onNodeWithContentDescription("Retour").performClick() }
+            compose.onNodeWithContentDescription("Ajouter une machine").performClick()
+            compose.onNodeWithText("code-1").assertDoesNotExist()
+            compose.onNodeWithText("Ajouter une machine").assertExists()
+            compose.onNodeWithText("Créer un code d’inscription").assertIsNotEnabled()
+
+            // Its own pending code stays readable, under the name it was created for.
+            compose.onNodeWithText("Nom de la machine").performTextInput("Desk")
+            requestEnrollmentCode("code-2", AtomicBoolean())
+            compose.onNodeWithContentDescription("Retour").performClick()
+            compose.onNodeWithContentDescription("Ajouter une machine").performClick()
+            compose.onNodeWithText("code-2").assertExists()
+            compose.onNodeWithText("Desk · VM").assertExists()
+        }
+    }
+
+    @Test
     fun ownerCanEnrollConfigureAndRevokeANode() {
         MockWebServer().use { server ->
             val writes = CopyOnWriteArrayList<Pair<String, JsonObject>>()
@@ -1735,7 +1810,7 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Cache propre (Mio)").assertDoesNotExist()
             compose.onNodeWithText("Synchroniser toutes les (secondes)").assertDoesNotExist()
             capture("storage")
-            compose.onNodeWithText("Enregistrer").performClick()
+            compose.onNodeWithText("Enregistrer").performSaveAfterTyping()
             compose.waitUntil(10000) {
                 writes.any {
                     it.first ==
@@ -1813,7 +1888,7 @@ abstract class NodePlacementCases {
             compose
                 .onNodeWithText("Suspension après déconnexion (secondes)")
                 .performTextReplacement("30")
-            compose.onNodeWithText("Enregistrer").performClick()
+            compose.onNodeWithText("Enregistrer").performSaveAfterTyping()
             compose.waitUntil(10000) {
                 writes.any { it.first == "/api/installations/fixture/api/nodes/settings" } &&
                     compose
@@ -1834,7 +1909,7 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Budget CPU partagé").performTextReplacement("3")
             compose.onNodeWithText("Slots d’exécution").performTextReplacement("12")
             compose.onNodeWithText("Autoriser Agent test").assertDoesNotExist()
-            compose.onNodeWithText("Enregistrer").performClick()
+            compose.onNodeWithText("Enregistrer").performSaveAfterTyping()
             compose.waitUntil(10000) {
                 writes.any {
                     it.first ==

@@ -74,6 +74,13 @@ fun NodesScreen(
     var grantAfterConfigure by remember { mutableStateOf<String?>(null) }
     // The node a guided backend switch replaces, while the new runtime's enrollment is pending.
     var replacing by remember { mutableStateOf<ExecutionNode?>(null) }
+    fun startOver() {
+        enrollment = null
+        replacing = null
+        name = ""
+        backend = VM_BACKEND
+        directAddress = null
+    }
     // Previous and new node ids: once the new node's setup ends, retiring the previous is offered.
     var replacement by remember { mutableStateOf<Pair<String, String>?>(null) }
     var retiring by remember { mutableStateOf<Pair<ExecutionNode, ExecutionNode>?>(null) }
@@ -120,13 +127,10 @@ fun NodesScreen(
                     it.id == invitation.nodeId
             }
             ?.let {
-                enrollment = null
                 adding = false
                 vm.notify("${it.name} est connectée")
-                replacing?.let { previous ->
-                    replacement = previous.id to it.id
-                    replacing = null
-                }
+                replacing?.let { previous -> replacement = previous.id to it.id }
+                startOver()
                 if (it.capabilities.backend == NATIVE_BACKEND) {
                     grantAfterConfigure = it.id
                     editing = it
@@ -250,7 +254,10 @@ fun NodesScreen(
                     content = signal.onInk,
                     outlined = false,
                 ) {
-                    replacing = null
+                    // A pending code stays readable for the machine it was created for. One that
+                    // expired, or that belongs to a backend switch, never passes for another's.
+                    val expired = enrollment?.let { it.expiresAt <= System.currentTimeMillis() }
+                    if (replacing != null || expired == true) startOver()
                     adding = true
                 }
             },

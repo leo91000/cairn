@@ -43,7 +43,9 @@ internal fun AddMachinePage(
         replacing?.let { "Passer en ${if (native) "natif" else "VM"}" } ?: "Ajouter une machine",
         back,
         Modifier.testTag("machine-add"),
-        subtitle = replacing?.name.orEmpty(),
+        subtitle =
+            replacing?.name
+                ?: if (enrollment != null) "$name · ${if (native) "Natif" else "VM"}" else "",
         spacing = 14.dp,
     ) {
         if (enrollment != null) {
