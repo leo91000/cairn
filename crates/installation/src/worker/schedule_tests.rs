@@ -450,6 +450,40 @@ fn disk_wait_does_not_replace_a_slot_or_workspace_refusal_with_a_disk_check() {
 }
 
 #[tokio::test]
+async fn vm_refusal_identifies_the_node_and_rechecks_after_a_heartbeat() {
+    use crate::node_fixture::DbNodeFixture;
+
+    let (_root, service, id, _, _) = fixture().await;
+    service
+        .store
+        .transaction(move |db| {
+            let node = crate::config::id();
+            let refused = now() - 1000;
+            let mut saved = RunCheckpoint::fresh(None);
+            saved.node_id = Some(Some(node.clone()));
+            saved.capacity_retry_at =
+                Some(refused + super::super::execution::CONTROLLER_CAPACITY_RETRY_MS);
+            saved.store_in(db, &id)?;
+            for seen in [refused, refused + 1] {
+                db.put_node_fixture(&json!({"id": node, "name": "VM", "lastSeen": seen}))?;
+                let detail = controller_wait_detail(
+                    db,
+                    &saved,
+                    &crate::runner::vm_disk_wait_error().message,
+                )?;
+                report_capacity_wait_in(db, &id, &detail, vec![node.clone()])?;
+                let run = db.run(&id)?.unwrap();
+                assert_eq!(run["diskWait"]["nodeName"], "VM");
+                assert_eq!(run["diskWait"]["checking"], false);
+                assert_eq!(eligible_run(db, &id)?, seen > refused);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn disk_wait_rechecks_on_a_new_report_only_after_a_disk_refusal() {
     use crate::node_fixture::DbNodeFixture;
 
@@ -689,6 +723,13 @@ async fn broken_lineage_fails_authorization_without_aborting_capacity_checks() {
 }
 
 #[tokio::test]
+async fn restart_restores_a_staged_wait_after_vm_disk_refusal() {
+    check_busy_workspace_recovery(BusyWorkspaceRecovery::VmDiskWait).await;
+    check_busy_workspace_recovery(BusyWorkspaceRecovery::VmDiskDelete).await;
+    check_busy_workspace_recovery(BusyWorkspaceRecovery::VmExpiredLease).await;
+}
+
+#[tokio::test]
 async fn restart_refunds_the_last_paid_attempt_for_a_busy_native_workspace() {
     for case in [
         BusyWorkspaceRecovery::RestartWait,
@@ -718,6 +759,9 @@ async fn late_workspace_refusal_restores_resume_after_stop() {
 #[derive(Clone, Copy)]
 enum BusyWorkspaceRecovery {
     RestartWait,
+    VmDiskWait,
+    VmDiskDelete,
+    VmExpiredLease,
     RestartDelete,
     LiveDelete { paid: bool },
     Stop { earlier_launch_of_same_input: bool },
@@ -734,7 +778,17 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
         routing::{delete, post},
     };
 
-    let receipt_from_wait = matches!(case, BusyWorkspaceRecovery::RestartWait);
+    let expired = matches!(case, BusyWorkspaceRecovery::VmExpiredLease);
+    let vm = expired
+        || matches!(
+            case,
+            BusyWorkspaceRecovery::VmDiskWait | BusyWorkspaceRecovery::VmDiskDelete
+        );
+    let receipt_from_wait = expired
+        || matches!(
+            case,
+            BusyWorkspaceRecovery::RestartWait | BusyWorkspaceRecovery::VmDiskWait
+        );
     let recovery_budget = matches!(
         case,
         BusyWorkspaceRecovery::RestartWait | BusyWorkspaceRecovery::RestartDelete
@@ -742,7 +796,9 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
     .then_some(60_000);
     let receipt = move |attempt: String, includes_proof: bool| {
         let mut receipt = json!({ "StatusCode": crate::runner::CONTROLLER_INTERRUPTED });
-        if includes_proof {
+        if includes_proof && vm {
+            receipt["VmDiskRefused"] = attempt.into();
+        } else if includes_proof {
             receipt["NativeStartupRefusal"] = json!({
                 "attemptId": attempt, "reason": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
             });
@@ -753,7 +809,10 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
         .route(
             "/runs/{attempt}",
             delete(move |Path(attempt): Path<String>| async move {
-                receipt(attempt, !receipt_from_wait)
+                if expired {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                receipt(attempt, !receipt_from_wait).into_response()
             }),
         )
         .route(
@@ -771,6 +830,20 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
     let (_root, service, _, run, workspace) =
         fixture_with_runner(format!("http://{address}")).await;
     let attempt = crate::config::id();
+    if expired {
+        use crate::attempt_fixture::StoreAttemptFixture;
+        service
+            .store
+            .put_attempt_fixture(json!({
+                "id": attempt, "runId": run, "leaseRequired": true,
+            }))
+            .await
+            .unwrap();
+        service.node_lease_deadlines.lock().await.insert(
+            attempt.clone(),
+            tokio::time::Instant::now() - Duration::from_secs(30),
+        );
+    }
     let count = match case {
         BusyWorkspaceRecovery::LiveDelete { paid } => u64::from(paid),
         _ => super::super::execution::MAX_CONTROLLER_RECOVERIES,
@@ -797,15 +870,24 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
                 &json!({
                     "isolated": true, "sessionId": "saved-session", "recoveryPending": true,
                     "chatExecution": { "messageId": "next-input", "recovery": true },
+                    "waitInputId": vm.then_some("next-input"),
                 }),
             )?;
             let mut saved = RunCheckpoint::from_value(json!({
-                "runnerId": saved_attempt, "prepared": { "backend": "native", "isolated": true },
+                "runnerId": saved_attempt, "prepared": { "backend": if vm { "firecracker" } else { "native" }, "isolated": true },
                 "launched": true, "remainingMs": recovery_budget, "controllerRecoveries": count,
                 "launchedTurn": "next-input", "launchedTurnBefore": prior_input,
                 "antigravityControllerTurn": "wire-turn",
                 "pendingPaidAdmission": (count > 0).then(|| json!({ "attempt": saved_attempt, "controller": true })),
             }))?;
+            if vm {
+                saved.node_id = Some(Some(crate::nodes::LOCAL_NODE_ID.into()));
+            }
+            if expired {
+                // Initial observation missed the proof. Only the post-fence
+                // wait can recover it when DELETE fails after lease expiry.
+                saved.terminal_code = Some(Some(crate::runner::CONTROLLER_INTERRUPTED));
+            }
             if stopped {
                 assert!(saved.fence_unobserved_antigravity_stop(Some("next-input")));
                 crate::run_fixture::change_run_fixture(db, &id, &json!({
@@ -906,7 +988,17 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
     saved.authorize_antigravity_input(&mut plan, true).unwrap();
     assert_eq!(plan["antigravityInputNeverStarted"], true);
     assert!(workspace.join("work.txt").is_file());
-    assert!(!saved.native_workspace_rejected());
+    assert!(!saved.startup_capacity_rejected());
+    if vm {
+        assert!(saved.last_error().contains("disk space"));
+        let restored = service.store.run(&run).await.unwrap();
+        assert_eq!(restored["diskWait"]["checking"], false);
+        assert!(restored["diskWait"]["nodeName"].is_string());
+        assert!(!saved.wait_launch_claimed(&service.store.run(&run).await.unwrap()));
+        service.shutdown.cancel();
+        server.abort();
+        return;
+    }
     if matches!(case, BusyWorkspaceRecovery::RestartWait) {
         // The live worker may still be releasing resources after this capacity
         // wait was published. It will no longer write the run before yielding.
@@ -941,7 +1033,7 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
     let candidate = attempt.clone();
     let saved = service.store.transaction(move |db| {
         let mut saved = RunCheckpoint::load_in(db, &id)?.unwrap();
-        let repeated = crate::runner::native_start_refusal(&json!({
+        let repeated = crate::runner::start_refusal(&json!({
             "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
             "NativeStartupRefusal": {
                 "attemptId": candidate, "reason": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,

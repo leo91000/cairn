@@ -117,6 +117,10 @@ pub struct Health {
     /// Included in occupied; this slot can be claimed by a compatible chat.
     pub ready: usize,
     pub ready_memory_mi_b: Option<u64>,
+    /// Allocated blocks of anonymous spares that a foreground launch can reclaim.
+    pub ready_disk_mi_b: u64,
+    /// The installed runtime is shared and remains charged even with no guests.
+    pub runtime_disk_mi_b: u64,
     pub preparing: bool,
     pub retained: usize,
     /// Completed disks still occupying a physical slot must remain monitored.
@@ -160,6 +164,7 @@ pub struct Pool {
     hardware: OnceCell<serde_json::Value>,
     state: PathBuf,
     image: PathBuf,
+    runtime_disk_mi_b: u64,
     warm_enabled: bool,
     warm_capacity: usize,
     retention: Duration,
@@ -202,7 +207,19 @@ impl Pool {
         if let Err(error) = super::images::collect(&state, &image).await {
             tracing::warn!(message = %error.message, "Runtime image collection skipped");
         }
+        // Only the current immutable image is mandatory. Older versions
+        // pinned by retained conversations still count against live usage.
+        let runtime_disk_mi_b = if image.parent() == Some(state.join("images").as_path()) {
+            let current = image.clone();
+            tokio::task::spawn_blocking(move || budget::allocated(&current))
+                .await
+                .map_err(Error::internal)??
+                .div_ceil(1_048_576)
+        } else {
+            0
+        };
         Ok(Arc::new(Self {
+            runtime_disk_mi_b,
             exclusive: AtomicBool::new(false),
             quarantined: AtomicBool::new(false),
             quarantined_owners: std::sync::Mutex::default(),
@@ -372,7 +389,7 @@ impl Pool {
                 let reserve = policy.reserve(total);
                 let pressure = budget::pressure(memory, budget.limits.memory_mi_b, free, reserve);
                 Ok((
-                    serde_json::json!({ "memoryMiB": memory, "diskMiB": disk / 1_048_576 }),
+                    serde_json::json!({ "memoryMiB": memory, "diskMiB": disk.div_ceil(1_048_576) }),
                     pressure,
                 ))
             }),
@@ -445,8 +462,17 @@ impl Pool {
     }
 
     pub async fn health(&self) -> Health {
+        use std::os::unix::fs::MetadataExt;
+
         let slots = self.slots.lock().await;
-        Health {
+        let spares: Vec<_> = slots
+            .ready
+            .iter()
+            .filter_map(|slot| slot.anonymous.clone())
+            .collect();
+        let mut health = Health {
+            ready_disk_mi_b: 0,
+            runtime_disk_mi_b: self.runtime_disk_mi_b,
             quarantined: self.quarantined.load(Ordering::SeqCst),
             capacity: self.capacity.load(Ordering::SeqCst),
             occupied: slots.occupied.iter().filter(|v| **v).count(),
@@ -460,7 +486,19 @@ impl Pool {
                 .iter()
                 .try_fold(0u64, |total, idle| total.checked_add(idle.bytes()?))
                 .map(|bytes| bytes / 1_048_576),
+        };
+        drop(slots);
+
+        // A claim or eviction can race this sample. Admission still verifies
+        // physical capacity under the controller's image reservation lock.
+        for directory in spares {
+            if let Ok(file) = tokio::fs::symlink_metadata(directory.join("data.ext4")).await
+                && file.is_file()
+            {
+                health.ready_disk_mi_b += file.blocks() / 2048;
+            }
         }
+        health
     }
 
     pub async fn reserve(self: &Arc<Self>, plan: &Plan) -> Result<Reservation> {
@@ -1051,9 +1089,15 @@ impl Reservation {
             let disk = self.owner.as_ref().unwrap().directory.clone();
             if !compatible {
                 let policy = crate::storage::policy::for_node(&plan.storage()["policy"])?;
-                self.disk_reservation =
-                    Some(self.pool.reserve_image(&disk, size, &policy, &stop).await?);
-                crate::storage::image::prepare(&disk, size, plan.storage(), &stop).await?;
+                self.disk_reservation = Some(
+                    self.pool
+                        .reserve_image(&disk, size, &policy, &stop)
+                        .await
+                        .map_err(crate::runner::vm_disk_refusal)?,
+                );
+                crate::storage::image::prepare(&disk, size, plan.storage(), &stop)
+                    .await
+                    .map_err(crate::runner::vm_disk_refusal)?;
             }
             crate::storage::image::authorize(self.owner.as_ref().unwrap(), plan.storage()).await?;
             if !compatible {
@@ -1070,6 +1114,8 @@ impl Reservation {
                 )
                 .await;
                 self.vm_in_flight = false;
+                // Boot can already have written the image. Never infer a
+                // clean refusal from an error once a VMM could have started.
                 self.vm = Some(booted?);
             }
             tracing::info!(target: "cairn_performance", operation = "vm_pool", event = "claim", run_id = crate::performance::identity(plan.run_id()), ready = compatible);
@@ -1640,6 +1686,10 @@ mod tests {
                         reservation: idle,
                     });
             }
+            if anonymous {
+                std::fs::write(idle_directory.join("data.ext4"), vec![0x42; MIB as usize]).unwrap();
+            }
+            assert_eq!(pool.health().await.ready_disk_mi_b, u64::from(anonymous));
             let requested = state.join("disks").join(crate::config::id());
             assert_eq!(
                 crate::storage::reservation::reserve(state, &requested, 33 * MIB, &policy)

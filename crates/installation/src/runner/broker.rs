@@ -491,15 +491,25 @@ impl Execution {
         let broker = &self.broker;
         let id = &self.id;
         if let Err(error) = &result {
-            log_failure(broker, id, &error.message).await;
+            log_failure(broker, id, error).await;
         }
+        let refused = result
+            .as_ref()
+            .is_err_and(|e| e.code.as_deref() == Some(super::VM_DISK_REFUSED));
         let finalization_failed = matches!(result, Ok(crate::runner::FINALIZATION_FAILED_SENTINEL));
         let code = if finalization_failed {
             CONTROLLER_FAILED
         } else {
             exit_code(result, lease_expired.load(Ordering::SeqCst))
         };
-        let outcome = if finalization_failed {
+        let outcome = if refused {
+            // The first start poll can race physical teardown and active-map removal.
+            serde_json::json!({
+                "StatusCode": CONTROLLER_INTERRUPTED,
+                "VmDiskRefused": id,
+            })
+            .to_string()
+        } else if finalization_failed {
             super::flush_failure(code, unstopped).to_string()
         } else if let Some(reason) = unstopped {
             serde_json::json!({
@@ -556,10 +566,16 @@ fn exit_code(result: Result<i32>, lease_expired: bool) -> i32 {
 }
 
 /// Appends a controller failure to the attempt output so the manager can show it.
-async fn log_failure(broker: &Broker, id: &str, message: &str) {
+async fn log_failure(broker: &Broker, id: &str, error: &Error) {
+    let message = &error.message;
+    let line = if error.code.as_deref() == Some(super::VM_DISK_REFUSED) {
+        crate::run_output::event_line(&super::vm_capacity_event())
+    } else {
+        crate::run_output::controller_failure_line(message)
+    };
     let event = Event::Output {
         stderr: false,
-        data: STANDARD.encode(crate::run_output::controller_failure_line(message)),
+        data: STANDARD.encode(line),
     };
     let diagnostic = Event::Output {
         stderr: true,
@@ -958,11 +974,63 @@ mod ownership_tests {
     }
 
     #[tokio::test]
+    async fn vm_disk_refusal_survives_teardown_for_both_turn_and_log_clients() {
+        let root = tempfile::tempdir().unwrap();
+        let (broker, run) = pending_claim(root.path()).await;
+        let id = startup_plan(&broker, &run).await;
+        let turn = crate::config::id();
+        let owner = crate::storage::environment::ownership(&broker.state, &run, "fixture")
+            .await
+            .unwrap();
+        broker.start(&id).await.unwrap();
+        let mut done = broker.active.lock().await[&id].done.clone();
+        let budget = json!({
+            "slots": 1,
+            "limits": {"cpu": 1, "memoryMiB": 4096, "diskMiB": 1024},
+        });
+        atomic_write(
+            &broker.state.join(crate::microvm::budget::FILE),
+            &serde_json::to_vec(&budget).unwrap(),
+        )
+        .await
+        .unwrap();
+        drop(owner);
+        tokio::time::timeout(Duration::from_secs(10), done.wait_for(|done| *done))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let request = axum::extract::Request::builder()
+            .uri(format!("/runs/{id}/turn/{turn}/start"))
+            .header("authorization", "Bearer fixture")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let error = super::super::routes::handler(axum::extract::State(broker.clone()), request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some(super::super::VM_DISK_REFUSED));
+
+        let bytes = tokio::fs::read(broker.state_file(&id, "log"))
+            .await
+            .unwrap();
+        let frame = wire::read(&mut bytes.as_slice()).await.unwrap().unwrap();
+        let event: Value =
+            serde_json::from_slice(&STANDARD.decode(frame["data"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(event["type"], "runner.start_rejected");
+        assert_eq!(event["capacityRejection"], true);
+        assert_eq!(event["inputNotDispatched"], true);
+        assert!(crate::nodes::placement::is_no_capacity(
+            &Error::unavailable(event["message"].as_str().unwrap())
+        ));
+    }
+
+    #[tokio::test]
     async fn controller_failures_emit_structured_events_and_readable_diagnostics() {
         let root = tempfile::tempdir().unwrap();
         let (broker, run) = pending_claim(root.path()).await;
         let message = "Guest output exceeded the run limit.";
-        log_failure(&broker, &run, message).await;
+        log_failure(&broker, &run, &Error::bad(message)).await;
         let bytes = tokio::fs::read(broker.state_file(&run, "log"))
             .await
             .unwrap();

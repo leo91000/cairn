@@ -36,12 +36,20 @@ fn record_volume(
     node: &str,
     mode: StorageMode,
     local_bytes: u64,
+    image_bytes: Option<u64>,
 ) -> Result<()> {
     let Some(mut volume) = db.get("node-volumes", &format!("{run}:{node}"))? else {
         return Ok(());
     };
     volume["storageMode"] = mode.as_str().into();
     volume["diskMiB"] = local_bytes.div_ceil(1_048_576).into();
+    if mode == StorageMode::VmImage {
+        // Usage rounds up, but a credit can only count whole allocated MiB.
+        // Admission can also replace diskMiB with a provisional floor.
+        volume["measuredDiskMiB"] = image_bytes
+            .map(|bytes| bytes.min(local_bytes) / 1_048_576)
+            .into();
+    }
     db.put("node-volumes", &volume)?;
     Ok(())
 }
@@ -113,14 +121,32 @@ pub(super) async fn refresh_with_status(
 ) -> Result<()> {
     let id = text(run, "chatId");
     let _refresh = s.node_storage_operation.storage_refresh(id).await;
-    let status: DiskStatus = serde_json::from_value(status.await?)
+    let response = status.await?;
+    let (id, node) = (id.to_owned(), super::owner_node(run).to_owned());
+    if let Some(bytes) = response["pendingVmBytes"].as_u64() {
+        // Keep the placement measurement separate from public image availability.
+        return s
+            .store
+            .transaction(move |db| {
+                if let Some(current) = db.run(&id)?
+                    && super::owner_node(&current) == node
+                    && current["storage"]["mode"] == StorageMode::VmImage.as_str()
+                    && current["environmentExpired"] != true
+                {
+                    record_volume(db, &id, &node, StorageMode::VmImage, bytes, Some(bytes))?;
+                }
+                Ok(())
+            })
+            .await;
+    }
+    let image_bytes = response["imageBytes"].as_u64();
+    let status: DiskStatus = serde_json::from_value(response)
         .map_err(|_| Error::unavailable("Node reported an unsupported storage status."))?;
     let observed_at = crate::config::now();
-    let (id, node) = (id.to_owned(), super::owner_node(run).to_owned());
     s.store
         .transaction(move |db| match &status.availability {
             Availability::Available { local_bytes, .. } => {
-                record_status(db, &id, &node, &status, *local_bytes)
+                record_status(db, &id, &node, &status, *local_bytes, image_bytes)
             }
             Availability::Unavailable { .. } => {
                 record_missing_native_directory(db, &id, &node, &status, observed_at)
@@ -172,6 +198,7 @@ fn record_status(
     node: &str,
     status: &DiskStatus,
     local_bytes: u64,
+    image_bytes: Option<u64>,
 ) -> Result<()> {
     let Some(current) = db.run(id)? else {
         return Ok(());
@@ -194,7 +221,7 @@ fn record_status(
     if thawed {
         crate::chats::wait_activity::release_suspension(db, id)?;
     }
-    record_volume(db, id, node, status.mode, local_bytes)?;
+    record_volume(db, id, node, status.mode, local_bytes, image_bytes)?;
     Ok(())
 }
 

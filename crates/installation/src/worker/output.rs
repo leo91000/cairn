@@ -43,10 +43,11 @@ struct StartRejection {
     input_not_dispatched: bool,
 }
 
-pub(super) fn record_workspace_start_refusal(
+pub(super) fn record_capacity_refusal(
     saved: &mut super::checkpoint::RunCheckpoint,
     db: &crate::store::Db<'_>,
     id: &str,
+    vm_disk: bool,
 ) -> Result<()> {
     // The relay may already have applied this exact canonical rejection.
     if saved.start_rejected == Some(true)
@@ -61,10 +62,15 @@ pub(super) fn record_workspace_start_refusal(
             previously_launched: saved.launched_before.unwrap_or(true),
             antigravity_adapter: saved.antigravity_controller_turn.is_some(),
         },
-        message: super::held::native_workspace_wait_error().message,
+        message: if vm_disk {
+            crate::runner::vm_disk_wait_error()
+        } else {
+            super::held::native_workspace_wait_error()
+        }
+        .message,
         capacity: true,
-        native_preparation: true,
-        native_workspace: true,
+        native_preparation: !vm_disk,
+        native_workspace: !vm_disk,
         input_not_dispatched: true,
     };
     record_start_rejection(saved, db, id, rejection)
