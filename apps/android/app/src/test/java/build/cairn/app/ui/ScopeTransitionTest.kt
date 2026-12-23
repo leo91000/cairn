@@ -234,6 +234,18 @@ class ScopeTransitionTest {
     }
 
     @Test
+    fun aPageLeftFromAnotherInstallationWritesNoDraft() {
+        val before = vm.draftScope
+        action { vm.retrySession() }
+        assertTrue(vm.canSaveChatDraft("new:1", before))
+
+        session.set(session.get().copy(installations = listOf(second)))
+        action { vm.retrySession() }
+        assertFalse(vm.canSaveChatDraft("new:1", before))
+        assertTrue(vm.canSaveChatDraft("new:1", vm.draftScope))
+    }
+
+    @Test
     fun csrfAccountInstallationAndRoleEachInvalidateStorage() {
         val changes =
             listOf<(Session) -> Session>(

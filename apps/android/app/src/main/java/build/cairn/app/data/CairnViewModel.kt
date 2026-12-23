@@ -185,8 +185,15 @@ internal constructor(
         chatDrafts.remove(chatId)?.let { files.discard(it.attachments) }
     }
 
-    fun canSaveChatDraft(key: String): Boolean =
-        key !in deletedChatDrafts && state.value.session.authenticated && !state.value.signingOut
+    /** The installation and account whose drafts are kept; a page left from another writes none. */
+    var draftScope = ""
+        private set
+
+    fun canSaveChatDraft(key: String, scope: String): Boolean =
+        scope == draftScope &&
+            key !in deletedChatDrafts &&
+            state.value.session.authenticated &&
+            !state.value.signingOut
 
     /**
      * The first message of a conversation this device just created, handed to its screen so the
@@ -228,7 +235,9 @@ internal constructor(
         if (!open) sentDrafts++
     }
 
-    private fun clearDrafts() {
+    private fun clearDrafts(scope: String? = null) {
+        // A sign-out that fails leaves the same pages open, still writing theirs.
+        if (scope != null) draftScope = scope
         chatDrafts.values.forEach { files.discard(it.attachments) }
         chatDrafts.clear()
         deletedChatDrafts.clear()
@@ -494,7 +503,7 @@ internal constructor(
         routeCollection?.cancel()
         routeCollection = null
         clearReads()
-        clearDrafts()
+        clearDrafts(notificationScope)
         if (mcpSignIn.value != null) mcpSignIn.value = McpSignIn(null)
 
         if (forgetSession) {

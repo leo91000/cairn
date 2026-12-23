@@ -12,7 +12,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -32,7 +31,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -477,8 +475,19 @@ fun FilScreen(
     val chats =
         if (selectedProject == null) everyChat
         else everyChat?.filter { it.projectId == selectedProject.id }
-    val feed =
-        buildFeed(chats.orEmpty(), vm.localReads, now, state.usableAgents, everyChat.orEmpty())
+    // The dock moving under the list recomposes this screen, not what it lists.
+    val feed by
+        remember(chats, everyChat, now, state.usableAgents) {
+            derivedStateOf {
+                buildFeed(
+                    chats.orEmpty(),
+                    vm.localReads,
+                    now,
+                    state.usableAgents,
+                    everyChat.orEmpty(),
+                )
+            }
+        }
     val depths = remember(feed) { threadFeed(feed.all).associate { it.item.key to it.depth } }
     val sections = feed.sections
     var filterName by rememberSaveable { mutableStateOf<String?>(null) }

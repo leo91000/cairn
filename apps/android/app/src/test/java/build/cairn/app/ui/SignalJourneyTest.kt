@@ -211,7 +211,7 @@ class SignalJourneyTest {
                                 stream(
                                     LiveState(
                                         chat =
-                                            chats.find { it.id == id }
+                                            feedChats.find { it.id == id }
                                                 ?: Chat(
                                                     id = id,
                                                     agentId =
@@ -855,6 +855,63 @@ class SignalJourneyTest {
             .assertHeightIsAtLeast(48.dp)
         compose.onNode(hasText("Réglages") and isSelectable()).performClick()
         waitTag("settings-home-title")
+    }
+
+    @Test
+    fun `a suspended conversation does not look at work`() =
+        journey(
+            feedChats =
+                listOf(
+                    chats[1].copy(
+                        suspendedByExclusive =
+                            build.cairn.contracts.ExclusiveReservation(
+                                id = "reservation",
+                                nodeId = "node",
+                                ownerChatId = "owner",
+                                reason = "Build",
+                                state = "acquired",
+                            )
+                    )
+                )
+        ) {
+            waitText("Refonte de l’application")
+            compose.onNodeWithText("Refonte de l’application").performClick()
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(
+                        hasStateDescription("Suspendue (exclusivité)") and
+                            hasAnyAncestor(hasTestTag("conversation-header")),
+                        useUnmergedTree = true,
+                    )
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose
+                .onNodeWithContentDescription("Panneau de la conversation")
+                .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
+        }
+
+    @Test
+    fun `the draft written last comes back first`() = journey { vm ->
+        waitText("Choisir la pagination")
+        fun main(text: String) =
+            build.cairn.app.data.ChatDraft(
+                text = text,
+                target = build.cairn.app.data.ConversationTarget(main.id, ""),
+            )
+        compose.runOnIdle {
+            vm.chatDrafts["new:1"] = main("Premier")
+            vm.chatDrafts["new:2"] = main("Second")
+        }
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitField("Second")
+        compose.onNodeWithTag("new-conversation-draft").performClick()
+        waitField("Premier")
+        compose.onNode(hasSetTextAction()).performTextReplacement("Premier, repris")
+        compose.onNodeWithContentDescription("Fermer").performClick()
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitField("Premier, repris")
     }
 
     @Test

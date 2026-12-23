@@ -317,11 +317,13 @@ internal fun ChatPage(
             rise.animateTo(0f, tween(520, easing = FastOutSlowInEasing))
         } else rise.snapTo(0f)
     }
+    val draftScope = remember { vm.draftScope }
     fun persistDraft() {
         val writer = vm.chatDrafts[draftKey]?.page
         val replaced = id == null && writer != null && writer != page
-        if (!replaced && vm.canSaveChatDraft(draftKey))
-            vm.chatDrafts[draftKey] =
+        if (!replaced && vm.canSaveChatDraft(draftKey, draftScope)) {
+            val previous = vm.chatDrafts[draftKey]
+            val next =
                 ChatDraft(
                     draft,
                     model,
@@ -337,6 +339,11 @@ internal fun ChatPage(
                     ConversationTarget(agent, project).takeIf { id == null },
                     page.takeIf { id == null },
                 )
+            // The last draft written comes last, so its place picks it up again.
+            if (previous?.text != next.text || previous.target != next.target)
+                vm.chatDrafts.remove(draftKey)
+            vm.chatDrafts[draftKey] = next
+        }
     }
     SideEffect {
         if (id != null && chatDeletionConfirmed(chat, live)) vm.discardDeletedChatDraft(id)
@@ -1325,7 +1332,7 @@ internal fun ChatPage(
                         PanelAction(
                             agentName,
                             chat?.agentId ?: agent,
-                            working = running && pendingWakeup == null,
+                            working = conversation.working && pendingWakeup == null,
                             onClick = ::openPanel,
                         )
                     }
