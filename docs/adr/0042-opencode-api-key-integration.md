@@ -44,7 +44,10 @@ messages and replays completed results without sending a second model request.
 Interrupted recovery inspects native history and asks the agent to preserve work
 and verify external effects. Cancellation tears down the native process group.
 Terminal truncation and policy stops fail visibly instead of waiting indefinitely.
-Automatic compaction and pruning are disabled in this first integration. Unexpected
+The initial v1 integration disabled automatic compaction and pruning. With v2,
+automatic compaction defaults on. A `compaction` row records the checkpoint
+within the session and leaves the original submission ID intact. Background
+summaries and pruning remain disabled. Unexpected
 native continuation user IDs fail visibly, including during recovery, rather than
 being mistaken for assistant activity or leaving an unowned response running.
 Expired question answers fail visibly and delivered answers are not replayed.

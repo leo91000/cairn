@@ -772,6 +772,8 @@ pub(super) fn exclusive_usage_with_storage(
     let mut requested = 0;
     let mut attributed = 0u64;
     let mut unowned = 0u64;
+    let mut shared = 0u64;
+    let shared_spares = super::spares::shared_projects(state)?;
     let mut matched = HashSet::new();
     loop {
         let mut quota = Quota::default();
@@ -792,7 +794,12 @@ pub(super) fn exclusive_usage_with_storage(
             observe_active(&attempt, quota.space);
             matched.insert(attempt);
         } else {
-            unowned = unowned.saturating_add(quota.space);
+            // An unclaimed spare never diverges, and its base already pays for
+            // these blocks. Charging them again would hide backed allowances.
+            let duplicate = shared_spares.get(&quota.id).copied().unwrap_or(0);
+            let duplicate = duplicate.min(quota.space);
+            shared = shared.saturating_add(duplicate);
+            unowned = unowned.saturating_add(quota.space - duplicate);
         }
         let Some(next) = quota.id.checked_add(1) else {
             break;
@@ -822,7 +829,7 @@ pub(super) fn exclusive_usage_with_storage(
             else {
                 return Ok(None);
             };
-            let unknown = sampled_pool_bytes.saturating_sub(attributed);
+            let unknown = sampled_pool_bytes.saturating_sub(attributed - shared);
             start.fixed_bytes = unowned.saturating_add(start.fixed_bytes.max(unknown));
             xfs_start = Some(start);
             overhead.max(unknown)

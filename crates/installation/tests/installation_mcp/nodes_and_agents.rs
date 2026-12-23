@@ -255,6 +255,25 @@ async fn native_configuration_has_http_and_both_mcp_parity_with_live_scopes() {
     let owner_token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let read_token = common::relay_fixture::grant(&s, &["read"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
+    for rpc in McpEndpoint::both(&app, &owner_token, agent_token) {
+        let target = json!({ "provider": "opencode", "agentId": null });
+        let (_, current) = rpc.call("get_coding_agent_configuration", target).await;
+        let document = r#"{"compaction":{"auto":true}}"#;
+        let command = json!({
+            "provider": "opencode",
+            "agentId": null,
+            "revision": result(&current)["revision"],
+            "document": document,
+            "changes": [],
+            "reset": false,
+        });
+        let (_, saved) = rpc.call("save_coding_agent_configuration", command).await;
+        assert_eq!(
+            result(&saved)["document"].as_str().unwrap().trim(),
+            document
+        );
+    }
+
     let target = json!({ "provider": "codex", "agentId": null });
     for rpc in McpEndpoint::both(&app, &owner_token, agent_token) {
         let (_, current) = rpc
@@ -331,6 +350,7 @@ async fn native_configuration_has_http_and_both_mcp_parity_with_live_scopes() {
         ),
         ("opencode", r#"{"{env:RUNTIME_CONFIG_KEY}":{"rogue":{}}}"#),
         ("opencode", r#"{"permissions":{}}"#),
+        ("opencode", r#"{"compaction":{"background":true}}"#),
         ("opencode", r#"{"tools":{"bash":false}}"#),
         ("opencode", r#"{"agents":{"build":{"permissions":{}}}}"#),
         ("opencode", r#"{"agent":{"build":{"permissions":{}}}}"#),

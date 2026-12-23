@@ -1448,7 +1448,11 @@ fn record_heartbeat(
     }
     node.execution_ready = execution_ready(&serde_json::to_value(&node)?, body, expected);
     let mut disk_boundary = serde_json::to_value(&node)?;
-    let disk_growth = disk_capacity::report(db, &mut disk_boundary, &body["diskGrowth"])?;
+    let mut disk_growth = disk_capacity::report(db, &mut disk_boundary, &body["diskGrowth"])?;
+    // The node cannot see a start that was refused before it was sent there.
+    if disk_growth.is_object() && db.start_waits_for_disk(&node_id)? {
+        disk_growth["startWaiting"] = true.into();
+    }
     node.disk_capacity = decode(disk_boundary["diskCapacity"].clone())?;
     db.save_node(&node)?;
     let leases = renew_leases(db, &node_id, expected.lease_ms, authority)?;

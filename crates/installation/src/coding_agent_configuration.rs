@@ -633,10 +633,6 @@ fn managed(provider: Provider) -> Vec<ManagedCodingAgentSetting> {
                 "Native OpenCode plugins are not supported by the managed execution adapter.",
             ));
             entries.push((
-                "compaction.auto",
-                "Automatic OpenCode compaction is not supported by Cairn session recovery.",
-            ));
-            entries.push((
                 "autoupdate / share",
                 "Cairn runs validated engine versions with native sharing disabled.",
             ));
@@ -925,6 +921,12 @@ pub(crate) fn validate(provider: Provider, value: &Value) -> Result<()> {
                 "OpenCode compaction settings must be an object.",
             ));
         }
+        if value
+            .pointer("/compaction/auto")
+            .is_some_and(|auto| !auto.is_boolean())
+        {
+            return Err(Error::bad("OpenCode compaction.auto must be a boolean."));
+        }
         for (path, expected) in [
             ("/update", json!("disable")),
             ("/automations", json!(false)),
@@ -932,7 +934,6 @@ pub(crate) fn validate(provider: Provider, value: &Value) -> Result<()> {
             ("/autoupdate", json!(false)),
             ("/share", json!("disabled")),
             ("/plugin", json!([])),
-            ("/compaction/auto", json!(false)),
             ("/compaction/prune", json!(false)),
         ] {
             if value.pointer(path).is_some_and(|v| v != &expected) {

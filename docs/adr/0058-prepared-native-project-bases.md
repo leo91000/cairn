@@ -76,6 +76,8 @@ their normal full journal-open and per-read integrity checks. Verification first
 proves all payloads are sealed in a consistent SQLite snapshot, so recovery can
 never truncate a shared payload as an interrupted append tail.
 
+> Status: The warmer described below is superseded by [prepared environments](0092-instant-native-environment-start.md#prepared-environments): copies run without the storage lock and beside conversations.
+
 Warming has a bounded deduplicated queue and follows the failure backoff in
 [ADR-0031](0031-runtime-cache-and-warmup-failures.md): 10, 20, 40, 80, 160 seconds,
 then an hour after six failures. Cancellation does not count as failure; a
