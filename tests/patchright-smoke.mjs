@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-import { execFileSync, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   mkdtemp,
@@ -43,6 +43,23 @@ import { createInterface } from 'node:readline'
 //    includeHidden.
 // 10. SIGTERM persists cookies + localStorage via /browser-profile, and a second fresh
 //    process restores the persisted session cleanly.
+// The runtime image has no ps.
+async function runningProcesses() {
+  const pids = (await readdir('/proc')).filter(name => /^\d+$/.test(name))
+  const processes = await Promise.all(pids.map(async (pid) => {
+    try {
+      const status = await readFile(`/proc/${pid}/status`, 'utf8')
+      const command = (await readFile(`/proc/${pid}/cmdline`, 'utf8')).split('\0').join(' ')
+      return { pid: Number(pid), parent: Number(/^PPid:\s*(\d+)/m.exec(status)[1]), command }
+    }
+    catch {
+      // The process ended meanwhile.
+      return null
+    }
+  }))
+  return processes.filter(Boolean)
+}
+
 async function main() {
   const runToken = `smoke-token-${randomUUID()}`
   const smokeSecret = 'Smoke"Secret#4242'
@@ -673,7 +690,7 @@ async function main() {
       assert.equal(nav.result.structuredContent.displayWarning, undefined, 'Chrome has a virtual screen')
       assert.equal((await displayDirectories()).length, 1, 'the virtual screen is private to the session')
       const [screenDirectory] = await displayDirectories()
-      const screenProcess = execFileSync('ps', ['-eo', 'args='], { encoding: 'utf8' }).split('\n').find(line => line.startsWith('Xvfb ') && line.includes(screenDirectory))
+      const screenProcess = (await runningProcesses()).map(item => item.command).find(command => command.startsWith('Xvfb ') && command.includes(screenDirectory))
       assert.ok(Number(/ :(\d+)/.exec(screenProcess)?.[1]) >= 1000, `the screen stays clear of a desktop's display numbers: ${screenProcess}`)
       const windowState = await session1.rpc('tools/call', {
         name: 'browser_evaluate',
@@ -1346,10 +1363,10 @@ async function main() {
     await stopped.rpc('initialize', { protocolVersion: '2025-03-26' })
     await stopped.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
     assert.equal((await displayDirectories()).length, 1)
-    const processes = execFileSync('ps', ['-eo', 'pid=,ppid='], { encoding: 'utf8' }).trim().split('\n').map(line => line.trim().split(/\s+/).map(Number))
+    const processes = await runningProcesses()
     const unit = [stopped.child.pid]
     for (const parent of unit)
-      unit.push(...processes.filter(([, ppid]) => ppid === parent).map(([pid]) => pid))
+      unit.push(...processes.filter(item => item.parent === parent).map(item => item.pid))
     for (const pid of unit) {
       try {
         process.kill(pid, 'SIGTERM')
