@@ -285,10 +285,10 @@ abstract class UnifiedHeaderCases {
                         .config[SemanticsProperties.VerticalScrollAxisRange]
                         .value()
                 fil.performScrollToIndex(25)
-                compose.runOnIdle { assertTrue("The list did not scroll", offset() > 0f) }
+                assertTrue("The list did not scroll", offset() > 0f)
                 compose.runOnIdle { project = cairn.id }
                 compose.waitForIdle()
-                compose.runOnIdle { assertEquals(0f, offset(), 0f) }
+                assertEquals(0f, offset(), 0f)
             } finally {
                 runCatching { vm.api.closeStreams() }
             }
