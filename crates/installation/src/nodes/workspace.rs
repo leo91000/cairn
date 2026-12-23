@@ -1339,12 +1339,20 @@ pub(super) async fn seed_with_stop(
         None
     };
     timing.next("storage_admission");
-    if native_initial {
-        crate::project_archives::stop_prefetch(&crate::native::state_dir()).await?;
-    }
+    let allocation = response
+        .headers()
+        .get(SEED_ALLOCATION)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
     let (budget, committed_headroom, sample) = if crate::native::enabled() {
-        let measured = std::time::Instant::now();
-        let sample = await_preparation(stop, crate::native::disk::staging_sample()).await?;
+        let mut measured = std::time::Instant::now();
+        let mut sample = await_preparation(stop, crate::native::disk::staging_sample()).await?;
+        if native_initial
+            && allocation.is_none_or(|bytes| bytes > sample.available_bytes)
+            && crate::project_archives::stop_prefetch(&crate::native::state_dir()).await?
+        {
+            measured = std::time::Instant::now();
+            sample = await_preparation(stop, crate::native::disk::staging_sample()).await?;
+        }
         // Inbox refresh copies into an inode already mounted by the workload;
         // its received temporary tree and the replacement can coexist briefly.
         let available = if selection["kind"] == "inbox" {
@@ -1361,11 +1369,7 @@ pub(super) async fn seed_with_stop(
     } else {
         (SEED_BUDGET_BYTES, None, None)
     };
-    let allocation = response
-        .headers()
-        .get(SEED_ALLOCATION)
-        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
-        .filter(|bytes| native_initial && *bytes > 0 && *bytes <= budget);
+    let allocation = allocation.filter(|bytes| native_initial && *bytes > 0 && *bytes <= budget);
     let parent = target
         .parent()
         .ok_or_else(|| Error::bad("Invalid seed directory."))?;

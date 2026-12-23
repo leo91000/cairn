@@ -150,9 +150,9 @@ active. With five projects, none of 46 observed first starts found a spare.
   connector's archive prefetch reserves the whole archive in at most a quarter
   of the room, downloads it without the gate and takes the gate again to publish.
   It stops as soon as a conversation downloads an archive of its own.
-- **First to leave.** A start or a grant that the controller cannot fit stops the
-  running copy or prefetch, removes every unclaimed spare and pauses preparation
-  for five minutes. Unused bases follow when they can cover the shortfall. While
+- **First to leave.** An initial seed that does not fit stops a running prefetch.
+  A start or a grant that the controller cannot fit stops the running copy or
+  prefetch, removes every unclaimed spare and pauses preparation for five minutes. Unused bases follow when they can cover the shortfall. While
   conversations run, a new base may take only a quarter of the room. Budget
   changes and restarts also remove the spares.
 - **Not charged twice.** The manager admits starts and growth from the pool's quota

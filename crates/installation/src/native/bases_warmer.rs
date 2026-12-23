@@ -65,6 +65,14 @@ impl Job {
         })
     }
 
+    /// One preparation serves both jobs. Catalogue jobs do not know the size that
+    /// starts on this node use, which only smaller nodes need.
+    fn merge(&mut self, older: &Self) {
+        if self.requested_mib == CATALOGUE_MIB {
+            self.requested_mib = older.requested_mib;
+        }
+    }
+
     /// A node smaller than the catalogue size prepares the requested size.
     fn within(mut self, bases: &Bases, limit: u64) -> Result<Option<Self>> {
         if self.disk_mib.saturating_mul(disk::MIB) > limit {
@@ -480,11 +488,10 @@ impl Warmer {
     fn retry(&self, job: Option<Job>) {
         let mut queue = self.queue();
         match job {
-            Some(job) => {
-                if !queue.jobs.iter().any(|queued| queued.key == job.key) {
-                    queue.jobs.insert(0, job);
-                }
-            }
+            Some(job) => match queue.jobs.iter_mut().find(|queued| queued.key == job.key) {
+                Some(queued) => queued.merge(&job),
+                None => queue.jobs.insert(0, job),
+            },
             None => queue.check_room = true,
         }
     }
@@ -853,14 +860,21 @@ impl Queue {
             let kept = self.parked.len().saturating_sub(MAX_JOBS);
             self.parked.drain(..kept);
         }
-        for job in jobs {
+        for mut job in jobs {
             if catalogue.is_none() {
                 self.failures.remove(&job.key);
                 self.parked.retain(|parked| parked.key != job.key);
                 self.used(&job.demand);
             }
-            if !self.failing(&job.key) && !self.jobs.iter().any(|queued| queued.key == job.key) {
-                self.jobs.push(job);
+            if self.failing(&job.key) {
+                continue;
+            }
+            match self.jobs.iter_mut().find(|queued| queued.key == job.key) {
+                Some(queued) => {
+                    job.merge(queued);
+                    *queued = job;
+                }
+                None => self.jobs.push(job),
             }
         }
         while self.jobs.len() > MAX_JOBS {
@@ -870,10 +884,13 @@ impl Queue {
     }
 
     fn park(&mut self, job: Option<Job>) {
-        if let Some(job) = job
-            && !self.parked.iter().any(|parked| parked.key == job.key)
-        {
-            self.parked.push(job);
+        let Some(mut job) = job else { return };
+        match self.parked.iter_mut().find(|parked| parked.key == job.key) {
+            Some(parked) => {
+                job.merge(parked);
+                *parked = job;
+            }
+            None => self.parked.push(job),
         }
     }
 
@@ -1121,17 +1138,26 @@ mod tests {
         let mut queue = Queue::default();
         let current = [archive("a", "1")];
         queue.defer("a");
-        let mut refused = job("a");
-        refused.archives = current.to_vec();
-        queue.park(Some(refused));
+        let supplied = || Job {
+            archives: current.to_vec(),
+            ..job("a")
+        };
+        queue.park(Some(Job {
+            requested_mib: 4096,
+            ..supplied()
+        }));
         queue.accept(Vec::new(), Some(&current));
         assert!(queue.jobs.is_empty());
         queue.failure("a").retry_at = Instant::now();
-        queue.accept(Vec::new(), Some(&current));
+        // The catalogue's own job must not replace the size of the start.
+        queue.accept(vec![supplied()], Some(&current));
+        queue.accept(vec![supplied()], Some(&current));
         assert_eq!(queue.jobs.len(), 1);
+        assert_eq!(queue.jobs[0].requested_mib, 4096);
 
         let refused = queue.jobs.pop();
         queue.park(refused);
+        queue.jobs.clear();
         queue.accept(Vec::new(), Some(&[archive("a", "2")]));
         assert!(queue.jobs.is_empty() && queue.parked.is_empty());
     }

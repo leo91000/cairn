@@ -660,9 +660,14 @@ async fn prefetch_into(
     descriptors: Vec<Archive>,
     stop: CancellationToken,
 ) -> Result<()> {
+    // Each refusal measured the pool under the storage gate.
+    let mut refused = u64::MAX;
     for descriptor in descriptors {
         if stop.is_cancelled() {
             return Ok(());
+        }
+        if descriptor.bytes >= refused {
+            continue;
         }
         let state = crate::native::state_dir();
         if crate::native::enabled() && crate::native::disk::active_allowances_only(&state) {
@@ -678,6 +683,9 @@ async fn prefetch_into(
                 Ok(false) => return Ok(()),
                 Err(_) if stop.is_cancelled() => return Ok(()),
                 Err(error) => {
+                    if error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL) {
+                        refused = descriptor.bytes;
+                    }
                     tracing::debug!(project_id = %descriptor.project_id, status = error.status, "Project archive preload deferred");
                 }
             }
