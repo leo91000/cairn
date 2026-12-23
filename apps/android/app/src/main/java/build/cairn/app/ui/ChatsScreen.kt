@@ -1630,45 +1630,48 @@ internal fun ChatPage(
                             Spacer(Modifier.height(10.dp))
                         }
                         val alive = chat?.lifecycle == "active"
-                        Row(
-                            Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (alive && state.isOwner)
-                                SignalTile("Partager", CairnIcons.Upload) {
-                                    leavePanel { sharing = true }
-                                }
-                            if (alive && canUseAgent(state.usableAgents, chat?.agentId.orEmpty()))
-                                SignalTile("Forker", CairnIcons.Branch) {
-                                    leavePanel {
-                                        point = null
-                                        forking = true
+                        SignalTiles(
+                            buildList {
+                                if (alive && state.isOwner)
+                                    addTile("Partager", CairnIcons.Upload) {
+                                        leavePanel { sharing = true }
                                     }
-                                }
-                            // Resuming needs access; reading and stopping do not. After a Stop or
-                            // failure with nothing waiting, the next message resumes the
-                            // conversation, as on the web.
-                            if (chat != null && !(readOnly && chat.paused) && !resumesOnSend)
-                                SignalTile(
-                                    if (chat.paused) "Reprendre" else "Pause",
-                                    if (chat.paused) CairnIcons.Play else CairnIcons.Pause,
-                                    enabled = !state.busy,
-                                ) {
-                                    leavePanel { togglePause(chat) }
-                                }
-                            if (
-                                chat != null &&
-                                    (chat.execution?.stoppable == true || chat.wakeup != null)
-                            )
-                                SignalTile(
-                                    "Arrêter",
-                                    CairnIcons.Stop,
-                                    enabled = !state.busy,
-                                    tint = MaterialTheme.colorScheme.error,
-                                ) {
-                                    leavePanel { stopping = true }
-                                }
-                        }
+                                if (
+                                    alive &&
+                                        canUseAgent(state.usableAgents, chat?.agentId.orEmpty())
+                                )
+                                    addTile("Forker", CairnIcons.Branch) {
+                                        leavePanel {
+                                            point = null
+                                            forking = true
+                                        }
+                                    }
+                                // Resuming needs access; reading and stopping do not. After a Stop
+                                // or
+                                // failure with nothing waiting, the next message resumes the
+                                // conversation, as on the web.
+                                if (chat != null && !(readOnly && chat.paused) && !resumesOnSend)
+                                    addTile(
+                                        if (chat.paused) "Reprendre" else "Pause",
+                                        if (chat.paused) CairnIcons.Play else CairnIcons.Pause,
+                                        enabled = !state.busy,
+                                    ) {
+                                        leavePanel { togglePause(chat) }
+                                    }
+                                if (
+                                    chat != null &&
+                                        (chat.execution?.stoppable == true || chat.wakeup != null)
+                                )
+                                    addTile(
+                                        "Arrêter",
+                                        CairnIcons.Stop,
+                                        enabled = !state.busy,
+                                        danger = true,
+                                    ) {
+                                        leavePanel { stopping = true }
+                                    }
+                            }
+                        )
                         if (chat?.execution != null) {
                             Spacer(Modifier.height(10.dp))
                             PanelContext(

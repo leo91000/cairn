@@ -17,6 +17,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -31,6 +32,8 @@ import androidx.compose.ui.unit.dp
  * with a segmented control where one page holds several of them.
  */
 
+private const val MAX_TAB_SCALE = 1.3f
+
 internal data class SignalTab<T>(val value: T, val label: String, val count: String? = null)
 
 @Composable
@@ -40,6 +43,9 @@ internal fun <T> SignalTabs(
     modifier: Modifier = Modifier,
     select: (T) -> Unit,
 ) {
+    // The tabs share one line: past this size their names would break inside a word.
+    val style = MaterialTheme.typography.labelLarge
+    val shrink = (MAX_TAB_SCALE / LocalDensity.current.fontScale).coerceAtMost(1f)
     Row(
         modifier
             .fillMaxWidth()
@@ -67,7 +73,11 @@ internal fun <T> SignalTabs(
             ) {
                 Text(
                     listOfNotNull(tab.label, tab.count).joinToString(" "),
-                    style = MaterialTheme.typography.labelLarge,
+                    style =
+                        style.copy(
+                            fontSize = style.fontSize * shrink,
+                            lineHeight = style.lineHeight * shrink,
+                        ),
                     fontWeight = FontWeight.SemiBold,
                     color =
                         if (chosen) MaterialTheme.colorScheme.onSurface
@@ -188,22 +198,52 @@ internal fun RowDivider(start: androidx.compose.ui.unit.Dp = 52.dp) {
     )
 }
 
-/** A square shortcut: an icon above its name. */
-@Composable
-internal fun RowScope.SignalTile(
+internal class SignalTile(
+    val label: String,
+    val icon: ImageVector,
+    val enabled: Boolean,
+    val danger: Boolean,
+    val onClick: () -> Unit,
+)
+
+internal fun MutableList<SignalTile>.addTile(
     label: String,
     icon: ImageVector,
     enabled: Boolean = true,
-    tint: Color = MaterialTheme.colorScheme.onSurface,
+    danger: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val color = if (enabled) tint else tint.copy(alpha = .4f)
+    add(SignalTile(label, icon, enabled, danger, onClick))
+}
+
+/** Square shortcuts side by side, two by two once large text needs the width. */
+@Composable
+internal fun SignalTiles(tiles: List<SignalTile>) {
+    if (tiles.isEmpty()) return
+    val columns = if (LocalDensity.current.fontScale >= 1.3f) 2 else tiles.size
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        tiles.chunked(columns).forEach { row ->
+            Row(
+                Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                row.forEach { SignalTileButton(it) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RowScope.SignalTileButton(tile: SignalTile) {
+    val tint =
+        if (tile.danger) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+    val color = if (tile.enabled) tint else tint.copy(alpha = .4f)
     androidx.compose.material3.Surface(
-        onClick = onClick,
-        enabled = enabled,
+        onClick = tile.onClick,
+        enabled = tile.enabled,
         modifier =
             Modifier.weight(1f).fillMaxHeight().semantics(mergeDescendants = true) {
-                contentDescription = label
+                contentDescription = tile.label
             },
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surface,
@@ -218,9 +258,9 @@ internal fun RowScope.SignalTile(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
         ) {
-            Icon(icon, null, Modifier.size(20.dp), tint = color)
+            Icon(tile.icon, null, Modifier.size(20.dp), tint = color)
             Text(
-                label,
+                tile.label,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = color,

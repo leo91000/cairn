@@ -83,6 +83,7 @@ abstract class UnifiedHeaderCases {
     private fun fixture(
         server: MockWebServer,
         chat: Chat = this.chat,
+        chats: List<Chat> = listOf(chat),
         artifactCount: Int = 4,
         beforeChatResponse: () -> Unit = {},
         beforeAgentsResponse: () -> Unit = {},
@@ -95,7 +96,7 @@ abstract class UnifiedHeaderCases {
                         beforeChatResponse()
                     when (path) {
                         "/api/installations/fixture/api/chats/stream" ->
-                            return stream(LiveState(chats = listOf(chat)))
+                            return stream(LiveState(chats = chats))
                         "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream" ->
                             return stream(
                                 LiveState(
@@ -242,6 +243,56 @@ abstract class UnifiedHeaderCases {
         assertTrue("The top system inset is $topInset px", topInset > 0f)
         val top = node.fetchSemanticsNode().boundsInRoot.top
         assertTrue("Top $top should follow the $topInset px system inset", abs(top - topInset) < 2f)
+    }
+
+    @Test
+    fun aProjectChosenInTheDrawerOpensTheFilFromItsTop() {
+        MockWebServer().use { server ->
+            val cairn = Project("2450c72e-6174-56da-b0fc-b06868e8e8e5", "Cairn")
+            val vm =
+                fixture(
+                    server,
+                    chats =
+                        (1..60).map {
+                            chat.copy(id = "$it", title = "Sujet $it", projectId = cairn.id)
+                        },
+                )
+            val origin = server.url("/").toString()
+            var project by mutableStateOf<String?>(null)
+            try {
+                compose.setContent {
+                    LaunchedEffect(Unit) {
+                        vm.state.first { it.ready }
+                        vm.connect(origin)
+                    }
+                    val state by vm.state.collectAsState()
+                    CairnTheme {
+                        FilScreen(
+                            vm,
+                            state.copy(projects = listOf(cairn)),
+                            {},
+                            {},
+                            {},
+                            project = project,
+                        )
+                    }
+                }
+                compose.openRecentFilSection()
+                waitText("Sujet 1")
+                val fil = compose.onNodeWithTag("fil")
+                fun offset() =
+                    fil.fetchSemanticsNode()
+                        .config[SemanticsProperties.VerticalScrollAxisRange]
+                        .value()
+                fil.performScrollToIndex(25)
+                compose.runOnIdle { assertTrue("The list did not scroll", offset() > 0f) }
+                compose.runOnIdle { project = cairn.id }
+                compose.waitForIdle()
+                compose.runOnIdle { assertEquals(0f, offset(), 0f) }
+            } finally {
+                runCatching { vm.api.closeStreams() }
+            }
+        }
     }
 
     @Test

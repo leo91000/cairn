@@ -471,12 +471,19 @@ fun FilScreen(
         rememberFeedBrowser(vm, state, chats, everyChat, deletion, openChat, openConnections)
     val feed = browser.feed
     val listState = rememberLazyListState()
+    // The conversation drawer chooses the same project: its list starts from the top here too.
+    var listedProject by rememberSaveable { mutableStateOf(project) }
+    LaunchedEffect(project) {
+        if (listedProject != project) {
+            listedProject = project
+            listState.requestScrollToItem(0)
+        }
+    }
     var choosingProject by rememberSaveable { mutableStateOf(false) }
     if (choosingProject)
         FeedProjectSheet(vm, state, everyChat, browser.now, selectedProject?.id) { choice ->
             choosingProject = false
             if (choice == null) return@FeedProjectSheet
-            listState.requestScrollToItem(0)
             chooseProject(choice.project)
         }
 

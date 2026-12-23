@@ -195,11 +195,11 @@ fun ArtifactsPanel(
                         }
                     }
                 if (artifacts.isNotEmpty())
-                    item(span = { GridItemSpan(maxLineSpan) }) {
+                    item(key = "search", span = { GridItemSpan(maxLineSpan) }) {
                         SearchField("Rechercher un fichier", query, { query = it })
                     }
                 if (!selecting && artifacts.isNotEmpty())
-                    item(span = { GridItemSpan(maxLineSpan) }) {
+                    item(key = "versions", span = { GridItemSpan(maxLineSpan) }) {
                         Toggle("Afficher toutes les versions", allVersions) { allVersions = it }
                     }
                 groups.forEach { (group, entries) ->

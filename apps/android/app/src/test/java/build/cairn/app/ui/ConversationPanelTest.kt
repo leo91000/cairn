@@ -2,6 +2,7 @@ package build.cairn.app.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -14,8 +15,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.TimelineCard
@@ -30,6 +33,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36], qualifiers = "w412dp-h915dp-mdpi")
@@ -433,5 +437,34 @@ class ConversationPanelTest {
         assertEquals("Hier", day(LocalDate.of(2026, 3, 29)))
         assertEquals("Vendredi 27 mars", day(LocalDate.of(2026, 3, 27)))
         assertEquals("31 décembre 2025", day(LocalDate.of(2025, 12, 31)))
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h740dp-port-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun largeTextKeepsTheNamesOfTilesAndTabsWhole() {
+        val names = listOf("Partager", "Forker", "Pause", "Arrêter")
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
+                CairnTheme {
+                    Column(Modifier.padding(horizontal = 18.dp)) {
+                        SignalTabs(
+                            listOf("Résumé", "Fichiers", "Messages").map { SignalTab(it, it) },
+                            "Résumé",
+                        ) {}
+                        SignalTiles(buildList { names.forEach { addTile(it, CairnIcons.Stop) {} } })
+                    }
+                }
+            }
+        }
+        (names + listOf("Résumé", "Fichiers", "Messages")).forEach { name ->
+            val layouts = mutableListOf<TextLayoutResult>()
+            compose.onNodeWithText(name, useUnmergedTree = true).performSemanticsAction(
+                SemanticsActions.GetTextLayoutResult
+            ) {
+                it(layouts)
+            }
+            assertEquals("$name breaks", 1, layouts.single().lineCount)
+        }
     }
 }
