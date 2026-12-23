@@ -116,6 +116,9 @@ function buildLaunchOptions(noSandbox, downloadsPath) {
       '--disable-blink-features=AutomationControlled',
       '--disable-dev-shm-usage',
       '--password-store=basic',
+      // Like desktop Chrome, keep cross-site frames in their own process: a third-party
+      // frame that blocks its thread must not freeze the main page.
+      '--site-per-process',
     ],
   }
   if (noSandbox) {

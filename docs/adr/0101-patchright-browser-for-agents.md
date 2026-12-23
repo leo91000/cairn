@@ -167,7 +167,9 @@ carries a role ([ADR-0051](0051-agent-centric-permissions.md),
   sanitized `frameUrl`, frame text is delimited and labelled, and element and
   text quotas are reserved for frames with `truncated` reported when output was
   cut. DOM traversal is limited to the light DOM: shadow roots, even open ones,
-  are not traversed. The agent attempts to solve the challenge autonomously
+  are not traversed. Chromium runs with `--site-per-process`, as desktop Chrome
+  isolates sites, so a cross-site frame that blocks its thread cannot freeze the
+  main page. The agent attempts to solve the challenge autonomously
   with these tools; it asks the person (`cairn_workspace.ask_questions`) and
   reports a blockage (`cairn_workspace.report_outcome`) only if the challenge
   remains genuinely blocked after trying, or if a passkey prompt appears, which
