@@ -187,4 +187,12 @@ class NewConversationTest {
         assertEquals(web, allowedProject(agents, emptyList(), site, web))
         assertEquals(web, allowedProject(emptyList(), projects, site, web))
     }
+
+    @Test
+    fun `a conversation is created where its page shows it`() {
+        assertEquals(web, destination(projects, web))
+        assertEquals("", destination(projects, "gone"))
+        assertEquals("", destination(projects, ""))
+        assertEquals(web, destination(emptyList(), web))
+    }
 }

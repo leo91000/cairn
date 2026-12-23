@@ -133,6 +133,7 @@ class SignalJourneyTest {
         )
 
     @Volatile private var listedAgents = listOf(main, designer)
+    @Volatile private var listedProjects = listOf(manager, site)
 
     @org.junit.Before
     fun prepare() {
@@ -215,9 +216,7 @@ class SignalJourneyTest {
                             path == "/api/installations/fixture/api/projects" ->
                                 json(
                                     wireJson.encodeToString(
-                                        build.cairn.contracts.ListProjectsOutput(
-                                            listOf(manager, site)
-                                        )
+                                        build.cairn.contracts.ListProjectsOutput(listedProjects)
                                     )
                                 )
                             usableAgents != null && path.endsWith("/api/usable-agents") ->
@@ -719,6 +718,29 @@ class SignalJourneyTest {
                         hasAnyAncestor(hasTestTag("composer-target"))
                 )
                 .assertExists()
+        }
+    }
+
+    @Test
+    fun `a first message keeps its project while the projects are not loaded`() {
+        listedProjects = emptyList()
+        journey { vm ->
+            waitText("Choisir la pagination")
+            compose.runOnIdle {
+                vm.chatDrafts[newDraftKey()] = siteDraft("Reprendre la page d’accueil")
+            }
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("new-conversation-draft")
+            compose.onNodeWithTag("new-conversation-draft").performClick()
+            waitField("Reprendre la page d’accueil")
+            compose.onNodeWithContentDescription("Projet : Tous les projets").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats")
+            val sent = calls.first { it.first == "POST" && it.second.endsWith("/api/chats") }.third
+            assertEquals(
+                site.id,
+                wireJson.parseToJsonElement(sent).jsonObject["projectId"]?.jsonPrimitive?.content,
+            )
         }
     }
 

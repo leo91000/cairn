@@ -855,12 +855,8 @@ internal fun ChatPage(
                             ?: api.createChat(
                                     CreateChatInput(
                                         agentId = agent,
-                                        // A project deleted since is shown, and sent, as every
-                                        // project.
                                         projectId =
-                                            project.takeIf { chosen ->
-                                                state.projects.any { it.id == chosen }
-                                            },
+                                            destination(state.projects, project).ifEmpty { null },
                                     )
                                 )
                                 .id
@@ -2593,7 +2589,8 @@ internal fun ChatPage(
                                     ComposerTarget(
                                         agentName,
                                         agent,
-                                        state.projects.find { it.id == project },
+                                        state.projects,
+                                        project,
                                         open = choosingTarget,
                                         enabled = createdId == null && !state.busy,
                                     ) {

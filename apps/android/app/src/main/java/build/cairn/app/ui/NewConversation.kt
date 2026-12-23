@@ -98,6 +98,13 @@ internal fun allowedProject(
     return if (allowed) project else ""
 }
 
+/**
+ * The project a conversation is created in, as its page shows it: one deleted since means every
+ * project, but one that is only not loaded yet is still the reader's choice.
+ */
+internal fun destination(projects: List<Project>, project: String): String =
+    if (projects.isEmpty() || projects.any { it.id == project }) project else ""
+
 /** Who starts a conversation in [project]: the default agent, else the first one allowed there. */
 internal fun agentFor(agents: List<Agent>, usable: List<String>?, project: String): String {
     val default = defaultAgent(usable, agents)
@@ -331,7 +338,8 @@ private fun DraftCard(text: String, place: String, enabled: Boolean, open: () ->
 internal fun ComposerTarget(
     agentName: String,
     agent: String,
-    project: Project?,
+    projects: List<Project>,
+    chosen: String,
     open: Boolean,
     enabled: Boolean,
     toggle: () -> Unit,
@@ -353,10 +361,12 @@ internal fun ComposerTarget(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        val projectName = project?.name ?: ALL_PROJECTS
+        val place = destination(projects, chosen)
+        val project = projects.find { it.id == place }
+        val projectName = project?.name ?: if (place.isEmpty()) ALL_PROJECTS else "Projet"
         TargetChip("Projet : $projectName", enabled, open, toggle) {
             Icon(
-                if (project == null) CairnIcons.Layers else CairnIcons.Folder,
+                if (place.isEmpty()) CairnIcons.Layers else CairnIcons.Folder,
                 null,
                 Modifier.size(16.dp),
                 tint =
