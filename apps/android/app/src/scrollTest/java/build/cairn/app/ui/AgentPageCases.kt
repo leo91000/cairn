@@ -2661,6 +2661,49 @@ abstract class AgentPageCases {
     }
 
     @Test
+    fun administrationCannotChangeDuringAConfirmedSave() {
+        journey("") { fixture ->
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Gestionnaire")
+            back()
+            open(AgentSection.Powers)
+            compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
+            val label = "Créer et administrer des agents"
+            compose.onNodeWithText(label).performScrollTo().performClick()
+            val previous = fixture.server.dispatcher
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            fixture.server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (request.path?.contains("/model-availability") == true) {
+                            started.countDown()
+                            check(release.await(20, TimeUnit.SECONDS))
+                        }
+                        return previous.dispatch(request)
+                    }
+                }
+            try {
+                compose.onNodeWithText("Créer l’agent").performClick()
+                confirmReview()
+                compose.waitUntil(15000) { started.count == 0L }
+                compose.onNodeWithText(label).assertIsOn().assertIsNotEnabled()
+                compose.onNodeWithText("Gérer l’installation Cairn").assertIsNotEnabled()
+            } finally {
+                release.countDown()
+            }
+            compose.waitUntil(15000) { left.get() }
+            assertTrue(
+                fixture.agents
+                    .get()
+                    .single { it.name == "Gestionnaire" }
+                    .access
+                    .agentAdministration == true
+            )
+        }
+    }
+
+    @Test
     fun aNameEditCannotBypassRecoveryOfConcurrentPluginGrants() {
         journey("") { fixture ->
             fixture.loseCreation.set(true)

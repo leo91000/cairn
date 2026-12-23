@@ -694,6 +694,7 @@ private fun formatBrowserProfileBytes(bytes: Long): String =
 internal fun PowersSection(
     agent: Agent,
     creating: Boolean,
+    saving: Boolean,
     nodes: List<ExecutionNode>,
     nodesLoaded: Boolean,
     browserProfile: build.cairn.contracts.AgentBrowserProfile?,
@@ -718,7 +719,7 @@ internal fun PowersSection(
             "Gérer l’installation Cairn",
             "Gérer les projets, skills, connexions MCP et conversations de toute l’installation, même avec des accès restreints. Ce droit seul permet de créer des profils vides et de réduire les permissions.",
             access.installation,
-            enabled = access.agentAdministration != true,
+            enabled = !saving && access.agentAdministration != true,
             power = true,
         ) { on ->
             change { it.copy(installation = on) }
@@ -727,7 +728,7 @@ internal fun PowersSection(
             "Créer et administrer des agents",
             "Nécessite la gestion de l’installation. Dans une nouvelle conversation dont vous êtes le seul auteur, cet agent peut accorder ses propres droits à des agents privés sans nouvelle confirmation, y compris les identifiants de plugins et sudo sans mot de passe sur les machines natives approuvées. Le retrait de ce pouvoir laisse les droits déjà accordés en place.",
             access.agentAdministration == true,
-            enabled = access.installation,
+            enabled = !saving && access.installation,
             power = true,
         ) { on ->
             change { it.copy(agentAdministration = on) }
@@ -736,6 +737,7 @@ internal fun PowersSection(
             "Déléguer des tâches",
             "Confier des tâches d’une conversation à de nouvelles conversations qui lui rendent compte, sur tout agent de code et modèle. Chacune s’exécute en tant que cet agent, ou qu’un agent dont il couvre les accès, dans son propre espace de travail. Les agents autorisés peuvent déléguer à leur tour. Par défaut, tout l’arbre partage une limite de 5 tâches déléguées simultanées. Arrêter une tâche arrête aussi ses sous-tâches actives.",
             access.delegation == true,
+            enabled = !saving,
             power = true,
         ) { on ->
             change { it.copy(delegation = on) }
@@ -744,6 +746,7 @@ internal fun PowersSection(
             "Navigateur (Patchright)",
             "Fournit le serveur MCP géré cairn_browser (Chrome Patchright) par défaut en VM Firecracker et sur node native, avec un profil persistant chiffré partagé entre les conversations de cet agent. L’agent peut saisir tout texte, mots de passe compris ; les identifiants rangés dans 1Password ou dans un fichier sont saisis par Cairn sans lui être montrés, et l’agent peut tenter de résoudre lui-même les CAPTCHA avec les outils du navigateur. L’agent peut exécuter du JavaScript dans les pages et donc lire les cookies et le stockage web des sites où son profil est connecté.",
             access.browser,
+            enabled = !saving,
             power = true,
         ) { on ->
             change { it.copy(browser = on) }

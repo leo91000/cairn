@@ -886,7 +886,8 @@ private fun AgentPage(
                     AgentSection.Powers ->
                         PowersSection(
                             draft.agent,
-                            creating,
+                            unpublished,
+                            saving,
                             nodes,
                             nodesLoaded,
                             browserProfile,

@@ -490,6 +490,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn detachment_during_a_human_grant_prevents_publication() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let f = plugin_grant_fixture::Fixture::new().await;
+        let target = id();
+        let input = serde_json::from_value(json!({
+            "creationId": target,
+            "settings": {
+                "name": "Manager",
+                "access": { "mcpTools": {}, "installation": true, "agentAdministration": true },
+                "plugins": [],
+                "exclusiveNodes": [],
+            },
+            "review": {},
+        }))
+        .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let signal = entered.clone();
+        let resume = release.clone();
+        let checks = AtomicUsize::new(0);
+        let live = crate::capabilities::plugin_packages::Authority::default().with_recheck_guard(
+            move |_| {
+                let pause = checks.fetch_add(1, Ordering::SeqCst) == 1;
+                let signal = signal.clone();
+                let resume = resume.clone();
+                Box::pin(async move {
+                    if pause {
+                        signal.notify_one();
+                        resume.notified().await;
+                    }
+                    Ok(())
+                })
+            },
+        );
+        let authorization = crate::authorization::Authorization::live(&f.s, live);
+        let service = f.s.clone();
+        let save = tokio::spawn(async move {
+            service
+                .save_profile_live(
+                    crate::agents::SaveProfile::Create(input),
+                    crate::service::AgentEditor::Owner,
+                    crate::conversation_writers::EntryWriter::Person("fixture-owner".into()),
+                    authorization,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        tokio::fs::remove_file(f.s.config.data_dir.join("installation-relay/identity.json"))
+            .await
+            .unwrap();
+        release.notify_one();
+        assert_eq!(save.await.unwrap().unwrap_err().status, 403);
+        assert!(f.s.store.agent(&target).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn detachment_while_merge_waits_for_the_worker_revokes_the_edit() {
         let f = plugin_grant_fixture::Fixture::new().await;
         let s = &f.s;

@@ -204,6 +204,27 @@ impl Service {
         };
         agent.settings.validate().map_err(Error::bad)?;
         review.validate().map_err(Error::bad)?;
+        // Bind human changes of the administrator role to the current
+        // ownership generation before asynchronous profile preparation.
+        let owner_decision = if editor == AgentEditor::Owner
+            && (agent.settings.access.agent_administration == Some(true)
+                || expected.is_some()
+                    && self
+                        .store
+                        .agent(&agent.id.to_string())
+                        .await?
+                        .is_some_and(|profile| {
+                            profile.settings.access.agent_administration == Some(true)
+                        })) {
+            let crate::conversation_writers::EntryWriter::Person(account) = &writer else {
+                return Err(Error::forbidden(
+                    "A verified owner is required to change an agent administrator.",
+                ));
+            };
+            Some(crate::capabilities::plugin_packages::Authority::human(self, account).await?)
+        } else {
+            None
+        };
         if creation_id.is_some_and(|id| id.0.get_version() != Some(uuid::Version::Random)) {
             return Err(Error::bad("creationId must be a random UUID"));
         }
@@ -286,6 +307,9 @@ impl Service {
         authorize.recheck().await?;
         if let Some(observed) = &eligibility {
             observed.recheck_owner(self).await?;
+        }
+        if let Some(owner) = &owner_decision {
+            owner.recheck(self).await?;
         }
         let (agent, created) = self.store.transaction(move |db| {
             authorize.authorize(db)?;
