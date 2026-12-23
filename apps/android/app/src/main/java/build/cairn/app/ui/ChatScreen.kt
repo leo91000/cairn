@@ -28,7 +28,10 @@ fun ChatScreen(
     openDraft: (String) -> Unit = {},
 ) {
     val conversations = rememberFilConversations(vm, state)
-    key(id) {
+    val (draftKey, page) =
+        if (id != null) id to ""
+        else rememberNewDraft(vm, initialDraft, ConversationTarget(initialAgent, initialProject))
+    key(id, page) {
         Box(Modifier.fillMaxSize().testTag("chat-page:$id").semantics { selected = true }) {
             ChatPage(
                 vm,
@@ -45,7 +48,8 @@ fun ChatScreen(
                 openConnections = openConnections,
                 openSettings = openSettings,
                 openRules = openRules,
-                initialDraft = initialDraft,
+                draftKey = draftKey,
+                page = page,
                 openDraft = openDraft,
             )
         }

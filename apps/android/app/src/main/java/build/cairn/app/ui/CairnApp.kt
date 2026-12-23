@@ -536,9 +536,20 @@ private fun WorkspaceApp(
         if (nav.currentBackStackEntry?.id == entry.id) nav.popBackStack()
     }
 
-    /** Links to a dock destination select its tab instead of stacking it on another one. */
+    /**
+     * A link to a dock destination selects its tab instead of stacking it on another one, and shows
+     * that very page: what was open in the tab only returns when the tab itself is tapped.
+     */
     fun follow(target: String) {
-        if (target in topLevel) navigate(target) else nav.navigate(target)
+        when {
+            target !in topLevel -> nav.navigate(target)
+            target == "fil" -> navigate(target)
+            nav.currentDestination?.route != tabRoot(target) ->
+                nav.navigate(target) {
+                    popUpTo("fil") { saveState = true }
+                    launchSingleTop = true
+                }
+        }
     }
 
     /** Every new conversation unfolds over the page behind it, in the Fil's project by default. */
@@ -698,7 +709,7 @@ private fun WorkspaceApp(
                                     openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
                                     newChat = { startNew(it) },
                                     open = {
-                                        if (it in topLevel) navigate(it)
+                                        if (it in topLevel) follow(it)
                                         else nav.navigate(it) { popUpTo("fil") }
                                     },
                                 )
@@ -740,7 +751,12 @@ private fun WorkspaceApp(
                                         initialProject =
                                             entry.arguments?.getString("project").orEmpty(),
                                         composerFocusRequest = composerFocusRequest,
-                                        openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
+                                        openChat = {
+                                            // Closed while the first message was being sent: stay
+                                            // on the page behind.
+                                            if (nav.currentBackStackEntry?.id == entry.id)
+                                                nav.navigate("chat/$it") { popUpTo("fil") }
+                                        },
                                         back = { nav.popBackStack("fil", inclusive = false) },
                                         create = ::create,
                                         leave = { close(entry) },
@@ -942,10 +958,8 @@ private fun WorkspaceApp(
                                     vm = vm,
                                     state = state,
                                     open = { target ->
-                                        nav.navigate(target) {
-                                            popUpTo("settings/search") { inclusive = true }
-                                            launchSingleTop = true
-                                        }
+                                        nav.popBackStack("settings/search", inclusive = true)
+                                        follow(target)
                                     },
                                     back = { nav.popBackStack() },
                                 )

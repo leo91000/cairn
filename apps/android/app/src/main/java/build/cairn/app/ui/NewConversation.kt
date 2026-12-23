@@ -19,11 +19,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,6 +45,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.Agent
+import build.cairn.app.data.CairnViewModel
 import build.cairn.app.data.Chat
 import build.cairn.app.data.ChatDraft
 import build.cairn.app.data.ConversationTarget
@@ -110,6 +113,36 @@ internal fun newDraftKey(id: String = UUID.randomUUID().toString()) = NEW_DRAFT 
 internal fun draftFor(drafts: Map<String, ChatDraft>, target: ConversationTarget): String? {
     val same = drafts.entries.filter { it.key.startsWith(NEW_DRAFT) && it.value.target == target }
     return (same.lastOrNull { it.value.kept } ?: same.lastOrNull())?.key
+}
+
+/**
+ * The draft a new conversation page writes. An older page of the same draft may still be in the
+ * back stack: once another page took the draft over, the older one starts again from it.
+ */
+@Composable
+internal fun rememberNewDraft(
+    vm: CairnViewModel,
+    initialDraft: String,
+    target: ConversationTarget,
+): Pair<String, String> {
+    // The page keeps its draft when the member's default agent loads after it.
+    val key = rememberSaveable {
+        initialDraft.ifEmpty {
+            draftFor(vm.chatDrafts - vm.sendingDrafts, target) ?: newDraftKey()
+        }
+    }
+    var saved by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
+    val page =
+        remember(key, vm.sentDrafts) {
+            val held = vm.chatDrafts[key]
+            val page =
+                if (held?.page == null || held.page == saved) saved
+                else UUID.randomUUID().toString()
+            vm.chatDrafts[key] = (held ?: ChatDraft()).copy(page = page)
+            page
+        }
+    SideEffect { saved = page }
+    return key to page
 }
 
 /** An unsent first message and where the reader chose to start it. */

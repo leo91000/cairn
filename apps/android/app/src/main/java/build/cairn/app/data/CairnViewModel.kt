@@ -1,6 +1,9 @@
 package build.cairn.app.data
 
 import android.app.Application
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import build.cairn.app.BuildConfig
@@ -190,6 +193,38 @@ internal constructor(
      * again while it opens.
      */
     val firstMessages = mutableMapOf<String, FirstMessage>()
+
+    /** Drafts of the first messages being sent: no other page may pick them up meanwhile. */
+    val sendingDrafts = mutableSetOf<String>()
+
+    /** Changes when a message was sent after its page closed, so a reopened page drops it. */
+    var sentDrafts by mutableIntStateOf(0)
+        private set
+
+    suspend fun sendingDraft(key: String, send: suspend () -> Unit) {
+        sendingDrafts += key
+        try {
+            send()
+        } finally {
+            sendingDrafts -= key
+        }
+    }
+
+    /** Forgets the message just sent, whether or not its page is still open. */
+    fun draftSent(key: String, text: String, open: Boolean) {
+        val held = chatDrafts[key]?.takeIf { it.text.trim() == text } ?: return
+        chatDrafts[key] =
+            held.copy(
+                text = "",
+                attachments = emptyList(),
+                rejected = emptyList(),
+                editing = null,
+                submissionId = "",
+                submissionKey = "",
+                page = held.page.takeIf { open }.orEmpty(),
+            )
+        if (!open) sentDrafts++
+    }
 
     private fun clearDrafts() {
         chatDrafts.values.forEach { files.discard(it.attachments) }
@@ -1312,6 +1347,8 @@ data class ChatDraft(
     val speed: String = "",
     /** Where an unsent new conversation will start; null for an existing one. */
     val target: ConversationTarget? = null,
+    /** The new conversation page that writes this draft; another one still open no longer does. */
+    val page: String? = null,
 ) {
     val kept
         get() = text.isNotBlank() || attachments.isNotEmpty()
