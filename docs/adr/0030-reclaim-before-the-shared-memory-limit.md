@@ -1,112 +1,106 @@
-# Récupération avant la limite de RAM partagée, et reprise des VM tuées
+# Reclaiming before the shared RAM limit, and resuming killed VMs
 
-Date : 2026-10-03.
+Date: 2026-10-03.
 
-## Constat
+## Finding
 
-Le 2026-10-03, la node de production a subi des OOM du cgroup partagé
-`leo-shared` (`CONSTRAINT_MEMCG`) à 11:39, 11:47 et 13:13 UTC. Les VM n’en
-étaient pas la cause : au dernier incident, la mémoire anonyme ne représentait
-que 5,5 Go, contre 31,5 Go de cache de fichiers actif (dont 1,6 Go sale) sur
-une limite de 37,2 Go. L’allocation déclenchante venait du thread du journal
-ublk (`GFP_NOFS | __GFP_NOFAIL`), qui ne peut pas récupérer ce cache. Le noyau
-a tué des processus Firecracker, puis le processus `leo` du contrôleur, ce qui
-a redémarré le runner et arrêté toutes les VM.
+On 2026-10-03, the production node hit OOM kills in the shared `leo-shared`
+cgroup (`CONSTRAINT_MEMCG`) at 11:39, 11:47, and 13:13 UTC. The VMs were not
+the cause: at the last incident, anonymous memory was only 5.5 GB, versus
+31.5 GB of active file cache (including 1.6 GB dirty) out of a 37.2 GB limit.
+The triggering allocation came from the ublk journal thread
+(`GFP_NOFS | __GFP_NOFAIL`), which cannot reclaim that cache. The kernel killed
+Firecracker processes, then the `leo` controller process, which restarted the
+runner and stopped all VMs.
 
-Les conversations ont repris seules, mais les exécutions de tâches ont échoué :
-le broker enregistrait le code de sortie 1 pour toute erreur, y compris
-« Guest disconnected », alors que le manager ne reprend une tentative que sur
-`CONTROLLER_INTERRUPTED`.
+Conversations resumed on their own, but task runs failed: the broker recorded
+exit code 1 for every error, including "Guest disconnected", whereas the
+manager resumes an attempt only on `CONTROLLER_INTERRUPTED`.
 
-## Décision
+## Decision
 
-Le contrôleur fixe `memory.high` un dixième sous `memory.max` à chaque
-application du budget. Au-dessus de ce seuil, le noyau récupère le cache et
-ralentit les allocations au lieu de tuer un processus. `memory.max` reste la
-limite physique de la [décision sur les budgets partagés](0012-shared-node-budgets.md). Pendant l’incident, ce réglage posé à la main
-a ramené l’usage de 38,1 à 31,6 Go sans pression mesurable (PSI `some` à
-0,06 % sur 5 minutes).
+The controller sets `memory.high` one tenth below `memory.max` whenever it
+applies the budget. Above that threshold, the kernel reclaims cache and
+throttles allocations instead of killing a process. `memory.max` remains the
+hard limit from the [shared node budgets decision](0012-shared-node-budgets.md).
+During the incident, applying this setting manually brought usage from 38.1 to
+31.6 GB with no measurable pressure (PSI `some` at 0.06% over 5 minutes).
 
-Une erreur « indisponible » d’une tentative (guest déconnecté, VM tuée) est
-enregistrée comme `CONTROLLER_INTERRUPTED`, comme une lease perdue. Le
-manager reprend alors l’exécution depuis son disque conservé, dans la limite
-existante de trois reprises du contrôleur, sans plafond sur une node
-distante. Les erreurs de validation et les incompatibilités d’image invitée
-(protocole, disques appariés) ne sont pas « indisponibles » et restent des
-échecs définitifs, pour ne pas boucler sur une node distante.
+An "unavailable" attempt error (guest disconnected, VM killed) is recorded as
+`CONTROLLER_INTERRUPTED`, like a lost lease. The manager then resumes the run
+from its retained disk within the existing limit of three controller retries,
+with no cap on a remote node. Validation errors and guest image mismatches
+(protocol, paired disks) are not "unavailable" and remain permanent failures,
+so as not to loop on a remote node.
 
-## Conséquences
+## Consequences
 
-Les pics proches de la limite coûtent de la latence au lieu d’une perte
-d’exécution. Sans swap, la mémoire anonyme d’un guest au-delà du seuil n’est
-pas récupérable : ce guest, et le contrôleur du même cgroup, sont ralentis
-tant qu’elle y reste. Le ballon commence déjà à 85 % du budget.
+Spikes near the limit cost latency instead of losing the run. Without swap, a
+guest's anonymous memory above the threshold cannot be reclaimed: that guest,
+and the controller in the same cgroup, are throttled while it stays there. The
+balloon already starts at 85% of the budget.
 
-Le cache du journal n’est pas vidé explicitement après les synchronisations :
-il est relu par les VM, et la récupération par `memory.high` suffit à le
-contenir. Cette option reste à réévaluer si la pression mémoire du cgroup
-devient durable.
+The journal cache is not explicitly dropped after syncs: it is re-read by VMs,
+and reclamation via `memory.high` is enough to keep it bounded. This option
+should be revisited if memory pressure in the cgroup becomes sustained.
 
-## Complément du 2026-10-04 : échec interne pendant la reprise
+## Addendum (2026-10-04): internal failure during resume
 
-Le 2026-10-04 vers 19:03 UTC, deux exécutions de tâches ont été interrompues
-à quatre secondes d’intervalle sur la node locale, après environ 2 min 30
-sans activité. Leur reprise automatique a échoué en une à deux secondes avec
-l’erreur interne générique du contrôleur. Le broker enregistrait alors le code
-de sortie 1, et le manager affichait « Process exited with status 1 » comme un
-échec définitif, alors que l’agent n’avait pas démarré.
+On 2026-10-04 around 19:03 UTC, two task runs were interrupted four seconds
+apart on the local node, after about 2 min 30 without activity. Their
+automatic resume failed within one to two seconds with the controller's generic
+internal error. The broker recorded exit code 1, and the manager displayed
+"Process exited with status 1" as a permanent failure, even though the agent
+had not started.
 
-Une erreur interne (500) d’une tentative est désormais enregistrée avec le code
-`CONTROLLER_FAILED` (70). Le manager la reprend comme une interruption, mais
-compte toujours ces reprises dans la limite de trois, y compris sur une node
-distante : une erreur interne peut être déterministe. Au-delà, l’échec indique
-que le contrôleur a échoué plutôt qu’un code de sortie de l’agent. Les autres
-erreurs (validation, conflit, image invitée incompatible) gardent le code 1.
+An internal error (500) on an attempt is now recorded with exit code
+`CONTROLLER_FAILED` (70). The manager resumes it like an interruption, but
+still counts these retries toward the limit of three, including on a remote
+node: an internal error can be deterministic. Beyond that limit, the failure
+states that the controller failed rather than showing an agent exit code. Other
+errors (validation, conflict, incompatible guest image) keep code 1.
 
-## Complément du 2026-10-05 : ballon de pression à double seuil
+## Addendum (2026-10-05): dual-threshold pressure balloon
 
-Le ballon de pression de la [décision sur les budgets partagés](0012-shared-node-budgets.md) ne faisait que gonfler. Au-delà de 85 % du
-budget, chaque guest en marche rendait jusqu’à ne garder que 256 Mio
-disponibles, et rien ne lui rendait cette mémoire une fois la pression passée.
-Une VM de 34 Gio est ainsi restée plusieurs heures avec environ 2 Gio
-utilisables, sans cache de fichiers : une compilation Rust y a duré plus de
-deux heures. Comprimer un guest à ce point déplace aussi ses lectures vers le
-journal de l’hôte, dont le cache compte dans le même cgroup.
+The pressure balloon from the [shared node budgets decision](0012-shared-node-budgets.md)
+only ever inflated. Above 85% of the budget, every running guest gave memory
+back until only 256 MiB remained available, and nothing returned that memory
+once the pressure subsided. A 34 GiB VM thus stayed for several hours with
+about 2 GiB usable and no file cache: a Rust build inside it took over two
+hours. Squeezing a guest that far also shifts its reads to the host journal,
+whose cache counts against the same cgroup.
 
-Le ballon reste piloté depuis la surveillance du pool, avec deux seuils.
-Au-dessus de 85 %, un guest en marche rend au plus 256 Mio par tick, en gardant
-1 Gio disponible. Sous 75 %, le ballon de pression se dégonfle de 256 Mio par
-tick jusqu’à zéro. Entre les deux, sa taille ne change pas, pour éviter les
-oscillations. Une VM en pause, ou dont le ballon est en train de gonfler pour
-la rétention, n’est jamais dégonflée.
+The balloon remains driven by pool monitoring, with two thresholds. Above 85%,
+a running guest gives back at most 256 MiB per tick, keeping 1 GiB available.
+Below 75%, the pressure balloon deflates by 256 MiB per tick down to zero.
+Between the two, its size does not change, to avoid oscillation. A paused VM,
+or one whose balloon is inflating for retention, is never deflated.
 
-Lors du déploiement de v0.52.12, deux reprises ont expiré au démarrage (30 s),
-puis la tentative suivante est arrivée une seconde plus tard alors que la VM de
-la précédente tenait encore le disque : « Conversation disk is in use » (conflit,
-code 1) a fait échouer les deux exécutions. Une tentative attend désormais
-jusqu’à 60 s la libération du verrou du disque de sa conversation avant
-d’échouer. Les autres conflits de propriété restent immédiats.
+During the v0.52.12 rollout, two retries timed out at startup (30 s), then the
+next attempt arrived one second later while the previous attempt's VM still
+held the disk: "Conversation disk is in use" (conflict, code 1) failed both
+runs. An attempt now waits up to 60 s for its conversation's disk lock to be
+released before failing. Other ownership conflicts remain immediate.
 
-Le 2026-10-05, la node de production restait au seuil `memory.high` du cgroup
-partagé (1,78 million d’événements `high`, aucun OOM) avec 1 Gio de swap disque
-plein : les VM gelaient de 70 à 280 s puis étaient interrompues. Un swap zram
-(zstd, un quart de la RAM) y a été activé et ramené l’usage sous le seuil. Les
-installateurs de node et d’installation l’activent désormais sur les hôtes apt ;
-les autres hôtes suivent la procédure de DEPLOYMENT.md.
+On 2026-10-05, the production node stayed at the shared cgroup's `memory.high`
+threshold (1.78 million `high` events, no OOM) with 1 GiB of disk swap full:
+VMs froze for 70 to 280 s and were then interrupted. Zram swap (zstd, one
+quarter of RAM) was enabled there and brought usage back below the threshold.
+The node and installation installers now enable it on apt hosts; other hosts
+follow the procedure in DEPLOYMENT.md.
 
-## Complément du 2026-10-09 : la rétention possède le ballon jusqu’à la pause
+## Addendum (2026-10-09): retention owns the balloon until pause
 
-La garantie précédente reposait sur des statistiques lues avant d’agir. Dès que
-le guest atteint la cible de rétention, le ballon n’est plus « en train de
-gonfler », alors que la VM tourne encore jusqu’au sondage suivant de la
-rétention. Un tick de surveillance tombé dans cet intervalle dégonflait de
-256 Mio, puis jusqu’à zéro : la rétention échouait faute d’acquittement et la VM
-était détruite (#152).
+The previous guarantee relied on statistics read before acting. As soon as
+the guest reaches the retention target, the balloon is no longer "inflating",
+even though the VM is still running until the next retention poll. A
+monitoring tick landing in that window deflated it by 256 MiB, and then down to
+zero: retention failed for lack of acknowledgement and the VM was destroyed
+(#152).
 
-La rétention verrouille désormais le répertoire de la VM (`flock`), de sa
-lecture des statistiques jusqu’à la pause des CPU. La surveillance saute une
-VM dont le ballon est ainsi possédé et garde ce verrou pendant son propre
-échange avec l’API, borné par ses délais de requête. Verrouiller le répertoire
-lui-même n’y crée aucune entrée, qui pourrait sinon empêcher sa suppression au
-démontage. Le délai d’acquittement de 3 s et les seuils de pression sont
-inchangés.
+Retention now locks the VM directory (`flock`) from its statistics read until
+the CPUs are paused. Monitoring skips a VM whose balloon is owned this way and
+holds that lock during its own API exchange, bounded by its request timeouts.
+Locking the directory itself creates no entry inside it that could otherwise
+prevent its removal on teardown. The 3 s acknowledgement timeout and the
+pressure thresholds are unchanged.

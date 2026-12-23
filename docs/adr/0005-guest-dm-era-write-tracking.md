@@ -1,19 +1,19 @@
-> Statut : Remplacée par [ADR-0009](0009-s3-backed-disks-required-on-every-node.md) : journal local du stockage S3 à la place de dm-era.
+> Status: Superseded by [ADR-0009](0009-s3-backed-disks-required-on-every-node.md): local S3 storage journal instead of dm-era.
 
-# Suivre les blocs écrits avec dm-era dans l'invité
+# Track written blocks with dm-era inside the guest
 
-Relire tout le disque d'une conversation à chaque point de reprise est irréaliste avec
-des captures fréquentes. Firecracker ne suit que la mémoire, pas les écritures disque.
-Le noyau invité, contrôlé par Leo, empile donc la cible dm-era sur le disque de données.
-L'hôte ne copie ensuite que les blocs de 4 Mio signalés depuis le dernier point publié.
-`data.ext4` reste une image ext4 brute : les métadonnées dm-era sont consultatives, et
-les perdre ne coûte qu'une copie complète.
+Re-reading a conversation's entire disk on every restore point is unrealistic with
+frequent captures. Firecracker only tracks memory, not disk writes. The guest
+kernel, controlled by Leo, therefore stacks the dm-era target on top of the data
+disk. The host then only copies the 4 MiB blocks reported since the last published
+point. `data.ext4` remains a raw ext4 image: dm-era metadata is advisory, and
+losing it only costs a full copy.
 
-dm-thin avec `thin_delta` aurait permis de dégeler la VM avant la lecture. Mais il
-change le format de stockage et impose de gérer le remplissage du pool. Surtout, ses
-métadonnées deviennent indispensables pour lire le disque. Les options dans l'hôte
-(dm-era hôte, vhost-user, ublk, NBD, FUSE) demandent des privilèges ou un service par
-VM, ou sont encore en preview.
+dm-thin with `thin_delta` would have allowed unfreezing the VM before reading.
+However, it changes the storage format and requires managing pool exhaustion.
+Most importantly, its metadata becomes essential to read the disk. Host-side
+options (host dm-era, vhost-user, ublk, NBD, FUSE) require privileges or a
+per-VM service, or are still in preview.
 
-Toute écriture de l'hôte sur `data.ext4` invalide le suivi. Une copie complète est faite
-au moins toutes les 24 h.
+Any host write to `data.ext4` invalidates tracking. A full copy is performed at
+least every 24 h.

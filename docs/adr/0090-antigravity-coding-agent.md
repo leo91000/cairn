@@ -1,323 +1,311 @@
-> Statut : acceptée. Le second bundle natif décrit dans « Limites » est retiré : `agy` est livré dans l'unique bundle d'outils natif (1,5 Gio extraits, 768 Mio téléchargés), sous le protocole d'hôte natif 3. Un superviseur antérieur ne peut plus installer de version et la node le signale ; relancer sa commande d'installation le met à jour ([NATIVE-NODES](../NATIVE-NODES.md#updates-and-removal)).
+> Status: accepted. The second native bundle described in "Limitations" has been removed: `agy` ships in the single native tools bundle (1.5 GiB extracted, 768 MiB downloaded), under native host protocol 3. An earlier supervisor can no longer install a version and the node reports it; rerunning its install command updates it ([NATIVE-NODES](../NATIVE-NODES.md#updates-and-removal)).
 
-# Antigravity par la CLI `agy`, bornée par des hooks de Cairn
+# Antigravity via the `agy` CLI, bounded by Cairn hooks
 
-Date : 2026-11-22.
+Date: 2026-11-22.
 
-## Constat
+## Context
 
-Google publie la CLI Antigravity (`agy`) sans paquet npm : un installeur lit un
-manifeste par plateforme (`version`, `url`, `sha512`) sur le service de mise à jour
-de Google. Elle offre un mode sans terminal (`-p`) en NDJSON (`--input-format
-stream-json --output-format stream-json`), la reprise par `--conversation <id>`,
-des réglages par session (`--settings`), un serveur ACP et un sandbox de terminal.
-Les mesures suivantes ont été faites sur 1.5.14 avec un faux serveur Gemini local
-(`GOOGLE_GEMINI_BASE_URL`) et une clé synthétique, sans compte :
+Google publishes the Antigravity CLI (`agy`) without an npm package: an
+installer reads a per-platform manifest (`version`, `url`, `sha512`) from Google's
+update service. It offers a headless mode (`-p`) in NDJSON (`--input-format
+stream-json --output-format stream-json`), resumption via `--conversation <id>`,
+per-session settings (`--settings`), an ACP server, and a terminal sandbox. The
+following measurements were taken on 1.5.14 with a fake local Gemini server
+(`GOOGLE_GEMINI_BASE_URL`) and a synthetic key, without an account:
 
-- Tout l'état natif (conversations, réglages, MCP, hooks, jetons sans D-Bus) suit
-  `HOME`, sous `~/.gemini`. Aucune variable ne déplace ce répertoire seul.
-- Un processus `stream-json` enchaîne les messages : un message envoyé pendant un
-  tour attend la fin du tour et produit son propre `result`. `--model <id>
-  --effort <niveau>` choisit le modèle ; un niveau inconnu échoue sans repli.
-- `--mode plan` avec `--sandbox` et `--dangerously-skip-permissions` laisse le
-  shell et `write_file` écrire dans l'espace de travail ; le sandbox refuse
-  seulement l'accès direct par IP. La règle `deny` `command` n'a aucun effet,
-  `command(*)` refuse le shell. Les règles `deny` s'appliquent même en
-  `always-proceed` ; une règle `ask` n'arrête rien dans ce mode : l'outil s'exécute.
-- Les commandes passent par bash, chacune dans sa propre session. Interrompu (y
-  compris par SIGTERM), `agy` les laisse tourner.
-- `agy` reprend une conversation à partir de sa seule base
-  (`conversations/<id>.db`) dans un HOME neuf, y compris quand ce dossier est un lien
-  symbolique, et ne charge pas `~/.agents`. Il
-  charge en revanche des plugins et réglages de son état, qu'un tour précédent peut
-  modifier.
-- `agy` charge `.agents/hooks.json` et `.agents/mcp_config.json` du répertoire de
-  travail ou de la racine git. Les commandes de ces hooks s'exécutent même quand le
-  hook de Cairn refuse l'outil ; `trustedWorkspaces` n'y change rien et aucun réglage
-  ne les désactive.
-- Un hook `PreToolUse` reçoit le nom et les arguments de chaque outil, y compris
-  `call_mcp_tool` (`ServerName`, `ToolName`). Un hook qui échoue, dépasse son délai
-  ou répond un JSON invalide refuse l'outil.
-- Les conditions d'utilisation (§6) et la FAQ, révisées après la première version
-  de cette ADR, autorisent un harnais tiers à piloter le harnais Antigravity non
-  modifié, en mode headless ou par ACP, y compris comme outil ou sous-agent. Elles
-  interdisent toujours d'utiliser directement les jetons OAuth dans un logiciel
-  tiers, de relayer le modèle brut et de mettre en commun ou partager les droits
-  d'un compte entre plusieurs personnes. Une violation suspend l'accès à
-  Antigravity seulement.
+- All native state (conversations, settings, MCP, hooks, tokens without D-Bus)
+  follows `HOME`, under `~/.gemini`. No variable moves this directory alone.
+- A `stream-json` process chains messages: a message sent during a turn waits
+  for the turn to end and produces its own `result`. `--model <id>
+  --effort <level>` selects the model; an unknown level fails without fallback.
+- `--mode plan` with `--sandbox` and `--dangerously-skip-permissions` lets the
+  shell and `write_file` write to the workspace; the sandbox only refuses direct
+  IP access. The `deny` rule `command` has no effect; `command(*)` denies the
+  shell. `deny` rules apply even in `always-proceed`; an `ask` rule stops nothing
+  in this mode: the tool runs.
+- Commands run via bash, each in its own session. When interrupted (including by
+  SIGTERM), `agy` leaves them running.
+- `agy` resumes a conversation from its database alone (`conversations/<id>.db`)
+  in a fresh HOME, including when that folder is a symbolic link, and does not
+  load `~/.agents`. On the other hand, it loads plugins and settings from its
+  state, which a previous turn can modify.
+- `agy` loads `.agents/hooks.json` and `.agents/mcp_config.json` from the working
+  directory or git root. Commands in those hooks execute even when Cairn's hook
+  denies the tool; `trustedWorkspaces` makes no difference and no setting disables
+  them.
+- A `PreToolUse` hook receives the name and arguments of every tool, including
+  `call_mcp_tool` (`ServerName`, `ToolName`). A hook that fails, times out, or
+  returns invalid JSON denies the tool.
+- The terms of service (§6) and FAQ, revised after the first version of this ADR,
+  authorize a third-party harness to drive the unmodified Antigravity harness,
+  headless or over ACP, including as a tool or subagent. They still forbid using
+  OAuth tokens directly in third-party software, relaying the raw model, and
+  pooling or sharing an account's entitlements across multiple people. A
+  violation suspends access to Antigravity only.
 
-## Décision
+## Decision
 
-Antigravity utilise ACP v1 à partir d'`agy` 1.5.21. Le client Cairn négocie
-les capacités, ouvre ou reprend une session et associe chaque réponse à sa
-requête JSON-RPC. L'adaptateur Antigravity configure le processus, le modèle et
-les comptes, puis traduit les événements ACP vers les événements de Cairn.
-`stream-json` reste utilisé sur les nœuds plus anciens et pour les agents
-qui configurent le sandbox natif de terminal (`enableTerminalSandbox`), non
-qualifié en ACP. Les règles `deny` d'un agent passent par ACP à partir de 1.6.2 :
-avant, le worker ACP n'appliquait pas toujours les règles de ses réglages sur
-disque, et ces agents restent en `stream-json`. La qualification native vérifie
-sur 1.6.2 qu'une commande et une écriture refusées par ces règles ne s'exécutent
-pas dans un tour ordinaire que le hook de Cairn autorise.
-Lors d'une reprise explicite, le reçu permet de conserver `stream-json` pour
-un tour interrompu même après une mise à jour d'`agy`, y compris pour un agent
-dont les règles `deny` passent désormais par ACP.
+Antigravity uses ACP v1 starting with `agy` 1.5.21. The Cairn client negotiates
+capabilities, opens or resumes a session, and matches each response to its
+JSON-RPC request. The Antigravity adapter configures the process, model, and
+accounts, then translates ACP events into Cairn events. `stream-json` remains in
+use on older nodes and for agents that configure the native terminal sandbox
+(`enableTerminalSandbox`), which is not qualified under ACP. An agent's `deny`
+rules go through ACP starting with 1.6.2: before that, the ACP worker did not
+always apply the rules from its on-disk settings, and those agents stay on
+`stream-json`. Native qualification verifies on 1.6.2 that a command and a write
+denied by these rules do not execute in an ordinary turn allowed by Cairn's hook.
+On explicit resumption, the receipt allows keeping `stream-json` for an
+interrupted turn even after an `agy` upgrade, including for an agent whose `deny`
+rules now go through ACP.
 
-**Sous-agents.** ACP n'identifie pas les sessions enfants : il ne transmet que
-l'appel du parent. Un appel `invoke_subagent` (un `Role` et un `Prompt`, ou le lot
-`Subagents` d'avant 1.5) ou `swarm` avec l'action `add` devient un élément
-`subagent` portant le rôle et la consigne, au lieu d'un outil générique. Sans
-champ `name`, Cairn lit ces deux outils dans le titre ACP (`Run <outil>`,
-`Running <outil>`, `Run <outil>?`) ; les autres outils sans nom gardent leur titre.
-L'appel se termine quand l'enfant démarre. À partir de 1.6.2, ACP garde le tour
-ouvert tant que les enfants d'`invoke_subagent` travaillent : sa fin réussie les
-termine. Avant, en `stream-json` ou pour les workers d'un `swarm`, qui peuvent
-survivre au tour, le sous-agent reste en cours et la fin du tour l'affiche
-arrêté. Un échec de l'appel donne un sous-agent en échec avec le message
-d'`agy`, une annulation un sous-agent arrêté. Les étapes internes des
-enfants ne sont pas affichées : elles ne vivent que dans l'état natif non
-documenté d'`agy` (`brain/<conversation>/.system_generated/logs/transcript.jsonl`).
+**Subagents.** ACP does not identify child sessions: it only relays the parent's
+call. An `invoke_subagent` call (a `Role` and a `Prompt`, or the pre-1.5
+`Subagents` batch) or `swarm` with the `add` action becomes a `subagent` item
+carrying the role and instructions, instead of a generic tool. Without a `name`
+field, Cairn reads these two tools from the ACP title (`Run <tool>`,
+`Running <tool>`, `Run <tool>?`); other unnamed tools keep their title. The call
+ends when the child starts. Starting with 1.6.2, ACP keeps the turn open while
+`invoke_subagent` children are working: its successful end finishes them. Before
+that, in `stream-json` or for `swarm` workers, which may outlive the turn, the
+subagent stays running and the end of the turn displays it as stopped. A failed
+call yields a failed subagent with `agy`'s message, and a cancellation yields a
+stopped subagent. Children's internal steps are not displayed: they live only in
+`agy`'s undocumented native state
+(`brain/<conversation>/.system_generated/logs/transcript.jsonl`).
 
-Chaque exécution réutilise un processus natif. Cairn envoie les messages ACP
-dans l'ordre, un à la fois, car les fragments de réponse identifient la session
-sans identifier la requête. Le reçu durable restitue un tour terminé sans
-nouvelle requête au modèle. Si un envoi ACP a été enregistré avant une
-interruption et que son résultat reste inconnu, Cairn demande un nouveau
-message. Reprendre autorise un seul nouvel essai du message initial après
-un refus confirmé avant le début du travail. Après une réponse partielle,
-une action d'outil ou le refus d'une notification interne, Reprendre repart
-de la session sauvegardée. Après un arrêt, l'action reprend dans cette session
-à partir de son historique lorsque Cairn a reçu l'accusé du message initial.
-L'arrêt attend brièvement la réponse d'annulation d'ACP avant de fermer `agy`.
-Le relais continue de lire les mises à jour du même tour pendant l'arrêt.
-Sur les nœuds natifs et les VM, le contrôleur demande d'abord l'annulation
-du tour Antigravity actif et attend jusqu'à 1,5 s que ses dernières lignes
-arrivent dans le journal. Le superviseur donne brièvement au wrapper Cairn
-le temps de transmettre l'annulation à `agy` avant de signaler ses descendants.
-La fermeture forcée de l'environnement reste la dernière étape.
-Le client clôt les outils encore en cours lorsque le tour se termine ou que
-le canal se ferme. L'activité indique que leur résultat reste non confirmé et
-conserve celui des outils déjà terminés.
-Si le canal se ferme ou renvoie une trame invalide, Cairn conserve le texte
-partiel déjà reçu dans la conversation et affiche l'échec du tour.
-Le manager retire l'action Reprendre lorsque l'admission de la tentative
-courante reste incertaine, y compris si l'arrêt interrompt l'observation du relais.
-Un message initial ou de pilotage envoyé sans accusé exige un nouveau message.
-Un arrêt avant le premier envoi conserve la preuve que le message est encore
-disponible, même lorsque `agy` ouvrait la première session.
-Après l'action Reprendre, un reçu de préparation permet de conserver le texte et
-les pièces jointes d'origine.
-Cairn prépare le message et valide sa taille avant d'enregistrer un envoi possible.
-Le manager conserve l'autorisation donnée par Reprendre pendant la préparation
-de l'exécution et la lie à une seule tentative au démarrage. La reprise automatique
-d'un tour envoyé exige une autorisation du manager. Sans session enregistrée,
-le manager peut autoriser le premier envoi avec un checkpoint attestant que
-ce message n'a jamais démarré. La reprise conserve le chemin
-`stream-json` quand les réglages natifs figés du tour et la version d'`agy` l'imposent.
-L'annulation et la fin de
-l'exécution arrêtent l'arbre de processus d'`agy`, y compris les groupes de ses
-commandes. Les deux modes rouvrent le
-même identifiant de conversation dans le même répertoire de travail.
+Each execution reuses a native process. Cairn sends ACP messages in order, one at
+a time, because response chunks identify the session without identifying the
+request. The durable receipt restores a completed turn without a new model
+request. If an ACP send was recorded before an interruption and its outcome
+remains unknown, Cairn asks for a new message. Resume allows a single retry of
+the initial message after a confirmed refusal before work begins. After a partial
+reply, a tool action, or the refusal of an internal notification, Resume picks up
+from the saved session. After a stop, the action resumes in that session from its
+history when Cairn received the acknowledgment of the initial message. Stop waits
+briefly for the ACP cancellation response before closing `agy`. The relay keeps
+reading updates from the same turn during stop. On native nodes and VMs, the
+controller first requests cancellation of the active Antigravity turn and waits
+up to 1.5 s for its last lines to reach the log. The supervisor briefly gives the
+Cairn wrapper time to forward cancellation to `agy` before signaling its
+descendants. Forced closure of the environment remains the final step. The client
+closes tools still in progress when the turn ends or the channel closes. Activity
+indicates that their result remains unconfirmed and keeps the result of tools that
+already finished. If the channel closes or returns an invalid frame, Cairn keeps
+the partial text already received in the conversation and displays the turn
+failure. The manager removes the Resume action when admission of the current
+attempt remains uncertain, including if stop interrupts observation of the relay.
+An initial or steering message sent without acknowledgment requires a new message.
+A stop before the first send preserves proof that the message is still available,
+even when `agy` was opening the first session. After the Resume action, a
+preparation receipt preserves the original text and attachments. Cairn prepares
+the message and validates its size before recording a possible send. The manager
+keeps the authorization given by Resume during execution preparation and binds it
+to a single attempt at startup. Automatic resumption of a sent turn requires
+manager authorization. Without a recorded session, the manager may authorize the
+first send with a checkpoint attesting that this message never started.
+Resumption keeps the `stream-json` path when the turn's frozen native settings
+and the `agy` version require it. Cancellation and end of execution stop `agy`'s
+process tree, including its commands' process groups. Both modes reopen the same
+conversation identifier in the same working directory.
 
-L'état natif vit dans le HOME privé du run (`home/.antigravity`), passé comme
-`HOME` au seul processus `agy` : les autres outils gardent le HOME du shell. Cairn
-réécrit le `settings.json` privé pour ACP. En `stream-json`, Cairn réinitialise
-ce fichier et passe les réglages par `--settings` (`modelProvider`, règles
-`deny`). `AGY_CLI_DISABLE_AUTO_UPDATE` empêche les mises à jour. ACP démarre
-avec `--process-per-session` et `--disable-telemetry`. Cairn écrit la configuration
-MCP dans `~/.gemini/config/mcp_config.json` et ses hooks dans
-`~/.gemini/config/hooks.json`. Le fichier MCP conserve les listes d'outils
-autorisés et les autorisations de l'exécution, dont les questionnaires et la
-publication d'artefacts. Les réglages du projet (`.agents/`) restent ceux du dépôt.
+Native state lives in the run's private HOME (`home/.antigravity`), passed as
+`HOME` only to the `agy` process: other tools keep the shell's HOME. Cairn
+rewrites the private `settings.json` for ACP. In `stream-json`, Cairn resets this
+file and passes settings via `--settings` (`modelProvider`, `deny` rules).
+`AGY_CLI_DISABLE_AUTO_UPDATE` prevents updates. ACP starts with
+`--process-per-session` and `--disable-telemetry`. Cairn writes the MCP
+configuration to `~/.gemini/config/mcp_config.json` and its hooks to
+`~/.gemini/config/hooks.json`. The MCP file keeps the allowed tool lists and
+execution authorizations, including questionnaires and artifact publication.
+Project settings (`.agents/`) remain the repository's.
 
-**Pièces jointes.** Chaque fichier garde sa référence locale. ACP reçoit aussi
-les images si le serveur annonce `image`. Depuis 1.5.27, `audio` signale la prise
-en charge des blocs audio et, avec `embeddedContext`, des ressources binaires
-vidéo et PDF. Le type des fichiers ordinaires, stockés comme
-`application/octet-stream`, vient des signatures reconnues par Cairn (WAV, MP3,
-Ogg, FLAC, M4A, MP4, WebM, PDF). Une ressource porte un URI `urn:uuid:` et
-ses octets en base64. Le worker exige un identifiant valide, un fichier
-ordinaire sans lien symbolique final, une empreinte SHA-256 conforme et un
-budget commun de 10 Mio avant encodage. En dehors de ces limites, pour un
-format inconnu ou en `stream-json`, seule la référence est transmise.
-La reconnaissance des en-têtes ne valide pas les codecs. Un média endommagé
-peut faire refuser le prompt entier par `agy` (erreur ACP -32602).
-Avec 1.6.0, le serveur Gemini local a reçu les octets exacts des fixtures PNG,
-WAV, MP4 et PDF. Le modèle de génération du titre reçoit un sous-ensemble.
+**Attachments.** Each file keeps its local reference. ACP also receives images if
+the server advertises `image`. Since 1.5.27, `audio` signals support for audio
+blocks and, with `embeddedContext`, binary video and PDF resources. The type of
+ordinary files, stored as `application/octet-stream`, comes from the signatures
+recognized by Cairn (WAV, MP3, Ogg, FLAC, M4A, MP4, WebM, PDF). A resource carries
+a `urn:uuid:` URI and its bytes in base64. The worker requires a valid identifier,
+an ordinary file with no final symlink, a matching SHA-256 digest, and a shared
+10 MiB budget before encoding. Outside these limits, for an unknown format, or in
+`stream-json`, only the reference is sent. Header recognition does not validate
+codecs. Damaged media can make `agy` refuse the entire prompt (ACP error -32602).
+With 1.6.0, the local Gemini server received the exact bytes of the PNG, WAV, MP4,
+and PDF fixtures. The title-generation model receives a subset.
 
-Pour les outils natifs de fichiers, l'activité Cairn conserve les chemins,
-le statut et le type de modification. Le contenu reste dans la session native.
+For native file tools, Cairn activity keeps the paths, status, and edit type. The
+content stays in the native session.
 
-**Le hook de Cairn est la frontière.** Il est le binaire Cairn lui-même
-(`cairn antigravity-hook`), qui lit sa politique dans un fichier du HOME privé :
+**Cairn's hook is the boundary.** It is the Cairn binary itself
+(`cairn antigravity-hook`), which reads its policy from a file in the private
+HOME:
 
-- tour ordinaire : tout est permis sauf l'outil natif `ask_question`, remplacé par
-  le questionnaire commun ([ADR-0074](0074-common-agent-question-tool.md)), et les
-  outils MCP hors des listes autorisées de Cairn ;
-- tour de plan : liste blanche en lecture seule (lecture de fichiers, listes,
-  recherches, outils Cairn déjà restreints par l'autorisation du tour). Le shell,
-  les écritures, les sous-agents, la planification, les workflows et tout outil
-  inconnu sont refusés. Les règles `deny` (`command(*)`, `write_file(*)`, URL)
-  doublent le hook. Contrairement à Claude Code et Codex, **un tour de plan
-  Antigravity n'a pas de shell** : `agy` n'a aucun sandbox en lecture seule ;
-- question à côté : tout outil est refusé.
+- ordinary turn: everything is allowed except the native `ask_question` tool,
+  replaced by the common questionnaire
+  ([ADR-0074](0074-common-agent-question-tool.md)), and MCP tools outside Cairn's
+  allowed lists;
+- plan turn: read-only allowlist (file reads, listings, searches, Cairn tools
+  already restricted by the turn's authorization). Shell, writes, subagents,
+  planning, workflows, and any unknown tool are denied. `deny` rules
+  (`command(*)`, `write_file(*)`, URL) back up the hook. Unlike Claude Code and
+  Codex, **an Antigravity plan turn has no shell**: `agy` has no read-only
+  sandbox;
+- side question: every tool is denied.
 
-Un tour de plan active le mode natif `plan` pour guider le modèle. Le hook
-impose la lecture seule aux outils natifs, et le serveur MCP de Cairn applique
-les droits du tour à ses propres outils. Un tour de plan tourne dans un HOME neuf : rien de ce qu'un tour YOLO a écrit dans
-l'état natif (plugins, réglages) ne s'y applique. Seul son dossier
-`conversations` est un lien vers celui de l'état natif, où `agy` reprend et
-enregistre directement la conversation : rien n'est recopié, et un tour de plan
-arrêté ne perd rien. Un HOME de tour de plan qui ne peut pas être effacé fait
-échouer le tour. Le tour de plan est aussi refusé quand ce dossier, ou ce qu'il
-contient (base, journal, WAL), est un lien symbolique, un lien physique ou un
-fichier spécial : SQLite écrirait à travers, hors de l'état natif. Un tour de plan ou une question à côté est refusé, avec le chemin en cause, quand
-le répertoire de travail ou l'un de ses parents contient `.agents/hooks.json` ou
-`.agents/mcp_config.json` : ces commandes du dépôt ne peuvent pas être bornées.
+A plan turn enables native `plan` mode to guide the model. The hook enforces
+read-only access on native tools, and Cairn's MCP server applies the turn's
+permissions to its own tools. A plan turn runs in a fresh HOME: nothing a YOLO
+turn wrote to native state (plugins, settings) applies there. Only its
+`conversations` folder is a link to the native state's folder, where `agy`
+directly resumes and saves the conversation: nothing is copied, and a stopped plan
+turn loses nothing. A plan-turn HOME that cannot be deleted fails the turn. The
+plan turn is also refused when that folder, or anything inside it (database,
+journal, WAL), is a symlink, hard link, or special file: SQLite would write
+through it, outside native state. A plan turn or side question is refused, with
+the offending path, when the working directory or one of its parents contains
+`.agents/hooks.json` or `.agents/mcp_config.json`: those repository commands
+cannot be bounded.
 
-**Questions à côté.** `agy` 1.6.0 annonce `sessionCapabilities.fork` et crée
-une seconde base persistante dès `session/fork`. Cairn réserve donc cette
-opération à un autre processus, dans un HOME temporaire avec son propre
-répertoire de travail. Seule la base de la conversation est copiée par
-`VACUUM INTO`, après le même contrôle des liens que pour un plan. Le processus
-reçoit les identifiants courants du courtier, une configuration MCP vide et le
-hook qui refuse tous les outils. Il démarre sans approbation automatique.
-L'adaptateur exige un nouvel identifiant de session. Si la capacité manque ou
-si la méthode est inconnue (-32601), ACP reprend la copie privée. Les autres
-erreurs interrompent la question. En `stream-json`, le processus reprend la
-copie par `--conversation <id>`. Le HOME entier disparaît à la fin de la
-question, y compris en cas d'annulation. Le tour principal ne reçoit rien.
-La réponse voit les étapes déjà enregistrées.
+**Side questions.** `agy` 1.6.0 advertises `sessionCapabilities.fork` and creates
+a second persistent database as soon as `session/fork` runs. Cairn therefore
+reserves this operation for a separate process, in a temporary HOME with its own
+working directory. Only the conversation database is copied via `VACUUM INTO`,
+after the same link check as for a plan. The process receives current broker
+credentials, an empty MCP configuration, and the hook that denies all tools. It
+starts without auto-approval. The adapter requires a new session identifier. If
+the capability is missing or the method is unknown (-32601), ACP resumes the
+private copy. Other errors interrupt the question. In `stream-json`, the process
+resumes the copy via `--conversation <id>`. The entire HOME disappears when the
+question ends, including on cancellation. The main turn receives nothing. The
+reply sees the steps already recorded.
 
-**Compaction.** `agy conversations compact` déduplique les métadonnées sur
-disque et garde une sauvegarde dans `conversations_precompact`. Sur 1.6.0,
-la commande retourne aussi zéro quand elle ignore une session modifiée depuis
-moins de dix minutes ou sans espace à récupérer. Elle ne réduit pas le
-contexte envoyé au modèle. Pour cette action, Cairn reprend la session au
-repos dans un HOME propre lié aux conversations, sans MCP et avec tous les
-outils refusés. Il attend que la session ACP annonce `compact` puis envoie
-`/compact` seul. Un message ordinaire commençant par une barre oblique reste
-du texte. L'action ne livre aucun message et ne lit pas la file. Elle échoue
-si la session manque, si les restrictions exigent `stream-json`, si la commande
-manque ou si la CLI ne confirme pas le résumé. L'interface propose l'action
-d'après les seuls réglages figés (le bac à sable) : elle ne connaît pas la
-version d'`agy` du nœud. Une conversation avec des règles de refus que reprend
-un `agy` antérieur à 1.6.2 voit donc l'action refusée au lancement. Sur 1.6.0, une réussite produit
-`end_turn` avec des jetons de sortie, sans texte de réponse ni diagnostic
-d'échec. Un refus du modèle peut aussi produire `end_turn` avec un avertissement
-et sans jetons. Le test natif vérifie la présence de `<CONTEXT_SUMMARY>` à
-la reprise. Ce résumé inclut les requêtes récentes et la commande native.
-L'historique visible et la dernière réponse de Cairn restent inchangés.
+**Compaction.** `agy conversations compact` deduplicates on-disk metadata and
+keeps a backup in `conversations_precompact`. On 1.6.0, the command also returns
+zero when it skips a session modified less than ten minutes ago or with no space
+to reclaim. It does not shrink the context sent to the model. For this action,
+Cairn resumes the idle session in a clean HOME linked to conversations, with no
+MCP and all tools denied. It waits for the ACP session to advertise `compact` and
+then sends `/compact` alone. An ordinary message starting with a slash remains
+text. The action delivers no message and does not read the queue. It fails if the
+session is missing, if restrictions require `stream-json`, if the command is
+missing, or if the CLI does not confirm the summary. The UI offers the action
+based solely on the frozen settings (the sandbox): it does not know the node's
+`agy` version. A conversation with deny rules resumed by an `agy` older than
+1.6.2 therefore sees the action refused at launch. On 1.6.0, success produces
+`end_turn` with output tokens, no reply text, and no failure diagnostic. A model
+refusal can also produce `end_turn` with a warning and no tokens. The native test
+verifies the presence of `<CONTEXT_SUMMARY>` on resumption. This summary includes
+recent requests and the native command. Visible history and Cairn's latest reply
+remain unchanged.
 
-**Comptes.** Un compte Antigravity est l'un de :
+**Accounts.** An Antigravity account is one of:
 
-- une clé API Gemini (`GEMINI_API_KEY`, `modelProvider: gemini`) ;
-- des identifiants Google Cloud (fichier JSON de compte de service ou
-  `authorized_user`, projet et région), installés comme fichier privé désigné par
-  `GOOGLE_APPLICATION_CREDENTIALS` avec `AGY_ADC_AUTH=true` ;
-- un compte Google connecté par `agy acp --login` : Cairn affiche le lien de Google
-  et transmet le code collé, comme pour Claude Code. Cairn conserve et transmet le
-  jeton, mais seul `agy`, exécuté sans modification, s'en sert auprès de Google :
-  Cairn n'appelle pas lui-même les API de Google avec ce jeton.
-  Le web et Android rappellent, sans étape de confirmation, que le compte doit
-  rester personnel : les conditions interdisent d'en partager l'accès.
+- a Gemini API key (`GEMINI_API_KEY`, `modelProvider: gemini`);
+- Google Cloud credentials (service account or `authorized_user` JSON file,
+  project and region), installed as a private file pointed to by
+  `GOOGLE_APPLICATION_CREDENTIALS` with `AGY_ADC_AUTH=true`;
+- a Google account signed in via `agy acp --login`: Cairn displays Google's link
+  and forwards the pasted code, as for Claude Code. Cairn stores and forwards the
+  token, but only unmodified `agy` uses it with Google: Cairn does not call
+  Google APIs itself with that token. Web and Android remind the user, without a
+  confirmation step, that the account must remain personal: the terms forbid
+  sharing access.
 
-Les secrets restent dans le coffre chiffré et ne passent que par le courtier
-existant du run. Les identifiants Google Cloud sont fournis tels quels au run : un
-fichier `authorized_user` contient donc son refresh token, choisi par l'utilisateur.
-Le manager liste les modèles dans un répertoire privé temporaire, supprimé ensuite. Sur le nœud d'exécution, le fichier d'identifiants Google Cloud et le jeton d'accès sont supprimés à la fin de chaque lancement, annulation comprise, avec les fichiers
-temporaires d'une écriture interrompue : le HOME du run peut être un disque durable de node native ou de microVM. Mesuré avec un compte de test : sans D-Bus, `agy` écrit le jeton
-OAuth (format `oauth2.Token` : `access_token`, `refresh_token`, `expiry`) dans
-`~/.gemini/antigravity-cli/antigravity-oauth-token`, et fonctionne avec le seul jeton
-d'accès. **Le refresh token reste sur le manager** : un run reçoit un fichier sans
-lui. Pour renouveler le jeton d'accès, le manager écrit le jeton complet, marqué
-expiré, dans un répertoire privé temporaire et y lance `agy models` ; `agy` le
-rafraîchit lui-même, et Cairn n'embarque jamais le secret client OAuth de la CLI.
-Un processus `agy` ne relit pas son fichier : quand son jeton expire pendant un tour,
-l'étape échoue (`token expired and refresh token is not set`). L'adaptateur obtient
-alors un nouveau jeton du courtier et relance la même conversation avec une consigne
-de reprise, au plus 48 fois par tour. En ACP, cette consigne repart de l'historique
-de la session pour un message déjà reçu. Si l'expiration survient avant l'accusé
-du message, l'utilisateur envoie un nouveau message.
+Secrets remain in the encrypted vault and pass only through the run's existing
+broker. Google Cloud credentials are provided as-is to the run: an
+`authorized_user` file therefore contains its refresh token, as chosen by the
+user. The manager lists models in a private temporary directory, deleted
+afterward. On the execution node, the Google Cloud credentials file and access
+token are deleted at the end of every launch, including cancellation, along with
+temporary files from an interrupted write: the run's HOME may be a durable disk on
+a native node or microVM. Measured with a test account: without D-Bus, `agy` writes
+the OAuth token (`oauth2.Token` format: `access_token`, `refresh_token`, `expiry`)
+to `~/.gemini/antigravity-cli/antigravity-oauth-token`, and works with the access
+token alone. **The refresh token stays on the manager**: a run receives a file
+without it. To renew the access token, the manager writes the full token, marked
+expired, into a private temporary directory and runs `agy models` there; `agy`
+refreshes it itself, and Cairn never embeds the CLI's OAuth client secret. An
+`agy` process does not reread its file: when its token expires during a turn, the
+step fails (`token expired and refresh token is not set`). The adapter then
+obtains a new token from the broker and relaunches the same conversation with a
+resumption instruction, at most 48 times per turn. In ACP, this instruction
+resumes from the session's history for an already-received message. If expiration
+happens before the message is acknowledged, the user sends a new message.
 
-Le propriétaire peut lire les quotas d'un compte Google actif avec le bouton de
-vérification dans Connexions. Le manager utilise `agy usage --json` depuis la version 1.5.22
-et `agy -p /usage --output-format json` sur les versions antérieures,
-dans un HOME temporaire privé avec le seul jeton d'accès. La requête ne dépend
-pas de la durée du relevé et l'actualisation habituelle de Connexions affiche
-les résultats, gardés en mémoire jusqu'au redémarrage du manager ou à une
-reconnexion. Les outils exposent le dernier relevé aux agents autorisés et la
-vérification reste une action du propriétaire. Une clé API Gemini et un projet
-Google Cloud gardent leurs tableaux de bord Google.
+The owner can read an active Google account's quotas with the check button in
+Connections. The manager uses `agy usage --json` starting with version 1.5.22 and
+`agy -p /usage --output-format json` on earlier versions, in a private temporary
+HOME with only the access token. The request does not depend on the sample age,
+and the usual Connections refresh displays the results, kept in memory until the
+manager restarts or the account reconnects. The tools expose the latest sample to
+authorized agents, and checking remains an owner action. A Gemini API key and a
+Google Cloud project keep their Google dashboards.
 
-La qualification de 1.6.0 utilise un compte synthétique et un serveur HTTPS
-local sans relais externe. Le JSON conserve `command.data.groups`. Seules
-les fenêtres avec une fraction connue entre zéro et un sont représentables.
-Les soldes en nombre d'unités et les groupes purement informatifs sont omis.
-Sans fenêtre valide, ou avec un manager dont la CLI ignore `usage`, le relevé
-est indisponible et le dernier échantillon reste visible en cas d'échec.
+Qualification of 1.6.0 uses a synthetic account and a local HTTPS server with no
+external relay. The JSON keeps `command.data.groups`. Only windows with a known
+fraction between zero and one are representable. Unit-count balances and purely
+informational groups are omitted. Without a valid window, or with a manager whose
+CLI does not know `usage`, the reading is unavailable and the last sample remains
+visible on failure.
 
-Le relevé indique les groupes de modèles, le quota restant et l'heure de
-réinitialisation quand elle est connue. La CLI peut signaler un horaire fictif
-pour les fenêtres encore inutilisées. Le relevé omet ces horaires et marque les
-fenêtres dans le champ informatif `antigravityQuota`. Ce champ garde les groupes
-distincts de l'usage qui gouverne l'admission. Une erreur de quota confirmée
-déclenche l'épuisement partagé. Le compte redevient éligible après le délai
-d'admission existant de cinq minutes. Le tour conserve le reset communiqué par
-le fournisseur lorsqu'il est disponible. La reprise du tour après un refus de
-quota demande une action explicite. Une violation structurée du quota quotidien
-Gemini API constitue aussi un refus de quota confirmé.
+The reading shows model groups, remaining quota, and reset time when known. The
+CLI may report a placeholder time for windows not yet used. The reading omits
+those times and marks the windows in the informational `antigravityQuota` field.
+This field keeps groups distinct from the usage that governs admission. A
+confirmed quota error triggers shared exhaustion. The account becomes eligible
+again after the existing five-minute admission delay. The turn keeps the reset
+reported by the provider when available. Resuming the turn after a quota refusal
+requires explicit action. A structured violation of the Gemini API daily quota
+also constitutes a confirmed quota refusal.
 
-Pour un refus temporaire de capacité ou une limite de débit, Cairn conserve les
-champs de diagnostic validés d'`AGY_ERROR`. Si ACP remonte l'erreur dans un
-fragment de réponse, Cairn vérifie que le même diagnostic est arrivé sur le
-canal d'erreur du processus `agy` pendant le prompt. Il redirige les
-diagnostics natifs vers ce canal avec `--log-file /dev/stderr`. La confirmation
-d'un refus ou de l'épuisement du compte exige ce diagnostic natif. Un diagnostic
-structuré endommagé empêche une relance automatique. Un avertissement corroboré
-par un diagnostic tronqué signale l'échec du tour et exige un nouveau message.
-Cairn suit la reprise bornée d'un tour
-confirmé en échec. Une relance automatique attend au moins le délai fournisseur
-et la fin de l'exécution précédente. Seul un refus confirmé avant une réponse
-ou un appel d'outil permet une reprise automatique. Un tour où un message de
-suivi a été transmis au moteur natif demande un nouveau message. Le manager consomme
-l'autorisation de relance avant de démarrer le processus. Si le résultat de
-cette relance ou la session ne peut pas être confirmé, un nouveau message est
-nécessaire pour continuer avec les fichiers conservés.
-Les refus 429 sans motif précis peuvent être repris manuellement si la session
-a été enregistrée, ou transférés vers un autre moteur.
+For a temporary capacity refusal or rate limit, Cairn keeps the validated
+`AGY_ERROR` diagnostic fields. If ACP surfaces the error in a response chunk, Cairn
+verifies that the same diagnostic arrived on the `agy` process's error stream
+during the prompt. It redirects native diagnostics to that stream with
+`--log-file /dev/stderr`. Confirming a refusal or account exhaustion requires
+this native diagnostic. A corrupted structured diagnostic prevents automatic
+retry. A warning corroborated by a truncated diagnostic signals turn failure and
+requires a new message. Cairn tracks bounded retry of a confirmed failed turn. An
+automatic retry waits at least the provider delay and the end of the previous
+execution. Only a refusal confirmed before a response or tool call allows
+automatic retry. A turn where a follow-up message was sent to the native engine
+requires a new message. The manager consumes retry authorization before starting
+the process. If the outcome of that retry or the session cannot be confirmed, a
+new message is required to continue with the preserved files. 429 refusals with no
+specific reason can be retried manually if the session was recorded, or handed off
+to another engine.
 
-**Catalogue.** `agy models` liste des identifiants qui incluent le niveau
-(`gemini-4-neon-high`). Cairn les regroupe en un modèle et ses niveaux de
-raisonnement. Au lancement, Cairn résout le modèle et le niveau choisis dans le
-catalogue du type de compte loué et passe l'identifiant natif à ACP ou à
-`--model`. Si la session ACP ne propose pas le modèle demandé, Cairn signale
-le refus avant d'envoyer le message. Le catalogue dépend du type de compte ; un agent
-sans modèle prend le premier modèle du type de compte loué. Quand la liste d'un
-type de compte échoue, le catalogue n'est gardé que 30 secondes, et le lancement
-liste à nouveau un type absent au lieu de refuser le compte.
+**Catalog.** `agy models` lists identifiers that include the level
+(`gemini-4-neon-high`). Cairn groups them into a model and its reasoning levels.
+At launch, Cairn resolves the chosen model and level in the catalog of the leased
+account type and passes the native identifier to ACP or `--model`. If the ACP
+session does not offer the requested model, Cairn reports the refusal before
+sending the message. The catalog depends on the account type; an agent without a
+model takes the first model of the leased account type. When listing an account
+type fails, the catalog is kept for only 30 seconds, and launch re-lists a missing
+type instead of refusing the account.
 
-**Accès.** Comme OpenCode, Antigravity exige l'accès YOLO : son sandbox ne
-correspond ni à la lecture seule ni à l'écriture dans l'espace de travail de Cairn.
+**Access.** Like OpenCode, Antigravity requires YOLO access: its sandbox matches
+neither Cairn's read-only nor workspace-write modes.
 
-**Version.** Chaque build résout la version courante du manifeste officiel
-`linux_amd64` (l'image est x86_64 uniquement), vérifie son SHA-512 et installe exactement cette
-version ; `AGY_CLI_DISABLE_AUTO_UPDATE=true` empêche toute mise à jour. La
-qualification CI exécute le binaire résolu contre un faux serveur Gemini.
+**Version.** Each build resolves the current version from the official
+`linux_amd64` manifest (the image is x86_64 only), verifies its SHA-512, and
+installs exactly that version; `AGY_CLI_DISABLE_AUTO_UPDATE=true` prevents any
+update. CI qualification runs the resolved binary against a fake Gemini server.
 
-## Limites
+## Limitations
 
-- Le binaire (environ 260 Mo) ne tient pas dans le budget de 1 Gio du bundle
-  d'outils des nodes natives, imposé par les superviseurs déjà installés. Il est
-  livré dans un second bundle natif qui ne contient que `agy`, avec son propre
-  budget ; un superviseur antérieur ne le connaît pas et ses nodes refusent
-  Antigravity.
-- Le format du fichier de jetons n'est pas documenté par Google. Il a été mesuré sur
-  1.5.14 avec un compte de test ; la fixture de Cairn le reproduit. La qualification CI
-  ne peut pas le vérifier sans compte Google : une nouvelle version d'`agy` qui le
-  changerait ferait échouer les comptes Google (« Reconnect »), pas les autres.
-- Cairn voit les commandes d'`agy` en parcourant ses descendants toutes les 250 ms
-  et à l'arrêt. Une commande détachée (`nohup … &`) dont le shell se termine avant
-  d'être vu quitte cet arbre : comme pour les autres moteurs, seul le nettoyage de
-  l'environnement l'arrête (le subreaper de chaque tour en microVM).
-- Pas de réglage de vitesse ni de mesure de remplissage du contexte.
+- The binary (about 260 MB) does not fit inside the 1 GiB budget of the native
+  node tools bundle, imposed by already-installed supervisors. It ships in a
+  second native bundle that contains only `agy`, with its own budget; an earlier
+  supervisor does not know about it and its nodes refuse Antigravity.
+- The token file format is undocumented by Google. It was measured on 1.5.14 with
+  a test account; Cairn's fixture reproduces it. CI qualification cannot verify it
+  without a Google account: a new `agy` version that changed it would fail Google
+  accounts ("Reconnect"), not the others.
+- Cairn sees `agy`'s commands by walking its descendants every 250 ms and on stop.
+  A detached command (`nohup … &`) whose shell exits before being seen leaves this
+  tree: as with other engines, only environment cleanup stops it (the per-turn
+  subreaper in a microVM).
+- No speed setting and no context-fill measurement.

@@ -1,4 +1,4 @@
-> Statut : Remplacée par [ADR-0024](0024-anonymous-snapshots-with-private-guest-memory.md) pour la mémoire guest en memfd partagé ; la conservation des VM en pause reste applicable.
+> Status: Superseded by [ADR-0024](0024-anonymous-snapshots-with-private-guest-memory.md) for guest memory in shared memfd; paused VM retention remains applicable.
 
 # 0020 — Bounded CPU-paused conversation retention
 

@@ -1,22 +1,7 @@
-# Une configuration native commune aux deux modes d’édition
+# A common native configuration for both editing modes
 
-Les réglages natifs de Codex, Claude Code et OpenCode ont des valeurs par défaut
-pour l’installation et des personnalisations par agent Cairn. Un formulaire et
-un éditeur de texte natif modifient la même configuration : le formulaire conserve
-les champs qu’il ne représente pas. Le texte d’un agent montre la configuration
-effective, distingue les valeurs héritées et permet de revenir à l’héritage sans
-figer les autres défauts de l’installation.
+Native settings for Codex, Claude Code, and OpenCode have installation defaults and per-Cairn-agent customizations. A form and a native text editor modify the same configuration: the form preserves fields it does not represent. An agent's text shows the effective configuration, distinguishes inherited values, and lets the user revert to inheritance without freezing the installation's other defaults.
 
-Les réglages déjà présents dans Cairn restent synchronisés avec les champs natifs
-correspondants, sans deux sources de vérité concurrentes. Les droits Cairn sont
-le plafond : une configuration native peut les restreindre, jamais les élargir.
-Une option incompatible avec le fonctionnement de l’adaptateur est refusée avec
-une explication avant l’enregistrement, jamais acceptée puis ignorée. Les
-identifiants des comptes et les jetons temporaires ne figurent pas dans le texte.
+Settings already present in Cairn stay synchronized with the corresponding native fields, with no two competing sources of truth. Cairn rights are the ceiling: a native configuration may restrict them, never widen them. An option incompatible with how the adapter operates is refused with an explanation before saving, never accepted and ignored. Account identifiers and temporary tokens do not appear in the text.
 
-Une modification s’applique au prochain message, y compris dans une conversation
-existante, sans interrompre un tour actif. Si son application exige de recréer une
-session native, l’interface l’annonce avant l’application. L’ouverture des options
-natives ne réactive pas implicitement les fonctionnalités désactivées par les
-ADR-0013 et ADR-0042 : toute prise en charge supplémentaire doit respecter les
-contrats de reprise, de permissions et de gestion des comptes de Cairn.
+A change applies on the next message, including in an existing conversation, without interrupting an active turn. If applying it requires recreating a native session, the UI announces that before applying. Exposing native options does not implicitly re-enable features disabled by ADR-0013 and ADR-0042: any additional support must respect Cairn's resumption, permission, and account-management contracts.

@@ -1,387 +1,368 @@
 # Android 0.6.0 / web parity
 
-## Refonte mobile, première étape : base commune et Fil (23 décembre 2026)
+## Mobile rework, first step: shared base and Fil (2026-12-23)
 
-Android change de présentation, sans nouvelle donnée ni nouvelle opération : les
-deux outils MCP et le web gardent leurs contrats. Les différences sont propres
-au téléphone.
+Android changes its presentation without any new data or operation: both MCP
+tools and the web keep their contracts. These differences are specific to the
+phone.
 
-- **Barre du bas** : elle reprend la matière du champ de message et mène à
-  **Fil**, **Agents**, **Règles** et **Réglages**. Au-dessus, un champ
-  « Confier une tâche à… » ouvre une nouvelle conversation ; il se replie quand
-  on descend dans la page. Le web garde sa barre latérale.
-- **En-tête du Fil** : le compte et l’état de la connexion à gauche, le projet
-  affiché au centre, la recherche à droite. Le compte ouvre la fiche
-  **Connexion**, qui mène à **Compte Cairn**. Le Fil passe dessous, flouté.
-- **Projet affiché** : il filtre le Fil et devient le projet proposé aux
-  nouvelles conversations. Le badge du dock compte toujours tous les projets.
-  Sur le web, le filtre textuel de la barre latérale couvre déjà les projets.
-- **Sections** : **À traiter**, **À lire**, **En cours**, **Prévues** et
-  **Récentes**, dans le même ordre et avec les mêmes règles que le web, qui
-  garde ses libellés anglais. Une puce par section présente n’affiche qu’elle.
-- **Lignes** : l’action attendue est un bouton (**Répondre**, **Reconnecter** ou
-  **Voir**), un résultat non lu montre ses deux premières lignes. Un appui long
-  ouvre l’aperçu et toutes les actions : marquer comme lue, reporter, supprimer.
-- **Nouvelle conversation** : l’agent et le projet se choisissent depuis le
-  champ, sans quitter la saisie. Les derniers couples agent et projet, ainsi que
-  les premiers messages non envoyés, se reprennent en un appui. La page
-  précédente reste visible, floutée (Android 12 et suivants).
-- **Conversation** : le bouton des conversations porte le nombre d’éléments à
-  lire ; l’avatar de l’agent ouvre le panneau et s’anime quand il travaille.
+- **Bottom bar**: it takes the composer's material and leads to **Fil**,
+  **Agents**, **Règles** and **Réglages**. Above them, a « Confier une tâche à… »
+  field opens a new conversation; it folds away while the page scrolls down. The
+  web keeps its sidebar.
+- **Fil header**: the account and connection state on the left, the shown project
+  in the middle, search on the right. The account opens the **Connexion** sheet,
+  which leads to **Compte Cairn**. The Fil scrolls underneath, blurred.
+- **Shown project**: it filters the Fil and becomes the project proposed for new
+  conversations. The dock badge still counts every project. On the web, the
+  sidebar's text filter already covers projects.
+- **Sections**: **À traiter**, **À lire**, **En cours**, **Prévues** and
+  **Récentes**, in the same order and with the same rules as the web, which keeps
+  its English labels. One chip per present section shows that section alone.
+- **Rows**: the expected action is a button (**Répondre**, **Reconnecter** or
+  **Voir**), and an unread result shows its first two lines. A long press opens
+  the preview and every action: mark as read, postpone, delete.
+- **New conversation**: the agent and project are chosen from the composer,
+  without leaving the text. Recent agent and project pairs, and unsent first
+  messages, are picked up with one tap. The previous page stays visible, blurred
+  (Android 12 and later).
+- **Conversation**: the conversations button carries the number of items to read;
+  the agent's avatar opens the panel and moves while the agent works.
 
-`fil_filtered` (section choisie ou `all`) et `fil_project_filtered` (booléen
-`filtered`) n’existent que sur Android, comme les commandes qu’ils mesurent.
-Ils ne contiennent ni titre, ni nom, ni identifiant.
+`fil_filtered` (chosen section or `all`) and `fil_project_filtered` (boolean
+`filtered`) exist only on Android, like the controls they measure. They contain
+no title, name or identifier.
 
-## Édition de l’identité d’un agent
+## Editing an agent’s identity
 
-Sur le web, le champ actif reste visible au-dessus de la barre d’enregistrement
-quand l’aide du portrait apparaît après le chargement. Android affiche déjà
-l’aide de connexion dès l’ouverture de l’éditeur natif.
+On the web, the active field stays visible above the save bar when the portrait
+help appears after loading. Android already displays the connection help as soon
+as the native editor opens.
 
-## Navigateur Patchright et profils persistants
+## Patchright browser and persistent profiles
 
-Dans les réglages de l’agent (section Pouvoirs spéciaux), le propriétaire peut
-activer ou retirer le navigateur géré Patchright (`access.browser`). L’activation
-passe par l’écran de revue des pouvoirs élevés et affiche un badge dédié dans
-l’aperçu. Sur le web et sur Android, la même section affiche l’état du profil
-persistant chiffré de l’agent (présence, taille de l’archive, utilisation en
-cours) et permet de le supprimer après confirmation lorsqu’aucune conversation
-active ne l’utilise. La suppression émet `agent_browser_profile_deleted` avec
-le seul booléen `had_profile`, sans identifiant ni donnée de navigation.
+In the agent settings (Special powers section / « Pouvoirs spéciaux »), the owner
+can enable or remove the managed Patchright browser (`access.browser`). Enabling
+it goes through the elevated powers review screen and displays a dedicated badge
+in the overview. On both web and Android, the same section shows the status of
+the agent’s encrypted persistent profile (presence, archive size, whether it is
+currently in use) and lets the owner delete it after confirmation when no active
+conversation is using it. Deletion emits `agent_browser_profile_deleted` with
+only the `had_profile` boolean, without any identifier or browsing data.
 
-Le MCP public et `cairn_installation` exposent les mêmes opérations
-(`get_agent_browser_profile`, `delete_agent_browser_profile`, et le champ
-`access.browser` sur `get_agent` / `replace_agent` / `save_agent`) avec les
-mêmes contrôles d’accès : un agent disposant de `cairn_installation` peut lire
-et retirer `access.browser` ou supprimer un profil inactif, mais ne peut jamais
-accorder `access.browser` ni élargir des droits.
+The public MCP and `cairn_installation` expose the same operations
+(`get_agent_browser_profile`, `delete_agent_browser_profile`, and the
+`access.browser` field on `get_agent` / `replace_agent` / `save_agent`) with the
+same access controls: an agent granted `cairn_installation` can read and remove
+`access.browser` or delete an inactive profile, but can never grant
+`access.browser` or widen permissions.
 
-## Messages envoyés en attente
+## Pending sent messages
 
-Dans le fil, les deux applications affichent une bulle neutre en pointillés,
-une horloge et « Pending » sur le web ou « En attente » sur Android.
-Une attente précise (agent, compte) garde son libellé. À la remise, la bulle
-reprend sa couleur en 240 ms, les pointillés s’effacent et une double coche
-apparaît. Si les animations sont désactivées, l’horloge reste fixe et la
-remise est immédiate. Pour une pièce jointe seule, les repères figurent
-près de l’heure, sans encadrer le fichier. La file du prochain tour et
-les états de remise exposés aux outils restent inchangés.
+In the thread, both apps display a neutral dashed bubble, a clock icon, and
+“Pending” on web or « En attente » on Android. A specific wait (agent, account)
+keeps its label. On delivery, the bubble regains its color over 240 ms, the
+dashes fade out, and a double check mark appears. If animations are disabled,
+the clock stays still and delivery is immediate. For an attachment-only message,
+the indicators appear beside the timestamp without framing the file. The
+next-turn queue and the delivery states exposed to tools remain unchanged.
 
-## Attente d’espace disque
+## Disk space wait
 
-Sur le web et Android, le titre de la conversation indique la vérification ou
-l’attente d’espace disque. Un appui sur le chevron ou le statut déroule
-sous le titre une ligne avec la machine et la quantité manquante en Go,
-ou la mention du calcul en cours.
-Un appui sur le titre conserve le menu de la conversation. Le flux de conversation
-et la lecture du détail par les deux outils exposent le même état facultatif
-`execution.diskWait`. L’événement `conversation_disk_wait_opened` ne transmet
-ni la machine ni la quantité.
+On web and Android, the conversation title indicates when disk space is being
+checked or awaited. Tapping the chevron or the status expands a line beneath the
+title showing the machine and the missing amount in GB, or noting that the
+calculation is in progress. Tapping the title keeps the conversation menu. Both
+the conversation stream and the detail read through both tools expose the same
+optional `execution.diskWait` state. The `conversation_disk_wait_opened` event
+sends neither the machine nor the amount.
 
-## Sélecteur de modèle compact
+## Compact model picker
 
-Dans le chat et les réglages de l’agent, les onglets des assistants précèdent
-une liste défilante. La recherche filtre les modèles par nom, identifiant et
-assistant connecté. Elle charge les autres catalogues après vérification des
-connexions. Chaque résultat précise son assistant. Les réglages du modèle actif
-restent sous la liste pendant le filtrage. Le web utilise des boutons segmentés
-et Android conserve le curseur natif de raisonnement et les boutons de vitesse
-dans la feuille du bas. Les deux reprennent les vitesses du catalogue Codex,
-y compris Ultra Fast si disponible, et signalent les limites liées aux comptes.
-Les deux outils disposent déjà des catalogues et des mêmes choix via
-`list_models`. La recherche est locale. L’événement `model_picker_opened`
-indique uniquement l’assistant et le contexte d’ouverture.
+In chat and in agent settings, assistant tabs precede a scrollable list. Search
+filters models by name, identifier, and connected assistant. It loads the other
+catalogs after checking connections. Each result specifies its assistant. The
+active model’s settings stay below the list while filtering. Web uses segmented
+buttons and Android keeps the native reasoning slider and speed buttons in the
+bottom sheet. Both mirror the speeds from the Codex catalog, including Ultra
+Fast when available, and flag account-related limits. Both tools already have
+the catalogs and the same choices via `list_models`. Search is local. The
+`model_picker_opened` event reports only the assistant and the opening context.
 
-## Identité visuelle Ember
+## Ember visual identity
 
-Les deux applications affichent les trois pierres sculptées de Cairn. Android
-utilise une icône adaptative et conserve le texte natif à côté du symbole.
-Dans l’en-tête, le fond du logo suit le thème de Cairn, même si le système
-utilise l’autre thème. Il passe du papier au bleu nuit avec un halo discret.
-Sur Android, le démarrage et l’icône adaptative suivent le thème du téléphone.
-Sur le web, l’icône de l’onglet suit le thème de Cairn. Les icônes installées
-de la PWA restent sur fond papier.
+Both apps display Cairn’s three sculpted stones. Android uses an adaptive icon
+and keeps native text beside the symbol. In the header, the logo background
+follows Cairn’s theme even if the system uses the other theme. It transitions
+from paper to midnight blue with a subtle halo. On Android, startup and the
+adaptive icon follow the phone’s theme. On the web, the tab icon follows
+Cairn’s theme. Installed PWA icons stay on a paper background.
 
-Le web utilise le lettrage vectoriel. Les petites icônes de notification et
-le lanceur Android en mode monochrome reprennent la silhouette des trois pierres.
+The web uses vector lettering. Small notification icons and the monochrome
+Android launcher icon reuse the three-stone silhouette.
 
-## Réponses en direct
+## Live responses
 
-Dans les deux lecteurs, les titres rythment la réponse et les colonnes d’un tableau
-gardent leur largeur quand une ligne arrive. Le texte ajouté à un paragraphe
-apparaît en fondu, sans rejouer l’animation du texte déjà lu, y compris quand un
-lien ou une emphase se ferme autour de mots déjà affichés. Le web respecte
-la préférence de réduction des animations et Android le réglage des animations
-système. L’historique chargé s’affiche directement.
+In both readers, headings pace the reply and table columns keep their width as
+new rows arrive. Text appended to a paragraph fades in without replaying the
+animation on text already read, including when a link or emphasis closes around
+words already displayed. Web respects the reduced-motion preference and Android
+follows the system animation setting. Loaded history displays immediately.
 
-Les tableaux des réponses gardent leurs en-têtes et leur première colonne
-pendant le défilement, avec un dégradé aux bords quand il reste des colonnes.
-Une première colonne qui occuperait 60 % ou plus de la largeur visible défile
-avec les autres, sur les deux plateformes. Quand elle reste fixe, le web la
-détache d’une ombre et Android d’un dégradé qui commence après elle.
-Un tableau en cours d’écriture apparaît avec son en-tête et sa première ligne
-complète : ses barres verticales ne s’affichent jamais comme un paragraphe.
-Les lignes suivantes apparaissent une fois terminées, jamais à moitié remplies.
-Cette retenue concerne les tableaux de premier niveau qui commencent par `|`, la
-forme produite par les agents ; un tableau cité ou sans barre initiale s’affiche
-tel qu’il arrive, comme avant. Un marqueur de bloc seul en fin de flux (`-`, `#`,
-`=`, `>`, ou un numéro avant son point) attend la suite de sa ligne, et un texte
-entre crochets n’apparaît qu’une fois qu’on sait s’il s’agit d’un lien, y compris
-dans du gras ou une liste imbriquée. Les emphases ouvertes (`*`, `_`, `**`, `__`,
-`***`, `~~`) sont fermées provisoirement, dans l’ordre inverse de leur ouverture,
-y compris autour de code inline ; un caractère échappé laisse la ligne telle
-quelle. Un mot qui commence par `_` ou `*` en fin de flux (`_config.yml`) passe
-donc en italique jusqu’à la fin de sa ligne. Une image attend son adresse
-complète, une case à cocher vide son texte, et une clôture de bloc de code
-coupée entre deux fragments n’ajoute pas de ligne au code. Comme en Markdown, une emphase
-ou un lien s’ouvre aussi après une ponctuation Unicode, un emoji ou du texte
-chinois, japonais ou coréen, et une adresse nue reste un lien automatique. Après
-une autre ponctuation ASCII, seule une paire (`**GET**/**POST**`) devant une lettre
-ou un chiffre s’ouvre, jamais après une parenthèse ou un crochet fermant : un
-calcul, un chemin ou une expression régulière (`(a+b)**2`, `src/*.ts`, `a.*b`)
-reste littéral pendant l’écriture.
-Un filet espacé (`* * *`) et une définition de lien (`[1]:`) attendent leur suite,
-et une image attend sa fin même si son texte contient un lien. Seule la dernière
-ligne est provisoire : une emphase ou un lien qui continue après un simple retour
-à la ligne, un libellé de lien qui contient lui-même des crochets et un `~` seul,
-souvent lu « environ », s’affichent tels qu’ils arrivent jusqu’à leur fermeture.
-Les cellules gardent gras, italique, code et texte barré ; un `<br>` y passe à la
-ligne et reste un retour à la ligne dans le CSV, le HTML copié et `read_chat_content`.
-La largeur de départ tient compte des titres et de la première ligne, comme après
-rechargement. Sur un écran étroit, une limite de colonne tombe sur le bord droit.
-On peut surligner une ligne (au survol aussi sur le web), sélectionner le texte
-des cellules et demander à côté, agrandir le tableau en portrait ou en paysage et
-copier les données courantes. La copie fournit du CSV en texte et un tableau HTML,
-que les tableurs collent en cellules. Dans le tableau agrandi, les liens suivent
-le même traitement que dans la réponse. Le MCP public et `cairn_installation`
-acceptent le même index de tableau dans `read_chat_content` avec le droit de lecture.
-La copie protège les champs qui pourraient être lus comme des formules ; les
-nombres signés et le tiret seul restent des valeurs.
+Tables in replies keep their headers and first column sticky while scrolling,
+with a gradient fade at the edges when more columns remain. A first column that
+would take 60% or more of the visible width scrolls with the others on both
+platforms. When it stays sticky, web separates it with a shadow and Android with
+a gradient that starts after it. A table being written appears with its header
+and first complete row: its pipe characters are never shown as a paragraph.
+Subsequent rows appear once complete, never half-filled. This holdback applies
+to top-level tables starting with `|`, the form produced by agents; a quoted
+table or one without a leading pipe displays as it arrives, as before. A
+standalone block marker at the end of the stream (`-`, `#`, `=`, `>`, or a
+number before its period) waits for the rest of its line, and bracketed text
+appears only once it is known whether it is a link, including inside bold text
+or a nested list. Open emphases (`*`, `_`, `**`, `__`, `***`, `~~`) are
+provisionally closed in reverse opening order, including around inline code; an
+escaped character leaves the line as written. A word starting with `_` or `*` at
+the end of the stream (`_config.yml`) therefore renders in italics until the end
+of its line. An image waits for its full address, an empty checkbox waits for
+its text, and a code fence split across two chunks does not add a line to the
+code. As in Markdown, emphasis or a link also opens after Unicode punctuation,
+an emoji, or Chinese, Japanese, or Korean text, and a bare URL remains an
+autolink. After other ASCII punctuation, only a pair (`**GET**/**POST**`)
+before a letter or digit opens, never after a closing parenthesis or bracket: a
+calculation, path, or regular expression (`(a+b)**2`, `src/*.ts`, `a.*b`) stays
+literal while streaming. A spaced horizontal rule (`* * *`) and a link reference
+definition (`[1]:`) wait for the rest of their content, and an image waits for
+its closing syntax even if its text contains a link. Only the last line is
+provisional: emphasis or a link spanning a single line break, a link label that
+itself contains brackets, and a lone `~` (often read as “approximately”) display
+as they arrive until closed. Cells preserve bold, italic, code, and
+strikethrough; a `<br>` breaks the line there and stays a line break in CSV,
+copied HTML, and `read_chat_content`. Initial widths account for headers and the
+first row, just as after reloading. On a narrow screen, a column boundary falls
+on the right edge. Users can highlight a row (also on hover on the web), select
+cell text and ask a side question, expand the table in portrait or landscape,
+and copy the current data. Copying provides plain-text CSV and an HTML table
+that spreadsheets paste into cells. In the expanded table, links follow the same
+handling as in the reply. The public MCP and `cairn_installation` accept the
+same table index in `read_chat_content` with read access. Copying protects
+fields that could be interpreted as formulas; signed numbers and a standalone
+hyphen remain values.
 
-Le fil défile derrière les trois contrôles flottants de l’en-tête transparent.
-Le titre ouvre son aperçu complet avec le projet et le lien vers la conversation
-qui a délégué la tâche. Une flèche signale les tâches déléguées.
+The thread scrolls behind the three floating controls of the transparent header.
+The title opens its full preview with the project and the link to the
+conversation that delegated the task. An arrow flags delegated tasks.
 
-Sur Android et sur le Web mobile, le bouton gauche ouvre la recherche et la liste
-des conversations. Le tiroir donne aussi accès au Fil, aux règles et aux réglages.
-Le bouton droit ouvre le panneau de conversation. Sur le Web mobile, un balayage
-depuis le bord correspondant ouvre aussi chacun de ces tiroirs.
+On Android and mobile web, the left button opens search and the conversation
+list. The drawer also gives access to the Fil, rules, and settings. The right
+button opens the conversation panel. On mobile web, a swipe from the
+corresponding edge also opens each of these drawers.
 
-Sur Android, le bord droit reste entièrement disponible pour le geste Retour.
-Dans le fil, un balayage vers la droite peut commencer dans les 96 premiers dp
-à gauche. Le tiroir suit le doigt et reste ouvert si le doigt se trouve au moins
-58 dp à droite du point de départ au relâchement. Seul le milieu du bord
-gauche est réservé à ce geste. Au-delà des 32 premiers dp, les tableaux et
-les autres éléments qui défilent horizontalement ont la priorité.
-Un geste horizontal au centre du fil ne change pas de conversation. Le choix
-explicite d’une ligne ouvre le fil correspondant.
+On Android, the right edge remains completely available for the Back gesture.
+In the thread, a right swipe can start within the first 96 dp on the left. The
+drawer follows the finger and stays open if the finger is at least 58 dp to the
+right of the starting point on release. Only the middle of the left edge is
+reserved for this gesture. Beyond the first 32 dp, tables and other
+horizontally scrollable elements take priority. A horizontal gesture in the
+center of the thread does not switch conversations. Explicitly selecting a row
+opens the corresponding thread.
 
-Le panneau rassemble le projet, le titre, l’état, les raccourcis et les outils
-de lecture. Les questions annexes conservent leur vue plein écran sur mobile.
-Sur grand écran Web, le panneau reste à côté du fil à partir de 520 px de haut
-et au-delà de 1 200 px de large. Il flotte dans la marge droite sans déplacer
-la barre de défilement. Les messages et la saisie restent centrés tant que la
-place le permet. Sur le Web au-delà de 640 px, le bouton gauche masque ou
-réaffiche la barre de navigation du Fil. Android utilise des tiroirs modaux. Les actions et les messages
-du fil disposent chacun de leur vue avec retour au panneau. Le partage occupe
-toute la largeur lorsqu’il est disponible. Les deux clients retirent le mode
-plein écran de la conversation. Les aperçus de fichiers restent inchangés.
-Les autorisations restent celles de chaque action.
+The panel brings together the project, title, status, shortcuts, and reading
+tools. Side questions keep their full-screen view on mobile. On large web
+screens, the panel stays beside the thread from 520 px high and above 1,200 px
+wide. It floats in the right margin without shifting the scrollbar. Messages and
+the composer stay centered as long as space allows. On web above 640 px, the
+left button hides or re-shows the Fil navigation bar. Android uses modal
+drawers. Thread actions and messages each have their own view with a back action
+to the panel. Sharing spans the full width when available. Both clients remove
+the conversation full-screen mode. File previews remain unchanged. Permissions
+remain those of each action.
 
-Les deux clients affichent le projet, les sous-agents actifs et les trois
-artifacts les plus récents, avec accès à la galerie complète. Sur téléphone,
-les deux clients regroupent les sous-agents uniquement si les onglets donnent
-accès à toute l’équipe. Les tâches déléguées et les équipes distinctes gardent
-des accès individuels. Le propriétaire
-peut ouvrir les réglages de la node depuis le panneau et demander un déplacement
-si une destination est disponible. Sur le Web, les réglages
-d’exécution remplacent le contenu du panneau et la jauge de contexte ouvre
-les mesures détaillées. Android conserve les feuilles natives pour ces détails.
-La vue des messages regroupe les demandes par jour, du plus récent au plus ancien. Le filtre
-porte sur le texte ou l’heure des messages chargés. On peut charger la suite ou revenir en bas du fil. Pour une origine
-GitHub reconnue, le lien GitHub ouvre le dépôt distant. Les modifications locales
-de l’agent restent dans son espace de travail.
+Both clients show the project, active subagents, and the three most recent
+artifacts, with access to the full gallery. On phones, both clients group
+subagents only if the tabs give access to the whole team. Delegated tasks and
+separate teams keep individual entries. The owner can open node settings from
+the panel and request a move if a destination is available. On the web,
+execution settings replace the panel content and the context gauge opens
+detailed measurements. Android keeps native sheets for these details. The
+messages view groups requests by day, newest first. Filtering searches the text
+or timestamp of loaded messages. Users can load more or jump back to the bottom
+of the thread. For a recognized GitHub origin, the GitHub link opens the remote
+repository. The agent’s local changes remain in its workspace.
 
-Les deux clients émettent `conversation_title_opened`, `conversation_drawer_opened`, `conversation_panel_opened`, `conversation_prompt_selected`
-et `project_repository_opened` sans contenu. Les contrats restent inchangés. Le MCP
-public et `cairn_installation` exposent déjà les cartes de `read_chat_timeline`,
-les fichiers publiés, le projet, `get_conversation_placement`,
-`configure_conversation_placement` et `move_to_node` selon les autorisations.
+Both clients emit `conversation_title_opened`, `conversation_drawer_opened`,
+`conversation_panel_opened`, `conversation_prompt_selected`, and
+`project_repository_opened` without content. Contracts remain unchanged. The
+public MCP and `cairn_installation` already expose the `read_chat_timeline`
+cards, published files, project, `get_conversation_placement`,
+`configure_conversation_placement`, and `move_to_node` according to permissions.
 
-Après une remontée dans le fil, la flèche indique le nombre de nouvelles
-lignes non vides des réponses, indépendamment des retours visuels à la ligne.
-Le flux de révisions du même outil donne le texte et la position des ajouts.
+After scrolling up in the thread, the arrow shows the count of new non-empty
+lines in replies, independent of visual line wrapping. The revision stream of
+the same tool provides the text and position of additions.
 
-Le lecteur adoucit les petits déplacements et masque les délimiteurs Markdown
-inachevés en fin de réponse. À la fin du flux il relit le texte original.
-Sur le web, la conversation défile sous la zone de saisie translucide, floutée
-et estompée vers le bas. Sur Android 12 et les versions suivantes, le bas du
-fil au repos défile sous la capsule avec un flou. Les versions antérieures
-gardent un fond opaque. Les actions de message restent
-accessibles au toucher. Le changement d’étape se fait en fondu.
+The reader smooths small jumps and hides unfinished Markdown delimiters at the
+end of a reply. At the end of the stream it re-reads the original text. On the
+web, the conversation scrolls beneath the translucent composer, blurred and
+faded toward the bottom. On Android 12 and later, the bottom of the idle thread
+scrolls beneath the capsule with a blur. Earlier versions keep an opaque
+background. Message actions remain reachable by touch. Step changes crossfade.
 
-Un lien HTTP ou HTTPS court avec un libellé simple, seul dans son paragraphe,
-apparaît en pastille, une fois le paragraphe suivi d’autre contenu ou la réponse
-terminée : pendant l’écriture, le dernier paragraphe reste un lien simple. Les liens intégrés aux phrases et les fichiers Cairn
-gardent leur présentation. En remontant dans le fil, un point sur la flèche de
-retour signale que la réponse continue.
+A short HTTP or HTTPS link with a simple label, standing alone in its paragraph,
+appears as a pill once the paragraph is followed by other content or the reply
+ends: while streaming, the last paragraph stays a plain link. Inline links
+inside sentences and Cairn files keep their presentation. When scrolled up in
+the thread, a dot on the return arrow signals that the reply is still
+continuing.
 
-Les blocs de code délimités au premier niveau portent le nom du langage et
-permettent de copier le code affiché sans les délimiteurs. Le web utilise
-highlight.js et Android applique une coloration légère au texte monospace
-sélectionnable avec le lexeur natif de l’éditeur de règles, adapté aux
-commentaires et chaînes du langage indiqué (`#` en Python ou shell, `--` en SQL).
-Le fondu d’arrivée part de la couleur propre du texte (lien, citation, code).
-Les diagrammes et les aperçus de données structurées conservent leurs
-commandes dédiées. Comme pour la copie du message, le presse-papiers est local.
-Les agents autorisés retrouvent le Markdown de la réponse avec
-`read_chat_timeline` et, en cas de troncature, `read_chat_content` dans
-le MCP public et dans `cairn_installation`. Les droits restent inchangés.
+Top-level fenced code blocks display the language name and let users copy the
+rendered code without delimiters. Web uses highlight.js, and Android applies
+lightweight highlighting to selectable monospace text using the rules editor’s
+native lexer, adapted for comments and strings of the declared language (`#` in
+Python or shell, `--` in SQL). The arrival fade starts from the text’s own
+color (link, quote, code). Diagrams and structured data previews keep their
+dedicated controls. As with copying a message, the clipboard is local.
+Authorized agents retrieve the reply’s Markdown with `read_chat_timeline` and,
+on truncation, `read_chat_content` in both the public MCP and
+`cairn_installation`. Permissions remain unchanged.
 
-## Attente compacte
+## Compact wait
 
-Sur le web et Android, les attentes groupées indiquent le nombre de résultats reçus,
-la dernière tâche attendue ou une erreur, et l’heure limite. Toucher le résumé
-ouvre la liste, le motif et les détails des commandes. Le bouton de pause reste
-indépendant. Un nom de travail indisponible est remplacé par un identifiant court.
+On web and Android, grouped waits show the number of received results, the last
+awaited task or an error, and the deadline. Tapping the summary opens the list,
+reason, and command details. The pause button stays independent. An unavailable
+job name is replaced by a short identifier.
 
-Les liens GitHub ouvrent la PR ou l’exécution Actions suivie dans un nouvel onglet
-sur le web et dans l’application choisie par Android. Pour un workflow, une PR
-associée apparaît si GitHub en indique une seule dans le dépôt. Les deux outils
-MCP lisent les mêmes libellés, identifiants et dépôts autorisés dans
-`get_chat` (`chat.execution.wakeup`), sans nouvelle autorisation.
+GitHub links open the tracked PR or Actions run in a new tab on the web and in
+the chosen app on Android. For a workflow, an associated PR appears if GitHub
+reports a single one in the repository. Both MCP tools read the same labels,
+identifiers, and authorized repositories from `get_chat`
+(`chat.execution.wakeup`), with no new authorization.
 
-## Lecteur des fichiers de conversation
+## Conversation file viewer
 
-Une image, une vidéo, un enregistrement audio, un PDF, une page HTML, un
-tableau, un document Markdown, du code ou un fichier à télécharger s’ouvre
-au centre de l’écran. La grille permet de retrouver un fichier et le bandeau
-inférieur de changer de fichier sans retourner dans la conversation. La grille
-Android du lecteur suit la sélection et l’ordre du panneau de départ. Le web
-regroupe les dernières versions et garde le sélecteur de versions dans le lecteur.
+An image, video, audio recording, PDF, HTML page, table, Markdown document,
+code, or downloadable file opens in the center of the screen. The grid helps
+find a file, and the bottom strip switches files without returning to the
+conversation. Android’s viewer grid follows the starting panel’s selection and
+order. Web groups latest versions and keeps the version picker inside the
+viewer.
 
-Sur une image, pincer ou toucher deux fois agrandit la zone visée. Un doigt
-déplace ensuite l’image. À l’échelle initiale, le balayage horizontal change de
-fichier et le balayage vers le bas ferme le lecteur. Un toucher masque ou
-rétablit les commandes. Le web propose aussi la molette, les flèches du clavier,
-+ et −, et la touche 0 pour ajuster. Android utilise les mêmes gestes de zoom
-pour la page PDF. Le web garde les commandes de zoom de PDF.js.
+On an image, pinching or double-tapping zooms in on the targeted area. One
+finger then pans the image. At initial scale, a horizontal swipe switches files
+and a swipe down closes the viewer. A tap hides or restores the controls. Web
+also supports the scroll wheel, arrow keys, `+` and `−`, and `0` to fit.
+Android uses the same zoom gestures for PDF pages. Web keeps PDF.js’s zoom
+controls.
 
-Les pages HTML publiées s’exécutent avec leurs scripts. Le web les isole sur le
-domaine `CAIRN_BEACON_USERCONTENT_ORIGIN` (voir
-[pages HTML](../../../docs/DELIVERABLES.md#html-pages)) ; sans ce réglage, il les
-affiche sans script ni réseau. Android n’a pas besoin de ce domaine : la WebView
-sert la page elle-même avec la politique de contenu du chargeur web en en-tête
-(origine opaque, ressources HTTPS, ni cadre chargeant une autre adresse ni envoi de formulaire),
-sans pont JavaScript, cookies, stockage, fichiers ni navigation de la page
-principale ; un rechargement la sert à nouveau, ancres comprises, sauf après un changement d’adresse par `history.pushState` (comme sur le web). Un lien vers une autre adresse ne fait rien sur Android, alors que le web l’ouvre dans le cadre de la page. Android exécute ces pages même
-sans le réglage Beacon, dans le lecteur de livrables pour la page ouverte ou
-dans une réponse après activation explicite. Changer de conversation arrête
-l’exécution dans le message. Les pièces jointes HTML restent sans script. Les images SVG restent sans
-script ni réseau sur les deux plateformes. Sur Android, si le
-processus de rendu est arrêté, le lecteur propose de réessayer et laisse
-la source et l’enregistrement accessibles. Les deux lecteurs affichent les pages HTML publiées
-jusqu’à 25 Mio et le Markdown jusqu’à 2 Mio. Au-delà, le web propose le
-téléchargement et Android conserve un extrait. Pour le reste du code, le web
-garde sa limite de 512 Kio et Android son extrait de 1 048 576 unités UTF-16.
-La vue source HTML sur le web affiche au plus 524 288 unités UTF-16 et
-permet de copier le texte original complet. Android lit la page directement
-depuis le cache et limite l’extrait source à 1 048 576 unités UTF-16. Si la source est tronquée
-ou dépasse 320 000 unités UTF-16, Android propose d’enregistrer le fichier
-pour éviter de dépasser les limites du presse-papiers. La même limite de
-320 000 unités UTF-16 s’applique à « Copier tout le texte » en Markdown.
-La sélection de passages reste disponible pour les textes plus longs.
+Published HTML pages execute with their scripts. Web isolates them on the
+`CAIRN_BEACON_USERCONTENT_ORIGIN` domain (see
+[HTML pages](../../../docs/DELIVERABLES.md#html-pages)); without that setting,
+it displays them without scripts or network access. Android does not need that
+domain: the WebView serves the page itself with the web loader’s content
+security policy as a header (opaque origin, HTTPS resources, no frames loading
+another address, and no form submissions), with no JavaScript bridge, cookies,
+storage, files, or main-page navigation; reloading serves it again, including
+anchors, except after an address change via `history.pushState` (as on web). A
+link to another address does nothing on Android, whereas web opens it inside the
+page frame. Android executes these pages even without the Beacon setting, in the
+deliverables viewer for the open page or inside a reply after explicit
+activation. Switching conversations stops execution in the message. HTML
+attachments remain script-free. SVG images remain script- and network-free on
+both platforms. On Android, if the renderer process is killed, the viewer offers
+a retry and keeps the source and save action accessible. Both viewers display
+published HTML pages up to 25 MiB and Markdown up to 2 MiB. Beyond that, web
+offers download and Android keeps an excerpt. For other code, web keeps its
+512 KiB limit and Android its excerpt of 1,048,576 UTF-16 code units. The HTML
+source view on web displays at most 524,288 UTF-16 code units and allows copying
+the full original text. Android reads the page directly from the cache and
+limits the source excerpt to 1,048,576 UTF-16 code units. If the source is
+truncated or exceeds 320,000 UTF-16 code units, Android offers to save the file
+to avoid exceeding clipboard limits. The same 320,000 UTF-16 code unit limit
+applies to « Copier tout le texte » (“Copy all text”) in Markdown. Passage
+selection remains available for longer texts.
 
-Ces interactions sont locales. Le MCP public et `cairn_installation` exposent
-déjà les versions et les octets via `list_chat_artifacts` et
-`read_chat_artifact`. Le partage et la suppression conservent leurs droits.
+These interactions are local. The public MCP and `cairn_installation` already
+expose versions and bytes via `list_chat_artifacts` and `read_chat_artifact`.
+Sharing and deletion keep their permissions.
 
-## Fork de conversation
+## Conversation fork
 
-Sous chaque message, **Copier le message** copie le texte et **Forker à
-partir de ce message** présélectionne la coupure. Android affiche les actions
-en permanence, comme le web tactile. Sur Android, les icônes de 16 dp
-occupent chacune 32 × 32 dp et Compose étend la zone tactile autour de
-chaque bouton. À la souris et au clavier, les actions
-apparaissent au survol ou à la prise de focus. La copie locale utilise le
-même texte que les lectures MCP de la chronologie.
+Under each message, **Copy message** (Android: **Copier le message**) copies the
+text and **Fork from this message** (Android: **Forker à partir de ce message**)
+preselects the cut point. Android shows actions permanently, matching touch web.
+On Android, the 16 dp icons each occupy 32 × 32 dp and Compose expands the touch
+target around each button. With a mouse and keyboard, actions appear on hover or
+focus. Local copying uses the same text as MCP timeline reads.
 
-Dans les options, **Forker** sur Android et **Fork conversation** sur le web
-ouvrent un sélecteur natif des messages chargés. Le choix par défaut inclut
-le dernier échange disponible. Les deux clients ouvrent la copie indépendante
-et utilisent la même opération et les mêmes droits que dans [ADR-0098](../../../docs/adr/0098-conversation-forks.md).
+In options, **Forker** on Android and **Fork conversation** on web open a native
+picker of loaded messages. The default selection includes the latest available
+exchange. Both clients open the independent copy and use the same operation and
+permissions as in [ADR-0098](../../../docs/adr/0098-conversation-forks.md).
 
-## Sessions Live
+## Live sessions
 
-Le propriétaire ouvre les sessions depuis les options de la conversation sur
-les deux plateformes. Beacon gère les sessions des installations connectées.
-Les deux interfaces distinguent le navigateur privé hébergé par Beacon du
-navigateur de test sur le nœud. Elles indiquent quand Live est indisponible
-sur Beacon. La liste, l’ouverture, l’arrêt, le partage temporaire
-d’un aperçu web et la révocation sont disponibles dans les deux applications.
-Le web ouvre un onglet et Android ouvre le navigateur système pour conserver
-les origines isolées. Les gestes et la prise de contrôle se font dans ce
-lecteur commun. Android propose l’installation d’un APK depuis les options
-du fichier avec confirmation système. Le web propose son téléchargement.
-La variante Preview se met à jour depuis les APK de la conversation et
-n’affiche pas les mises à jour réservées à la version stable.
-Les tests de `tests/e2e/deliverables.spec.ts` et `ArtifactPreviewDeviceTest`
-couvrent l’ouverture, le partage, la révocation et l’arrêt avec un relais
-simulé. Le test Android intercepte aussi la demande d’installation pour
-vérifier le type de fichier et le droit de lecture accordé à l’installateur.
-Voir [Cairn Live](../../../docs/LIVE.md).
+The owner opens sessions from the conversation options on both platforms. Beacon
+manages sessions for connected installations. Both interfaces distinguish the
+private browser hosted by Beacon from the test browser on the node. They show
+when Live is unavailable on Beacon. Listing, opening, stopping, temporary
+sharing of a web preview, and revoking are available in both apps. Web opens a
+tab and Android opens the system browser to keep isolated origins. Gestures and
+takeover happen in this shared viewer. Android offers APK installation from the
+file’s options with system confirmation. Web offers its download. The Preview
+variant updates from the conversation’s APKs and does not show updates reserved
+for the stable version. Tests in `tests/e2e/deliverables.spec.ts` and
+`ArtifactPreviewDeviceTest` cover opening, sharing, revoking, and stopping with
+a simulated relay. The Android test also intercepts the install request to
+verify the file type and the read grant given to the installer. See
+[Cairn Live](../../../docs/LIVE.md).
 
-## Médias dans les réponses des agents (2026-12-12)
+## Media in agent replies (2026-12-12)
 
-Les deux applications résolvent `![description](artifact:<id>)` parmi les
-versions de la conversation sur l’installation active. Un clic ouvre le
-fichier. Une version supprimée ou inconnue reste signalée comme indisponible.
-Les aperçus réservent leur place dès le premier affichage selon les dimensions
-connues, ou en 16:9 par défaut. Un indicateur animé laisse place au média en
-fondu ou à un message d’erreur avec accès au fichier. Le web ajoute un reflet
-et un léger zoom, désactivés si la réduction des animations est demandée.
-L’action vidéo se trouve dans le cadre, en haut à droite ou sous le message
-d’erreur. Elle disparaît pendant la lecture sur le web. Sur Android, toute
-la vignette reste tactile.
-Le web lit aussi les vidéos sur place et remplace les images externes en
-échec par des liens. Android affiche la vignette vidéo disponible et ouvre le
-lecteur natif au toucher. Pour limiter les téléchargements, Android affiche
-un bouton si une image sans vignette dépasse 10 Mio ou utilise le format SVG.
-Les pages HTML publiées de 512 Kio ou moins apparaissent dans le message avec
-un aperçu sans script ni réseau. Le bouton de lecture sur le fond flouté
-lance la page. Une onde révèle le contenu depuis le centre, sauf si les
-animations sont désactivées. Avant Android 12, un voile atténue le fond.
-Le bouton d’arrêt restaure l’aperçu. Le lecteur de fichiers reste accessible
-pendant la lecture et au repos.
-Sur le web, cette commande dépend du domaine de contenu configuré. Un lien
-ouvre le fichier complet, y compris au-delà de cette limite.
-Les images externes restent des liens sur Android. Dans un tableau, Android
-conserve les descriptions dans les cellules et affiche les aperçus juste en
-dessous, dans l’ordre de lecture.
+Both apps resolve `![description](artifact:<id>)` among the conversation’s
+versions on the active installation. Clicking opens the file. A deleted or
+unknown version stays flagged as unavailable. Previews reserve their space from
+the first render using known dimensions, or 16:9 by default. An animated
+indicator fades into the media or an error message with access to the file. Web
+adds a shimmer and slight zoom, disabled when reduced motion is requested. The
+video action sits inside the frame, at top right or beneath the error message.
+It disappears during playback on web. On Android, the entire thumbnail remains
+tappable. Web also plays videos inline and replaces failed external images with
+links. Android shows the available video thumbnail and opens the native player
+on tap. To limit downloads, Android shows a button if an image without a
+thumbnail exceeds 10 MiB or uses the SVG format. Published HTML pages of 512 KiB
+or less appear in the message with a script- and network-free preview. The play
+button on the blurred background launches the page. A ripple reveals the content
+from the center unless animations are disabled. Before Android 12, a scrim dims
+the background. The stop button restores the preview. The file viewer remains
+accessible both during playback and at rest. On web, this control depends on
+the configured content domain. A link opens the full file, even beyond this
+limit. External images remain links on Android. Inside a table, Android keeps
+descriptions in the cells and displays previews immediately below, in reading
+order.
 
-## Suppression des artifacts (2026-12-12)
+## Deleting artifacts (2026-12-12)
 
-Le propriétaire peut supprimer un ou plusieurs fichiers ou vider les artifacts
-de la conversation. La confirmation précise que toutes les versions et les liens
-publics disparaissent. Sur le web, **Select files** et **Clear artifacts** sont
-dans la galerie, avec une corbeille dans le lecteur. Sur Android, **Sélectionner**
-puis **Supprimer** permet de retirer un ou plusieurs fichiers dans la grille.
-**Vider les artifacts** inclut aussi les fichiers masqués par la recherche.
-Les anciens liens dans les messages signalent une indisponibilité sur les deux
-plateformes. La conversation et ses pièces jointes restent accessibles.
+The owner can delete one or more files or clear the conversation’s artifacts.
+The confirmation specifies that all versions and public links disappear. On web,
+**Select files** and **Clear artifacts** are in the gallery, with a trash button
+in the viewer. On Android, **Sélectionner** then **Supprimer** removes one or
+more files in the grid. **Vider les artifacts** also includes files hidden by
+search. Old links in messages flag unavailability on both platforms. The
+conversation and its attachments remain accessible.
 
-## Conversations sans journal des exécutions (2026-12-11)
+## Conversations without a run log (2026-12-11)
 
-Le journal des exécutions (`RunsScreen`, `/runs`, `/run/{id}`) et l’action « Nettoyer le worktree » (`cleanupRun`, `workspaceCleanedAt`) sont retirés du web et d’Android : les exécutions font désormais partie intégrante des conversations (`Chat.execution`, `ChatEvent`, `/api/chats/{chatId}/artifacts/{id}`, `POST /api/chats/{chatId}/activity` avec `ReadChatActivityInput` / `ChatActivityPage`, et format de cache local 5 sur Android). Les entrées « Journal des exécutions » disparaissent de **Réglages** et de la recherche de réglages, ainsi que « Voir l’exécution » du menu d’une conversation. Les détails techniques de l’exécution (compte utilisé, durée et horodatages, mode d’accès/isolation/limite de temps, commits de départ, skills figés, usage, chemin d’espace de travail, identifiants de conversation et de session) rejoignent les détails de la conversation : le web les ouvre dans une feuille dédiée (**Technical details**), tandis qu’Android les présente nativement dans une section repliable **Détails techniques** au sein de **Détails de la conversation**. Les comptes actifs (**Connexions**) et les réservations exclusives (**Nodes**) ouvrent directement la conversation correspondante (`activeChatIds`, `ownerChatId`, `pausedChatIds`), et les cartes d’attente conservent uniquement `task_finished` (sans `run_finished`). Le MCP public et `cairn_installation` exposent les opérations centrées sur les conversations correspondantes avec les mêmes contrôles d’autorisation.
+The run log (`RunsScreen`, `/runs`, `/run/{id}`) and the “Clean up worktree” / « Nettoyer le worktree » action (`cleanupRun`, `workspaceCleanedAt`) are removed from web and Android: runs are now an integral part of conversations (`Chat.execution`, `ChatEvent`, `/api/chats/{chatId}/artifacts/{id}`, `POST /api/chats/{chatId}/activity` with `ReadChatActivityInput` / `ChatActivityPage`, and local cache format 5 on Android). The “Run log” / « Journal des exécutions » entries disappear from **Settings** / **Réglages** and settings search, as do “View run” / « Voir l’exécution » from a conversation’s menu. Execution technical details (account used, duration and timestamps, access/isolation/time-limit mode, starting commits, pinned skills, usage, workspace path, conversation and session IDs) move into the conversation details: web opens them in a dedicated sheet (**Technical details**), while Android presents them natively in a collapsible **Détails techniques** section inside **Détails de la conversation**. Active accounts (**Connections** / **Connexions**) and exclusive reservations (**Nodes**) open the corresponding conversation directly (`activeChatIds`, `ownerChatId`, `pausedChatIds`), and wait cards keep only `task_finished` (without `run_finished`). The public MCP and `cairn_installation` expose the matching conversation-centered operations with the same authorization checks.
 
-## Superviseur natif incompatible (2026-12-11)
+## Incompatible native supervisor (2026-12-11)
 
-Dans **Nodes**, la ligne web et la carte Android indiquent directement que le
-superviseur ne peut pas installer la version proposée. La consigne est en anglais
-sur le web et en français sur Android. Relancez la commande d’installation affichée
-par le manager, puis redémarrez `cairn-native-node` lorsque le node est inactif.
-Une machine hors ligne conserve ce diagnostic dans ses détails.
+In **Nodes**, the web row and the Android card directly indicate that the
+supervisor cannot install the proposed version. The instruction is in English on
+web and in French on Android. Re-run the installation command shown by the
+manager, then restart `cairn-native-node` when the node is idle. An offline
+machine keeps this diagnostic in its details.
 
 ## Summarized activity and read-ahead opening (2026-12-10)
 
@@ -421,26 +402,27 @@ time, a later press abandons an earlier one, and none run offline. Saved copies
 from before summarized activity are dropped: the web moves to `cairn-history-v5`,
 Android to its snapshot format 4 (then 5 once runs merged into conversations).
 
-## Réglages natifs Material 3 Expressive (2026-12-10)
+## Native Material 3 Expressive settings (2026-12-10)
 
-Sur Android, l’écran **Réglages** adopte une présentation native Material 3 Expressive :
-barre supérieure rétractable avec recherche dédiée dans les réglages, carte d’en-tête
-**Compte Cairn** et installation active (ouvrant la fiche de connexion et le sélecteur
-d’installation), groupes segmentés avec badges d’icônes tonals (**Espace de travail**,
-**Intégrations et infrastructure**, **Installation** ou **Activité** selon le rôle, et
-**Cet appareil**), et retrait du doublon **Règles** (déjà accessible depuis le dock).
-**Connexions IA** résume l’état et les quotas par fournisseur sous forme de cartes
-compactes à barres de progression en ne soulignant en corail que les comptes requis ou
-bas ; **Plugins** affiche une pastille d’état calme et met en avant les demandes ou
-alertes ; **Notifications** propose un interrupteur natif direct tout en conservant son
-écran complet ; **Apparence** s’ouvre dans une feuille modale native avec aperçus
-**Système**, **Clair** et **Sombre**. L’ancien écran monolithique « Paramètres et accès »
-est scindé en **Configuration** (agents de code par défaut, Mode Plan, stockage par
-tâche, nettoyage automatique et infos serveur), **Accès et assistants** (autorisation
-OAuth, adresse MCP, jetons et journal d’audit) et **Mises à jour et diagnostic**
-(versions APK et performances de l’appareil). Toutes les capacités et restrictions de rôle
-(propriétaire vs membre) restent alignées avec le web, le MCP public et
-`cairn_installation` ; le web conserve sa barre latérale de réglages et ses pages dédiées.
+On Android, the **Settings** (**Réglages**) screen adopts a native Material 3
+Expressive presentation: a collapsible top bar with dedicated settings search, a
+**Cairn account** (**Compte Cairn**) and active installation header card (opening
+the sign-in sheet and installation switcher), segmented groups with tonal icon
+badges (**Espace de travail**, **Intégrations et infrastructure**, **Installation**
+or **Activité** depending on role, and **Cet appareil**), and removal of the
+duplicate **Règles** entry (already reachable from the dock). **Connexions IA**
+summarizes status and quotas per provider as compact progress-bar cards,
+highlighting only required or low accounts in coral; **Plugins** shows a calm
+status pill and surfaces requests or alerts; **Notifications** offers a direct
+native toggle while keeping its full screen; **Apparence** opens in a native
+modal sheet with **Système**, **Clair**, and **Sombre** previews. The former
+monolithic « Paramètres et accès » screen is split into **Configuration**
+(default coding agents, Plan mode, per-task storage, automatic cleanup, and
+server info), **Accès et assistants** (OAuth authorization, MCP address, tokens,
+and audit log), and **Mises à jour et diagnostic** (APK versions and device
+performance). All capabilities and role restrictions (owner vs member) remain
+aligned with web, the public MCP, and `cairn_installation`; web keeps its
+settings sidebar and dedicated pages.
 
 ## Runs without triggers or recovery points (2026-12-07)
 
@@ -461,108 +443,98 @@ carries it through sign-in. Fil section folding is stored per section. Android
 keeps its native draft storage and never accepted draft text in links; public MCP
 and `cairn_installation` are unchanged.
 
-## Navigation, Fil et Réglages (2026-11-29)
+## Navigation, Fil, and Settings (2026-11-29)
 
-Le Fil affiche une liste de conversations actives en sections repliables
-**À traiter**, **À lire**, **En cours**, **Prévues** et **Récentes**.
-Les sections vides sont masquées. **Récentes** est repliée par défaut et Android
-mémorise l’état des sections sur l’appareil. **À lire**, et **À traiter** quand
-elle contient des éléments non lus, proposent de tout marquer comme lu, en réutilisant les marques de lecture du compte. Une
-conversation déléguée reste sous la conversation qui
-l’a lancée lorsque les deux figurent dans la même section. Le lecteur d’écran
-annonce le demandeur sur les lignes imbriquées sur les deux plateformes. La recherche du Fil
-trouve aussi les conversations des sections repliées. Sur mobile, on change de
-conversation en sélectionnant une ligne du Fil ou du tiroir gauche. Sur le web,
-la ligne du Fil qui a le focus reste visible quand la
-fenêtre devient moins haute ou quand on active **Back to Cairn** au clavier.
-Au pointeur, ce retour conserve la position de défilement. Le bouton d’ouverture
-annonce le statut de la conversation, y compris le compte à reconnecter, et le
-texte de l’aperçu quand il est affiché. L’aperçu s’affiche au-dessus ou en dessous
-de la ligne sur le web. Sur Android, un appui prolongé ouvre sa fiche.
+The Fil lists active conversations in collapsible sections: **À traiter**,
+**À lire**, **En cours**, **Prévues**, and **Récentes** (Android labels). Empty
+sections are hidden. **Récentes** is collapsed by default, and Android remembers
+each section’s state on the device. The web Fil header offers a global
+action to mark everything as read; on Android, **À traiter** offers its own when
+it holds unread items. The **À lire** section offers a dedicated action for finished results, reusing the
+account’s read marks. A delegated conversation stays beneath the conversation
+that launched it when both appear in the same section. Screen readers announce
+the requester on nested rows on both platforms. Fil search also finds
+conversations inside collapsed sections. On mobile, switching conversations
+happens by selecting a row in the Fil or the left drawer. On web, the focused
+Fil row remains visible when the window shrinks vertically or when **Back to
+Cairn** is activated with the keyboard. With a pointer, returning preserves the
+scroll position. The open button announces the conversation’s status, including
+any account that needs reconnecting, and the preview text when shown. The
+preview appears above or below the row on web. On Android, a long press opens
+its sheet.
 
-**Atelier** devient **Réglages**, avec les groupes **Espace de travail**,
-**Activité** et **Installation et compte**. Les destinations existantes
-restent accessibles selon le rôle dans l’installation.
-Sur le web mobile, ouvrir une section de réglages ramène l’affichage en haut et
-place le focus sur le bouton de retour quand le lien d’origine disparaît. Le
-retour au clavier depuis une section compacte de l’éditeur d’agents ou de MCP
-replace le focus sur cette section dans la liste.
-Sur le web, le raccourci **E** agit sur la ligne du Fil qui a le focus ou sur
-la conversation ouverte quand le focus se trouve dans son contenu. Cliquer dans
-la barre latérale hors d’une ligne quitte la conversation pour ce raccourci.
-Les mises à jour du Fil gardent la ligne focalisée à l’écran. Sur le web, si le
-bouton d’un menu ouvert sort de la zone visible pendant le défilement, le menu se
-ferme et le focus revient à un contrôle visible du Fil. Quand un aperçu d’éditeur
-d’agent ou de MCP devient compact, son titre prend le focus si le contrôle
-focalisé disparaît. Réactiver une destination au clavier dans la barre latérale
-place le focus dans la page, sur l’onglet actif pour **Integrations**. La liste
-des machines affiche les colonnes d’utilisation et d’agents si la largeur de
-la liste le permet. Android présente ces actions et données dans ses écrans
-natifs.
-Sur le web mobile, **Back to settings** depuis Beacon rend le focus à
-**Account** après le retour sur le domaine de l’installation. Le retour depuis
-les réglages du compte sur Beacon conserve la conversation et
-transfère ses brouillons entre origines. Quand le stockage de session est plein,
-l’historique du navigateur conserve la destination de retour après rechargement.
-Si les droits d’un membre arrivent au retour de Beacon, son texte et son choix
-**Plan first** suivent l’agent autorisé dont le champ est libre. Les réglages
-Android restent dans l’application.
-Sur le web, fermer la fiche compacte d’une règle rend le focus à sa ligne,
-à la première règle visible ou au titre de la liste si elle est vide.
-Sur Android, les statuts du Fil et les résumés de **Réglages** utilisent les
-couleurs de texte du thème natif, avec un contraste d’au moins 4,5:1 en clair
-comme en sombre.
-Sur le web, la fiche **Connection** reste ouverte au changement de largeur et
-rend le focus au contrôle visible. Annuler une nouvelle conversation lancée
-depuis la palette rend le focus au champ en cours d’édition.
+**Atelier** becomes **Réglages** (**Settings**), with the groups **Espace de
+travail**, **Activité**, and **Installation et compte**. Existing destinations
+remain accessible according to the installation role. On mobile web, opening a
+settings section scrolls back to the top and places focus on the back button
+when the origin link disappears. Going back with the keyboard from a compact
+section of the agent or MCP editor returns focus to that section in the list. On
+web, the **E** shortcut acts on the focused Fil row or on the open conversation
+when focus is inside its content. Clicking in the sidebar outside any row leaves
+the conversation for that shortcut. Fil updates keep the focused row on screen.
+On web, if an open menu’s button scrolls out of view, the menu closes and focus
+returns to a visible Fil control. When an agent or MCP editor preview becomes
+compact, its heading takes focus if the focused control disappears. Reactivating
+a destination with the keyboard in the sidebar places focus inside the page, on
+the active tab for **Integrations**. The machine list shows usage and agent
+columns when list width permits. Android presents these actions and data in its
+native screens. On mobile web, **Back to settings** from Beacon returns focus to
+**Account** after returning to the installation domain. Returning from account
+settings on Beacon preserves the conversation and transfers its drafts across
+origins. When session storage is full, browser history preserves the return
+destination after reload. If a member’s permissions arrive on return from
+Beacon, their text and **Plan first** choice follow the authorized agent whose
+field is free. Android settings remain inside the app. On web, closing a rule’s
+compact sheet returns focus to its row, to the first visible rule, or to the
+list heading if empty. On Android, Fil statuses and **Réglages** summaries use
+native theme text colors with at least 4.5:1 contrast in both light and dark
+themes. On web, the **Connection** sheet stays open when the viewport width
+changes and returns focus to the visible control. Canceling a new conversation
+started from the palette returns focus to the field being edited.
 
-Le web passe à une barre latérale unique, n’affiche plus de barre supérieure
-permanente (elle reste affichée en secours lorsqu’une mise à jour d’installation
-est requise ou en cas d’erreur de protocole) et affiche les réglages dans un mode
-de la barre latérale. En mode de récupération, le web limite cette navigation
-aux sections de réglages et Android affiche son écran de récupération.
-Android conserve son dock sur téléphone et son rail sur
-grand écran. Ses destinations principales s’affichent sans barre supérieure et
-les réglages s’ouvrent sur leur propre écran. Sur les deux plateformes, une
-conversation en cours ou en file qui attend un compte reste dans **Besoin de
-vous** même si sa file de messages est en pause. Sur une ligne signalant un compte
-à reconnecter dans **À traiter**, Android ouvre **Connexions** pour le
-propriétaire et la conversation pour un membre, tandis que le web ouvre la
-conversation dans les deux cas.
+Web switches to a single sidebar, removes the permanent top bar (it still
+appears as a fallback when an installation update is required or on a protocol
+error), and displays settings as a mode of the sidebar. In recovery mode, web
+restricts this navigation to settings sections and Android shows its recovery
+screen. Android keeps its dock on phones and its rail on large screens. Its main
+destinations render without a top bar, and settings open on their own screen.
+On both platforms, a running or queued conversation waiting on an account stays
+in **À traiter** even if its message queue is paused. On a row flagging an
+account to reconnect in **À traiter**, Android opens **Connexions** for the
+owner and the conversation for a member, whereas web opens the conversation in
+both cases.
 
-## Programmations et Fil (ADR-0094)
+## Schedules and Fil (ADR-0094)
 
-Web et Android ouvrent **Programmer un agent** depuis les Règles. Le formulaire
-choisit l’agent, le projet, le brief et un cron à cinq champs ou une date unique
-avec fuseau IANA. Android utilise les sélecteurs natifs de date et d’heure.
-Les deux éditeurs prévisualisent les prochaines dates d’un cron dans son fuseau.
-La liste et le détail affichent la prochaine échéance enregistrée par le serveur.
-Le formulaire crée une règle Horloge avec une condition de chevauchement que
-l’éditeur complet peut modifier. **Lancer maintenant** apparaît lorsque le
-serveur l’autorise et ouvre l’historique de la règle.
-Sur les deux plateformes, cet historique ouvre les conversations lancées par la
-règle et celles issues des anciens runs de la mission.
+Web and Android open **Programmer un agent** (“Schedule an agent”) from Rules.
+The form picks the agent, project, brief, and either a five-field cron or a
+single date with an IANA time zone. Android uses native date and time pickers.
+Both editors preview the next occurrences of a cron in its time zone. The list
+and detail view show the next run saved by the server. The form creates a Clock
+rule with an overlap condition that the full editor can modify. **Lancer
+maintenant** (“Run now”) appears when allowed by the server and opens the
+rule’s history. On both platforms, this history opens conversations started by
+the rule and those from older mission runs.
 
-Le Fil montre l’origine des conversations programmées, les résultats bloqués
-et les questions. **Reporter jusqu’à**, **Rétablir** et **Marquer comme lu**
-s’appliquent au compte connecté. À l’échéance, le rappel remonte dans le Fil,
-y compris pour une conversation en pause ou déléguée. **Marquer comme lu** sur
-une ligne reportée utilise l’échéance affichée. La lecture automatique en
-ouvrant la conversation conserve un rappel à venir. Les écrans de missions
-ont été retirés. Le journal permet de consulter une exécution et d’ouvrir sa
-conversation.
+The Fil shows the origin of scheduled conversations, blocked outcomes, and
+questions. **Reporter jusqu’à** (“Snooze until”), **Rétablir** (“Restore”), and
+**Marquer comme lu** (“Mark as read”) apply to the signed-in account. At the
+deadline, the reminder rises back into the Fil, including for a paused or
+delegated conversation. **Marquer comme lu** on a snoozed row uses the
+displayed deadline. Automatic reading when opening the conversation preserves
+an upcoming reminder. Mission screens have been removed. The log lets users
+inspect a run and open its conversation.
 
-Sur le web et Android, une conversation qui attend une reprise automatique,
-par exemple la fin d’un job en arrière-plan, reste dans **En attente** sans
-compter dans **À lire** au seul motif que le tour qui a programmé l’attente a
-réussi. Les questions, échecs, résultats bloqués et rappels restent visibles
-selon leurs règles habituelles. Le serveur applique le même calcul aux listes
-exposées par les deux interfaces MCP.
+On web and Android, a conversation waiting for automatic resumption—such as a
+background job finishing—stays in **En attente** without counting in **À lire**
+solely because the turn that scheduled the wait succeeded. Questions, failures,
+blocked outcomes, and reminders remain visible under their usual rules. The
+server applies the same calculation to lists exposed by both MCP interfaces.
 
-Les deux interfaces utilisent les mêmes opérations que le MCP public et
-`cairn_installation` pour créer et déclencher une règle Horloge. Le MCP public
-reporte et marque lue une conversation pour le compte qui a autorisé son accès.
-Ces actions personnelles requièrent une délégation de compte dans
+Both interfaces use the same operations as the public MCP and
+`cairn_installation` to create and trigger a Clock rule. The public MCP
+snoozes and marks a conversation read for the account that authorized its
+access. These personal actions require an account delegation in
 `cairn_installation`.
 
 ## Stop during native cleanup (ADR-0087)
@@ -1651,25 +1623,25 @@ Manual account refresh retains the authenticated owner policy on both apps: it c
 refresh credentials and redeem a banked reset. Agent tools expose the same operation
 with an explicit human-required refusal; automatic usage remains readable.
 
-B2 (#417) : les 11 opérations de comptes utilisent le registre commun et ses clients
-générés, y compris les fournisseurs de clés, l'ordre et le refresh. Les catalogues
-Codex/Claude/OpenCode remplacent les modèles manuels des deux apps par les contrats
-Rust générés ; présentation et choix natifs conservés. Les capacités absentes d'un
-fournisseur renvoient `unsupported`. Le MCP public et `cairn_installation` lisent les
-mêmes catalogues et un suivi `accountId/provider/state/phase` d'une connexion déjà
-lancée par le propriétaire, sans URL ni code. Connexion, remplacement de clé,
-code, annulation, suppression et refresh manuel renvoient `humanRequired` aux
-agents ; les apps gardent leur preuve de propriétaire. Aucun flux de confirmation
-ponctuelle du propriétaire n'est ajouté.
+B2 (#417): all 11 account operations use the shared registry and its generated
+clients, including key providers, ordering, and refresh. The
+Codex/Claude/OpenCode catalogs replace both apps’ manual models with the
+generated Rust contracts; native presentation and choices are preserved.
+Capabilities absent from a provider return `unsupported`. The public MCP and
+`cairn_installation` read the same catalogs and an
+`accountId/provider/state/phase` status view for a sign-in already started by
+the owner, without URL or code. Sign-in, key replacement, code entry,
+cancellation, deletion, and manual refresh return `humanRequired` to agents; the
+apps retain their owner proof. No one-time owner confirmation flow is added.
 
 
-A8 (#409) : questionnaires, réponses privées, attentes simples/groupées et lineage
-utilisent les contrats Rust générés sur web et Android. Réponse et annulation de
-gestion utilisent les clients générés ; annulation de gestion et retrait workspace
-du run courant gardent leurs autorisations distinctes. Les champs secrets restent
-absents des vues publiques après envoi. Les cartes d'attente et de délégation
-gardent leur présentation native et leur rendu existant ; les adaptateurs de
-présentation lisent les observations typées sans refonte de timeline.
+A8 (#409): questionnaires, private answers, single/grouped waits, and lineage
+use the generated Rust contracts on web and Android. Management reply and
+cancellation use the generated clients; management cancellation and workspace
+withdrawal of the current run keep their separate authorizations. Secret fields
+remain absent from public views after submission. Wait and delegation cards keep
+their native presentation and existing rendering; presentation adapters read the
+typed observations without a timeline redesign.
 
 Attachment quota reservations (D2): both apps retain the generated A7 attachment
 model, binary upload endpoint, previews, retries and existing presentation. Limits

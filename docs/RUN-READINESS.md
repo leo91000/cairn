@@ -157,9 +157,7 @@ run can be recovered; missing intermediate exchanges cannot be reconstructed.
   tmpfs for VM disks. It downloads several GiB and runs with the image checks, not the fast unit suite.
 
 The Android smoke fixture checks interaction and persistence after a fresh
-Firecracker boot. Its synthetic expected screen is illustrated by the
-[first-boot capture](screenshots/run-readiness/android-first.png) and
-[restart capture](screenshots/run-readiness/android-resume.png). These do not
+Firecracker boot. It does not
 establish production timings or qualification for another Android API level.
 
 References: [GitHub CLI login](https://cli.github.com/manual/gh_auth_login),

@@ -1,7 +1,7 @@
-> Statut : Remplacée par [ADR-0041](0041-immediate-conversation-deletion.md) pour le délai de récupération des nouvelles suppressions et par [ADR-0083](0083-local-conversation-disks-without-s3.md) pour la publication des disques, retirée ; l’absence d’archives reste applicable.
+> Status: Superseded by [ADR-0041](0041-immediate-conversation-deletion.md) for the recovery window of new deletions and by [ADR-0083](0083-local-conversation-disks-without-s3.md) for disk publication, which was removed; the absence of archives remains applicable.
 
-# Publication du disque courant sans archives
+# Publish the current disk without archives
 
-Le propriétaire ne souhaite ni archivage des conversations ni historique de restauration. Le journal local durable reste synchronisé de façon asynchrone vers S3 ; une publication remplace l’état courant après vérification de tous ses blocs. Les versions antérieures ne subsistent que tant qu’un disque ou une opération en cours les référence, puis sont collectées, y compris pour les conversations inactives.
+The owner wants neither conversation archiving nor restore history. The durable local journal remains synchronized asynchronously to S3; a publication replaces the current state after verifying all of its blocks. Earlier versions only remain as long as a disk or an in-progress operation references them, and are then garbage-collected, including for inactive conversations.
 
-Les anciennes archives doivent être supprimées avant déploiement : leur création, leur restauration et les transitions froides sont retirées. La corbeille reste un mécanisme de suppression avec récupération pendant 30 jours. Cette décision remplace les aspects archivage et rétention des ADR-0001, ADR-0004 et ADR-0006 ; elle ne transforme pas les écritures locales en écritures synchrones S3 et ne couvre pas la sauvegarde de la base applicative ni de la clé de chiffrement.
+Old archives must be deleted before deployment: their creation, restoration, and cold transitions are removed. The trash remains a deletion mechanism with 30-day recovery. This decision supersedes the archiving and retention aspects of ADR-0001, ADR-0004, and ADR-0006; it does not turn local writes into synchronous S3 writes and does not cover backing up the application database or the encryption key.

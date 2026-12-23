@@ -1,4 +1,4 @@
-> Statut : [ADR-0083](0083-local-conversation-disks-without-s3.md) retire les reçus de publication et leur réconciliation ; la récupération rapide du journal reste applicable.
+> Status: [ADR-0083](0083-local-conversation-disks-without-s3.md) removes publication receipts and their reconciliation; fast journal recovery still applies.
 
 # Fast journal recovery and reconciliation of durable publication receipts
 

@@ -1,4 +1,4 @@
-> Statut : Mise à jour par [ADR-0091](0091-failed-turns-return-unsent-messages.md) : après l'épuisement des nouvelles tentatives, une conversation n'est plus mise en pause, sauf si elle retient des messages (que l'agent a peut-être reçus, ou venant de règles, d'agents, de plugins ou de réponses à un questionnaire) ; un nouveau message démarre un tour avec un nouveau budget. La reprise manuelle d'un tour dont le message est revenu à son auteur est refusée.
+> Status: Updated by [ADR-0091](0091-failed-turns-return-unsent-messages.md): after retries are exhausted, a conversation is no longer paused unless it is holding messages (which the agent may have received, or which came from rules, agents, plugins, or question answers); a new message starts a turn with a fresh budget. Manual resume of a turn whose message was returned to its author is refused.
 
 # Bounded recovery after transient agent failures
 

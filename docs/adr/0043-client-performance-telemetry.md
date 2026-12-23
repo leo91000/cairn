@@ -1,81 +1,78 @@
-# Diagnostics de performances des clients envoyés à Beacon par défaut
+# Client performance diagnostics sent to Beacon by default
 
-Décision de Léo, 2026-10-15 : les lenteurs de l’application doivent être observables
-sans demander à chaque personne de copier manuellement un rapport. L’envoi des
-mesures Android à Beacon est activé par défaut et désactivable dans les paramètres
-du téléphone. Le panneau explique les données envoyées et leur conservation.
+Decision by Leo, 2026-10-15: app slowdowns must be observable without asking
+every user to manually copy a report. Sending Android metrics to Beacon is
+enabled by default and can be disabled in phone settings. The panel explains
+what data is sent and how long it is retained.
 
-Cette décision étend les métadonnées conservées par Beacon dans l’ADR-0028 : elle
-ajoute des mesures techniques du client, sans modifier la conservation du travail
-des agents sur les installations. Les rapports sont associés au compte Cairn
-authentifié ; ils ne sont pas anonymes. Ils ne contiennent ni conversations,
-identifiants de conversation ou d’installation, fichiers, commandes, URLs,
-adresses e-mail, cookies, jetons, exceptions ou traces de pile.
+This decision extends the metadata stored by Beacon in ADR-0028: it adds
+technical client measurements without changing how agent work is stored on
+installations. Reports are associated with the authenticated Cairn account;
+they are not anonymous. They contain no conversations, conversation or
+installation IDs, files, commands, URLs, email addresses, cookies, tokens,
+exceptions, or stack traces.
 
-Le client envoie des compteurs et durées agrégés par catégorie d’écran et d’opération,
-sa version, le modèle du téléphone, la version Android, la mémoire Java et la route
-directe/relais courante. Un identifiant aléatoire désigne une fenêtre de mesure,
-sans identifiant matériel ou d’installation de l’app. Il change au redémarrage du
-processus, au changement de compte et à la remise à zéro locale.
+The client sends counters and durations aggregated by screen and operation
+category, its version, phone model, Android version, Java memory, and current
+direct/relay route. A random identifier names a measurement window, with no
+hardware or app-installation identifier. It rotates on process restart, account
+switch, and local reset.
 
-L’envoi ne fonctionne qu’au premier plan et après connexion au compte, même sans
-installation sélectionnée. Il commence après dix secondes et se répète au plus une
-fois par minute. Désactiver le réglage, se déconnecter ou mettre l’application en
-arrière-plan annule les envois. Les erreurs restent silencieuses ; les requêtes sont
-limitées à cinq secondes, sans file persistante ni reprise en arrière-plan.
+Sending works only in the foreground and after signing in, even with no
+installation selected. It starts after ten seconds and repeats at most once
+per minute. Disabling the setting, signing out, or backgrounding the app
+cancels uploads. Errors stay silent; requests are capped at five seconds, with
+no persistent queue or background retry.
 
-Beacon valide un schéma fermé et impose une taille de 64 Kio, une limite de six
-envois par minute et par compte, au plus 256 fenêtres par compte et une conservation
-de 14 jours. Chaque envoi remplace la dernière révision d’une même fenêtre ; les
-doublons et les révisions anciennes ne multiplient pas les compteurs. La suppression
-du compte supprime ses rapports. La désactivation arrête les envois futurs ; les
-rapports déjà reçus suivent leur délai de conservation.
+Beacon validates a closed schema and enforces a 64 KiB size limit, six uploads
+per minute per account, at most 256 windows per account, and 14-day retention.
+Each upload replaces the latest revision of the same window; duplicates and
+older revisions do not inflate counters. Deleting the account deletes its
+reports. Disabling the setting stops future uploads; reports already received
+follow their retention period.
 
-L’API de consultation d’un compte ne montre que ses propres rapports. L’opérateur
-analyse les mesures par version et appareil via la base Beacon, avec ses accès
-d’exploitation existants. Aucun accès global aux diagnostics n’est donné aux
-comptes de l’application.
+An account's read API shows only its own reports. The operator analyzes
+metrics by version and device via the Beacon database, using existing
+operations access. No global access to diagnostics is given to app accounts.
 
-La consultation ajoute à chaque rapport `receivedAt`, la date serveur de sa
-dernière révision acceptée, en millisecondes Unix. Elle provient du `updated_at`
-déjà conservé par Beacon, jamais de l’horloge du client. Un doublon ou une
-ancienne révision ne la rafraîchit pas. Ce champ est une métadonnée de lecture ;
-il ne fait pas partie des schémas fermés envoyés par les clients et ne change ni
-la cadence ni la conservation. Les mesures restent cumulées dans leur fenêtre :
-une réception récente ne rend pas récents ses anciens maxima. Comparer les
-révisions d’une même fenêtre pour mesurer un intervalle.
+Reading adds `receivedAt` to each report, the server timestamp of its latest
+accepted revision in Unix milliseconds. It comes from the `updated_at` already
+stored by Beacon, never from the client clock. A duplicate or older revision
+does not refresh it. This field is read metadata; it is not part of the
+closed schemas sent by clients and changes neither cadence nor retention.
+Measurements remain cumulative within their window: a recent receipt does not
+make old maxima recent. Compare revisions of the same window to measure an
+interval.
 
-Extension du 2026-10-30 : le navigateur suit la même règle d’envoi par défaut,
-désactivable dans les paramètres du compte, même sans installation. Le réglage web
-est partagé entre les sous-domaines de Beacon ; le réglage Android reste propre au
-téléphone. Les diagnostics relèvent du compte personnel, hors des droits MCP et
-`cairn_installation` d’une installation. Android conserve son schéma 1 et ses mesures
-de frames natives. Le schéma 2 fermé du web ajoute la famille de navigateur, une
-empreinte SHA-256 des sources et dépendances du frontend construit, les appels API
-terminés ou encore en cours, leurs erreurs/annulations, le décodage JSON et le
-rendu Markdown. L’empreinte identifie les entrées du build servi, pas le commit
-du serveur ni une attestation binaire ; elle inclut la version/plateforme de Node.
-Elle ne dépend ni de Git ni d’un identifiant propre à la personne.
+Extension (2026-10-30): the browser follows the same default-on rule,
+disableable in account settings, even without an installation. The web setting
+is shared across Beacon subdomains; the Android setting stays specific to the
+phone. Diagnostics belong to the personal account, outside an installation's
+MCP and `cairn_installation` grants. Android keeps its schema 1 and native
+frame metrics. Closed web schema 2 adds browser family, a SHA-256 fingerprint
+of the built frontend's sources and dependencies, finished or in-flight API
+calls, their errors/cancellations, JSON decoding, and Markdown rendering. The
+fingerprint identifies the inputs of the served build, not the server commit
+or a binary attestation; it includes the Node version/platform. It depends
+neither on Git nor on any user-specific identifier.
 
-Le web mesure le délai de la boucle d’événements après des interactions, une
-navigation ou une réponse API, par sondes ponctuelles regroupées à au plus deux
-par seconde, sans réveil périodique au repos. Les navigateurs compatibles ajoutent
-les durées des Long Tasks, sans lire leur attribution. L’absence de cette API est
-explicite dans le rapport. Ces mesures ne sont pas des frames GPU et les durées API
-incluent les attentes réseau et la récupération de connexion ; les appels non
-terminés restent visibles séparément. Elles ne mesurent pas le temps de calcul du
-serveur. Les catégories d’écran proviennent des modèles de routes et ne conservent
-jamais leurs paramètres. Les fenêtres et observations sont annulées à la remise à
-zéro et au changement de compte ; les appels qui traversent une période masquée
-ne sont pas attribués à la nouvelle période au premier plan.
+The web measures event-loop delay after interactions, navigation, or an API
+response, using one-shot probes throttled to at most two per second, with no
+periodic wakeups while idle. Supporting browsers add Long Task durations
+without reading their attribution. Absence of that API is explicit in the
+report. These measurements are not GPU frames, and API durations include
+network waits and connection recovery; unfinished calls remain visible
+separately. They do not measure server compute time. Screen categories come
+from route templates and never retain their parameters. Windows and
+observations are discarded on reset and account switch; calls that span a
+hidden period are not attributed to the new foreground period.
 
-Les agrégats restent en mémoire : au plus 80 couples opération/écran, 64 appels en
-cours suivis, 24 catégories de sonde, huit catégories Long Tasks et 40 échantillons
-lents. Aucun rapport n’est stocké dans les cookies ou le stockage local ; seul le
-choix booléen d’envoi y est conservé. Les envois web utilisent le même endpoint
-authentifié et les mêmes limites globales par compte qu’Android. L’envoi est direct
-à Beacon, sans instrumenter sa propre requête, sans `sendBeacon` ni `keepalive`.
-Une erreur, une bascule du réglage ou un changement de compte ne réinitialise pas
-la cadence maximale d’un essai par minute. Le panneau permet de rafraîchir,
-réinitialiser et copier le rapport local, ainsi que de le partager quand l’API
-native du navigateur est disponible.
+Aggregates stay in memory: at most 80 operation/screen pairs, 64 tracked
+in-flight calls, 24 probe categories, eight Long Task categories, and 40 slow
+samples. No report is stored in cookies or local storage; only the boolean
+opt-in setting is kept there. Web uploads use the same authenticated endpoint
+and global per-account limits as Android. Uploading goes straight to Beacon,
+without instrumenting its own request, without `sendBeacon` or `keepalive`. An
+error, setting toggle, or account switch does not reset the maximum cadence of
+one attempt per minute. The panel lets users refresh, reset, and copy the
+local report, and share it when the browser's native API is available.

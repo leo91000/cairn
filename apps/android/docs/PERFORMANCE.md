@@ -1,7 +1,7 @@
 # Android performance diagnostics
 
 Automatic sharing with Beacon is **enabled by default**. The settings panel exposes
-**Envoyer les diagnostics de performances** to disable it on this phone. Reports
+**Send performance diagnostics** to disable it on this phone. Reports
 are associated with the signed-in Cairn account, including when it has no selected
 installation. They are not anonymous. No conversation content is collected.
 
@@ -22,10 +22,10 @@ button; they are not stable device identifiers. Beacon retains at most 256 windo
 per account for 14 days, with account-deletion cascade and scheduled cleanup.
 Opting out stops future uploads; it does not immediately delete existing reports.
 
-Open **Paramètres → Diagnostic des performances**, reset the measurements, reproduce
+Open **Settings → Performance diagnostics**, reset the measurements, reproduce
 the lag by opening conversations from the drawer, then return and copy or
-share the report. Reopening the settings refreshes the report; **Actualiser les
-mesures** refreshes it while the panel remains open.
+share the report. Reopening the settings refreshes the report; **Refresh
+measurements** refreshes it while the panel remains open.
 
 Diagnostics are available to installation owners and members. They are collected
 locally in memory without disk logging. Force-stopping the app loses measurements
@@ -76,7 +76,7 @@ The current navigation route determines the screen category.
    then selects it from the drawer and verifies that pagination starts. The same case runs under Robolectric and on an Android device.
 3. Each older page rebuilds the conversation timeline on the UI thread, and that
    presented every tool event by pretty-printing its whole recorded JSON, outputs
-   included, for a "Détails techniques" panel that is only shown when opened.
+   included, for a "Technical details" panel that is only shown when opened.
    Tool rows did the same each time they were composed while scrolling. The source
    is now formatted when it is read. `HistoryPagingCostTest` prepends 40 pages of
    100 events (turns of eight 1.5 KB command outputs and a reply) to a recent

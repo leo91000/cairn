@@ -1,518 +1,510 @@
-> Statut : Remplacée par [ADR-0055](0055-ublk-only-vm-storage.md) pour le maintien du transport vhost-user ; la préparation et la conservation des VM restent applicables. [ADR-0083](0083-local-conversation-disks-without-s3.md) retire le grant S3, les reçus de publication et les lectures distantes des disques.
+> Status: Superseded by [ADR-0055](0055-ublk-only-vm-storage.md) for keeping the vhost-user transport; VM preparation and retention remain applicable. [ADR-0083](0083-local-conversation-disks-without-s3.md) removes the S3 grant, publication receipts, and remote disk reads.
 
-# VM pré-démarrées avec Codex prêt
+# Pre-booted VMs with ready Codex
 
-Date : 2026-10-01.
+Date: 2026-10-01.
 
-Statut : pool et cache implémentés ; comparatifs authentifiés effectués en production.
-La qualification finale inclut le maintien de la VM anonyme et les timings WebSocket.
+Status: pool and cache implemented; authenticated comparisons completed in production.
+Final qualification includes keeping the anonymous VM alive and WebSocket timings.
 
-## Question et méthode
+## Question and method
 
-Le démarrage réel de v0.50.6 prend encore 8,75–10,05 s avant le modèle pour deux
-conversations neuves sans projet. Avant toute nouvelle optimisation des blocs,
-comparer un pool de VM déjà bootées et un snapshot Firecracker contenant un
-Codex déjà initialisé, sans relancer Codex à chaque mesure.
+Real startup in v0.50.6 still takes 8.75–10.05 s before the model for two new
+conversations without a project. Before any further block optimization, compare
+a pool of already-booted VMs and a Firecracker snapshot containing an
+already-initialized Codex, without restarting Codex for each measurement.
 
-Les prototypes utilisent l'image immutable v0.50.6 et son Firecracker 1.17.0,
-le vrai Codex 0.159.3 et un modèle HTTP local simulé. Chaque VM du pool démarre
-anonymement sur son propre disque ; son premier thread est créé à l'attribution.
-Les reprises suivantes restent dans cette conversation. Les snapshots anonymes
-créent chacun un thread distinct ; les snapshots d'une conversation existante
-doivent retrouver sa réponse précédente. Le PID natif reste identique dans
-l'invité après attribution, pause et restauration.
+The prototypes use the immutable v0.50.6 image and its Firecracker 1.17.0, real
+Codex 0.159.3, and a simulated local HTTP model. Each pool VM boots anonymously
+on its own disk; its first thread is created on assignment. Subsequent resumes
+stay in that conversation. Anonymous snapshots each create a distinct thread;
+snapshots of an existing conversation must recover its previous response. The
+native PID remains identical inside the guest after assignment, pause, and
+restore.
 
-Les temps observés incluent l'import de la requête, les appels de contrôle,
-la synchronisation de l'horloge après restauration et le polling. Ils vont
-jusqu'au tour synthétique terminé : ils bornent donc le départ vers ce modèle.
-Ils excluent l'authentification réelle, les MCP métier, S3, les projets et la
-file du manager. Ils ne constituent pas un nouveau délai de production.
+Observed times include request import, control calls, clock synchronization
+after restore, and polling. They run until the synthetic turn finishes: they
+therefore bound the departure toward this model. They exclude real
+authentication, business MCPs, S3, projects, and the manager queue. They do not
+constitute a new production latency figure.
 
-## Résultats
+## Results
 
-| Chemin | Temps observé | Ressources réelles et périmètre |
+| Path | Observed time | Actual resources and scope |
 | --- | ---: | --- |
-| Production v0.50.6, deux conversations neuves | 8,75–10,05 s | Message → départ modèle, 7 CPU / 35 Gio |
-| Même banc vhost, démarrage complet puis premier tour, n=3 | 2,36–4,41 s | 7 CPU / 35 Gio ; pas d'authentification |
-| Pool vhost avec Codex prêt, attribution initiale, n=3 | 0,25–0,48 s | Même banc et mêmes ressources |
-| Codex conservé dans la même VM/conversation, n=6 | 0,14–0,19 s | Même banc ; contexte retrouvé |
-| Pause puis reprise, horloge et tour, n=1 | 0,33 s | Même Codex et même contexte |
-| Snapshot anonyme, cache mémoire chaud, n=2 | 0,59–0,70 s | Restauration + premier tour ; 3 CPU / 5,5 Gio |
-| Snapshot anonyme, cache mémoire évincé, n=1 | 1,36 s | Zéro page du fichier mémoire en cache, vérifié par mincore |
-| Snapshot avec contexte, cache chaud, n=2 | 0,31–0,38 s | Restauration + reprise du contexte |
-| Snapshot avec contexte, cache évincé, n=1 | 1,10 s | Même contrôle de cache |
+| Production v0.50.6, two new conversations | 8.75–10.05 s | Message → model departure, 7 CPU / 35 GiB |
+| Same vhost testbed, full boot then first turn, n=3 | 2.36–4.41 s | 7 CPU / 35 GiB; no authentication |
+| vhost pool with ready Codex, initial assignment, n=3 | 0.25–0.48 s | Same testbed and resources |
+| Codex kept in the same VM/conversation, n=6 | 0.14–0.19 s | Same testbed; context recovered |
+| Pause then resume, clock and turn, n=1 | 0.33 s | Same Codex and same context |
+| Anonymous snapshot, warm memory cache, n=2 | 0.59–0.70 s | Restore + first turn; 3 CPU / 5.5 GiB |
+| Anonymous snapshot, evicted memory cache, n=1 | 1.36 s | Zero pages of the memory file in cache, verified via mincore |
+| Snapshot with context, warm cache, n=2 | 0.31–0.38 s | Restore + context resume |
+| Snapshot with context, evicted cache, n=1 | 1.10 s | Same cache check |
 
-La configuration effective est lue dans Firecracker : les limites partagées
-remplacent les ressources demandées dans le plan. Le banc snapshot utilise
-donc réellement 5,5 Gio, et non les 4 Gio demandés initialement.
+The effective configuration is read from Firecracker: shared limits replace the
+resources requested in the plan. The snapshot testbed therefore actually uses
+5.5 GiB, not the 4 GiB initially requested.
 
-La création d'un snapshot complet prend 12,59–14,19 s dans la série avec
-éviction, contre 7,69–11,50 s dans la première série. Chaque fichier mémoire
-occupe 5,5 Gio. La restauration du VMM seule prend 23–48 ms dans la série avec
-éviction ; cela ne comprend pas les défauts de pages et le travail de Codex.
-Le VMM vhost conservé utilise environ 1,08 Gio de RSS dans le banc à 35 Gio.
-La pause ne libère pas cette mémoire. Le compteur du cgroup inclut également
-le contrôleur et le cache des images ; ce n'est pas la mémoire d'une VM seule.
+Creating a full snapshot takes 12.59–14.19 s in the eviction series, versus
+7.69–11.50 s in the first series. Each memory file occupies 5.5 GiB. Restoring
+the VMM alone takes 23–48 ms in the eviction series; this does not include page
+faults and Codex work. The retained vhost VMM uses roughly 1.08 GiB of RSS in
+the 35 GiB testbed. Pausing does not free this memory. The cgroup counter also
+includes the controller and image cache; it is not the memory of a single VM.
 
-## Décision et limites d'intégration
+## Decision and integration limits
 
-Retenir le pool comme prochaine implémentation, en conservant le journal
-durable et le transport vhost-user. Sur notre image actuelle, l'appel réel
-`PUT /snapshot/create` renvoie HTTP 400 : le périphérique vhost-user-block ne
-supporte pas les snapshots. Le banc snapshot remplace explicitement ce disque
-par un fichier ext4 virtio classique privé ; il contourne ainsi notre journal.
-Il prouve le potentiel de restauration, mais pas la compatibilité avec le
-stockage de production. Le [code Firecracker épinglé](https://github.com/firecracker-microvm/firecracker/blob/v1.17.0/src/vmm/src/device_manager/persist.rs)
-et la [documentation de snapshot](https://github.com/firecracker-microvm/firecracker/blob/v1.17.0/docs/snapshotting/snapshot-support.md)
-décrivent les contraintes de périphériques, disques et connexions vsock.
+Choose the pool as the next implementation, keeping the durable journal and
+vhost-user transport. On our current image, the real `PUT /snapshot/create` call
+returns HTTP 400: the vhost-user-block device does not support snapshots. The
+snapshot testbed explicitly replaces that disk with a private classic virtio
+ext4 file, thereby bypassing our journal. It proves restore potential, not
+compatibility with production storage. The
+[pinned Firecracker code](https://github.com/firecracker-microvm/firecracker/blob/v1.17.0/src/vmm/src/device_manager/persist.rs)
+and the
+[snapshot documentation](https://github.com/firecracker-microvm/firecracker/blob/v1.17.0/docs/snapshotting/snapshot-support.md)
+describe device, disk, and vsock connection constraints.
 
-L'intégration doit respecter les frontières suivantes :
+Integration must respect the following boundaries:
 
-- Une VM anonyme du pool est attribuée une seule fois ; aucun compte ni workspace
-  utilisateur n'entre dans un template partagé. L'authentification commence après
-  la réservation du compte et reste liée à l'exécution autorisée.
-- Une VM conservée après un tour appartient exclusivement à sa conversation et
-  à une configuration compatible. Les changements de compte, droits, sandbox,
-  runtime ou configuration invalident sa réutilisation.
-- Codex conserve des fichiers SQLite ouverts. Une VM vierge déjà initialisée ne
-  doit pas recevoir le disque d'une autre conversation sous ces descripteurs.
-  Une reprise utilise sa VM conservée ou le chemin froid sur son disque existant.
-- Les VM prêtes et conservées comptent dans les slots et la RAM physique. Leur
-  nombre et leur durée de conservation sont bornés ; une exécution active est
-  prioritaire. Un slot n'est libéré qu'après arrêt du VMM et de son backend.
-- Une pause ne remplace pas une sauvegarde. La fin du tour doit fermer ses relais
-  et confirmer les écritures durables ; sauvegarde, suppression et migration
-  restent coordonnées avec le propriétaire du disque. Un état inconnu, une
-  annulation ou une erreur de stockage entraîne le teardown sûr existant.
+- An anonymous pool VM is assigned only once; no account or user workspace
+  enters a shared template. Authentication begins after reserving the account
+  and remains bound to the authorized execution.
+- A VM retained after a turn belongs exclusively to its conversation and a
+  compatible configuration. Changes to account, permissions, sandbox, runtime,
+  or configuration invalidate its reuse.
+- Codex keeps SQLite files open. An already-initialized clean VM must not
+  receive another conversation's disk under those descriptors. A resume uses
+  its retained VM or the cold path on its existing disk.
+- Ready and retained VMs count toward slots and physical RAM. Their count and
+  retention duration are bounded; active execution takes priority. A slot is
+  freed only after stopping the VMM and its backend.
+- A pause does not replace a backup. The end of a turn must close its relays
+  and confirm durable writes; backup, deletion, and migration remain
+  coordinated with the disk owner. Unknown state, cancellation, or a storage
+  error triggers the existing safe teardown.
 
-Avant activation : mesurer le premier appel authentifié intégré, les reprises,
-la saturation et l'éviction du pool ; vérifier les sauvegardes répétées, la reprise
-après crash, l'isolement entre propriétaires et l'absence de redémarrage intempestif.
-Les essais présents valident le levier de démarrage, pas ce cycle de vie complet.
+Before enabling: measure the first integrated authenticated call, resumes,
+saturation, and pool eviction; verify repeated backups, crash recovery,
+isolation between owners, and absence of unexpected restarts. The current
+trials validate the startup lever, not this full lifecycle.
 
-## Première brique d'intégration : processus Codex résident
+## First integration piece: resident Codex process
 
-Le candidat ajoute un service invité privé qui possède un Codex initialisé et
-exécute un seul tour à la fois via le même adaptateur Rust que le chemin froid.
-L'initialisation ne demande pas de compte. Chaque tour se connecte au broker du
-compte, puis libère cette authentification avant de confirmer sa fin. Une perte
-du client, un état inconnu ou une erreur retire le processus ; une initialisation
-interrompue attend également sa terminaison. Le contrôleur n'active pas encore
-ce service et ne conserve pas encore les VM : cette section décrit le candidat.
+The candidate adds a private guest service that owns an initialized Codex and
+executes one turn at a time through the same Rust adapter as the cold path.
+Initialization does not require an account. Each turn connects to the account
+broker, then releases that authentication before confirming completion. A lost
+client, unknown state, or error retires the process; an interrupted
+initialization also waits for its termination. The controller does not yet
+enable this service or retain VMs: this section describes the candidate.
 
-La configuration MCP est fournie à chaque thread, avec le token courant du
-gateway. L'environnement du processus conservé ne porte pas un token de tour.
-Le service désabonne son thread après succès. Le [code de Codex 0.159.3](https://github.com/openai/codex/blob/rust-v0.159.3/codex-rs/app-server/src/request_processors/thread_processor.rs)
-peut ignorer des overrides sur un thread chargé et abonné ; un thread idle sans
-abonné est reconstruit lorsque la reprise apporte des overrides. Il faut donc
-tester cette reprise avec le vrai binaire, en changeant les accès.
+MCP configuration is provided on each thread, with the current gateway token.
+The retained process environment does not carry a turn token. The service
+unsubscribes its thread after success. The
+[Codex 0.159.3 code](https://github.com/openai/codex/blob/rust-v0.159.3/codex-rs/app-server/src/request_processors/thread_processor.rs)
+may ignore overrides on a loaded, subscribed thread; an idle thread with no
+subscriber is rebuilt when the resume supplies overrides. This resume must
+therefore be tested with the real binary while changing permissions.
 
-Le test reproductible `tests/fixtures/ready-codex.mjs LEO CODEX` utilise des
-homes temporaires, le vrai binaire 0.159.3 extrait de l'image v0.50.6, un modèle
-HTTP simulé et un MCP local. Il vérifie le même PID natif sur trois tours, le
-contexte, le changement du token et des outils MCP, puis leur suppression.
-L'arrêt du service doit récupérer le processus natif. Le modèle annoncé est
-`gpt-5.4`, dont les capacités d'outils sont connues du catalogue local embarqué ;
-aucun véritable modèle n'est interrogé.
+The reproducible test `tests/fixtures/ready-codex.mjs LEO CODEX` uses
+temporary homes, the real 0.159.3 binary extracted from the v0.50.6 image, a
+simulated HTTP model, and a local MCP. It verifies the same native PID over
+three turns, context, changing the MCP token and tools, then removing them.
+Stopping the service must reap the native process. The advertised model is
+`gpt-5.4`, whose tool capabilities are known from the embedded local catalog;
+no real model is queried.
 
-Sur l'hôte i9-14900K / noyau 7.2.6, hors VM et sans autre compilation, trois
-séries donnent les médianes suivantes avant la requête modèle : démarrage froid
-de l'adaptateur 151 ms, première attribution prête 57 ms, reprise 34 ms.
-Le binaire Rust est un build `dev` ; le cache de fichiers n'est pas évincé.
-« Froid » signifie ici un nouveau processus, pas un disque froid.
-Le préchauffage préalable prend 88 ms. Ces mesures isolent l'adaptateur ; elles
-ne se comparent pas directement aux 8,75–10,05 s du chemin de production complet.
-Les cinq tests ciblés supplémentaires couvrent aussi le rejet d'un tour
-concurrent, la perte du client, l'arrêt pendant l'initialisation et le cycle
-login/refresh/logout avec un broker synthétique. L'intégration du pool, ses
-limites, l'éviction et les sauvegardes de VM conservées restent à valider avant
-activation ou release.
+On the i9-14900K / kernel 7.2.6 host, outside a VM and with no other build
+running, three series yield the following medians before the model request:
+cold adapter startup 151 ms, first ready assignment 57 ms, resume 34 ms. The
+Rust binary is a `dev` build; the file cache is not evicted. "Cold" here means
+a new process, not a cold disk. Prior prewarming takes 88 ms. These
+measurements isolate the adapter; they do not compare directly to the
+8.75–10.05 s full production path. The five additional targeted tests also
+cover rejecting a concurrent turn, client loss, shutdown during
+initialization, and the login/refresh/logout cycle with a synthetic broker.
+Integrating the pool, its limits, eviction, and backups of retained VMs remain
+to be validated before enabling or releasing.
 
-## Attribution du disque préchauffé
+## Assigning the prewarmed disk
 
-Le candidat conserve les disques préchauffés dans `environments/<UUID>`.
-L'attribution réserve d'abord un pointeur dans `disks/<conversation>`, puis
-écrit le propriétaire permanent dans l'environnement. Une attribution
-interrompue empêche ainsi de réclamer un second disque pour la même conversation.
-Les fichiers et leurs répertoires sont
-synchronisés avant confirmation ; aucun journal ouvert n'est déplacé. Le chemin
-classique `disks/<conversation>` reste compatible pour les disques existants.
+The candidate keeps prewarmed disks in `environments/<UUID>`. Assignment first
+reserves a pointer in `disks/<conversation>`, then writes the permanent owner
+inside the environment. An interrupted assignment thus prevents claiming a
+second disk for the same conversation. Files and their directories are synced
+before confirmation; no open journal is moved. The classic
+`disks/<conversation>` path remains compatible for existing disks.
 
-Un verrou d'appartenance protège l'attribution et la résolution pendant le
-bootstrap, l'exécution et le teardown. Les mutations prennent également le
-verrou physique. Au redémarrage, après clôture des anciens VMM, le contrôleur
-termine une attribution interrompue et élimine uniquement les environnements
-sans propriétaire. Un conflit avec un autre propriétaire ou un disque existant
-arrête cette récupération sans supprimer les données. Une suppression conserve
-les inodes de verrou et les records d'appartenance : le disque ne retourne jamais
-dans le pool anonyme.
+An ownership lock protects assignment and resolution during bootstrap,
+execution, and teardown. Mutations also take the physical lock. On restart,
+after closing old VMMs, the controller finishes an interrupted assignment and
+removes only environments with no owner. A conflict with another owner or an
+existing disk stops this recovery without deleting data. Deletion retains the
+lock inodes and ownership records: the disk never returns to the anonymous pool.
 
-Les sauvegardes, restaurations, reçus, quotas et caches résolvent ce même disque.
-Les tests couvrent les deux ordres de clôture des verrous, le crash entre les
-deux écritures, les conflits, les alias, la suppression et les sauvegardes sur
-un journal déjà ouvert. Cette étape prépare le cycle de vie du pool ; elle
-n'active pas encore le préchauffage et ne représente pas un gain de démarrage.
+Backups, restores, receipts, quotas, and caches resolve this same disk. Tests
+cover both lock-closing orders, crashes between the two writes, conflicts,
+aliases, deletion, and backups on an already-open journal. This step prepares
+the pool lifecycle; it does not yet enable prewarming and does not represent a
+startup gain.
 
-Le disque anonyme est créé avec une base entièrement locale et sans grant S3.
-Sa source refuse les lectures distantes et la publication avant attribution.
-Après attribution durable, l'autorisation de la conversation est enregistrée
-dans le journal et synchronisée avant d'être attachée à la source ouverte.
-Les imports utilisateur ne peuvent commencer avant cette étape. La récupération
-d'une attribution interrompue avant l'autorisation suit également cette règle.
-Une source déjà autorisée conserve son grant : les reçus de publication et les
-pins de sa base montée restent liés à cette identité.
+The anonymous disk is created with an entirely local base and no S3 grant. Its
+source refuses remote reads and publication before assignment. After durable
+assignment, the conversation's authorization is recorded in the journal and
+synced before being attached to the open source. User imports cannot begin
+before this step. Recovering an interrupted assignment before authorization
+also follows this rule. An already-authorized source keeps its grant:
+publication receipts and pins for its mounted base remain tied to this identity.
 
-Les tests vérifient la création réelle d'un ext4 local, le refus des bases
-distantes anonymes, la persistance de l'autorisation, les écritures avant et
-après attribution sur le même journal, la réouverture et l'annulation d'une
-lecture distante. Cela prépare le bootstrap du pool, encore non activé.
+Tests verify creating a real local ext4, refusing anonymous remote bases,
+persisting authorization, writes before and after assignment on the same
+journal, reopening, and cancelling a remote read. This prepares pool bootstrap,
+still disabled.
 
-### Cycle de vie du service dans l'invité
+### Guest service lifecycle
 
-Le protocole invité expose maintenant un préchauffage explicite et sa capacité,
-absente sur les anciennes images. Seule une VM sans conversation ni état Codex
-importé peut initialiser le service. Elle installe les schémas SQLite et la
-politique commune de stockage des credentials, sans compte, puis lance le vrai
-adaptateur sous UID 1000 avec un environnement fixe. La disponibilité repose
-sur un message borné envoyé après l'initialisation native, jamais sur la seule
-présence d'un socket. Le contrôleur règle l'horloge avant ce préchauffage.
+The guest protocol now exposes explicit prewarming and its capability, absent
+on older images. Only a VM with no conversation and no imported Codex state may
+initialize the service. It installs the SQLite schemas and shared credential
+storage policy, without an account, then launches the real adapter under
+UID 1000 with a fixed environment. Readiness relies on a bounded message sent
+after native initialization, never on the mere presence of a socket. The
+controller sets the clock before this prewarming.
 
-Les imports préservent les bases ouvertes et le binaire exécuté par le service.
-Les logs de l'adaptateur résident rejoignent uniquement le tour actif ; leur
-détachement annule aussi une émission bloquée et permet au tour de finir alors
-que Codex reste vivant. Une perte du service invalide la VM préparée : aucun
-second processus ne démarre silencieusement sur ses bases ouvertes. L'arrêt de
-l'invité ferme le service et attend ses processus ; un adaptateur qui ne répond
-plus entraîne l'arrêt de son groupe complet.
+Imports preserve open databases and the binary executed by the service. Logs
+from the resident adapter attach only to the active turn; detaching them also
+cancels a blocked emission and allows the turn to finish while Codex stays
+alive. Losing the service invalidates the prepared VM: no second process starts
+silently on its open databases. Guest shutdown closes the service and waits for
+its processes; an unresponsive adapter triggers stopping its entire process
+group.
 
-Le test natif sans fournisseur dans la configuration initiale vérifie les
-overrides de modèle et de MCP par tour, leur renouvellement et leur suppression,
-la conservation du contexte et la fermeture du processus natif. Trois essais
-Firecracker réels avec le journal vhost, 7 vCPU et 35 840 MiB ont également
-conservé Codex disponible après attribution durable du disque et supprimé le
-socket du VMM après arrêt. Ces essais fonctionnels étaient concurrents aux
-tests backend : leurs durées ne constituent pas un comparatif de performances.
-Ils n'exercent pas encore l'admission du pool, une conversation authentifiée ou
-la publication S3. Les traces brutes restent hors du dépôt ; la qualification
-intégrée et ses assets accompagneront la release avec gain mesuré.
+The native test with no provider in the initial configuration verifies
+per-turn model and MCP overrides, their renewal and removal, context
+preservation, and stopping the native process. Three real Firecracker trials
+with the vhost journal, 7 vCPUs, and 35,840 MiB also kept Codex available after
+durable disk assignment and removed the VMM socket after shutdown. These
+functional trials ran concurrently with backend tests: their durations are not
+a performance comparison. They do not yet exercise pool admission, an
+authenticated conversation, or S3 publication. Raw traces stay outside the
+repository; integrated qualification and its assets will accompany the release
+with measured gain.
 
-## Preuves et politique de livraison
+## Evidence and delivery policy
 
-### Admission et premier comparatif intégré local
+### Admission and first local integrated comparison
 
-Le contrôleur prépare au plus une VM anonyme dans ses slots et budgets existants.
-Elle est retirée après un changement de budget ou une pression de ressources.
-La rotation initiale à 60 s a été supprimée : elle créait un trou de disponibilité
-pendant le démarrage de la remplaçante sans répondre à une contrainte de sécurité.
-La VM est sans compte, utilisateur ou projet ; sa disponibilité native est vérifiée
-à l'attribution et tout changement de runtime arrête son contrôleur. Son nombre,
-sa mémoire et ses slots restent bornés. Une reprise utilise un autre slot libre
-et conserve cette VM prête ; elle l'évince seulement si la capacité ou la pression
-l'exige. Le contrôle de compatibilité et d'appartenance reste obligatoire avant usage.
-Le préchauffage requiert 2 Gio de marge. Une demande active annule la préparation
-et attend la fin réelle du VMM et du backend avant de reprendre son slot ; les
-sondes de santé n'attendent pas cette admission. L'arrêt du contrôleur vide aussi
-le pool. Une attribution partiellement persistée conserve toujours son disque.
+The controller prepares at most one anonymous VM within its existing slots and
+budgets. It is retired after a budget change or resource pressure. The initial
+60 s rotation was removed: it created an availability gap while the replacement
+started without addressing a security constraint. The VM has no account, user,
+or project; native readiness is verified on assignment, and any runtime change
+stops its controller. Its count, memory, and slots remain bounded. A resume
+uses another free slot and keeps this ready VM; it evicts it only if capacity
+or pressure requires. Compatibility and ownership checks remain mandatory
+before use. Prewarming requires 2 GiB of headroom. An active request cancels
+preparation and waits for actual termination of the VMM and backend before
+reclaiming its slot; health probes do not wait on this admission. Controller
+shutdown also drains the pool. A partially persisted assignment always keeps
+its disk.
 
-Seuls les nouveaux chats Codex avec le home géré standard et un disque neuf
-peuvent adopter ce service. Les reprises, les homes personnalisés et les autres
-exécutions gardent leur chemin à froid. Une VM anonyme n'est jamais réattribuée
-après usage. Un journal encore inspecté reste conservé lors de son retrait.
-`LEO_READY_VM_POOL=false` permet un contrôle à froid avec la même image.
+Only new Codex chats with the standard managed home and a fresh disk may adopt
+this service. Resumes, custom homes, and other executions keep their cold
+path. An anonymous VM is never reassigned after use. A journal still being
+inspected is kept on retirement. `LEO_READY_VM_POOL=false` allows a cold control
+with the same image.
 
-Un premier essai du chemin HTTP du runner, sur le vrai Firecracker/vhost et le
-vrai Codex 0.159.3, utilise des tokens de compte synthétiques, un modèle local et
-une commande réellement exécutée par Codex. Même image et cache d'image,
-7 CPU / 35 840 Mio par invité ; trois conversations neuves par variante :
+An initial trial of the runner HTTP path, on real Firecracker/vhost and real
+Codex 0.159.3, uses synthetic account tokens, a local model, and a command
+actually executed by Codex. Same image and image cache, 7 CPU / 35,840 MiB per
+guest; three fresh conversations per variant:
 
-| Demande runner → premier appel modèle | Sans préchauffage | VM avec Codex prêt |
+| Runner request → first model call | Without prewarming | VM with ready Codex |
 | --- | ---: | ---: |
-| Médiane | 2,793 s | 1,673 s |
-| Minimum–maximum | 2,718–2,874 s | 1,565–4,525 s |
+| Median | 2.793 s | 1.673 s |
+| Minimum–maximum | 2.718–2.874 s | 1.565–4.525 s |
 
-Le gain médian observé est de 40 %. La série conserve son essai lent à 4,525 s :
-l'attribution et les imports y prennent 127 ms, le reste se situe dans le
-parcours natif avant le modèle. Ce contrôle local n'inclut ni le manager,
-ni les MCP métier, ni une authentification réelle, ni S3. Des appels de catalogue
-OpenAI rejetés restent possibles avec l'auth synthétique ; ce banc n'isole donc
-pas complètement le WAN. Il ne remplace pas
-la référence de production de 8,75–10,05 s et ne permet pas d'annoncer un nouveau
-temps en production. Les tests natifs vérifient aussi les skills ajoutés après
-préchauffage, les leases de compte par tour et le contexte entre tours.
+The observed median gain is 40%. The series keeps its slow 4.525 s trial:
+assignment and imports take 127 ms there, the rest is in the native path
+before the model. This local check includes neither the manager, nor business
+MCPs, nor real authentication, nor S3. Rejected OpenAI catalog calls remain
+possible with synthetic auth; this testbed therefore does not fully isolate
+WAN. It does not replace the 8.75–10.05 s production baseline and does not
+support announcing a new production time. Native tests also verify skills added
+after prewarming, per-turn account leases, and context across turns.
 
-Les trois disques attribués ont ensuite été publiés vers l'origine immutable
-locale : 35–36 blocs distincts par disque, tous relus et vérifiés par leur hash.
-Un nouveau VMM à froid a repris chaque thread avec le même identifiant et son
-contexte. Cela vérifie le chemin de publication et de reprise après attribution,
-sans revendiquer un test du chiffrement S3 ou de la latence WAN.
+The three assigned disks were then published to the local immutable origin:
+35–36 distinct blocks per disk, all read back and verified by hash. A new cold
+VMM resumed each thread with the same identifier and its context. This verifies
+the publication and resume path after assignment, without claiming a test of S3
+encryption or WAN latency.
 
-Les échantillons et le harnais restent hors du dépôt, en attendant les assets
-de la release qualifiée avec gain intégré. Aucune release supplémentaire n'est
-créée pour cette étape seule.
+The samples and harness remain outside the repository, awaiting assets of the
+qualified release with integrated gain. No extra release is created for this
+step alone.
 
-Les [mesures vhost](https://github.com/leo91000/leo-agent-manager/releases/download/v0.50.6/ready-vm-vhost-2026-10-01.json),
-les [mesures snapshot](https://github.com/leo91000/leo-agent-manager/releases/download/v0.50.6/ready-vm-snapshot-2026-10-01.json)
-et le [harnais jetable](https://github.com/leo91000/leo-agent-manager/releases/download/v0.50.6/booted-vm-prototype-2026-10-01.tar.gz)
-sont des assets de la release existante. Le harnais s'exécute depuis un checkout
-du projet avec Node et Docker/KVM ; `ready-vm-benchmark.mjs IMAGE vhost|direct`
-crée et supprime uniquement ses fixtures. Aucun dump de mémoire invitée, disque
-ou identifiant d'authentification réel n'est publié.
+The [vhost measurements](https://github.com/leo91000/leo-agent-manager/releases/download/v0.50.6/ready-vm-vhost-2026-10-01.json),
+the [snapshot measurements](https://github.com/leo91000/leo-agent-manager/releases/download/v0.50.6/ready-vm-snapshot-2026-10-01.json),
+and the [disposable harness](https://github.com/leo91000/leo-agent-manager/releases/download/v0.50.6/booted-vm-prototype-2026-10-01.tar.gz)
+are assets of the existing release. The harness runs from a project checkout
+with Node and Docker/KVM; `ready-vm-benchmark.mjs IMAGE vhost|direct` creates
+and removes only its fixtures. No guest memory dump, disk, or real
+authentication credential is published.
 
-Les huit anciens JSON de `docs/benchmarks` sont également déplacés dans les
-assets de v0.50.6, octets inchangés et SHA-256 vérifiés. Leur contenu conserve
-ses dates et périmètres historiques. Les liens documentaires pointent vers les
-assets ; aucun historique Git n'est réécrit.
+The eight old JSON files in `docs/benchmarks` are also moved into v0.50.6
+release assets, bytes unchanged and SHA-256 verified. Their content preserves
+their historical dates and scopes. Documentation links point to the assets; no
+Git history is rewritten.
 
-## Validation de charge et priorité avant release
+## Load validation and priority before release
 
-Le test intégré du candidat dure 308,66 s, avec 47 publications et 24 290
-écritures durables : p99 final 27,88 ms, maximum 817,29 ms, aucune erreur de
-lecture/écriture ni redémarrage intempestif. Les vérifications de réouverture,
-restauration différée, publication sous pression et reprise passent également.
-Ce banc local ne remplace pas la qualification S3 et crash de l'image de release.
+The candidate's integrated test lasts 308.66 s, with 47 publications and
+24,290 durable writes: final p99 27.88 ms, maximum 817.29 ms, no read/write
+error or unexpected restart. Reopening, deferred restore, publication under
+pressure, and resume checks also pass. This local testbed does not replace S3
+and crash qualification of the release image.
 
-Un test dans le vrai Codex invité vérifie Cargo et les chemins Android depuis
-un shell sans profil. Il échoue avant correction et passe après partage de
-l'environnement des toolchains entre le lancement froid et le résident. Trois
-disques attribués sont publiés puis reprennent le même thread après reboot.
+A test inside real guest Codex verifies Cargo and Android paths from a shell
+without a profile. It fails before the fix and passes after sharing the
+toolchain environment between cold and resident launch. Three assigned disks
+are published and then resume the same thread after reboot.
 
-Avant release, comparer les nouvelles conversations et reprises sur le parcours
-de production complet, avec et sans pool. Le `turn_started` natif est une borne
-de démarrage de tour, pas la preuve du premier appel réseau au modèle. L'écart
-avec un modèle et un compte simulés ne doit pas être attribué au manager par
-soustraction : mesurer chaque frontière, notamment préparation invitée, broker,
-MCP et appel modèle. Mesurer aussi fsync, petites écritures, git status et
-installation de dépendances sur un vrai dépôt contre un disque ext4 direct.
+Before release, compare new conversations and resumes on the full production
+path, with and without the pool. Native `turn_started` is a turn-start bound,
+not proof of the first network call to the model. The gap against a simulated
+model and account must not be attributed to the manager by subtraction: measure
+each boundary, notably guest preparation, broker, MCP, and model call. Also
+measure fsync, small writes, git status, and dependency installation on a real
+repository against a direct ext4 disk.
 
-Pour les reprises, envisager une conservation bornée de la VM et du Codex de la
-même conversation, sous le même propriétaire exclusif. Renouveler le compte et
-les droits à chaque tour ; évincer avant admission en cas de pression ou de
-configuration incompatible. Après éviction, préférer un nœud autorisé possédant
-déjà le journal et les blocs, sans bloquer une migration ou perdre la reprise
-depuis l'état publié. Cette stratégie n'est pas encore implémentée.
+For resumes, consider bounded retention of the same conversation's VM and
+Codex, under the same exclusive owner. Renew the account and permissions on
+every turn; evict before admission under pressure or incompatible configuration.
+After eviction, prefer an authorized node that already has the journal and
+blocks, without blocking a migration or losing recovery from the published
+state. This strategy is not yet implemented.
 
-### Première décomposition de production sans pool
+### First production breakdown without pool
 
-Deux tours réussis sur v0.50.6, le 1 octobre, donnent les bornes suivantes.
-Un seul échantillon par scénario : ce sont des traces diagnostiques, pas des
-percentiles ou un comparatif pool qualifié.
+Two successful turns on v0.50.6, on October 1, give the following bounds. One
+sample per scenario: these are diagnostic traces, not percentiles or a
+qualified pool comparison.
 
-| Phase | Nouvelle conversation | Reprise |
+| Phase | New conversation | Resume |
 | --- | ---: | ---: |
-| Envoi UI → démarrage du disque côté runner | ~356 ms | ~444 ms |
-| Préparation du disque | 1 843 ms | 20 ms |
-| Boot VM | 2 400 ms | 2 233 ms |
-| Préparation invitée et imports | 713 ms | 354 ms |
-| Run invité → début initialize Codex, poste encore à instrumenter | ~720 ms | ~735 ms |
-| initialize Codex | 947 ms | 1 557 ms |
-| login natif | 54 ms | 66 ms |
-| Création/reprise du thread | 443 ms | 298 ms |
-| Envoi UI → turn_started | 7 659 ms | 5 868 ms |
+| UI send → disk start on runner side | ~356 ms | ~444 ms |
+| Disk preparation | 1,843 ms | 20 ms |
+| VM boot | 2,400 ms | 2,233 ms |
+| Guest preparation and imports | 713 ms | 354 ms |
+| Guest run → start of Codex initialize, item still to instrument | ~720 ms | ~735 ms |
+| initialize Codex | 947 ms | 1,557 ms |
+| native login | 54 ms | 66 ms |
+| Thread creation/resume | 443 ms | 298 ms |
+| UI send → turn_started | 7,659 ms | 5,868 ms |
 
-Ces intervalles ne sont pas tous contigus ni additionnables : certains logs
-arrivent par lot, et les timestamps inter-processus dépendent des horloges.
-Le premier appel réseau au modèle n'était pas instrumenté dans cette image.
-L'attribution de ~6 s hors VM par différence avec le banc local n'est donc pas
-démontrée. Le disque et le boot représentent déjà 4,24 s à froid dans cette trace.
-Les nouvelles mesures séparent le toolkit invité, l'attente de tokens du broker
-et le transport natif. Comparer la même image en production, pool désactivé puis
-activé, avant de choisir le prochain poste à optimiser ou de releaser.
+These intervals are not all contiguous or summable: some logs arrive in
+batches, and cross-process timestamps depend on clocks. The first network call
+to the model was not instrumented in this image. Attributing ~6 s outside the
+VM by subtracting the local testbed is therefore not demonstrated. Disk and
+boot already account for 4.24 s cold in this trace. New measurements separate
+the guest toolkit, broker token wait, and native transport. Compare the same
+image in production, pool disabled then enabled, before choosing the next item
+to optimize or releasing.
 
-La reprise reste sur le même nœud, grâce à l'affinité du checkpoint déjà présente.
-Elle lit néanmoins 37,75 Mo depuis l'origine, en neuf requêtes de blocs. La
-capture conserve en mémoire des blocs récemment lus ; cette mémoire n'est pas
-un cache inter-processus durable. Le journal publié est récupéré puis supprimé.
-Le contrôleur conserve déjà le cache RAM entre deux VM, mais les fichiers écrits
-et jamais lus lors du premier tour ne font pas partie de ce working set.
-La prochaine piste est donc la rétention bornée de la VM du même propriétaire,
-ou un cache disque borné des versions publiées récemment utilisées, plutôt que
-rajouter une affinité qui existe déjà. Un cache reste évictable et ne remplace
-jamais une publication distante vérifiée.
+The resume stays on the same node, thanks to the checkpoint affinity already
+present. It nonetheless reads 37.75 MB from the origin, in nine block requests.
+Capture keeps recently read blocks in memory; that memory is not a durable
+cross-process cache. The published journal is reclaimed and then deleted. The
+controller already keeps the RAM cache between two VMs, but files written and
+never read during the first turn are not part of that working set. The next
+lead is therefore bounded retention of the same owner's VM, or a bounded disk
+cache of recently used published versions, rather than adding affinity that
+already exists. A cache remains evictable and never replaces a verified remote
+publication.
 
-### Comparatif authentifié du candidat en production
+### Authenticated production comparison of the candidate
 
-Image `83c6ff6a1cce`, source `64dea73`, même runner, sans projet,
-modèle `gpt-6.1-sol` à raisonnement faible. Un couple neuf/reprise par variante :
-ces échantillons diagnostiquent les phases, ils ne constituent pas des percentiles.
-L'envoi UI est horodaté depuis le navigateur à l'appel de l'API ; aucun délai de
-clic ou de paint DOM n'est mesuré. Les horloges invitées sont synchronisées.
+Image `83c6ff6a1cce`, source `64dea73`, same runner, no project, model
+`gpt-6.1-sol` at low reasoning. One new/resume pair per variant: these samples
+diagnose phases, they are not percentiles. UI send is timestamped from the
+browser at the API call; no click or DOM paint delay is measured. Guest clocks
+are synchronized.
 
-| Phase | Neuf sans pool | Neuf avec pool | Reprise sans pool | Reprise avec pool |
+| Phase | New without pool | New with pool | Resume without pool | Resume with pool |
 | --- | ---: | ---: | ---: | ---: |
-| API UI → début préparation manager | 336 ms | 408 ms | 2 404 ms | 4 411 ms |
-| Préparation disque + boot, côté runner | 4,239 s | 0,027 s | 2,699 s | 3,889 s |
-| Préparation invitée | 653 ms | 355 ms | 414 ms | 550 ms |
-| Toolkit invité | 565 ms | 610 ms | 495 ms | 761 ms |
-| Initialisation Codex | 913 ms | déjà prête | 6 297 ms | 2 354 ms |
-| Acquisition tokens broker | 10 ms | 1 ms | 3 ms | 2 ms |
-| Login natif | 60 ms | 52 ms | 53 ms | 52 ms |
-| Création/reprise thread | 464 ms | 452 ms | 632 ms | 2 229 ms |
-| API UI → notification tour commencé | 7,863 s | 3,059 s | 13,474 s | 14,786 s |
-| API UI → premier envoi WebSocket | 9,053 s | 3,790 s | 13,705 s | 15,801 s |
-| API UI → second envoi WebSocket | 10,350 s | 4,934 s | 14,941 s | 16,856 s |
-| API UI → réponse attendue | 15,397 s | 7,582 s | 17,901 s | 21,460 s |
+| UI API → start of manager preparation | 336 ms | 408 ms | 2,404 ms | 4,411 ms |
+| Disk + boot preparation, runner side | 4.239 s | 0.027 s | 2.699 s | 3.889 s |
+| Guest preparation | 653 ms | 355 ms | 414 ms | 550 ms |
+| Guest toolkit | 565 ms | 610 ms | 495 ms | 761 ms |
+| Codex initialization | 913 ms | already ready | 6,297 ms | 2,354 ms |
+| Broker token acquisition | 10 ms | 1 ms | 3 ms | 2 ms |
+| Native login | 60 ms | 52 ms | 53 ms | 52 ms |
+| Thread creation/resume | 464 ms | 452 ms | 632 ms | 2,229 ms |
+| UI API → turn started notification | 7.863 s | 3.059 s | 13.474 s | 14.786 s |
+| UI API → first WebSocket send | 9.053 s | 3.790 s | 13.705 s | 15.801 s |
+| UI API → second WebSocket send | 10.350 s | 4.934 s | 14.941 s | 16.856 s |
+| UI API → expected response | 15.397 s | 7.582 s | 17.901 s | 21.460 s |
 
-Le premier envoi est le préchauffage `generate=false`, le second l'inférence
-selon le [chemin natif épinglé](https://github.com/openai/codex/blob/rust-v0.159.3/codex-rs/core/src/client.rs).
-Cette classification est déduite de ces tours réussis sans outils et des deux
-événements natifs ; l'exporter ne fournit pas de champ warmup. Les timestamps
-proviennent du timer d'envoi natif, pas de l'arrivée des lots OTLP. La génération
-part donc environ 5,42 s plus tôt dans cette paire neuve. Aucun gain du pool sur
-les reprises n'est établi. Les durées de réponse incluent le fournisseur.
-Les trois premiers essais utilisent le même compte ; la reprise avec pool a été
-sélectionnée sur un autre compte par le manager. Ce changement est un facteur de
-variation, pas un effet établi du pool.
+The first send is the `generate=false` prewarm, the second is inference
+according to the
+[pinned native path](https://github.com/openai/codex/blob/rust-v0.159.3/codex-rs/core/src/client.rs).
+This classification is inferred from these successful tool-less turns and the
+two native events; the exporter does not provide a warmup field. Timestamps
+come from the native send timer, not from OTLP batch arrival. Generation
+therefore starts roughly 5.42 s earlier in this new pair. No pool gain on
+resumes is established. Response durations include the provider. The first
+three trials use the same account; the resume with pool was placed on another
+account by the manager. That change is a variation factor, not an established
+effect of the pool.
 
-Le manager prépare workspace et runner en 103 + 56 ms sur le neuf sans pool.
-Les handlers MCP workspace observés prennent 0–18 ms, le catalogue natif modèles
-333 ms. Ces phases peuvent se recouvrir ; on ne les additionne pas aux RPC.
-Il n'y a pas de preuve de six secondes imputables au manager ou au broker.
-La migration de déploiement effaçait le réglage du pool : ce défaut est corrigé
-et testé pour les environnements Compose sous forme de mapping et de liste.
-Le premier échantillon supposé froid a été reclassé avec pool et exclu de la
-colonne sans pool ; le réglage effectif a ensuite été vérifié dans le runner.
+The manager prepares workspace and runner in 103 + 56 ms on the new without
+pool. Observed workspace MCP handlers take 0–18 ms, the native model catalog
+333 ms. These phases may overlap; we do not add them to the RPCs. There is no
+evidence of six seconds attributable to the manager or broker. Deployment
+migration wiped the pool setting: this bug is fixed and tested for Compose
+environments formatted as mappings and lists. The first supposedly cold sample
+was reclassified as with pool and excluded from the without-pool column; the
+effective setting was then verified inside the runner.
 
-Le poste restant prioritaire est la reprise : 40 Mio/10 requêtes S3 et 6,80 s
-de fetch cumulés sans pool ; 32 Mio/8 requêtes et 4,59 s avec pool. Le cache RAM
-reste à 256 Mio, sans éviction, mais manque ces versions nouvellement publiées.
-Le candidat conserve désormais aussi les blocs reconstruits dans le cache disque
-immutable existant, soumis au quota et à la réserve du nœud. Il ne promeut pas
-les scans dans le cache RAM. Un cache plein ou indisponible n'empêche pas une
-sauvegarde ; la reprise vérifie les hashes et peut toujours retélécharger.
-La validation de ce changement en production reste à faire avant release.
+The remaining priority item is resume: 40 MiB / 10 S3 requests and 6.80 s
+cumulative fetch without pool; 32 MiB / 8 requests and 4.59 s with pool. The
+RAM cache remains at 256 MiB, with no eviction, but misses these newly
+published versions. The candidate now also keeps reconstructed blocks in the
+existing immutable disk cache, subject to node quota and reserve. It does not
+promote scans into the RAM cache. A full or unavailable cache does not prevent
+a backup; resume verifies hashes and can always re-download. Production
+validation of this change remains to be done before release.
 
-Pour les reprises, conserver ensuite une VM exclusivement pour son propriétaire
-pendant deux minutes, avec éviction LRU, priorité aux runs actifs et aux limites
-de mémoire, semble le prochain levier. Le slot reste occupé jusqu'au teardown.
-La sauvegarde reste active ; logout et renouvellement des accès sont obligatoires
-à chaque tour. Un changement de runtime, compte, droits ou configuration invalide
-la VM. Après éviction, conserver l'affinité checkpoint déjà présente et ce cache
-disque borné. Cette rétention de VM n'est pas implémentée dans la PR actuelle.
+For resumes, retaining a VM exclusively for its owner for two minutes next,
+with LRU eviction, priority for active runs, and memory limits, seems like the
+next lever. The slot remains occupied until teardown. Backup remains active;
+logout and access renewal are mandatory on every turn. A change of runtime,
+account, permissions, or configuration invalidates the VM. After eviction, keep
+the checkpoint affinity already present and this bounded disk cache. This VM
+retention is not implemented in the current PR.
 
-Une attente supplémentaire précède la préparation du manager : 4,411 s dans la
-reprise avec pool. Durant la même fenêtre, les logs natifs du manager montrent
-trois lectures compte/quotas, deux en parallèle puis une troisième, entre
-16:24:24,219Z et 16:24:28,333Z. Ces logs ne sont pas attribués au run ; leur
-coïncidence et le chemin `Accounts::acquire → poll` identifient une piste précise.
-L'acquisition attendait systématiquement le rafraîchissement de tous les comptes
-arrivés à échéance, même avec un candidat disponible aux quotas encore valides.
-Le candidat vérifie maintenant les critères existants avant ce poll synchrone,
-puis refait la sélection sous verrou. Sans candidat, le rafraîchissement reste
-obligatoire ; aucune fenêtre de validité ni limite de slots n'est augmentée.
-Le polling de fond reste toutes les quinze secondes. Les phases
-`account_admission` mesurent cette frontière séparément du broker invité.
-Le test échoue avant correction avec un binaire natif indisponible et des quotas
-valides de 65 s ; il passe après, et refuse toujours des quotas expirés de 100 s.
-Les mesures suivantes exercent cette correction sur l'image qualifiée.
+An additional wait precedes manager preparation: 4.411 s in the resume with
+pool. During the same window, native manager logs show three account/quota
+reads, two in parallel then a third, between 16:24:24.219Z and 16:24:28.333Z.
+These logs are not attributed to the run; their coincidence and the
+`Accounts::acquire → poll` path identify a specific lead. Acquisition
+systematically waited for refreshing all due accounts, even with an available
+candidate whose quotas were still valid. The candidate now checks existing
+criteria before this synchronous poll, then re-runs selection under the lock.
+Without a candidate, refresh remains mandatory; no validity window or slot limit
+is increased. Background polling stays every fifteen seconds.
+`account_admission` phases measure this boundary separately from the guest
+broker. The test fails before the fix with an unavailable native binary and
+65 s valid quotas; it passes after, and still refuses 100 s expired quotas.
+The following measurements exercise this fix on the qualified image.
 
-### Cache et admission : deuxième série en production
+### Cache and admission: second production series
 
-Source `ba72f13`, image `8c6fa18f8ccc`, même runner, modèle et protocole UI.
-Le réglage du pool est lu dans le conteneur après chaque remplacement. Trois
-conversations neuves et deux reprises avec pool activé, puis un couple sans pool :
+Source `ba72f13`, image `8c6fa18f8ccc`, same runner, model, and UI protocol.
+The pool setting is read inside the container after each replacement. Three new
+conversations and two resumes with pool enabled, then one pair without pool:
 
-| Essai | Pool attribué | UI → tour commencé | UI → second envoi WS | Lectures S3 |
+| Trial | Pool assigned | UI → turn started | UI → second WS send | S3 reads |
 | --- | --- | ---: | ---: | ---: |
-| Neuf, pool activé, 1 | oui | 4,850 s | 7,043 s | 0 |
-| Reprise, pool activé, 1 | non | 5,914 s | 10,069 s | 0 |
-| Neuf, pool activé, 2 | non, renouvellement | 8,982 s | 10,968 s | 0 |
-| Reprise, pool activé, 2 | non | 5,558 s | 7,518 s | 0 |
-| Neuf, pool activé, 3 | oui | 4,833 s | 7,327 s | 0 |
-| Neuf, pool désactivé | non | 7,773 s | 15,064 s | 0 |
-| Reprise, pool désactivé | non | 4,353 s | 6,073 s | 0 |
+| New, pool enabled, 1 | yes | 4.850 s | 7.043 s | 0 |
+| Resume, pool enabled, 1 | no | 5.914 s | 10.069 s | 0 |
+| New, pool enabled, 2 | no, renewal | 8.982 s | 10.968 s | 0 |
+| Resume, pool enabled, 2 | no | 5.558 s | 7.518 s | 0 |
+| New, pool enabled, 3 | yes | 4.833 s | 7.327 s | 0 |
+| New, pool disabled | no | 7.773 s | 15.064 s | 0 |
+| Resume, pool disabled | no | 4.353 s | 6.073 s | 0 |
 
-Tous les tours donnent la réponse attendue. Le second couple avec pool utilise
-un autre compte ; les autres essais utilisent le même compte. Conserver le raté
-du pool dans la série : la VM précédente était prête à 17:26:21,423Z, elle expirait
-à 17:27:21,423Z, et le message est envoyé à 17:27:26,960Z pendant sa relève.
-Le correctif supprime cette expiration périodique ; son test prolongé reste à finir.
+All turns return the expected response. The second pair with pool uses another
+account; the other trials use the same account. Keep the pool miss in the
+series: the previous VM was ready at 17:26:21.423Z, expired at 17:27:21.423Z,
+and the message was sent at 17:27:26.960Z during its replacement. The fix
+removes this periodic expiration; its prolonged test remains to finish.
 
-Les trois reprises retrouvent 9, 11 et 5 blocs sur le cache disque, respectivement,
-avec zéro téléchargement S3. Leur initialisation Codex prend 760, 750 et 657 ms,
-contre 2,354–6,297 s dans la première série. La lecture distante cumulative de
-4,59–6,80 s disparaît ; le cache disque est la cause vérifiée de ces hits locaux.
-Les échantillons ne prouvent pas un percentile ni un gain constant de bout en bout.
-L'admission de compte prend 19–43 ms dans cinq essais, 309 ms au premier démarrage
-et 1 449 ms dans un autre : son verrou de préparation peut encore attendre un
-rafraîchissement de ce compte. Aucun de ces sept essais ne fait de refresh global
-synchrone ; cette variation reste distincte du broker invité.
+The three resumes hit 9, 11, and 5 blocks in the disk cache, respectively, with
+zero S3 downloads. Their Codex initialization takes 760, 750, and 657 ms,
+versus 2.354–6.297 s in the first series. The cumulative 4.59–6.80 s remote
+read disappears; the disk cache is the verified cause of these local hits. The
+samples do not prove a percentile or a constant end-to-end gain. Account
+admission takes 19–43 ms in five trials, 309 ms on the first startup, and
+1,449 ms in another: its preparation lock can still wait on a refresh for that
+account. None of these seven trials performs a global synchronous refresh; this
+variation remains distinct from the guest broker.
 
-Pour la reprise à 5,914 s, les phases séquentielles connues sont : 527 ms jusqu'au
-manager, 60 ms de préparation manager, 64 ms de préparation runner, 42 ms de
-transition vers le nœud, 560 ms de préparation disque, 2 330 ms de boot, 472 ms
-de préparation invitée, 266 ms de toolkit, 760 ms d'initialisation native, 3 ms
-de broker, 83 ms de login, 435 ms de reprise thread, 16 ms de lecture de l'historique
-et 39 ms de `turn/start`. Le résidu est de 257 ms pour les transitions et la
-notification observée. Les handlers MCP workspace observés prennent 0–2 ms,
-mais ils sont inclus dans les opérations natives ; ce n'est pas la mesure de
-tout le démarrage du client MCP. Le pool inutilisé y était aussi retiré avant
-le boot ; le nouveau chemin évite ce teardown lorsque la capacité le permet.
+For the 5.914 s resume, the known sequential phases are: 527 ms to the
+manager, 60 ms manager preparation, 64 ms runner preparation, 42 ms transition
+to the node, 560 ms disk preparation, 2,330 ms boot, 472 ms guest preparation,
+266 ms toolkit, 760 ms native initialization, 3 ms broker, 83 ms login, 435 ms
+thread resume, 16 ms history read, and 39 ms `turn/start`. The residual is
+257 ms for transitions and the observed notification. Observed workspace MCP
+handlers take 0–2 ms, but they are included in native operations; this is not
+a measurement of all MCP client startup. The unused pool was also retired there
+before boot; the new path avoids that teardown when capacity permits.
 
-Après la notification, 229 ms séparent le premier envoi WS, puis 3 926 ms
-séparent les deux envois. Le chemin natif attend la réponse de préchauffage avant
-la génération ; ce delta peut aussi inclure le catalogue modèles et le travail
-local. Il ne mesure pas le RTT et ne doit pas être attribué entièrement au réseau.
-La nouvelle instrumentation conserve le timer de handshake et les spans natifs
-`websocket.warmup=true/false`. Les spans de setup mesurent la construction du
-stream, pas l'attente complète de sa réponse. Un modèle simulé avec handshake de
-150 ms retrouve 154–155 ms ; il distingue les phases explicites et conserve les
-tokens MCP, le contexte et le même processus sur trois tours. L'attribution
-détaillée en production attend cette dernière image. Le span natif
-`responses_websocket.stream_request` dure jusqu'à la fin du worker de réponse :
-il retrouve 301 ms de préchauffage et 1 502 ms de génération avec des délais
-imposés de 300 et 1 500 ms. Les phases natives `startup_prewarm_*` donnent aussi
-la capture des outils, la construction du prompt, l'attente complète du warmup
-et l'attente du tour sur ce travail de fond. Elles se chevauchent ; elles ne
-s'additionnent pas. Cette validation fonctionnelle conserve le contexte, les
-droits MCP renouvelés et le même processus ; ce n'est pas un gain en production.
-L'écart d'horloge hôte/nœud
-mesuré sur une connexion persistante est d'environ 2 ms, avec 16–17 ms de RTT.
+After notification, 229 ms separate the first WS send, then 3,926 ms separate
+the two sends. The native path waits for the prewarm response before
+generation; this delta may also include the model catalog and local work. It
+does not measure RTT and must not be attributed entirely to the network. New
+instrumentation preserves the handshake timer and native
+`websocket.warmup=true/false` spans. Setup spans measure building the stream,
+not the full wait for its response. A simulated model with a 150 ms handshake
+reports 154–155 ms; it distinguishes explicit phases and keeps MCP tokens,
+context, and the same process across three turns. Detailed production
+attribution awaits this latest image. The native
+`responses_websocket.stream_request` span lasts until the response worker
+finishes: it reports 301 ms of prewarm and 1,502 ms of generation with imposed
+delays of 300 and 1,500 ms. Native `startup_prewarm_*` phases also report tool
+capture, prompt construction, full warmup wait, and turn wait on this
+background work. They overlap; they do not sum. This functional validation
+keeps context, renewed MCP permissions, and the same process; it is not a
+production gain. The host/node clock skew measured on a persistent connection
+is roughly 2 ms, with 16–17 ms RTT.
 
-Sur l'image `ba72f13`, la charge dure 303,38 s : 47 publications, 25 221 écritures
-durables, p99 23,27 ms, maximum 128,04 ms et zéro redémarrage intempestif.
-Les contrôles d'outage, pression, réouverture, restauration et récupération mémoire
-passent. L'émulateur Intel API 34 AOSP démarre puis reprend dans deux VM réelles.
-Ces validations ne sont pas présentées comme des mesures WAN de sauvegarde.
+On image `ba72f13`, the load lasts 303.38 s: 47 publications, 25,221 durable
+writes, p99 23.27 ms, maximum 128.04 ms, and zero unexpected restarts. Outage,
+pressure, reopen, restore, and memory-recovery checks pass. The Intel API 34
+AOSP emulator boots and then resumes in two real VMs. These validations are
+not presented as WAN backup measurements.
 
-Après suppression de la rotation périodique (`dec12b8`), une VM anonyme garde
-le même PID et reste prête sur 67 échantillons pendant 70,77 s. La charge avec
-pool actif dure ensuite 303,99 s : 47 publications, 25 017 écritures durables,
-p99 26,70 ms, maximum 235,56 ms et zéro redémarrage intempestif. Les contrôles
-de crash, restauration, outage et pression passent. Le probe de ballon est
-isolé dans un seul slot physique afin que le compteur cgroup partagé n'inclue
-pas une nouvelle VM anonyme : 521 441 280 octets récupérés, avec les assertions
-inchangées. Les résultats bruts sont des assets de la release regroupée ; la
-dernière image de release reste à qualifier avant le tag.
+After removing periodic rotation (`dec12b8`), an anonymous VM keeps the same
+PID and remains ready across 67 samples over 70.77 s. Load with the active pool
+then lasts 303.99 s: 47 publications, 25,017 durable writes, p99 26.70 ms,
+maximum 235.56 ms, and zero unexpected restarts. Crash, restore, outage, and
+pressure checks pass. The balloon probe is isolated in a single physical slot
+so that the shared cgroup counter does not include a new anonymous VM:
+521,441,280 bytes reclaimed, with assertions unchanged. Raw results are assets
+of the bundled release; the final release image remains to be qualified before
+tagging.
 
-### Surcoût disque pendant l'exécution
+### Disk overhead during execution
 
-Le vrai dépôt Leo Agent Manager (846 fichiers suivis) est exécuté dans quatre
-VM avec la même image : journal, direct, direct, journal ; trois rounds par VM.
-Le disque direct ext4 est servi par virtio en Writeback avec flush invité. Le
-journal vhost garde ses acquittements durables. Boot, imports, préparation du
-dépôt et cache npm sont hors des intervalles mesurés. Le cache npm et le lock
-sont identiques : 650 entrées, dépendances de développement incluses, installation
-offline sans scripts de cycle de vie. Pas de compte, modèle, S3 ou réseau mesuré.
+The real Leo Agent Manager repository (846 tracked files) runs inside four VMs
+with the same image: journal, direct, direct, journal; three rounds per VM. The
+direct ext4 disk is served by virtio in Writeback with guest flush. The vhost
+journal keeps its durable acknowledgments. Boot, imports, repository
+preparation, and npm cache are outside measured intervals. The npm cache and
+lock are identical: 650 entries, dev dependencies included, offline install
+without lifecycle scripts. No account, model, S3, or network is measured.
 
-| Opération | Journal | Disque direct |
+| Operation | Journal | Direct disk |
 | --- | ---: | ---: |
-| fsync d'écritures de 4 Kio, médiane des p50 par round | 11,09 ms | 7,25 ms |
-| fdatasync, même agrégation | 3,53 ms | 3,59 ms |
-| Création, fsync fichier, rename, fsync répertoire | 18,46 ms | 14,34 ms |
-| git status après npm, même agrégation | 2,23 ms | 2,28 ms |
-| npm ci, médiane des six rounds | 2,55 s | 2,58 s |
+| fsync of 4 KiB writes, median of per-round p50s | 11.09 ms | 7.25 ms |
+| fdatasync, same aggregation | 3.53 ms | 3.59 ms |
+| Create, file fsync, rename, directory fsync | 18.46 ms | 14.34 ms |
+| git status after npm, same aggregation | 2.23 ms | 2.28 ms |
+| npm ci, median of six rounds | 2.55 s | 2.58 s |
 
-Le surcoût fsync est de 3,84 ms (~53 %), et celui des petits fichiers durables
-de 4,11 ms (~29 %). Les p99 fsync par round sont de 15,97–37,02 ms pour le
-journal et 8,44–14,49 ms en direct. Le maximum journal atteint 813,59 ms, contre
-39,49 ms en direct ; le premier npm journal prend 7,11 s. Ces essais lents restent
-dans les résultats. Ils demandent une attribution séparée de la contention hôte
-et des barrières de durabilité ; aucune absence de surcoût général n'est déduite
-des médianes proches de git/npm. Les tests de charge et de crash restent une
-qualification distincte. Les dumps et harnais volumineux restent hors dépôt.
+fsync overhead is 3.84 ms (~53%), and small durable files overhead is 4.11 ms
+(~29%). Per-round fsync p99s are 15.97–37.02 ms for the journal and
+8.44–14.49 ms for direct. The journal maximum reaches 813.59 ms, versus
+39.49 ms for direct; the first journal npm takes 7.11 s. These slow trials stay
+in the results. They require separate attribution of host contention and
+durability barriers; no absence of general overhead is inferred from the close
+git/npm medians. Load and crash tests remain a separate qualification. Large
+dumps and harnesses stay outside the repository.
 
-Pour ce chantier de performance, regrouper les changements : une nouvelle
-release exige un gain mesuré sur le chemin intégré, avec une image qualifiée.
-Un prototype, une instrumentation ou un nettoyage documentaire seul ne déclenche
-pas de release. Conserver uniquement les résumés et décisions dans les ADR,
-et publier les échantillons volumineux en assets.
+For this performance work, batch changes: a new release requires a measured
+gain on the integrated path, with a qualified image. A prototype,
+instrumentation, or documentation cleanup alone does not trigger a release.
+Keep only summaries and decisions in ADRs, and publish large samples as assets.

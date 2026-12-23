@@ -9,49 +9,49 @@ for current behavior.
 
 | ADR | Decision |
 | --- | --- |
-| 0001 | [Préserver la reprise et les livrables partagés lors de l’archivage](0001-conversation-archives-and-shared-deliverables.md) |
-| 0002 | [Déplacer une conversation par pause et reprise](0002-conversation-movement-by-pause-and-resume.md) |
-| 0003 | [Conserver Firecracker et différer le GPU](0003-defer-gpu-until-direct-firecracker-support.md) |
-| 0004 | [Disque local et sauvegarde incrémentale asynchrone](0004-local-disk-asynchronous-incremental-backup.md) |
-| 0005 | [Suivre les blocs écrits avec dm-era dans l'invité](0005-guest-dm-era-write-tracking.md) |
-| 0006 | [Cache disque transparent et archivage distinct](0006-transparent-disk-cache-and-separate-archives.md) |
-| 0007 | [Disques à la demande et journal local durable](0007-demand-paged-disks-with-durable-local-journal.md) |
-| 0008 | [Publication du disque courant sans archives](0008-current-disk-publication-without-archives.md) |
-| 0009 | [Disques S3 obligatoires sur toutes les nodes](0009-s3-backed-disks-required-on-every-node.md) |
-| 0010 | [Blocs S3 partagés et objets immuables](0010-shared-block-incarnations.md) |
-| 0011 | [Journal local segmenté et transitions de protection confirmées](0011-segmented-local-journal.md) |
-| 0012 | [Slots et budgets partagés par node](0012-shared-node-budgets.md) |
+| 0001 | [Preserve resumption and shared deliverables during archiving](0001-conversation-archives-and-shared-deliverables.md) |
+| 0002 | [Move a conversation by pause and resume](0002-conversation-movement-by-pause-and-resume.md) |
+| 0003 | [Keep Firecracker and defer GPU](0003-defer-gpu-until-direct-firecracker-support.md) |
+| 0004 | [Local disk and asynchronous incremental backup](0004-local-disk-asynchronous-incremental-backup.md) |
+| 0005 | [Track written blocks with dm-era in the guest](0005-guest-dm-era-write-tracking.md) |
+| 0006 | [Transparent disk cache and separate archiving](0006-transparent-disk-cache-and-separate-archives.md) |
+| 0007 | [Demand-paged disks and durable local journal](0007-demand-paged-disks-with-durable-local-journal.md) |
+| 0008 | [Current disk publication without archives](0008-current-disk-publication-without-archives.md) |
+| 0009 | [S3-backed disks required on every node](0009-s3-backed-disks-required-on-every-node.md) |
+| 0010 | [Shared S3 blocks and immutable objects](0010-shared-block-incarnations.md) |
+| 0011 | [Segmented local journal and confirmed protection transitions](0011-segmented-local-journal.md) |
+| 0012 | [Shared slots and budgets per node](0012-shared-node-budgets.md) |
 | 0013 | [Managed tools without the native Codex plugin catalog](0013-managed-tools-without-native-plugin-catalog.md) |
 | 0014 | [Boot without unused physical-device probes](0014-boot-without-unused-device-probes.md) |
 | 0015 | [Initialize empty Codex schemas in the image](0015-codex-schema-templates.md) |
-| 0016 | [Réserver l'espace des écritures sans sérialiser leur I/O](0016-pending-write-headroom.md) |
-| 0017 | [Partager les synchronisations du journal entre écritures en attente](0017-durable-journal-groups.md) |
-| 0018 | [Transport disque direct et restitution de la RAM partagée](0018-direct-block-queues-and-shared-ram.md) |
-| 0019 | [VM pré-démarrées avec Codex prêt](0019-booted-vms-with-ready-codex.md) |
-| 0020 | [0020 — Bounded CPU-paused conversation retention](0020-paused-conversation-retention.md) |
+| 0016 | [Reserve space for writes without serializing their I/O](0016-pending-write-headroom.md) |
+| 0017 | [Share journal syncs across pending writes](0017-durable-journal-groups.md) |
+| 0018 | [Direct block transport and shared RAM return](0018-direct-block-queues-and-shared-ram.md) |
+| 0019 | [Pre-booted VMs with ready Codex](0019-booted-vms-with-ready-codex.md) |
+| 0020 | [Bounded CPU-paused conversation retention](0020-paused-conversation-retention.md) |
 | 0021 | [Final publication without blocking the next turn](0021-final-publication-without-blocking-the-next-turn.md) |
-| 0022 | [Transport ublk optionnel et VMGenID](0022-optional-ublk-transport-and-vmgenid.md) |
-| 0023 | [Sauvegardes périodiques sans gel du guest](0023-periodic-journal-capture-without-guest-freeze.md) |
-| 0024 | [Templates anonymes avec mémoire privée partagée](0024-anonymous-snapshots-with-private-guest-memory.md) |
-| 0025 | [Pool borné pour les arrivées simultanées](0025-bounded-pool-for-simultaneous-arrivals.md) |
-| 0026 | [Codex : conserver WebSocket après comparaison HTTP](0026-codex-transport-first-output.md) |
+| 0022 | [Optional ublk transport and VMGenID](0022-optional-ublk-transport-and-vmgenid.md) |
+| 0023 | [Periodic backups without freezing the guest](0023-periodic-journal-capture-without-guest-freeze.md) |
+| 0024 | [Anonymous templates with shared private memory](0024-anonymous-snapshots-with-private-guest-memory.md) |
+| 0025 | [Bounded pool for simultaneous arrivals](0025-bounded-pool-for-simultaneous-arrivals.md) |
+| 0026 | [Codex: keep WebSocket after HTTP comparison](0026-codex-transport-first-output.md) |
 | 0027 | [One journal reader for a stopped-disk publication transfer](0027-stopped-disk-publication-reader.md) |
-| 0028 | [Installations autonomes, accessibles uniquement par le service officiel](0028-autonomous-installations-behind-the-official-service.md) |
-| 0029 | [Partage d’une installation entière, sans conversations privées](0029-sharing-whole-installations.md) |
-| 0030 | [Récupération avant la limite de RAM partagée, et reprise des VM tuées](0030-reclaim-before-the-shared-memory-limit.md) |
-| 0031 | [Préchauffage borné et récupération des images runtime](0031-runtime-cache-and-warmup-failures.md) |
-| 0032 | [Un seul processus officiel de relais avant coordination distribuée](0032-single-official-relay-process.md) |
-| 0033 | [Connexion directe quand le réseau le permet, relais de secours sinon](0033-direct-connection-with-relay-fallback.md) |
-| 0034 | [Cairn et Beacon avant la première release](0034-cairn-and-beacon-before-release.md) |
-| 0035 | [Canal MCP local à la VM, relayé par vsock](0035-vm-local-mcp-channel.md) |
+| 0028 | [Autonomous installations reachable only through the official service](0028-autonomous-installations-behind-the-official-service.md) |
+| 0029 | [Share whole installations without private conversations](0029-sharing-whole-installations.md) |
+| 0030 | [Reclaim before the shared RAM limit, and resume killed VMs](0030-reclaim-before-the-shared-memory-limit.md) |
+| 0031 | [Bounded warmup and runtime image recovery](0031-runtime-cache-and-warmup-failures.md) |
+| 0032 | [Single official relay process before distributed coordination](0032-single-official-relay-process.md) |
+| 0033 | [Direct connection when the network allows, relay fallback otherwise](0033-direct-connection-with-relay-fallback.md) |
+| 0034 | [Cairn and Beacon before the first release](0034-cairn-and-beacon-before-release.md) |
+| 0035 | [VM-local MCP channel relayed over vsock](0035-vm-local-mcp-channel.md) |
 | 0036 | [Compression of immutable disk objects](0036-compressed-immutable-disk-objects.md) |
 | 0037 | [Native execution behind coding-agent adapters](0037-coding-agent-execution-adapters.md) |
 | 0038 | [Luau installation plugins and explicit external bot delegation](0038-luau-installation-plugins-and-external-bot-delegation.md) |
 | 0039 | [Wait for required pull-request checks at an exact head](0039-required-pr-check-waits.md) |
-| 0040 | [0040 — Durable exclusive node reservations](0040-exclusive-node-reservations.md) |
+| 0040 | [Durable exclusive node reservations](0040-exclusive-node-reservations.md) |
 | 0041 | [Immediate permanent conversation deletion](0041-immediate-conversation-deletion.md) |
 | 0042 | [OpenCode through native sessions and model-provider API keys](0042-opencode-api-key-integration.md) |
-| 0043 | [Diagnostics de performances Android envoyés à Beacon par défaut](0043-client-performance-telemetry.md) |
+| 0043 | [Android performance diagnostics sent to Beacon by default](0043-client-performance-telemetry.md) |
 | 0044 | [Public outbound UDP from agent microVMs](0044-public-outbound-udp.md) |
 | 0045 | [Declarative plugin contributions and declared programs](0045-declarative-plugin-contributions.md) |
 | 0046 | [Plugin transports and setup forms in Luau](0046-plugin-transports-and-forms-in-luau.md) |
@@ -59,9 +59,9 @@ for current behavior.
 | 0048 | [Durable discard for current and retained guest images](0048-durable-discard-for-retained-guests.md) |
 | 0049 | [Plugin-owned program installation and JSON/TOML manifests](0049-plugin-program-installers-and-toml-manifests.md) |
 | 0050 | [Trusted native execution alongside Firecracker](0050-trusted-native-execution.md) |
-| 0051 | [Toutes les permissions d’un agent se règlent sur sa page](0051-agent-centric-permissions.md) |
+| 0051 | [All agent permissions are configured on the agent page](0051-agent-centric-permissions.md) |
 | 0052 | [Native workspaces use the VM journal through host ublk](0052-native-ublk-workspaces-and-idle-eviction.md) |
-| 0053 | [GitHub devient un plugin livré avec Cairn](0053-github-as-a-bundled-plugin.md) |
+| 0053 | [GitHub as a bundled Cairn plugin](0053-github-as-a-bundled-plugin.md) |
 | 0054 | [Existing conversations can explicitly migrate between Linux backends](0054-explicit-conversation-backend-migration.md) |
 | 0055 | [ublk as the sole VM block transport](0055-ublk-only-vm-storage.md) |
 | 0056 | [Generic plugin OAuth, private transfers and Gmail](0056-plugin-oauth-file-transfers-and-gmail.md) |
@@ -69,47 +69,47 @@ for current behavior.
 | 0058 | [Prepared native project bases use sealed journal segments](0058-prepared-native-project-bases.md) |
 | 0059 | [Delegated tasks across coding agents and models](0059-delegated-tasks.md) |
 | 0060 | [Grouped wait conditions](0060-grouped-wait-conditions.md) |
-| 0061 | [Un seul pool de comptes pour tous les agents de code](0061-one-account-pool-for-coding-agents.md) |
+| 0061 | [One account pool for all coding agents](0061-one-account-pool-for-coding-agents.md) |
 | 0062 | [Verified block cache and active synchronization budget](0062-verified-block-cache-and-active-backup-budget.md) |
 | 0063 | [Bounded recovery after transient agent failures](0063-bounded-agent-error-recovery.md) |
-| 0064 | [Accès explicite d’un agent à l’installation courante](0064-opt-in-installation-tools-for-agents.md) |
+| 0064 | [Opt-in agent access to the current installation](0064-opt-in-installation-tools-for-agents.md) |
 | 0065 | [Durable conversation wakeups](0065-durable-conversation-wakeups.md) |
-| 0066 | [Slugs lisibles pour les installations et les conversations](0066-readable-workspace-urls.md) |
+| 0066 | [Readable slugs for installations and conversations](0066-readable-workspace-urls.md) |
 | 0067 | [Durable conditions for conversation continuation](0067-durable-condition-waits.md) |
 | 0068 | [Owner-chosen agents for bot delegation](0068-owner-chosen-agents-for-bot-delegation.md) |
-| 0069 | [Nodes mises en relation par Beacon, sans adresse](0069-nodes-introduced-by-beacon.md) |
+| 0069 | [Nodes introduced by Beacon, without addresses](0069-nodes-introduced-by-beacon.md) |
 | 0070 | [Automatic bounded native disk growth](0070-automatic-native-disk-growth.md) |
 | 0071 | [Managed plugin program caches](0071-managed-plugin-program-caches.md) |
 | 0072 | [Fast journal recovery and receipt reconciliation](0072-fast-journal-recovery-and-receipt-reconciliation.md) |
 | 0073 | [Automatic placement with per-agent node priorities](0073-automatic-agent-placement.md) |
-| 0074 | [Un outil Cairn commun pour les questions des agents](0074-common-agent-question-tool.md) |
-| 0075 | [Hooks de plugins, règles sans code et droits restreints par ressource](0075-plugin-hooks-rules-and-scoped-grants.md) |
-| 0076 | [Transferts directs de stockage confiés aux nodes](0076-direct-node-storage-transfers.md) |
+| 0074 | [Common Cairn tool for agent questions](0074-common-agent-question-tool.md) |
+| 0075 | [Plugin hooks, codeless rules and resource-scoped grants](0075-plugin-hooks-rules-and-scoped-grants.md) |
+| 0076 | [Direct node storage transfers](0076-direct-node-storage-transfers.md) |
 | 0077 | [Native close with independent backend namespaces](0077-native-close-with-independent-backend-namespaces.md) |
-| 0078 | [La sémantique de la timeline appartient à Cairn](0078-cairn-timeline.md) |
-| 0079 | [Une configuration native commune aux deux modes d’édition](0079-native-coding-agent-configuration.md) |
-| 0080 | [Les tours de plan sont bornés par Cairn, pas par le modèle](0080-plan-turns.md) |
+| 0078 | [Timeline semantics belong to Cairn](0078-cairn-timeline.md) |
+| 0079 | [Shared native configuration for both edit modes](0079-native-coding-agent-configuration.md) |
+| 0080 | [Plan turns are bounded by Cairn, not by the model](0080-plan-turns.md) |
 | 0081 | [Side questions use Claude Code's native side mechanism; Codex stays unavailable](0081-native-side-questions.md) |
 | 0082 | [Explicit backend moves reuse VM disks](0082-move-vm-disks-between-execution-backends.md) |
-| 0083 | [Disques de conversation locaux à leur node, sans S3](0083-local-conversation-disks-without-s3.md) |
+| 0083 | [Local conversation disks without S3](0083-local-conversation-disks-without-s3.md) |
 | 0084 | [Drain native filesystem access per attempt](0084-native-attempt-access-drain.md) |
 | 0085 | [Managed administrator Docker lifecycle](0085-managed-administrator-docker-lifecycle.md) |
 | 0086 | [Attribute native filesystem holders before physical retirement](0086-native-filesystem-holder-recovery.md) |
 | 0087 | [Isolate native physical disk cleanup from execution availability](0087-isolated-native-disk-cleanup.md) |
-| 0088 | [Répertoires natifs et images VM locales sans transport applicatif](0088-native-directories-and-direct-vm-images.md) |
+| 0088 | [Native directories and local VM images without application transport](0088-native-directories-and-direct-vm-images.md) |
 | 0089 | [Background jobs and live environment waits](0089-background-jobs-and-live-environment-waits.md) |
-| 0090 | [Antigravity par la CLI `agy`, bornée par des hooks de Cairn](0090-antigravity-coding-agent.md) |
+| 0090 | [Antigravity through the `agy` CLI, bounded by Cairn hooks](0090-antigravity-coding-agent.md) |
 | 0091 | [Failed turns return unsent messages](0091-failed-turns-return-unsent-messages.md) |
 | 0092 | [Instant native environment start](0092-instant-native-environment-start.md) |
 | 0093 | [Side questions use each engine's own side mechanism, qualified per release](0093-engine-side-questions.md) |
-| 0094 | [Les programmations sont des règles de hook déclenchées par l’Horloge](0094-programmations-as-clock-hook-rules.md) |
-| 0095 | [Démarrer ou orienter par clé, une fois par clé de déduplication](0095-start-or-steer-by-key-with-deduplication.md) |
+| 0094 | [Schedules are Clock hook rules](0094-programmations-as-clock-hook-rules.md) |
+| 0095 | [Start or steer by key, once per deduplication key](0095-start-or-steer-by-key-with-deduplication.md) |
 | 0096 | [Remove restorable trash](0096-remove-restorable-trash.md) |
-| 0097 | [L'activité des outils arrive résumée ; le détail se lit à l'ouverture](0097-summarized-activity-on-the-conversation-wire.md) |
-| 0098 | [Forker une conversation à partir de ses messages](0098-conversation-forks.md) |
-| 0099 | [La fin d'un tour vaut achèvement ; seul le blocage se déclare](0099-implicit-completion.md) |
-| 0100 | [Partager automatiquement le débit du pool natif](0100-native-io-sharing.md) |
-| 0101 | [Navigateur Patchright fourni par Cairn et profils persistants chiffrés](0101-patchright-browser-for-agents.md) |
+| 0097 | [Tool activity arrives summarized; details load on open](0097-summarized-activity-on-the-conversation-wire.md) |
+| 0098 | [Fork a conversation from its messages](0098-conversation-forks.md) |
+| 0099 | [Implicit completion at turn end; only blocking is declared](0099-implicit-completion.md) |
+| 0100 | [Automatically share native pool throughput](0100-native-io-sharing.md) |
+| 0101 | [Cairn-provided Patchright browser and encrypted persistent profiles](0101-patchright-browser-for-agents.md) |
 
 ## Renumbered collisions
 

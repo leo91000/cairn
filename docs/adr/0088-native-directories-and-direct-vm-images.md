@@ -1,111 +1,104 @@
-# Répertoires natifs et images VM locales sans transport applicatif
+# Native directories and local VM images without application-level transport
 
-[ADR-0100 sur le partage automatique du débit](0100-native-io-sharing.md) remplace uniquement les plafonds IO fixes des exécutions natives.
+[ADR-0100 on automatic throughput sharing](0100-native-io-sharing.md) supersedes only the fixed IO caps of native executions.
 
-Décision demandée par Léo le 14 novembre 2026. Cette décision remplace la partie
-format/transport de l’[ADR-0083](0083-local-conversation-disks-without-s3.md), les
-journaux et les bases préparées de l’[ADR-0052](0052-native-ublk-workspaces-and-idle-eviction.md),
-ainsi que l’obligation ublk de l’[ADR-0055](0055-ublk-only-vm-storage.md).
-L’environnement reste local à sa node. L’expiration configurable, les confirmations
-de changement de node et de révocation, la corbeille, l’historique et les artefacts
-conservent leurs contrats. La suppression de S3 ne désactive pas la rétention.
+Decision requested by Léo on November 14, 2026. This decision supersedes the
+format/transport part of [ADR-0083](0083-local-conversation-disks-without-s3.md),
+the journals and prepared bases of
+[ADR-0052](0052-native-ublk-workspaces-and-idle-eviction.md), and the ublk
+requirement of [ADR-0055](0055-ublk-only-vm-storage.md). The environment remains
+local to its node. Configurable expiration, node-move and revocation confirmations,
+the trash, history, and artifacts retain their contracts. Removing S3 does not
+disable retention.
 
-Une exécution native utilise un répertoire privé retenu pour ses fichiers, son
-home, ses données Docker et son temporaire géré. Le contrôleur conserve ses
-métadonnées de contrôle sur un système de fichiers distinct du pool de données : un environnement plein
-doit encore pouvoir reprendre, appliquer une capacité accordée et libérer ses
-fichiers. La première implémentation vise un système de fichiers ext4 dédié, avec
-quotas de projet effectivement appliqués, monté sous `state/native-data`.
-Les répertoires de conversation y sont ordinaires ; aucun montage ni périphérique
-n’est créé pour un nouvel environnement. Le compteur de projets, les reçus et les
-intentions de nettoyage restent sur le système de fichiers de contrôle. Les
-limites d’inodes utilisent la géométrie réelle du pool, et son épuisement ne peut
-pas empêcher le contrôleur de consigner une expiration. Les limites de blocs et d’inodes sont
-imposées par le noyau ; les cgroups ne bornent pas l’espace occupé. La comptabilité
-partagée utilise les octets alloués et les crédits d’appartenance vérifiés, sans
-facturer les trous d’un fichier sparse comme des blocs physiques.
+A native execution uses a retained private directory for its files, home, Docker
+data, and managed temporary storage. The controller keeps its control metadata on
+a filesystem separate from the data pool: a full environment must still be able to
+resume, apply a granted capacity, and free its files. The first implementation
+targets a dedicated ext4 filesystem, with actively enforced project quotas,
+mounted under `state/native-data`. Conversation directories there are ordinary; no
+mount or device is created for a new environment. The project counter, receipts,
+and cleanup intents remain on the control filesystem. Inode limits use the pool's
+real geometry, and exhausting it cannot prevent the controller from recording an
+expiration. Block and inode limits are enforced by the kernel; cgroups do not
+bound occupied space. Shared accounting uses allocated bytes and verified
+ownership credits, without billing sparse-file holes as physical blocks.
 
-La VM reçoit directement un fichier ext4 local sur son interface bloc Firecracker.
-Sa taille borne sa capacité. Pendant que le VMM peut écrire, une réservation
-locale facture toute cette capacité au budget partagé, même si le fichier reste
-sparse ou si le guest effectue un discard. Le budget distingue ces promesses des
-octets physiquement alloués. Une époque d’admission fige l’enveloppe physique hors
-écritures des VM. Elle mémorise la réserve initiale pour appliquer la réserve
-courante à toute nouvelle admission et observation, sans prêter les trous des
-images actives. Une ancienne époque sans cette donnée refuse de nouvelles
-écritures jusqu’au retrait de ses propriétaires ; aucun contenu retenu n’est
-effacé. Une surveillance séparée suspend ou arrête les écritures si la
-réserve physique devient indisponible. Le démarrage surveille cette même réserve
-avant de lancer le VMM et toutes les 250 ms pendant l’attente du guest, puis
-jusqu’à la publication du lien vers l’exécution. Une observation invalide ou
-vieille de plus de cinq secondes échoue fermée ; le VMM est arrêté, récolté et
-son image synchronisée avant libération. La surveillance de l’exécution prend
-ensuite le relais. Une surveillance liée au pidfd du VMM reste active pendant
-son préchauffage, son attente anonyme et ses exécutions : une observation invalide
-ou périmée arrête ce processus précis. Une VM encore anonyme est également
-arrêtée si la réserve devient insuffisante, sans attendre le nettoyage d’une autre
-VM dans le pool. Après attribution, la suspension de l’exécution traite cette
-pression récupérable. Son propriétaire conserve les
-verrous jusqu’à sa sortie confirmée et la synchronisation de l’image. L’admission peut attendre malgré une faible
-occupation des images. Avant de refuser une promesse d’écriture demandée par une
-exécution, elle récupère les promesses des VM inactives éligibles, y compris la VM
-anonyme préparée et les conversations retenues. Chaque VMM est arrêté et son
-image synchronisée avant cette libération ; les images de conversation restent
-retenues. Les promesses des exécutions actives ne sont jamais reprises. Après arrêt confirmé et flush terminé, elle libère la
-promesse inutilisée ; l’image retenue est alors facturée à son allocation réelle. L’image est retenue après arrêt, et la même node la
-rouvre au tour suivant. Aucun journal applicatif, transport ublk, copie distante ou
-consolidation périodique ne s’interpose entre ces nouveaux environnements et leur
-système de fichiers. Les caches de projets natifs sont des arbres de fichiers
-vérifiés ; leur copie privée n’emprunte pas l’autorité d’une autre conversation.
+The VM directly receives a local ext4 file on its Firecracker block interface.
+Its size bounds its capacity. While the VMM can write, a local reservation bills
+this entire capacity to the shared budget, even if the file remains sparse or the
+guest performs a discard. The budget distinguishes these promises from physically
+allocated bytes. An admission epoch freezes the physical envelope outside VM
+writes. It records the initial reserve so that the current reserve is enforced for
+every new admission and observation, without lending out holes in active images.
+An old epoch without this datum refuses new writes until its owners are retired;
+no retained content is deleted. A separate monitor suspends or stops writes if the
+physical reserve becomes unavailable. Startup monitors this same reserve before
+launching the VMM and every 250 ms while waiting for the guest, then until the
+link to the execution is published. An invalid observation or one older than five
+seconds fails closed; the VMM is stopped, reaped, and its image synced before
+release. Execution monitoring then takes over. A monitor tied to the VMM's pidfd
+stays active during its warmup, anonymous wait, and executions: an invalid or
+stale observation stops that specific process. A still-anonymous VM is also
+stopped if the reserve becomes insufficient, without waiting for another VM in the
+pool to be cleaned up. After assignment, execution suspension handles this
+recoverable pressure. Its owner holds the locks until its confirmed exit and image
+sync. Admission may wait despite low image occupancy. Before refusing a write
+promise requested by an execution, it reclaims promises from eligible idle VMs,
+including the prepared anonymous VM and retained conversations. Each VMM is
+stopped and its image synced before this release; conversation images stay
+retained. Promises of active executions are never reclaimed. After confirmed stop
+and completed flush, it releases the unused promise; the retained image is then
+billed at its real allocation. The image is retained after stop, and the same node
+reopens it on the next turn. No application journal, ublk transport, remote copy,
+or periodic consolidation sits between these new environments and their
+filesystem. Native project caches are verified directory trees; their private copy
+does not borrow another conversation's authority.
 
-Les limites CPU, RAM et processus restent des cgroups systemd. Le contrôleur exige
-aussi le contrôleur IO et applique une limite de lecture et d’écriture de 64 MiB/s
-par exécution sur le système de fichiers du travail, sous un plafond partagé de
-256 MiB/s. Ces plafonds sont distincts de la priorité relative IO et du quota de
-stockage. Leur qualification doit vérifier les valeurs réellement appliquées.
+CPU, RAM, and process limits remain systemd cgroups. The controller also requires
+the IO controller and applies a 64 MiB/s read and write limit per execution on the
+work filesystem, under a shared cap of 256 MiB/s. These caps are distinct from
+relative IO priority and the storage quota. Their qualification must verify the
+actually applied values.
 
-Arrêter une exécution ferme ses processus, ses conteneurs attribués et ses
-ressources temporaires, tout en retenant les fichiers nécessaires à une reprise.
-Le cgroup principal vide ne suffit pas à prouver l’arrêt de consommateurs gérés
-par un autre service, notamment le Docker administrateur. L’appartenance doit
-être conservée et revérifiée avant toute action ; un PID ou numéro de périphérique
-historique ne constitue jamais cette preuve. Une clôture incertaine conserve
-l’ownership et une erreur observable, avec reprise du nettoyage.
+Stopping an execution closes its processes, assigned containers, and temporary
+resources, while retaining the files needed for resumption. An empty main cgroup
+does not prove that consumers managed by another service, notably administrator
+Docker, have stopped. Ownership must be preserved and re-verified before any
+action; a historical PID or device number is never such proof. An uncertain
+closure retains ownership and an observable error, with cleanup retried.
 
-L’expiration ou la suppression de l’environnement efface ensuite ses répertoires,
-images, volumes et données Docker privées ainsi que les restes techniques
-attribués. La file durable et ses reçus de retraite restent idempotents après crash,
-redémarrage ou retour d’une node hors ligne. Un reçu d’un ancien environnement ne
-peut pas effacer le suivant. Les petits reçus d’idempotence et les inodes de verrou
-restent volontairement conservés : les retirer rendrait possibles une répétition
-destructrice ou deux propriétaires concurrents. Les caches partagés de projets
-restent soumis à leur budget propre ; ils n’appartiennent pas au travail privé
-d’une conversation.
+Environment expiration or deletion then erases its directories, images, volumes,
+and private Docker data along with assigned technical leftovers. The durable
+queue and its retirement receipts remain idempotent across crashes, restarts, or
+an offline node returning. A receipt from an old environment cannot erase the
+next one. Small idempotency receipts and lock inodes are deliberately retained:
+removing them would allow destructive repetition or two concurrent owners. Shared
+project caches remain subject to their own budget; they do not belong to a
+conversation's private work.
 
-Les journaux locaux existants ne sont pas déclarés vides. Leur conversion garde
-la source jusqu’à la vérification complète et à la publication durable du format
-remplaçant. Pour une VM, les octets exportés sont comparés à la source avant
-vérification ext4 et bascule vers l’image. Tant que la source peut subsister,
-le marqueur de conversion lie le système de fichiers, l’inode et le digest complet
-de l’image vérifiée. Une reprise valide cette preuve avant tout fsck, croissance
-ou effacement de source. L’effacement devient durable avant le retrait de la
-preuve et avant de confier l’image mutable au VMM. Une preuve absente dans un
-état mixte ou un remplacement modifié est refusé en conservant la source ; ces
-formats de développement ne sont pas réparés par une perte silencieuse.
-Pour le natif, le chemin de compatibilité
-sert seulement à copier et vérifier les fichiers retenus avant de retirer l’ancien
-transport. Toute phase interrompue doit être rejouable ; les anciens fichiers ne
-sont effacés qu’après la bascule durable. Un format inconnu ou une source manquante
-est refusé explicitement, sans initialiser silencieusement un environnement vide.
-Le retour à l’ancien format exige une sauvegarde ; aucun déploiement de cette
-migration en production n’est autorisé par cette implémentation.
+Existing local journals are not declared empty. Their conversion keeps the source
+until full verification and durable publication of the replacement format. For a
+VM, the exported bytes are compared against the source before ext4 verification
+and switching to the image. While the source may remain, the conversion marker
+binds the filesystem, inode, and full digest of the verified image. Resumption
+validates this proof before any fsck, growth, or source deletion. Deletion becomes
+durable before removing the proof and before handing the mutable image to the VMM.
+A missing proof in a mixed state or a modified replacement is refused while
+keeping the source; these development formats are not repaired through silent loss.
+For native, the compatibility path is used only to copy and verify retained files
+before removing the old transport. Any interrupted phase must be replayable; old
+files are deleted only after the durable switch. An unknown format or missing
+source is explicitly refused, without silently initializing an empty environment.
+Rolling back to the old format requires a backup; no production deployment of
+this migration is authorized by this implementation.
 
-Le merge exige les qualifications natives et VM sur infrastructure jetable,
-plusieurs cycles création/écriture/arrêt/reprise/expiration, les cas quota et
-ENOSPC, arrêt forcé, crash, consommateurs Docker survivants et nettoyage retardé.
-Les mesures comparent une référence exacte aux nouveaux chemins : octets logiques
-et alloués, lectures froides/chaudes, écritures et CPU, avec commandes et conditions
-de l’hôte. Elles restent locales, sans inférence sur une latence réseau de production.
+Merging requires native and VM qualifications on disposable infrastructure,
+several create/write/stop/resume/expire cycles, quota and ENOSPC cases, forced
+stop, crash, surviving Docker consumers, and delayed cleanup. Measurements compare
+an exact reference against the new paths: logical and allocated bytes, cold/warm
+reads, writes, and CPU, with commands and host conditions. They remain local,
+with no inference about production network latency.
 
 Ext4 project hard limits apply to processes without `CAP_SYS_RESOURCE`.
 [Linux quota enforcement](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/quota/dquot.c)
@@ -130,61 +123,58 @@ are sampled separately; unobserved allocation debits survive accounting refreshe
 An admission failure retains existing work and stops further writes. Cache
 extraction uses the same checks instead of a fixed free-space allowance.
 
-Les bases natives préparées deviennent des modèles de répertoires vérifiés,
-remplaçant le clonage par préfixe de journal de l’[ADR-0058](0058-prepared-native-project-bases.md).
-Chaque environnement reçoit des fichiers privés ; la copie et sa vérification
-créent des inodes et ont un coût à mesurer face à l’extraction ZIP. Un lien de
-contrôle nommant la clé du cache et l’exécution sert à la fois d’intention durable
-et de pin du cache. Il survit au nettoyage des pins temporaires d’exécution.
-Une copie interrompue reprend son arbre partiel privé ; un renommage terminé
-est vérifié sans écrasement. Après publication durable du format, le nettoyage
-d’une intention résiduelle conserve les modifications utilisateur ultérieures.
-Les temporaires et les données Docker éphémères sont aussi retirés lors de la
-récupération d’une exécution interrompue, avant son acquittement.
+Prepared native project bases become verified directory templates, replacing the
+journal-prefix cloning of [ADR-0058](0058-prepared-native-project-bases.md). Each
+environment receives private files; copying and verifying them create inodes and
+have a cost to measure against ZIP extraction. A control link naming the cache key
+and execution serves as both durable intent and cache pin. It survives cleanup of
+temporary execution pins. An interrupted copy resumes its private partial tree; a
+completed rename is verified without overwriting. After durable format
+publication, cleanup of a residual intent preserves subsequent user
+modifications. Temporaries and ephemeral Docker data are also removed during
+recovery of an interrupted execution, before its acknowledgment.
 
-Après conversion native, l’ancien temporaire géré `state/native/<run>/tmp`
-ne doit pas rester hors du nouveau quota. Sa retraite vérifie le sous-arbre exact,
-son identité et ses consommateurs après l’arrêt de l’exécution. Un consommateur
-inconnu conserve les fichiers et une erreur récupérable ; cette vérification ne
-signale aucun processus. L’effacement et le fsync du parent précèdent la bascule
-de migration, et la récupération des formats déjà publiés rejoue ce nettoyage.
+After native conversion, the old managed temporary directory
+`state/native/<run>/tmp` must not remain outside the new quota. Its retirement
+verifies the exact subtree, its identity, and its consumers after the execution
+stops. An unknown consumer retains the files and a recoverable error; this check
+signals no process. Deletion and parent fsync precede the migration switch, and
+recovery of already-published formats replays this cleanup.
 
-L’admission d’une image VM attend uniquement la contention réelle du verrou de
-capacité, avec annulation et délai de 30 secondes ; un conflit d’appartenance
-reste un refus distinct. La migration native facture simultanément sa source
-retenue et la copie supplémentaire au budget partagé. Elle exige aussi la réserve
-physique du pool de données, observe le coût restant de la copie sous quota, et
-interrompt son groupe rsync si ces conditions cessent d’être remplies. La source
-reste retenue, le groupe est signalé avant de réutiliser son identifiant, et ses
-consommateurs sont attendus avant la suppression de la copie partielle.
+Admission of a VM image waits only on real contention of the capacity lock, with
+cancellation and a 30-second timeout; an ownership conflict remains a distinct
+refusal. Native migration simultaneously bills its retained source and the
+additional copy to the shared budget. It also requires the data pool's physical
+reserve, observes the remaining cost of the copy under quota, and interrupts its
+rsync group if these conditions cease to hold. The source remains retained, the
+group is signaled before reusing its identifier, and its consumers are awaited
+before deleting the partial copy.
 
-Lors d’un redimensionnement historique interrompu, l’ancien `data.ext4` reste
-facturé pendant l’export du nouveau `image.partial`. Sa présence ne réduit pas la
-promesse de capacité de remplacement. Le reçu de réservation distingue cet inode
-historique de l’inode exporté : le crédit du nouveau fichier suit son renommage,
-sans double promesse ni crédit des octets qui doivent encore coexister.
+During an interrupted historical resize, the old `data.ext4` remains billed while
+exporting the new `image.partial`. Its presence does not reduce the replacement
+capacity promise. The reservation receipt distinguishes this historical inode from
+the exported inode: the new file's credit follows its rename, with no double
+promise and no credit for bytes that must still coexist.
 
-La préparation VM surveille la réserve physique courante et le budget partagé
-avant et pendant l’export de journal, le formatage, le fsck et la croissance.
-L’export vérifie chaque fragment avant écriture ; les outils de système de fichiers
-sont arrêtés et attendus en cas d’annulation ou de perte de réserve. Un refus
-retire la copie partielle non publiée après fermeture de son écrivain, tout en
-conservant la source retenue et les intentions nécessaires à la reprise.
+VM preparation monitors the current physical reserve and shared budget before and
+during journal export, formatting, fsck, and growth. Export verifies each chunk
+before writing; filesystem tools are stopped and awaited on cancellation or loss
+of reserve. A refusal removes the unpublished partial copy after closing its
+writer, while keeping the retained source and intents needed for resumption.
 
-Les namespaces de montage épinglés par un montage nsfs sont parcourus même sans
-processus ni descripteur ouvert. Leur type et leur inode sont vérifiés avant
-chaque parcours ; une référence inconnue conserve les données et leur propriété.
+Mount namespaces pinned by an nsfs mount are traversed even without any process
+or open descriptor. Their type and inode are verified before each traversal; an
+unknown reference retains the data and its ownership.
 
-L’isolation du nettoyage de l’[ADR-0087](0087-isolated-native-disk-cleanup.md)
-s’applique aussi aux répertoires : la quarantaine conserve leurs propriétaires
-jusqu’à la fin réelle des écrivains et du flush. Les nouvelles admissions
-refusent cet environnement pendant ce temps. Les copies gardent leur réservation
-jusqu’à la fin des tâches de fichiers, même si leur appelant disparaît.
-Les vérifications de copie déduisent seulement leur propre réservation, sans
-ignorer les copies concurrentes ; les fichiers déjà alloués restent facturés.
+The cleanup isolation of [ADR-0087](0087-isolated-native-disk-cleanup.md) also
+applies to directories: quarantine retains their owners until writers and flushes
+truly finish. New admissions refuse that environment during this time. Copies keep
+their reservation until file tasks finish, even if their caller disappears. Copy
+checks deduct only their own reservation, without ignoring concurrent copies;
+already-allocated files remain billed.
 
-L’allocation des identifiants de quota possède son verrou interprocessus dédié :
-les travailleurs de préparation concurrents ne peuvent partager un même projet.
-Les snapshots d’artefacts vérifient la réserve physique du système de fichiers
-de contrôle avant de créer leur temporaire et avant chaque fragment écrit ;
-leur garde d’accès et réservation durent jusqu’au drainage des écritures.
+Allocation of quota identifiers has its own dedicated inter-process lock:
+concurrent preparation workers cannot share the same project. Artifact snapshots
+check the physical reserve of the control filesystem before creating their
+temporary file and before every chunk written; their access guard and reservation
+last until writes have drained.

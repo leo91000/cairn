@@ -369,11 +369,3 @@ reloads an idle unsubscribed thread when resumed with instruction overrides;
 older versions can retain its initial instructions. When a migrated
 conversation reuses an old Codex thread, Cairn repeats the interactive rule on
 that thread. A fresh session receives it in the instructions.
-
-## Screens
-
-| Web | Android |
-| --- | --- |
-| ![Skills library](screenshots/skills/web-library.png) | ![Workbench](screenshots/skills/android-workbench.png) |
-| ![Workbench](screenshots/skills/web-workbench.png) | ![Source update](screenshots/skills/android-source-update.png) |
-| ![Source update](screenshots/skills/web-source-update.png) | |

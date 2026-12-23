@@ -1,4 +1,4 @@
-> Statut : Remplacée par l’[ADR-0088](0088-native-directories-and-direct-vm-images.md) : chaque VM reçoit directement une image ext4 locale et les nodes natives utilisent des répertoires sous quota. ublk, la préparation de ses hôtes et le journal ont été retirés par [#913](https://github.com/leo91000/cairn/pull/913) (`64c824567`). L’[ADR-0083](0083-local-conversation-disks-without-s3.md) avait déjà retiré la publication des disques.
+> Status: Superseded by [ADR-0088](0088-native-directories-and-direct-vm-images.md): each VM directly receives a local ext4 image and native nodes use quota-backed directories. ublk, its host setup, and the journal were removed by [#913](https://github.com/leo91000/cairn/pull/913) (`64c824567`). [ADR-0083](0083-local-conversation-disks-without-s3.md) had already removed disk publication.
 
 # ublk as the sole VM block transport
 

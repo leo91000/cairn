@@ -1,7 +1,7 @@
 # Hook rules
 
 A hook rule runs a JavaScript handler or a tree of steps for each event of one hook
-([ADR-0075](adr/0075-plugin-hooks-rules-and-scoped-grants.md), « Règles de hook »).
+([ADR-0075](adr/0075-plugin-hooks-rules-and-scoped-grants.md), "Hook rules").
 A plugin declares hooks, tools and resources. A person writes JavaScript that
 builds a rule for Cairn to run. This guide describes the rule model, who may do
 what with it and how the web app, Android app, public MCP and `cairn_installation`

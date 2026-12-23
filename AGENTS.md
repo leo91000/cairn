@@ -1,5 +1,9 @@
 # Working in this repository
 
+- **English only (golden rule).** Write all documentation, ADRs, code comments,
+  commit messages, pull request titles and bodies, and release notes in English.
+  Only localized app UI resources or explicitly requested user-facing translations
+  may use another language.
 - Keep changes focused on the requested behavior. Preserve existing contracts and
   use the tests around the affected code to check them.
 - For storage behavior changes, include reproducible read/write measurements in

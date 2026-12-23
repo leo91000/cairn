@@ -1,10 +1,10 @@
-# Cairn et Beacon avant la première release
+# Cairn and Beacon before the first release
 
-Décision de Léo, 2026-10-08 : le produit et les comptes portent le nom **Cairn** ; le service hébergé est **Beacon**, sur `cairn.build`. Les dossiers, binaires, images, outils invités et identifiants sont renommés ensemble avant une installation neuve, afin de ne pas imposer de migration ni d’alias aux futurs clients. L’identité choisie est la piste B · Balise : bleu de Prusse, deux pierres et un feu ocre en losange ; l’ocre est réservé à la marque.
+Decision by Leo, 2026-10-08: the product and accounts are named **Cairn**; the hosted service is **Beacon**, on `cairn.build`. Directories, binaries, images, guest tools, and identifiers are renamed together before a fresh install, so as not to impose migrations or aliases on future customers. The chosen identity is track B · Beacon: Prussian blue, two stones, and an ochre diamond flame; ochre is reserved for the brand.
 
-Les ADR antérieures restent des traces historiques. Le dépôt GitHub conserve son nom actuel jusqu’à son renommage manuel par Léo ; cette action est distincte du renommage du produit.
+Earlier ADRs remain historical records. The GitHub repository keeps its current name until Leo renames it manually; that action is separate from renaming the product.
 
-La flamme approuvée est `#F2A93B` sur bleu de Prusse. Le symbole et le mot-symbole
-sur fond clair emploient la variante ocre `#B8650A` : contraste
-3.83:1 sur le papier `#F4F2EC`, contre 1.78:1
-pour la flamme approuvée (voir [thèmes](../THEMES.md)).
+The approved flame is `#F2A93B` on Prussian blue. The mark and wordmark on
+light backgrounds use the ochre variant `#B8650A`: contrast 3.83:1 on the
+paper `#F4F2EC`, versus 1.78:1 for the approved flame (see
+[themes](../THEMES.md)).

@@ -263,10 +263,8 @@ each new project the cost of repeatedly flushing a pool shared with busy builds.
 When preparation takes longer than one 20-second turn-start poll, look for
 `native_preparation_wait` in the controller performance log. Compare its
 attempt, phase, elapsed time, seed entries, visited and applied entries, and
-completed syncs across polls. For the individual operations and durations see
-[bootstrap observations](NATIVE-BOOTSTRAP-OBSERVATION.md). A long
-`IdentityReconcile` with applied entries ahead of completed batches can indicate
-a filesystem writeback wait. A storage lock log appears when its owner releases
+completed syncs across polls. A long `IdentityReconcile` with applied entries
+ahead of completed batches can indicate a filesystem writeback wait. A storage lock log appears when its owner releases
 the lock, so the gap between `mount` and `release_base` can include this work.
 
 ## Updates and removal
@@ -403,180 +401,171 @@ live memory reclamation preserve the running VMM; memory snapshots and the paire
 filesystem layout are no longer supported.
 
 
-## Pool de répertoires locaux
+## Local directory pool
 
-Les nouveaux environnements utilisent des répertoires ordinaires dans
-`/var/lib/cairn-native/state/native-data/<conversation UUID>/`. Ce pool doit être
-un système de fichiers XFS ou ext4 dédié, monté avec `prjquota`, appartenant à root sans
-écriture pour les autres comptes. Son périphérique doit différer de celui du
-répertoire `state` : les quotas de données ne réservent pas les inodes du système
-de fichiers, et un pool plein doit encore pouvoir écrire ses reçus de nettoyage.
-Les historiques et artefacts conservés par le manager ne sont pas déplacés dans
-ce pool. Les cgroups bornent CPU/RAM/processus et les débits IO, pas les octets
-occupés. Le contrôleur vérifie aussi que les quotas sont effectivement actifs.
+New environments use ordinary directories under
+`/var/lib/cairn-native/state/native-data/<conversation UUID>/`. This pool must be
+a dedicated XFS or ext4 filesystem mounted with `prjquota`, owned by root and
+not writable by other accounts. Its device must differ from the `state`
+directory's device: data quotas do not reserve filesystem inodes, and a full
+pool must still be able to write its cleanup receipts. History and artifacts
+retained by the manager are not moved into this pool. Cgroups bound
+CPU/RAM/processes and I/O rates, not occupied bytes. The controller also
+verifies that quotas are actually active.
 
-Systemd limite chaque sens à 64 MiB/s par exécution et 256 MiB/s pour l’ensemble.
-Sur un disque entier dédié ou un loop en accès direct, avec une borne stricte
-de pages sales et un disque de support non rotatif identifié sans empilement, le
-contrôleur peut relever automatiquement les plafonds des sens sollicités
-d’une exécution seule. Il essaie d’abord 256 MiB/s et double selon l’usage,
-jusqu’à 8 GiB/s. Les limites restent finies dans `io.max`. Il échantillonne
-les compteurs bloc, `io.stat` et `memory.stat` toutes les 100 ms environ.
-Un lot de 16 MiB ou plus en cours d’écriture peut demander le premier palier
-pendant une seconde, même si les compteurs du périphérique tardent à avancer.
-Le contrôleur exige un passage observé sous le seuil avant tout nouveau
-prêt, y compris après une perte de mesures. Au bout d’une seconde, le signal
-seul ne suffit plus à compter une exécution active. Il ne peut jamais relever
-la limite collective.
+Systemd caps each direction at 64 MiB/s per execution and 256 MiB/s overall.
+On a dedicated whole disk or a direct-I/O loop device, with a strict
+dirty-page bound and an identified non-rotational backing disk without stacking,
+the controller can automatically raise the ceilings for the active directions
+of a lone execution. It first tries 256 MiB/s and doubles based on usage, up to
+8 GiB/s. Limits remain finite in `io.max`. It samples block counters, `io.stat`
+and `memory.stat` roughly every 100 ms. A batch of 16 MiB or more currently
+being written can request the first step for one second, even if the device
+counters are slow to advance. The controller requires an observed drop below the
+threshold before any new loan, including after a loss of measurements. After
+one second, the signal alone is no longer enough to count an execution as
+active. It can never raise the collective limit.
 
-Deux ou trois exécutions qui transfèrent chacune au moins 60 % du débit
-de protection dans au moins un sens pendant deux intervalles consécutifs
-peuvent se partager les 256 MiB/s de la slice à parts égales. Seuls les sens
-soutenus sont relevés.
+Two or three executions that each transfer at least 60% of the protection rate
+in at least one direction for two consecutive intervals can split the slice's
+256 MiB/s equally. Only sustained directions are raised.
 
-Quand un service lit et que l’autre écrit, chacun peut atteindre 256 MiB/s
-dans son sens. Le contrôleur utilise les débits observés en solo depuis moins
-de dix secondes, après deux mesures calmes à parts égales. Il réserve 20 % du
-débit le plus faible et partage le reste entre les deux services si cela
-améliore leur part. Sans historique, chaque service garde au plus 128 MiB/s
-pendant ce partage. La limite collective reste à 256 MiB/s par sens.
+When one service reads and the other writes, each can reach 256 MiB/s in its
+own direction. The controller uses solo rates observed within the last ten
+seconds, after two calm measurements at equal shares. It reserves 20% of the
+lower rate and splits the rest between the two services if doing so improves
+their share. Without history, each service keeps at most 128 MiB/s during this
+sharing. The collective limit remains 256 MiB/s per direction.
 
-Deux exécutions peuvent dépasser ce partage si le contrôleur a vu le pool
-et son support transférer en solo au moins 1 600 MiB/s dans chaque sens demandé
-pendant deux intervalles consécutifs. La mesure vaut une minute par sens.
-Sur une file calme, les services qui utilisent leur part peuvent la doubler
-par paliers jusqu’à 1 GiB/s chacun, à répartir entre leurs sens soutenus.
-Avec un seul transfert soutenu et un pair qui échange moins de 1 MiB par
-sens et par intervalle, le transfert peut atteindre 512 MiB/s. Le pair
-conserve ses limites de 64 MiB/s. Un lot tamponné en attente face à ce pair
-peut emprunter 192 MiB/s dans la limite collective ordinaire.
+Two executions can exceed this split if the controller has observed both the
+pool and its backing device transferring solo at least 1,600 MiB/s in each
+requested direction for two consecutive intervals. The measurement stays valid
+for one minute per direction. On a calm queue, services that use their share
+can double it in steps up to 1 GiB/s each, distributed across their sustained
+directions. With a single sustained transfer and a peer exchanging less than
+1 MiB per direction per interval, the transfer can reach 512 MiB/s. The peer
+keeps its 64 MiB/s limits. A pending buffered batch facing that peer can
+borrow 192 MiB/s within the ordinary collective limit.
 
-Le contrôleur ajuste la slice commune pour couvrir les parts accordées.
-Quand le total des parts relevées atteint 512 MiB/s et que la file reste
-calme, le contrôleur peut renouveler l’estimation des sens utilisés.
-Il exige au moins 80 % d’utilisation par emprunteur dans chaque sens relevé
-et la même proportion de transferts terminés sur le pool et son support.
-Une copie répartie entre lecture et écriture doit satisfaire les deux critères
-dans les deux sens.
-Sans preuve récente, y compris au démarrage simultané de deux transferts,
-le partage ordinaire s’applique.
+The controller adjusts the shared slice to cover the granted shares. When the
+total of raised shares reaches 512 MiB/s and the queue stays calm, the
+controller can renew the estimate for the directions in use. It requires at
+least 80% utilization per borrower in each raised direction and the same
+proportion of completed transfers on the pool and its backing device. A copy
+split between read and write must meet both criteria in both directions.
+Without recent evidence, including when two transfers start simultaneously,
+ordinary sharing applies.
 
-Pendant le partage, un contrôle de pression toutes les 4 ms environ permet
-de réagir avant la prochaine décision de répartition. Le contrôleur confirme
-la pression sur deux mesures consécutives, sauf si la file atteint déjà
-quatre requêtes ou que la mesure a pris au moins 25 ms. À 256 MiB/s par service dans
-deux sens opposés, le contrôleur réapplique la limite du sens actif pour lisser les rafales.
-Une slice systemd propre à chaque exécution maintient la protection du sens
-opposé pour le service et tous ses conteneurs. Elle se situe sous la slice
-commune et disparaît après arrêt de l’exécution. Le contrôleur vérifie les
-limites avant chaque réapplication et renonce au lissage si elles changent.
+During sharing, a pressure check roughly every 4 ms lets the controller react
+before the next allocation decision. The controller confirms pressure across
+two consecutive measurements, unless the queue already reaches four requests or
+the measurement took at least 25 ms. At 256 MiB/s per service in opposite
+directions, the controller reapplies the active direction's limit to smooth
+bursts. A per-execution systemd slice keeps protection on the opposite direction
+for the service and all its containers. It sits under the shared slice and
+disappears after the execution stops. The controller verifies the limits before
+each reapplication and skips smoothing if they change.
 
-Une seule lecture de 4 Kio dans les 300 dernières ms suffit à compter
-une exécution comme active. Hors du cas rapide à deux, un pair peu actif
-rétablit les limites de protection. Il en va de même avec quatre exécutions
-actives ou plus, du trafic extérieur important, une file chargée ou la perte
-des observations. Une saturation à faible débit suspend les essais pendant 30 s.
-Après une alerte du contrôle court à deux, une estimation de moins de 12 s
-dans chaque sens relevé permet de retenter le partage ordinaire après une seconde si le contrôle
-est arrivé à temps. L’alerte efface les estimations de débit.
-Si le disque traite de nombreuses petites requêtes avec une faible latence,
-le contrôleur réévalue le débit après 300 ms sans raccourcir une pause en cours.
-Ce mécanisme réactif peut occasionner des pointes transitoires de latence.
-Sur les autres topologies, les plafonds systemd restent fixes. Aucun réglage
-manuel ni test de débit au démarrage n’est nécessaire.
+A single 4 KiB read within the last 300 ms is enough to count an execution as
+active. Outside the fast two-execution case, a lightly active peer restores the
+protection limits. The same applies with four or more active executions,
+significant external traffic, a loaded queue, or lost observations.
+Low-throughput saturation suspends attempts for 30 s. After a short-check alert
+with two executions, an estimate younger than 12 s in each raised direction
+allows retrying ordinary sharing after one second if the check arrived in time.
+The alert clears the throughput estimates. If the disk serves many small
+requests with low latency, the controller re-evaluates throughput after 300 ms
+without shortening an active pause. This reactive mechanism can cause transient
+latency spikes. On other topologies, systemd ceilings stay fixed. No manual
+tuning or startup throughput test is required.
 
-Après une migration ou une mise à jour, la slice commune peut encore porter
-les plafonds d’un ancien support, même si systemd affiche uniquement le chemin
-du pool. Au démarrage, avant toute admission, Cairn compare les limites de
-`io.max` avant et après application du budget. Si la slice est vide et que
-systemd ne déclare que le budget du pool, Cairn retire les anciennes paires
-de 256 MiB/s sans limite d’IOPS sur le disque qui héberge l’image ou sur
-un loop détaché. Il conserve les autres valeurs et les limites des autres
-disques. Une limite brute identique à cette paire est indiscernable de
-l’ancien budget. Déclarez une telle règle d’administration dans systemd avec
-son propre chemin de périphérique. Si la slice est occupée ou si le contrôle
-échoue, les limites résiduelles peuvent subsister jusqu’au prochain démarrage
-à vide. Une modification du budget en cours d’exécution ne fait aucun nettoyage.
+After a migration or update, the shared slice can still carry ceilings from an
+older backing device, even if systemd shows only the pool path. At startup,
+before any admission, Cairn compares `io.max` limits before and after applying
+the budget. If the slice is empty and systemd declares only the pool budget,
+Cairn removes stale 256 MiB/s pairs with no IOPS limit on the disk hosting the
+image or on a detached loop device. It preserves other values and limits on
+other disks. A raw limit identical to that pair is indistinguishable from the
+old budget. Declare any such administrative rule in systemd with its own device
+path. If the slice is busy or the check fails, residual limits can persist
+until the next empty startup. A runtime budget change performs no cleanup.
 
-Au démarrage, le contrôleur borne aussi strictement les
-pages sales du périphérique du pool à 256 MiB (`max_bytes` puis `strict_limit`
-dans `/sys/dev/block/<majeur:mineur>/bdi`, Linux 6.2+). Un `syncfs` du pool attend
-en effet les écritures de toutes les conversations, chacune à son débit plafonné.
-Avec cette borne, une écriture tamponnée avance à ce débit au lieu
-d’accumuler des gigaoctets en mémoire. Le noyau convertit `max_bytes` en part du
-seuil global de pages sales ; la valeur relue varie donc avec la mémoire
-disponible. Une borne stricte existante plus basse est conservée. Sur une
-partition, dont le disque partage cet état avec ses voisines, sur un système de
-fichiers sans périphérique bloc ou sans ces réglages, le contrôleur laisse l’état
-inchangé, le signale dans son journal et démarre. Le contrôleur garde le volume validé ouvert et
-rétablit les réglages initiaux à l’arrêt normal si personne ne les a modifiés.
-Après un arrêt brutal, vérifier `strict_limit` et `max_ratio_fine` avant de
-réaffecter le périphérique (par exemple `loopN`) à un autre usage.
+At startup, the controller also strictly bounds the pool device's dirty pages
+at 256 MiB (`max_bytes` then `strict_limit` in
+`/sys/dev/block/<major:minor>/bdi`, Linux 6.2+). A pool `syncfs` waits for
+writes from every conversation, each at its capped rate. With this bound,
+buffered writes advance at that rate instead of accumulating gigabytes in
+memory. The kernel converts `max_bytes` into a share of the global dirty-page
+threshold, so the value read back varies with available memory. A lower
+existing strict bound is preserved. On a partition (whose disk shares this
+state with its neighbors), on a filesystem without a block device, or without
+these tunables, the controller leaves the state unchanged, logs it, and starts.
+The controller keeps the validated volume open and restores the initial settings
+on normal shutdown if nobody else modified them. After an unclean stop, check
+`strict_limit` and `max_ratio_fine` before reassigning the device (for example
+`loopN`) to another use.
 
-Pour une nouvelle installation, préparez un volume XFS dédié avec
-`mkfs.xfs -m crc=1,reflink=1 -i projid32bit=1` sur une cible vide, puis montez-le
-de façon persistante avec `prjquota` avant l’enrôlement. Un pool ext4 existant
-reste utilisable avec une copie des bases projet. XFS avec reflink partage les
-blocs de chaque base entre les environnements privés.
+For a new installation, prepare a dedicated XFS volume with
+`mkfs.xfs -m crc=1,reflink=1 -i projid32bit=1` on an empty target, then mount it
+persistently with `prjquota` before enrollment. An existing ext4 pool remains
+usable by copying project bases. XFS with reflink shares each base's blocks
+across private environments.
 
-### Migrer un nœud ext4 vers XFS hors ligne
+### Migrating an ext4 node to XFS offline
 
-Sur le pool ext4, mettez à jour le nœud vers une version comprenant la commande
-`cairn native-pool-migrate`. Relancez la commande d’installation native fournie
-par le manager de cette release pour rafraîchir `/opt/cairn-native/host.py` sans
-réenrôler le nœud. Redémarrez le superviseur lorsque le nœud est inactif et
-vérifiez qu’il est opérationnel sur ext4 avant de préparer la migration.
-Installez `xfsprogs` et `rsync` sur le nœud, et vérifiez votre sauvegarde des
-données du pool et du répertoire `/var/lib/cairn-native/state`.
+On the ext4 pool, update the node to a version that includes the
+`cairn native-pool-migrate` command. Rerun the native installation command
+provided by that release's manager to refresh `/opt/cairn-native/host.py`
+without re-enrolling the node. Restart the supervisor when the node is idle and
+verify that it is operational on ext4 before preparing the migration. Install
+`xfsprogs` and `rsync` on the node, and verify your backup of the pool data
+and `/var/lib/cairn-native/state`.
 
-Choisissez une partition ou un volume logique inutilisé sur le nœud. Remplacez
-`/dev/mapper/cairn-native-xfs` dans l’exemple par cette cible. Le premier appel
-affiche le plan. Le second formate la cible, arrête le service s’il tourne, copie
-et vérifie les environnements, puis configure le montage de façon persistante.
-Exécutez-le depuis une session d’administration qui survit à l’arrêt du nœud.
+Choose an unused partition or logical volume on the node. Replace
+`/dev/mapper/cairn-native-xfs` in the example with that target. The first call
+prints the plan. The second formats the target, stops the service if running,
+copies and verifies the environments, and configures persistent mounting. Run it
+from an administration session that survives the node stopping.
 
 ```sh
 sudo python3 /opt/cairn-native/host.py migrate-pool --device /dev/mapper/cairn-native-xfs --dry-run
 sudo python3 /opt/cairn-native/host.py migrate-pool --device /dev/mapper/cairn-native-xfs --stop
 ```
 
-Si vous utilisez un fichier image, remplacez `--device …` par
-`--image /var/lib/cairn-native/native-data.xfs --size 200G`, avec une capacité
-adaptée aux données et à l’espace physique libre. L’outil alloue toute la taille
-demandée sur le système de fichiers hôte et vérifie que le loop accepte le
-direct I/O avant de formater le pool. Il désactive le discard sur ce loop
-pour préserver l’allocation du fichier. Pour un pool source déclaré dans `/etc/fstab`, installez
-d’abord une unité `.mount` persistante équivalente et vérifiez le montage ext4.
-L’image doit être allouée sur toute sa plage avec des blocs privés. L’outil
-vérifie cette allocation et l’association de l’inode au loop avant le formatage.
-Le fichier et tous ses répertoires parents doivent appartenir à root, sans
-lien symbolique ni écriture pour les groupes et autres comptes. Au démarrage,
-le service loop vérifie le fichier ouvert contre le reçu de migration avant de
-l’attacher et contrôle l’UUID XFS avant de rendre le pool disponible. L’unité de
-montage utilise le périphérique loop vérifié via un lien privé dans `/run`.
-Intégrez les éventuels drop-ins à cette unité avant d’arrêter le nœud. Le retour
-à ext4 rétablit les liens de démarrage présents avant la migration.
-La migration réserve au moins 64 Mio, plus 64 Kio par environnement, pour les
-reçus de récupération sur les systèmes de fichiers du contrôleur. Un fichier
-image sur le même système de fichiers doit laisser cette réserve disponible.
-L’outil conserve les restrictions de montage `nosuid`, `nodev`,
-`noexec` et `nosymfollow` du pool ext4.
-Il refuse les attributs inode qu’il ne sait pas préserver, par exemple
-`nodump`, et indique le fichier concerné avant la bascule.
+If using an image file, replace `--device …` with
+`--image /var/lib/cairn-native/native-data.xfs --size 200G`, sized appropriately
+for the data and free physical space. The tool allocates the entire requested
+size on the host filesystem and verifies that the loop accepts direct I/O
+before formatting the pool. It disables discard on that loop to preserve the
+file allocation. For a source pool declared in `/etc/fstab`, first install an
+equivalent persistent `.mount` unit and verify the ext4 mount. The image must
+be allocated across its entire range with private blocks. The tool checks this
+allocation and the inode's association with the loop before formatting. The
+file and all its parent directories must be owned by root, with no symlinks and
+no group or other write permissions. At startup, the loop service verifies the
+open file against the migration receipt before attaching it and checks the XFS
+UUID before making the pool available. The mount unit uses the verified loop
+device through a private link in `/run`. Fold any drop-ins into that unit
+before stopping the node. Rolling back to ext4 restores the boot links that
+were present before the migration. Migration reserves at least 64 MiB, plus
+64 KiB per environment, for recovery receipts on the controller filesystems.
+An image file on the same filesystem must leave that reserve available. The
+tool preserves the `nosuid`, `nodev`, `noexec` and `nosymfollow` mount
+restrictions from the ext4 pool. It refuses inode attributes it cannot
+preserve, such as `nodump`, and reports the affected file before switching
+over.
 
-Après interruption, relancez `migrate-pool` avec la même cible pour reprendre.
-Si le formatage d’une partition ou d’un volume logique a été interrompu avant
-que son UUID XFS puisse être vérifié, lancez `rollback-pool`, vérifiez le volume
-voulu et démarrez une nouvelle migration.
-Une copie interrompue est recréée sur la cible avant la vérification. Le
-contrôleur refuse la bascule tant que l’écriture de la copie et des quotas sur
-le disque n’a pas été confirmée.
-Le nœud reste arrêté à la fin. `rollback-pool` restaure l’ancien montage et ses
-reçus. Le contrôleur attend l’autorisation explicite `activate-pool`, même après
-un redémarrage de la machine. Après cette autorisation, la première ouverture
-du pool XFS en écriture ferme la possibilité de basculer vers ext4, afin de préserver les
-nouvelles écritures. Conservez le pool ext4 et la sauvegarde pendant la
-vérification.
+After an interruption, rerun `migrate-pool` with the same target to resume. If
+formatting a partition or logical volume was interrupted before its XFS UUID
+could be verified, run `rollback-pool`, verify the intended volume, and start a
+new migration. An interrupted copy is recreated on the target before
+verification. The controller refuses switchover until writes of the copy and
+quotas to disk have been confirmed. The node remains stopped at the end.
+`rollback-pool` restores the previous mount and its receipts. The controller
+waits for explicit `activate-pool` authorization, even after a machine reboot.
+After that authorization, the first writable open of the XFS pool closes the
+ability to roll back to ext4, in order to preserve new writes. Keep the ext4
+pool and backup during verification.
 
 ```sh
 sudo python3 /opt/cairn-native/host.py activate-pool
@@ -584,23 +573,22 @@ sudo systemctl start cairn-native-node.service
 findmnt --mountpoint /var/lib/cairn-native/state/native-data
 ```
 
-Le runtime peut être distribué sur ext4 par un superviseur utilisant le
-protocole de distribution 2. Avant le formatage et avant l’autorisation
-d’activation, l’outil vérifie que `/opt/cairn-native/host.py` correspond à la
-version de l’outil exécuté.
+The runtime can be distributed on ext4 by a supervisor using distribution
+protocol 2. Before formatting and before activation authorization, the tool
+checks that `/opt/cairn-native/host.py` matches the version of the executed
+tool.
 
-### Agrandir une image XFS déjà migrée
+### Growing an already migrated XFS image
 
-Utilisez cette procédure uniquement après activation et fin de migration
-(`phase` vaut `complete`). Désactivez les admissions, attendez la fin des
-exécutions et des copies, vérifiez la sauvegarde et arrêtez
-`cairn-native-node.service` depuis une session d’administration indépendante.
-Gardez le service `cairn-native-data-loop.service` actif et XFS monté en
-lecture-écriture. L’agrandissement XFS est irréversible.
+Use this procedure only after activation and migration completion (`phase` is
+`complete`). Disable admissions, wait for executions and copies to finish,
+verify the backup, and stop `cairn-native-node.service` from an independent
+administration session. Keep `cairn-native-data-loop.service` active and XFS
+mounted read-write. Growing XFS is irreversible.
 
-Dans un shell root, adaptez la **taille finale** et vérifiez le reçu, le
-montage et le stockage hôte avant toute écriture. L’exemple vise 700 Gio.
-Arrêtez-vous à la première erreur.
+In a root shell, adjust the **final size** and verify the receipt, mount, and
+host storage before any write. The example targets 700 GiB. Stop on the first
+error.
 
 ```sh
 set -eu
@@ -625,11 +613,11 @@ test "$new" -gt "$old"
 test "$(blockdev --getsize64 "$loop")" = "$old"
 ```
 
-Vérifiez que le loop unique correspond au fichier du reçu sur le même système
-hôte, avec DIO actif, offset et limite à zéro, et que les quotas de projet
-sont appliqués. L’hôte doit pouvoir allouer entièrement la différence tout en
-gardant la réserve d’exploitation et `receiptReserveBytes` pour le contrôleur.
-Ne poursuivez pas si le chemin, le montage ou les droits ont changé.
+Verify that the single loop matches the receipt file on the same host
+filesystem, with DIO enabled, offset and size limit at zero, and project quotas
+enforced. The host must be able to fully allocate the difference while keeping
+the operating reserve and `receiptReserveBytes` for the controller. Do not
+continue if the path, mount, or permissions changed.
 
 ```sh
 fallocate -o "$old" -l "$((new - old))" "$image"
@@ -639,9 +627,9 @@ test "$(stat -c %i "$image")" = "$(jq -er '.imageLoop.inode' "$receipt")"
 filefrag -v "$image"
 ```
 
-Confirmez que toute la plage est allouée avec des blocs privés, sans trou ni
-extent partagé. Les nouveaux blocs préalloués peuvent être marqués `unwritten`.
-Conservez le fichier et son inode. Ne copiez ni ne tronquez l’image.
+Confirm that the entire range is allocated with private blocks, with no holes
+or shared extents. Newly preallocated blocks may be marked `unwritten`. Keep
+the file and its inode. Do not copy or truncate the image.
 
 ```sh
 losetup -c "$loop"
@@ -653,53 +641,49 @@ df -h "$pool"
 xfs_quota -x -c 'state -p' "$pool"
 ```
 
-Vérifiez la capacité et les quotas avant de redémarrer le service du nœud.
-Contrôlez ensuite le rapport du manager et la limite disque configurée avant
-de rouvrir les admissions. Après interruption, vérifiez les trois tailles
-(fichier, loop, XFS) et reprenez à l’étape manquante sans réduire le fichier.
+Verify capacity and quotas before restarting the node service. Then check the
+manager report and configured disk limit before reopening admissions. After an
+interruption, check all three sizes (file, loop, XFS) and resume at the missing
+step without shrinking the file.
 
-Conservez le reçu et les unités systemd intacts. Dans
-`deploy/nodes/native-host.py`, `boot_image_loop` contrôle le chemin enregistré,
-l’identité du système hôte et de l’inode dans `imageLoop`, puis l’UUID XFS.
-Il rattache l’image entière et rétablit le direct I/O et la désactivation du
-discard. La taille `target.size` décrit la migration initiale. La vérification
-de taille de `check_migration_image` concerne la préparation de la migration.
-Ne relancez pas `migrate-pool` pour agrandir une image.
+Keep the receipt and systemd units intact. In `deploy/nodes/native-host.py`,
+`boot_image_loop` checks the recorded path, the host filesystem and inode
+identity in `imageLoop`, and then the XFS UUID. It reattaches the full image
+and restores direct I/O and disabled discard. `target.size` describes the
+initial migration. The size check in `check_migration_image` applies to
+migration preparation. Do not rerun `migrate-pool` to grow an image.
 
-Une reprise rouvre l’arbre existant. Une source manquante ou inconnue est refusée,
-sans recréation silencieuse.
+A resume reopens the existing tree. A missing or unknown source is refused
+without silent recreation.
 
-La fin d’un tour clôt ses producteurs et son temporaire géré, mais retient ses
-fichiers de travail et données Docker privées. L’expiration selon la politique
-configurée, ou la suppression explicite, efface cet environnement. Les reçus
-permanents d’idempotence et les inodes de verrou restent nécessaires contre les
-retries tardifs ; le compteur de projets ne réutilise pas d’identifiant. Le pool
-partagé, les caches bornés et un pilote déjà chargé pour d’autres ressources ne
-sont pas des ressources privées d’une conversation et ne sont pas démontés par
-son expiration.
+Ending a turn closes its producers and managed temporary files, while retaining
+its workspace files and private Docker data. Expiration under the configured
+policy, or explicit deletion, removes that environment. Permanent idempotency
+receipts and lock inodes remain necessary against delayed retries; the project
+counter does not reuse IDs. The shared pool, bounded caches, and a driver
+already loaded for other resources are not private to a conversation and are
+not unmounted when it expires.
 
-La qualification système s’exécute uniquement sur infrastructure jetable. Le
-contrôle ciblé `ci.yaml` avec `ci-diagnostic=storage`, `validation-only=true` et
-`backend-only=false` donne un retour de développement sur les quotas et images.
-Il ne remplace pas les qualifications complètes `node-checks`, `native-runtime`,
-VM/Firecracker, ni la validation du head final avant merge.
+System qualification runs only on disposable infrastructure. The targeted
+`ci.yaml` check with `ci-diagnostic=storage`, `validation-only=true` and
+`backend-only=false` provides development feedback on quotas and images. It
+does not replace the full `node-checks`, `native-runtime`, or VM/Firecracker
+qualifications, nor validation of the final head before merge.
 
-### Qualification du partage IO
+### I/O sharing qualification
 
-Exécuter le test Rust ignoré
+Run the ignored Rust test
 `native::io_sharing::qualification::active_burst_yields_to_a_small_reader_and_survives_reload`
-uniquement dans une VM jetable démarrée avec `cairnlab=1`. Utiliser le lanceur
-de tests backend pour construire le binaire de test de la bibliothèque.
-Préparer dans la VM Bash, GNU dd, un noyau avec `cgroup.kill`, les contrôleurs
-`io` et `memory` activés à la racine de cgroup v2 et un pool XFS sur disque
-entier ou loop direct monté en
-`/pool` avec une borne stricte de pages sales de 256 MiB. Le disque non rotatif
-doit pouvoir dépasser 256 MiB/s. Le test exige une hausse effective des deux
-plafonds de lecture, leur retour aux valeurs de protection après réapplication
-du budget et à l’arrêt du contrôleur, et le repli lors d’une lecture concurrente
-de 4 KiB. Vérifier le partage initial de 128 MiB/s par lecteur sur le profil
-768 MiB/s. Sur le profil rapide (3 584 MiB/s), ajouter `cairnfast=1` à la ligne
-de commande du noyau invité pour exiger aussi une hausse symétrique au-delà
-de 256 MiB/s par lecteur et vérifier le plafond collectif correspondant.
-La qualification systemd séparée vérifie aussi la reprise après
-perte du superviseur et la conservation des réglages de file.
+only in a disposable VM booted with `cairnlab=1`. Use the backend test launcher
+to build the library test binary. Prepare the VM with Bash, GNU dd, a kernel
+with `cgroup.kill`, the `io` and `memory` controllers enabled at the cgroup v2
+root, and an XFS pool on a whole disk or direct loop mounted at `/pool` with a
+strict 256 MiB dirty-page bound. The non-rotational disk must be able to exceed
+256 MiB/s. The test requires both read ceilings to actually rise, return to
+their protection values after budget reapplication and controller shutdown, and
+fall back during a concurrent 4 KiB read. Verify the initial 128 MiB/s
+per-reader split on the 768 MiB/s profile. On the fast profile (3,584 MiB/s),
+add `cairnfast=1` to the guest kernel command line to also require a symmetric
+increase above 256 MiB/s per reader and verify the corresponding collective
+ceiling. The separate systemd qualification also verifies recovery after
+supervisor loss and preservation of queue settings.

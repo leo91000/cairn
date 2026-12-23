@@ -1,55 +1,56 @@
-# Canal MCP local à la VM, relayé par vsock
+# VM-local MCP channel, relayed over vsock
 
-Date : 2026-10-10.
+Date: 2026-10-10.
 
-## Constat
+## Finding
 
-L’agent s’exécute dans une VM. Il recevait `{PUBLIC_URL}/mcp-workspace` et
-`{PUBLIC_URL}/mcp-gateway/{id}`. Sans URL publique (ADR-0028), cette origine est
-privée (`http://manager:4310`) ou loopback. Depuis la VM, elle est injoignable :
-le DNS de la VM ne connaît pas le réseau Compose, son pare-feu rejette les plages
-privées et `127/8` de l’hôte, et aucun relais n’existait. Les agents perdaient
-`cairn_workspace` et les connexions MCP (#162).
+The agent runs inside a VM. It received `{PUBLIC_URL}/mcp-workspace` and
+`{PUBLIC_URL}/mcp-gateway/{id}`. Without a public URL (ADR-0028), that origin
+is private (`http://manager:4310`) or loopback. From inside the VM, it is
+unreachable: the VM's DNS does not know the Compose network, its firewall
+rejects private ranges and the host's `127/8`, and no relay existed. Agents
+lost `cairn_workspace` and MCP connections (#162).
 
-## Décision
+## Decision
 
-Dans une VM, l’agent joint le MCP de son exécution à `http://127.0.0.1:5202`.
+Inside a VM, the agent reaches its run's MCP at `http://127.0.0.1:5202`.
 
-- Le superviseur invité (root, au démarrage) écoute ce port loopback et relaie
-  chaque connexion par vsock vers le port 5202 de l’hôte, comme le socket
-  d’authentification utilise déjà le port 5201.
-- Pendant une tentative, le contrôleur relaie ce port vers un socket Unix privé
-  du home de l’exécution, `cairn-mcp.sock`. Il ne connaît ni origine, ni DNS.
-- Sur l’installation, le manager sert ce socket pendant la tentative. Il n’expose
-  que `/mcp-workspace` et `/mcp-gateway/{id}`, et refuse un jeton d’une autre
-  exécution.
-- Sur une node distante, son connecteur sert ce socket. Il transmet chaque requête
-  MCP au manager par sa session authentifiée existante
-  (`/internal/node-workspace/{attempt}/mcp`). Le manager vérifie que la tentative
-  appartient à cette node et que le jeton appartient à son exécution.
-- Le socket n’existe que pendant la tentative. Son arrêt ferme ses connexions
-  MCP, même avec un appel d’outil en cours. Une reprise lie le même chemin, et
-  une tentative arrêtée ne supprime jamais un socket lié après le sien.
+- The guest supervisor (root, at boot) listens on that loopback port and relays
+  each connection over vsock to host port 5202, just as the authentication
+  socket already uses port 5201.
+- During an attempt, the controller relays that port to a private Unix socket
+  in the run's home, `cairn-mcp.sock`. It knows neither origin nor DNS.
+- On the installation, the manager serves that socket during the attempt. It
+  exposes only `/mcp-workspace` and `/mcp-gateway/{id}`, and rejects a token
+  from another run.
+- On a remote node, its connector serves that socket. It forwards each MCP
+  request to the manager over its existing authenticated session
+  (`/internal/node-workspace/{attempt}/mcp`). The manager checks that the
+  attempt belongs to that node and that the token belongs to its run.
+- The socket exists only during the attempt. Stopping it closes its MCP
+  connections, even with a tool call in flight. A resume binds the same path,
+  and a stopped attempt never removes a socket bound after its own.
 
-Les jetons restent liés à l’exécution et vérifiés par le manager. Le pare-feu
-des VM est inchangé, aucun port n’est publié, et le manager n’est pas exposé
-hors de son réseau privé.
+Tokens remain bound to the run and verified by the manager. The VM firewall is
+unchanged, no port is published, and the manager is not exposed outside its
+private network.
 
-## Options écartées
+## Options rejected
 
-- **Ouvrir le pare-feu et le DNS vers l’origine du manager** : la VM aurait
-  joint le réseau privé de l’installation, et une node distante n’a pas de route
-  vers ce réseau.
-- **Relayer au niveau TCP vers `PUBLIC_URL`** : il faut alors un chemin distinct
-  pour les nodes distants, et le contrôleur dépend d’une origine résolue.
-- **Écouteur dans `runner-entry`** (code courant même sur une image ancienne) :
-  il n’existe que pendant une conversation, n’est pas root, et laisse sans canal
-  les plans à commande. Le produit n’a pas encore de release : une installation
-  neuve n’a pas de conversation sur une image antérieure.
+- **Opening the firewall and DNS to the manager's origin**: the VM would have
+  reached the installation's private network, and a remote node has no route
+  to that network.
+- **TCP-level relay to `PUBLIC_URL`**: that requires a separate path for
+  remote nodes, and makes the controller depend on a resolved origin.
+- **Listener in `runner-entry`** (current code even on an older image): it
+  exists only during a conversation, is not root, and leaves command-based
+  plans without a channel. The product has not been released yet: a fresh
+  install has no conversation on an earlier image.
 
-## Conséquences
+## Consequences
 
-- Une conversation dont le disque reste sur une image antérieure à ce changement
-  n’a pas d’écouteur `127.0.0.1:5202`, donc pas de MCP.
-- Une exécution hors VM (développement sans `RUNNER_URL`) garde `PUBLIC_URL`.
-- Le port `127.0.0.1:5202` est réservé dans la VM.
+- A conversation whose disk stays on an image predating this change has no
+  `127.0.0.1:5202` listener, and therefore no MCP.
+- An execution outside a VM (local development without `RUNNER_URL`) keeps
+  `PUBLIC_URL`.
+- Port `127.0.0.1:5202` is reserved inside the VM.

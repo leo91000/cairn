@@ -1,34 +1,33 @@
-# Préchauffage borné et récupération des images runtime
+# Bounded warm-up and reclamation of runtime images
 
-Date : 2026-10-05.
+Date: 2026-10-05.
 
-## Constat
+## Finding
 
-Une image CLI-update peut hériter d'un home Codex rempli. Le préchauffage
-anonyme le refuse et recommence toutes les dix secondes. Les images runtime
-locales, et leurs annonces côté manager, ne sont jamais récupérées.
+A CLI-update image may inherit a populated Codex home. Anonymous warm-up
+rejects it and retries every ten seconds. Local runtime images, and their
+announcements on the manager side, are never reclaimed.
 
-## Décision
+## Decision
 
-Une image CLI-update vide le home Codex après les opérations de mise à jour.
-Seule une VM neuve et anonyme peut remplacer ce home hérité avant de recevoir
-les schémas sans compte. Une VM déjà initialisée reste refusée.
+A CLI-update image clears the Codex home after update operations. Only a fresh,
+anonymous VM may replace that inherited home before receiving the accountless
+schemas. An already-initialized VM remains rejected.
 
-Les erreurs de préchauffage attendent 10, 20, 40, 80 puis 160 secondes ; le
-sixième échec ouvre le circuit pendant une heure. Le délai exponentiel est
-plafonné à 160 secondes. Un succès remet le compteur à zéro ; un nouveau
-runtime, chargé par un nouveau contrôleur, repart sans historique d'erreurs.
-Les annulations ne comptent pas comme erreurs. Un guest d’une autre version est refusé.
+Warm-up failures wait 10, 20, 40, 80, then 160 seconds; the sixth failure opens
+the circuit for one hour. The exponential backoff is capped at 160 seconds. A
+success resets the counter to zero; a new runtime loaded by a new controller
+starts without failure history. Cancellations do not count as failures. A guest
+from another version is rejected.
 
-Au démarrage et toutes les dix minutes, le contrôleur récupère les images qui
-ne sont ni courantes ni référencées par un disque, un environnement ou un
-modèle. La publication des références (y compris lors des restaurations distantes) et la récupération se sérialisent ; une
-référence illisible fait abandonner le cycle entier. Les images sont incluses
-dans le budget de disque alloué.
+At startup and every ten minutes, the controller reclaims images that are
+neither current nor referenced by a disk, environment, or template. Reference
+publication (including during remote restores) and reclamation are serialized;
+an unreadable reference aborts the entire cycle. Images are counted within the
+allocated disk budget.
 
-## Conséquences
+## Consequences
 
-Un préchauffage défectueux cesse de produire des écritures continues tout en
-restant retestable. Une reprise garde ses données et utilise les composants de
-la version courante. Le téléchargement et l’exécution d’anciens runtimes ne sont
-plus pris en charge.
+A broken warm-up stops producing continuous writes while remaining retryable.
+A resume keeps its data and uses the current version's components. Downloading
+and running older runtimes is no longer supported.

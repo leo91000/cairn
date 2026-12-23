@@ -1,6 +1,6 @@
-> Statut : Mise à jour par [ADR-0083](0083-local-conversation-disks-without-s3.md) : la suppression efface les disques locaux et les enregistrements de la conversation ; Cairn n’efface plus les anciens objets publiés, que l’exploitant supprime avec leur bucket. La suppression immédiate et irréversible reste applicable.
+> Status: Updated by [ADR-0083](0083-local-conversation-disks-without-s3.md): deletion erases the conversation's local disks and records; Cairn no longer deletes old published objects, which the operator removes with their bucket. Immediate, irreversible deletion remains applicable.
 
-> Statut : Mise à jour par [ADR-0096](0096-remove-restorable-trash.md) : la corbeille et la récupération des conversations supprimées avant cette décision sont retirées ; une conversation supprimée est purgée dès l’arrêt de son agent.
+> Status: Updated by [ADR-0096](0096-remove-restorable-trash.md): the trash and recovery of conversations deleted before this decision are removed; a deleted conversation is purged as soon as its agent stops.
 
 # Immediate permanent conversation deletion
 

@@ -1,14 +1,13 @@
-> Statut : Remplacée par [ADR-0050](0050-trusted-native-execution.md) pour l’accès GPU via une node native de confiance ; le GPU direct dans Firecracker reste différé. [ADR-0083](0083-local-conversation-disks-without-s3.md) retire le déplacement complet des environnements et la reprise depuis sauvegarde.
+> Status: Superseded by [ADR-0050](0050-trusted-native-execution.md) for GPU access via a trusted native node; direct GPU in Firecracker remains deferred. [ADR-0083](0083-local-conversation-disks-without-s3.md) removes full environment movement and resuming from backup.
 
-# Conserver Firecracker et différer le GPU
+# Keep Firecracker and defer GPU
 
-L’accès GPU attendu doit être directement visible dans la VM de l’agent. Face à
-l’absence de support GPU/VFIO publié dans Firecracker 1.17.0, l’utilisateur choisit
-de conserver Firecracker et de différer le GPU plutôt que de déléguer les calculs
-à un environnement externe ou de changer de moteur de VM. Le partage d’une même
-carte entre plusieurs conversations reste un objectif futur distinct, dont la
-faisabilité devra être vérifiée même si Firecracker ajoute un accès GPU direct.
+The expected GPU access must be directly visible inside the agent's VM. Given the
+absence of published GPU/VFIO support in Firecracker 1.17.0, the user chooses to
+keep Firecracker and defer GPU rather than delegating computation to an external
+environment or switching VM engines. Sharing a single card across multiple
+conversations remains a distinct future goal, whose feasibility will need to be
+verified even if Firecracker adds direct GPU access.
 
-Les nodes CPU, le déplacement complet des environnements et la reprise depuis
-sauvegarde restent dans le périmètre. Voir les sources et décisions dans
-[le guide des nodes natives](../NATIVE-NODES.md).
+CPU nodes, full environment movement, and resuming from backup remain in scope.
+See the sources and decisions in [the native nodes guide](../NATIVE-NODES.md).
