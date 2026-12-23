@@ -367,8 +367,8 @@ The owner can delete one or more files or clear the conversation’s artifacts.
 The confirmation specifies that all versions and public links disappear. On web,
 **Select files** and **Clear artifacts** are in the gallery, with a trash button
 in the viewer. On Android, **Sélectionner** then **Supprimer** removes one or
-more files in the grid. **Vider les artifacts** also includes files hidden by
-search. Old links in messages flag unavailability on both platforms. The
+more files in the grid. **Vider les artifacts** is offered only when every file
+is shown, without a search or a kind filter. Old links in messages flag unavailability on both platforms. The
 conversation and its attachments remain accessible.
 
 ## Conversations without a run log (2026-12-11)

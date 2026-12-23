@@ -100,9 +100,8 @@ internal fun ConversationPanel(
         BoxWithConstraints(Modifier.fillMaxSize()) {
             // Above a landscape keyboard, what is typed and found comes before who it is about.
             val cramped = maxHeight < 240.dp
-            // Large text in a short window: the full title stays in the conversation's details.
-            val lines =
-                if (maxHeight < 280.dp * LocalDensity.current.fontScale) 1 else Int.MAX_VALUE
+            // The header does not scroll: the full title stays in the conversation's details.
+            val short = maxHeight < 280.dp * LocalDensity.current.fontScale
             Column {
                 if (!cramped)
                     Row(
@@ -129,7 +128,7 @@ internal fun ConversationPanel(
                                     title,
                                     Modifier.weight(1f, fill = false).semantics { heading() },
                                     style = MaterialTheme.typography.titleMedium,
-                                    maxLines = lines,
+                                    maxLines = if (short) 1 else 3,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 if (rename != null)
@@ -146,7 +145,7 @@ internal fun ConversationPanel(
                                 color =
                                     if (failed) MaterialTheme.colorScheme.error
                                     else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = lines,
+                                maxLines = if (short) 1 else 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }

@@ -248,9 +248,10 @@ abstract class UnifiedHeaderCases {
     fun conversationSearchFitsAboveALandscapeKeyboard() {
         MockWebServer().use { server ->
             val vm = fixture(server)
+            var height by mutableStateOf(220.dp)
             compose.setContent {
                 CairnTheme {
-                    Box(Modifier.height(220.dp)) {
+                    Box(Modifier.height(height)) {
                         ConversationList(
                             vm,
                             Workspace(),
@@ -266,9 +267,14 @@ abstract class UnifiedHeaderCases {
             }
             val list = compose.onNodeWithTag("conversation-list")
             compose.onNodeWithContentDescription("Rechercher une conversation").performClick()
-            compose.onNode(hasSetTextAction()).performTextInput("release")
+            // The keyboard takes its room once the field has the focus.
+            height = 136.dp
+            compose.onNode(hasSetTextAction()).assertIsFocused().performTextInput("release")
             list.performScrollToNode(hasText(chat.title))
-            compose.onNodeWithText(chat.title).assertIsDisplayed()
+            val row = compose.onNodeWithText(chat.title).assertIsDisplayed().getBoundsInRoot()
+            val field = compose.onNode(hasSetTextAction()).getBoundsInRoot()
+            assertTrue("The row $row stands behind the field $field", row.top >= field.bottom)
+            assertTrue("The row $row leaves the drawer", row.top + 40.dp <= 136.dp)
             compose.onNodeWithText("Autre sujet").assertDoesNotExist()
         }
     }
@@ -380,14 +386,25 @@ abstract class UnifiedHeaderCases {
                     .onNodeWithContentDescription("Rechercher une conversation")
                     .getBoundsInRoot()
             // Just left of the search button, where only the header stands before the rows.
-            compose.onRoot().performTouchInput {
-                click(
-                    Offset(
-                        search.left.toPx() - 12.dp.toPx(),
-                        (search.top.toPx() + search.bottom.toPx()) / 2,
-                    )
-                )
+            val x = search.left - 12.dp
+            val y = (search.top + search.bottom) / 2
+            fun rowBehind() =
+                compose
+                    .onAllNodes(hasText("Sujet", substring = true) and hasClickAction())
+                    .fetchSemanticsNodes()
+                    .any { row ->
+                        with(compose.density) {
+                            val top = row.positionInRoot.y
+                            y.toPx() in top + 1..top + row.size.height - 1
+                        }
+                    }
+            repeat(8) {
+                if (!rowBehind())
+                    list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 20f) }
+                compose.waitForIdle()
             }
+            assertTrue("No row stands behind the pressed point", rowBehind())
+            compose.onRoot().performTouchInput { click(Offset(x.toPx(), y.toPx())) }
             compose.runOnIdle { assertEquals(emptyList<String>(), opened) }
         }
     }

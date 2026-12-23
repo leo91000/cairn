@@ -166,41 +166,56 @@ internal fun ConversationList(
                     traversalIndex = -1f
                 }
         ) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Box(Modifier.weight(1f)) {
-                    ProjectPill(selectedProject) { choosingProject = true }
-                }
-                RoundAction(
-                    if (searching) "Fermer la recherche" else "Rechercher une conversation",
-                    if (searching) CairnIcons.Close else CairnIcons.Search,
-                    outlined = true,
+            // Above a landscape keyboard, only the field stays over the results.
+            if (!compact || !searching)
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    searching = !searching
-                    query = ""
+                    Box(Modifier.weight(1f)) {
+                        ProjectPill(selectedProject) { choosingProject = true }
+                    }
+                    RoundAction(
+                        if (searching) "Fermer la recherche" else "Rechercher une conversation",
+                        if (searching) CairnIcons.Close else CairnIcons.Search,
+                        outlined = true,
+                    ) {
+                        searching = !searching
+                        query = ""
+                    }
+                    RoundAction(
+                        "Nouvelle conversation",
+                        CairnIcons.Plus,
+                        container = MaterialTheme.colorScheme.primary,
+                        content = MaterialTheme.colorScheme.onPrimary,
+                        onClick = create,
+                    )
                 }
-                RoundAction(
-                    "Nouvelle conversation",
-                    CairnIcons.Plus,
-                    container = MaterialTheme.colorScheme.primary,
-                    content = MaterialTheme.colorScheme.onPrimary,
-                    onClick = create,
-                )
-            }
             if (searching) {
                 val focus = remember { FocusRequester() }
                 LaunchedEffect(Unit) { focus.requestFocus() }
-                Box(
-                    Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
-                        .focusRequester(focus)
+                Row(
+                    Modifier.padding(
+                        start = 12.dp,
+                        end = 12.dp,
+                        top = if (compact) 4.dp else 0.dp,
+                        bottom = if (compact) 4.dp else 8.dp,
+                    ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    SearchField("Titre, agent ou projet", query) {
-                        query = it
-                        list.requestScrollToItem(0)
+                    Box(Modifier.weight(1f).focusRequester(focus)) {
+                        SearchField("Titre, agent ou projet", query) {
+                            query = it
+                            list.requestScrollToItem(0)
+                        }
                     }
+                    if (compact)
+                        RoundAction("Fermer la recherche", CairnIcons.Close, outlined = true) {
+                            searching = false
+                            query = ""
+                        }
                 }
             }
         }

@@ -313,7 +313,13 @@ class ConversationPanelTest {
 
     @Test
     @Config(qualifiers = "w800dp-h400dp-land-mdpi")
-    fun largeTextInLandscapeLeavesRoomForTheTabs() {
+    fun largeTextInLandscapeLeavesRoomForTheTabs() = largeTextLeavesRoom(120f)
+
+    @Test
+    @Config(qualifiers = "w360dp-h740dp-port-mdpi")
+    fun largeTextInPortraitLeavesRoomForTheTabs() = largeTextLeavesRoom(240f)
+
+    private fun largeTextLeavesRoom(room: Float) {
         compose.setContent {
             CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
                 CairnTheme {
@@ -341,7 +347,7 @@ class ConversationPanelTest {
         compose.onNodeWithText("Le résumé").assertIsDisplayed()
         val height =
             compose.onNodeWithTag("conversation-panel").fetchSemanticsNode().boundsInRoot.height
-        assertTrue("The summary keeps only $height dp", height > 120f)
+        assertTrue("The summary keeps only $height dp", height > room)
     }
 
     @Test
