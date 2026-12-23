@@ -181,6 +181,8 @@ where
                     source.source,
                     &staged.join("workspaces"),
                     budget,
+                    // `writeback` is synced before the completion marker.
+                    workspace::CopyDurability::CallerBarrier,
                     &mut |bytes| admit.lock().map_err(Error::internal)?(bytes),
                 )
                 .await?;
@@ -216,13 +218,13 @@ where
         }
         let marker = data.join(".cairn-seed-complete");
         let publication = async {
-            let trace = owner.as_ref().map(|owner| owner.trace);
-            if let Some(trace) = trace {
-                trace.phase(super::bootstrap::Phase::SeedWriteback);
+            if let Some(owner) = &owner {
+                owner.trace.phase(super::bootstrap::Phase::SeedWriteback);
             }
-            workspace::sync_directories(&data, trace).await?;
             admit.lock().map_err(Error::internal)?(5120)?;
-            // Only a durable seed may suppress extraction after a crash.
+            // Only a durable seed may suppress extraction after a crash. This one
+            // barrier covers every file and directory: syncing them separately
+            // first would queue thousands of flushes behind a busy disk.
             sync_opened(writeback).await?;
             atomic_write(&marker, run.as_bytes()).await
         }

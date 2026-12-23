@@ -1740,6 +1740,7 @@ async fn execute(
     let directory = home.join(super::CONFIG_DIR);
     crate::skills::private_dir(&directory).await?;
     atomic_write(&directory.join("AGENTS.md"), instructions).await?;
+    crate::performance::startup::phase("engine_start");
     let server = tokio::select! {
         result = crate::performance::wait(
             "opencode_startup",
@@ -1747,6 +1748,7 @@ async fn execute(
         ) => result?,
         () = cancel.cancelled() => return Err(Error::bad_gateway("OpenCode execution stopped.")),
     };
+    crate::performance::startup::phase("session_open");
     let resume = plan["sessionId"]
         .as_str()
         .or_else(|| saved.as_ref()?.session_id.as_deref());

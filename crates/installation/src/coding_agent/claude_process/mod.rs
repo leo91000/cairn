@@ -1797,6 +1797,11 @@ impl Turn<'_> {
         let value: Value = serde_json::from_slice(buffer)
             .map_err(|_| Error::bad_gateway("Claude Code returned an invalid streaming event."))?;
         buffer.clear();
+        // Claude Code answers before it connects its MCP servers, and announces
+        // the session once their lists are complete.
+        if value["subtype"] != "init" {
+            crate::performance::startup::phase("session_open");
+        }
         self.handle(&value).await
     }
 
@@ -2020,6 +2025,7 @@ pub async fn run(
         cmd.env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &credentials);
     }
     cmd.stdin(std::process::Stdio::piped()).process_group(0);
+    crate::performance::startup::phase("engine_start");
     let mut child = cmd.spawn().map_err(|error| {
         Error::unavailable(format!(
             "Unable to start Claude Code: {error}. Check the server installation."
