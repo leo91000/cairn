@@ -1057,6 +1057,59 @@ class SignalJourneyTest {
     }
 
     @Test
+    fun `a recent pair starts the conversation with its agent and project`() =
+        journey(
+            feedChats =
+                chats.mapIndexed { index, chat ->
+                    if (index == 0) chat.copy(projectId = site.id) else chat
+                }
+        ) {
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitDescription("Récent : Designer · Site vitrine")
+            compose.onNodeWithContentDescription("Récent : Designer · Site vitrine").performClick()
+            compose.onNode(hasSetTextAction()).performTextInput("Bonjour")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats")
+            val sent =
+                calls
+                    .first { it.first == "POST" && it.second.endsWith("/api/chats") }
+                    .third
+                    .let {
+                        wireJson.parseToJsonElement(it).jsonObject
+                    }
+            assertEquals(designer.id, sent["agentId"]?.jsonPrimitive?.content)
+            assertEquals(site.id, sent["projectId"]?.jsonPrimitive?.content)
+        }
+
+    @Test
+    fun `a conversation shows how many others are to read`() =
+        journey(
+            feedChats =
+                chats +
+                    Chat(
+                        id = CREATED,
+                        title = "Bilan",
+                        agentName = "Agent principal",
+                        unread = true,
+                        status = "succeeded",
+                        execution =
+                            ConversationExecution(
+                                chatId = CREATED,
+                                status = "succeeded",
+                                finishedAt = now - 30_000,
+                            ),
+                        updatedAt = now - 30_000,
+                    )
+        ) {
+            waitText("Choisir la pagination")
+            compose.onNodeWithText("Choisir la pagination").performClick()
+            waitTag("chat-page:${chats.first().id}")
+            waitDescription("Conversations")
+            waitDescription("1 à lire")
+        }
+
+    @Test
     fun `an agent added elsewhere is there when its page opens`() = journey {
         waitText("Choisir la pagination")
         listedAgents = listedAgents + designer.copy(id = CREATED, name = "Ajouté ailleurs")

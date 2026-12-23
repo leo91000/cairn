@@ -90,6 +90,8 @@ internal fun allowedProject(
     agentId: String,
     project: String,
 ): String {
+    // Not loaded yet: the page checks the project once both lists are there.
+    if (agents.isEmpty() || projects.isEmpty()) return project
     val agent = agents.find { it.id == agentId }
     val allowed = projects.any { it.id == project } && agent != null && allows(agent, project)
     return if (allowed) project else ""
