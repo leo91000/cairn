@@ -865,3 +865,32 @@ async fn administrator_direction_survives_a_mixed_vm_and_a_clock_rule() {
         call(&f, &f.bearer, "delete_agent", command).await;
     }
 }
+
+#[tokio::test]
+async fn administrators_can_only_pass_on_issued_mcp_revisions_and_tools() {
+    use common::McpFixture;
+    let f = Fixture::new().await;
+    for mut config in [
+        json!({ "name": "HTTP", "url": "http://127.0.0.1:12349/mcp", "allowPrivateNetwork": true }),
+        json!({ "name": "Command", "transport": "stdio", "command": "node" }),
+    ] {
+        config["enabledTools"] = json!(["read"]);
+        let server = f.s.mcp_fixture(config.clone(), None).await.unwrap();
+        let connection = text(&server, "id");
+        let manager = f.s.agent_fixture(json!({
+            "name": "Manager",
+            "access": { "installation": true, "agentAdministration": true, "mcps": [connection] },
+        }), None).await.unwrap();
+        let bearer = conversation(&f, OWNER, text(&manager, "id")).await;
+        let mut input = create("Worker");
+        input["settings"]["access"]["mcps"] = json!([connection]);
+        input["settings"]["access"]["mcpTools"][connection] = json!(["write"]);
+        denied(&f, &bearer, "save_agent", input.clone()).await;
+        input["settings"]["access"]["mcpTools"][connection] = json!(["read"]);
+        call(&f, &bearer, "save_agent", input.clone()).await;
+        config["name"] = format!("Updated {}", text(&config, "name")).into();
+        f.s.mcp_fixture(config, Some(connection)).await.unwrap();
+        input["creationId"] = id().into();
+        denied(&f, &bearer, "save_agent", input).await;
+    }
+}

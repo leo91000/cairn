@@ -305,7 +305,7 @@ capability gate as long-lived workers).
   `inputSchema` first. A tool name is the plugin ID or starts with `<id>_`, and never
   replaces one of Cairn's own tools. Tools can't return secret output.
 - **Instructions** are added to the prompt of isolated runs whose agent is granted.
-- Commands, tools and instructions exist only for agents the owner granted on an
+- Commands, tools and instructions exist only for agents with a grant on an
   enabled instance (`agentAccess`). Nothing is granted by default, including Main
   agent. Each capability call rereads the instance and the grant; after a program or
   an HTTP request, a revoked grant or a changed instance discards the result.
@@ -1676,8 +1676,10 @@ owner approves them with the package, and changing one changes the digest.
 `GET /api/agents/{agentId}/plugin-grants` returns the agent's revision, per-instance
 `grants` and `runCredentialInstances`. `PUT` replaces this view at that revision.
 The public MCP exposes the same `get_agent_plugin_grants` (read) and
-`replace_agent_plugin_grants` (manage) operations. Installation agents can read and
-reduce only; changing to a different credential supplier counts as an expansion.
+`replace_agent_plugin_grants` (manage) operations. Installation agents can read and reduce grants. Under [ADR-0102](adr/0102-bounded-agent-administration.md),
+an administrator may also grant its own access to private agents. Switching
+credential supplier counts as an expansion and requires the caller to hold that
+exact supplier.
 Both generated web and Android clients expose these contracts. The grant editor
 belongs to ticket D; existing `AgentSettings.plugins` clients continue to read and
 write full access only and preserve selected grants on other instances.
@@ -1717,7 +1719,8 @@ instance. Migration retains the old enabled, name-ordered credential supplier of
 active packages that declare run credentials. Removing the selected instance or
 its credential grant leaves a cleared supplier, including across restart and
 unrelated profile saves. An old editor's first full grant can initialize a choice;
-a cleared choice requires the owner's explicit selection. Setup's final grant is
+a cleared choice requires explicit selection by the owner, a public manage
+grant or an eligible administrator within its own access. Setup's final grant is
 full access; shared setup for an installation agent still requires full access on
 the source instance. Host Git fetches for authorized projects keep their separate
 existing instance ordering; they do not publish other accounts' run credentials.

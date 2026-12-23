@@ -27,7 +27,9 @@ An administrator can create a private agent and edit an existing one only when
 it covers both the old and proposed access. Check projects, skills, MCP servers
 and individual tools, sandbox, placement, reservations, browser, installation
 and task delegation. An empty selection grants nothing. A wildcard reaches
-future resources. Require individual native machines with current admission
+future resources. Each current MCP must be enabled and match the revision
+issued to the execution. Stdio revisions are recorded separately so they
+never grant HTTP gateway access. Require individual native machines with current admission
 for the initiating turn. Copy an administrator review only on an explicit
 request for a machine whose applied mode the caller already holds. This does
 not change machine mode, native account trust or external bot approvals.

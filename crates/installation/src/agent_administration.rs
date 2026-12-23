@@ -17,6 +17,12 @@ pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS administrator_directed_chats(
  chat_id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS administrator_stdio_revisions(
+ digest TEXT NOT NULL REFERENCES mcp_chat_grants(digest) ON DELETE CASCADE,
+ server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+ revision INTEGER NOT NULL CHECK(revision>=0),
+ PRIMARY KEY(digest,server_id)
+) WITHOUT ROWID;
 ";
 
 fn directed(db: &Db<'_>, chat: &str) -> Result<bool> {
@@ -122,6 +128,7 @@ pub(crate) struct Administrator {
     current: Agent,
     frozen: AgentSettings,
     plugins: AgentPluginGrants,
+    grant_digest: String,
 }
 
 impl Administrator {
@@ -146,6 +153,7 @@ impl Administrator {
             current,
             frozen,
             plugins,
+            grant_digest: crate::mcps::grant_key(bearer),
         })
     }
 
@@ -214,6 +222,46 @@ impl Administrator {
         Ok(())
     }
 
+    fn check_mcps(&self, db: &Db<'_>, access: &cairn_contracts::AccessPolicy) -> Result<()> {
+        if access.mcps.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(());
+        }
+        let grant = db.mcp_run_grant(&self.grant_digest)?.ok_or_else(denied)?;
+        for server in db.mcp_servers()? {
+            if access
+                .mcps
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&server.id))
+            {
+                continue;
+            }
+            if !server.enabled {
+                return Err(denied());
+            }
+            let tools = access.mcp_tools.get(&server.id);
+            if server.is_http() {
+                let held = grant.servers.get(&server.id).ok_or_else(denied)?;
+                if held.revision != server.revision
+                    || tools.is_some_and(|tools| tools.iter().any(|name| !held.allows(name)))
+                {
+                    return Err(denied());
+                }
+            } else {
+                let issued = db.0.prepare_cached(
+                    "SELECT 1 FROM administrator_stdio_revisions WHERE digest=? AND server_id=? AND revision=?",
+                )?.exists(rusqlite::params![self.grant_digest, server.id, server.revision])?;
+                if !issued
+                    || tools.is_some_and(|tools| {
+                        !selection_covers(server.enabled_tools.as_deref(), Some(tools))
+                    })
+                {
+                    return Err(denied());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_settings(
         &self,
         db: &Db<'_>,
@@ -235,6 +283,7 @@ impl Administrator {
         {
             return Err(denied());
         }
+        self.check_mcps(db, access)?;
         for instance in &settings.plugins {
             if !db
                 .plugin_instance(instance)?
