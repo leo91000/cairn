@@ -136,11 +136,8 @@ internal fun AgentsScreen(
     val entries by
         remember(state.agents, state.usableAgents, everyChat, selectedProject, now) {
             derivedStateOf {
-                val chats =
-                    everyChat
-                        .orEmpty()
-                        .filter { selectedProject == null || it.projectId == selectedProject.id }
-                        .groupBy { it.agentId }
+                // The shown project chooses the agents; what they do counts wherever they do it.
+                val chats = everyChat.orEmpty().groupBy { it.agentId }
                 state.agents
                     .filter { agent ->
                         val allowed = agent.access?.projects

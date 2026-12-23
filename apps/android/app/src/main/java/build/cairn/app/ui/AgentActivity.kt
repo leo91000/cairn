@@ -5,7 +5,6 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -18,7 +17,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 
-/** Finished conversations shown before the reader asks for all of them. */
+/** Recent conversations shown before the reader asks for all of them. */
 private const val RECENT_CONVERSATIONS = 5
 
 /** The agent's side of the Fil: its conversations, and the rules that use it. */
@@ -26,7 +25,7 @@ internal class AgentActivity(
     val browser: FeedBrowser,
     val loading: Boolean,
     val error: String?,
-    /** Every finished conversation is listed, not only the latest. */
+    /** Every recent conversation is listed, not only the latest. */
     val everything: Boolean,
     val showEverything: () -> Unit,
     val rules: AgentRules,
@@ -39,6 +38,8 @@ internal fun rememberAgentActivity(
     agentId: String,
     openChat: (String) -> Unit,
     navigate: (String) -> Unit,
+    everything: Boolean,
+    showEverything: () -> Unit,
 ): AgentActivity {
     val live = rememberFilConversations(vm, state)
     val deletion = rememberConversationDeletion(vm)
@@ -53,13 +54,12 @@ internal fun rememberAgentActivity(
             openChat,
             openConnections = { navigate("connections") },
         )
-    var everything by rememberSaveable { mutableStateOf(false) }
     return AgentActivity(
         browser,
         loading = everyChat == null,
         error = live.error,
         everything = everything,
-        showEverything = { everything = true },
+        showEverything = showEverything,
         rules = rememberAgentRules(vm, agentId, navigate),
     )
 }
@@ -93,9 +93,10 @@ internal fun LazyListScope.agentActivity(activity: AgentActivity) {
     agentRules(activity.rules)
     if (feed.recent.isEmpty()) return
     val more = !activity.everything && feed.recent.size > RECENT_CONVERSATIONS
-    item(key = "activity:finished") {
+    // Finished, but also paused or not started: nothing runs, as in the Fil's own section.
+    item(key = "activity:recent") {
         SignalSection(
-            "Terminées",
+            "Récentes",
             feed.recent.size,
             SectionInset,
             action = "Tout voir".takeIf { more },
@@ -129,6 +130,7 @@ internal class AgentRules(
     val listed: List<JsonObject>?,
     val catalog: HookRuleCatalog?,
     val error: String?,
+    /** Whether a switch is being saved. */
     val toggling: Boolean,
     val toggle: (JsonObject) -> Unit,
     val openAll: () -> Unit,
@@ -145,6 +147,8 @@ private fun rememberAgentRules(
     var rules by remember(agentId) { mutableStateOf<List<JsonObject>?>(null) }
     var catalog by remember { mutableStateOf<HookRuleCatalog?>(null) }
     var error by remember(agentId) { mutableStateOf<String?>(null) }
+    // Kept apart: the next read succeeds without the switch having changed.
+    var toggleError by remember(agentId) { mutableStateOf<String?>(null) }
     var toggling by remember { mutableStateOf(false) }
     // A new round drops the answer of the read under way, older than the change just made.
     var round by remember { mutableIntStateOf(0) }
@@ -169,17 +173,17 @@ private fun rememberAgentRules(
     fun toggle(rule: JsonObject) {
         if (toggling) return
         toggling = true
+        toggleError = null
         scope.launch {
             try {
                 val saved = toggleRule(vm, rule)
                 rules = rules?.map {
                     if (it.text("id") == saved.text("id")) it.toggled(saved) else it
                 }
-                error = null
                 round++
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                error = e.message ?: "Impossible de modifier la règle."
+                toggleError = e.message ?: "Impossible de modifier la règle."
             } finally {
                 toggling = false
             }
@@ -189,7 +193,7 @@ private fun rememberAgentRules(
     return AgentRules(
         rules,
         catalog,
-        error,
+        toggleError ?: error,
         toggling,
         ::toggle,
         openAll = { navigate(all) },

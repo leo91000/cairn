@@ -807,6 +807,9 @@ abstract class AgentPageCases {
     private var backDispatcher: OnBackPressedDispatcher? = null
     private val left = AtomicBoolean(false)
 
+    /** The agent whose page follows its creation. */
+    private val created = AtomicReference<String>()
+
     /**
      * Shows the agent page against a fresh fixture, runs [body], then unmounts the page and clears
      * its view model before the server closes, so no work leaks into the next journey.
@@ -852,6 +855,10 @@ abstract class AgentPageCases {
                                         back = { left.set(true) },
                                         chat = {},
                                         navigate = navigate,
+                                        created = {
+                                            created.set(it)
+                                            left.set(true)
+                                        },
                                     )
                             }
                         }
@@ -2679,6 +2686,7 @@ abstract class AgentPageCases {
             waitForEnabled("Créer l’agent")
             compose.onNodeWithText("Créer l’agent").performClick()
             compose.waitUntil(15000) { left.get() }
+            assertEquals("625c462a-fcff-5985-b84a-e212b3ac665d", created.get())
             val requests = fixture.saved.map { it.first }
             assertEquals(
                 listOf(

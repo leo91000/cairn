@@ -956,7 +956,10 @@ class SignalJourneyTest {
                 designer.copy(description = "Maquettes et textes"),
                 main.copy(description = "Généraliste"),
             )
-        val mine = chats.map { if (it.agentId.isEmpty()) it.copy(agentId = main.id) else it }
+        // The main agent works on another project than the one shown later.
+        val mine = chats.map {
+            if (it.agentId.isEmpty()) it.copy(agentId = main.id, projectId = manager.id) else it
+        }
         journey(feedChats = mine) {
             waitText("Choisir la pagination")
             compose.onNodeWithContentDescription("Agents").performClick()
@@ -979,6 +982,9 @@ class SignalJourneyTest {
             // This one only works on another project.
             compose.onNodeWithText("Veille").assertDoesNotExist()
             compose.onNodeWithText("Designer").assertExists()
+            compose.onNodeWithText("Agent principal").assertExists()
+            compose.onNodeWithText("Refonte de l’application").assertExists()
+            compose.onNodeWithText("Disponibles").assertDoesNotExist()
             compose.onNodeWithContentDescription("Fil").performClick()
             waitDescription("Fil · Site vitrine")
         }
@@ -1054,7 +1060,7 @@ class SignalJourneyTest {
             waitTag("agent-row")
             compose.onNodeWithText("Designer").performClick()
             waitTag("agent-activity")
-            compose.onNodeWithTag("agent-overview").performScrollToKey("activity:finished")
+            compose.onNodeWithTag("agent-overview").performScrollToKey("activity:recent")
             compose.onNodeWithText("Tout voir").performClick()
             compose.onNodeWithTag("agent-overview").performScrollToNode(hasText("Terminée 40"))
             val laidOut =
@@ -1157,7 +1163,7 @@ class SignalJourneyTest {
     }
 
     @Test
-    fun `a search result shows the agents, not the page left open in their tab`() = journey {
+    fun `a search result opens its agent, not the page left open in their tab`() = journey {
         waitText("Choisir la pagination")
         compose.onNodeWithContentDescription("Agents").performClick()
         waitTag("agent-row")
@@ -1179,6 +1185,9 @@ class SignalJourneyTest {
             compose.onAllNodes(result).fetchSemanticsNodes().isNotEmpty()
         }
         compose.onAllNodes(result).onLast().performClick()
+        waitTag("agent-activity")
+        compose.onAllNodesWithText("Agent principal").onFirst().assertExists()
+        compose.onNodeWithContentDescription("Retour").performClick()
         waitTag("agent-row")
         waitSelected("Agents")
         // The tab now keeps the list; the page left open is one step back.
@@ -1186,6 +1195,36 @@ class SignalJourneyTest {
         waitText("Choisir la pagination")
         compose.onNodeWithContentDescription("Agents").performClick()
         waitTag("agent-row")
+    }
+
+    @Test
+    fun `a member finds an agent the shown project hides`() {
+        listedAgents =
+            listOf(
+                main,
+                designer.copy(
+                    name = "Veille",
+                    access = checkNotNull(designer.access).copy(projects = listOf(manager.id)),
+                ),
+            )
+        journey(usableAgents = listOf(main.id, designer.id)) {
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Site vitrine")
+            compose.onNodeWithContentDescription("Rechercher").performClick()
+            compose.onNodeWithTag("search-field").performTextInput("Veille")
+            val result = hasText("Veille") and hasClickAction() and !hasSetTextAction()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(result).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onAllNodes(result).onLast().performClick()
+            waitDescription("Agents · Tous les projets")
+            compose.onNodeWithText("Veille").assertExists()
+        }
     }
 
     @Test

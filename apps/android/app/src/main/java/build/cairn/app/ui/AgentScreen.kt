@@ -82,6 +82,8 @@ fun AgentScreen(
     back: () -> Unit,
     chat: (String) -> Unit,
     navigate: (String) -> Unit,
+    /** Leaves for the page of the agent just created. */
+    created: (String) -> Unit,
     /** The section to open first, by its [AgentSection] name; the overview when empty. */
     initialSection: String = "",
 ) {
@@ -99,7 +101,17 @@ fun AgentScreen(
         }
         return
     }
-    AgentPage(vm, state, server ?: newAgent(), creating, back, chat, navigate, initialSection)
+    AgentPage(
+        vm,
+        state,
+        server ?: newAgent(),
+        creating,
+        back,
+        chat,
+        navigate,
+        created,
+        initialSection,
+    )
 }
 
 @Composable
@@ -111,6 +123,8 @@ private fun AgentPage(
     back: () -> Unit,
     chat: (String) -> Unit,
     navigate: (String) -> Unit,
+    /** Leaves for the page of the agent just created. */
+    created: (String) -> Unit,
     initialSection: String,
 ) {
     var baseline by rememberSaveable(saver = agentSaver()) { mutableStateOf(loaded) }
@@ -130,6 +144,7 @@ private fun AgentPage(
     var section by rememberSaveable {
         mutableStateOf(AgentSection.entries.find { it.name == initialSection }?.name)
     }
+    var everything by rememberSaveable { mutableStateOf(false) }
     var tab by rememberSaveable {
         mutableStateOf(
             AgentSection.entries.find { it.name == section }?.tab
@@ -490,7 +505,7 @@ private fun AgentPage(
         reloadFailed = false
         if (!creating) browserProfileAttempt++
         vm.notify(if (creating) "Agent créé" else "Agent enregistré")
-        if (creating) back()
+        if (creating) created(saved.id)
     }
     fun fail(error: Exception) {
         if (error is CancellationException) throw error
@@ -663,6 +678,8 @@ private fun AgentPage(
                     agentId,
                     openChat = { id -> leaveFor { navigate("chat/${segment(id)}") } },
                     navigate,
+                    everything,
+                    showEverything = { everything = true },
                 )
             else null
         if (current == null)

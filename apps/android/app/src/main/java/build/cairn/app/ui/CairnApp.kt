@@ -749,6 +749,12 @@ private fun WorkspaceApp(
                                     back = { close(entry) },
                                     openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
                                     newChat = { startNew(it) },
+                                    openAgent = {
+                                        // A member only has the list: it must hold the agent found.
+                                        if (!state.isOwner) filProject = null
+                                        follow("agents")
+                                        if (state.isOwner) nav.navigate("agents/${segment(it)}")
+                                    },
                                     open = {
                                         if (it in topLevel) follow(it)
                                         else nav.navigate(it) { popUpTo("fil") }
@@ -911,6 +917,11 @@ private fun WorkspaceApp(
                                         back = { nav.popBackStack() },
                                         chat = { startNew(it) },
                                         navigate = ::follow,
+                                        // The list may be showing a project it cannot use yet.
+                                        created = {
+                                            nav.popBackStack()
+                                            nav.navigate("agents/${segment(it)}")
+                                        },
                                         initialSection =
                                             entry.arguments?.getString("section").orEmpty(),
                                     )

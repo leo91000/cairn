@@ -8,20 +8,22 @@ phone.
 
 - **Bottom bar**: it takes the composer's material and leads to **Fil**,
   **Agents**, **Règles** and **Réglages**. Above them, a « Confier une tâche à… »
-  field opens a new conversation; it folds away while the page scrolls down and
-  only appears on these four pages. A page opened from a tab stays in that tab,
-  and tapping the open tab goes back one page. A link to one of these pages, such
-  as **Règles** in a conversation's drawer, selects its tab: Back then follows that
-  tab and ends on the Fil. The web keeps its sidebar.
+  field opens a new conversation; it folds away while the page scrolls down. An
+  agent's page has the same field for that agent, hidden while it holds unsaved
+  changes. A page opened from a tab stays in that tab, and tapping the open tab
+  goes back one page. A link to one of these pages, such as **Règles** in a
+  conversation's drawer, selects its tab: Back then follows that tab and ends on
+  the Fil. The web keeps its sidebar.
 - **Agents** takes the Fil's header, shown project and scrolling. It reads its list
   again each time it opens, as it has no refresh button. **Au travail** lists the
   agents with a running or queued conversation, or one waiting for an answer;
   **Disponibles** the others, including those waiting for a quota, an account or a
   later time. Each row gives the description, the coding agent and one state taken
-  from the agent's conversations, with a button that starts a conversation. The
-  summary of its access is on its page only; the web keeps it in its list.
+  from all the agent's conversations, with a button that starts a conversation. The
+  shown project only chooses which agents are listed. The summary of its access is
+  on its page only; the web keeps it in its list.
 - **Agent page**: three tabs. **Activité** holds the agent's current conversations,
-  the rules that use it with their switch, and its finished conversations.
+  the rules that use it with their switch, and its recent conversations.
   **Accès** holds what it can use, its elevated rights and who may use it.
   **Réglages** holds its identity, engine and execution. Each section still opens as
   its own page, and one draft still covers all of them. A new agent starts on

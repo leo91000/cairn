@@ -125,7 +125,15 @@ abstract class InstallationAccessCases {
                 }
                 CairnTheme {
                     if (mounted && state.agents.isNotEmpty())
-                        AgentScreen(vm, state, MAIN_AGENT_ID, back = {}, chat = {}, navigate = {})
+                        AgentScreen(
+                            vm,
+                            state,
+                            MAIN_AGENT_ID,
+                            back = {},
+                            chat = {},
+                            navigate = {},
+                            created = {},
+                        )
                 }
             }
             try {
