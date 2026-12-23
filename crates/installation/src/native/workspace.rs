@@ -159,13 +159,27 @@ pub async fn execution_ownership(state: &Path, run: &str) -> Result<crate::file_
 
 #[cfg(test)]
 pub async fn copy(source: &Path, target: &Path, budget: u64) -> Result<()> {
-    copy_admitted(source, target, budget, &mut |_| Ok(())).await
+    copy_admitted(source, target, budget, CopyDurability::Synced, &mut |_| {
+        Ok(())
+    })
+    .await
+}
+
+/// Who makes a copied tree durable before it is published.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CopyDurability {
+    /// Every file and directory is synced before the copy returns.
+    Synced,
+    /// The caller opened the target filesystem before the copy, and syncs that
+    /// descriptor before anything relies on the tree.
+    CallerBarrier,
 }
 
 pub(super) async fn copy_admitted(
     source: &Path,
     target: &Path,
     budget: u64,
+    durability: CopyDurability,
     admit: &mut (impl FnMut(u64) -> Result<()> + Send),
 ) -> Result<()> {
     let (mut writer, reader) = tokio::io::duplex(131072);
@@ -180,7 +194,10 @@ pub(super) async fn copy_admitted(
         budget,
         budget,
         |_| std::future::ready(Ok(0)),
-        files::Durability::Pipelined(&mut syncs),
+        match durability {
+            CopyDurability::Synced => files::Durability::Pipelined(&mut syncs),
+            CopyDurability::CallerBarrier => files::Durability::StagedTree,
+        },
         admit,
     )
     .await;
@@ -191,15 +208,15 @@ pub(super) async fn copy_admitted(
         return result;
     }
     send.await.map_err(Error::internal)??;
-    sync_directories(target, None).await
+    match durability {
+        CopyDurability::Synced => sync_directories(target).await,
+        CopyDurability::CallerBarrier => Ok(()),
+    }
 }
 
 /// Files received through nodes::files are already synced; sync each directory
 /// from leaves upward before publishing the prepared tree.
-pub(super) async fn sync_directories(
-    root: &Path,
-    trace: Option<&super::bootstrap::Trace>,
-) -> Result<()> {
+async fn sync_directories(root: &Path) -> Result<()> {
     let mut pending = vec![root.to_owned()];
     let mut directories = Vec::new();
     while let Some(path) = pending.pop() {
@@ -217,9 +234,6 @@ pub(super) async fn sync_directories(
     }
     for directory in directories.into_iter().rev() {
         tokio::fs::File::open(directory).await?.sync_all().await?;
-        if let Some(trace) = trace {
-            trace.add(super::bootstrap::Counter::SeedDirectoriesSynced, 1);
-        }
     }
     Ok(())
 }

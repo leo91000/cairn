@@ -486,6 +486,7 @@ pub(super) async fn launch(
         // No shell customization from the running turn applies to a tool-less launch.
         env.remove("CAIRN_PREVIOUS_BASH_ENV");
     }
+    crate::performance::startup::phase("engine_start");
     let version = super::check_version(config, &env).await?;
     let use_acp = !continue_headless && use_acp(version, plan);
     if mode == Mode::Compact && !use_acp {

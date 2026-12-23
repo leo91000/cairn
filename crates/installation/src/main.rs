@@ -401,6 +401,7 @@ async fn provider_launch(
     environment_ready: bool,
 ) -> Result<cairn_installation::background_jobs::environment::Launch> {
     let prepared = std::time::Instant::now();
+    let started_at_ms = cairn_installation::performance::unix_ms();
     let run_id = cairn_installation::performance::identity(text(plan, "runId"));
     let attempt_id = cairn_installation::performance::identity(text(plan, "id"));
     let home = Path::new("/home/node");
@@ -414,7 +415,7 @@ async fn provider_launch(
         cairn_installation::toolkit::environment(home, inherited).await?
     };
     tracing::info!(target: "cairn_performance", operation = "runner_entry", run_id, attempt_id,
-        phase = "toolkit", elapsed_ms = prepared.elapsed().as_millis() as u64);
+        phase = "toolkit", started_at_ms, elapsed_ms = prepared.elapsed().as_millis() as u64);
     for key in ["CAIRN_MCP_RUN_TOKEN", "CAIRN_MCP_ORIGIN"] {
         if let Some(value) = plan["mcpEnv"][key].as_str() {
             env.insert(key.into(), value.into());
@@ -670,6 +671,8 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
     let provider = cairn_installation::provider::Provider::of_agent(&plan)?;
     let mut activity =
         cairn_installation::performance::Activity::new(run_id, attempt_id, "adapter", provider);
+    let startup = cairn_installation::performance::Startup::new(run_id, attempt_id, provider);
+    let opened = startup.clone();
     let output = tokio::spawn(
         async move {
             let mut stdout = tokio::io::stdout();
@@ -726,6 +729,7 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
 
                 activity.output();
                 activity.observe(&value);
+                opened.event(&value);
                 let bytes = cairn_installation::run_output::event_line(&value);
                 cairn_installation::performance::wait("stdout_write", stdout.write_all(&bytes))
                     .await?;
@@ -738,11 +742,15 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
         }
         .instrument(span.clone()),
     );
-    let result = provider
-        .adapter()
-        .run(config, plan, tx.clone(), stop.clone())
+    let result = startup
+        .observe(
+            provider
+                .adapter()
+                .run(config, plan, tx.clone(), stop.clone()),
+        )
         .instrument(span)
         .await;
+    drop(startup);
     // A stopped adapter did not fail its turn: the worker reports why it stopped.
     if let Err(error) = &result
         && !stop.is_cancelled()

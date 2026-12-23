@@ -534,6 +534,7 @@ mod tests {
         for index in 0..65 {
             std::fs::write(input.join(index.to_string()), b"payload").unwrap();
         }
+        std::fs::create_dir_all(input.join("nested/empty")).unwrap();
         let plan = serde_json::json!({
             "projectRoot": "/work",
             "imports": [{ "target": "/work", "source": input }],
@@ -581,13 +582,14 @@ mod tests {
         reconcile(&data, &target, &trace).await.unwrap();
         let report = serde_json::to_value(registry.get(&id).unwrap()).unwrap();
         // The rejected publication and its retry each visited the full tree.
-        assert_eq!(count(&report, Counter::SeedEntries), 2 * 66);
+        assert_eq!(count(&report, Counter::SeedEntries), 2 * 68);
         assert!(count(&report, Counter::BatchesPublished) <= 1);
         assert_eq!(stored_owner(&data).await.unwrap(), Some(target));
         assert_eq!(
             std::fs::read(data.join("workspaces/64")).unwrap(),
             b"payload"
         );
+        assert!(data.join("workspaces/nested/empty").is_dir());
     }
 
     #[test]
