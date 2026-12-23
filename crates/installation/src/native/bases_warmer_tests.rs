@@ -121,22 +121,20 @@ impl Node {
     }
 
     async fn catalogue(&self, archives: &[Archive]) {
-        self.warmer
-            .enqueue(
-                self.bases.clone(),
-                json!({ "archives": archives, "diskMiB": DISK_MIB, "individual": true }),
-                self.budget.clone(),
-                self.stop.clone(),
-            )
-            .await
-            .unwrap();
+        self.request(json!({ "archives": archives, "diskMiB": DISK_MIB, "individual": true }))
+            .await;
     }
 
     async fn used(&self, archive: &Archive) {
+        self.request(json!({ "archives": [archive], "diskMiB": DISK_MIB }))
+            .await;
+    }
+
+    async fn request(&self, request: Value) {
         self.warmer
             .enqueue(
                 self.bases.clone(),
-                json!({ "archives": [archive], "diskMiB": DISK_MIB }),
+                request,
                 self.budget.clone(),
                 self.stop.clone(),
             )
@@ -263,6 +261,54 @@ async fn kernel_every_catalogue_project_keeps_a_stable_spare() {
         "every project fits, so every project needs a spare: {first:?}"
     );
     assert_eq!(first, repeated, "ready spares must not rotate");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires scripts/ci/qualify-native-quota.mjs on its dedicated disposable filesystem"]
+async fn kernel_small_node_repeats_the_size_of_its_last_start() {
+    const STARTED_MIB: u64 = 8192;
+    let node = Node::new().await;
+    node.budget.lock().await["limits"]["diskMiB"] = json!(2 * STARTED_MIB);
+    let first = node.project(32, "first");
+    let ready = |archive: &Archive| {
+        let archives = std::slice::from_ref(archive);
+        let key = node.bases.key(archives, STARTED_MIB).unwrap();
+        spares::ready_inode(&node.bases.state, &key).unwrap()
+    };
+    let catalogue = async |archive: &Archive| {
+        node.request(json!({
+            "archives": [archive],
+            "diskMiB": CATALOGUE_MIB,
+            "individual": true,
+        }))
+        .await;
+        node.settle().await;
+    };
+
+    catalogue(&first).await;
+    let unknown = ready(&first);
+    node.request(json!({ "archives": [first], "diskMiB": STARTED_MIB }))
+        .await;
+    node.settle().await;
+    let started = ready(&first);
+
+    // The base replaces a lost spare even after its archive left the cache.
+    spares::discard_unclaimed(&node.bases.state, None)
+        .await
+        .unwrap();
+    std::fs::remove_file(first.path(&node.bases.data)).unwrap();
+    catalogue(&first).await;
+    let restored = ready(&first);
+
+    let second = Archive {
+        project_id: first.project_id.clone(),
+        ..node.project(32, "second")
+    };
+    catalogue(&second).await;
+    let moved = ready(&second);
+    node.finish().await;
+    assert_eq!(unknown, None, "no start told this node a size that fits");
+    assert!(started.is_some() && restored.is_some() && moved.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]

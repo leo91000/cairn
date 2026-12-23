@@ -45,6 +45,7 @@ const spareClaimTest = 'native::spares::tests::kernel_spare_claim_recovers_after
 const reflinkReserveTest = 'native::bases::payload_size_tests::kernel_reflink_admission_excludes_shared_extents_from_physical_reserve'
 const spareSelectionTests = [
   'kernel_every_catalogue_project_keeps_a_stable_spare',
+  'kernel_small_node_repeats_the_size_of_its_last_start',
   'kernel_active_conversation_does_not_stop_spare_preparation',
   'kernel_claimed_and_outdated_spares_are_replaced_alone',
   'kernel_scarce_room_goes_to_used_projects_without_rotation',

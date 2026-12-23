@@ -47,7 +47,7 @@ type Projects = [(String, String)];
 struct Job {
     archives: Vec<Archive>,
     disk_mib: u64,
-    /// The size a start asked for, when the catalogue size replaces it.
+    /// The size asked for, when the catalogue size replaces it.
     requested_mib: u64,
     key: String,
     demand: String,
@@ -65,25 +65,26 @@ impl Job {
         })
     }
 
-    /// One preparation serves both jobs. Catalogue jobs do not know the size that
-    /// starts on this node use, which only smaller nodes need.
-    fn merge(&mut self, older: &Self) {
-        if self.requested_mib == CATALOGUE_MIB {
-            self.requested_mib = older.requested_mib;
-        }
-    }
-
-    /// A node smaller than the catalogue size prepares the requested size.
-    fn within(mut self, bases: &Bases, limit: u64) -> Result<Option<Self>> {
+    /// A node smaller than the catalogue size prepares the size of the last start.
+    fn within(mut self, bases: &Bases, limit: u64, last: Option<u64>) -> Result<Option<Self>> {
         if self.disk_mib.saturating_mul(disk::MIB) > limit {
-            if self.requested_mib.saturating_mul(disk::MIB) > limit {
+            let started = last.unwrap_or(self.requested_mib);
+            if started.saturating_mul(disk::MIB) > limit {
                 return Ok(None);
             }
-            self.disk_mib = self.requested_mib;
+            self.disk_mib = started;
             self.key = bases.key(&self.archives, self.disk_mib)?;
         }
         Ok(Some(self))
     }
+}
+
+/// The last start of a project set on this node.
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Start {
+    at: u64,
+    disk_mi_b: u64,
 }
 
 struct Failure {
@@ -95,7 +96,7 @@ struct Failure {
 struct Queue {
     jobs: Vec<Job>,
     /// Refused work, tried again with a later catalogue. The catalogue itself
-    /// supplies neither project sets nor the sizes that small nodes start.
+    /// does not supply project sets.
     parked: Vec<Job>,
     running: bool,
     relieving: bool,
@@ -117,14 +118,18 @@ struct Queue {
 /// supplies current revisions and the order of never used projects.
 #[derive(Clone, Default)]
 struct Ranks {
-    demand: HashMap<String, u64>,
+    demand: HashMap<String, Start>,
     catalogue: HashMap<String, String>,
 }
 
 impl Ranks {
     fn demand(&self, projects: &Projects) -> u64 {
         let id = demand_id(projects.iter().map(|(project, _)| project.as_str()));
-        self.demand.get(&id).copied().unwrap_or(0)
+        self.last_start(&id)
+    }
+
+    fn last_start(&self, id: &str) -> u64 {
+        self.demand.get(id).map_or(0, |start| start.at)
     }
 
     fn outdated(&self, projects: &Projects) -> bool {
@@ -488,10 +493,11 @@ impl Warmer {
     fn retry(&self, job: Option<Job>) {
         let mut queue = self.queue();
         match job {
-            Some(job) => match queue.jobs.iter_mut().find(|queued| queued.key == job.key) {
-                Some(queued) => queued.merge(&job),
-                None => queue.jobs.insert(0, job),
-            },
+            Some(job) => {
+                if !queue.jobs.iter().any(|queued| queued.key == job.key) {
+                    queue.jobs.insert(0, job);
+                }
+            }
             None => queue.check_room = true,
         }
     }
@@ -499,14 +505,14 @@ impl Warmer {
     async fn synchronize_demand(&self, bases: &Bases) {
         let path = bases.state.join(DEMAND);
         if !self.queue().demand_loaded {
-            let saved: HashMap<String, u64> = tokio::fs::read(&path)
+            let saved: HashMap<String, Start> = tokio::fs::read(&path)
                 .await
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default();
             let mut queue = self.queue();
-            for (id, at) in saved {
-                queue.ranks.demand.entry(id).or_insert(at);
+            for (id, start) in saved {
+                queue.ranks.demand.entry(id).or_insert(start);
             }
             queue.demand_loaded = true;
         }
@@ -573,13 +579,18 @@ impl Warmer {
         stop: &CancellationToken,
         job: &Job,
     ) -> Result<Step> {
+        let limit = disk_limit(&*budget.lock().await);
+        let last = {
+            let queue = self.queue();
+            let start = queue.ranks.demand.get(&job.demand);
+            start.map(|start| start.disk_mi_b)
+        };
+        let Some(job) = job.clone().within(bases, limit, last)? else {
+            return Ok(Step::Settled);
+        };
         if !bases.can_warm(&job.archives, job.disk_mib).await? {
             return Ok(Step::Settled);
         }
-        let limit = disk_limit(&*budget.lock().await);
-        let Some(job) = job.clone().within(bases, limit)? else {
-            return Ok(Step::Settled);
-        };
 
         // The first lookup after a restart hashes the whole base.
         let (reader, wanted) = (bases.clone(), job.clone());
@@ -629,7 +640,7 @@ impl Warmer {
 
         let policy = saved_policy(bases).await?;
         let ranks = self.queue().ranks.clone();
-        let demand = ranks.demand.get(&job.demand).copied().unwrap_or(0);
+        let demand = ranks.last_start(&job.demand);
         // At most one round for free space and one for the cache budget.
         for _ in 0..3 {
             let Some(gate) = self.gate(bases, budget, &job.key).await? else {
@@ -741,7 +752,7 @@ impl Warmer {
         }
         let policy = saved_policy(bases).await?;
         let ranks = self.queue().ranks.clone();
-        let demand = ranks.demand.get(&job.demand).copied().unwrap_or(0);
+        let demand = ranks.last_start(&job.demand);
         for _ in 0..2 {
             let Some(gate) = self.gate(bases, budget, &ready.key).await? else {
                 return Ok(Step::Busy);
@@ -860,21 +871,14 @@ impl Queue {
             let kept = self.parked.len().saturating_sub(MAX_JOBS);
             self.parked.drain(..kept);
         }
-        for mut job in jobs {
+        for job in jobs {
             if catalogue.is_none() {
                 self.failures.remove(&job.key);
                 self.parked.retain(|parked| parked.key != job.key);
-                self.used(&job.demand);
+                self.used(&job.demand, job.requested_mib);
             }
-            if self.failing(&job.key) {
-                continue;
-            }
-            match self.jobs.iter_mut().find(|queued| queued.key == job.key) {
-                Some(queued) => {
-                    job.merge(queued);
-                    *queued = job;
-                }
-                None => self.jobs.push(job),
+            if !self.failing(&job.key) && !self.jobs.iter().any(|queued| queued.key == job.key) {
+                self.jobs.push(job);
             }
         }
         while self.jobs.len() > MAX_JOBS {
@@ -884,13 +888,10 @@ impl Queue {
     }
 
     fn park(&mut self, job: Option<Job>) {
-        let Some(mut job) = job else { return };
-        match self.parked.iter_mut().find(|parked| parked.key == job.key) {
-            Some(parked) => {
-                job.merge(parked);
-                *parked = job;
-            }
-            None => self.parked.push(job),
+        if let Some(job) = job
+            && !self.parked.iter().any(|parked| parked.key == job.key)
+        {
+            self.parked.push(job);
         }
     }
 
@@ -900,20 +901,21 @@ impl Queue {
             .is_some_and(|failure| failure.retry_at > Instant::now())
     }
 
-    fn used(&mut self, id: &str) {
+    fn used(&mut self, id: &str, disk_mi_b: u64) {
         // Two starts in one millisecond still have an order.
-        let latest = self.ranks.demand.values().copied().max().unwrap_or(0);
+        let latest = self.ranks.demand.values().map(|start| start.at).max();
         let now = u64::try_from(crate::config::now()).unwrap_or(0);
+        let at = now.max(latest.unwrap_or(0).saturating_add(1));
         self.ranks
             .demand
-            .insert(id.to_owned(), now.max(latest.saturating_add(1)));
+            .insert(id.to_owned(), Start { at, disk_mi_b });
         self.demand_changed = true;
         while self.ranks.demand.len() > MAX_REMEMBERED {
             let oldest = self
                 .ranks
                 .demand
                 .iter()
-                .min_by_key(|(_, at)| **at)
+                .min_by_key(|(_, start)| start.at)
                 .map(|(id, _)| id.clone());
             let Some(oldest) = oldest else { break };
             self.ranks.demand.remove(&oldest);
@@ -921,8 +923,8 @@ impl Queue {
     }
 
     fn order(&self, index: usize) -> (u64, Reverse<usize>) {
-        let demand = self.ranks.demand.get(&self.jobs[index].demand);
-        (demand.copied().unwrap_or(0), Reverse(index))
+        let last = self.ranks.last_start(&self.jobs[index].demand);
+        (last, Reverse(index))
     }
 
     fn best(&self) -> usize {
@@ -1111,8 +1113,8 @@ mod tests {
         let mut queue = Queue::default();
         let archives = ["a", "b", "c"].map(|project| archive(project, "2"));
         queue.accept(vec![job("a")], Some(&archives));
-        queue.used(&demand_id(["a"].into_iter()));
-        queue.used(&demand_id(["b"].into_iter()));
+        queue.used(&demand_id(["a"].into_iter()), CATALOGUE_MIB);
+        queue.used(&demand_id(["b"].into_iter()), CATALOGUE_MIB);
         let ranks = &queue.ranks;
         let demand = |project: &str| demand_of(ranks, project);
 
@@ -1127,7 +1129,7 @@ mod tests {
         assert_eq!(ranks.evictable(&revision("gone", "1"), 0), Some(0));
 
         // A cold archive cache can hide the most used project for a while.
-        queue.used(&demand_id(["cold"].into_iter()));
+        queue.used(&demand_id(["cold"].into_iter()), CATALOGUE_MIB);
         let ranks = &queue.ranks;
         let cold = revision("cold", "1");
         assert_eq!(ranks.evictable(&cold, demand_of(ranks, "b")), None);
@@ -1138,26 +1140,17 @@ mod tests {
         let mut queue = Queue::default();
         let current = [archive("a", "1")];
         queue.defer("a");
-        let supplied = || Job {
-            archives: current.to_vec(),
-            ..job("a")
-        };
-        queue.park(Some(Job {
-            requested_mib: 4096,
-            ..supplied()
-        }));
+        let mut refused = job("a");
+        refused.archives = current.to_vec();
+        queue.park(Some(refused));
         queue.accept(Vec::new(), Some(&current));
         assert!(queue.jobs.is_empty());
         queue.failure("a").retry_at = Instant::now();
-        // The catalogue's own job must not replace the size of the start.
-        queue.accept(vec![supplied()], Some(&current));
-        queue.accept(vec![supplied()], Some(&current));
+        queue.accept(Vec::new(), Some(&current));
         assert_eq!(queue.jobs.len(), 1);
-        assert_eq!(queue.jobs[0].requested_mib, 4096);
 
         let refused = queue.jobs.pop();
         queue.park(refused);
-        queue.jobs.clear();
         queue.accept(Vec::new(), Some(&[archive("a", "2")]));
         assert!(queue.jobs.is_empty() && queue.parked.is_empty());
     }
@@ -1209,7 +1202,7 @@ mod tests {
         assert!(queue.jobs.iter().any(|job| job.key == "used"));
 
         for index in 0..MAX_REMEMBERED {
-            queue.used(&index.to_string());
+            queue.used(&index.to_string(), CATALOGUE_MIB);
         }
         assert_eq!(queue.ranks.demand.len(), MAX_REMEMBERED);
         assert!(!queue.ranks.demand.contains_key(&job("used").demand));

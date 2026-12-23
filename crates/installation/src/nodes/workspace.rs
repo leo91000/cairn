@@ -1345,13 +1345,12 @@ pub(super) async fn seed_with_stop(
         .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
     let (budget, committed_headroom, sample) = if crate::native::enabled() {
         let mut measured = std::time::Instant::now();
-        let mut sample = await_preparation(stop, crate::native::disk::staging_sample()).await?;
-        if native_initial
-            && allocation.is_none_or(|bytes| bytes > sample.available_bytes)
-            && crate::project_archives::stop_prefetch(&crate::native::state_dir()).await?
-        {
+        let mut sample = await_preparation(stop, crate::native::disk::staging_sample(0)).await?;
+        if native_initial && allocation.is_none_or(|bytes| bytes > sample.available_bytes) {
+            crate::project_archives::stop_prefetch(&crate::native::state_dir()).await?;
             measured = std::time::Instant::now();
-            sample = await_preparation(stop, crate::native::disk::staging_sample()).await?;
+            let needed = allocation.unwrap_or(SEED_BUDGET_BYTES);
+            sample = await_preparation(stop, crate::native::disk::staging_sample(needed)).await?;
         }
         // Inbox refresh copies into an inode already mounted by the workload;
         // its received temporary tree and the replacement can coexist briefly.

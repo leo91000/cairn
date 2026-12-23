@@ -623,7 +623,16 @@ impl Controller {
         Ok(())
     }
 
-    pub(super) async fn staging_sample(&self) -> Result<disk::StagingSample> {
+    /// The caller owns the storage gate and is about to stage `needed` bytes.
+    pub(super) async fn staging_sample(&self, needed: u64) -> Result<disk::StagingSample> {
+        let sample = self.measure_staging().await?;
+        if sample.available_bytes < needed && self.base_warmer.yield_space().await {
+            return self.measure_staging().await;
+        }
+        Ok(sample)
+    }
+
+    async fn measure_staging(&self) -> Result<disk::StagingSample> {
         let limit = self.disk_limit().await?;
         if !disk::active_allowances_only(&self.state) {
             let used = disk::used(&self.data, &self.state).await?;
@@ -745,21 +754,18 @@ impl Controller {
                         spare_outcome = Some(SpareUse::Hit);
                         0
                     } else {
-                        spare_outcome = Some(
-                            self.base_warmer
-                                .miss(&self.bases(), &descriptors, size)
-                                .await?,
-                        );
+                        let bases = self.bases();
+                        let miss = self.base_warmer.miss(&bases, &descriptors, size);
+                        // Only an observation: its failure must not fail a start.
+                        spare_outcome = miss.await.ok();
                         project_bytes = Some(base.metadata_bytes);
                         base.allocated_for_clone(self.bases().reflink_enabled().await?)
                     }
                 } else {
                     if !retained {
-                        spare_outcome = Some(
-                            self.base_warmer
-                                .miss(&self.bases(), &descriptors, size)
-                                .await?,
-                        );
+                        let bases = self.bases();
+                        let miss = self.base_warmer.miss(&bases, &descriptors, size);
+                        spare_outcome = miss.await.ok();
                     }
                     archives.iter().try_fold(0u64, |bytes, archive| {
                         bytes

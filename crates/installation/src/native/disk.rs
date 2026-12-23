@@ -1321,9 +1321,10 @@ pub(crate) async fn observed_lock(
 }
 
 /// Called with the storage lock held, before receiving a temporary seed. A
-/// missing or incompatible controller cannot authorize unbounded staging.
-pub(crate) async fn staging_budget() -> Result<u64> {
-    Ok(staging_sample().await?.available_bytes)
+/// missing or incompatible controller cannot authorize unbounded staging. When
+/// `needed` bytes do not fit, background preparation gives its space back first.
+pub(crate) async fn staging_budget(needed: u64) -> Result<u64> {
+    Ok(staging_sample(needed).await?.available_bytes)
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -1333,19 +1334,25 @@ pub(crate) struct StagingSample {
     pub used_bytes: Option<u64>,
 }
 
-pub(crate) async fn staging_sample() -> Result<StagingSample> {
-    staging_sample_from(&crate::nodes::local_client()?, "http://localhost").await
+pub(crate) async fn staging_sample(needed: u64) -> Result<StagingSample> {
+    staging_sample_from(&crate::nodes::local_client()?, "http://localhost", needed).await
 }
 
 #[cfg(test)]
 pub(super) async fn staging_budget_from(client: &reqwest::Client, origin: &str) -> Result<u64> {
-    Ok(staging_sample_from(client, origin).await?.available_bytes)
+    Ok(staging_sample_from(client, origin, 0)
+        .await?
+        .available_bytes)
 }
 
-async fn staging_sample_from(client: &reqwest::Client, origin: &str) -> Result<StagingSample> {
+async fn staging_sample_from(
+    client: &reqwest::Client,
+    origin: &str,
+    needed: u64,
+) -> Result<StagingSample> {
     let started = std::time::Instant::now();
     let response = client
-        .get(format!("{origin}/staging-budget"))
+        .get(format!("{origin}/staging-budget?needed={needed}"))
         .timeout(Duration::from_secs(30))
         .send()
         .await

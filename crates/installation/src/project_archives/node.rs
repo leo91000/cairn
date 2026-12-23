@@ -153,8 +153,13 @@ async fn receive(
 }
 
 async fn budget() -> Result<u64> {
+    budget_for(0).await
+}
+
+/// Background preparation makes way when `needed` bytes do not fit.
+async fn budget_for(needed: u64) -> Result<u64> {
     if crate::native::enabled() {
-        crate::native::disk::staging_budget().await
+        crate::native::disk::staging_budget(needed).await
     } else {
         Ok(CACHE_BYTES)
     }
@@ -484,8 +489,13 @@ async fn stage_files(
         // A logical eviction need not release the same physical capacity.
         // Measure both times before the private directory takes any blocks.
         drop(staging);
-        stop_prefetch(&state).await?;
-        reclaim(&data, minimum - available).await?;
+        if crate::native::enabled() {
+            stop_prefetch(&state).await?;
+        }
+        let available = await_preparation(stop, budget_for(minimum)).await?;
+        if minimum > available {
+            reclaim(&data, minimum - available).await?;
+        }
         retried = true;
     };
 

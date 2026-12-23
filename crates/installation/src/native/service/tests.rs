@@ -189,7 +189,7 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
             error.message,
             crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET
         );
-        assert!(controller.staging_sample().await.unwrap().available_bytes < 320 * disk::MIB);
+        assert!(controller.staging_sample(0).await.unwrap().available_bytes < 320 * disk::MIB);
         controller.apply_growth(&reply).await.unwrap();
     }
     controller.apply_growth(&reply).await.unwrap();
@@ -222,6 +222,15 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
 
 #[tokio::test]
 async fn a_start_refused_beside_a_background_copy_takes_its_space() {
+    refused_beside_a_background_copy(false).await;
+}
+
+#[tokio::test]
+async fn a_seed_without_room_beside_a_background_copy_takes_its_space() {
+    refused_beside_a_background_copy(true).await;
+}
+
+async fn refused_beside_a_background_copy(seeding: bool) {
     use crate::native::{
         bases::{self, BuildFixture},
         bases_tests,
@@ -277,6 +286,18 @@ async fn a_start_refused_beside_a_background_copy_takes_its_space() {
     let copies = || std::fs::read_dir(&pool).unwrap().count();
     assert_eq!(copies(), 1);
     let _storage = disk::lock(&controller.state).await.unwrap();
+    let staging = async |needed| {
+        let sample = controller.staging_sample(needed).await.unwrap();
+        sample.available_bytes
+    };
+    let available = staging(0).await;
+    if seeding {
+        assert_eq!(staging(available).await, available);
+        assert_eq!(copies(), 1, "a seed that fits leaves the copy alone");
+        assert!(staging(available + 1).await > available);
+        assert_eq!(copies(), 0);
+        return;
+    }
     controller
         .check_preparation_space(&plan, true)
         .await
