@@ -233,7 +233,7 @@ impl ExecutionAdapter for Codex {
                         "env": env,
                     });
                     // Built-in Patchright browser enforces Cairn's per-call run policy
-                    // and CAPTCHA / secret guards directly inside cairn_browser.
+                    // and CAPTCHA detection / secret guards directly inside cairn_browser.
                     if name == "cairn_browser" {
                         value["default_tools_approval_mode"] = "approve".into();
                     }
