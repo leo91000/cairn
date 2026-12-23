@@ -480,25 +480,26 @@ fun RuleEditorScreen(
     var reference by rememberSaveable { mutableStateOf(false) }
     var preview by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().testTag("rule-editor").imePadding()) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        SignalPageHeader(
+            if (targetRuleId.isBlank()) "Nouvelle règle" else "Code de la règle",
+            if (loadedVersion > 0) "Version $loadedVersion" else "JavaScript",
+            back = ::leave,
         ) {
-            TextButton(onClick = ::leave) { Text("‹ Règles") }
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = { reference = true }) { Text("Aide") }
             Button(
                 onClick = ::save,
                 enabled = ready && conflict == null,
                 modifier = Modifier.testTag("rule-save"),
+                contentPadding = PaddingValues(horizontal = 16.dp),
             ) {
                 Text(if (targetRuleId.isBlank()) "Créer" else "Enregistrer")
             }
         }
-        HorizontalDivider()
         if (loading || saving) LinearProgressIndicator(Modifier.fillMaxWidth())
         Column(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(14.dp),
+            Modifier.weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
@@ -559,6 +560,7 @@ fun RuleEditorScreen(
                     OutlinedTextField(
                         handler.name,
                         { update(handler.copy(name = it)) },
+                        Modifier.fillMaxWidth(),
                         label = { Text("Nom") },
                         readOnly = !canEdit,
                         singleLine = true,
@@ -566,6 +568,7 @@ fun RuleEditorScreen(
                     OutlinedTextField(
                         handler.agent,
                         { update(handler.copy(agent = it)) },
+                        Modifier.fillMaxWidth(),
                         label = { Text("Identifiant de l’agent") },
                         readOnly = !canEdit,
                         singleLine = true,
@@ -573,6 +576,7 @@ fun RuleEditorScreen(
                     OutlinedTextField(
                         handler.trigger,
                         { update(handler.copy(trigger = it)) },
+                        Modifier.fillMaxWidth(),
                         label = { Text("Déclencheur (JSON)") },
                         readOnly = !canEdit,
                         maxLines = 4,
@@ -585,6 +589,7 @@ fun RuleEditorScreen(
                         OutlinedTextField(
                             handler.options,
                             { update(handler.copy(options = it)) },
+                            Modifier.fillMaxWidth(),
                             label = { Text("Paramètres (JSON)") },
                             readOnly = !canEdit,
                             maxLines = 10,
@@ -649,6 +654,13 @@ fun RuleEditorScreen(
                     // Some keyboards still rewrite camelCase as words in prose fields.
                     keyboardOptions = InputKeyboards.Uri,
                 )
+                SignalRow(
+                    "Aide",
+                    "Les fonctions, agents et outils disponibles",
+                    leading = { RowMark(CairnIcons.Code) },
+                ) {
+                    reference = true
+                }
                 Text(
                     when {
                         checking -> "Vérification…"
