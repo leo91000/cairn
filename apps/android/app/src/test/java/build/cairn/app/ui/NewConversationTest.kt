@@ -9,6 +9,7 @@ import build.cairn.app.data.ChatDraft
 import build.cairn.app.data.ConversationTarget
 import build.cairn.app.data.Project
 import build.cairn.contracts.ChatRequester
+import build.cairn.contracts.ChatRuleOrigin
 import build.cairn.contracts.McpTools
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -81,6 +82,11 @@ class NewConversationTest {
                 chat("closed project", site, api, 7),
                 chat("delegated", main, api, 6)
                     .copy(requester = ChatRequester(chatId = "1", title = "Parent")),
+                chat("scheduled", main, "", 6)
+                    .copy(
+                        originRule =
+                            ChatRuleOrigin(ruleId = main, ruleName = "Veille", schedule = true)
+                    ),
                 chat("allowed", site, web, 5),
                 chat("other member's agent", main, web, 4),
             )

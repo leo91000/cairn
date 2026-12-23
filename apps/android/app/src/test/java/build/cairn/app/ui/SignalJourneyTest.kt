@@ -904,6 +904,30 @@ class SignalJourneyTest {
     }
 
     @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `rules opened from a conversation stay in their tab`() = journey {
+        fun rail(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
+        waitText("Refonte de l’application")
+        compose.onNodeWithText("Refonte de l’application").performClick()
+        waitDescription("Conversations")
+        compose.onNodeWithContentDescription("Conversations").performClick()
+        waitTag("conversation-list-drawer")
+        compose
+            .onNode(hasText("Règles") and hasAnyAncestor(hasTestTag("conversation-list-drawer")))
+            .performClick()
+        waitDescription("Rechercher une règle")
+        compose.onNodeWithContentDescription("Rechercher une règle").performClick()
+        compose.waitUntil(15000) {
+            compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(hasSetTextAction()).performTextInput("Veille")
+        rail("Fil")
+        waitText("Choisir la pagination")
+        rail("Règles")
+        waitField("Veille")
+    }
+
+    @Test
     fun `tapping the fil on the fil leaves it as it is`() = journey {
         waitText("Choisir la pagination")
         compose
@@ -1138,6 +1162,7 @@ class SignalJourneyTest {
                     build.cairn.app.data.ChatDraft(
                         text = "Ne pas perdre",
                         target = build.cairn.app.data.ConversationTarget(main.id, manager.id),
+                        created = "conversation-of-the-old-agent",
                     )
             }
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
@@ -1146,6 +1171,9 @@ class SignalJourneyTest {
             waitField("Ne pas perdre")
             waitDescription("Agent : Designer")
             waitDescription("Projet : Tous les projets")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats/7da5b743")
+            assertEquals(1, calls.count { it.first == "POST" && it.second.endsWith("/api/chats") })
         }
 
     @Test

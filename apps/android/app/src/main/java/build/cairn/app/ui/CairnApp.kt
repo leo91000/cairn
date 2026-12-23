@@ -738,9 +738,7 @@ private fun WorkspaceApp(
                                     create = ::create,
                                     openConnections = ::openConnections,
                                     openSettings = ::openSettings,
-                                    openRules = {
-                                        nav.navigate("rules") { launchSingleTop = true }
-                                    },
+                                    openRules = { follow("rules") },
                                 )
                             }
                             composable(NEW_CHAT_ROUTE) { entry ->
@@ -776,9 +774,7 @@ private fun WorkspaceApp(
                                         leave = { close(entry) },
                                         openConnections = ::openConnections,
                                         openSettings = ::openSettings,
-                                        openRules = {
-                                            nav.navigate("rules") { launchSingleTop = true }
-                                        },
+                                        openRules = { follow("rules") },
                                         initialDraft =
                                             entry.arguments?.getString("draft").orEmpty(),
                                         openDraft = { draft ->

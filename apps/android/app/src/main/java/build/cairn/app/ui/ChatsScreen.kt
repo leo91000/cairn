@@ -212,8 +212,11 @@ internal fun ChatPage(
     // meant for an agent deleted since.
     LaunchedEffect(state.usableAgents, state.agents, id) {
         val deleted = state.agents.isNotEmpty() && state.agents.none { it.id == agent }
-        if (id == null && (deleted || !canUseAgent(state.usableAgents, agent)))
+        if (id == null && (deleted || !canUseAgent(state.usableAgents, agent))) {
             agent = defaultAgent(state.usableAgents, state.agents)
+            // The conversation already created belongs to the agent that is gone.
+            createdId = null
+        }
     }
     var project by rememberSaveable(id) { mutableStateOf(savedTarget?.project ?: initialProject) }
     // The server refuses a project the chosen agent may not use.

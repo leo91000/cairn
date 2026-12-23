@@ -66,8 +66,8 @@ internal fun recentTargets(
 ): List<ConversationTarget> =
     chats
         .sortedByDescending { it.updatedAt }
-        // A delegated task was started by an agent, not by the reader.
-        .filter { it.requester == null }
+        // An agent or a rule started the others, not the reader.
+        .filter { it.requester == null && it.originRule == null }
         .map { ConversationTarget(it.agentId, it.projectId.orEmpty()) }
         .distinct()
         .filter { target ->
