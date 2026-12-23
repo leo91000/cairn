@@ -1,6 +1,10 @@
 """Qualification readiness regressions without Docker or host services."""
-from pathlib import Path
+import base64
+from contextlib import redirect_stderr
+import io
 import itertools
+import json
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -211,6 +215,34 @@ else:
         self.assertLess(len(str(captured.exception)), 17000)
         self.assertNotIn('old output', str(captured.exception))
         self.assertIn('last diagnostic', str(captured.exception))
+
+
+class WorkloadTimeoutTests(unittest.TestCase):
+    def explain(self, records):
+        """Time out immediately and return what the fixture printed."""
+        printed = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, redirect_stderr(printed):
+            log = Path(directory, 'attempt.log')
+            if records is not None:
+                log.write_text(records)
+            with self.assertRaisesRegex(AssertionError, 'Timed out waiting for native runtime evidence.'):
+                runtime.eventually_or_explain(lambda: None, lambda: runtime.workload_output(
+                    log, 'private-token', dict(grant='private-grant')), timeout=0)
+        return printed.getvalue()
+
+    def record(self, text):
+        return json.dumps(dict(type='output', data=base64.b64encode(text.encode()).decode())) + '\n'
+
+    def test_timeout_names_the_failed_command_without_its_secrets(self):
+        printed = self.explain(self.record('certificate error private-to') + self.record('ken private-grant ')
+                               + self.record(runtime.SECRET) + '{"type":"out')
+        self.assertEqual(printed, 'certificate error [fixture-secret] [fixture-secret] [fixture-secret]\n')
+
+    def test_missing_log_keeps_the_timeout(self):
+        self.assertEqual(self.explain(None), 'Workload output unavailable: FileNotFoundError\n')
+
+    def test_success_prints_nothing(self):
+        self.assertEqual(runtime.eventually_or_explain(lambda: 'ready', self.fail), 'ready')
 
 
 if __name__ == '__main__':

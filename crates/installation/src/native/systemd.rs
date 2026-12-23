@@ -645,7 +645,8 @@ pub struct Launch<'a> {
 }
 
 /// Host paths a protected workload sees read-only, when the host has them.
-/// Links are not followed: each one needs its target listed here as well.
+/// Links inside these directories resolve within the sandbox, so their targets
+/// must be listed too.
 const SYSTEM_PATHS: [&str; 21] = [
     "/usr",
     "/bin",
