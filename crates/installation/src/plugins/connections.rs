@@ -676,7 +676,7 @@ where
     // policy, even when the submitted agent ID did not change.
     if management
         .as_ref()
-        .is_some_and(|authority| authority.is_agent())
+        .is_some_and(super::management::Authority::is_agent)
         && manifest.permits_capability("conversations.submit")
     {
         return Err(Error::forbidden(

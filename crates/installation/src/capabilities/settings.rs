@@ -140,6 +140,7 @@ impl SettingsOperation {
                     command.agent_id.into_iter().collect(),
                 )
                 .await?;
+                authorize.recheck().await?;
             }
             let name = self.name;
             return s

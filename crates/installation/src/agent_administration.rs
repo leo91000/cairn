@@ -348,9 +348,16 @@ pub(crate) async fn guard_edit(
     bearer: Option<String>,
     targets: Vec<cairn_contracts::AgentId>,
 ) -> Result<crate::authorization::Authorization> {
+    let mut authorization = authorization;
     let eligibility = if requested(s, bearer.as_deref()).await? {
         let _authors = s.memberships.authors.lock().await;
-        Some(Eligibility::observe(s).await?)
+        let observed = std::sync::Arc::new(Eligibility::observe(s).await?);
+        let expected = observed.clone();
+        authorization = authorization.with_live_recheck(move |service| {
+            let expected = expected.clone();
+            Box::pin(async move { expected.recheck_owner(service).await })
+        })?;
+        Some(observed)
     } else {
         None
     };
@@ -389,6 +396,86 @@ pub(crate) async fn guard_edit(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn detachment_while_merge_waits_for_the_worker_revokes_the_edit() {
+        use crate::{agent_fixture::AgentFixture, config::id, plugin_grant_fixture};
+        let f = plugin_grant_fixture::Fixture::new().await;
+        let s = &f.s;
+        let manager = s
+            .agent_fixture(
+                json!({
+                    "name": "Manager",
+                    "access": { "installation": true, "agentAdministration": true },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let source = s
+            .agent_fixture(json!({"name":"Source"}), None)
+            .await
+            .unwrap();
+        let target = s
+            .agent_fixture(json!({"name":"Target"}), None)
+            .await
+            .unwrap();
+        let command = cairn_contracts::MergeAgentsInput {
+            source_id: serde_json::from_value(source["id"].clone()).unwrap(),
+            target_id: serde_json::from_value(target["id"].clone()).unwrap(),
+            confirm: true,
+        };
+        let bearer = crate::native::policy::CALLER
+            .scope(Some("fixture-owner".into()), async {
+                let chat = s
+                    .chat_create(json!({"agentId": manager["id"]}))
+                    .await
+                    .unwrap();
+                let chat = text(&chat, "id");
+                s.chat_send(chat, json!({"id": id(), "text": "Merge the two agents."}))
+                    .await
+                    .unwrap();
+                plugin_grant_fixture::running_conversation(s, chat).await
+            })
+            .await;
+        let live = installation_mcp::management_authorization(s, Some(&bearer))
+            .await
+            .unwrap();
+        let guarded = guard_edit(
+            s,
+            live,
+            Some(bearer),
+            vec![command.source_id, command.target_id],
+        )
+        .await
+        .unwrap();
+        guarded.recheck().await.unwrap();
+
+        let worker = s.worker.active.lock().await;
+        let service = s.clone();
+        let merge = tokio::spawn(async move {
+            service
+                .memberships
+                .merge_agents_live(&service, command, guarded, None)
+                .await
+        });
+        // The merge holds the author lock when it waits for worker admission.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while s.memberships.authors.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::fs::remove_file(s.config.data_dir.join("installation-relay/identity.json"))
+            .await
+            .unwrap();
+        drop(worker);
+
+        let error = merge.await.unwrap().unwrap_err();
+        assert_eq!(error.status, 403);
+        assert!(s.store.agent(text(&source, "id")).await.unwrap().is_some());
+    }
 
     #[test]
     fn omitted_tool_filters_widen_retained_connections_but_not_removed_ones() {

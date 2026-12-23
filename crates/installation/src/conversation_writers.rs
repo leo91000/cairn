@@ -771,6 +771,23 @@ impl Eligibility {
         })
     }
 
+    /// A prepared administration decision must still belong to the same
+    /// ownership generation after waits, even if the run itself is still live.
+    pub(crate) async fn recheck_owner(&self, s: &Service) -> Result<()> {
+        let changed = || {
+            Error::forbidden("The installation owner's access changed during agent administration.")
+        };
+        let expected = &self.policy.as_ref().ok_or_else(changed)?.owner;
+        let current = crate::relay::task_author_policy(s)
+            .await?
+            .ok_or_else(changed)?
+            .owner;
+        if current.account_id != expected.account_id || current.access_id != expected.access_id {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
     /// Whether the run holding this bearer may write rules, and for whom.
     pub(crate) fn check(&self, db: &Db<'_>, bearer: &str) -> Result<Eligible> {
         let run = crate::installation_mcp::authorize_in(db, bearer)?;

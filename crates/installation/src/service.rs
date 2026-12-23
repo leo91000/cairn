@@ -258,6 +258,9 @@ impl Service {
             None
         };
         authorize.recheck().await?;
+        if let Some(observed) = &eligibility {
+            observed.recheck_owner(self).await?;
+        }
         let (agent, created) = self.store.transaction(move |db| {
             authorize.authorize(db)?;
             if let Some(bearer) = &bearer {

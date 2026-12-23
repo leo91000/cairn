@@ -574,6 +574,9 @@ pub(crate) async fn replace(
         }
     }
     authority.recheck(s).await?;
+    if administrating && let Some(observed) = &eligibility {
+        observed.recheck_owner(s).await?;
+    }
     // External ancestry may change while publication waits without changing a
     // local revision. A reduction must still fit under the previous roots now.
     for reduction in &resource_reductions {

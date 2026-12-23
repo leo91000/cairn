@@ -36,8 +36,8 @@ nodes in `settings.access.nodes`, list preferences in `settings.nodePriorities`
 and explicitly list approved administrator machines in `review.nativeNodeReviews`.
 Use `replace_agent_plugin_grants` with the returned revision for selected
 contributions and `runCredentialInstances`. A full grant alone supplies no
-credentials. The agent cannot grant administration, give account access, change
-host mode or reapprove a bot. Turning off administration prevents further grants.
+credentials. The agent cannot grant administration, give account access,
+elevate a host or reapprove a bot. Its existing node management rights are unchanged. Turning off administration prevents further grants.
 Review existing agents separately to remove rights already issued.
 See [ADR-0102](adr/0102-bounded-agent-administration.md).
 

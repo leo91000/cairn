@@ -102,6 +102,21 @@ impl Authorization {
         self.job_bearer.as_deref()
     }
 
+    pub(crate) fn with_live_recheck(
+        mut self,
+        guard: impl for<'a> Fn(&'a Service) -> futures_util::future::BoxFuture<'a, Result<()>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self> {
+        let live = self
+            .live
+            .take()
+            .ok_or_else(|| Error::forbidden("A live execution is required."))?;
+        self.live = Some(live.with_recheck_guard(guard));
+        Ok(self)
+    }
+
     pub(crate) fn with_guard<F>(self, guard: F) -> Self
     where
         F: Fn(&Db<'_>) -> Result<()> + Send + 'static,

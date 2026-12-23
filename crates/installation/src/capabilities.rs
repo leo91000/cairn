@@ -399,6 +399,7 @@ impl AgentOperation {
                     s,
                     id.clone(),
                     move |service| async move {
+                        authorization.recheck().await?;
                         service
                             .store
                             .transaction(move |db| {
