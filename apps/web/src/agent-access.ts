@@ -648,19 +648,21 @@ export function reviewLines(saved: AgentDraft, draft: AgentDraft, context: Conte
   else if (affected)
     lines.push({ kind: 'reduction', section: 'projects', text: `Changed access.${consequence}` })
   if (audience && lines.some(line => line.kind === 'power' || line.kind === 'secret'))
-    lines.push(audienceReviewLine(audience))
+    lines.push(audienceReviewLine(audience, draft.access.agentAdministration))
 
   return lines
 }
 
 /** Who the new rights reach, shown after every power or secret the review lists. */
-export function audienceReviewLine(audience: ReviewAudience): ReviewLine {
+export function audienceReviewLine(audience: ReviewAudience, administration = false): ReviewLine {
   const accounts = audience.accounts.join(', ')
   const rules = audience.hookRules.length ? audience.hookRules.join(', ') : 'none configured'
   return {
     kind: 'audience',
     section: 'people',
-    text: `These new rights apply to: ${accounts}. Hook rules that can use this agent: ${rules}.`,
+    text: administration
+      ? `Agent administration requires a direct conversation written only by the owner. Accounts with access to this agent: ${accounts}. Hook rules that can use this agent: ${rules}.`
+      : `These new rights apply to: ${accounts}. Hook rules that can use this agent: ${rules}.`,
   }
 }
 

@@ -515,6 +515,27 @@ class AgentEditingTest {
     }
 
     @Test
+    fun aSharedAgentCannotAdministerAgentsForMembers() {
+        val original = agent.copy(access = agent.access.copy(installation = true))
+        val audience = AgentReviewAudience(listOf("owner@example.com", "member@example.com"))
+        for (delegation in listOf(false, true)) {
+            val edited =
+                original.copy(
+                    access =
+                        original.access.copy(agentAdministration = true, delegation = delegation)
+                )
+            val line = agentReview(original, edited, resources, null, audience).last().text
+            assertTrue(line.contains("le propriétaire est le seul auteur"))
+            assertTrue(
+                line.contains(
+                    "Comptes ayant accès à cet agent : owner@example.com, member@example.com"
+                )
+            )
+            assertFalse(line.contains("Ces nouveaux droits s’appliquent"))
+        }
+    }
+
+    @Test
     fun reviewAudienceIncludesTheOwnerAllowedMembersAndPendingFormerMembers() {
         val rows =
             listOf(

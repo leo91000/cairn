@@ -528,6 +528,21 @@ it('lists the accounts and hook rules affected by widened agent rights', () => {
   })
 })
 
+it('separates shared access from owner-only administration, alone or with another power', () => {
+  const saved = newAgentDraft()
+  saved.access.installation = true
+  const audience = { accounts: ['Installation owner', 'member@example.com'], hookRules: ['Weekly'] }
+  for (const delegation of [false, true]) {
+    const draft = structuredClone(saved)
+    draft.access.agentAdministration = true
+    draft.access.delegation = delegation
+    const line = reviewLines(saved, draft, context, undefined, audience).at(-1)!
+    expect(line.text).toContain('written only by the owner')
+    expect(line.text).toContain('Accounts with access to this agent: Installation owner, member@example.com.')
+    expect(line.text).not.toContain('These new rights apply to')
+  }
+})
+
 it('raises no plugin issue while the plugin catalogue is not loaded', () => {
   const draft = newAgentDraft()
   draft.plugins = ['prod', 'gone']

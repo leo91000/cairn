@@ -822,17 +822,20 @@ fun agentReview(
         // The server reports work the change stops even when nothing listed here is removed.
         add(ReviewLine(ReviewKind.Reduction, "Accès modifié. ${runsSentence(runs)}"))
     if (audience != null && any { it.kind == ReviewKind.Power || it.kind == ReviewKind.Access })
-        add(audienceReviewLine(audience))
+        add(audienceReviewLine(audience, after.agentAdministration == true))
 }
 
 /** Who the new rights reach, shown after every power or access the review lists. */
-fun audienceReviewLine(audience: AgentReviewAudience): ReviewLine {
+fun audienceReviewLine(audience: AgentReviewAudience, administration: Boolean = false): ReviewLine {
     val accounts = audience.accounts.joinToString(", ")
     val rules =
         audience.hookRules.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "aucune configurée"
     return ReviewLine(
         ReviewKind.Audience,
-        "Ces nouveaux droits s’appliquent à : $accounts. Règles de hook pouvant utiliser cet agent : $rules.",
+        if (administration)
+            "L’administration des agents exige une conversation directe dont le propriétaire est le seul auteur. Comptes ayant accès à cet agent : $accounts. Règles de hook pouvant utiliser cet agent : $rules."
+        else
+            "Ces nouveaux droits s’appliquent à : $accounts. Règles de hook pouvant utiliser cet agent : $rules.",
     )
 }
 

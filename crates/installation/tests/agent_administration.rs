@@ -716,6 +716,44 @@ async fn delivered_input_cannot_gain_live_plugin_rights_after_the_member_loses_a
         }],
         "runCredentialInstances": [],
     });
+    denied(&f, &bearer, "replace_agent_plugin_grants", change.clone()).await;
+    // A failed turn can still resume its delivered input through an
+    // accepted coding-agent switch without a pending message or wakeup.
+    let chat =
+        f.s.store
+            .conversations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|chat| chat.agent_id == target)
+            .unwrap()
+            .id;
+    let run = f.s.store.run(&chat).await.unwrap();
+    let turn = text(&run["chatExecution"], "messageId").to_owned();
+    f.s.store
+        .change_run(
+            &chat,
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Failed),
+        )
+        .await
+        .unwrap();
+    f.s.store
+        .transaction(move |db| {
+            db.save_engine_switch(&cairn_installation::chats::engine_switch::EngineSwitch {
+                chat_id: chat,
+                request_id: id(),
+                turn_id: turn,
+                provider: "claude".into(),
+                model: "claude-opus-4-6".into(),
+                pending: true,
+                error: None,
+                retry_at: None,
+                receipt_expires_at: now() + 60_000,
+                current_expires_at: None,
+            })
+        })
+        .await
+        .unwrap();
     denied(&f, &bearer, "replace_agent_plugin_grants", change).await;
     assert_eq!(
         f.api("GET", json!({ "agentId": target })).await.unwrap()["grants"],

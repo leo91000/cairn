@@ -854,7 +854,7 @@ async function requestSave() {
         hookRules: current?.hookRules ?? [],
       }
       // Plugin grant changes are powers too, so the audience line follows them.
-      lines = [...lines, audienceReviewLine(audience)]
+      lines = [...lines, audienceReviewLine(audience, draft.value.access.agentAdministration)]
     }
     catch (e) {
       failed(e)

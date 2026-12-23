@@ -167,7 +167,8 @@ abstract class InstallationAccessCases {
         }
         compose.onNodeWithText("Ajout : gestion de l’installation", substring = true).assertExists()
         compose
-            .onNodeWithText("Ces nouveaux droits s’appliquent à :", substring = true)
+            .onNodeWithText("Comptes ayant accès à cet agent :", substring = true)
+            .assertTextContains("le propriétaire est le seul auteur", substring = true)
             .assertTextContains("ada@example.test", substring = true)
         compose
             .onNode(hasText("Enregistrer") and hasAnyAncestor(hasTestTag("agent-review")))

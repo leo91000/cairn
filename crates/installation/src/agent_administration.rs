@@ -194,6 +194,7 @@ impl Administrator {
                 .run_state(&chat.id)?
                 .is_some_and(|run| run.status.is_active() || run.recovery_pending);
             if executing
+                || crate::worker::control::pending_continuation(db, &chat.id)?
                 || db.has_open_questions(&chat.id)?
                 || chat.requested_by.is_some()
                 || chat.wakeup.is_some()
