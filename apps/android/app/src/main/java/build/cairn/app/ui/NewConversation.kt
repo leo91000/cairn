@@ -175,6 +175,8 @@ internal fun NewConversationIntro(
     drafts: List<NewDraft>,
     choosing: Boolean,
     enabled: Boolean,
+    /** Another draft stays within reach even once this one has its conversation. */
+    canOpenDraft: Boolean,
     chooseAgent: (String) -> Unit,
     chooseProject: (String) -> Unit,
     chooseRecent: (ConversationTarget) -> Unit,
@@ -231,7 +233,7 @@ internal fun NewConversationIntro(
                                 projectName(target.project),
                             )
                             .joinToString(" · ")
-                    DraftCard(draft.text.trim().ifEmpty { "Pièce jointe" }, place, enabled) {
+                    DraftCard(draft.text.trim().ifEmpty { "Pièce jointe" }, place, canOpenDraft) {
                         openDraft(key)
                     }
                 }

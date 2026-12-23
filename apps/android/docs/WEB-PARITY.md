@@ -10,7 +10,9 @@ phone.
   **Agents**, **Règles** and **Réglages**. Above them, a « Confier une tâche à… »
   field opens a new conversation; it folds away while the page scrolls down and
   only appears on these four pages. A page opened from a tab stays in that tab,
-  and tapping the open tab goes back one page. The web keeps its sidebar.
+  and tapping the open tab goes back one page. A link to one of these pages, such
+  as **Règles** in a conversation's drawer, selects its tab: Back then follows that
+  tab and ends on the Fil. The web keeps its sidebar.
 - **Fil header**: the account and connection state on the left, the shown project
   in the middle, search on the right. The account opens the **Connexion** sheet,
   which leads to **Compte Cairn**. The Fil scrolls underneath, blurred.

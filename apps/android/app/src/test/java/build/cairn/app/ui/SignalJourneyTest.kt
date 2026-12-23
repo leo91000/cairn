@@ -842,6 +842,7 @@ class SignalJourneyTest {
             fun posts(end: String) =
                 calls.filter { it.first == "POST" && it.second.endsWith(end) }.map { it.third }
             waitText("Choisir la pagination")
+            compose.runOnIdle { vm.chatDrafts[newDraftKey()] = siteDraft("Page d’accueil") }
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
             waitTag("composer-target")
             compose.onNode(hasSetTextAction()).performTextInput("À renvoyer")
@@ -852,6 +853,11 @@ class SignalJourneyTest {
             waitTag("fil")
 
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitField("À renvoyer")
+            // The other drafts stay within reach.
+            compose.onNodeWithTag("new-conversation-draft").performClick()
+            waitField("Page d’accueil")
+            compose.onNodeWithTag("new-conversation-draft").performClick()
             waitField("À renvoyer")
             compose.onNodeWithContentDescription("Envoyer").performClick()
             compose.waitUntil(15000) {
@@ -925,6 +931,8 @@ class SignalJourneyTest {
         waitText("Choisir la pagination")
         rail("Règles")
         waitField("Veille")
+        compose.runOnUiThread { pressBack() }
+        waitText("Choisir la pagination")
     }
 
     @Test

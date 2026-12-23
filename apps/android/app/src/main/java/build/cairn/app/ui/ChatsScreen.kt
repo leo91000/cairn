@@ -2066,6 +2066,7 @@ internal fun ChatPage(
                                                 otherDrafts,
                                                 choosing = choosingTarget,
                                                 enabled = createdId == null && !state.busy,
+                                                canOpenDraft = !state.busy,
                                                 chooseAgent = {
                                                     if (agent != it) {
                                                         agent = it
