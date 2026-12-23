@@ -43,7 +43,7 @@ import {
   SecretRedactor,
 } from '../../deploy/browser/lib/redaction.mjs'
 import { readSecretReference, resolveChannelOrigin } from '../../deploy/browser/lib/secret-bridge.mjs'
-import { BrowserSession, fairShares } from '../../deploy/browser/lib/session.mjs'
+import { BrowserSession, fairShares, shareFrameText } from '../../deploy/browser/lib/session.mjs'
 import { createHandler } from '../../deploy/browser/mcp-server.mjs'
 import { BROWSER_TOOL_NAMES } from '../../deploy/browser/tools.mjs'
 
@@ -1031,6 +1031,13 @@ describe('patchright browser MCP helpers', () => {
     expect(fairShares([260, 5, 260], 105)).toEqual([50, 5, 50])
     expect(fairShares([3, 3, 3], 2)).toEqual([0, 1, 1])
     expect(fairShares([10], -5)).toEqual([0])
+  })
+
+  it('never spends frame text budget on labels without content', () => {
+    const frame = (textLength, labelLength = 50) => ({ textLength, labelLength })
+    expect(shareFrameText([frame(20), frame(0), frame(1000)], 500)).toEqual([70, 0, 430])
+    expect(shareFrameText([frame(1000), frame(1000), frame(10)], 200)).toEqual([140, 0, 60])
+    expect(shareFrameText([frame(1000)], 100)).toEqual([0])
   })
 
   it('reports truncated when the visibility of a child frame cannot be checked', async () => {

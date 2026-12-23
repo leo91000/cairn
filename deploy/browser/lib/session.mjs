@@ -58,6 +58,8 @@ const MAX_PAGE_ERRORS = 100
 const MAX_SNAPSHOT_ELEMENTS = 200
 const MAX_SNAPSHOT_FRAMES = 20
 const FRAME_EVALUATION_TIMEOUT_MS = 1000
+const MAX_FRAME_LABEL_LENGTH = 80
+const MIN_FRAME_TEXT_LENGTH = 80
 const SCREENSHOT_MASK_TIMEOUT_MS = 10000
 const FRAME_DETACHED_ERROR_RE = /frame was detached|frame has been detached|frame got detached|execution context was destroyed|cannot find context with specified id|target page, context or browser has been closed|target closed/i
 const DEFAULT_TIMEOUT_MS = 15000
@@ -242,6 +244,26 @@ export function fairShares(needs, budget) {
   }
 
   return shares
+}
+
+// Splits a text budget between frames. Every funded frame gets its label and some content:
+// a label alone would spend the budget and tell the agent nothing. Shares include the label.
+export function shareFrameText(frames, budget) {
+  const floors = frames.map(({ labelLength, textLength }) => textLength > 0 ? labelLength + Math.min(textLength, MIN_FRAME_TEXT_LENGTH) : 0)
+  let remaining = Math.max(0, budget)
+  const funded = floors.map((floor) => {
+    if (floor === 0 || floor > remaining)
+      return false
+    remaining -= floor
+    return true
+  })
+  const extras = fairShares(frames.map(({ labelLength, textLength }, index) => funded[index] ? labelLength + textLength - floors[index] : 0), remaining)
+  return floors.map((floor, index) => funded[index] ? floor + extras[index] : 0)
+}
+
+// Elements carry the full frame URL; the text label only has to tell frames apart.
+function frameTextLabel(frameUrl) {
+  return `[frame ${frameUrl.split(/[?#]/)[0].slice(0, MAX_FRAME_LABEL_LENGTH)}]\n`
 }
 
 function withTimeout(promise, ms, label = 'operation') {
@@ -1536,12 +1558,13 @@ export class BrowserSession {
     const frameElementReserveCap = Math.min(50, Math.floor(MAX_SNAPSHOT_ELEMENTS / 4))
     const frameTextReserveCap = Math.min(4000, Math.max(250, Math.floor(maxLength / 3)))
     const elementNeeds = measurements.map(measurement => measurement.elementCount)
-    // Each frame's text also carries its label and a separator.
-    const textNeeds = measurements.map(({ frameUrl, textLength }) => textLength > 0 ? textLength + `[frame ${frameUrl}]\n`.length + 2 : 0)
-    const totalFrameElementNeed = elementNeeds.reduce((sum, need) => sum + need, 0)
-    const totalFrameTextNeed = textNeeds.reduce((sum, need) => sum + need, 0)
+    const frameLabels = measurements.map(({ frameUrl }) => frameTextLabel(frameUrl))
+    // Each label also needs a separator from the preceding text.
+    const frameTexts = measurements.map(({ textLength }, index) => ({ textLength, labelLength: frameLabels[index].length + 2 }))
+    const sum = values => values.reduce((total, value) => total + value, 0)
+    const totalFrameElementNeed = sum(elementNeeds)
     const reservedElements = Math.min(frameElementReserveCap, totalFrameElementNeed, MAX_SNAPSHOT_ELEMENTS)
-    const reservedText = Math.min(frameTextReserveCap, totalFrameTextNeed, maxLength)
+    const reservedText = sum(shareFrameText(frameTexts, Math.min(frameTextReserveCap, maxLength)))
     const mainElementLimit = Math.max(0, MAX_SNAPSHOT_ELEMENTS - reservedElements)
     const mainTextLimit = Math.max(0, maxLength - reservedText)
 
@@ -1573,13 +1596,13 @@ export class BrowserSession {
     }
 
     const elementShares = fairShares(elementNeeds, MAX_SNAPSHOT_ELEMENTS - raw.elements.length)
-    const textShares = fairShares(textNeeds, maxLength - usedText)
+    const textShares = shareFrameText(frameTexts, maxLength - usedText)
     for (const [index, { frame, frameUrl }] of measurements.entries()) {
       // Empty and unavailable frames need nothing; the latter already set truncated.
-      if (elementNeeds[index] === 0 && textNeeds[index] === 0)
+      if (elementNeeds[index] === 0 && frameTexts[index].textLength === 0)
         continue
 
-      const label = `[frame ${frameUrl}]\n`
+      const label = frameLabels[index]
       const elementLimit = elementShares[index]
       const textLimit = Math.max(0, textShares[index] - label.length - 2)
       let current
@@ -1712,15 +1735,15 @@ export class BrowserSession {
     }
   }
 
-  async resolveGuardedTarget(guard) {
-    const { page, frame, marker } = guard
+  async isGuardedDocumentCurrent(guard) {
+    const { page, frame } = guard
     if (page.isClosed() || page !== this.activePage || page.url() !== guard.pageUrl || this.lastDocuments.get(page)?.seq !== guard.documentSeq)
-      return null
+      return false
     if (frame !== page) {
       if (typeof frame.isDetached === 'function' && frame.isDetached())
-        return null
+        return false
       if (typeof frame.page === 'function' && frame.page() !== page)
-        return null
+        return false
       let frameDocument
       try {
         frameDocument = await withTimeout(frame.evaluate(() => ({
@@ -1729,13 +1752,20 @@ export class BrowserSession {
         })), guard.timeoutMs, 'Frame state check')
       }
       catch {
-        return null
+        return false
       }
 
       if (!frameDocument || !guard.frameDocument || frameDocument.href !== guard.frameDocument.href || frameDocument.timeOrigin !== guard.frameDocument.timeOrigin)
-        return null
+        return false
     }
 
+    return true
+  }
+
+  async resolveGuardedTarget(guard) {
+    if (!(await this.isGuardedDocumentCurrent(guard)))
+      return null
+    const { frame, marker } = guard
     const locator = frame.locator(`[data-cairn-target="${marker}"]`).first()
     if (typeof locator.count === 'function') {
       try {
@@ -1748,6 +1778,24 @@ export class BrowserSession {
     }
 
     return locator
+  }
+
+  // Pages may replace the input while the secret is typed. Enter carries no secret, so it can
+  // follow the original locator as long as the document is still the one that was checked.
+  async submitSecret(guard, original, timeoutMs) {
+    const { page, frame, marker } = guard
+    try {
+      const marked = frame.locator(`[data-cairn-target="${marker}"]`).first()
+      const replaced = typeof marked.count === 'function' && await withTimeout(marked.count(), timeoutMs, 'Submit target check') === 0
+      if (replaced && !(await this.isGuardedDocumentCurrent(guard)))
+        throw new Error('The page changed.')
+      await (replaced ? original : marked).press('Enter', { timeout: timeoutMs })
+    }
+    catch {
+      throw new Error('The secret was typed, but pressing Enter to submit failed. Do not read or type it again: take a snapshot, then submit with browser_click or browser_press if needed.')
+    }
+
+    await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {})
   }
 
   async clearTargetMarker(guard) {
@@ -1814,7 +1862,7 @@ export class BrowserSession {
         }
 
         await locator.fill(text, { timeout: timeoutMs })
-        if (submit) {
+        if (submit && !isSecret) {
           await locator.press('Enter', { timeout: timeoutMs })
           await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {})
         }
@@ -1824,6 +1872,9 @@ export class BrowserSession {
           throw error
         throw new Error('Failed to fill the secret into the target field.')
       }
+
+      if (submit && isSecret)
+        await this.submitSecret(guard, resolved.locator, timeoutMs)
     }
     finally {
       if (guard)

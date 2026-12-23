@@ -375,6 +375,19 @@ async function main() {
       return
     }
 
+    if (req.url === '/long-url-frames') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      const frames = Array.from({ length: 16 }, (_, index) => `<iframe src="${crossOriginUrl}/long-url-widget/${'p'.repeat(250)}/${index}" style="width:200px;height:100px"></iframe>`).join('')
+      res.end(`<!doctype html><title>Long URL Frames</title><p>${'main text '.repeat(1800)}</p>${frames}`)
+      return
+    }
+
+    if (req.url === '/remounting-input') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><title>Remounting Input</title><form onsubmit="event.preventDefault(); document.title = 'Submitted ' + document.querySelector('#remount').value.length"><input id="remount" type="password"></form><script>const mount = (input) => input.addEventListener('input', () => { const next = input.cloneNode(); for (const name of next.getAttributeNames()) { if (name.startsWith('data-cairn')) next.removeAttribute(name) } next.value = input.value; input.replaceWith(next); mount(next) }); mount(document.querySelector('#remount'))</script>`)
+      return
+    }
+
     if (req.url === '/dense-frames') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       res.end(`<!doctype html><title>Dense Frames</title><iframe src="${crossOriginUrl}/many-links-widget" style="width:420px;height:320px"></iframe><iframe src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe>`)
@@ -455,6 +468,12 @@ async function main() {
     if (req.url === '/late-widget') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       res.end('<!doctype html><title>Late Widget</title><script>setTimeout(() => { const late = document.createElement("p"); late.textContent = "frame ready now"; document.body.append(late) }, 2500)</script>')
+      return
+    }
+
+    if (req.url.startsWith('/long-url-widget/')) {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><title>Long URL Widget</title><p>instruction ${req.url.split('/').at(-1)};</p>`)
       return
     }
 
@@ -944,6 +963,28 @@ async function main() {
       assert.ok(formSnap.elements.some(element => element.label === 'Submit form'), 'the last form control is reachable')
       assert.ok(formSnap.text.includes('Field 29'), 'the whole form text is returned')
       assert.equal(formSnap.truncated, undefined, 'nothing was cut')
+
+      // Long frame URLs do not crowd out the text of the frames or of the page.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/long-url-frames` } })
+      const longUrlSnap = (await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })).result?.structuredContent
+      for (let index = 0; index < 16; index += 1)
+        assert.ok(longUrlSnap?.text?.includes(`instruction ${index};`), `text of long-URL frame ${index} is returned`)
+      assert.ok(longUrlSnap.text.length > 11500, `unused frame text budget returns to the page: ${longUrlSnap.text.length}`)
+
+      // A page that replaces its input while the secret is typed is still submitted, once.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/remounting-input` } })
+      const remountFill = await session1.rpc('tools/call', {
+        name: 'browser_fill',
+        arguments: {
+          selector: '#remount',
+          secret: { reference: slowSecretReference },
+          submit: true,
+          timeoutMs: 5000,
+        },
+      })
+      assert.equal(remountFill.result?.isError, undefined, `secret submits through a replaced input: ${JSON.stringify(remountFill)}`)
+      const remountTitle = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.title' } })
+      assert.match(remountTitle.result?.structuredContent?.result, /^Submitted [1-9]/, 'the filled value was submitted')
 
       // A valid ref waits for a busy page within the action timeout, then reports it as busy.
       await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/busy-page` } })
