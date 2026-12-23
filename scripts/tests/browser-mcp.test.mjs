@@ -43,7 +43,7 @@ import {
   SecretRedactor,
 } from '../../deploy/browser/lib/redaction.mjs'
 import { readSecretReference, resolveChannelOrigin } from '../../deploy/browser/lib/secret-bridge.mjs'
-import { BrowserSession } from '../../deploy/browser/lib/session.mjs'
+import { BrowserSession, fairShares } from '../../deploy/browser/lib/session.mjs'
 import { createHandler } from '../../deploy/browser/mcp-server.mjs'
 import { BROWSER_TOOL_NAMES } from '../../deploy/browser/tools.mjs'
 
@@ -1024,6 +1024,39 @@ describe('patchright browser MCP helpers', () => {
     expect(tabs.map(tab => tab.active)).toEqual([false, true])
 
     await call('browser_close', {})
+  })
+
+  it('shares the snapshot budget by need, returning what empty and small frames leave', () => {
+    expect(fairShares([31, 0, 0, 0], 199)).toEqual([31, 0, 0, 0])
+    expect(fairShares([260, 5, 260], 105)).toEqual([50, 5, 50])
+    expect(fairShares([3, 3, 3], 2)).toEqual([0, 1, 1])
+    expect(fairShares([10], -5)).toEqual([0])
+  })
+
+  it('reports truncated when the visibility of a child frame cannot be checked', async () => {
+    const mainFrame = {}
+    const childFrame = failure => ({
+      url: () => 'https://challenge.example.test/',
+      evaluate: async () => ({ elements: [], text: '' }),
+      locator: () => ({}),
+      frameElement: async () => {
+        throw new Error(failure)
+      },
+    })
+    const snapshotWith = async (failure) => {
+      const session = new BrowserSession({ syncEnabled: false })
+      session.ensureOpen = async () => ({
+        url: () => 'https://portal.example.test/',
+        title: async () => 'Portal',
+        mainFrame: () => mainFrame,
+        frames: () => [mainFrame, childFrame(failure)],
+        evaluate: async () => ({ title: 'Portal', elements: [], text: '' }),
+      })
+      return session.snapshot()
+    }
+
+    expect((await snapshotWith('Frame visibility check timed out after 1000ms.')).truncated).toBe(true)
+    expect((await snapshotWith('Frame was detached')).truncated).toBeUndefined()
   })
 
   it('saves downloads (same tab, new tab, navigation, inline PDF, late, failed) with sanitized unique names and attaches uploads', async () => {

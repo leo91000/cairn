@@ -344,6 +344,19 @@ async function main() {
       return
     }
 
+    if (req.url === '/form-before-empty-frames') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      const empties = Array.from({ length: 14 }).fill(`<iframe src="${crossOriginUrl}/empty-widget" style="width:40px;height:40px"></iframe>`).join('')
+      res.end(`<!doctype html><title>Form Before Empty Frames</title><button>Main</button><iframe src="${crossOriginUrl}/form-widget" style="width:420px;height:320px"></iframe>${empties}`)
+      return
+    }
+
+    if (req.url === '/busy-page') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Busy Page</title><button id="busy-button" onclick="document.title=\'Busy clicked\'">Busy action</button>')
+      return
+    }
+
     if (req.url === '/dense-frames') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       res.end(`<!doctype html><title>Dense Frames</title><iframe src="${crossOriginUrl}/many-links-widget" style="width:420px;height:320px"></iframe><iframe src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe>`)
@@ -411,6 +424,13 @@ async function main() {
     if (req.url === '/widget') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       res.end('<!doctype html><title>Cross Widget</title><input id="widget-text" name="widget_text"><select id="widget-select" name="widget_select"><option value="a">A</option><option value="b">B</option></select><input id="widget-password" name="widget_password" type="password"><input id="widget-file" name="widget_file" type="file"><button id="widget-button" onclick="document.getElementById(\'widget-status\').textContent=\'widget-clicked\'">Click me</button><p id="widget-status">idle</p>')
+      return
+    }
+
+    if (req.url === '/form-widget') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      const inputs = Array.from({ length: 30 }, (_, index) => `<label for="field-${index}">Field ${index} ${'x'.repeat(40)}</label><input id="field-${index}">`).join('')
+      res.end(`<!doctype html><title>Form Widget</title>${inputs}<button>Submit form</button>`)
       return
     }
 
@@ -885,6 +905,26 @@ async function main() {
       const denseFramesSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
       assert.ok(denseFramesSnap.result?.structuredContent?.elements?.some(element => element.label === 'Click me' && element.frameUrl === `${crossOriginUrl}/widget`), `per-frame fair share keeps the later CAPTCHA frame visible: ${JSON.stringify(denseFramesSnap)}`)
 
+      // Empty iframes after a form give their unused share back to it.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/form-before-empty-frames` } })
+      const formSnap = (await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })).result?.structuredContent
+      assert.equal(formSnap?.elements?.length, 32, `every form control is listed beside empty iframes: ${JSON.stringify(formSnap)}`)
+      assert.ok(formSnap.elements.some(element => element.label === 'Submit form'), 'the last form control is reachable')
+      assert.ok(formSnap.text.includes('Field 29'), 'the whole form text is returned')
+      assert.equal(formSnap.truncated, undefined, 'nothing was cut')
+
+      // A valid ref waits for a busy page within the action timeout, then reports it as busy.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/busy-page` } })
+      const busySnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      const busyRef = busySnap.result?.structuredContent?.elements?.find(element => element.label === 'Busy action')?.ref
+      const blockFor = ms => session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: `() => { setTimeout(() => { const end = Date.now() + ${ms}; while (Date.now() < end); }, 0); return true }` } })
+      await blockFor(2500)
+      const busyTimeout = await session1.rpc('tools/call', { name: 'browser_click', arguments: { ref: busyRef, timeoutMs: 500 } })
+      assert.match(JSON.stringify(busyTimeout), /stayed busy/, 'a busy page is not reported as a stale ref')
+      await blockFor(2500)
+      const busyClick = await session1.rpc('tools/call', { name: 'browser_click', arguments: { ref: busyRef } })
+      assert.equal(busyClick.result?.isError, undefined, `ref click waits for a busy page: ${JSON.stringify(busyClick)}`)
+
       // data: iframe URLs are reduced to their scheme and bounded in snapshot output.
       await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/data-frame` } })
       const dataFrameSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: { maxLength: 500 } })
@@ -913,6 +953,11 @@ async function main() {
       assert.ok(blockedElapsed < 8000, `blocked iframe does not stall the action (${blockedElapsed}ms)`)
       const mainAfterBlocked = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.title' } })
       assert.equal(mainAfterBlocked.result?.structuredContent?.result, 'Main clicked', 'main page interaction took effect beside blocked iframe')
+
+      // Masking cannot be verified in a blocked iframe: fail closed without holding later calls.
+      const blockedShot = await session1.rpc('tools/call', { name: 'browser_screenshot', arguments: {} })
+      assert.equal(blockedShot.result?.isError, true, 'screenshot fails closed beside a blocked iframe')
+      assert.match(JSON.stringify(blockedShot), /no screenshot was taken/, 'screenshot explains the unresponsive frame')
 
       // Downloads and uploads.
       const filesNav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/files` } })

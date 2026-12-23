@@ -58,6 +58,7 @@ const MAX_PAGE_ERRORS = 100
 const MAX_SNAPSHOT_ELEMENTS = 200
 const MAX_SNAPSHOT_FRAMES = 20
 const FRAME_EVALUATION_TIMEOUT_MS = 1000
+const SCREENSHOT_MASK_TIMEOUT_MS = 10000
 const FRAME_DETACHED_ERROR_RE = /frame was detached|frame has been detached|frame got detached|execution context was destroyed|cannot find context with specified id|target page, context or browser has been closed|target closed/i
 const DEFAULT_TIMEOUT_MS = 15000
 const DEFAULT_EVALUATE_TIMEOUT_MS = 10000
@@ -228,6 +229,19 @@ function isDetachedFrameError(error) {
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, Math.max(1, ms)))
+}
+
+// Splits a budget so small needs are met in full and larger ones share the rest evenly.
+export function fairShares(needs, budget) {
+  const shares = needs.map(() => 0)
+  const smallestFirst = needs.map((need, index) => ({ need, index })).filter(entry => entry.need > 0).sort((a, b) => a.need - b.need)
+  let remaining = Math.max(0, budget)
+  for (const [position, { need, index }] of smallestFirst.entries()) {
+    shares[index] = Math.min(need, Math.floor(remaining / (smallestFirst.length - position)))
+    remaining -= shares[index]
+  }
+
+  return shares
 }
 
 function withTimeout(promise, ms, label = 'operation') {
@@ -789,7 +803,7 @@ export class BrowserSession {
   }) {
     const page = await this.ensureOpen()
     const files = await validateUploadPaths(paths, { forbiddenRoots: [this.tempBase, this.downloadStaging, this.uploadStaging] })
-    const { locator, frame } = await this.resolveLocator(page, { ref, selector })
+    const { locator, frame } = await this.resolveLocator(page, { ref, selector, timeoutMs })
     const targetInfo = await this.inspectTarget(locator, timeoutMs)
     this.dirty = true
     if (files.some(file => file.fileName !== path.basename(file.path)) && !this.uploadStaging)
@@ -1296,17 +1310,17 @@ export class BrowserSession {
     return this.activePage
   }
 
-  async resolveLocator(page, { ref, selector }) {
+  async resolveLocator(page, { ref, selector, timeoutMs = DEFAULT_TIMEOUT_MS }) {
     if (ref && selector)
       throw new Error('Provide either ref or selector, not both.')
     if (!ref && !selector)
       throw new Error('Provide a snapshot ref (e.g. "@e1") or a CSS selector.')
     if (ref)
-      return this.resolveRefLocator(page, ref)
+      return this.resolveRefLocator(page, ref, timeoutMs)
     return { locator: page.locator(selector).first(), frame: page }
   }
 
-  async resolveRefLocator(page, ref) {
+  async resolveRefLocator(page, ref, timeoutMs) {
     const target = this.snapshotRefs.get(ref)
     if (!target)
       throw new Error(`Unknown snapshot reference ${ref}. Call browser_snapshot first.`)
@@ -1324,10 +1338,12 @@ export class BrowserSession {
     if (typeof locator.count === 'function') {
       let count
       try {
-        count = await withTimeout(locator.count(), FRAME_EVALUATION_TIMEOUT_MS, 'Snapshot reference check')
+        count = await withTimeout(locator.count(), timeoutMs, 'Snapshot reference check')
       }
       catch (error) {
-        if (isDetachedFrameError(error) || /timed out after/.test(String(error?.message || '')))
+        if (/timed out after/.test(String(error?.message || '')))
+          throw new Error(`The page or frame holding snapshot reference ${ref} stayed busy for ${timeoutMs}ms. Wait, then retry.`)
+        if (isDetachedFrameError(error))
           throw new Error(`Snapshot reference ${ref} is no longer available on the active tab; take a new snapshot.`)
         throw error
       }
@@ -1358,17 +1374,18 @@ export class BrowserSession {
     return candidates
   }
 
-  async isFrameVisible(frame, seen = new Set()) {
+  // 'unknown' means the check failed or timed out: callers must not treat it as hidden silently.
+  async frameVisibility(frame, seen = new Set()) {
     if (!frame || seen.has(frame))
-      return false
+      return 'hidden'
     if (typeof frame.frameElement !== 'function')
-      return true
+      return 'visible'
     seen.add(frame)
     let element = null
     try {
       element = await withTimeout(frame.frameElement(), FRAME_EVALUATION_TIMEOUT_MS, 'Frame visibility check')
       if (!element)
-        return false
+        return 'hidden'
       const ownVisible = await withTimeout(element.evaluate((el) => {
         let node = el
         while (node) {
@@ -1384,16 +1401,16 @@ export class BrowserSession {
         return rect.width > 0 && rect.height > 0
       }), FRAME_EVALUATION_TIMEOUT_MS, 'Frame visibility check')
       if (!ownVisible)
-        return false
+        return 'hidden'
       const parentFrame = typeof frame.parentFrame === 'function' ? frame.parentFrame() : null
       const ownerPage = typeof frame.page === 'function' ? frame.page() : null
       const mainFrame = ownerPage && typeof ownerPage.mainFrame === 'function' ? ownerPage.mainFrame() : null
       if (parentFrame && parentFrame !== mainFrame)
-        return await this.isFrameVisible(parentFrame, seen)
-      return true
+        return await this.frameVisibility(parentFrame, seen)
+      return 'visible'
     }
-    catch {
-      return false
+    catch (error) {
+      return isDetachedFrameError(error) || frame.isDetached?.() ? 'hidden' : 'unknown'
     }
     finally {
       if (element?.dispose)
@@ -1406,7 +1423,7 @@ export class BrowserSession {
       if (candidate !== page) {
         if (candidate.isDetached?.() || (typeof candidate.page === 'function' && candidate.page() !== page))
           continue
-        if (!(await this.isFrameVisible(candidate)))
+        if (await this.frameVisibility(candidate) !== 'visible')
           continue
       }
 
@@ -1437,7 +1454,7 @@ export class BrowserSession {
       if (candidate !== page) {
         if (candidate.isDetached?.() || (typeof candidate.page === 'function' && candidate.page() !== page))
           continue
-        if (!(await this.isFrameVisible(candidate)))
+        if (await this.frameVisibility(candidate) !== 'visible')
           continue
       }
 
@@ -1482,11 +1499,12 @@ export class BrowserSession {
     const captcha = await inspectPageCaptcha(page)
     const knownSecrets = [...this.redactor.secrets]
     const pageFrames = this.frameTargets(page).filter(target => target !== page && typeof target.evaluate === 'function')
-    const frameVisibility = await Promise.all(pageFrames.map(frame => this.isFrameVisible(frame)))
-    const visibleFrames = pageFrames.filter((frame, index) => includeHidden || frameVisibility[index])
+    const frameVisibility = await Promise.all(pageFrames.map(frame => this.frameVisibility(frame)))
+    const visibleFrames = pageFrames.filter((frame, index) => includeHidden || frameVisibility[index] === 'visible')
     const framesTruncated = visibleFrames.length > MAX_SNAPSHOT_FRAMES
     const frames = visibleFrames.slice(0, MAX_SNAPSHOT_FRAMES)
-    let truncated = framesTruncated
+    const visibilityUnknown = !includeHidden && frameVisibility.includes('unknown')
+    let truncated = framesTruncated || visibilityUnknown
 
     const measurements = await Promise.all(frames.map(async (frame) => {
       const frameUrl = sanitizeFrameUrl(frame.url())
@@ -1524,12 +1542,11 @@ export class BrowserSession {
 
     const frameElementReserveCap = Math.min(50, Math.floor(MAX_SNAPSHOT_ELEMENTS / 4))
     const frameTextReserveCap = Math.min(4000, Math.max(250, Math.floor(maxLength / 3)))
-    const totalFrameElementNeed = measurements.reduce((sum, measurement) => sum + measurement.elementCount, 0)
-    const totalFrameTextNeed = measurements.reduce((sum, measurement) => {
-      if (measurement.textLength <= 0)
-        return sum
-      return sum + measurement.textLength + `[frame ${measurement.frameUrl}]\n`.length
-    }, 0)
+    const elementNeeds = measurements.map(measurement => measurement.elementCount)
+    // Each frame's text also carries its label and a separator.
+    const textNeeds = measurements.map(({ frameUrl, textLength }) => textLength > 0 ? textLength + `[frame ${frameUrl}]\n`.length + 2 : 0)
+    const totalFrameElementNeed = elementNeeds.reduce((sum, need) => sum + need, 0)
+    const totalFrameTextNeed = textNeeds.reduce((sum, need) => sum + need, 0)
     const reservedElements = Math.min(frameElementReserveCap, totalFrameElementNeed, MAX_SNAPSHOT_ELEMENTS)
     const reservedText = Math.min(frameTextReserveCap, totalFrameTextNeed, maxLength)
     const mainElementLimit = Math.max(0, MAX_SNAPSHOT_ELEMENTS - reservedElements)
@@ -1562,27 +1579,16 @@ export class BrowserSession {
       usedText = mainRaw.text.length
     }
 
-    for (let index = 0; index < measurements.length; index += 1) {
-      const {
-        frame,
-        frameUrl,
-        elementCount,
-        textLength,
-        unavailable,
-      } = measurements[index]
-      const framesLeft = measurements.length - index
-      const remainingElements = MAX_SNAPSHOT_ELEMENTS - raw.elements.length
-      const remainingText = Math.max(0, maxLength - usedText)
-      if (remainingElements <= 0 && remainingText <= 0) {
-        if (elementCount > 0 || textLength > 0 || unavailable)
-          truncated = true
+    const elementShares = fairShares(elementNeeds, MAX_SNAPSHOT_ELEMENTS - raw.elements.length)
+    const textShares = fairShares(textNeeds, maxLength - usedText)
+    for (const [index, { frame, frameUrl }] of measurements.entries()) {
+      // Empty and unavailable frames need nothing; the latter already set truncated.
+      if (elementNeeds[index] === 0 && textNeeds[index] === 0)
         continue
-      }
 
-      const elementLimit = remainingElements > 0 ? Math.floor(remainingElements / framesLeft) : 0
       const label = `[frame ${frameUrl}]\n`
-      const textShare = remainingText > 0 ? Math.floor(remainingText / framesLeft) : 0
-      const textLimit = Math.max(0, textShare - label.length)
+      const elementLimit = elementShares[index]
+      const textLimit = Math.max(0, textShares[index] - label.length - 2)
       let current
       try {
         current = await withTimeout(
@@ -1664,7 +1670,7 @@ export class BrowserSession {
 
   async click({ ref, selector, timeoutMs = DEFAULT_TIMEOUT_MS }) {
     const page = await this.ensureOpen()
-    const { locator, frame } = await this.resolveLocator(page, { ref, selector })
+    const { locator, frame } = await this.resolveLocator(page, { ref, selector, timeoutMs })
     await this.inspectTarget(locator, timeoutMs)
 
     this.dirty = true
@@ -1692,7 +1698,7 @@ export class BrowserSession {
         frameDocument = await withTimeout(frame.evaluate(() => ({
           href: location.href,
           timeOrigin: performance.timeOrigin,
-        })), FRAME_EVALUATION_TIMEOUT_MS, 'Frame state check')
+        })), timeoutMs, 'Frame state check')
       }
       catch {
         frameDocument = null
@@ -1706,6 +1712,7 @@ export class BrowserSession {
       page,
       frame,
       marker,
+      timeoutMs,
       frameDocument,
       pageUrl: page.url(),
       documentSeq: this.lastDocuments.get(page)?.seq,
@@ -1726,7 +1733,7 @@ export class BrowserSession {
         frameDocument = await withTimeout(frame.evaluate(() => ({
           href: location.href,
           timeOrigin: performance.timeOrigin,
-        })), FRAME_EVALUATION_TIMEOUT_MS, 'Frame state check')
+        })), guard.timeoutMs, 'Frame state check')
       }
       catch {
         return null
@@ -1739,7 +1746,7 @@ export class BrowserSession {
     const locator = frame.locator(`[data-cairn-target="${marker}"]`).first()
     if (typeof locator.count === 'function') {
       try {
-        if (await withTimeout(locator.count(), FRAME_EVALUATION_TIMEOUT_MS, 'Secret target check') === 0)
+        if (await withTimeout(locator.count(), guard.timeoutMs, 'Secret target check') === 0)
           return null
       }
       catch {
@@ -1772,7 +1779,7 @@ export class BrowserSession {
     if (isSecret)
       validateSecretSource(secret)
     const page = await this.ensureOpen()
-    const resolved = await this.resolveLocator(page, { ref, selector })
+    const resolved = await this.resolveLocator(page, { ref, selector, timeoutMs })
     let locator = resolved.locator
     // Check the target before reading a secret, so a wrong target spends no quota.
     try {
@@ -1847,7 +1854,7 @@ export class BrowserSession {
     timeoutMs = DEFAULT_TIMEOUT_MS,
   }) {
     const page = await this.ensureOpen()
-    const { locator, frame } = await this.resolveLocator(page, { ref, selector })
+    const { locator, frame } = await this.resolveLocator(page, { ref, selector, timeoutMs })
     await this.inspectTarget(locator, timeoutMs)
     this.dirty = true
     await locator.selectOption(value, { timeout: timeoutMs })
@@ -2080,8 +2087,10 @@ export class BrowserSession {
     const maskedTargets = []
     const maskLocators = []
     try {
-      for (const target of targets) {
-        const count = await target.evaluate((knownSecrets) => {
+      const maskTarget = async (target) => {
+        // Registered first: a mask applied after the time limit must still be restored.
+        maskedTargets.push(target)
+        const count = await withTimeout(target.evaluate((knownSecrets) => {
           const restored = []
           const splitWords = input => String(input || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_.]+/g, ' ')
           const sensitiveRe = /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|pass(?:word|wd|code)?|secret|token|sid|sessid|session(?:id)?|phpsessid|jsessionid|csrf|xsrf)\b|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|security[-_\s]?code|auth(?:entication)?[-_\s]?code|code\s+de\s+v[ée]rification|code\s+de\s+s[ée]curit[ée]/i
@@ -2132,13 +2141,19 @@ export class BrowserSession {
           }
 
           return restored.length
-        }, secrets)
+        }, secrets), SCREENSHOT_MASK_TIMEOUT_MS, 'Screenshot masking')
 
-        if (count > 0) {
-          maskedTargets.push(target)
-          if (typeof target.locator === 'function')
-            maskLocators.push(target.locator('[data-cairn-mask="1"]'))
-        }
+        if (count > 0 && typeof target.locator === 'function')
+          maskLocators.push(target.locator('[data-cairn-mask="1"]'))
+      }
+
+      try {
+        await Promise.all(targets.map(maskTarget))
+      }
+      catch (error) {
+        if (!/timed out after/.test(String(error?.message || '')))
+          throw error
+        throw new Error('The page or one of its frames is not responding, so sensitive fields could not be masked; no screenshot was taken. Use browser_snapshot, or retry later.')
       }
 
       const screenshotOptions = { path: destination, fullPage, type: 'png' }
@@ -2147,14 +2162,12 @@ export class BrowserSession {
       await page.screenshot(screenshotOptions)
     }
     finally {
-      for (const target of maskedTargets) {
-        await target.evaluate(() => {
-          if (typeof window.__cairnScreenshotRestore === 'function') {
-            window.__cairnScreenshotRestore()
-            delete window.__cairnScreenshotRestore
-          }
-        }).catch(() => {})
-      }
+      await Promise.all(maskedTargets.map(target => withTimeout(target.evaluate(() => {
+        if (typeof window.__cairnScreenshotRestore === 'function') {
+          window.__cairnScreenshotRestore()
+          delete window.__cairnScreenshotRestore
+        }
+      }), FRAME_EVALUATION_TIMEOUT_MS, 'Screenshot restore').catch(() => {})))
     }
 
     await chmod(destination, 0o600).catch(() => {})
