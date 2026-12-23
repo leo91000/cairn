@@ -263,7 +263,19 @@ async function main() {
       return
     }
 
-    if (req.url === '/facture.pdf') {
+    if (req.url === '/app-redirect') {
+      res.writeHead(302, { location: 'slack://open' })
+      res.end()
+      return
+    }
+
+    if (req.url === '/embedded-pdfs') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Invoices</title><iframe src="/facture.pdf?in=iframe"></iframe><embed src="/facture.pdf?in=embed" type="application/pdf"><object data="/facture.pdf?in=object" type="application/pdf"></object><button id="popup" onclick="window.open(\'/whoami\', \'signin\', \'width=500,height=400\')">Sign in</button>')
+      return
+    }
+
+    if (req.url.split('?')[0] === '/facture.pdf') {
       res.writeHead(200, { 'content-type': 'application/pdf', 'content-disposition': 'inline; filename="Facture-2026-12.pdf"' })
       res.end(pdfBytes)
       return
@@ -641,6 +653,9 @@ async function main() {
       assert.equal(nav.result?.isError, undefined, `browser_navigate succeeded: ${JSON.stringify(nav)}`)
       assert.equal(nav.result.structuredContent.displayWarning, undefined, 'Chrome has a virtual screen')
       assert.equal((await displayDirectories()).length, 1, 'the virtual screen is private to the session')
+      const [screenDirectory] = await displayDirectories()
+      const screenProcess = execFileSync('ps', ['-eo', 'args='], { encoding: 'utf8' }).split('\n').find(line => line.startsWith('Xvfb ') && line.includes(screenDirectory))
+      assert.ok(Number(/ :(\d+)/.exec(screenProcess)?.[1]) >= 1000, `the screen stays clear of a desktop's display numbers: ${screenProcess}`)
       const windowState = await session1.rpc('tools/call', {
         name: 'browser_evaluate',
         arguments: { expression: '() => { window.print(); return { agent: navigator.userAgent, brands: navigator.userAgentData?.brands.map(brand => brand.brand), automated: navigator.webdriver, width: innerWidth, chrome: outerHeight - innerHeight, screen: [screen.width, screen.height] } }' },
@@ -1151,6 +1166,9 @@ async function main() {
         save: 'showSaveFilePicker()',
         screen: 'navigator.mediaDevices.getDisplayMedia()',
         payment: 'new PaymentRequest([{ supportedMethods: location.origin + "/pay", data: {} }], { total: { label: "x", amount: { currency: "EUR", value: "1" } } }).show()',
+        wallet: 'navigator.credentials.get({ digital: { requests: [{ protocol: "openid4vp-v1-unsigned", data: {} }] } })',
+        app: 'Promise.reject(location = "zoommtg://join")',
+        mail: 'Promise.reject(location = "mailto:someone@example.test")',
         passkey: 'navigator.credentials.get({ publicKey: { challenge: new Uint8Array(16), timeout: 60000 } })',
       }
       const dialogButtons = Object.entries(dialogs).map(([name, request]) => `["${name}", () => ${request}]`).join(',')
@@ -1186,6 +1204,7 @@ async function main() {
         save: 'AbortError',
         screen: 'NotAllowedError',
         payment: 'NotSupportedError',
+        wallet: 'NotAllowedError',
       }, 'every dialog but the passkey one is refused at once')
       const pdf = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-pdf' } })
       const pdfDownload = pdf.result?.structuredContent?.downloads?.[0]
@@ -1203,6 +1222,27 @@ async function main() {
       assert.deepEqual(listed.result?.structuredContent?.downloads?.map(item => item.state), ['completed', 'completed', 'completed', 'completed', 'completed', 'failed'])
       const savedFiles = (await readdir(downloadDir)).filter(name => !name.startsWith('.')).sort()
       assert.deepEqual(savedFiles, ['Facture-2026-12.pdf', 'export 2026_12 (1).csv', 'export 2026_12 (2).csv', 'export 2026_12 (3).csv', 'export 2026_12.csv'], 'only completed downloads are kept')
+
+      // A PDF inside a page is saved too: Chrome shows only a placeholder for it.
+      const embedded = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/embedded-pdfs` } })
+      const embeddedFiles = embedded.result?.structuredContent?.downloads ?? []
+      assert.deepEqual(embeddedFiles.map(item => item.state), ['completed', 'completed', 'completed'], `embedded PDFs are saved: ${JSON.stringify(embedded)}`)
+      for (const file of embeddedFiles)
+        assert.equal(await readFile(file.path, 'utf8'), pdfBytes)
+
+      // A popup has the size its page asks for.
+      const popup = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#popup' } })
+      const popupIndex = popup.result?.structuredContent?.newTabs?.[0]?.index
+      await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: popupIndex } })
+      const popupSize = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '[location.pathname, innerWidth]' } })
+      assert.deepEqual(popupSize.result?.structuredContent?.result, ['/whoami', 500])
+      await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'close', index: popupIndex } })
+
+      // A server redirect to an application fails without holding the tab.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/app-redirect` } })
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/files` } })
+      const afterRedirect = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-csv' } })
+      assert.equal(afterRedirect.result?.structuredContent?.downloads?.[0]?.state, 'completed', `the tab still answers: ${JSON.stringify(afterRedirect)}`)
 
       const receipt = path.join(uploadDir, 'receipt.pdf')
       const notes = path.join(uploadDir, 'notes.txt')
@@ -1288,6 +1328,8 @@ async function main() {
       const degraded = await headless.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
       assert.equal(degraded.result?.isError, undefined, `Chrome opens without Xvfb: ${JSON.stringify(degraded)}`)
       assert.match(degraded.result.structuredContent.displayWarning ?? '', /Xvfb is not installed/)
+      const degradedSize = await headless.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '[outerWidth, outerHeight]' } })
+      assert.deepEqual(degradedSize.result?.structuredContent?.result, [1440, 900])
     }
     finally {
       headless.rl.close()

@@ -89,21 +89,31 @@ earlier headless Chromium, whose user agent announces `HeadlessChrome`:
 - Nothing appears on a personal computer used as a native node: Chrome receives
   that private `DISPLAY`, no Wayland socket and no session bus (which would
   deliver web notifications to the desktop), and is muted.
-- Only four switches are added to Patchright's own. `--password-store=basic`,
-  which Patchright also passes, is explicit because the profile moves between
-  machines and a desktop keyring would make its cookies unreadable.
-  `--mute-audio` keeps speakers silent. `--window-position` and `--window-size`
-  fill the screen, since no window manager can maximize the window. Desktop
-  Chrome already isolates sites, so `--site-per-process` is no longer passed: a
-  cross-site frame that blocks its thread does not freeze the main page.
-- Chrome's own dialogs would be invisible and hold the page, or crash Chrome when
+- The screen's display number is drawn far above those of a desktop. A native unit
+  shares the machine's abstract sockets, so a number the desktop uses would take
+  over the person's own X applications.
+- Only two switches are added to Patchright's own. `--password-store=basic`, which
+  Patchright also passes, is explicit because the profile moves between machines
+  and a desktop keyring would make its cookies unreadable. `--mute-audio` keeps
+  speakers silent. The profile places the window over the whole screen, since no
+  window manager can maximize it; popups keep the size their page asks for.
+  Desktop Chrome already isolates sites, so `--site-per-process` is no longer
+  passed: a cross-site frame that blocks its thread does not freeze the main page.
+- Chrome's own dialogs would be invisible and hold the tab, or crash Chrome when
   the machine cannot draw them. They are settled in advance, as a browser without
-  a window does. Profile preferences turn printing off, download PDF files, refuse
-  permission requests (notifications, location, clipboard, devices), screen
-  sharing, payment applications and file dialogs, and make an HTTP sign-in request
-  an ordinary 401 response. File choosers go to `browser_upload` only. Passkey
-  requests open no dialog: `WebAuthn.enable` without UI, on a DevTools session kept
-  for the life of the page, because detaching any session cancels the setting.
+  a window does:
+  - Profile preferences turn printing off, download PDF files, refuse permission
+    requests (notifications, location, clipboard, devices), screen sharing,
+    payment applications and file dialogs, and make an HTTP sign-in request an
+    ordinary 401 response. File choosers go to `browser_upload` only.
+  - DevTools commands decline passkeys, digital wallets and the browser's account
+    chooser (FedCM). They use one session kept for the life of the page, because
+    detaching any session cancels the passkey setting.
+  - A link to an application (`zoommtg:`, `slack:`, `mailto:`) is cancelled and the
+    page stays. A server redirect to one shows Chrome's "blocked" page, whose title
+    is the application's address.
+- A PDF embedded in a page, for which Chrome then shows only a placeholder, is read
+  again with the browser's session and saved as a download.
 - Without Xvfb (possible on a native node), Chrome runs headless and
   `browser_navigate` returns `displayWarning` with the reason. An update never
   removes a node's browser because of a missing package.

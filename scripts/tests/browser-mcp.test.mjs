@@ -637,7 +637,7 @@ describe('patchright browser MCP helpers', () => {
     expect(opened.displayWarning).toBeUndefined()
     expect(launches[0].options).toMatchObject({ headless: false, viewport: null, env: { DISPLAY: ':42' } })
     expect(launches[0].options.executablePath).toMatch(/deploy\/browser\/chrome\/chrome$/)
-    expect(launches[0].options.args).toEqual(['--password-store=basic', '--mute-audio', '--window-position=0,0', '--window-size=1440,900'])
+    expect(launches[0].options.args).toEqual(['--password-store=basic', '--mute-audio'])
     expect(launches[0].preferences).toMatchObject({ printing: { enabled: false }, plugins: { always_open_pdf_externally: true } })
     expect(stopped).toEqual([])
     await session.close()
@@ -658,6 +658,7 @@ describe('patchright browser MCP helpers', () => {
     expect(launches.at(-1).options).toMatchObject({ headless: true, viewport: null })
     expect(launches.at(-1).options.env).toMatchObject({ DBUS_SESSION_BUS_ADDRESS: 'disabled:' })
     expect(launches.at(-1).options.env).not.toHaveProperty('DISPLAY')
+    expect(launches.at(-1).options.args).toContain('--window-size=1440,900')
     await session.close()
   })
 
@@ -682,11 +683,18 @@ describe('patchright browser MCP helpers', () => {
   })
 
   it('reports why a virtual screen cannot start and leaves nothing behind', async () => {
-    const displays = async () => (await readdir(os.tmpdir())).filter(name => name.startsWith('cairn-browser-display-'))
-    const before = await displays()
-    await expect(startVirtualDisplay({ command: '/nonexistent/Xvfb' })).rejects.toThrow('Xvfb is not installed')
-    await expect(startVirtualDisplay({ command: 'false' })).rejects.toThrow('Xvfb exited with status 1')
-    expect(await displays()).toEqual(before)
+    // Other browsers of this machine keep their screens in the shared directory.
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'cairn-displays-'))
+    vi.stubEnv('TMPDIR', directory)
+    try {
+      await expect(startVirtualDisplay({ command: '/nonexistent/Xvfb' })).rejects.toThrow('Xvfb is not installed')
+      await expect(startVirtualDisplay({ command: 'false' })).rejects.toThrow('Xvfb exited with status 1')
+      expect(await readdir(directory)).toEqual([])
+    }
+    finally {
+      vi.unstubAllEnvs()
+      await rm(directory, { recursive: true, force: true })
+    }
   })
 
   it('keeps the saved Chrome preferences it does not manage', async () => {
@@ -694,12 +702,23 @@ describe('patchright browser MCP helpers', () => {
     const file = path.join(profile, 'Default/Preferences')
     try {
       await mkdir(path.dirname(file))
-      await writeFile(file, JSON.stringify({ printing: { enabled: true, sticky: 1 }, profile: { name: 'Agent', default_content_setting_values: { images: 1, geolocation: 1 } } }))
+      await writeFile(file, JSON.stringify({ browser: { theme: 1, window_placement: { left: 300 } }, printing: { enabled: true, sticky: 1 }, profile: { name: 'Agent', default_content_setting_values: { images: 1, geolocation: 1 } } }))
       await writeFile(path.join(profile, 'Local State'), JSON.stringify({ os_crypt: { portable: true } }))
       await writeChromePreferences(profile)
       expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({
         printing: { enabled: false, sticky: 1 },
+        browser: {
+          theme: 1,
+          window_placement: {
+            left: 0,
+            top: 0,
+            right: 1440,
+            bottom: 900,
+            maximized: false,
+          },
+        },
         hardware: { screen_capture_enabled: false },
+        policy: { url_blocklist: ['*'], url_allowlist: ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*'] },
         plugins: { always_open_pdf_externally: true },
         profile: {
           name: 'Agent',

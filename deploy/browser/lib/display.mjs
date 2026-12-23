@@ -4,7 +4,7 @@
 
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomInt } from 'node:crypto'
 import {
   mkdir,
   mkdtemp,
@@ -22,6 +22,7 @@ export const SCREEN = { width: 1440, height: 900 }
 
 const DISPLAY_START_TIMEOUT_MS = 10000
 const MAX_DISPLAY_LOG_LENGTH = 2000
+const DISPLAY_START_ATTEMPTS = 3
 
 // One Xauthority entry valid for any host and display number (FamilyWild), so only
 // processes that can read this private file may connect to the screen.
@@ -62,7 +63,7 @@ rm -rf "$directory"
 exit "$status"
 `
 
-function displayNumber(server) {
+function displayReady(server) {
   return new Promise((resolve, reject) => {
     let output = ''
     let log = ''
@@ -84,18 +85,39 @@ function displayNumber(server) {
         log = ''
       fail(code === 127 ? 'is not installed' : `exited with status ${code}`)
     })
-    // Xvfb picks a free display and reports it once it accepts connections.
+    // Xvfb reports its display once it accepts connections.
     server.stdio[3].on('data', (chunk) => {
       output += chunk
       if (output.includes('\n')) {
         clearTimeout(timer)
-        resolve(output.trim())
+        resolve()
       }
     })
   })
 }
 
-export async function startVirtualDisplay({ command = 'Xvfb' } = {}) {
+// A native unit sees neither the desktop's sockets in /tmp nor its lock files, but
+// shares its abstract sockets: a display number the desktop uses would take over the
+// person's own X applications. Desktops count from 0, so stay far above.
+function privateDisplayNumber() {
+  return randomInt(1000, 50000)
+}
+
+export async function startVirtualDisplay(options) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await startXvfb(options)
+    }
+    catch (error) {
+      // Another private screen may hold the same number.
+      if (attempt === DISPLAY_START_ATTEMPTS || !error.message.includes('exited'))
+        throw error
+    }
+  }
+}
+
+async function startXvfb({ command = 'Xvfb' } = {}) {
+  const number = privateDisplayNumber()
   const directory = await mkdtemp(path.join(os.tmpdir(), 'cairn-browser-display-'))
   const authority = path.join(directory, 'Xauthority')
   let server = null
@@ -111,6 +133,7 @@ export async function startVirtualDisplay({ command = 'Xvfb' } = {}) {
       'cairn-display',
       directory,
       command,
+      `:${number}`,
       '-displayfd',
       '3',
       '-screen',
@@ -127,7 +150,7 @@ export async function startVirtualDisplay({ command = 'Xvfb' } = {}) {
       env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: 'C.UTF-8' },
     })
     server.stdin.on('error', () => {})
-    const number = await displayNumber(server)
+    await displayReady(server)
 
     return {
       env: browserEnvironment(process.env, { number, authority }),
@@ -191,10 +214,31 @@ const BLOCKED_PERMISSIONS = [
   'file_system_write_guard',
 ]
 
+// Addresses a page may open. Any other scheme belongs to an application (zoommtg:,
+// slack:, mailto:) and would ask to start it on the machine.
+const WEB_ADDRESSES = ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*']
+
 // Chrome's own dialogs are invisible to the agent and hold the page until someone
 // answers. Settle each question in advance, as a browser without a window does.
 export async function writeChromePreferences(userDataDir) {
   await mergeJson(path.join(userDataDir, 'Default', 'Preferences'), (preferences) => {
+    // Without a window manager Chrome opens a narrow window: fill the virtual screen.
+    // Popups keep the size their page asks for, unlike with --window-size.
+    const area = {
+      left: 0,
+      top: 0,
+      right: SCREEN.width,
+      bottom: SCREEN.height,
+    }
+    preferences.browser = {
+      ...preferences.browser,
+      window_placement: {
+        ...area,
+        maximized: false,
+        ...Object.fromEntries(Object.entries(area).map(([side, value]) => [`work_area_${side}`, value])),
+      },
+    }
+    preferences.policy = { ...preferences.policy, url_blocklist: ['*'], url_allowlist: WEB_ADDRESSES }
     preferences.printing = { ...preferences.printing, enabled: false }
     preferences.hardware = { ...preferences.hardware, screen_capture_enabled: false }
     // PDF files are saved instead of opening in a viewer.

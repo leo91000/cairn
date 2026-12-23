@@ -5,6 +5,7 @@
 // - browser_fill types plain text, or a secret (1Password reference or local file)
 //   read and typed without exposing it to the model.
 
+import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import {
   access,
@@ -82,6 +83,8 @@ const ACTION_DOWNLOAD_WAIT_MS = 60000
 const MAX_DOWNLOAD_WAIT_MS = 300000
 const MAX_DOWNLOAD_RECORDS = 100
 const CLOSE_DOWNLOAD_WAIT_MS = 30000
+const EMBEDDED_PDF_SCAN_TIMEOUT_MS = 500
+const MAX_EMBEDDED_PDFS = 20
 const DOWNLOAD_ERROR_RE = /Download is starting|net::ERR_ABORTED/i
 const PAGE_CLOSED_ERROR_RE = /Target (?:page, context or browser )?(?:has been )?closed|has been closed|Execution context was destroyed|frame was detached|Navigation failed because page was closed/i
 
@@ -95,6 +98,10 @@ function sanitizeHref(rawHref, baseUrl) {
   catch {
     return rawHref.split(/[?#;]/)[0]
   }
+}
+
+function isPdf(response) {
+  return String(response.headers?.()['content-type'] || '').toLowerCase().includes('application/pdf')
 }
 
 async function loadPatchright() {
@@ -134,9 +141,8 @@ function buildLaunchOptions(noSandbox, downloadsPath, display) {
       '--password-store=basic',
       // A headless browser is silent; one with a window would play on the machine's speakers.
       '--mute-audio',
-      // Without a window manager Chrome opens a narrow window: fill the virtual screen.
-      '--window-position=0,0',
-      `--window-size=${SCREEN.width},${SCREEN.height}`,
+      // The profile places a real window; a headless one ignores it.
+      ...(display ? [] : [`--window-size=${SCREEN.width},${SCREEN.height}`]),
     ],
   }
 }
@@ -773,6 +779,62 @@ export class BrowserSession {
     return record
   }
 
+  // Chrome shows a placeholder instead of a PDF embedded in a page: save the file, read
+  // again with the browser's own session and without touching the page.
+  async saveEmbeddedPdfs(page, { framedPdfs, savedPdfs }) {
+    let timer
+    const embedded = await Promise.race([
+      page.evaluate(() => [...document.querySelectorAll('embed[src], object[data]')]
+        .map(element => ({ url: element.src || element.data, type: element.type }))
+        .filter(({ url, type }) => /^https?:/i.test(url) && (type === 'application/pdf' || (!type && /\.pdf$/i.test(new URL(url).pathname))))
+        .map(({ url }) => url)).catch(() => []),
+      // A page whose script thread is blocked cannot answer.
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, EMBEDDED_PDF_SCAN_TIMEOUT_MS, [])
+      }),
+    ])
+    clearTimeout(timer)
+
+    for (const url of [...framedPdfs, ...(Array.isArray(embedded) ? embedded : [])]) {
+      if (typeof url !== 'string' || savedPdfs.has(url) || savedPdfs.size >= MAX_EMBEDDED_PDFS)
+        continue
+      savedPdfs.add(url)
+      await this.captureInlinePdf(page, { url: () => url, headers: () => ({}), body: () => this.readResource(page, url) })
+    }
+  }
+
+  async readResource(page, url) {
+    const devtools = await this.devtools.get(page)
+    const { frameTree } = await devtools.send('Page.getFrameTree')
+    const { resource } = await devtools.send('Network.loadNetworkResource', {
+      frameId: frameTree.frame.id,
+      url,
+      options: { disableCache: false, includeCredentials: true },
+    })
+    if (!resource.success || resource.httpStatusCode >= 400)
+      throw new Error(`The embedded PDF could not be read (${resource.httpStatusCode || resource.netErrorName}).`)
+
+    const chunks = []
+    let size = 0
+    try {
+      for (let eof = false; !eof && size <= MAX_DOWNLOAD_BYTES;) {
+        const part = await devtools.send('IO.read', { handle: resource.stream })
+        const chunk = Buffer.from(part.data, part.base64Encoded ? 'base64' : 'utf8')
+        chunks.push(chunk)
+        size += chunk.length
+        eof = part.eof
+      }
+    }
+    finally {
+      await devtools.send('IO.close', { handle: resource.stream }).catch(() => {})
+    }
+
+    const body = Buffer.concat(chunks)
+    if (!body.subarray(0, 1024).includes('%PDF-'))
+      throw new Error('The embedded document is not a PDF file.')
+    return body
+  }
+
   publicDownload(record) {
     return this.redactor.redactValue({
       id: record.id,
@@ -1093,6 +1155,14 @@ export class BrowserSession {
         root.setAttribute(attr, JSON.stringify(items))
       }
 
+      // A link to an application (zoommtg:, slack:, mailto:) opens a Chrome dialog that
+      // holds the tab. Cancel it and keep the page, as without a window. The profile
+      // blocks what no page event announces, such as a server redirect.
+      globalThis.navigation?.addEventListener('navigate', (event) => {
+        if (event.cancelable && !/^(?:https?|about|blob|data|javascript):/i.test(event.destination.url))
+          event.preventDefault()
+      })
+
       globalThis.addEventListener('error', (event) => {
         push(event?.error?.message || event?.message || 'Uncaught error')
       })
@@ -1113,7 +1183,14 @@ export class BrowserSession {
     // this one for every use.
     const devtools = Promise.resolve(page.context?.().newCDPSession?.(page)).catch(() => null)
     this.devtools.set(page, devtools)
-    devtools.then(session => session?.send('WebAuthn.enable', { enableUI: false })).catch(() => {})
+    devtools.then((session) => {
+      session?.send('WebAuthn.enable', { enableUI: false }).catch(() => {})
+      // The same goes for digital wallets and for the browser's account chooser (FedCM):
+      // decline them, so the page offers its usual sign-in.
+      session?.send('DigitalCredentials.setVirtualWalletBehavior', { action: 'decline' }).catch(() => {})
+      session?.on('FedCm.dialogShown', ({ dialogId }) => session.send('FedCm.dismissDialog', { dialogId }).catch(() => {}))
+      session?.send('FedCm.enable', {}).catch(() => {})
+    })
     // While someone listens, Chrome hands file choosers over instead of opening its own
     // dialog; browser_upload answers the ones it triggers.
     page.on('filechooser', () => {})
@@ -1139,8 +1216,19 @@ export class BrowserSession {
     page.on('response', (response) => {
       const request = response.request()
       try {
-        if (request.isNavigationRequest?.() && response.frame?.() === page.mainFrame?.())
-          this.lastDocuments.set(page, { response, seq: ++this.documentSeq })
+        if (request.isNavigationRequest?.()) {
+          if (response.frame?.() === page.mainFrame?.()) {
+            this.lastDocuments.set(page, {
+              response,
+              seq: ++this.documentSeq,
+              framedPdfs: [],
+              savedPdfs: new Set(),
+            })
+          }
+          else if (isPdf(response)) {
+            this.lastDocuments.get(page)?.framedPdfs.push(response.url())
+          }
+        }
       }
       catch {}
 
@@ -1255,10 +1343,10 @@ export class BrowserSession {
     // PDFs that Chromium displayed instead of downloading are saved as downloads too.
     for (const page of new Set([this.activePage, ...opened].filter(Boolean))) {
       const latest = this.lastDocuments.get(page)
-      if (!latest || latest.seq <= documentsBefore || page.isClosed())
+      if (!latest || page.isClosed())
         continue
-      const contentType = String(latest.response.headers?.()['content-type'] || '').toLowerCase()
-      if (contentType.includes('application/pdf') && !newDownloads().some(record => record.page === page))
+      await this.saveEmbeddedPdfs(page, latest)
+      if (latest.seq > documentsBefore && isPdf(latest.response) && !newDownloads().some(record => record.page === page))
         await this.captureInlinePdf(page, latest.response)
     }
 
