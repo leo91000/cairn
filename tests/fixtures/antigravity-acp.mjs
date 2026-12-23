@@ -146,7 +146,7 @@ async function main() {
             status,
             rawInput: { Role: 'Reviewer', Prompt: 'Review the diff.' },
           })
-          const overflow = () => {
+          const noise = () => {
             for (let i = 0; i < 200; i++)
               process.stderr.write(`E1201 12:00:00.000001   321 noise.go:1] ${'x'.repeat(1000)}\n`)
           }
@@ -191,16 +191,10 @@ async function main() {
               say('All done.')
             },
             'late-silent': () => {},
-            'early-overflow': async () => {
-              overflow()
-              // Cairn reads both streams at once: let it drain the log first.
-              await delay(500)
+            'noisy-log': () => {
+              noise()
               say(`\n⚠ ${message}\n`)
-            },
-            'late-overflow': async () => {
-              say(`\n⚠ ${message}\n`)
-              await delay(200)
-              overflow()
+              noise()
             },
             'failed-launch': () => {
               launch('failed')
@@ -223,6 +217,35 @@ async function main() {
               log(quota)
               say(`\n⚠ ${message}\n`)
               say('The reviewer finished.')
+            },
+            'subagent-noisy-log': async () => {
+              launch('completed')
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+              await delay(200)
+              noise()
+              say('The reviewer finished.')
+            },
+            'subagent-other-error': () => {
+              launch('completed')
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+              log(warning)
+              say('The reviewer failed.')
+            },
+            'subagent-between-refusals': () => {
+              launch('completed')
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+              log(warning)
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+            },
+            'subagent-ambiguous': () => {
+              launch('completed')
+              log(quota)
+              log(warning)
+              say('\n⚠ The request failed.\n')
             },
             'subagent-late-log': () => {
               launch('completed')

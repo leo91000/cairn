@@ -3263,6 +3263,9 @@ async fn presented_acp_warnings_report_the_logged_provider_error() {
         ("subagent-woke-main", "usage_limit_reached"),
         ("subagent-then-answer", "usage_limit_reached"),
         ("subagent-late-log", "usage_limit_reached"),
+        ("subagent-noisy-log", "usage_limit_reached"),
+        ("subagent-other-error", "usage_limit_reached"),
+        ("subagent-between-refusals", "usage_limit_reached"),
         ("detailed", "antigravity_model_capacity"),
     ] {
         let root = TempDir::new().unwrap();
@@ -3302,10 +3305,10 @@ async fn unproven_acp_provider_errors_fail_closed() {
         "unknown-format",
         "silent",
         "late-silent",
-        "late-overflow",
         "failed-launch",
         "subagent-silent",
         "subagent-unmatched",
+        "subagent-ambiguous",
     ] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
@@ -3332,7 +3335,7 @@ async fn acp_answers_that_resemble_provider_warnings_complete() {
     for (case, expected) in [
         ("literal", "⚠ You have exhausted your quota on this model."),
         (
-            "early-overflow",
+            "noisy-log",
             "⚠ You have exhausted your quota on this model.",
         ),
         ("literal-then-tool", "All done."),

@@ -204,7 +204,10 @@ pub(super) struct WorkerStderr {
 struct StderrLines {
     lines: VecDeque<Vec<u8>>,
     bytes: usize,
-    evictions: usize,
+    /// Whether the last line belongs to an executor error record.
+    in_error: bool,
+    /// Whether executor errors exceeded the limit.
+    lost: bool,
 }
 
 struct WorkerError {
@@ -218,21 +221,36 @@ struct WorkerError {
 type WorkerErrors = Vec<WorkerError>;
 
 impl WorkerStderr {
+    /// Keeps executor error records only, so other output cannot displace them.
     pub fn record(&self, line: &[u8]) {
         const LIMIT: usize = 128 * 1024;
         if line.trim_ascii_start().starts_with(b"AGY_ERROR:") {
             return;
         }
-        let size = line.len();
         let mut capture = self.capture.lock().unwrap();
+        let mut line = line.to_vec();
+        if let Some(header) = WORKER_LOG_HEADER.find(&line).filter(|h| h.start() == 0) {
+            let was_error = capture.in_error;
+            capture.in_error = executor_error_record(&line).is_some();
+            if !capture.in_error {
+                if !was_error {
+                    return;
+                }
+                // The next header shows where the error record ends.
+                line = [header.as_bytes(), b"\n"].concat();
+            }
+        } else if !capture.in_error {
+            return;
+        }
+        let size = line.len();
         while capture.bytes.saturating_add(size) > LIMIT {
-            capture.evictions += 1;
+            capture.lost = true;
             let Some(discarded) = capture.lines.pop_front() else {
                 return;
             };
             capture.bytes -= discarded.len();
         }
-        capture.lines.push_back(line.to_vec());
+        capture.lines.push_back(line);
         capture.bytes += size;
         self.changed.notify_one();
     }
@@ -241,8 +259,8 @@ impl WorkerStderr {
         *self.capture.lock().unwrap() = StderrLines::default();
     }
 
-    fn evictions(&self) -> usize {
-        self.capture.lock().unwrap().evictions
+    fn lost(&self) -> bool {
+        self.capture.lock().unwrap().lost
     }
 
     fn errors(&self) -> WorkerErrors {
@@ -319,8 +337,6 @@ struct Prompt {
     terminal_tool_bytes: usize,
     deferred_text: Vec<DeferredText>,
     deferred_bytes: usize,
-    /// Log evictions seen when the last warning arrived.
-    evictions: usize,
     /// Subagents share the worker log, and can wake the main agent after a
     /// provider error ended its own work.
     subagents: bool,
@@ -748,7 +764,6 @@ impl Session {
             terminal_tool_bytes: 0,
             deferred_text: Vec::new(),
             deferred_bytes: 0,
-            evictions: 0,
             subagents: self.lasting_subagents,
             compacting: false,
         });
@@ -851,14 +866,14 @@ impl Session {
                 delta.clear();
             }
         }
-        // A presented warning hides the provider details. The last errors
-        // logged for this prompt still have them.
+        // A presented warning hides the provider details. The errors logged
+        // for this prompt still have them.
         let candidates = if prompt.subagents { usize::MAX } else { 1 };
         for chunk in prompt.deferred_text.iter_mut().rev().take(candidates) {
             if let DeferredText::Presented(delta) = chunk
-                && let Some(error) = errors.pop()
+                && let Some(warning) = take_presented_warning(&mut errors, delta, prompt.subagents)
             {
-                refusal = Some(error.into_warning().followed_by(refusal));
+                refusal = Some(warning.followed_by(refusal));
                 delta.clear();
             }
         }
@@ -869,15 +884,14 @@ impl Session {
                 prompt.deferred_text.last(),
                 Some(DeferredText::Warning(_) | DeferredText::Presented(_))
             );
-            // Every model response has usage. Without it, or if the log was cut
-            // since, a missing record cannot prove that this is answer text.
-            let unverifiable = ends_with_warning
-                && (!reply["usage"].is_object() || self.stderr.evictions() > prompt.evictions);
+            // Every model response has usage. Without it, a missing record
+            // cannot prove that this is answer text.
+            let unverifiable = ends_with_warning && !reply["usage"].is_object();
             // An unclaimed error means agy reported it in an unknown format,
             // unless a subagent failed and the main agent still answered.
-            let answered = !ends_with_warning
-                && (!prompt.answer.trim().is_empty() || !prompt.deferred_text.is_empty());
-            let unclaimed = !errors.is_empty() && !(prompt.subagents && answered);
+            let answered = prompt.deferred_text.is_empty() && !prompt.answer.trim().is_empty();
+            let logged = !errors.is_empty() || self.stderr.lost();
+            let unclaimed = logged && !(prompt.subagents && answered);
             if unverifiable || unclaimed {
                 refusal = Some(NativeWarning::Incomplete);
             }
@@ -966,7 +980,6 @@ impl Session {
                         let step = if let Some(warning) = warning {
                             prompt.deferred_bytes += delta.len();
                             prompt.deferred_text.push(warning);
-                            prompt.evictions = self.stderr.evictions();
                             None
                         } else if prompt.deferred_text.is_empty() {
                             prompt.append_answer(delta, &mut self.next_step)
@@ -1260,17 +1273,24 @@ fn reject_request(method: &str, params: &Value) -> RequestResult {
     })
 }
 
+/// The text of a log record that reports an executor error.
+fn executor_error_record(record: &[u8]) -> Option<&[u8]> {
+    let header = WORKER_LOG_HEADER.captures(record)?;
+    let frame = header.get(0).expect("log header capture");
+    if !frame.as_bytes().starts_with(b"E") || &header[1] != b"errorreport.go" {
+        return None;
+    }
+    record[frame.end()..].strip_prefix(EXECUTOR_ERROR.as_bytes())
+}
+
 fn collect_worker_errors(log: &[u8], errors: &mut WorkerErrors) {
     let mut headers = WORKER_LOG_HEADER.captures_iter(log).peekable();
     while let Some(header) = headers.next() {
         let frame = header.get(0).expect("log header capture");
         let following = headers.peek().and_then(|next| next.get(0));
         let next = following.map_or(log.len(), |next| next.start());
-        if frame.as_bytes().starts_with(b"E")
-            && &header[1] == b"errorreport.go"
-            && let Some(warning) = log[frame.end()..next]
-                .strip_suffix(b"\n")
-                .and_then(|record| record.strip_prefix(EXECUTOR_ERROR.as_bytes()))
+        if let Some(warning) = executor_error_record(&log[frame.start()..next])
+            .and_then(|record| record.strip_suffix(b"\n"))
         {
             let capped = next - frame.start() == WORKER_RECORD_LIMIT;
             let warning = warning.strip_suffix(b"\r").unwrap_or(warning);
@@ -1289,6 +1309,10 @@ fn collect_worker_errors(log: &[u8], errors: &mut WorkerErrors) {
 }
 
 impl WorkerError {
+    fn reports_quota(&self) -> bool {
+        !self.capped && std::str::from_utf8(&self.message).is_ok_and(failure::reports_quota)
+    }
+
     fn into_warning(self) -> NativeWarning {
         if self.capped {
             return NativeWarning::Incomplete;
@@ -1309,6 +1333,36 @@ fn take_worker_warning(errors: &mut WorkerErrors, warning: &str) -> Option<Nativ
                 .position(|error| error.capped && bytes.starts_with(&error.message))
         })?;
     Some(errors.remove(position).into_warning())
+}
+
+/// Takes the logged error that a presented warning stands for. Subagents log
+/// their own errors, so with them the text must agree with the error.
+fn take_presented_warning(
+    errors: &mut WorkerErrors,
+    delta: &str,
+    subagents: bool,
+) -> Option<NativeWarning> {
+    let embedded = delta
+        .split_once(EXECUTOR_ERROR)
+        .and_then(|(_, detail)| detail.strip_suffix(")\n"));
+    if let Some(matched) = embedded.and_then(|detail| take_worker_warning(errors, detail)) {
+        return Some(matched);
+    }
+    if !subagents {
+        return errors.pop().map(WorkerError::into_warning);
+    }
+    if delta.contains("exhausted your quota") {
+        if let Some(position) = errors.iter().rposition(WorkerError::reports_quota) {
+            return Some(errors.remove(position).into_warning());
+        }
+        return errors.pop().map(|_| NativeWarning::Incomplete);
+    }
+    let error = errors.pop()?;
+    let quota = error.reports_quota();
+    if errors.iter().any(|other| other.reports_quota() != quota) {
+        return Some(NativeWarning::Incomplete);
+    }
+    Some(error.into_warning())
 }
 
 fn classify_iso_bmff(name: &str, bytes: &[u8]) -> Option<(&'static str, &'static str)> {
@@ -1967,6 +2021,43 @@ mod tests {
             String::from_utf8_lossy(&errors[0].message),
             "Error 429, Message: One\nTwo, Status: RESOURCE_EXHAUSTED"
         );
+    }
+
+    #[test]
+    fn worker_output_cannot_displace_executor_errors() {
+        let header = "E1201 12:00:00.000001   321 errorreport.go:42] ";
+        let stderr = WorkerStderr::default();
+        let noise = format!("{header}{}\n", "x".repeat(1000));
+        let error = |name: &str| format!("{header}agent executor error: {name}\nSecond line\n");
+        let record = |text: &str| {
+            for line in text.split_inclusive('\n') {
+                stderr.record(line.as_bytes());
+            }
+        };
+
+        record("Not a record\n");
+        record(&error("First"));
+        assert!(!stderr.errors()[0].closed);
+        for _ in 0..200 {
+            record(&noise);
+            record("A continuation\n");
+        }
+        let errors = stderr.errors();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].message, b"First\nSecond line");
+        assert!(errors[0].closed && !errors[0].capped);
+        record(&error("Next"));
+        let errors = stderr.errors();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[1].message, b"Next\nSecond line");
+        assert!(!stderr.lost());
+
+        for _ in 0..200 {
+            record(&error(&"y".repeat(1000)));
+        }
+        assert!(stderr.lost());
+        stderr.reset();
+        assert!(!stderr.lost() && stderr.errors().is_empty());
     }
 
     #[test]
