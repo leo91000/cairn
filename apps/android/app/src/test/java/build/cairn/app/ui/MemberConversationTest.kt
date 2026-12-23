@@ -154,7 +154,6 @@ class MemberConversationTest {
 
             // Resuming needs access; pausing and reading do not.
             compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-            compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
             compose.onNodeWithText("Détails de la conversation").assertExists()
             compose.onAllNodesWithText("Reprendre").assertCountEquals(0)
             compose.onNodeWithText("Suivre les réponses").performScrollTo().performClick()

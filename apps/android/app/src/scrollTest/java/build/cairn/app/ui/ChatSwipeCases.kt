@@ -110,9 +110,9 @@ abstract class ChatSwipeCases {
             open("Chat récent")
             compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
             compose.onNodeWithText("Plein écran").assertDoesNotExist()
-            compose.onNodeWithText("Aller à un message").performClick()
+            compose.openPanelTab("Messages")
             compose.onNodeWithTag("side-question-button").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Retour au panneau").performClick()
+            compose.openPanelTab("Résumé")
             compose.onNodeWithTag("side-question-button").performClick()
             compose.onNodeWithContentDescription("Revenir au message d’origine").assertExists()
             compose.onNodeWithContentDescription("Retour au panneau").performClick()
@@ -148,9 +148,7 @@ abstract class ChatSwipeCases {
 
     private fun returnToFil() {
         compose.onNodeWithContentDescription("Conversations").performClick()
-        compose
-            .onNode(hasText("Fil") and hasAnyAncestor(hasTestTag("conversation-list-drawer")))
-            .performClick()
+        compose.openDrawerTab("Fil")
         compose.waitUntil(10000) {
             compose.onAllNodesWithTag("fil").fetchSemanticsNodes().isNotEmpty()
         }
@@ -269,7 +267,7 @@ abstract class ChatSwipeCases {
         surface.performTouchInput { swipeRight(startX = 2f, endX = centerX) }
         val drawer = compose.onNodeWithTag("conversation-list-drawer").assertIsDisplayed()
         Assert.assertTrue(drawer.getUnclippedBoundsInRoot().right < screenWidth)
-        compose.onNodeWithContentDescription("Fermer les conversations").performClick()
+        compose.closeDrawer("conversation-list-drawer")
         surface.performTouchInput { swipeLeft(startX = right - 2f, endX = centerX) }
         compose.onNodeWithTag("conversation-tools-drawer").assertDoesNotExist()
         compose.onNodeWithContentDescription("Panneau de la conversation").performClick()

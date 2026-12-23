@@ -3,12 +3,12 @@ package build.cairn.app.ui
 import android.app.Application
 import android.view.View
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
+import androidx.compose.runtime.*
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
@@ -28,6 +28,7 @@ import kotlin.math.abs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import okhttp3.mockwebserver.*
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -250,25 +251,86 @@ abstract class UnifiedHeaderCases {
                 CairnTheme {
                     Box(Modifier.height(220.dp)) {
                         ConversationList(
+                            vm,
+                            Workspace(),
                             listOf(chat, chat.copy(id = "other", title = "Autre sujet")),
                             null,
-                            false,
                             null,
-                            {},
-                            {},
-                            vm,
-                            close = {},
-                            destinations = { Spacer(Modifier.height(72.dp)) },
+                            open = {},
+                            create = {},
+                            navigate = {},
                         )
                     }
                 }
             }
             val list = compose.onNodeWithTag("conversation-list")
-            list.performScrollToNode(hasSetTextAction())
+            compose.onNodeWithContentDescription("Rechercher une conversation").performClick()
             compose.onNode(hasSetTextAction()).performTextInput("release")
             list.performScrollToNode(hasText(chat.title))
             compose.onNodeWithText(chat.title).assertIsDisplayed()
             compose.onNodeWithText("Autre sujet").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun conversationDrawerShowsTheFilOfTheChosenProject() {
+        MockWebServer().use { server ->
+            val vm = fixture(server)
+            val events = mutableListOf<String>()
+            val cairn = Project("2450c72e-6174-56da-b0fc-b06868e8e8e5", "Cairn")
+            compose.setContent {
+                var project by remember { mutableStateOf<String?>(null) }
+                CairnTheme {
+                    ConversationList(
+                        vm,
+                        Workspace(projects = listOf(cairn)),
+                        listOf(
+                            chat.copy(projectId = cairn.id),
+                            chat.copy(id = "other", title = "Autre sujet", projectName = null),
+                        ),
+                        chat.id,
+                        null,
+                        open = { events += "open:$it" },
+                        create = {},
+                        navigate = { events += "tab:$it" },
+                        project = project,
+                        chooseProject = {
+                            events += "project:$it"
+                            project = it
+                        },
+                    )
+                }
+            }
+            // The open conversation says so, and no section starts folded.
+            compose
+                .onNode(hasText("Vous êtes ici", substring = true) and isSelected())
+                .assert(hasText(chat.title))
+            compose.onNodeWithText("Autre sujet").performClick()
+            compose.onNode(hasText("Tous les projets") and hasClickAction()).performClick()
+            compose.waitUntil(5000) {
+                compose
+                    .onAllNodes(hasText("Cairn") and hasAnyAncestor(isDialog()))
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose
+                .onNode(hasText("Cairn") and hasClickAction() and hasAnyAncestor(isDialog()))
+                .performClick()
+            compose.waitUntil(5000) {
+                compose.onAllNodesWithText("Autre sujet").fetchSemanticsNodes().isEmpty()
+            }
+            compose.onNodeWithText(chat.title).assertExists()
+
+            // Closing the search shows every conversation again.
+            compose.onNodeWithContentDescription("Rechercher une conversation").performClick()
+            compose.onNode(hasSetTextAction()).performTextInput("introuvable")
+            compose.onNodeWithText("Aucun résultat").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Fermer la recherche").performClick()
+            compose.onNodeWithText(chat.title).assertExists()
+            compose.onNode(hasContentDescription("Agents") and isSelectable()).performClick()
+            compose.runOnIdle {
+                assertEquals(listOf("open:other", "project:${cairn.id}", "tab:agents"), events)
+            }
         }
     }
 
@@ -285,9 +347,9 @@ abstract class UnifiedHeaderCases {
                 waitDescription("Panneau de la conversation")
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 waitText("Chargement de la conversation…")
-                compose.onNodeWithText("Agent principal · Prêt").assertDoesNotExist()
+                compose.onNodeWithText("Agent principal · Cairn · Prêt").assertDoesNotExist()
                 release.countDown()
-                waitText("Agent principal · Prêt")
+                waitText("Agent principal · Cairn · Prêt")
             } finally {
                 release.countDown()
                 runCatching { vm.api.closeStreams() }
@@ -480,15 +542,11 @@ abstract class UnifiedHeaderCases {
                     )
                     .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-                compose
-                    .onNodeWithContentDescription(
-                        "Connexion : Maison · Relais",
-                        useUnmergedTree = true,
-                    )
-                    .assertExists()
                 capture("conversation-drawer")
-                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
-                compose.onNodeWithText("Connexion").performScrollTo().performClick()
+                compose
+                    .onNode(hasText("Connexion") and hasText("Maison · Relais"))
+                    .performScrollTo()
+                    .performClick()
                 waitText("Agent · projet")
                 compose.onNodeWithText("Agent principal · Cairn").assertExists()
                 compose.onNodeWithText("Relais").assertExists()

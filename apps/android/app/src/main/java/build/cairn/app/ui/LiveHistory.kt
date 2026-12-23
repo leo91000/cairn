@@ -302,7 +302,6 @@ internal fun rememberHistoryPosition(
     path: String,
     live: LiveSnapshot,
     list: LazyListState,
-    visible: Boolean,
     follow: Boolean,
     rendering: MarkdownRendering? = null,
     setFollow: (Boolean) -> Unit,
@@ -313,8 +312,8 @@ internal fun rememberHistoryPosition(
     val followLatest by rememberUpdatedState(live.followLatest)
     val api = vm.api
     val key = remember(path, api) { vm.historyCache.key(api.cacheScope, api.csrf, path) }
-    LaunchedEffect(path, live.catchingUp, visible) {
-        if (!ready && !live.catchingUp && visible) {
+    LaunchedEffect(path, live.catchingUp) {
+        if (!ready && !live.catchingUp) {
             val saved = live.position
             if (saved != null) {
                 setFollow(saved.follow)
@@ -333,8 +332,8 @@ internal fun rememberHistoryPosition(
             ready = true
         }
     }
-    LaunchedEffect(key, ready, visible) {
-        if (ready && visible) {
+    LaunchedEffect(key, ready) {
+        if (ready) {
             try {
                 snapshotFlow {
                     ReadingPosition(

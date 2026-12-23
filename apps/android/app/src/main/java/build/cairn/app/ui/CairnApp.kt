@@ -762,7 +762,9 @@ private fun WorkspaceApp(
                                     create = ::create,
                                     openConnections = ::openConnections,
                                     openSettings = ::openSettings,
-                                    openRules = { follow("rules") },
+                                    openTab = ::follow,
+                                    filProject = filProject,
+                                    chooseFilProject = { filProject = it },
                                 )
                             }
                             composable(NEW_CHAT_ROUTE) { entry ->
@@ -801,7 +803,9 @@ private fun WorkspaceApp(
                                         leave = { close(entry) },
                                         openConnections = ::openConnections,
                                         openSettings = ::openSettings,
-                                        openRules = { follow("rules") },
+                                        openTab = ::follow,
+                                        filProject = filProject,
+                                        chooseFilProject = { filProject = it },
                                         initialDraft =
                                             entry.arguments?.getString("draft").orEmpty(),
                                         openDraft = { draft ->

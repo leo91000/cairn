@@ -74,44 +74,7 @@ internal fun FilHeader(
     ) {
         ConnectionAvatar(state, openConnection)
         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-            Surface(
-                onClick = chooseProject,
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surface.copy(alpha = .94f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                shadowElevation = 2.dp,
-                modifier =
-                    Modifier.testTag("fil-project").semantics(mergeDescendants = true) {
-                        heading()
-                        contentDescription = "Fil · ${project?.name ?: ALL_PROJECTS}"
-                    },
-            ) {
-                Row(
-                    Modifier.heightIn(min = 48.dp).padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text("Fil", style = MaterialTheme.typography.titleMedium)
-                    if (project != null)
-                        Box(Modifier.size(8.dp).background(identityColor(project.id), CircleShape))
-                    Text(
-                        project?.name ?: ALL_PROJECTS,
-                        Modifier.weight(1f, fill = false),
-                        style = MaterialTheme.typography.titleSmall,
-                        color =
-                            if (project != null) MaterialTheme.colorScheme.onSurface
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Icon(
-                        CairnIcons.Down,
-                        null,
-                        Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
+            ProjectPill(project, chooseProject)
         }
         RoundAction(
             "Rechercher",
@@ -120,6 +83,49 @@ internal fun FilHeader(
             outlined = true,
             onClick = search,
         )
+    }
+}
+
+/** The page's name with the project it is narrowed to. */
+@Composable
+internal fun ProjectPill(project: Project?, choose: () -> Unit) {
+    Surface(
+        onClick = choose,
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = .94f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        shadowElevation = 2.dp,
+        modifier =
+            Modifier.testTag("fil-project").semantics(mergeDescendants = true) {
+                heading()
+                contentDescription = "Fil · ${project?.name ?: ALL_PROJECTS}"
+            },
+    ) {
+        Row(
+            Modifier.heightIn(min = 48.dp).padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text("Fil", style = MaterialTheme.typography.titleMedium)
+            if (project != null)
+                Box(Modifier.size(8.dp).background(identityColor(project.id), CircleShape))
+            Text(
+                project?.name ?: ALL_PROJECTS,
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.titleSmall,
+                color =
+                    if (project != null) MaterialTheme.colorScheme.onSurface
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Icon(
+                CairnIcons.Down,
+                null,
+                Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 

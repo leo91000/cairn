@@ -203,7 +203,7 @@ class FilPagerDeviceTest {
                 waitPage("chat-page:765886cd-efa2-5d30-bdce-99340ee87a3d")
                 compose.runOnIdle { assertEquals(PerfScreen.CHAT, Performance.screen) }
                 compose.onNodeWithContentDescription("Conversations").performClick()
-                compose.onNodeWithText("Fil").performClick()
+                compose.openDrawerTab("Fil")
                 compose.waitUntil(10000) {
                     compose.onAllNodesWithTag("fil").fetchSemanticsNodes().isNotEmpty()
                 }

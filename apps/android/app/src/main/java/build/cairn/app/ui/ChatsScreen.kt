@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.InputTransformation
@@ -57,8 +58,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
@@ -108,20 +108,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
-@Composable
-fun ChatsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit, create: () -> Unit) {
-    val live = rememberLive(vm, state, "/chats/stream")
-    ConversationList(
-        live.state?.chats.orEmpty(),
-        null,
-        live.state == null,
-        live.error,
-        open,
-        create,
-        vm,
-    )
-}
-
 internal fun savedIsCurrent(saved: CachedHistory, chats: List<Chat>?): Boolean {
     val chat = saved.state.chat ?: return true
     if (chats.isNullOrEmpty()) return true
@@ -155,7 +141,11 @@ internal fun ChatPage(
     leave: () -> Unit = back,
     openConnections: () -> Unit = {},
     openSettings: () -> Unit = {},
-    openRules: () -> Unit = {},
+    /** Leaves for one of the workspace's tabs. */
+    openTab: (String) -> Unit = {},
+    /** The project the Fil shows, which this conversation's drawer shares. */
+    filProject: String? = null,
+    chooseFilProject: (String?) -> Unit = {},
     draftKey: String = checkNotNull(id),
     /** Identifies a new conversation page as the writer of its draft. */
     page: String = "",
@@ -290,7 +280,6 @@ internal fun ChatPage(
         Analytics.track("conversation_panel_opened")
         panelOpen = true
     }
-    var gallery by rememberSaveable(id) { mutableStateOf(false) }
     var queueExpanded by rememberSaveable(id) { mutableStateOf(false) }
     var compacting by remember(id) { mutableStateOf(false) }
     var sharing by remember(id) { mutableStateOf(false) }
@@ -489,13 +478,12 @@ internal fun ChatPage(
             savedPath ?: "/chats/stream",
             live,
             listState,
-            !gallery,
             follow,
             rendering,
         ) {
             follow = it
         }
-    val loadOlder = rememberHistoryPaging(live, listState, positionReady && !gallery)
+    val loadOlder = rememberHistoryPaging(live, listState, positionReady)
     val active = chat?.execution?.active == true
     val diskWait = chat?.execution?.diskAdmissionWait()
     val running = chat?.execution?.status == "running" && quota == null && diskWait == null
@@ -1231,7 +1219,7 @@ internal fun ChatPage(
     val followGesture = rememberHistoryFollowGesture(listState, follow) { follow = it }
     FollowHistoryTail(
         listState,
-        positionReady && follow && !gallery && !live.catchingUp,
+        positionReady && follow && !live.catchingUp,
         live.cursor,
         rendering,
         followGesture,
@@ -1415,48 +1403,26 @@ internal fun ChatPage(
                         },
                         pull = navigationPull,
                     ) { dismiss ->
+                        fun leave(go: () -> Unit) = dismiss {
+                            persistDraft()
+                            go()
+                        }
                         ConversationList(
-                            conversations.state?.chats.orEmpty(),
-                            id,
-                            conversations.state == null,
-                            conversations.error,
-                            { target ->
-                                dismiss {
-                                    if (target != id) {
-                                        persistDraft()
-                                        openChat(target)
-                                    }
-                                }
-                            },
-                            {
-                                dismiss {
-                                    persistDraft()
-                                    create()
-                                }
-                            },
                             vm,
-                            close = { dismiss {} },
-                            destinations = {
-                                Column {
-                                    HorizontalDivider()
-                                    Row(
-                                        Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                                        horizontalArrangement = Arrangement.SpaceEvenly,
-                                    ) {
-                                        fun leave(go: () -> Unit) = dismiss {
-                                            persistDraft()
-                                            go()
-                                        }
-                                        DrawerDestination("Fil", CairnIcons.Layers) { leave(back) }
-                                        DrawerDestination("Règles", CairnIcons.Bolt) {
-                                            leave(openRules)
-                                        }
-                                        DrawerDestination("Réglages", Icons.Default.Settings) {
-                                            leave(openSettings)
-                                        }
-                                    }
-                                }
+                            state,
+                            conversations.state?.chats,
+                            id,
+                            conversations.error,
+                            open = { target ->
+                                if (target == id) dismiss {} else leave { openChat(target) }
                             },
+                            create = { leave(create) },
+                            navigate = { tab ->
+                                leave { if (tab == "fil") back() else openTab(tab) }
+                            },
+                            openConnections = { leave(openConnections) },
+                            project = filProject,
+                            chooseProject = chooseFilProject,
                         )
                     }
                 }
@@ -1590,246 +1556,44 @@ internal fun ChatPage(
                         live = isLive(),
                     )
                 if (panelOpen && !side.open) {
+                    // Every action below leaves the panel for its own surface.
+                    fun leavePanel(go: () -> Unit) {
+                        panelOpen = false
+                        go()
+                    }
+                    val opening = id != null && chat == null
+                    val wakeup = scheduledWakeup(chat)
                     ConversationPanel(
-                        project = headerProject,
-                        delegated = chat?.requester != null,
-                        summary = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    conversationTitle,
-                                    Modifier.weight(1f),
-                                    style = MaterialTheme.typography.titleLarge,
-                                )
-                                if (chat?.lifecycle == "active")
-                                    ActionIcon("Renommer", Icons.Default.Edit) {
-                                        panelOpen = false
-                                        renaming = true
-                                    }
-                            }
-                            if (id != null && chat == null) {
-                                Text(
-                                    "Chargement de la conversation…",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            } else {
-                                val wakeup = scheduledWakeup(chat)
-                                val status =
-                                    when {
-                                        wakeup != null -> waitStatus(wakeup, rememberNow(wakeup.id))
-                                        notableStatus != null -> notableStatus
-                                        conversation.working -> "Au travail"
-                                        else -> "Prêt"
-                                    }
-                                PanelStatus(
-                                    agent = agentName,
-                                    status = status,
-                                    failed = conversation.failed,
-                                    route =
-                                        connectionRoute(state.installation, state.transportRoute),
-                                    installation = state.installation?.name,
-                                    context =
-                                        if (chat?.execution != null)
-                                            contextSummary(chat.contextUsage)
-                                        else null,
-                                )
-                            }
-                            chat?.requester?.let { RequesterLink(it, ::openParent) }
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                if (chat?.lifecycle == "active" && state.isOwner)
-                                    PanelShortcut("Partager", Icons.Default.Share) {
-                                        panelOpen = false
-                                        sharing = true
-                                    }
-                            }
-                        },
-                        management = {
-                            if (chat?.lifecycle == "active" && state.isOwner)
-                                DropdownMenuItem(
-                                    text = { Text("Sessions Live") },
-                                    onClick = {
-                                        panelOpen = false
-                                        showLive = true
-                                    },
-                                )
-                            if (
-                                chat?.lifecycle == "active" &&
-                                    canUseAgent(state.usableAgents, chat.agentId)
-                            )
-                                DropdownMenuItem(
-                                    text = { Text("Forker") },
-                                    onClick = {
-                                        panelOpen = false
-                                        point = null
-                                        forking = true
-                                    },
-                                )
-                            chat
-                                ?.compaction
-                                ?.takeIf {
-                                    it.supported && chat.lifecycle == "active" && !readOnly
-                                }
-                                ?.let { compaction ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Column {
-                                                Text(
-                                                    if (compaction.running)
-                                                        "Compaction du contexte…"
-                                                    else "Compacter le contexte"
-                                                )
-                                                // Why it waits, as web shows under the item.
-                                                compaction.reason
-                                                    ?.takeIf { !compaction.running }
-                                                    ?.let {
-                                                        Text(
-                                                            it,
-                                                            style =
-                                                                MaterialTheme.typography.bodySmall,
-                                                            color =
-                                                                MaterialTheme.colorScheme
-                                                                    .onSurfaceVariant,
-                                                        )
-                                                    }
-                                            }
-                                        },
-                                        leadingIcon = { Icon(CairnIcons.Layers, null) },
-                                        enabled = compaction.available,
-                                        onClick = {
-                                            panelOpen = false
-                                            compacting = true
+                        title = conversationTitle,
+                        status =
+                            if (opening) "Chargement de la conversation…"
+                            else
+                                listOfNotNull(
+                                        agentName,
+                                        headerProject,
+                                        when {
+                                            wakeup != null ->
+                                                waitStatus(wakeup, rememberNow(wakeup.id))
+                                            notableStatus != null -> notableStatus
+                                            conversation.working -> "Au travail"
+                                            else -> "Prêt"
                                         },
                                     )
-                                }
-                            if (chat != null)
-                                DropdownMenuItem(
-                                    text = { Text("Détails de la conversation") },
-                                    leadingIcon = { Icon(Icons.Default.Info, null) },
-                                    onClick = {
-                                        panelOpen = false
-                                        details = true
-                                    },
-                                )
-                            DropdownMenuItem(
-                                text = { Text("Suivre les réponses") },
-                                leadingIcon = { Icon(CairnIcons.Bottom, null) },
-                                trailingIcon = { if (follow) Icon(CairnIcons.Check, "Activé") },
-                                onClick = {
-                                    panelOpen = false
-                                    follow = !follow
-                                },
-                            )
-                            chat?.let { current ->
-                                // Resuming needs access; reading and stopping do not. After
-                                // a Stop or failure with nothing waiting, the next message
-                                // resumes the conversation, as on the web.
-                                if (!(readOnly && current.paused) && !resumesOnSend)
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                if (current.paused) "Reprendre"
-                                                else "Mettre en pause"
-                                            )
-                                        },
-                                        leadingIcon = {
-                                            Icon(
-                                                if (current.paused) Icons.Default.PlayArrow
-                                                else CairnIcons.Pause,
-                                                null,
-                                            )
-                                        },
-                                        enabled = !state.busy,
-                                        onClick = {
-                                            panelOpen = false
-                                            togglePause(current)
-                                        },
-                                    )
-                            }
-                            Text(
-                                "Avancé",
-                                Modifier.padding(
-                                        start = 16.dp,
-                                        end = 16.dp,
-                                        top = 12.dp,
-                                        bottom = 4.dp,
-                                    )
-                                    .semantics { heading() },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Connexion") },
-                                leadingIcon = {
-                                    ConnectionDot(
-                                        connectionRoute(
-                                            state.installation,
-                                            state.transportRoute,
-                                        ),
-                                        description = null,
-                                    )
-                                },
-                                onClick = {
-                                    panelOpen = false
-                                    connection = true
-                                },
-                            )
-                            chat?.let { current ->
-                                if (
-                                    current.execution?.stoppable == true || current.wakeup != null
-                                ) {
-                                    HorizontalDivider()
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                "Arrêter l’agent",
-                                                color = MaterialTheme.colorScheme.error,
-                                            )
-                                        },
-                                        leadingIcon = {
-                                            Icon(
-                                                CairnIcons.Stop,
-                                                null,
-                                                tint = MaterialTheme.colorScheme.error,
-                                            )
-                                        },
-                                        enabled = !state.busy,
-                                        onClick = {
-                                            panelOpen = false
-                                            stopping = true
-                                        },
-                                    )
-                                }
-                            }
-                        },
-                        origin = panelProject?.origin,
-                        node = {
-                            if (state.isOwner)
-                                chat?.execution?.let {
-                                    NodePlacement(vm, it, showCurrent = it.nodeId != null)
-                                }
-                        },
-                        executionInfo = {
-                            if (sideChat != null && sideStatus != null)
-                                SideQuestionButton(sideChat, side, status = sideStatus)
-                            if (subagentBar)
-                                SubagentBar(
-                                    currentSubagents,
-                                    active,
-                                    groupable = canGroupSubagents(currentSubagents, subagentTeams),
-                                    open = openSubagent,
-                                )
-                        },
-                        files = publishedFiles,
+                                    .joinToString(" · "),
+                        agent = agentName,
+                        agentKey = chat?.agentId ?: agent,
+                        working = conversation.working && pendingWakeup == null,
+                        failed = conversation.failed,
+                        rename =
+                            { leavePanel { renaming = true } }.takeIf {
+                                chat?.lifecycle == "active"
+                            },
                         timeline = timeline,
                         more = live.hasOlder,
                         loading = live.loadingOlder,
-                        failed = live.olderError != null,
+                        loadFailed = live.olderError != null,
                         load = loadOlder,
                         close = { panelOpen = false },
-                        openFiles = { gallery = true },
                         latest = { follow = true },
                         jump = { key ->
                             Analytics.track("conversation_prompt_selected")
@@ -1841,27 +1605,8 @@ internal fun ChatPage(
                                 if (index >= 0) listState.animateScrollToItem(index)
                             }
                         },
-                    )
-                }
-                if (gallery) {
-                    ModalBottomSheet(
-                        onDismissRequest = { gallery = false },
-                        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                "Artifacts",
-                                Modifier.weight(1f),
-                                style = MaterialTheme.typography.titleLarge,
-                            )
-                            ActionIcon("Fermer les artifacts", Icons.Default.Close) {
-                                gallery = false
-                            }
-                        }
-                        Box(Modifier.fillMaxHeight(0.85f)) {
+                        fileCount = publishedFiles.size,
+                        files = {
                             key(id) {
                                 ArtifactsPanel(
                                     vm,
@@ -1870,7 +1615,167 @@ internal fun ChatPage(
                                         if (state.isOwner)
                                             { input -> vm.api.deleteChatArtifacts(input) }
                                         else null,
+                                    sent = remember(timeline) { sentAttachments(timeline) },
                                 )
+                            }
+                        },
+                    ) {
+                        chat?.requester?.let {
+                            RequesterLink(it, ::openParent)
+                            Spacer(Modifier.height(10.dp))
+                        }
+                        val alive = chat?.lifecycle == "active"
+                        Row(
+                            Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (alive && state.isOwner)
+                                SignalTile("Partager", CairnIcons.Upload) {
+                                    leavePanel { sharing = true }
+                                }
+                            if (alive && canUseAgent(state.usableAgents, chat?.agentId.orEmpty()))
+                                SignalTile("Forker", CairnIcons.Branch) {
+                                    leavePanel {
+                                        point = null
+                                        forking = true
+                                    }
+                                }
+                            // Resuming needs access; reading and stopping do not. After a Stop or
+                            // failure with nothing waiting, the next message resumes the
+                            // conversation, as on the web.
+                            if (chat != null && !(readOnly && chat.paused) && !resumesOnSend)
+                                SignalTile(
+                                    if (chat.paused) "Reprendre" else "Pause",
+                                    if (chat.paused) CairnIcons.Play else CairnIcons.Pause,
+                                    enabled = !state.busy,
+                                ) {
+                                    leavePanel { togglePause(chat) }
+                                }
+                            if (
+                                chat != null &&
+                                    (chat.execution?.stoppable == true || chat.wakeup != null)
+                            )
+                                SignalTile(
+                                    "Arrêter",
+                                    CairnIcons.Stop,
+                                    enabled = !state.busy,
+                                    tint = MaterialTheme.colorScheme.error,
+                                ) {
+                                    leavePanel { stopping = true }
+                                }
+                        }
+                        if (chat?.execution != null) {
+                            Spacer(Modifier.height(10.dp))
+                            PanelContext(
+                                contextSummary(chat.contextUsage),
+                                chat.compaction
+                                    ?.takeIf { it.supported && alive && !readOnly }
+                                    ?.let { compaction ->
+                                        PanelCompaction(
+                                            enabled = compaction.available,
+                                            running = compaction.running,
+                                            reason =
+                                                compaction.reason?.takeIf { !compaction.running },
+                                        ) {
+                                            leavePanel { compacting = true }
+                                        }
+                                    },
+                            )
+                        }
+                        if (subagentBar) {
+                            SignalSection("Délégué", currentSubagents.size)
+                            SubagentBar(
+                                currentSubagents,
+                                active,
+                                groupable = canGroupSubagents(currentSubagents, subagentTeams),
+                                open = openSubagent,
+                            )
+                        }
+                        SignalSection("Exécution")
+                        if (!headerProject.isNullOrBlank()) {
+                            PanelProject(
+                                headerProject,
+                                panelProject?.origin?.let(::githubRepositoryUrl),
+                            )
+                            RowDivider()
+                        }
+                        conversationAssistant?.let { assistant ->
+                            SignalRow(
+                                assistant.model.ifBlank { providerLabel(assistant.provider) },
+                                listOfNotNull(
+                                        providerLabel(assistant.provider).takeIf {
+                                            assistant.model.isNotBlank()
+                                        },
+                                        assistant.reasoning
+                                            .ifBlank { null }
+                                            ?.let { "Réflexion : ${effortLabel(it)}" },
+                                    )
+                                    .joinToString(" · "),
+                                leading = { ProviderBrand(assistant.provider, 40.dp) },
+                            )
+                            RowDivider()
+                        }
+                        if (state.isOwner)
+                            chat?.execution?.let {
+                                NodePlacement(
+                                    vm,
+                                    it,
+                                    showCurrent = it.nodeId != null,
+                                    divider = true,
+                                )
+                            }
+                        val route = connectionRoute(state.installation, state.transportRoute)
+                        SignalRow(
+                            "Connexion",
+                            listOfNotNull(state.installation?.name, route.label)
+                                .joinToString(" · "),
+                            leading = {
+                                Box(
+                                    Modifier.size(40.dp)
+                                        .background(
+                                            MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            RoundedCornerShape(12.dp),
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    ConnectionDot(route, description = null)
+                                }
+                            },
+                        ) {
+                            leavePanel { connection = true }
+                        }
+                        if (alive && state.isOwner) {
+                            RowDivider()
+                            SignalRow(
+                                "Sessions Live",
+                                leading = { RowMark(CairnIcons.Expand) },
+                            ) {
+                                leavePanel { showLive = true }
+                            }
+                        }
+                        SignalSection("Conversation")
+                        if (
+                            sideChat != null &&
+                                sideStatus != null &&
+                                (sideChat.canAskSideQuestion || sideChat.sideQuestions.isNotEmpty())
+                        ) {
+                            SideQuestionButton(sideChat, side, status = sideStatus)
+                            RowDivider()
+                        }
+                        SignalRow(
+                            "Suivre les réponses",
+                            modifier =
+                                Modifier.toggleable(follow, role = Role.Switch) { follow = it },
+                            leading = { RowMark(CairnIcons.Bottom) },
+                            trailing = { Switch(follow, null) },
+                        )
+                        if (chat != null) {
+                            RowDivider()
+                            SignalRow(
+                                "Détails de la conversation",
+                                leading = { RowMark(CairnIcons.Log) },
+                            ) {
+                                leavePanel { details = true }
                             }
                         }
                     }

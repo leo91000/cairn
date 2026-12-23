@@ -1,11 +1,17 @@
 package build.cairn.app.ui
 
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.*
@@ -15,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import build.cairn.app.data.TimelineCard
 import build.cairn.contracts.TimelineContent
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import org.junit.Assert.*
@@ -30,33 +37,37 @@ class ConversationPanelTest {
     @get:Rule val compose = createComposeRule()
 
     @Test
-    fun fullContextDoesNotSqueezeTheAgentOutAtDoubleFontScale() {
+    fun fullContextKeepsItsMeasureAndActionAtDoubleFontScale() {
+        var compactions = 0
         compose.setContent {
             CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
                 CairnTheme {
                     // A 320dp phone with 16dp padding on either side.
                     Box(Modifier.width(288.dp)) {
-                        PanelStatus(
-                            "Agent principal",
-                            "En attente",
-                            false,
-                            ConnectionRoute.DIRECT,
-                            "Maison",
-                            ContextSummary(
-                                "150 k / 200 k · 75 %",
-                                "150 000 jetons",
-                                listOf("Mesure du modèle"),
-                                75,
-                            ),
-                        )
+                        Column(Modifier.verticalScroll(rememberScrollState())) {
+                            PanelContext(
+                                ContextSummary(
+                                    "150 k / 200 k · 75 %",
+                                    "150 000 jetons",
+                                    listOf("Mesure du modèle"),
+                                    75,
+                                ),
+                                PanelCompaction(true, false, null) { compactions++ },
+                            )
+                        }
                     }
                 }
             }
         }
-        val state = compose.onNodeWithText("Agent principal · En attente").assertIsDisplayed()
         val context = compose.onNodeWithTag("menu-context").assertIsDisplayed()
-        assertTrue(state.fetchSemanticsNode().boundsInRoot.width > 0f)
-        assertTrue(context.getBoundsInRoot().top >= state.getBoundsInRoot().bottom)
+        context.assertTextEquals("Contexte · 150 k / 200 k · 75 %")
+        // Compacting is its own target inside the card that opens the details.
+        val card = context.fetchSemanticsNode().boundsInRoot
+        val compact = compose.onNodeWithText("Compacter").fetchSemanticsNode().boundsInRoot
+        assertTrue(compact.right <= card.right && compact.left >= card.left)
+        compose.onNodeWithText("Compacter").performClick()
+        compose.runOnIdle { assertEquals(1, compactions) }
+        compose.onNodeWithText("150 000 jetons").assertDoesNotExist()
         context.performClick()
         compose.onNodeWithText("150 000 jetons").assertExists()
         compose.onNodeWithContentDescription("Fermer Contexte").performClick()
@@ -82,126 +93,196 @@ class ConversationPanelTest {
             )) assertNull(githubRepositoryUrl(origin))
     }
 
+    private fun prompt(position: Int, text: String, sentAt: Long): TimelineEntry {
+        val card =
+            TimelineCard(
+                id = "message:$position",
+                chatId = "chat",
+                position = position + 1L,
+                revision = 1,
+                source = 1,
+                turn = 1,
+                attempt = 0,
+                createdAt = 86401000,
+                updatedAt = 86401000,
+                content =
+                    TimelineContent.A(attachments = emptyList(), sentAt = sentAt, text = text),
+            )
+        return TimelineEntry(card.id, emptyList(), message = true, card = card)
+    }
+
     private fun prompts() =
         listOf("Première demande", "Dernier message").mapIndexed { i, text ->
-            val card =
-                TimelineCard(
-                    id = "message:$i",
-                    chatId = "chat",
-                    position = i + 1L,
-                    revision = 1,
-                    source = 1,
-                    turn = 1,
-                    attempt = 0,
-                    createdAt = 86401000,
-                    updatedAt = 86401000,
-                    content =
-                        TimelineContent.A(
-                            attachments = emptyList(),
-                            sentAt = 1000L + i * 60000L,
-                            text = text,
-                        ),
-                )
-            TimelineEntry(card.id, emptyList(), message = true, card = card)
+            prompt(i, text, 1000L + i * 60000L)
         }
+
+    private fun show(
+        timeline: List<TimelineEntry> = prompts(),
+        more: Boolean = false,
+        failed: Boolean = false,
+        load: () -> Unit = {},
+        close: () -> Unit = {},
+        jump: (String) -> Unit = {},
+        latest: () -> Unit = {},
+    ) = compose.setContent {
+        MaterialTheme {
+            ConversationPanel(
+                title = "Notes de version",
+                status = "Nova · Prêt",
+                agent = "Nova",
+                agentKey = "nova",
+                working = false,
+                failed = false,
+                timeline = timeline,
+                more = more,
+                loading = false,
+                loadFailed = failed,
+                load = load,
+                close = close,
+                jump = jump,
+                latest = latest,
+                fileCount = 3,
+                files = { Text("Les fichiers") },
+            ) {
+                Text("Le résumé")
+            }
+        }
+    }
+
+    @Test
+    fun eachTabShowsItsOwnContentUnderTheSameHeader() {
+        show()
+        compose.onNodeWithText("Le résumé").assertIsDisplayed()
+        compose.openPanelTab("Fichiers 3")
+        compose.onNodeWithText("Les fichiers").assertIsDisplayed()
+        compose.onNodeWithText("Le résumé").assertDoesNotExist()
+        compose.openPanelTab("Messages 2")
+        compose.onNodeWithText("Première demande").assertIsDisplayed()
+        compose.onNodeWithText("Les fichiers").assertDoesNotExist()
+        compose.onNodeWithText("Nova · Prêt").assertIsDisplayed()
+        compose.openPanelTab("Résumé")
+        compose.onNodeWithText("Le résumé").assertIsDisplayed()
+    }
 
     @Test
     @Config(qualifiers = "w640dp-h220dp-land-mdpi")
     fun filteredPromptRemainsReachableAboveALandscapeKeyboard() {
-        compose.setContent {
-            MaterialTheme {
-                ConversationPanel(
-                    "Projet",
-                    null,
-                    emptyList(),
-                    prompts(),
-                    more = true,
-                    loading = false,
-                    failed = false,
-                    load = {},
-                    close = {},
-                    openFiles = {},
-                    jump = {},
-                    node = { Spacer(Modifier.height(118.dp)) },
-                    management = {},
-                )
-            }
-        }
-        val list = compose.onNodeWithTag("conversation-panel")
-        compose.onNodeWithText("Aller à un message").performClick()
+        show()
+        compose.openPanelTab("Messages")
+        val list = compose.onNodeWithTag("conversation-messages")
         list.performScrollToNode(hasSetTextAction())
         compose.onNode(hasSetTextAction()).performTextInput("DEMANDE")
         list.performScrollToNode(hasText("Première demande"))
         compose.onNodeWithText("Première demande").assertIsDisplayed()
-        compose.onNodeWithText("Gérer la conversation").assertDoesNotExist()
-        compose.onNodeWithContentDescription("Retour au panneau").performClick()
-        list.performScrollToNode(hasText("Gérer la conversation"))
-        compose.onNodeWithText("Gérer la conversation").performScrollTo().assertIsDisplayed()
+        // The shortcut scrolls with the messages rather than taking their height.
+        list.performScrollToNode(hasText("Aller au dernier message"))
+        compose.onNodeWithText("Aller au dernier message").assertIsDisplayed()
     }
 
     @Test
     fun searchByDisplayedTimeAndReturnToLatest() {
         val events = mutableListOf<String>()
-        compose.setContent {
-            MaterialTheme {
-                ConversationPanel(
-                    "Projet",
-                    null,
-                    emptyList(),
-                    prompts(),
-                    more = false,
-                    loading = false,
-                    failed = false,
-                    load = {},
-                    close = { events += "close" },
-                    openFiles = {},
-                    jump = {},
-                    latest = { events += "latest" },
-                )
-            }
-        }
-        compose.onNodeWithText("GitHub ↗").assertDoesNotExist()
-        compose.onNodeWithText("Aller à un message").performClick()
+        show(close = { events += "close" }, latest = { events += "latest" })
+        compose.openPanelTab("Messages")
         val time = DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault())
         compose.onNode(hasSetTextAction()).performTextInput(time.format(Instant.ofEpochMilli(1000)))
         compose.onNodeWithText("Première demande").assertExists()
         compose.onNodeWithText("Dernier message").assertDoesNotExist()
-        compose.onNodeWithText("Revenir en bas du fil").performClick()
+        compose.onNodeWithText("Aller au dernier message").performClick()
         compose.waitForIdle()
         assertEquals(listOf("close", "latest"), events)
     }
 
     @Test
-    fun filterAndJumpAfterSheetCloses() {
+    fun filterAndJumpAfterThePanelCloses() {
         val events = mutableListOf<String>()
-        compose.setContent {
-            MaterialTheme {
-                ConversationPanel(
-                    "Projet",
-                    "github.com:team/tool",
-                    emptyList(),
-                    prompts(),
-                    more = true,
-                    loading = false,
-                    failed = false,
-                    load = { events += "load" },
-                    close = { events += "close" },
-                    openFiles = { events += "gallery" },
-                    jump = { events += it },
-                )
-            }
-        }
-        compose.onNodeWithText("GitHub ↗").assertExists()
-        compose.onNodeWithText("Dernier message").assertDoesNotExist()
-        compose.onNodeWithText("Aller à un message").performClick()
+        show(close = { events += "close" }, jump = { events += it })
+        compose.openPanelTab("Messages")
         // The queued messages arrived a day later. Group them by the day they were sent.
-        val sent = DateTimeFormatter.ofPattern("d MMM yyyy").withZone(ZoneId.systemDefault())
-        compose.onNodeWithText(sent.format(Instant.ofEpochMilli(1000))).assertExists()
-        compose.onNodeWithText("Charger les messages précédents").performClick()
+        val zone = ZoneId.systemDefault()
+        compose.onNodeWithText(messageDay(1000, LocalDate.now(zone), zone)).assertExists()
         compose.onNode(hasSetTextAction()).performTextInput("DEMANDE")
         compose.onNodeWithText("Dernier message").assertDoesNotExist()
         compose.onNodeWithText("Première demande").performClick()
         compose.waitForIdle()
-        assertEquals(listOf("load", "close", "message:0"), events)
+        assertEquals(listOf("close", "message:0"), events)
+    }
+
+    @Test
+    fun olderMessagesLoadAsTheEndOfTheListComesNear() {
+        var loads = 0
+        var timeline by mutableStateOf((30..59).map { prompt(it, "Demande $it", it * 1000L) })
+        compose.setContent {
+            var more by remember { mutableStateOf(true) }
+            MaterialTheme {
+                ConversationPanel(
+                    "Titre",
+                    "Prêt",
+                    "Nova",
+                    "nova",
+                    false,
+                    false,
+                    timeline = timeline,
+                    more = more,
+                    loading = false,
+                    loadFailed = false,
+                    load = {
+                        loads++
+                        timeline = (0..29).map { prompt(it, "Demande $it", it * 1000L) } + timeline
+                        more = false
+                    },
+                    close = {},
+                    jump = {},
+                )
+            }
+        }
+        compose.openPanelTab("Messages 30+")
+        compose.waitForIdle()
+        assertEquals("Nothing loads while the end is far", 0, loads)
+        val list = compose.onNodeWithTag("conversation-messages")
+        list.performScrollToNode(hasText("Demande 30"))
+        compose.waitForIdle()
+        assertEquals(1, loads)
+        list.performScrollToNode(hasText("Demande 0"))
+        compose.onNodeWithText("Demande 0").assertIsDisplayed()
+        assertEquals(1, loads)
+    }
+
+    @Test
+    fun aSearchLooksFurtherBackOnlyWhenAsked() {
+        var loads = 0
+        // Enough messages for the end of the unfiltered list to stay out of sight.
+        show((0..39).map { prompt(it, "Demande $it", it * 1000L) }, more = true, load = { loads++ })
+        compose.openPanelTab("Messages")
+        compose.onNode(hasSetTextAction()).performTextInput("introuvable")
+        compose.onNodeWithText("Aucun résultat dans les messages chargés.").assertIsDisplayed()
+        compose.waitForIdle()
+        assertEquals(0, loads)
+        compose.onNodeWithText("Chercher plus loin").performClick()
+        assertEquals(1, loads)
+    }
+
+    @Test
+    fun aFailedLoadWaitsForARetry() {
+        var loads = 0
+        show(more = true, failed = true, load = { loads++ })
+        compose.openPanelTab("Messages")
+        compose.waitForIdle()
+        assertEquals(0, loads)
+        compose.onNodeWithText("Réessayer le chargement").performClick()
+        assertEquals(1, loads)
+    }
+
+    @Test
+    fun daysReadAsTheReaderWouldSayThem() {
+        val zone = ZoneId.of("Europe/Paris")
+        val today = LocalDate.of(2026, 3, 30)
+        fun day(value: LocalDate) =
+            messageDay(value.atTime(0, 30).atZone(zone).toInstant().toEpochMilli(), today, zone)
+        assertEquals("Aujourd’hui", day(today))
+        // The clocks changed the night before.
+        assertEquals("Hier", day(LocalDate.of(2026, 3, 29)))
+        assertEquals("Vendredi 27 mars", day(LocalDate.of(2026, 3, 27)))
+        assertEquals("31 décembre 2025", day(LocalDate.of(2025, 12, 31)))
     }
 }

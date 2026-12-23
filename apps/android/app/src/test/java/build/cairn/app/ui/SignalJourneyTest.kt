@@ -427,8 +427,9 @@ class SignalJourneyTest {
         val dir = System.getProperty("cairn.screenshots.dir") ?: return
         compose.waitForIdle()
         File(dir).mkdirs()
-        compose
-            .onRoot()
+        // A drawer or a sheet is a window above the page.
+        val dialog = compose.onAllNodes(isDialog())
+        (if (dialog.fetchSemanticsNodes().isEmpty()) compose.onRoot() else dialog.onLast())
             .captureToImage()
             .asAndroidBitmap()
             .compress(
@@ -547,10 +548,12 @@ class SignalJourneyTest {
         compose
             .onNodeWithContentDescription("Panneau de la conversation")
             .assert(hasStateDescription("Agent principal travaille"))
+        compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+        capture("conversation-panel-light")
+        compose.closeDrawer("conversation-tools-drawer")
         compose.onNodeWithContentDescription("Conversations").performClick()
-        compose
-            .onNode(hasText("Fil") and hasAnyAncestor(hasTestTag("conversation-list-drawer")))
-            .performClick()
+        capture("conversation-drawer-light")
+        compose.openDrawerTab("Fil")
         // Answering a question opens its conversation.
         waitText("Répondre")
         compose.onNodeWithText("Répondre").performClick()
@@ -1443,9 +1446,7 @@ class SignalJourneyTest {
         waitDescription("Conversations")
         compose.onNodeWithContentDescription("Conversations").performClick()
         waitTag("conversation-list-drawer")
-        compose
-            .onNode(hasText("Règles") and hasAnyAncestor(hasTestTag("conversation-list-drawer")))
-            .performClick()
+        compose.openDrawerTab("Règles")
         waitDescription("Rechercher une règle")
         compose.onNodeWithContentDescription("Rechercher une règle").performClick()
         compose.waitUntil(15000) {
