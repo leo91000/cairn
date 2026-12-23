@@ -14,7 +14,7 @@ pub(crate) use manager::{
 };
 #[cfg(test)]
 pub(crate) use node::foreground_waiter;
-pub(crate) use node::{abandon_stage, prefetch, stage};
+pub(crate) use node::{abandon_stage, prefetch, stage, stop_prefetch};
 pub(crate) use seed::{is_pin, is_pinned_path, materialize, materialize_all, pinned_payload};
 
 use crate::error::{Error, Result};

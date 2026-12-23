@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Spares are a convenience: together they may take this share of the room
 /// left beyond every active grant, and they are the first thing to go.
-pub(super) const ROOM_SHARE: u64 = 4;
+pub(crate) const ROOM_SHARE: u64 = 4;
 const OWNER: &str = "spare-owner.lock";
 const READY: &str = "spare-ready";
 const BASE_PIN: &str = "spare-base.pin";

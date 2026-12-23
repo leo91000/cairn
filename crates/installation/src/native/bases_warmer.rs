@@ -86,6 +86,9 @@ struct Failure {
 #[derive(Default)]
 struct Queue {
     jobs: Vec<Job>,
+    /// Refused work, tried again with a later catalogue. The catalogue itself
+    /// supplies neither project sets nor the sizes that small nodes start.
+    parked: Vec<Job>,
     running: bool,
     relieving: bool,
     failures: HashMap<String, Failure>,
@@ -367,6 +370,7 @@ impl Warmer {
 
     async fn release(&self, bases: &Bases, needed: u64, stop: &CancellationToken) -> Result<()> {
         self.interrupt().await;
+        crate::project_archives::stop_prefetch(&bases.state).await?;
         let mut delay = FIRST_RETRY;
         while !stop.is_cancelled() {
             match storage_gate(bases, "") {
@@ -410,7 +414,8 @@ impl Warmer {
                 Some(job) => self.prepare(&bases, &budget, &stop, job).await,
                 None => self.shrink(&bases, &budget).await,
             };
-            let key = job.as_ref().map_or("", |job| job.key.as_str());
+            let key = job.as_ref().map(|job| job.key.clone()).unwrap_or_default();
+            let key = key.as_str();
             match step {
                 Ok(Step::Busy) => {
                     self.retry(job);
@@ -423,11 +428,17 @@ impl Warmer {
                 }
                 Ok(Step::NoRoom) => {
                     tracing::debug!(key, "Native preparation deferred without spare capacity");
-                    self.queue().defer(key);
+                    let mut queue = self.queue();
+                    queue.defer(key);
+                    queue.park(job);
                 }
                 Ok(Step::Interrupted) => self.retry(job),
                 Err(error) => {
-                    let seconds = self.queue().back_off(key);
+                    let seconds = {
+                        let mut queue = self.queue();
+                        queue.park(job);
+                        queue.back_off(key)
+                    };
                     tracing::warn!(key, retry_seconds = seconds, status = error.status, message = %error.message, "Native base warming failed; publication was not completed");
                 }
             }
@@ -445,10 +456,14 @@ impl Warmer {
     #[allow(clippy::option_option)]
     fn next(&self, stop: &CancellationToken) -> Option<Option<Job>> {
         let mut queue = self.queue();
-        if stop.is_cancelled() || queue.paused() {
-            queue.jobs.clear();
+        if queue.paused() {
+            let jobs = std::mem::take(&mut queue.jobs);
+            for job in jobs {
+                queue.park(Some(job));
+            }
         }
         if stop.is_cancelled() {
+            queue.jobs.clear();
             queue.check_room = false;
         }
         if queue.jobs.is_empty() {
@@ -821,17 +836,27 @@ impl Queue {
             .is_some_and(|until| until > Instant::now())
     }
 
-    fn accept(&mut self, jobs: Vec<Job>, catalogue: Option<&[Archive]>) {
+    fn accept(&mut self, mut jobs: Vec<Job>, catalogue: Option<&[Archive]>) {
         if let Some(archives) = catalogue {
             self.ranks.catalogue = archives
                 .iter()
                 .map(|archive| (archive.project_id.clone(), archive.hash.clone()))
                 .collect();
             self.check_room = !self.failing("");
+            for job in std::mem::take(&mut self.parked) {
+                if self.failing(&job.key) {
+                    self.parked.push(job);
+                } else if !self.ranks.outdated(&projects(&job.archives)) {
+                    jobs.push(job);
+                }
+            }
+            let kept = self.parked.len().saturating_sub(MAX_JOBS);
+            self.parked.drain(..kept);
         }
         for job in jobs {
             if catalogue.is_none() {
                 self.failures.remove(&job.key);
+                self.parked.retain(|parked| parked.key != job.key);
                 self.used(&job.demand);
             }
             if !self.failing(&job.key) && !self.jobs.iter().any(|queued| queued.key == job.key) {
@@ -841,6 +866,14 @@ impl Queue {
         while self.jobs.len() > MAX_JOBS {
             let worst = self.worst();
             self.jobs.remove(worst);
+        }
+    }
+
+    fn park(&mut self, job: Option<Job>) {
+        if let Some(job) = job
+            && !self.parked.iter().any(|parked| parked.key == job.key)
+        {
+            self.parked.push(job);
         }
     }
 
@@ -1081,6 +1114,26 @@ mod tests {
         let ranks = &queue.ranks;
         let cold = revision("cold", "1");
         assert_eq!(ranks.evictable(&cold, demand_of(ranks, "b")), None);
+    }
+
+    #[test]
+    fn refused_work_returns_with_a_later_catalogue_unless_it_is_outdated() {
+        let mut queue = Queue::default();
+        let current = [archive("a", "1")];
+        queue.defer("a");
+        let mut refused = job("a");
+        refused.archives = current.to_vec();
+        queue.park(Some(refused));
+        queue.accept(Vec::new(), Some(&current));
+        assert!(queue.jobs.is_empty());
+        queue.failure("a").retry_at = Instant::now();
+        queue.accept(Vec::new(), Some(&current));
+        assert_eq!(queue.jobs.len(), 1);
+
+        let refused = queue.jobs.pop();
+        queue.park(refused);
+        queue.accept(Vec::new(), Some(&[archive("a", "2")]));
+        assert!(queue.jobs.is_empty() && queue.parked.is_empty());
     }
 
     #[test]

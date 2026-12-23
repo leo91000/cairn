@@ -1339,6 +1339,9 @@ pub(super) async fn seed_with_stop(
         None
     };
     timing.next("storage_admission");
+    if native_initial {
+        crate::project_archives::stop_prefetch(&crate::native::state_dir()).await?;
+    }
     let (budget, committed_headroom, sample) = if crate::native::enabled() {
         let measured = std::time::Instant::now();
         let sample = await_preparation(stop, crate::native::disk::staging_sample()).await?;

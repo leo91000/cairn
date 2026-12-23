@@ -545,12 +545,13 @@ impl Controller {
         let increase = proposed
             .promised_bytes()
             .saturating_sub(current.promised_bytes());
-        let budget = if increase == 0 {
+        let room = if increase == 0 {
             0
         } else {
             let room = self.allowance_headroom(current, limit, None).await?;
-            u64::try_from(room.logical.min(room.physical).max(0)).unwrap_or(u64::MAX)
+            room.logical.min(room.physical)
         };
+        let budget = u64::try_from(room.max(0)).unwrap_or(u64::MAX);
         if budget < increase {
             tracing::debug!(
                 increase,
@@ -558,7 +559,7 @@ impl Controller {
             );
             // The manager repeats an ungranted request. Free prepared
             // environments for it without holding the gate during deletion.
-            let needed = increase - budget;
+            let needed = u64::try_from(i128::from(increase) - room).unwrap_or(u64::MAX);
             self.base_warmer
                 .relieve(self.bases(), needed, self.stop.clone());
         }
@@ -681,10 +682,11 @@ impl Controller {
         }))
     }
 
-    /// Caller holds the storage gate. Stops a running background copy, then
+    /// Caller holds the storage gate. Stops background copies and downloads, then
     /// removes every spare except the one this start will claim.
     async fn release_prepared_environments(&self, keep: Option<&str>) -> Result<bool> {
-        let stopped = self.base_warmer.yield_space().await;
+        let stopped = self.base_warmer.yield_space().await
+            | crate::project_archives::stop_prefetch(&self.state).await?;
         let discarded = super::super::spares::discard_unclaimed(&self.state, keep).await?;
         Ok(stopped || discarded)
     }

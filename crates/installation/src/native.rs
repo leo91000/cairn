@@ -24,6 +24,7 @@ mod protection;
 mod quota;
 
 pub(crate) use quota::starting_headroom;
+pub(crate) use spares::ROOM_SHARE;
 
 pub mod releases;
 mod service;

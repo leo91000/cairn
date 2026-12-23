@@ -150,6 +150,12 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
     let generation = disk::independent_storage_generation(&state);
     assert_eq!(generation.as_deref(), Some(""));
 
+    // Most of the rest stays free for the next one.
+    let unit = disk::archive_allocation_unit(&data)?;
+    available.store(2 * (8 + archive_overhead(unit)?), Ordering::Relaxed);
+    prefetch().await.unwrap()?;
+    assert!(requests.try_recv().is_err());
+
     // A conversation's own transfer takes over at once.
     available.store(512 * disk::MIB, Ordering::Relaxed);
     let foreground = async {
@@ -160,6 +166,19 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
     yielded.unwrap()?;
     assert!(settled() && !archive.path(&data).exists());
     drop(transfer);
+
+    // An operation that needs the space waits until it is free again.
+    let refused = async {
+        let _resume = requests.recv().await.unwrap();
+        assert!(!settled());
+        let _gate = disk::try_storage_lock(&state, "test", "", "busy").unwrap();
+        assert!(stop_prefetch(&state).await.unwrap());
+        assert!(settled());
+    };
+    let (yielded, ()) = tokio::join!(prefetch(), refused);
+    yielded.unwrap()?;
+    assert!(!archive.path(&data).exists());
+    assert!(!stop_prefetch(&state).await?);
 
     // The transfer holds a reservation, not the gate, until it publishes.
     let observe = async {

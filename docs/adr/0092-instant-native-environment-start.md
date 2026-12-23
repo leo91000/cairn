@@ -128,7 +128,8 @@ active. With five projects, none of 46 observed first starts found a spare.
   spares alone. A claimed spare is replaced after its start was submitted. When a
   project's revision moves, the new base and spare are prepared before the old
   spare goes. Conversations over several projects get a spare after their first
-  start; a moved revision replaces it at their next one.
+  start; a moved revision replaces it at their next one. One refresh considers
+  64 projects: recently started ones first, then in the order of the catalogue.
 - **Bounded by space, not by a count.** Room is what remains of the node's budget
   and of physical space after the reserve, in-flight copies and the unused part
   of every active grant. Spares are charged their full logical size, as XFS
@@ -146,12 +147,12 @@ active. With five projects, none of 46 observed first starts found a spare.
   active promise, so a copy cannot spend a grant. While conversations run, the
   warmer rests for three times the duration of each step, up to 30 seconds.
 - **New revisions arrive beside conversations too.** On negotiated pools the
-  connector's archive prefetch reserves the whole archive, downloads it without
-  the gate and takes the gate again to publish. It stops as soon as a conversation
-  downloads an archive of its own.
+  connector's archive prefetch reserves the whole archive in at most a quarter
+  of the room, downloads it without the gate and takes the gate again to publish.
+  It stops as soon as a conversation downloads an archive of its own.
 - **First to leave.** A start or a grant that the controller cannot fit stops the
-  running copy, removes every unclaimed spare and pauses preparation for five
-  minutes. Unused bases follow when they can cover the shortfall. While
+  running copy or prefetch, removes every unclaimed spare and pauses preparation
+  for five minutes. Unused bases follow when they can cover the shortfall. While
   conversations run, a new base may take only a quarter of the room. Budget
   changes and restarts also remove the spares.
 - **Not charged twice.** The manager admits starts and growth from the pool's quota
