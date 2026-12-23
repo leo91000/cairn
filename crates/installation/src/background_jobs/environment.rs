@@ -331,9 +331,20 @@ async fn serve_with_activity<F: Future<Output = Result<bool>>>(
                             let Some(containers) = poisoned.stop.run_until_cancelled(probe).await else {
                                 continue;
                             };
+
+                            // A running job already keeps the environment alive. Retry the
+                            // container observation on the next poll before deciding it is idle.
                             match containers {
-                                Ok(containers) => Event::Activity { request_id, jobs: active, containers, disk: None },
-                                Err(error) => Event::Refused { request_id, message: error.message },
+                                Err(error) if !active => Event::Refused {
+                                    request_id,
+                                    message: error.message,
+                                },
+                                observed => Event::Activity {
+                                    request_id,
+                                    jobs: active,
+                                    containers: observed.unwrap_or(false),
+                                    disk: None,
+                                },
                             }
                         }
                         Ok(Request::JobStatus { request_id, job_id }) => {
@@ -864,6 +875,105 @@ exit 1
             Some(Event::ProcessUnstopped { uid: 113 })
         ));
         assert!(serving.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_running_job_keeps_the_environment_active_when_docker_is_unreachable() {
+        use super::super::channel::Channel;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("helper");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+read -r request <&3
+read -r stop <&3
+echo '{"exitCode":0,"elapsedMs":1,"stopped":true,"timedOut":false,"logTail":"","logTruncated":false}' >&3
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (controller, workload) = UnixStream::pair().unwrap();
+        let jobs = Registry::new(
+            &executable,
+            dir.path(),
+            crate::process::Environment::new(),
+            super::super::boot_ms().unwrap() + 10_000,
+        );
+        let docker_ready = Arc::new(AtomicBool::new(false));
+        let ready = docker_ready.clone();
+        let serving = tokio::spawn(serve_with_activity(
+            workload,
+            serde_json::json!({ "id": "attempt", "backend": "native" }),
+            jobs,
+            CancellationToken::new(),
+            |_| unreachable!(),
+            move |_| {
+                std::future::ready(if ready.load(Ordering::Relaxed) {
+                    Ok(true)
+                } else {
+                    Err(Error::internal(
+                        "error sending request for url (http://localhost/containers/json)",
+                    ))
+                })
+            },
+        ));
+        let (channel, mut events) = Channel::attach(controller);
+        assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+
+        let idle = channel
+            .request(Request::Activity {
+                request_id: "idle".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(idle, Event::Refused { .. }));
+
+        let started = channel
+            .request(Request::StartJob {
+                request_id: "job".into(),
+                name: "test".into(),
+                command: "true".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(started, Event::JobStarted { .. }));
+        let busy = channel
+            .request(Request::Activity {
+                request_id: "busy".into(),
+            })
+            .await
+            .unwrap();
+
+        docker_ready.store(true, Ordering::Relaxed);
+        let recovered = channel
+            .request(Request::Activity {
+                request_id: "recovered".into(),
+            })
+            .await
+            .unwrap();
+
+        channel
+            .request(Request::Close {
+                request_id: "close".into(),
+            })
+            .await
+            .unwrap();
+        serving.await.unwrap().unwrap();
+        assert!(
+            matches!(busy, Event::Activity { jobs: true, .. }),
+            "{busy:?}"
+        );
+        assert!(matches!(
+            recovered,
+            Event::Activity {
+                jobs: true,
+                containers: true,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
