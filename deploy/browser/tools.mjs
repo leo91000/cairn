@@ -15,7 +15,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_snapshot',
-    description: 'Inspect the current page and its visible child frames via the light DOM: returns URL, title, CAPTCHA/human-verification status, interactive elements with @eN references (password values redacted; widgets inside frames are included with a frameUrl and their refs work with the other browser tools), visible text, and truncated when the output budget was reached. Shadow roots, even open ones, are not traversed. Console logs are intentionally unavailable under Patchright.',
+    description: 'Inspect the current page and its visible child frames via the light DOM: returns URL, title, CAPTCHA/human-verification status, interactive elements with @eN references (password values redacted; widgets inside child frames are included with a sanitized frameUrl and their refs work with the other browser tools), visible text, and truncated when output was cut. Hidden iframes are skipped unless includeHidden is true. Shadow roots, even open ones, are not traversed. Console logs are intentionally unavailable under Patchright.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -27,7 +27,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_click',
-    description: 'Click an interactive element by snapshot ref (e.g. "@e3") or CSS selector, including CAPTCHA and human-verification controls and elements inside child frames. Tabs opened by the click are reported in newTabs without becoming active. Files it downloads (including through a new tab, or a PDF shown in the browser) are saved and reported in downloads with path, fileName and sizeBytes.',
+    description: 'Click an interactive element on the active page by snapshot ref (e.g. "@e3") or CSS selector. Refs from browser_snapshot also target child-frame controls, including CAPTCHA and human-verification widgets; CSS selectors intentionally apply only to the active page. Tabs opened by the click are reported in newTabs without becoming active. Files it downloads (including through a new tab, or a PDF shown in the browser) are saved and reported in downloads with path, fileName and sizeBytes.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -40,7 +40,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_fill',
-    description: 'Fill a text field by snapshot ref or CSS selector, including fields in child frames, with exactly one source. value: plain text, accepted in any field (passwords, one-time codes, CAPTCHA answers and card data included). secret: a credential Cairn reads and types into the page without returning it to you; it is masked in later results. Use secret whenever the credential is in 1Password or a local file, rather than reading it yourself to pass as value. 1Password: { "reference": "op://vault/item/password" }, or the current TOTP code with { "reference": "op://vault/item/one-time password?attribute=otp" }; accountId is needed only when several 1Password accounts are granted (the error lists them). Local file: { "file": "/path/.env", "key": "INDY_PASSWORD" } reads that variable of a .env file; without key the whole file is used, minus its final line break. For a code split across one-character fields, fill each field or click the first and use browser_press per character. submit presses Enter afterwards. Attach files with browser_upload.',
+    description: 'Fill a text field by snapshot ref (page or child frame) or active-page CSS selector, with exactly one source. Child-frame fields require a snapshot ref; a secret with a CSS selector never falls back to a child frame. value: plain text, accepted in any field (passwords, one-time codes, CAPTCHA answers and card data included). secret: a credential Cairn reads and types into the page without returning it to you; it is masked in later results. Use secret whenever the credential is in 1Password or a local file, rather than reading it yourself to pass as value. 1Password: { "reference": "op://vault/item/password" }, or the current TOTP code with { "reference": "op://vault/item/one-time password?attribute=otp" }; accountId is needed only when several 1Password accounts are granted (the error lists them). Local file: { "file": "/path/.env", "key": "INDY_PASSWORD" } reads that variable of a .env file; without key the whole file is used, minus its final line break. For a code split across one-character fields, fill each field or click the first and use browser_press per character. submit presses Enter afterwards. Attach files with browser_upload.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -71,7 +71,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_select',
-    description: 'Select an option in a <select> element by snapshot ref or CSS selector, including elements inside child frames.',
+    description: 'Select an option in a <select> element by snapshot ref or active-page CSS selector. Use a snapshot ref for child-frame selects; CSS selectors apply only to the active page.',
     inputSchema: {
       type: 'object',
       required: ['value'],
@@ -98,7 +98,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_wait',
-    description: 'Wait for a selector (including inside child frames), visible text, URL substring, or short delay, then report CAPTCHA/human-verification status.',
+    description: 'Wait for a visible selector (including inside visible child frames), visible text, URL substring, or short delay, then report CAPTCHA/human-verification status.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -190,7 +190,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_upload',
-    description: 'Attach one or more local files to a file field by snapshot ref or CSS selector (including inside child frames). The target can be an <input type="file"> (even hidden) or a button/label that opens the file chooser. Paths may be absolute or relative to the working directory; at most 20 regular files, 100 MiB each and 250 MiB in total. Files from the browser profile are refused. Several files require a field that accepts multiple files.',
+    description: 'Attach one or more local files to a file field by snapshot ref (page or child frame) or active-page CSS selector. Use a snapshot ref for child-frame fields; CSS selectors apply only to the active page. The target can be an <input type="file"> (even hidden) or a button/label that opens the file chooser. Paths may be absolute or relative to the working directory; at most 20 regular files, 100 MiB each and 250 MiB in total. Files from the browser profile are refused. Several files require a field that accepts multiple files.',
     inputSchema: {
       type: 'object',
       required: ['paths'],

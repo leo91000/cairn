@@ -86,9 +86,9 @@ pub const INSTRUCTIONS: &str = "Browser (Patchright Chromium): cairn_browser is 
     code prompt is not a CAPTCHA. If a site presents a CAPTCHA or human-verification challenge, including inside an \
     iframe, attempt to solve it autonomously with the normal browser tools: browser_snapshot includes light-DOM \
     interactive elements from visible child frames (open shadow roots are not traversed), browser_screenshot saves \
-    a PNG you can inspect for visual challenges, and \
-    browser_click, browser_fill, browser_press and browser_wait work on the page and its frames. Wait or retry when \
-    the challenge is still loading. Only ask the user via cairn_workspace.ask_questions and report blocked with \
+    a PNG you can inspect for visual challenges. browser_click and browser_fill reach child-frame elements through \
+    their snapshot refs, while browser_press and browser_wait work on the page and its visible frames. Wait or retry \
+    when the challenge is still loading. Only ask the user via cairn_workspace.ask_questions and report blocked with \
     cairn_workspace.report_outcome if the challenge remains genuinely blocked after you try, or if a passkey prompt \
     appears. Patchright intentionally disables console log capture; verify page \
     behavior via browser_snapshot (DOM), browser_evaluate (JavaScript in the page), browser_network (redacted \

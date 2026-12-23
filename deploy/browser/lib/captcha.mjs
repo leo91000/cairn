@@ -1,6 +1,18 @@
 // Detects CAPTCHA and human-verification gates so agents can recognize and solve them
 // with the normal browser tools (including widgets inside child frames).
 
+const FRAME_SIGNAL_TIMEOUT_MS = 1000
+
+function evaluateSignalsWithTimeout(target) {
+  let timer
+  return Promise.race([
+    evaluateFrameCaptchaSignals(target),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('CAPTCHA signal evaluation timed out.')), FRAME_SIGNAL_TIMEOUT_MS)
+    }),
+  ]).finally(() => clearTimeout(timer))
+}
+
 const CAPTCHA_URL_PATTERNS = [
   { kind: 'cloudflare_turnstile', pattern: /challenges\.cloudflare\.com|\/cdn-cgi\/challenge-platform/i },
   { kind: 'recaptcha', pattern: /(?:google\.com|recaptcha\.net)\/recaptcha/i },
@@ -195,23 +207,8 @@ export async function inspectPageCaptcha(page) {
 
   const frames = typeof page.frames === 'function' ? page.frames() : []
   const frameUrls = frames.map(frame => frame.url()).filter(Boolean)
-
-  const allSelectors = []
-  const allTexts = []
-
-  // Inspect the main document first, then every non-detached child frame that exposes evaluate().
-  try {
-    const mainSignals = await evaluateFrameCaptchaSignals(page)
-    if (Array.isArray(mainSignals?.selectors))
-      allSelectors.push(...mainSignals.selectors)
-    if (typeof mainSignals?.text === 'string' && mainSignals.text)
-      allTexts.push(mainSignals.text)
-  }
-  catch {
-    // A page can navigate or detach while inspected; continue without page signals.
-  }
-
   const mainFrame = typeof page.mainFrame === 'function' ? page.mainFrame() : null
+  const targets = [page]
   for (const frame of frames) {
     if (!frame || frame === mainFrame || frame === page)
       continue
@@ -220,16 +217,27 @@ export async function inspectPageCaptcha(page) {
     if (typeof frame.evaluate !== 'function')
       continue
     // about:blank and srcdoc frames are often populated by script: inspect them too.
+    targets.push(frame)
+  }
+
+  // Bound every evaluation and run them concurrently so one blocked or detached
+  // child frame cannot stall detection of the main page or other frames.
+  const results = await Promise.all(targets.map(async (target) => {
     try {
-      const childSignals = await evaluateFrameCaptchaSignals(frame)
-      if (Array.isArray(childSignals?.selectors))
-        allSelectors.push(...childSignals.selectors)
-      if (typeof childSignals?.text === 'string' && childSignals.text)
-        allTexts.push(childSignals.text)
+      return await evaluateSignalsWithTimeout(target)
     }
     catch {
-      // A frame can navigate or detach while inspected.
+      return null
     }
+  }))
+
+  const allSelectors = []
+  const allTexts = []
+  for (const signals of results) {
+    if (Array.isArray(signals?.selectors))
+      allSelectors.push(...signals.selectors)
+    if (typeof signals?.text === 'string' && signals.text)
+      allTexts.push(signals.text)
   }
 
   const result = detectCaptchaFromMetadata({

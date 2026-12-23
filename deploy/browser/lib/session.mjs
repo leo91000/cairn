@@ -57,7 +57,7 @@ const MAX_NETWORK_ENTRIES = 200
 const MAX_PAGE_ERRORS = 100
 const MAX_SNAPSHOT_ELEMENTS = 200
 const MAX_SNAPSHOT_FRAMES = 20
-const FRAME_FALLBACK_GRACE_MS = 250
+const FRAME_EVALUATION_TIMEOUT_MS = 1000
 const FRAME_DETACHED_ERROR_RE = /frame was detached|frame has been detached|frame got detached|execution context was destroyed|cannot find context with specified id|target page, context or browser has been closed|target closed/i
 const DEFAULT_TIMEOUT_MS = 15000
 const DEFAULT_EVALUATE_TIMEOUT_MS = 10000
@@ -227,12 +227,37 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, Math.max(1, ms)))
 }
 
+function withTimeout(promise, ms, label = 'operation') {
+  let timer
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms.`)), ms)
+    }),
+  ]).finally(() => clearTimeout(timer))
+}
+
+function sanitizeFrameUrl(rawUrl) {
+  if (typeof rawUrl !== 'string')
+    return ''
+  const raw = rawUrl.trim()
+  if (!raw)
+    return ''
+  const lower = raw.toLowerCase()
+  if (lower.startsWith('data:'))
+    return 'data:'
+  if (lower.startsWith('blob:'))
+    return 'blob:'
+  return sanitizeUrl(raw).slice(0, 300)
+}
+
 function snapshotFrame(target, {
   maxLength,
   includeHidden,
   knownSecrets,
-  refStart,
-  maxElements,
+  refStart = 0,
+  maxElements = MAX_SNAPSHOT_ELEMENTS,
+  measureOnly = false,
 }) {
   return target.evaluate(({
     maxLength: textLimit,
@@ -240,6 +265,7 @@ function snapshotFrame(target, {
     knownSecrets: secrets,
     refStart: firstRef,
     maxElements: elementLimit,
+    measureOnly: measure,
   }) => {
     let truncated = false
     const captchaWords = ['captcha', 'turnstile', 'recaptcha', 'hcaptcha', 'altcha', 'arkose']
@@ -254,18 +280,84 @@ function snapshotFrame(target, {
       return out
     }
 
+    const interactiveSelector = 'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [contenteditable="true"]'
+    const isVisibleElement = (el) => {
+      const style = window.getComputedStyle(el)
+      const rect = el.getBoundingClientRect()
+      return style.display !== 'none' && style.visibility !== 'hidden' && (rect.width > 0 || rect.height > 0)
+    }
+
+    const readVisibleText = () => {
+      // Collect ONLY visible text nodes, excluding scripts, styles, hidden subtrees, and secret fields.
+      const ignoredTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'])
+      const chunks = []
+      let collected = 0
+      const cap = Math.max(textLimit * 2, 16000)
+      if (document.body && typeof document.createTreeWalker === 'function') {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+        while (collected < cap) {
+          const textNode = walker.nextNode()
+          if (!textNode)
+            break
+          let ancestor = textNode.parentElement
+          let skip = !ancestor
+          while (ancestor && !skip) {
+            if (
+              ignoredTags.has(ancestor.tagName)
+              || ancestor.hidden
+              || ancestor.getAttribute?.('data-cairn-secret') === '1'
+              || ancestor.tagName === 'TEXTAREA'
+            ) {
+              skip = true
+              break
+            }
+
+            const aStyle = window.getComputedStyle(ancestor)
+            if (aStyle.display === 'none' || aStyle.visibility === 'hidden') {
+              skip = true
+              break
+            }
+
+            ancestor = ancestor.parentElement
+          }
+
+          if (skip)
+            continue
+          const piece = (textNode.textContent || '').trim()
+          if (!piece)
+            continue
+          chunks.push(piece)
+          collected += piece.length + 1
+        }
+      }
+
+      return {
+        text: redactFull(chunks.join('\n')).replace(/\n{3,}/g, '\n\n'),
+        capped: collected >= cap,
+      }
+    }
+
+    const nodes = [...document.querySelectorAll(interactiveSelector)]
+    if (measure) {
+      let elementCount = 0
+      for (const el of nodes) {
+        if (!showHidden && !isVisibleElement(el))
+          continue
+        elementCount += 1
+        if (elementCount >= 500)
+          break
+      }
+
+      return { elementCount, textLength: readVisibleText().text.length }
+    }
+
     for (const old of document.querySelectorAll('[data-cairn-ref]'))
       old.removeAttribute('data-cairn-ref')
 
-    const interactiveSelector = 'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [contenteditable="true"]'
-    const nodes = [...document.querySelectorAll(interactiveSelector)]
     const elements = []
     let index = firstRef
-
     for (const el of nodes) {
-      const style = window.getComputedStyle(el)
-      const rect = el.getBoundingClientRect()
-      const visible = style.display !== 'none' && style.visibility !== 'hidden' && (rect.width > 0 || rect.height > 0)
+      const visible = isVisibleElement(el)
       if (!showHidden && !visible)
         continue
       if (elements.length >= elementLimit) {
@@ -359,56 +451,13 @@ function snapshotFrame(target, {
       elements.push(entry)
     }
 
-    // Collect ONLY visible text nodes, excluding scripts, styles, hidden subtrees, and secret fields.
-    const ignoredTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'])
-    const chunks = []
-    let collected = 0
-    const cap = Math.max(textLimit * 2, 16000)
-    if (document.body && typeof document.createTreeWalker === 'function') {
-      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
-      while (collected < cap) {
-        const textNode = walker.nextNode()
-        if (!textNode)
-          break
-        let ancestor = textNode.parentElement
-        let skip = !ancestor
-        while (ancestor && !skip) {
-          if (
-            ignoredTags.has(ancestor.tagName)
-            || ancestor.hidden
-            || ancestor.getAttribute?.('data-cairn-secret') === '1'
-            || ancestor.tagName === 'TEXTAREA'
-          ) {
-            skip = true
-            break
-          }
-
-          const aStyle = window.getComputedStyle(ancestor)
-          if (aStyle.display === 'none' || aStyle.visibility === 'hidden') {
-            skip = true
-            break
-          }
-
-          ancestor = ancestor.parentElement
-        }
-
-        if (skip)
-          continue
-        const piece = (textNode.textContent || '').trim()
-        if (!piece)
-          continue
-        chunks.push(piece)
-        collected += piece.length + 1
-      }
-    }
-
-    const fullText = redactFull(chunks.join('\n')).replace(/\n{3,}/g, '\n\n')
-    if (fullText.length > textLimit || (textLimit > 0 && collected >= cap))
+    const visibleText = readVisibleText()
+    if (visibleText.text.length > textLimit || (textLimit > 0 && visibleText.capped))
       truncated = true
     return {
       title: redactFull(document.title || ''),
       elements,
-      text: fullText.slice(0, textLimit),
+      text: visibleText.text.slice(0, textLimit),
       truncated,
     }
   }, {
@@ -417,6 +466,7 @@ function snapshotFrame(target, {
     knownSecrets,
     refStart,
     maxElements,
+    measureOnly,
   })
 }
 
@@ -736,12 +786,7 @@ export class BrowserSession {
   }) {
     const page = await this.ensureOpen()
     const files = await validateUploadPaths(paths, { forbiddenRoots: [this.tempBase, this.downloadStaging, this.uploadStaging] })
-    const { locator } = await this.resolveLocator(page, {
-      ref,
-      selector,
-      requireVisible: false,
-      timeoutMs,
-    })
+    const { locator, frame } = await this.resolveLocator(page, { ref, selector })
     const targetInfo = await this.inspectTarget(locator, timeoutMs)
     this.dirty = true
     if (files.some(file => file.fileName !== path.basename(file.path)) && !this.uploadStaging)
@@ -772,6 +817,7 @@ export class BrowserSession {
     return this.redactor.redactValue({
       ok: true,
       url: sanitizeUrl(page.url()),
+      ...(frame !== page ? { frameUrl: sanitizeFrameUrl(frame.url()) } : {}),
       files: files.map(file => ({ fileName: file.fileName, sizeBytes: file.sizeBytes })),
       ...(captcha ? { humanVerification: captcha } : {}),
     })
@@ -1247,22 +1293,14 @@ export class BrowserSession {
     return this.activePage
   }
 
-  async resolveLocator(page, {
-    ref,
-    selector,
-    allowFrames = true,
-    requireVisible = true,
-    timeoutMs = DEFAULT_TIMEOUT_MS,
-  }) {
+  async resolveLocator(page, { ref, selector }) {
     if (ref && selector)
       throw new Error('Provide either ref or selector, not both.')
     if (!ref && !selector)
       throw new Error('Provide a snapshot ref (e.g. "@e1") or a CSS selector.')
     if (ref)
       return this.resolveRefLocator(page, ref)
-    if (!allowFrames)
-      return { locator: page.locator(selector).first(), frame: page }
-    return this.waitForSelectorLocator(page, selector, { requireVisible, timeoutMs })
+    return { locator: page.locator(selector).first(), frame: page }
   }
 
   async resolveRefLocator(page, ref) {
@@ -1283,11 +1321,11 @@ export class BrowserSession {
     if (typeof locator.count === 'function') {
       let count
       try {
-        count = await locator.count()
+        count = await withTimeout(locator.count(), FRAME_EVALUATION_TIMEOUT_MS, 'Snapshot reference check')
       }
       catch (error) {
-        if (isDetachedFrameError(error))
-          throw new Error(`Snapshot reference ${ref} is no longer available; take a new snapshot.`)
+        if (isDetachedFrameError(error) || /timed out after/.test(String(error?.message || '')))
+          throw new Error(`Snapshot reference ${ref} is no longer available on the active tab; take a new snapshot.`)
         throw error
       }
 
@@ -1303,8 +1341,6 @@ export class BrowserSession {
     const mainFrame = typeof page.mainFrame === 'function' ? page.mainFrame() : null
     const frames = typeof page.frames === 'function' ? page.frames() : []
     for (const frame of frames) {
-      if (candidates.length > MAX_SNAPSHOT_FRAMES)
-        break
       if (!frame || frame === mainFrame || frame === page)
         continue
       if (typeof frame.isDetached === 'function' && frame.isDetached())
@@ -1319,15 +1355,18 @@ export class BrowserSession {
     return candidates
   }
 
-  async isFrameVisible(frame) {
+  async isFrameVisible(frame, seen = new Set()) {
+    if (!frame || seen.has(frame))
+      return false
     if (typeof frame.frameElement !== 'function')
       return true
+    seen.add(frame)
     let element = null
     try {
-      element = await frame.frameElement()
+      element = await withTimeout(frame.frameElement(), FRAME_EVALUATION_TIMEOUT_MS, 'Frame visibility check')
       if (!element)
         return false
-      return await element.evaluate((el) => {
+      const ownVisible = await withTimeout(element.evaluate((el) => {
         let node = el
         while (node) {
           if (node.hidden)
@@ -1340,108 +1379,23 @@ export class BrowserSession {
 
         const rect = el.getBoundingClientRect()
         return rect.width > 0 && rect.height > 0
-      })
+      }), FRAME_EVALUATION_TIMEOUT_MS, 'Frame visibility check')
+      if (!ownVisible)
+        return false
+      const parentFrame = typeof frame.parentFrame === 'function' ? frame.parentFrame() : null
+      const ownerPage = typeof frame.page === 'function' ? frame.page() : null
+      const mainFrame = ownerPage && typeof ownerPage.mainFrame === 'function' ? ownerPage.mainFrame() : null
+      if (parentFrame && parentFrame !== mainFrame)
+        return await this.isFrameVisible(parentFrame, seen)
+      return true
     }
     catch {
       return false
     }
     finally {
-      await element?.dispose?.().catch?.(() => {})
+      if (element?.dispose)
+        await withTimeout(element.dispose(), 200, 'Frame element dispose').catch(() => {})
     }
-  }
-
-  async waitForSelectorLocator(page, selector, {
-    requireVisible = true,
-    timeoutMs = DEFAULT_TIMEOUT_MS,
-  } = {}) {
-    const deadline = Date.now() + timeoutMs
-    let fallback = null
-    let fallbackAt = 0
-    while (true) {
-      if (page.isClosed())
-        throw new Error('Active tab was closed while resolving the selector.')
-      const frameMatches = []
-      let mainPresent = false
-      let mainVisible = false
-      let mainLocator = null
-      for (const candidate of this.frameTargets(page)) {
-        if (candidate !== page) {
-          if (candidate.isDetached?.() || (typeof candidate.page === 'function' && candidate.page() !== page))
-            continue
-          if (!(await this.isFrameVisible(candidate)))
-            continue
-        }
-
-        if (typeof candidate.locator !== 'function')
-          continue
-        const locator = candidate.locator(selector).first()
-        if (typeof locator.count !== 'function')
-          return { locator, frame: candidate }
-        let count
-        try {
-          count = await locator.count()
-        }
-        catch (error) {
-          if (isDetachedFrameError(error))
-            continue
-          throw error
-        }
-
-        if (count === 0)
-          continue
-        let visible = true
-        if (requireVisible && typeof locator.isVisible === 'function') {
-          try {
-            visible = await locator.isVisible()
-          }
-          catch (error) {
-            if (isDetachedFrameError(error))
-              continue
-            throw error
-          }
-        }
-
-        if (candidate === page) {
-          mainPresent = true
-          mainVisible = visible
-          mainLocator = locator
-        }
-        else if (visible) {
-          frameMatches.push({ locator, frame: candidate })
-        }
-      }
-
-      if (mainVisible)
-        return { locator: mainLocator, frame: page }
-      if (mainPresent) {
-        // Wait for the main-page match instead of falling into a child frame.
-        fallback = null
-      }
-      else if (frameMatches.length > 1) {
-        throw new Error(`Selector ${selector} matches elements in ${frameMatches.length} child frames. Take a snapshot and use a ref or a more specific selector.`)
-      }
-      else if (frameMatches.length === 1) {
-        if (!fallback) {
-          fallback = frameMatches[0]
-          fallbackAt = Date.now()
-        }
-        else {
-          fallback = frameMatches[0]
-        }
-
-        if (Date.now() - fallbackAt >= Math.min(FRAME_FALLBACK_GRACE_MS, timeoutMs))
-          return fallback
-      }
-      else {
-        fallback = null
-      }
-
-      if (Date.now() >= deadline)
-        break
-      await sleep(Math.min(100, Math.max(1, deadline - Date.now())))
-    }
-
-    throw new Error(`Timeout ${timeoutMs}ms exceeded waiting for selector ${selector}.`)
   }
 
   async findVisibleSelectorLocator(page, selector) {
@@ -1459,14 +1413,14 @@ export class BrowserSession {
       if (typeof locator.count !== 'function')
         return locator
       try {
-        if (await locator.count() === 0)
+        if (await withTimeout(locator.count(), FRAME_EVALUATION_TIMEOUT_MS, 'Selector lookup') === 0)
           continue
-        if (typeof locator.isVisible === 'function' && !(await locator.isVisible()))
+        if (typeof locator.isVisible === 'function' && !(await withTimeout(locator.isVisible(), FRAME_EVALUATION_TIMEOUT_MS, 'Visibility check')))
           continue
         return locator
       }
       catch (error) {
-        if (isDetachedFrameError(error))
+        if (isDetachedFrameError(error) || /timed out after/.test(String(error?.message || '')))
           continue
         throw error
       }
@@ -1490,14 +1444,14 @@ export class BrowserSession {
       if (typeof locator.count !== 'function')
         return locator
       try {
-        if (await locator.count() === 0)
+        if (await withTimeout(locator.count(), FRAME_EVALUATION_TIMEOUT_MS, 'Text lookup') === 0)
           continue
-        if (typeof locator.isVisible === 'function' && !(await locator.isVisible()))
+        if (typeof locator.isVisible === 'function' && !(await withTimeout(locator.isVisible(), FRAME_EVALUATION_TIMEOUT_MS, 'Visibility check')))
           continue
         return locator
       }
       catch (error) {
-        if (isDetachedFrameError(error))
+        if (isDetachedFrameError(error) || /timed out after/.test(String(error?.message || '')))
           continue
         throw error
       }
@@ -1524,92 +1478,159 @@ export class BrowserSession {
     const page = await this.ensureOpen()
     const captcha = await inspectPageCaptcha(page)
     const knownSecrets = [...this.redactor.secrets]
-    const candidates = this.frameTargets(page).filter(target => typeof target.evaluate === 'function')
-    const targets = [page]
-    for (const frame of candidates.slice(1)) {
-      if (targets.length > MAX_SNAPSHOT_FRAMES)
-        break
-      if (!includeHidden && !(await this.isFrameVisible(frame)))
-        continue
-      targets.push(frame)
+    const pageFrames = this.frameTargets(page).filter(target => target !== page && typeof target.evaluate === 'function')
+    const frameVisibility = await Promise.all(pageFrames.map(frame => this.isFrameVisible(frame)))
+    const visibleFrames = pageFrames.filter((frame, index) => includeHidden || frameVisibility[index])
+    const framesTruncated = visibleFrames.length > MAX_SNAPSHOT_FRAMES
+    const frames = visibleFrames.slice(0, MAX_SNAPSHOT_FRAMES)
+    let truncated = framesTruncated
+
+    const measurements = await Promise.all(frames.map(async (frame) => {
+      const frameUrl = sanitizeFrameUrl(frame.url())
+      try {
+        const measured = await withTimeout(
+          snapshotFrame(frame, {
+            maxLength,
+            includeHidden,
+            knownSecrets,
+            measureOnly: true,
+          }),
+          FRAME_EVALUATION_TIMEOUT_MS,
+          'Frame measurement',
+        )
+        return {
+          frame,
+          frameUrl,
+          elementCount: Math.max(0, Number(measured?.elementCount) || 0),
+          textLength: Math.max(0, Number(measured?.textLength) || 0),
+          unavailable: false,
+        }
+      }
+      catch {
+        return {
+          frame,
+          frameUrl,
+          elementCount: 0,
+          textLength: 0,
+          unavailable: true,
+        }
+      }
+    }))
+    if (measurements.some(measurement => measurement.unavailable))
+      truncated = true
+
+    const frameElementReserveCap = Math.min(50, Math.floor(MAX_SNAPSHOT_ELEMENTS / 4))
+    const frameTextReserveCap = Math.min(4000, Math.max(250, Math.floor(maxLength / 3)))
+    const totalFrameElementNeed = measurements.reduce((sum, measurement) => sum + measurement.elementCount, 0)
+    const totalFrameTextNeed = measurements.reduce((sum, measurement) => {
+      if (measurement.textLength <= 0)
+        return sum
+      return sum + measurement.textLength + `[frame ${measurement.frameUrl}]\n`.length
+    }, 0)
+    const reservedElements = Math.min(frameElementReserveCap, totalFrameElementNeed, MAX_SNAPSHOT_ELEMENTS)
+    const reservedText = Math.min(frameTextReserveCap, totalFrameTextNeed, maxLength)
+    const mainElementLimit = Math.max(0, MAX_SNAPSHOT_ELEMENTS - reservedElements)
+    const mainTextLimit = Math.max(0, maxLength - reservedText)
+
+    const mainRaw = await snapshotFrame(page, {
+      maxLength: mainTextLimit,
+      includeHidden,
+      knownSecrets,
+      refStart: 0,
+      maxElements: mainElementLimit,
+    })
+    if (mainRaw.truncated)
+      truncated = true
+
+    const raw = { title: mainRaw.title || '', elements: [], text: '' }
+    const refFrames = new Map()
+    for (const element of mainRaw.elements || []) {
+      if (element.href)
+        element.href = sanitizeHref(element.href, page.url()).slice(0, 300)
+      raw.elements.push(element)
+      refFrames.set(element.ref, page)
     }
 
-    const hasFrames = targets.length > 1
-    const frameElementReserve = hasFrames
-      ? Math.min(50, Math.max(1, Math.floor(MAX_SNAPSHOT_ELEMENTS / 4)))
-      : 0
-    const frameTextReserve = hasFrames
-      ? Math.min(4000, Math.max(250, Math.floor(maxLength / 3)))
-      : 0
-
-    const raw = { title: '', elements: [], text: '' }
+    let refStart = raw.elements.length
     const textParts = []
-    const refFrames = new Map()
-    let refStart = 0
     let usedText = 0
-    let truncated = false
-    for (const target of targets) {
-      const isMain = target === page
+    if (mainRaw.text) {
+      textParts.push(mainRaw.text)
+      usedText = mainRaw.text.length
+    }
+
+    for (let index = 0; index < measurements.length; index += 1) {
+      const {
+        frame,
+        frameUrl,
+        elementCount,
+        textLength,
+        unavailable,
+      } = measurements[index]
+      const framesLeft = measurements.length - index
       const remainingElements = MAX_SNAPSHOT_ELEMENTS - raw.elements.length
       const remainingText = Math.max(0, maxLength - usedText)
-      if (remainingElements <= 0) {
-        truncated = true
-        break
+      if (remainingElements <= 0 && remainingText <= 0) {
+        if (elementCount > 0 || textLength > 0 || unavailable)
+          truncated = true
+        continue
       }
 
-      const elementLimit = isMain && hasFrames
-        ? Math.min(remainingElements, Math.max(1, MAX_SNAPSHOT_ELEMENTS - frameElementReserve))
-        : remainingElements
-      const textLimit = isMain && hasFrames
-        ? Math.max(1, Math.min(maxLength, maxLength - frameTextReserve))
-        : remainingText
+      const elementLimit = remainingElements > 0 ? Math.floor(remainingElements / framesLeft) : 0
+      const label = `[frame ${frameUrl}]\n`
+      const textShare = remainingText > 0 ? Math.floor(remainingText / framesLeft) : 0
+      const textLimit = Math.max(0, textShare - label.length)
       let current
       try {
-        current = await snapshotFrame(target, {
-          maxLength: textLimit,
-          includeHidden,
-          knownSecrets,
-          refStart,
-          maxElements: elementLimit,
-        })
+        current = await withTimeout(
+          snapshotFrame(frame, {
+            maxLength: textLimit,
+            includeHidden,
+            knownSecrets,
+            refStart,
+            maxElements: elementLimit,
+          }),
+          FRAME_EVALUATION_TIMEOUT_MS,
+          'Frame snapshot',
+        )
       }
-      catch (error) {
-        if (isMain)
-          throw error
+      catch {
+        truncated = true
         continue
       }
 
       if (current.truncated)
         truncated = true
-      if (isMain)
-        raw.title = current.title || ''
-      const frameUrl = sanitizeUrl(target.url())
-      const isChild = !isMain
       const elements = Array.isArray(current.elements) ? current.elements : []
       for (const element of elements) {
         if (element.href)
-          element.href = sanitizeHref(element.href, target.url()).slice(0, 300)
-        if (isChild)
-          element.frameUrl = frameUrl
+          element.href = sanitizeHref(element.href, frame.url()).slice(0, 300)
+        element.frameUrl = frameUrl
         raw.elements.push(element)
-        refFrames.set(element.ref, target)
-      }
-
-      if (current.text && remainingText > 0) {
-        const piece = isChild ? `[frame ${frameUrl}]\n${current.text}` : current.text
-        textParts.push(piece)
-        usedText += piece.length + (textParts.length > 1 ? 2 : 0)
-        if (usedText > maxLength)
-          truncated = true
+        refFrames.set(element.ref, frame)
       }
 
       refStart += elements.length
+
+      if (current.text) {
+        const piece = label + current.text
+        const separator = textParts.length > 0 ? 2 : 0
+        const remaining = maxLength - usedText - separator
+        if (remaining <= 0 || piece.length > remaining) {
+          truncated = true
+          if (remaining > 0) {
+            textParts.push(piece.slice(0, remaining))
+            usedText += separator + remaining
+          }
+        }
+        else {
+          textParts.push(piece)
+          usedText += separator + piece.length
+        }
+      }
     }
 
-    const fullText = textParts.join('\n\n').replace(/\n{3,}/g, '\n\n')
-    if (fullText.length > maxLength)
-      truncated = true
-    raw.text = fullText.slice(0, maxLength)
+    raw.text = textParts.join('\n\n').slice(0, maxLength)
 
     this.snapshotRefs.clear()
     for (const element of raw.elements) {
@@ -1640,7 +1661,7 @@ export class BrowserSession {
 
   async click({ ref, selector, timeoutMs = DEFAULT_TIMEOUT_MS }) {
     const page = await this.ensureOpen()
-    const { locator } = await this.resolveLocator(page, { ref, selector, timeoutMs })
+    const { locator, frame } = await this.resolveLocator(page, { ref, selector })
     await this.inspectTarget(locator, timeoutMs)
 
     this.dirty = true
@@ -1651,6 +1672,7 @@ export class BrowserSession {
       ok: true,
       url: sanitizeUrl(page.url()),
       title: await page.title().catch(() => ''),
+      ...(frame !== page ? { frameUrl: sanitizeFrameUrl(frame.url()) } : {}),
       ...(captcha ? { humanVerification: captcha } : {}),
     })
   }
@@ -1664,10 +1686,10 @@ export class BrowserSession {
     let frameDocument = null
     if (frame !== page) {
       try {
-        frameDocument = await frame.evaluate(() => ({
+        frameDocument = await withTimeout(frame.evaluate(() => ({
           href: location.href,
           timeOrigin: performance.timeOrigin,
-        }))
+        })), FRAME_EVALUATION_TIMEOUT_MS, 'Frame state check')
       }
       catch {
         frameDocument = null
@@ -1698,10 +1720,10 @@ export class BrowserSession {
         return null
       let frameDocument
       try {
-        frameDocument = await frame.evaluate(() => ({
+        frameDocument = await withTimeout(frame.evaluate(() => ({
           href: location.href,
           timeOrigin: performance.timeOrigin,
-        }))
+        })), FRAME_EVALUATION_TIMEOUT_MS, 'Frame state check')
       }
       catch {
         return null
@@ -1714,7 +1736,7 @@ export class BrowserSession {
     const locator = frame.locator(`[data-cairn-target="${marker}"]`).first()
     if (typeof locator.count === 'function') {
       try {
-        if (await locator.count() === 0)
+        if (await withTimeout(locator.count(), FRAME_EVALUATION_TIMEOUT_MS, 'Secret target check') === 0)
           return null
       }
       catch {
@@ -1747,15 +1769,20 @@ export class BrowserSession {
     if (isSecret)
       validateSecretSource(secret)
     const page = await this.ensureOpen()
-    const resolved = await this.resolveLocator(page, {
-      ref,
-      selector,
-      allowFrames: !isSecret,
-      timeoutMs,
-    })
+    const resolved = await this.resolveLocator(page, { ref, selector })
     let locator = resolved.locator
     // Check the target before reading a secret, so a wrong target spends no quota.
-    await this.inspectTarget(locator, timeoutMs)
+    try {
+      await this.inspectTarget(locator, timeoutMs)
+    }
+    catch (error) {
+      if (isSecret && selector && /timeout/i.test(String(error?.message || ''))) {
+        throw new Error(`No active-page element matched selector ${selector} within ${timeoutMs}ms. To fill a secret into a child-frame field, take a browser_snapshot and use its ref.`)
+      }
+
+      throw error
+    }
+
     const guard = isSecret
       ? await this.markSecretTarget(page, resolved.frame, locator, timeoutMs)
       : null
@@ -1805,6 +1832,7 @@ export class BrowserSession {
       ok: true,
       ...(isSecret ? { filledFromSecret: true } : {}),
       url: sanitizeUrl(page.url()),
+      ...(resolved.frame !== page ? { frameUrl: sanitizeFrameUrl(resolved.frame.url()) } : {}),
       ...(captcha ? { humanVerification: captcha } : {}),
     })
   }
@@ -1816,11 +1844,14 @@ export class BrowserSession {
     timeoutMs = DEFAULT_TIMEOUT_MS,
   }) {
     const page = await this.ensureOpen()
-    const { locator } = await this.resolveLocator(page, { ref, selector, timeoutMs })
+    const { locator, frame } = await this.resolveLocator(page, { ref, selector })
     await this.inspectTarget(locator, timeoutMs)
     this.dirty = true
     await locator.selectOption(value, { timeout: timeoutMs })
-    return { ok: true }
+    return this.redactor.redactValue({
+      ok: true,
+      ...(frame !== page ? { frameUrl: sanitizeFrameUrl(frame.url()) } : {}),
+    })
   }
 
   async press({ key }) {

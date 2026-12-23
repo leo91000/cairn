@@ -2058,7 +2058,7 @@ describe('patchright browser MCP helpers', () => {
     }
   })
 
-  it('never falls back into child frames for secrets, rejects ambiguous frame matches, and fails waits fast on invalid selectors or closed tabs', async () => {
+  it('keeps action selectors on the active page, requires snapshot refs for child frames, and fails waits fast on invalid selectors or closed tabs', async () => {
     const session = new BrowserSession({ syncEnabled: false, readSecret: async () => 'Frame-Secret-77' })
     const filled = []
     const makeFrame = (origin, selectorCounts) => {
@@ -2123,18 +2123,18 @@ describe('patchright browser MCP helpers', () => {
     expect(secretFill.filledFromSecret).toBe(true)
     expect(filled).toEqual([{ origin: 'main', value: 'Frame-Secret-77' }])
 
-    const ambiguous = makeFrame('other-party', selector => selector === 'button' ? 1 : 0)
-    const ambiguousChild = makeFrame('third-party', selector => selector === 'button' ? 1 : 0)
-    const ambiguousPage = {
+    const childWithButton = makeFrame('third-party', selector => selector === 'button' ? 1 : 0)
+    const mainPage = {
       isClosed: () => false,
       url: () => 'https://portal.test/login',
-      frames: () => [ambiguous, ambiguousChild],
+      frames: () => [childWithButton],
       mainFrame: () => null,
       locator: () => ({ first: () => ({ count: async () => 0, isVisible: async () => false }) }),
     }
-    ambiguous._owner = ambiguousPage
-    ambiguousChild._owner = ambiguousPage
-    await expect(session.resolveLocator(ambiguousPage, { selector: 'button', timeoutMs: 500 })).rejects.toThrow(/matches elements in 2 child frames/)
+    childWithButton._owner = mainPage
+    const resolvedSelector = await session.resolveLocator(mainPage, { selector: 'button' })
+    expect(resolvedSelector.frame).toBe(mainPage)
+    expect(resolvedSelector.locator).toBeDefined()
 
     const invalidPage = {
       isClosed: () => false,
