@@ -29,7 +29,7 @@ internal class AgentActivity(
     /** Every finished conversation is listed, not only the latest. */
     val everything: Boolean,
     val showEverything: () -> Unit,
-    val rules: @Composable () -> Unit,
+    val rules: AgentRules,
 )
 
 @Composable
@@ -60,7 +60,7 @@ internal fun rememberAgentActivity(
         error = live.error,
         everything = everything,
         showEverything = { everything = true },
-        rules = { AgentRules(vm, agentId, navigate) },
+        rules = rememberAgentRules(vm, agentId, navigate),
     )
 }
 
@@ -90,9 +90,7 @@ internal fun LazyListScope.agentActivity(activity: AgentActivity) {
         }
     }
     conversations(activity.browser, current)
-    item(key = "activity:rules") {
-        Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) { activity.rules() }
-    }
+    agentRules(activity.rules)
     if (feed.recent.isEmpty()) return
     val more = !activity.everything && feed.recent.size > RECENT_CONVERSATIONS
     item(key = "activity:finished") {
@@ -126,17 +124,28 @@ private fun LazyListScope.conversations(browser: FeedBrowser, items: List<FeedIt
     }
 }
 
+/** The rules that use the agent. The page holds them, so they survive their rows. */
+internal class AgentRules(
+    val listed: List<JsonObject>?,
+    val catalog: HookRuleCatalog?,
+    val error: String?,
+    val toggling: Boolean,
+    val toggle: (JsonObject) -> Unit,
+    val openAll: () -> Unit,
+    val open: (String) -> Unit,
+)
+
 @Composable
-private fun AgentRules(
+private fun rememberAgentRules(
     vm: CairnViewModel,
     agentId: String,
     navigate: (String) -> Unit,
-) {
+): AgentRules {
     val scope = rememberCoroutineScope()
     var rules by remember(agentId) { mutableStateOf<List<JsonObject>?>(null) }
     var catalog by remember { mutableStateOf<HookRuleCatalog?>(null) }
     var error by remember(agentId) { mutableStateOf<String?>(null) }
-    var toggling by remember { mutableStateOf<String?>(null) }
+    var toggling by remember { mutableStateOf(false) }
     // A new round drops the answer of the read under way, older than the change just made.
     var round by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) {
@@ -158,8 +167,8 @@ private fun AgentRules(
         }
     }
     fun toggle(rule: JsonObject) {
-        if (toggling != null) return
-        toggling = rule.text("id")
+        if (toggling) return
+        toggling = true
         scope.launch {
             try {
                 val saved = toggleRule(vm, rule)
@@ -172,55 +181,74 @@ private fun AgentRules(
                 if (e is CancellationException) throw e
                 error = e.message ?: "Impossible de modifier la règle."
             } finally {
-                toggling = null
+                toggling = false
             }
         }
     }
-
     val all = "rules?agent=${segment(agentId)}"
-    val listed = rules
-    SignalSection(
-        "Règles utilisant cet agent",
-        listed?.size,
-        SectionInset,
-        action = if (listed?.isEmpty() == true) "Ajouter" else "Gérer",
-        onAction = { navigate(all) },
+    return AgentRules(
+        rules,
+        catalog,
+        error,
+        toggling,
+        ::toggle,
+        openAll = { navigate(all) },
+        open = { navigate("$all&rule=${segment(it)}") },
     )
-    Column(Modifier.padding(horizontal = 20.dp)) {
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        if (listed?.isEmpty() == true) Note("Aucune règle n’utilise cet agent.")
-        listed.orEmpty().forEachIndexed { index, rule ->
-            val id = rule.text("id")
-            val blocks = rule.list("blocks")
-            key(id) {
-                if (index > 0) RowDivider()
-                SignalRow(
-                    rule.text("name"),
-                    ruleSummary(rule, catalog),
-                    leading = { RowMark(ruleIcon(rule)) },
-                    subtitleColor =
-                        if (blocks.isNotEmpty() && blocks.first().text("kind") != "disabled")
-                            MaterialTheme.colorScheme.error
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                    trailing =
-                        if (canToggleRule(rule)) {
-                            {
-                                Switch(
-                                    checked = blocks.isEmpty(),
-                                    onCheckedChange = { toggle(rule) },
-                                    enabled = toggling == null,
-                                    modifier =
-                                        Modifier.semantics {
-                                            contentDescription = "Activer ${rule.text("name")}"
-                                        },
-                                )
-                            }
-                        } else null,
-                ) {
-                    navigate("$all&rule=${segment(id)}")
-                }
+}
+
+private fun LazyListScope.agentRules(rules: AgentRules) {
+    val listed = rules.listed
+    item(key = "activity:rules") {
+        Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+            SignalSection(
+                "Règles utilisant cet agent",
+                listed?.size,
+                SectionInset,
+                action = if (listed?.isEmpty() == true) "Ajouter" else "Gérer",
+                onAction = rules.openAll,
+            )
+            Column(Modifier.padding(horizontal = 20.dp)) {
+                rules.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (listed?.isEmpty() == true) Note("Aucune règle n’utilise cet agent.")
             }
         }
+    }
+    itemsIndexed(listed.orEmpty(), key = { _, rule -> "rule:${rule.text("id")}" }) { index, rule ->
+        Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(horizontal = 20.dp)) {
+            if (index > 0) RowDivider()
+            AgentRuleRow(rule, rules)
+        }
+    }
+}
+
+@Composable
+private fun AgentRuleRow(rule: JsonObject, rules: AgentRules) {
+    val blocks = rule.list("blocks")
+    SignalRow(
+        rule.text("name"),
+        ruleSummary(rule, rules.catalog),
+        leading = { RowMark(ruleIcon(rule)) },
+        subtitleColor =
+            if (blocks.isNotEmpty() && blocks.first().text("kind") != "disabled")
+                MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+        trailing =
+            if (canToggleRule(rule)) {
+                {
+                    Switch(
+                        checked = blocks.isEmpty(),
+                        onCheckedChange = { rules.toggle(rule) },
+                        enabled = !rules.toggling,
+                        modifier =
+                            Modifier.semantics {
+                                contentDescription = "Activer ${rule.text("name")}"
+                            },
+                    )
+                }
+            } else null,
+    ) {
+        rules.open(rule.text("id"))
     }
 }
 

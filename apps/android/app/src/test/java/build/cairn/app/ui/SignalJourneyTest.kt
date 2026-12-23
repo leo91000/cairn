@@ -948,13 +948,13 @@ class SignalJourneyTest {
     fun `the agents tab shows those at work first and follows the shown project`() {
         listedAgents =
             listOf(
-                designer.copy(description = "Maquettes et textes"),
-                main.copy(description = "Généraliste"),
                 designer.copy(
                     id = "5f0c7d1e-0f0a-4c0e-8f61-0d2f3b1f7a11",
                     name = "Veille",
                     access = checkNotNull(designer.access).copy(projects = listOf(manager.id)),
                 ),
+                designer.copy(description = "Maquettes et textes"),
+                main.copy(description = "Généraliste"),
             )
         val mine = chats.map { if (it.agentId.isEmpty()) it.copy(agentId = main.id) else it }
         journey(feedChats = mine) {
@@ -965,8 +965,10 @@ class SignalJourneyTest {
             compose.onNodeWithText("Refonte de l’application").assertExists()
             compose.onNodeWithText("Disponibles").assertExists()
             capture("agents")
-            val names = compose.onAllNodesWithTag("agent-row").fetchSemanticsNodes()
-            assertEquals(3, names.size)
+            assertEquals(3, compose.onAllNodesWithTag("agent-row").fetchSemanticsNodes().size)
+            fun top(text: String) = compose.onNodeWithText(text).getUnclippedBoundsInRoot().top
+            val order = listOf("Au travail", "Designer", "Agent principal", "Disponibles", "Veille")
+            assertEquals(order, order.sortedBy { top(it).value })
 
             compose.onNodeWithTag("agents-project").performClick()
             waitTag("fil-projects")
@@ -1058,6 +1060,15 @@ class SignalJourneyTest {
             val laidOut =
                 compose.onAllNodes(hasText("Terminée", substring = true)).fetchSemanticsNodes().size
             assertTrue("$laidOut rows", laidOut in 1..30)
+
+            // The rules were read once: coming back to them does not lay them out again.
+            fun reads() = calls.count { it.second.contains("/hook-rules/catalog") }
+            assertEquals(1, reads())
+            compose.onNodeWithTag("agent-overview").performScrollToKey("activity:rules")
+            compose.onNodeWithText("Sauvegarde de nuit").assertExists()
+            assertEquals(1, reads())
+            assertTrue(calls.any { it.second.endsWith("/hook-rules?agentId=${designer.id}") })
+            compose.onNodeWithTag("agent-overview").performScrollToNode(hasText("Terminée 40"))
 
             // The rows now pass under the header: a press between its controls stays there.
             compose.onNodeWithTag("agent-page").performTouchInput {

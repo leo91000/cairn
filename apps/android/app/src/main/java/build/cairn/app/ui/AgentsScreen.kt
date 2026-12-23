@@ -192,6 +192,13 @@ internal fun AgentsScreen(
         } else null
     }
     val list = rememberLazyListState()
+    var listedProject by rememberSaveable { mutableStateOf(selectedProject?.id) }
+    LaunchedEffect(selectedProject?.id) {
+        if (listedProject != selectedProject?.id) {
+            listedProject = selectedProject?.id
+            list.requestScrollToItem(0)
+        }
+    }
     var headerHeight by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     val bottom = LocalChatBottomInset.current
@@ -215,13 +222,17 @@ internal fun AgentsScreen(
                         bottom = bottom + 24.dp,
                     ),
             ) {
-                live.error?.let {
-                    item(key = "error") {
-                        Text(
-                            it,
-                            Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                            color = MaterialTheme.colorScheme.error,
-                        )
+                // Always there: the list keeps its place on its first row, so at the top an agent
+                // that starts working appears below this one instead of above the screen.
+                item(key = "top") {
+                    Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().heightIn(min = 1.dp)) {
+                        live.error?.let {
+                            Text(
+                                it,
+                                Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
                     }
                 }
                 agentSection("Au travail", busy, create.takeIf { free.isEmpty() }, open, talk)
