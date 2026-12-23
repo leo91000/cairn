@@ -1,6 +1,6 @@
-> Statut : Le layout paired natif a été supprimé. L’agrandissement automatique
-> reste applicable. La récupération des environnements sous pression et les
-> réservations de capacité suivent [ADR-0083](0083-local-conversation-disks-without-s3.md).
+> Status: The native paired layout has been removed. Automatic growth remains
+> applicable. Environment reclamation under pressure and capacity reservations
+> follow [ADR-0083](0083-local-conversation-disks-without-s3.md).
 
 # Automatic bounded native disk growth
 

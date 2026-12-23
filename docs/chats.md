@@ -52,7 +52,7 @@ title and retry after the cooldown without interrupting the conversation. A
 result made obsolete by newer messages is discarded. Updates reach web and
 Android through the existing live stream and do not change the chat's recency.
 
-**Rename conversation** in **Chat details** (« Renommer » in Android's ⋮ menu) sets a
+**Rename conversation** in **Chat details** ("Rename" in Android's ⋮ menu) sets a
 title of up to 90 characters, trimmed and without control characters. The title is then
 the person's: neither the first message nor automatic evaluation replaces it again, and an
 evaluation already in progress is discarded. Saving reads the conversation first, so nothing that
@@ -173,8 +173,8 @@ contract and examples](USER-QUESTIONS.md) and [ADR-0074](adr/0074-common-agent-q
 
 While Claude Code, Codex or Antigravity works on a reply, you can ask a quick explanatory question
 without steering it. Use the side-question icon on the working row (**Ask a side
-question**; on Android, **Poser une question à côté**), or select a passage of an agent
-reply and choose **Ask about selection** (on Android, **Demander à côté** in the
+question**; on Android, **Ask a side question**), or select a passage of an agent
+reply and choose **Ask about selection** (on Android, **Ask on the side** in the
 text-selection menu). Replies carry no ask action of their own. The question opens a
 side panel (a drawer on desktop, a bottom sheet on phones and Android) where the answer
 appears, linked back to its reply: **Show reply** scrolls the conversation to it (or,

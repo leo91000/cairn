@@ -1,6 +1,6 @@
-> Statut : Le format de clonage par journal est remplacé par les modèles de répertoires privés de l’[ADR-0088](0088-native-directories-and-direct-vm-images.md). Voir aussi les [mesures actuelles](../NATIVE-BASES.md).
+> Status: The journal-cloning format is superseded by the private directory templates in [ADR-0088](0088-native-directories-and-direct-vm-images.md). See also the [current measurements](../NATIVE-BASES.md).
 
-> Statut : Mise à jour par [ADR-0083](0083-local-conversation-disks-without-s3.md) : la consolidation locale du journal remplace la publication pour libérer les segments propres à une conversation ; le préfixe scellé partagé reste immuable.
+> Status: Updated by [ADR-0083](0083-local-conversation-disks-without-s3.md): local journal consolidation replaces publication to reclaim segments belonging to a single conversation; the shared sealed prefix remains immutable.
 
 # Prepared native project bases use sealed journal segments
 

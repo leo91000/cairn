@@ -1,6 +1,6 @@
-> Statut : Mise à jour par [ADR-0083](0083-local-conversation-disks-without-s3.md) : après un changement de node, une attente planifiée est conservée et reprend sur la destination à son échéance, dans un environnement vide et une nouvelle session.
+> Status: Updated by [ADR-0083](0083-local-conversation-disks-without-s3.md): after a node move, a scheduled wait is preserved and resumes on the destination when due, in an empty environment and a new session.
 >
-> Statut : Mise à jour par [ADR-0091](0091-failed-turns-return-unsent-messages.md) : un échec terminal efface toujours l'attente, mais ne met plus la conversation en pause, sauf si elle retient des messages ; les messages qu'une personne a écrits et que l'agent n'a jamais reçus lui reviennent.
+> Status: Updated by [ADR-0091](0091-failed-turns-return-unsent-messages.md): a terminal failure still clears the wait, but no longer pauses the conversation unless it is holding messages; messages written by a person that the agent never received are returned to them.
 
 # Durable conversation wakeups
 

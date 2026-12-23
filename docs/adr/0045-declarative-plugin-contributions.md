@@ -1,4 +1,4 @@
-> Statut : Remplacée par [ADR-0046](0046-plugin-transports-and-forms-in-luau.md) pour les transports/formulaires, [ADR-0047](0047-multi-file-plugin-packages.md) pour les packages et [ADR-0049](0049-plugin-program-installers-and-toml-manifests.md) pour les installateurs de programmes ; [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md) pour la délégation externe, supprimée, et pour les droits par instance (`agentAccess`), devenus un accès complet ou des droits contribution par contribution ; les contributions déclaratives restent applicables.
+> Status: Superseded by [ADR-0046](0046-plugin-transports-and-forms-in-luau.md) for transports/forms, [ADR-0047](0047-multi-file-plugin-packages.md) for packages, and [ADR-0049](0049-plugin-program-installers-and-toml-manifests.md) for program installers; [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md) for external delegation, removed, and for per-instance grants (`agentAccess`), which became full access or per-contribution grants; declarative contributions remain applicable.
 
 # Declarative plugin contributions and declared programs
 

@@ -1,42 +1,46 @@
-# L'activité des outils arrive résumée ; le détail se lit à l'ouverture
+# Tool activity arrives summarized; details are read on open
 
-Date : 2026-12-10.
+Date: 2026-12-10.
 
-## Constat
+## Context
 
-Ouvrir une conversation transférait les événements bruts des outils : sortie des
-commandes, diffs, arguments et résultats MCP (jusqu'à 16 KiB par événement), chaque
-instantané d'un même appel, et toutes les étapes de chaque sous-agent dans l'historique
-de son parent. La fenêtre d'ouverture (100 événements, 256 KiB) se remplissait de
-détails repliés à l'écran, et il fallait plusieurs allers-retours pour remplir un écran.
-T3 Code, rapide à l'ouverture, retire ces corps à la frontière du wire et les lit au clic.
+Opening a conversation transferred raw tool events: command output, diffs, MCP
+arguments and results (up to 16 KiB per event), every snapshot of the same call,
+and all steps of each subagent in its parent's history. The opening window (100
+events, 256 KiB) filled up with details that were collapsed on screen, and
+multiple round trips were needed to fill one screen. T3 Code, which opens
+quickly, strips these bodies at the wire boundary and reads them on click.
 
-## Décision
+## Decision
 
-La projection reste côté serveur, à la lecture (`crates/installation/src/live/wire.rs`) :
-les événements stockés et le MCP `read_run_history`/`get_run` sont inchangés.
+The projection stays server-side, on read
+(`crates/installation/src/live/wire.rs`): stored events and MCP
+`read_run_history`/`get_run` are unchanged.
 
-- Un appel arrive résumé (`detail_omitted`), avec son dernier instantané seulement et son
-  heure de début (`started_at`). Le lecteur lit l'événement complet par `event-content`
-  quand on ouvre l'appel, et le relit à chaque instantané tant qu'il est ouvert et en cours.
-- Les étapes d'un sous-agent restent hors de l'historique du parent, sauf sa dernière étape
-  et son dernier message. Elles se lisent à l'ouverture par `activity` (index `events_steps`,
-  schéma 44).
-- La fenêtre d'ouverture et les pages anciennes replient les séries d'au moins trois appels
-  terminés que suivent la fin du tour ou le message suivant de la personne en un événement
-  `activity.folded`, déplié par `activity`.
-- La fenêtre d'ouverture remonte jusqu'à cinq messages de la personne ou 300 événements résumés.
-- `GET /api/chats/{id}/opening` permet de lire une conversation à l'avance (survol d'une
-  ligne du Fil sur le web, appui ou voisins du pager sur Android).
+- A call arrives summarized (`detail_omitted`), with only its latest snapshot
+  and its start time (`started_at`). The reader fetches the full event via
+  `event-content` when the call is opened, and refetches it on each snapshot
+  while it is open and running.
+- A subagent's steps stay out of the parent's history, except for its last step
+  and last message. They are read on open via `activity` (`events_steps` index,
+  schema 44).
+- The opening window and older pages fold runs of at least three completed calls
+  followed by the end of the turn or the person's next message into an
+  `activity.folded` event, unfolded via `activity`.
+- The opening window goes back up to five messages from the person or 300
+  summarized events.
+- `GET /api/chats/{id}/opening` allows prefetching a conversation (hovering a
+  row in the Feed on web, press or pager neighbors on Android).
 
-Le web et Android construisent leurs lignes depuis le résumé ; le MCP public et
-`cairn_installation` lisent les mêmes pages avec `read_run_activity`. Les copies locales
-antérieures, qui contiennent les événements complets, sont abandonnées.
+Web and Android build their rows from the summary; public MCP and
+`cairn_installation` read the same pages with `read_run_activity`. Earlier local
+copies, which contain full events, are discarded.
 
-## Conséquences
+## Consequences
 
-- Ouvrir un appel, un sous-agent ou une série repliée demande une lecture réseau.
-- Une conversation outillée s'ouvre sur quelques kilo-octets ; un test de budget
-  (`live/read_tests.rs`) échoue si la fenêtre ou une page ancienne dépasse son budget.
-- Une étape d'un sous-agent imbriqué peut arriver sans son parent dans l'historique ; les
-  lecteurs l'ignorent et la retrouvent en ouvrant le sous-agent.
+- Opening a call, a subagent, or a folded run requires a network read.
+- A tool-heavy conversation opens in a few kilobytes; a budget test
+  (`live/read_tests.rs`) fails if the window or an older page exceeds its
+  budget.
+- A step of a nested subagent may arrive without its parent in history; readers
+  ignore it and retrieve it when opening the subagent.

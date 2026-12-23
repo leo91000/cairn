@@ -1,107 +1,100 @@
-# Partager automatiquement le débit du pool natif
+# Automatically share native pool throughput
 
-Cette décision remplace uniquement les débits fixes de
-[l’ADR-0088 sur les répertoires natifs](0088-native-directories-and-direct-vm-images.md).
-Une exécution seule sur un pool rapide peut utiliser le débit libre. Plusieurs transferts soutenus
-peuvent se partager le plafond collectif de systemd. Une petite lecture
-interactive d’une autre exécution rétablit les plafonds individuels sauf si
-le contrôleur a déjà mesuré un débit suffisant pour un partage à deux.
+This decision supersedes only the fixed rates of
+[ADR-0088 on native directories](0088-native-directories-and-direct-vm-images.md).
+A single execution on a fast pool can use free throughput. Several sustained
+transfers can share systemd's collective cap. A small interactive read from
+another execution restores individual caps unless the controller has already
+measured enough throughput for two-way sharing.
 
-## Choix
+## Choices
 
-Le contrôleur observe les services des exécutions et la charge du disque
-ainsi que celle du loop en accès direct le cas échéant. Il relève progressivement les limites de débit sollicitées
-dans les cgroups du service et de sa slice. Une limite par service couvre tous
-ses descendants, même si une exécution lance plusieurs dizaines de lecteurs.
-Pour le partage ordinaire, la slice reste à son plafond de protection. Pour
-deux ou trois exécutions, le contrôleur divise ce plafond à parts égales
-si chacune utilise durablement au moins 60 % de son débit de protection
-sur deux intervalles consécutifs. La part dépend du nombre de services,
-indépendamment du nombre de processus et de sous-groupes. À partir de quatre
-exécutions, cette part ne dépasse plus la protection individuelle.
+The controller observes execution services and disk load as well as loop load
+under direct access where applicable. It gradually raises requested rate limits
+in the cgroups of the service and its slice. A per-service limit covers all of
+its descendants, even if an execution spawns dozens of readers. For ordinary
+sharing, the slice stays at its protection cap. For two or three executions, the
+controller splits that cap equally if each sustainably uses at least 60% of its
+protection rate over two consecutive intervals. The share depends on the number
+of services, regardless of the number of processes and subgroups. Starting at
+four executions, that share no longer exceeds individual protection.
 
-### Deux exécutions sur un disque rapide
+### Two executions on a fast disk
 
-Deux conversations actives qui lisent régulièrement quelques fichiers peuvent
-empêcher un transfert de profiter du débit libre. Quand le pool et son support
-ont déjà servi le sens demandé à débit élevé, nous autorisons deux services
-à dépasser progressivement le plafond collectif. Un petit lecteur conserve
-sa limite et réduit le plafond du gros transfert. Deux gros transferts se
-partagent le débit à parts égales. Un service qui lit et écrit divise sa part
-entre ces deux usages. Le nombre de processus ne donne aucune part supplémentaire.
+Two active conversations that regularly read a few files can prevent a transfer
+from using free throughput. When the pool and its backing device have already
+served the requested direction at high throughput, we allow two services to
+gradually exceed the collective cap. A small reader keeps its limit and lowers
+the big transfer's cap. Two big transfers share throughput equally. A service
+that both reads and writes splits its share between those two uses. The number
+of processes grants no extra share.
 
-L’estimation expire par sens. Une part importante effectivement consommée
-sur une file calme la renouvelle pour éviter une chute arbitraire au bout
-d’une minute. La pression retire le supplément et invalide l’estimation.
-L’absence de preuve conserve le partage ordinaire, même si les deux services
-démarrent ensemble. Les seuils et limites sont décrits dans le
-[guide des nodes natives](../NATIVE-NODES.md#pool-de-répertoires-locaux).
+The estimate expires per direction. A substantial share actually consumed on a
+calm queue renews it to avoid an arbitrary drop after one minute. Pressure
+removes the extra allowance and invalidates the estimate. Without proof,
+ordinary sharing remains in place, even if both services start together.
+Thresholds and limits are described in the
+[native nodes guide](../NATIVE-NODES.md#local-directory-pool).
 
-### Lectures et écritures simultanées au partage ordinaire
+### Concurrent reads and writes under ordinary sharing
 
-Les plafonds de lecture et d’écriture sont indépendants. Si un service lit
-et que l’autre écrit, ils peuvent emprunter davantage dans leur sens actif.
-Le contrôleur apprend la capacité sans lancer de test. Il retient pendant dix
-secondes la médiane de trois intervalles consécutifs au-dessus de 256 MiB/s
-pour chaque sens en solo. Après deux observations calmes du même partage,
-chacun peut obtenir 40 % du débit le plus faible, dans la limite de 256 MiB/s.
-Les 20 % restants laissent de la marge aux autres usages du support lorsque
-le débit observé est représentatif. Les compteurs du loop et du support
-restent nécessaires. Une saturation détectée entre deux décisions peut
-suspendre les prêts après deux contrôles courts espacés de 4 ms environ.
-Une seule fenêtre peut inclure un retard d’ordonnancement. La réaction
-reste immédiate en cas de pression avec au moins quatre requêtes en vol,
-ou si l’intervalle entre deux mesures atteint 25 ms.
+Read and write caps are independent. If one service reads and the other writes,
+they may borrow more in their active direction. The controller learns capacity
+without running a test. It retains for ten seconds the median of three
+consecutive intervals above 256 MiB/s for each direction when solo. After two
+calm observations of the same sharing state, each can receive 40% of the lower
+rate, capped at 256 MiB/s. The remaining 20% leaves headroom for other uses of
+the backing device when the observed rate is representative. Loop and backing
+device counters remain necessary. Saturation detected between two decisions may
+suspend loans after two short checks spaced about 4 ms apart. A single window
+may include a scheduling delay. The reaction remains immediate under pressure
+with at least four in-flight requests, or if the interval between two
+measurements reaches 25 ms.
 
-Une écriture dans `io.max` peut relancer les deux fenêtres du noyau, même
-si elle ne change qu’un sens. Au partage maximal, les réapplications du
-plafond actif répartissent les requêtes en attente. La slice commune borne
-toujours le sens actif. Une slice par exécution, au-dessus du service, borne
-séparément le sens opposé à 64 MiB/s avant toute réapplication. La branche
-`runner` seule ne couvre pas les conteneurs Docker qui lui sont frères.
-Le nom de la slice reprend l’UUID sans tirets pour créer un seul niveau
-systemd. Le contrôleur retire les limites temporaires encore à leur valeur
-attendue en fin de partage et lors du retour aux protections. L’arrêt ou
-la récupération du service retire la slice vide. Les unités antérieures
-restent identifiables par leur nom de service inchangé.
+A write to `io.max` can restart both kernel windows, even if it only changes one
+direction. At maximum sharing, reapplications of the active cap spread out
+waiting requests. The shared slice always bounds the active direction. A
+per-execution slice, above the service, separately bounds the opposite direction
+at 64 MiB/s before any reapplication. The `runner` branch alone does not cover
+its sibling Docker containers. The slice name reuses the UUID without hyphens
+to create a single systemd level. The controller removes temporary limits still
+at their expected value when sharing ends and when returning to protections.
+Stopping or recovering the service removes the empty slice. Earlier units remain
+identifiable by their unchanged service name.
 
-Un lot d’écriture tamponnée peut attendre derrière la limite avant même
-que `io.stat` signale sa progression. Le passage de `file_writeback` à
-16 MiB ou plus permet à une exécution seule d’emprunter le premier palier
-pendant une seconde au maximum sur ce seul indice. Ce compteur couvre tous
-les périphériques du service. Les hausses du plafond collectif exigent
-toujours une progression sur le pool et son disque.
-La détection prend au moins
-une observation et les requêtes déjà en file peuvent encore retarder un pair.
+A batch of buffered writes may wait behind the limit even before `io.stat`
+reports progress. `file_writeback` reaching 16 MiB or more lets a single
+execution borrow the first step for at most one second on that signal alone.
+This counter covers all devices of the service. Raises to the collective cap
+always require progress on the pool and its disk. Detection takes at least one
+observation and already-queued requests can still delay a peer.
 
-Un changement d’ordonnanceur seul a dégradé la latence sur support lent en VM.
-Réduire la taille maximale des requêtes du loop peut améliorer les mesures,
-mais ce réglage peut survivre au détachement et toucher le prochain utilisateur
-du périphérique. Le partage ne modifie donc aucun réglage de périphérique.
-La borne indépendante de pages sales reste en place.
+Changing the scheduler alone degraded latency on a slow backing device in a VM.
+Lowering the loop's maximum request size can improve measurements, but that
+setting can survive detachment and affect the next user of the device. Sharing
+therefore modifies no device setting. The independent dirty-page bound stays in
+place.
 
-Le démarrage ne lance aucune charge de mesure. Le contrôleur ne persiste aucune
-augmentation dans systemd. En cas de perte du superviseur, `BindsTo` arrête les
-services des exécutions. Si seul le processus du contrôleur disparaît, chaque
-gardien de bail détecte sa disparition par PID et instant de démarrage et engage
-l’arrêt habituel de son exécution sans attendre la prochaine vérification du
-superviseur Python. Le démarrage suivant réapplique le budget collectif avant
-toute admission. Les quotas, la réservation d’espace et les VM conservent
-leurs contrats.
+Startup launches no measurement workload. The controller persists no increases
+in systemd. If the supervisor is lost, `BindsTo` stops the execution services.
+If only the controller process disappears, each lease guardian detects its
+disappearance by PID and start time and begins the usual stop of its execution
+without waiting for the next Python supervisor check. The next startup reapplies
+the collective budget before any admission. Quotas, space reservation, and VMs
+retain their contracts.
 
-### Changement de support du pool
+### Changing the pool's backing device
 
-Systemd enregistre les limites par chemin. Le noyau les applique par numéro
-de périphérique. Après un changement de montage, réappliquer le budget au
-même chemin peut laisser une seconde limite sur le disque hébergeant le
-loop. Le contrôleur interprétait alors l’attente dans le loop comme une
-saturation et suspendait les prêts.
+Systemd records limits by path. The kernel applies them by device number. After
+a mount change, reapplying the budget to the same path can leave a second limit
+on the disk hosting the loop. The controller then interpreted waiting in the
+loop as saturation and suspended loans.
 
-Au démarrage sous le verrou du contrôleur, Cairn vérifie que la slice commune
-vide déclare uniquement ses deux plafonds sur le chemin du pool. Il capture
-les paires historiques de 256 MiB/s sans limite d’IOPS. Après réapplication
-et vérification du budget actuel, il retire seulement les paires inchangées
-sur le support de l’image identifié par le noyau ou sur un loop détaché.
-Une déclaration systemd supplémentaire empêche cette opération. Le nettoyage
-ne touche ni aux files des périphériques ni aux autres cgroups et ne nécessite
-pas de détruire la slice. Un échec laisse la protection conservatrice en place.
+At startup under the controller lock, Cairn verifies that the empty shared
+slice declares only its two caps on the pool path. It captures the historical
+256 MiB/s pairs with no IOPS limit. After reapplying and verifying the current
+budget, it removes only unchanged pairs on the image's backing device identified
+by the kernel or on a detached loop. An additional systemd declaration prevents
+this operation. Cleanup touches neither device queues nor other cgroups and does
+not require destroying the slice. A failure leaves the conservative protection
+in place.

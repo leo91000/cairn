@@ -1,4 +1,4 @@
-> Statut : l’édition des droits des agents n’est plus réservée à l’éditeur d’agent du propriétaire : [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md) l’expose au MCP public, et `cairn_installation` peut la lire et la réduire dans les limites d’ADR-0075.
+> Status: editing agent grants is no longer restricted to the owner's agent editor: [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md) exposes it to public MCP, and `cairn_installation` may read and reduce it within the limits of ADR-0075.
 
 # Generic plugin OAuth, private transfers and Gmail
 

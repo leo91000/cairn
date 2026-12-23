@@ -104,6 +104,23 @@ failed copy removes its files before its reservation. After a crash, startup
 removes unfinished builds and every unclaimed spare. A spare whose deletion
 failed can no longer be claimed; the next catalogue refresh deletes it again.
 
+### Prepared environment outcomes
+
+`spare` in a bootstrap observation tells whether a first start claimed a prepared
+environment. It is absent when the conversation already had storage or its plan
+names no project archives.
+
+| Value | Meaning |
+| --- | --- |
+| `hit` | The start was admitted to claim a ready spare. |
+| `no_spare` | No spare exists for these projects: not prepared yet, no room, or an ext4 pool. |
+| `revision_mismatch` | A ready spare has the same projects at another revision. |
+| `disk_size_mismatch` | A ready spare has this revision, but its base does not fit this grant. |
+| `claimed` | An earlier start took the spare and its replacement is not ready. |
+
+`/health` counts the retained observations by value in
+`bootstrapObservation.firstStartsBySpare`.
+
 ## Reproducible measurements
 
 Use a disposable Linux host with root, XFS and ext4 project quotas, and the

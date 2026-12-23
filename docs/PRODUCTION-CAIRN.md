@@ -27,7 +27,7 @@ Infrastructure changes have their own scope and are not part of a routine releas
    jobs. Historical reuse requires a single compatible schema-3 record covering
    both digests, the exact tree and [tool versions](CLI-UPDATES.md).
    Android reuse requires the exact commit, version and build configuration.
-   Prepare notes in a draft release if needed. The Android workflow signs the validated APK,
+   Prepare release notes in English in a draft release if needed. The Android workflow signs the validated APK,
    attaches it and its update manifest, then publishes the release atomically.
    Leave the draft unpublished until that workflow completes.
 3. **Follow automatic deployment.** The production job first checks that
@@ -116,30 +116,30 @@ remain necessary; historical production shapes also need this private check.
 This rehearsal does not replace the pre-upgrade backup or the post-deployment
 readiness checks. It creates no automatic release archive or restore point.
 
-## Réinstallation complète
+## Full reinstall
 
-Cette procédure destructive est réservée à une demande explicite d’effacement et
-de réinstallation. Les mises à jour ordinaires suivent la procédure de sauvegarde
-et de migration ci-dessus. Ne pas l’utiliser pour réparer un échec de migration en conservant
-les données.
+This destructive procedure is reserved for an explicit request to wipe and
+reinstall. Ordinary upgrades follow the backup and migration procedure above. Do
+not use this to recover from a failed migration while preserving data.
 
-1. Arrêter les timers de mise à jour, le manager, le runner et toutes les nodes.
-   Supprimer les conteneurs de l’installation avec `docker compose down`, avant
-   d’effacer leur configuration Compose.
-2. Pour une ancienne installation qui utilisait S3, vider son bucket externe,
-   versions et marqueurs de suppression compris, et arrêter et supprimer son
-   éventuel conteneur Garage conservé. Supprimer toute la racine de l’installation
-   (`/var/lib/cairn-installation` par défaut), dont `installation.json`, la
-   configuration Compose et de mise à jour, `data`, `home`, `workspaces`,
-   `runner-state` et, s’il existe encore, `garage`. Cela efface les anciens objets
-   Garage, les anciennes images sélectionnées, l’identité et les secrets. Effacer également
-   la configuration et tout l’état local de chaque node (disques, journaux et caches).
-3. Réinstaller dans des racines vides avec les images et binaires de la même
-   release, selon [l’installation](INSTALLATION.md), puis revendiquer l’installation.
-4. Reconnecter les comptes et plugins, réimporter les projets et vérifier une nouvelle
-   conversation. Les anciennes conversations et identités ne sont pas récupérées.
+1. Stop the update timers, the manager, the runner and all nodes. Remove the
+   installation containers with `docker compose down` before deleting their
+   Compose configuration.
+2. For an older installation that used S3, empty its external bucket, including
+   versions and delete markers, and stop and remove any retained Garage
+   container. Delete the entire installation root (`/var/lib/cairn-installation`
+   by default), including `installation.json`, the Compose and updater
+   configuration, `data`, `home`, `workspaces`, `runner-state` and, if it still
+   exists, `garage`. This deletes old Garage objects, old selected images, the
+   identity and secrets. Also delete the configuration and all local state on
+   each node (disks, journals and caches).
+3. Reinstall into empty roots with the images and binaries from the same
+   release, following [installation](INSTALLATION.md), then claim the
+   installation.
+4. Reconnect accounts and plugins, reimport projects and verify a new
+   conversation. Old conversations and identities are not recovered.
 
-L’effacement de Beacon est une opération distincte ; cette procédure ne l’autorise pas.
+Wiping Beacon is a separate operation; this procedure does not authorize it.
 
 ## Installation updates and temporary offline status
 

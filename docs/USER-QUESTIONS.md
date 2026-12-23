@@ -1,153 +1,145 @@
-# Enrichissement des questions d’un agent
+# Enhancing agent questions
 
-Cadrage et synthèse validés par le propriétaire le 27 octobre 2026. Ce document
-décrit le comportement attendu de l’implémentation, indépendamment de son
-déploiement.
+Scoping and synthesis approved by the owner on October 27, 2026. This document
+describes the expected implementation behavior, independent of deployment.
 
-## Périmètre confirmé
+## Confirmed scope
 
-Les questions des conversations Cairn permettent de sélectionner plusieurs choix
-et d’y ajouter un commentaire de réponse. Ces possibilités sont communes à Codex,
-Claude Code et OpenCode, avec une présentation native sur le web et Android.
-Les opérations correspondantes conservent la parité avec le MCP public et
-`cairn_installation`, ainsi que leurs contrôles d’autorisation.
+Questions in Cairn conversations support selecting multiple choices and adding an
+answer comment. These capabilities are common to Codex, Claude Code, and
+OpenCode, with native presentation on web and Android. The corresponding
+operations maintain parity with public MCP and `cairn_installation`, along with
+their authorization checks.
 
-## Décisions confirmées
+## Confirmed decisions
 
-- L’agent choisit le mode unique ou multiple pour chaque question. Le choix unique
-  reste le mode par défaut.
-- En mode multiple, l’agent peut préciser un minimum ou un maximum de choix.
-- Un commentaire de réponse facultatif accompagne un choix unique ou plusieurs
-  choix. Écrire ce commentaire ne désélectionne pas les choix retenus.
-- Une réponse uniquement en texte libre reste possible lorsque les propositions
-  ne conviennent pas.
-- Une recommandation est signalée visuellement, sans présélection. La personne
-  effectue elle-même sa sélection et envoie explicitement sa réponse.
-- Les bornes concernent uniquement les choix cochés. Un commentaire ne compte pas
-  comme un choix et ne compense pas une sélection insuffisante ; une réponse
-  uniquement en texte libre reste acceptée.
-- Un groupe est envoyé en une fois, avec une réponse à chaque question. Une
-  question vide empêche l’envoi. Retirer une demande obsolète reste distinct de
-  répondre.
-- La réponse transmise à l’agent distingue les choix sélectionnés du commentaire.
-- Un outil géré par Cairn porte le contrat commun aux trois agents de code. La
-  compatibilité des anciens appels à cet outil n’est pas une exigence : le
-  propriétaire préfère un contrat solide à une couche de transition, puisqu’il
-  n’a pas de clients à préserver.
-- L’outil crée le questionnaire et retourne immédiatement son identifiant.
-  L’agent poursuit un travail indépendant ou termine son tour en attendant la réponse. Le questionnaire reste disponible entre les
-  tours ; l’envoi des réponses reprend la conversation ou rejoint son exécution
-  en cours.
-- L’historique des anciens échanges reste lisible. Les anciens questionnaires
-  encore en attente sont retirés au passage au nouveau format, sans conversion ;
-  l’agent peut les reposer si nécessaire.
-- Une réponse envoyée est figée. Un changement d’avis se formule dans un nouveau
-  message, sans modifier rétroactivement la réponse reçue par l’agent.
-- Le nouvel outil Cairn est le seul chemin de questionnement. Les outils natifs
-  sont désactivés lorsque le moteur le permet. Un appel natif résiduel est refusé
-  avec une indication d’utiliser l’outil Cairn, sans maintien d’un second contrat.
-- Un résultat `blocked` conserve les questionnaires en attente. La fin d’un tour
-  vaut achèvement sans déclaration
-  ([ADR-0099](adr/0099-implicit-completion.md)) : sans résultat ni attente
-  programmée, elle retire les questionnaires posés avant le début du tour et
-  conserve ceux du tour ; un tour de plan les garde tous. L’agent retire
-  lui-même une question du tour devenue inutile. Un résultat `completed`
-  explicite, déclaré pour lever un blocage du même tour, retire encore les
-  questionnaires en attente. Un retrait manuel reste possible et ne constitue
-  jamais une réponse ni une autorisation.
+- The agent chooses single or multiple mode for each question. Single choice
+  remains the default mode.
+- In multiple mode, the agent may specify a minimum or maximum number of choices.
+- An optional answer comment accompanies a single choice or multiple choices.
+  Writing this comment does not deselect chosen options.
+- A free-text-only answer remains possible when the suggested options do not fit.
+- A recommendation is indicated visually, without preselection. The person makes
+  their own selection and explicitly submits their answer.
+- Bounds apply only to checked choices. A comment does not count as a choice and
+  does not make up for an insufficient selection; a free-text-only answer remains
+  accepted.
+- A group is submitted all at once, with an answer to each question. An empty
+  question blocks submission. Withdrawing an obsolete request remains distinct
+  from answering.
+- The answer sent to the agent distinguishes selected choices from the comment.
+- A Cairn-managed tool carries the contract common to the three coding agents.
+  Compatibility with old calls to this tool is not a requirement: the owner
+  prefers a solid contract over a transition layer, since there are no clients to
+  preserve.
+- The tool creates the questionnaire and immediately returns its ID. The agent
+  continues independent work or ends its turn while waiting for the answer. The
+  questionnaire remains available across turns; submitting answers resumes the
+  conversation or joins its in-flight execution.
+- History of older exchanges remains readable. Old pending questionnaires are
+  withdrawn when moving to the new format, without conversion; the agent can ask
+  them again if needed.
+- A submitted answer is immutable. Changing your mind is expressed in a new
+  message, without retroactively altering the answer the agent received.
+- The new Cairn tool is the only questioning path. Native tools are disabled
+  where the engine allows it. A residual native call is refused with guidance to
+  use the Cairn tool, without maintaining a second contract.
+- A `blocked` outcome preserves pending questionnaires. The end of a turn counts
+  as completion without a declaration
+  ([ADR-0099](adr/0099-implicit-completion.md)): without an outcome or scheduled
+  wait, it withdraws questionnaires asked before the turn began and keeps those
+  from the turn; a plan turn keeps all of them. The agent itself withdraws a
+  question from the turn that became unnecessary. An explicit `completed`
+  outcome, declared to clear a block in the same turn, still withdraws pending
+  questionnaires. Manual withdrawal remains possible and never constitutes an
+  answer or authorization.
 
-Exemple : sélectionner « Android » et « Web », puis ajouter « Android en
-priorité ».
+Example: select "Android" and "Web", then add "Android first".
 
-Le vocabulaire de référence figure dans [CONTEXT.md](../CONTEXT.md). Le choix d’un
-outil commun est enregistré dans
-[l’ADR-0074](adr/0074-common-agent-question-tool.md).
+Reference vocabulary appears in [CONTEXT.md](../CONTEXT.md). The choice of a
+common tool is recorded in
+[ADR-0074](adr/0074-common-agent-question-tool.md).
 
-## Validation du cadrage
+## Scope approval
 
-Les arbitrages fonctionnels et la synthèse d’ensemble sont confirmés.
+Functional trade-offs and the overall synthesis are confirmed.
 
-## Exemples d’acceptation
+## Acceptance examples
 
-| Situation | Résultat attendu |
+| Situation | Expected result |
 | --- | --- |
-| Question sans mode explicite | Choix unique, sans présélection |
-| Choisir « Android » et « Web », puis écrire « Android en priorité » | Les deux choix sont conservés et le commentaire est transmis séparément |
-| Question à choix unique avec commentaire | Un seul choix sélectionné, plus le commentaire facultatif |
-| Deux choix minimum, un choix coché et un commentaire | Envoi refusé tant que la sélection reste insuffisante |
-| Deux choix minimum, aucun choix et une réponse en texte libre | Réponse acceptée |
-| Au moins une question du groupe entièrement vide | Envoi du groupe refusé |
-| Une option recommandée | Indication visible, aucune sélection automatique |
-| Création d’un questionnaire | Identifiant retourné immédiatement ; réponse possible plus tard |
-| Fin de tour ou changement d’agent de code pendant l’attente | Questionnaire Cairn toujours disponible |
-| Tour suivant terminé sans résultat ni attente programmée | Retrait des questionnaires des tours précédents |
-| Résultat `completed` explicite avec des questionnaires en attente | Retrait des questionnaires sans réponse ni accord implicite |
-| Répétition de la même requête de création ou d’envoi | Pas de questionnaire ni de réponse en double |
-| Correction après envoi | Nouveau message ; la réponse déjà envoyée reste figée |
+| Question without an explicit mode | Single choice, no preselection |
+| Select "Android" and "Web", then write "Android first" | Both choices are kept and the comment is sent separately |
+| Single-choice question with a comment | A single choice selected, plus the optional comment |
+| Minimum two choices, one choice checked and a comment | Submission refused while the selection remains insufficient |
+| Minimum two choices, no choice checked and a free-text answer | Answer accepted |
+| At least one question in the group completely empty | Group submission refused |
+| A recommended option | Visible indication, no automatic selection |
+| Creating a questionnaire | ID returned immediately; answerable later |
+| Turn end or coding agent change while waiting | Cairn questionnaire still available |
+| Subsequent turn finished with no outcome or scheduled wait | Questionnaires from previous turns withdrawn |
+| Explicit `completed` outcome with pending questionnaires | Questionnaires withdrawn with no implicit answer or agreement |
+| Repeating the same create or submit request | No duplicate questionnaire or answer |
+| Correction after submission | New message; the already-submitted answer remains immutable |
 
-## Contraintes de livraison
+## Delivery constraints
 
-- Distinguer les questionnaires Cairn des requêtes natives : la fermeture d’une
-  requête native, une fin de tour ou un changement d’agent de code ne doit pas
-  retirer un questionnaire Cairn qui attend toujours une réponse.
-- Livrer les choix et le commentaire aux trois agents de code, y compris après
-  une reprise de conversation, sans dépendre d’un identifiant de requête native.
-- Vérifier la validation côté serveur des modes, des bornes et des réponses,
-  ainsi que l’absence de double création ou de double livraison lors d’une
-  répétition de requête.
-- Conserver les contrôles d’autorisation, le retrait sans réponse implicite et
-  les règles de confidentialité existantes.
-- Vérifier les mêmes cas de sélection et de commentaire sur web, Android, MCP
-  public et `cairn_installation`.
-- Exposer aussi le retrait via le MCP public et `cairn_installation` pour respecter
-  la parité de cette capacité avec les interfaces.
+- Distinguish Cairn questionnaires from native requests: closing a native
+  request, a turn end, or a coding agent change must not withdraw a Cairn
+  questionnaire still waiting for an answer.
+- Deliver choices and the comment to all three coding agents, including after a
+  conversation resume, without depending on a native request ID.
+- Verify server-side validation of modes, bounds, and answers, as well as the
+  absence of duplicate creation or duplicate delivery on request retry.
+- Preserve existing authorization checks, withdrawal without implicit answer, and
+  privacy rules.
+- Verify the same selection and comment cases on web, Android, public MCP, and
+  `cairn_installation`.
+- Also expose withdrawal via public MCP and `cairn_installation` to maintain
+  parity for this capability with the interfaces.
 
-## Contrat livré
+## Delivered contract
 
-`cairn_workspace.ask_questions` reçoit un `requestId` UUID et une liste de
-`questions`. Chaque champ possède un identifiant, un titre, un mode `single` ou
-`multiple`, des bornes facultatives et des options identifiées. Une option peut
-porter une description et une recommandation explicite. Répéter le même
-`requestId` avec le même contenu retourne le même questionnaire ; le réutiliser
-avec un contenu différent est refusé.
+`cairn_workspace.ask_questions` accepts a UUID `requestId` and a list of
+`questions`. Each field has an ID, a title, a `single` or `multiple` mode,
+optional bounds, and identified options. An option may carry a description and an
+explicit recommendation. Repeating the same `requestId` with the same content
+returns the same questionnaire; reusing it with different content is refused.
 
-Le questionnaire contient au plus 20 champs, chacun avec au plus 30 options, et
-sa représentation JSON normalisée ne dépasse pas 64 Kio. Chaque commentaire est
-limité à 10 000 caractères. La réponse conserve, pour chaque champ, `selected`
-(identifiants des options) et `comment` séparément. Les libellés des options
-sélectionnées accompagnent aussi le message transmis à l’agent.
+The questionnaire contains at most 20 fields, each with at most 30 options, and
+its canonical JSON representation does not exceed 64 KiB. Each comment is limited
+to 10,000 characters. The answer stores, for each field, `selected` (option IDs)
+and `comment` separately. The labels of selected options also accompany the
+message sent to the agent.
 
-Les réponses sont validées côté serveur, indépendamment de l’interface utilisée.
-Les réponses longues respectant ce contrat ne passent pas par la limite de
-50 000 caractères des messages ordinaires. Leur livraison utilise les mêmes
-accusés de réception et les mêmes protections de confidentialité que la
-conversation.
+Answers are validated server-side, regardless of the interface used. Long answers
+matching this contract do not pass through the 50,000-character limit for
+ordinary messages. Their delivery uses the same acknowledgments and privacy
+protections as the conversation.
 
-## Vérification de l’implémentation
+## Implementation verification
 
-Validation locale le 28 octobre 2026 :
+Local validation on October 28, 2026:
 
-- `pnpm check` : 83 fichiers de tests, 655 tests, vérification TypeScript et build.
-- Suite backend du workspace exécutée avec le lanceur isolant les identifiants
-  réels. Après adaptation des tests de l’ancien contrat, la bibliothèque
-  installation passe ses 635 tests et la suite worker ses 40 tests. Le seul
-  écart de permissions de fichiers a été reproduit avec le masque restrictif du
-  processus, puis vérifié avec le masque standard `0022`, sans modification du
-  comportement de transfert.
-- Clippy du workspace avec tous les targets et avertissements traités en erreurs.
-- Tests navigateur des questionnaires sous Chromium et WebKit, ainsi que les
-  parcours des trois agents. Les suites Claude Code et OpenCode passent leurs
-  18 parcours.
-- Android : formatage, tests unitaires et lint ; les deux scénarios de retrait
-  et de choix multiples avec commentaire passent aussi sur émulateur Android 16.
-- Revue du contrat et revue des standards : aucune remarque ouverte.
+- `pnpm check`: 83 test files, 655 tests, TypeScript check, and build.
+- Workspace backend suite run with the launcher isolating real credentials. After
+  adapting tests for the old contract, the installation library passes its 635
+  tests and the worker suite passes its 40 tests. The only file-permission
+  mismatch was reproduced with the process's restrictive umask, then verified
+  with the standard `0022` umask, without changing transfer behavior.
+- Clippy on the workspace with all targets and warnings treated as errors.
+- Browser tests for questionnaires under Chromium and WebKit, as well as the
+  three agents' flows. The Claude Code and OpenCode suites pass their 18 flows.
+- Android: formatting, unit tests, and lint; the two scenarios for withdrawal and
+  multiple choice with a comment also pass on an Android 16 emulator.
+- Contract review and standards review: no open remarks.
 
-Ces résultats concernent le code local et les simulateurs de moteurs utilisés
-par les tests ; ils ne constituent pas une validation de déploiement.
+These results concern local code and the engine simulators used by the tests;
+they do not constitute deployment validation.
 
-## Référence avant cette évolution
+## Reference before this change
 
-L’ancien contrat limitait chaque réponse à une seule chaîne non vide. Le web et
-Android présentaient des choix uniques et du texte libre mutuellement exclusifs.
-Le serveur exigeait déjà une réponse pour chaque question du groupe avant son
-envoi ; cette dernière règle est conservée.
+The old contract limited each answer to a single non-empty string. Web and
+Android presented single choices and free text as mutually exclusive. The server
+already required an answer for each question in the group before submitting it;
+this last rule is preserved.

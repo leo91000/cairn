@@ -1,4 +1,4 @@
-> Statut : Remplacée par [ADR-0083](0083-local-conversation-disks-without-s3.md) pour le budget de synchronisation et la lecture de blocs distants ; le cache mémoire partagé de blocs vérifiés et le cache des enregistrements du journal restent applicables.
+> Status: Superseded by [ADR-0083](0083-local-conversation-disks-without-s3.md) for the synchronization budget and remote block reads; the shared verified block memory cache and the journal record cache remain applicable.
 
 # Verified block cache and active synchronization budget
 

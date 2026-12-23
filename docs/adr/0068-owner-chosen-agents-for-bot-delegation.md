@@ -1,4 +1,4 @@
-> Statut : Remplacée par [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md) : la délégation externe disparaît au profit de règles de hook qui agissent avec l’autorité de leur créateur.
+> Status: Superseded by [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md): external delegation is replaced by hook rules that act with their creator's authority.
 
 # Owner-chosen agents for bot delegation
 

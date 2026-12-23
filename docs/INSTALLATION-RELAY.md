@@ -234,7 +234,7 @@ list while visible, with backoff when the Beacon is unavailable.
 The same list and account session expose `updateRequired`. An incompatible Hello
 persists this state even after the refused socket closes or the beacon process
 restarts; a compatible authenticated Hello clears it. The web displays
-**Mise à jour nécessaire** and replaces the inaccessible workspace with that
+**Update required** and replaces the inaccessible workspace with that
 explanation. The selector and account actions remain available. Only the current
 version is accepted for API requests, streams, push and direct control.
 

@@ -63,7 +63,7 @@ follow-up responses are pending. This SDK work remains part of the
 running conversation. Ambient watchers do not keep a run open.
 When Claude finishes responding and only those tasks keep the run open, Cairn emits
 `turn.waiting` with each task's description, and an empty list once they finish.
-The conversation then shows « Veille » instead of the working indicator, and the
+The conversation then shows "Idle" instead of the working indicator, and the
 activity heartbeat reports `waiting_for_background` with the number of tasks.
 Completion receipts record acknowledged requests and prevent completed messages
 from being repeated after a restart.

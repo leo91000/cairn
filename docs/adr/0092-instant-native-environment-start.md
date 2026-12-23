@@ -150,7 +150,7 @@ active. With five projects, none of 46 observed first starts found a spare.
   keeps it. Separate bases per grant size had no spare and competed for the cache.
 
 A start reports whether it claimed a spare and, if not, why; see
-[bootstrap observations](../NATIVE-BOOTSTRAP-OBSERVATION.md).
+[prepared environment outcomes](../NATIVE-BASES.md#prepared-environment-outcomes).
 
 Turning the previous revision's spare into the new one was considered and
 rejected. The verified new base must exist first in either case. Once it does,
