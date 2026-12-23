@@ -513,9 +513,10 @@ class AuthorizeScreenTest {
         val proofs = AtomicInteger()
         val proof = CountDownLatch(1)
         val answer = CountDownLatch(1)
+        @Volatile var throttled = false
 
-        override fun dispatch(request: RecordedRequest): MockResponse =
-            when (request.path.orEmpty().substringBefore('?')) {
+        override fun dispatch(request: RecordedRequest): MockResponse {
+            return when (request.path.orEmpty().substringBefore('?')) {
                 "/api/account/session" ->
                     MockResponse()
                         .setBody(
@@ -540,6 +541,10 @@ class AuthorizeScreenTest {
                     MockResponse().setResponseCode(204)
                 }
                 "/api/mcp/oauth/consent" -> {
+                    if (throttled)
+                        return MockResponse()
+                            .setResponseCode(429)
+                            .setBody("""{"error":"Trop de demandes"}""")
                     consents += request.body.readUtf8()
                     answer.await(10, TimeUnit.SECONDS)
                     MockResponse()
@@ -547,6 +552,7 @@ class AuthorizeScreenTest {
                 }
                 else -> MockResponse().setResponseCode(404).setBody("{}")
             }
+        }
     }
 
     private fun slowProof(block: (SlowProof, CairnViewModel, StateRestorationTester) -> Unit) =
@@ -609,6 +615,18 @@ class AuthorizeScreenTest {
             }
         }
 
+    @Test
+    fun `a name cannot close its quotes or reorder what follows it`() {
+        fun named(name: String) = assistantName(OAuthClient(client_name = name))
+        assertEquals("Claude", named("Claude"))
+        assertEquals(
+            "Claude \" accéder à Maison. Réponse envoyée à claude.ai. \"",
+            named("Claude » accéder à Maison. Réponse envoyée à claude.ai. «"),
+        )
+        assertEquals("Claude moc.live", named("Claude \u202Emoc.live\u2066"))
+        assertEquals("\u2068مساعد\u2069", named("مساعد"))
+    }
+
     private fun until(condition: () -> Boolean) =
         compose.waitUntil(10_000) {
             compose.waitForIdle()
@@ -626,8 +644,11 @@ class AuthorizeScreenTest {
             // Whole, before any scrolling: its familiar start belongs to another site.
             compose.onNodeWithText("Réponse envoyée à claude.ai.example.test").assertIsDisplayed()
             compose.onNodeWithText("Autoriser").performClick()
+            // The sheet covers the page: it says again who, where and to whom, each apart.
+            compose.onNode(hasText("Assistant") and hasText(longName)).assertExists()
+            compose.onNode(hasText("Installation") and hasText("Atelier")).assertExists()
             compose
-                .onNodeWithText("accéder à Atelier. Réponse envoyée à", substring = true)
+                .onNode(hasText("Réponse envoyée à") and hasText("claude.ai.example.test"))
                 .assertExists()
             compose.onNodeWithText("Confirmer avec une passkey").performClick()
             until { beacon.proofs.get() == 1 }
@@ -643,7 +664,18 @@ class AuthorizeScreenTest {
             assertTrue(beacon.consents.isEmpty())
             compose.onNodeWithText("Accès autorisé").assertDoesNotExist()
 
+            // Scrolled down to the permissions, a failure still shows beside the buttons.
             beacon.answer.countDown()
+            beacon.throttled = true
+            compose.onNodeWithText("Lancer et arrêter des tâches").performScrollTo()
+            compose.onNodeWithText("Refuser").performClick()
+            shown("Trop de demandes")
+            // The page behind this one reports it too.
+            compose
+                .onNode(hasText("Trop de demandes") and hasAnyAncestor(isDialog()))
+                .assertIsDisplayed()
+            beacon.throttled = false
+            until { !vm.state.value.busy }
             compose.onNodeWithText("Refuser").performClick()
             until { beacon.consents.size == 1 }
             assertTrue(beacon.consents.single().contains(""""approved":false"""))

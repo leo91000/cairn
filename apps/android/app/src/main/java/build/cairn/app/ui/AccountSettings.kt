@@ -225,6 +225,7 @@ internal fun ConfirmIdentitySheet(
     passkey: Boolean,
     credentials: CairnCredentials,
     text: String,
+    details: @Composable ColumnScope.() -> Unit = {},
     close: () -> Unit,
     confirmed: suspend CairnViewModel.() -> Unit,
 ) {
@@ -258,6 +259,7 @@ internal fun ConfirmIdentitySheet(
                 )
             }
             AuthTitle("C’est bien vous ?", text, style = MaterialTheme.typography.headlineSmall)
+            details()
             ConnectionFeedbackNotice()
             state.error?.let { ErrorNotice(it, vm::clearMessage) }
             val sent = challenge

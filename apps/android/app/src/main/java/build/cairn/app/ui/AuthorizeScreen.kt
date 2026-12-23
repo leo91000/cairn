@@ -28,6 +28,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
 import build.cairn.app.data.*
 import kotlinx.coroutines.flow.first
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 private data class ScopePresentation(
@@ -189,6 +190,12 @@ internal fun AuthorizeScreen(
         installations.firstOrNull { it.id == (completed?.installationId ?: selectedInstallationId) }
             ?: installations.firstOrNull().takeIf { completed == null }
     val deciding = details != null && completed == null && !editingUrl
+    val feedback =
+        @Composable {
+            if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            // The sheet shows its own failures.
+            if (!confirming) state.error?.let { ErrorNotice(it, vm::clearMessage) }
+        }
     AuthPage(
         header = {
             if (close != null)
@@ -202,6 +209,8 @@ internal fun AuthorizeScreen(
                     Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    // Beside the buttons, which work wherever the page is scrolled.
+                    feedback()
                     // Whatever is scrolled away, nobody approves without seeing where it leads.
                     SmallPrint("Réponse envoyée à ${recipient(details.client.redirect_uri)}")
                     val refuse =
@@ -224,7 +233,7 @@ internal fun AuthorizeScreen(
                                 decide(true, chosen?.id.orEmpty())
                             }
                         }
-                    if (LocalDensity.current.fontScale > 1.5f) {
+                    if (LocalDensity.current.fontScale > 1.3f) {
                         approve()
                         refuse(Modifier.fillMaxWidth())
                     } else
@@ -266,11 +275,12 @@ internal fun AuthorizeScreen(
             }
         },
     ) {
-        if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        // The sheet shows its own failures.
-        if (!confirming)
-            state.error?.let {
-                Box(Modifier.padding(vertical = 8.dp)) { ErrorNotice(it, vm::clearMessage) }
+        if (!deciding)
+            Column(
+                Modifier.padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                feedback()
             }
         when {
             details == null || editingUrl ->
@@ -307,7 +317,16 @@ internal fun AuthorizeScreen(
             credentials,
             text =
                 (if (proofExpired) "Votre confirmation a expiré. " else "") +
-                    "Confirmez votre identité pour laisser « ${reviewed.preview.client.client_name} » accéder à ${chosen.name}. Réponse envoyée à ${recipient(reviewed.preview.client.redirect_uri)}.",
+                    "Confirmez votre identité pour accorder cet accès.",
+            details = {
+                // Apart from each other: a client names itself, and could write a sentence.
+                Fact("Assistant", assistantName(reviewed.preview.client))
+                Fact("Installation", chosen.name)
+                Fact(
+                    "Réponse envoyée à",
+                    recipient(reviewed.preview.client.redirect_uri),
+                )
+            },
             close = { confirming = false },
         ) {
             // The proof stands, but closing the sheet meanwhile gave the approval up.
@@ -399,7 +418,7 @@ private fun Request(
         // Client names are self-declared: an initial, never a brand mark.
         Mark(MaterialTheme.colorScheme.surfaceContainerHigh, outlined = false) {
             Text(
-                initial(client.client_name),
+                initial(assistantName(client)),
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold,
             )
@@ -413,7 +432,7 @@ private fun Request(
         Mark(MaterialTheme.colorScheme.surface, outlined = true) { CairnStones(3, 42.dp) }
     }
     AuthTitle(
-        "Laisser « ${client.client_name} » accéder à ${chosen?.name ?: "Cairn"} ?",
+        "Laisser « ${assistantName(client)} » accéder à ${chosen?.name ?: "Cairn"} ?",
         "Nom déclaré par l’assistant, non vérifié par Cairn.",
     )
 
@@ -526,6 +545,9 @@ private fun InstallationChoice(
                         Box {
                             SignalButton(
                                 "Changer",
+                                Modifier.semantics {
+                                    contentDescription = "Changer d’installation"
+                                },
                                 container = MaterialTheme.colorScheme.surfaceContainerHigh,
                                 content = MaterialTheme.colorScheme.onSurface,
                                 enabled = !busy,
@@ -570,9 +592,39 @@ private fun presence(installation: Installation) =
 private fun destination(uri: String) =
     "Destination · ${if (isLocalMcpRedirect(uri)) "application locale" else "HTTPS"}"
 
+/**
+ * The name a client gave itself, unable to close our quotes or to reorder the text around it.
+ * Bidirectional controls go; a name written from right to left is isolated.
+ */
+internal fun assistantName(client: OAuthClient): String {
+    val name =
+        client.client_name
+            .filterNot {
+                it == '\u061C' ||
+                    it in '\u200E'..'\u200F' ||
+                    it in '\u202A'..'\u202E' ||
+                    it in '\u2066'..'\u2069'
+            }
+            .replace(Regex("[«»]"), "\"")
+    val rightToLeft = name.any {
+        Character.getDirectionality(it) in
+            listOf(
+                Character.DIRECTIONALITY_RIGHT_TO_LEFT,
+                Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC,
+            )
+    }
+    return if (rightToLeft) "\u2068$name\u2069" else name
+}
+
 /** Who gets the answer: never shortened, since a familiar start can hide another site. */
 private fun recipient(uri: String): String {
-    val host = uri.toHttpUrlOrNull()?.host ?: uri
+    val address = uri.toHttpUrlOrNull()
+    val host =
+        when {
+            address == null -> uri
+            address.port == HttpUrl.defaultPort(address.scheme) -> address.host
+            else -> "${address.host}:${address.port}"
+        }
     return if (isLocalMcpRedirect(uri)) "une application locale ($host)" else host
 }
 
@@ -622,7 +674,7 @@ private fun Decision(completed: CompletedMcpConsent, installation: String?) {
         )
     }
     Column(Modifier.padding(top = 20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Fact("Assistant", client.client_name)
+        Fact("Assistant", assistantName(client))
         installation?.let { Fact("Installation", it) }
         Fact(
             if (approved) "Il peut" else "Il demandait",
