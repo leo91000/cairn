@@ -492,7 +492,9 @@ Sign-in methods offers the same control for both registration and removal,
 including email confirmation on browsers without WebAuthn support. Sharing,
 personal token creation, MCP consent and active sessions offer it too. The forms
 preserve invitation addresses, token names/permissions and the selected
-installation, and verification never automatically repeats an operation.
+installation, and on the web verification never automatically repeats an operation.
+On Android, changing a sign-in method goes on by itself once the identity asked for
+it is confirmed; closing the confirmation gives the change up.
 Signing out the current device, denying consent, cancelling an invitation,
 leaving an installation and revoking an existing grant do not require this proof.
 

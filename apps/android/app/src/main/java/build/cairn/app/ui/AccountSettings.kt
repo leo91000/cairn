@@ -107,6 +107,7 @@ fun AccountSettings(vm: CairnViewModel, state: Workspace) {
                 "Créer une passkey",
                 "Avec l’empreinte, le visage ou le code du téléphone",
                 leading = { RowMark(CairnIcons.Key) },
+                enabled = !state.busy,
             ) {
                 naming = true
             }
@@ -116,6 +117,7 @@ fun AccountSettings(vm: CairnViewModel, state: Workspace) {
             SignalRow(
                 "Associer ${provider.label}",
                 leading = { ProviderMark(provider) },
+                enabled = !state.busy,
             ) {
                 change { signIn(provider, credentials) }
             }
@@ -130,6 +132,7 @@ fun AccountSettings(vm: CairnViewModel, state: Workspace) {
             "Confirmer mon identité",
             "Demandé avant un changement sensible, comme réactiver les notifications push",
             leading = { RowMark(CairnIcons.Shield) },
+            enabled = !state.busy,
         ) {
             vm.clearMessage()
             confirming = true
@@ -153,7 +156,7 @@ fun AccountSettings(vm: CairnViewModel, state: Workspace) {
         }
     }
     if (naming)
-        PasskeyNameDialog(close = { naming = false }) { label ->
+        PasskeyNameDialog(state.busy, close = { naming = false }) { label ->
             naming = false
             change {
                 createAccountPasskey(label, credentials)
@@ -185,7 +188,7 @@ private fun ProviderMark(provider: AccountProvider) {
 }
 
 @Composable
-private fun PasskeyNameDialog(close: () -> Unit, create: (String) -> Unit) {
+private fun PasskeyNameDialog(busy: Boolean, close: () -> Unit, create: (String) -> Unit) {
     var label by remember { mutableStateOf(DEFAULT_PASSKEY_NAME) }
     AlertDialog(
         onDismissRequest = close,
@@ -199,7 +202,9 @@ private fun PasskeyNameDialog(close: () -> Unit, create: (String) -> Unit) {
             )
         },
         confirmButton = {
-            TextButton(onClick = { create(label) }, enabled = label.isNotBlank()) { Text("Créer") }
+            TextButton(onClick = { create(label) }, enabled = !busy && label.isNotBlank()) {
+                Text("Créer")
+            }
         },
         dismissButton = { TextButton(onClick = close) { Text("Annuler") } },
     )
@@ -238,6 +243,11 @@ private fun ConfirmIdentitySheet(
             state.error?.let { ErrorNotice(it, vm::clearMessage) }
             val sent = challenge
             if (sent != null) {
+                Text(
+                    "Utilisez le code du dernier e-mail. Cairn en envoie un nouveau après l’expiration du précédent.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 OtpCodeField("Code de confirmation", code, { code = it }, enabled = !state.busy)
                 SignalButton(
                     "Confirmer",
@@ -267,17 +277,14 @@ private fun ConfirmIdentitySheet(
             TextButton(
                 onClick = {
                     vm.perform {
+                        // The same code answers the new challenge until it expires: keep it.
                         challenge = accountConfirmationCode().challenge
-                        code = ""
                     }
                 },
                 enabled = !state.busy,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(
-                    if (sent == null) "Recevoir un code de confirmation"
-                    else "Demander un nouveau code"
-                )
+                Text(if (sent == null) "Recevoir un code de confirmation" else "Redemander le code")
             }
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         }

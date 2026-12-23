@@ -50,12 +50,15 @@ class SignInScreensTest {
         @Volatile var signedIn = false
         @Volatile var passkeys = false
         @Volatile var proven = true
+        @Volatile var reachable = true
+        @Volatile var installations = "[]"
         @Volatile var methods = """{"id":"email","kind":"email","label":"alice@example.test"}"""
 
         fun sent(path: String) = requests.filter { it.first == path }.map { it.second }
 
-        private val session =
-            """{"authenticated":true,"csrf":"csrf","account":{"id":"account","email":"alice@example.test"},"installations":[]}"""
+        private val session
+            get() =
+                """{"authenticated":true,"csrf":"csrf","account":{"id":"account","email":"alice@example.test"},"installations":$installations}"""
 
         override fun dispatch(request: RecordedRequest): MockResponse {
             val path = request.path.orEmpty().removePrefix("/api")
@@ -88,7 +91,11 @@ class SignInScreensTest {
                         """{"challenge":"c","secret":"s","url":"${request.requestUrl!!.resolve("/api/account/oauth/github/native/browser?token=launch")}"}"""
                     )
                 "/account/oauth/github/native/finish" -> json("""{"pending":true}""")
-                "/installations" -> json("[]")
+                "/account/passkeys/register/start" ->
+                    if (!reachable)
+                        MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+                    else refused(403, "Confirm your identity before continuing")
+                "/installations" -> json(installations)
                 else -> MockResponse().setResponseCode(404).setBody("{}")
             }
         }
@@ -231,7 +238,11 @@ class SignInScreensTest {
     @Test
     fun gitHubOpensAgainWithAFreshLinkAndCanBeLeft() = journey { beacon, vm ->
         shown(hasContentDescription("Continuer avec GitHub"))
-        compose.onNodeWithContentDescription("Continuer avec GitHub").performClick()
+        // A tap at its position would work even on a button TalkBack cannot press.
+        compose
+            .onNodeWithContentDescription("Continuer avec GitHub")
+            .assertHasClickAction()
+            .performClick()
         shown(hasText("Terminez sur GitHub"))
         until { credentials.opened.size == 1 }
         compose.onNodeWithText("Rouvrir GitHub").performClick()
@@ -264,6 +275,51 @@ class SignInScreensTest {
             codeField.performTextInput("12345678")
             shown(hasText("Où vont travailler vos agents ?"))
             assertNull(vm.passkeyOffer.value)
+        }
+
+    @Test
+    fun aPasskeyThatCannotBeCreatedSaysWhy() =
+        journey(
+            Beacon().apply {
+                passkeys = true
+                reachable = false
+                installations = """[{"id":"home","name":"Maison","role":"owner","online":true}]"""
+            }
+        ) { beacon, vm ->
+            askForACode()
+            codeField.performTextInput("12345678")
+            shown(hasText("Créer ma passkey") and isEnabled())
+            // The installation is open behind the offer, which keeps failures quiet elsewhere.
+            until { vm.state.value.installation != null && !vm.state.value.busy }
+            compose.onNodeWithText("Créer ma passkey").performClick()
+            shown(hasText("Connexion impossible. Réessayez."))
+            compose.onNodeWithText("La prochaine fois, sans code").assertExists()
+
+            // Later on, the code no longer vouches for the account.
+            beacon.reachable = true
+            until { !vm.state.value.busy }
+            compose.onNodeWithText("Créer ma passkey").performClick()
+            until { vm.passkeyOffer.value == null }
+            compose.onNodeWithText("La prochaine fois, sans code").assertDoesNotExist()
+        }
+
+    @Test
+    fun nothingElseStartsWhileAMethodIsBeingAdded() =
+        journey(Beacon().apply { signedIn = true }) { _, vm ->
+            shown(hasContentDescription("Compte et connexion : alice@example.test"))
+            compose
+                .onNodeWithContentDescription("Compte et connexion : alice@example.test")
+                .performClick()
+            shown(hasText("Associer GitHub"))
+            compose.onNodeWithText("Créer une passkey").performScrollTo().assertIsEnabled()
+            until { !vm.state.value.busy }
+            compose.onNodeWithText("Associer GitHub").performScrollTo().performClick()
+            until { credentials.opened.size == 1 }
+            compose.onNodeWithText("Créer une passkey").assertIsNotEnabled()
+            compose.onNodeWithText("Confirmer mon identité").assertIsNotEnabled()
+            compose.onNodeWithText("Annuler la connexion").performScrollTo().performClick()
+            until { !vm.state.value.busy }
+            compose.onNodeWithText("Créer une passkey").assertIsEnabled()
         }
 
     @Test

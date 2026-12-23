@@ -482,7 +482,7 @@ private fun ProviderPills(
                 onClick = { signIn(provider) },
                 enabled = enabled,
                 modifier =
-                    Modifier.weight(1f).heightIn(min = 48.dp).clearAndSetSemantics {
+                    Modifier.weight(1f).heightIn(min = 48.dp).semantics {
                         contentDescription = "Continuer avec ${provider.label}"
                     },
                 shape = CircleShape,
@@ -490,7 +490,8 @@ private fun ProviderPills(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
                 Row(
-                    Modifier.padding(horizontal = 12.dp),
+                    // The description above says it whole; the button keeps its own action.
+                    Modifier.padding(horizontal = 12.dp).clearAndSetSemantics {},
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement =
                         Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
@@ -647,21 +648,19 @@ private fun ReturningStep(
                 ) {
                     signIn(provider)
                 }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (provider != null)
-                    SideAction(
-                        "Recevoir un code",
-                        Modifier.weight(1f),
-                        enabled = !state.busy,
-                        onClick = requestCode,
-                    )
+            if (provider != null)
                 SideAction(
-                    "Autre compte",
-                    Modifier.weight(1f),
+                    "Recevoir un code",
+                    Modifier.fillMaxWidth(),
                     enabled = !state.busy,
-                    onClick = forget,
+                    onClick = requestCode,
                 )
-            }
+            SideAction(
+                "Autre compte",
+                Modifier.fillMaxWidth(),
+                enabled = !state.busy,
+                onClick = forget,
+            )
         }
     ) {
         CairnStones(
@@ -912,11 +911,23 @@ internal fun PasskeyOfferScreen(vm: CairnViewModel, state: Workspace) {
     BackHandler(enabled = !state.busy, onBack = later)
     AuthPage(
         bottom = {
+            // An installation may already be open behind this page: say when it is out of reach.
+            ConnectionFeedbackNotice()
             state.error?.let { ErrorNotice(it, vm::clearMessage) }
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             MainAction("Créer ma passkey", CairnIcons.Key, !state.busy) {
                 vm.perform {
-                    createAccountPasskey(DEFAULT_PASSKEY_NAME, credentials)
+                    try {
+                        createAccountPasskey(DEFAULT_PASSKEY_NAME, credentials)
+                    } catch (error: ApiException) {
+                        if (!identityProofMissing(error)) throw error
+                        // The code only vouches for a few minutes. The account page asks again.
+                        closePasskeyOffer()
+                        notify(
+                            "Le délai est passé. Créez votre passkey depuis Compte et connexion."
+                        )
+                        return@perform
+                    }
                     closePasskeyOffer()
                     notify("Passkey créée.")
                 }

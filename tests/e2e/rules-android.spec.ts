@@ -95,6 +95,12 @@ async function tap(text: string, preferEditable = false) {
   }, { timeout: 25000, intervals: [500] }).toBe(true)
 }
 
+/** The server of these journeys supports passkeys, so a first sign-in with a code offers one. */
+async function declinePasskey() {
+  await expect.poll(async () => (await screen()).includes('La prochaine fois, sans code'), { timeout: 25000 }).toBe(true)
+  await tap('Plus tard')
+}
+
 async function scrollTo(text: string, preferEditable = false) {
   for (let attempt = 0; attempt < 7; attempt++) {
     const current = await screen()
@@ -236,6 +242,7 @@ test('native rules persist edits, integer waits and every creator control agains
   await expect.poll(() => Date.now() - emailSentAt, { timeout: 70000, intervals: [2000] }).toBeGreaterThan(62000)
   await tap('Recevoir un code')
   await fill('Code reçu par e-mail', () => workspace.emailProof().code, true)
+  await declinePasskey()
   await tap('Règles')
   await expect.poll(async () => (await screen()).includes('Support messages')).toBe(true)
   await capture(info.outputPath('android-list.png'))
@@ -390,6 +397,7 @@ test('a native member codes a person condition and a channel through the executi
     await tap('Recevoir un code')
     await expect.poll(() => workspace.emailProof().code).not.toBe(firstCode)
     await fill('Code reçu par e-mail', () => workspace.emailProof().code, true)
+    await declinePasskey()
     await tap('Règles')
     await openListedRule('Member choices')
     await scrollTo('Modifier')

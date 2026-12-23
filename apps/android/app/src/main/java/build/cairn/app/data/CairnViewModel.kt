@@ -494,6 +494,7 @@ internal constructor(
         if (error is CancellationException) throw error
         if (error is ApiException && error.status == 401 && state.value.session.authenticated) {
             val expiredConnection = connection
+            closePasskeyOffer()
             mutable.update {
                 Workspace(
                     ready = true,
