@@ -39,7 +39,7 @@ private val LIMIT_WINDOWS =
         "overage" to "Limite d’utilisation supplémentaire",
     )
 
-private fun duration(ms: Long): String =
+internal fun duration(ms: Long): String =
     when {
         ms < 1000 -> "moins d’une seconde"
         ms < 90_000 -> "${(ms + 500) / 1000} s"

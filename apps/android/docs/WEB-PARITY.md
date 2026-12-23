@@ -21,7 +21,7 @@ phone.
   later time. Each row gives the description, the coding agent and one state taken
   from all the agent's conversations, with a button that starts a conversation. The
   shown project only chooses which agents are listed. The summary of its access is
-  on its page only; the web keeps it in its list.
+  on its page, which only an owner opens; the web keeps it in its list.
 - **Agent page**: three tabs. **Activité** holds the agent's current conversations,
   the rules that use it with their switch, and its recent conversations.
   **Accès** holds what it can use, its elevated rights and who may use it.
@@ -29,6 +29,20 @@ phone.
   its own page, and one draft still covers all of them. A new agent starts on
   **Réglages**, without **Activité**. The web keeps one overview, with a link to the
   agent's rules.
+- **Règles** takes the same header; its middle shows which rules are listed: all of
+  them, the account's own, or those of the agent or instance the page was opened
+  for. There is no project filter, because a rule does not carry a project.
+  **Semaine** lists the coming days, then the event rules; **Toutes** lists every
+  rule by state. Rules stopped by anything but their switch come first on both, and
+  other stopped rules are on **Toutes**, or on **Semaine** when no rule is active.
+  Rules are found from the global search instead of a field of their own.
+- **Rule page**: a sentence says when the rule runs and as which agent, above its
+  history; its code and its versions open as pages of their own. On a phone it takes
+  the whole page, and Back returns to the same list. From 840 dp it stays beside the
+  list. The history is per rule, as on the web.
+- **New rule**: **Programmer un agent** is a page with once, daily, weekly and cron
+  choices, and it previews the next dates as the schedule changes. **Écrire une
+  règle** opens the JavaScript editor. The web keeps its cron field and its dialog.
 - **Fil header**: the account and connection state on the left, the shown project
   in the middle, search on the right. The account opens the **Connexion** sheet,
   which leads to **Compte Cairn**. The Fil scrolls underneath, blurred.
@@ -543,8 +557,10 @@ both cases.
 
 Web and Android open **Programmer un agent** (“Schedule an agent”) from Rules.
 The form picks the agent, project, brief, and either a five-field cron or a
-single date with an IANA time zone. Android uses native date and time pickers.
-Both editors preview the next occurrences of a cron in its time zone. The list
+single date with an IANA time zone. Android uses native date and time pickers and
+writes the cron of daily and weekly schedules itself.
+Both editors preview the next occurrences of a cron in its time zone; Android does
+so without a button. The list
 and detail view show the next run saved by the server. The form creates a Clock
 rule with an overlap condition that the full editor can modify. **Lancer
 maintenant** (“Run now”) appears when allowed by the server and opens the
@@ -913,7 +929,7 @@ when authorized. Three consecutive retained overlaps with the same still-working
 conversation flag the agenda and rule detail without stopping the schedule.
 Android uses a Compose button and web uses a link.
 
-Web and Android expose the same rules list, search, creator/stopped filters,
+Web and Android expose the same rules list, search, creator filter,
 agent and plugin entry points, rule detail, creator controls, owner emergency
 pause, budget reset, duplication, deletion, immutable versions and triggering
 history. Both obey the server's allowed actions and history visibility; a
@@ -924,10 +940,12 @@ the rule CRUD/catalog/history contracts, preserving their distinct authority.
 The agenda orders each active Clock by its server-provided next run, shown
 in the device time zone. The week starts on Monday. Pick a day, page by week
 or return to all dates. Clocks without a date, event rules and stopped rules
-stay visible in their own groups. The agenda never projects future occurrences.
+stay visible in their own groups, except that Android moves rules stopped by
+their switch to **Toutes** while others run. The agenda never projects future occurrences.
 Event and undated rows offer the creator switch when allowed. Only a sole
 disabled block offers reactivation. Other blocks open the detail for resolution.
-Android offers search and a Create menu in its toolbar. Web retains direct
+Android searches rules from its global search and offers **Créer** beside its first
+section; web keeps a stopped filter where Android groups rules by state. Web retains direct
 schedule and new-rule shortcuts, shows two columns for a wide agenda and
 keeps automatic detail selection for event-only lists. Both retain technical
 schedule details in the rule. Public MCP and `cairn_installation` use the shared
@@ -1515,8 +1533,8 @@ coverage used, not a claim that every production account/provider was exercised.
 
 - Navigation uses Android system Back, bottom sheets and a navigation rail on wide
   windows. Chat and run readers hide the global phone navigation to maximize room.
-- The agent page is a list of sections that each open as a pushed screen on every window
-  size, where the wide web layout shows a left navigation next to the content. System Back
+- The access and settings of an agent are sections that each open as a pushed screen on
+  every window size, where the wide web layout shows a left navigation next to the content. System Back
   closes a section, then asks before discarding unsaved changes (web: route guard and
   `beforeunload`).
 - On wide web screens, Settings switches the single sidebar into Settings mode with a left section list (`Workspace`, `Installation`, `You`, `Sensitive zone`) and uses Integrations tabs across Connections, Plugins and MCPs. Android keeps its grouped Réglages screen (`Espace de travail`, `Activité`, `Installation et compte`) selected from the dock or rail, with each destination pushed as its own screen.
