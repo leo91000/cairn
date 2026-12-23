@@ -14,6 +14,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import build.cairn.app.data.*
+import kotlinx.coroutines.CancellationException
 
 /** Skills library: one row per skill, then a full-screen page for the opened one. */
 @Composable
@@ -33,6 +34,20 @@ fun SkillsScreen(
     val workbench = viewModel<SkillWorkbenchModel>(key = "skill-workbench")
     val target = opened?.let(SkillTarget::parse)
     val scroll = rememberScrollState()
+    var failed by remember { mutableStateOf(false) }
+    // Also while a skill is open: its page tells whether agents can use it.
+    Poll("skills", 30_000) {
+        failed =
+            try {
+                vm.refreshSkills()
+                false
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                // A signed-out session must still return to the login screen.
+                if (e is ApiException && e.status == 401) vm.report(e)
+                true
+            }
+    }
     if (target != null) {
         LaunchedEffect(target) { workbench.open(vm, target) }
         SkillWorkbench(
@@ -130,7 +145,9 @@ fun SkillsScreen(
             if (broken.isNotEmpty()) SignalSection("Prêts", sound.size)
             rows(sound)
         }
-        if (skills.isEmpty())
+        val known = state.skillsLoaded || state.skills.isNotEmpty()
+        if (!known) Unlisted("Skills indisponibles.", failed)
+        else if (skills.isEmpty())
             Empty(
                 if (state.skills.isEmpty()) "Aucun skill" else "Aucun résultat",
                 when {

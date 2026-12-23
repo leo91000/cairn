@@ -11,6 +11,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
@@ -247,6 +248,9 @@ abstract class SkillWorkbenchCases {
         @Volatile var bundleLoads = 0
         /** What the server lists as agents; null refuses. */
         @Volatile var agents: List<Agent>? = emptyList()
+        /** Listed from the second read on, as if added elsewhere. */
+        @Volatile var addedLater: Skill? = null
+        val skillReads = java.util.concurrent.atomic.AtomicInteger()
     }
 
     private val reviewer =
@@ -281,7 +285,13 @@ abstract class SkillWorkbenchCases {
                         json(
                             """{"authenticated":true,"csrf":"fixture","account":{"id":"a","email":"owner@example.test"},"installations":[{"id":"fixture","name":"Installation de test","role":"$role","online":true}]}"""
                         )
-                    path == "$api/skills" -> json(wireJson.encodeToString(skills))
+                    path == "$api/skills" -> {
+                        val later =
+                            fixture.addedLater.takeIf {
+                                fixture.skillReads.incrementAndGet() > 1
+                            }
+                        json(wireJson.encodeToString(skills + listOfNotNull(later)))
+                    }
                     path == "$api/skills/global/review" && request.method == "DELETE" -> {
                         fixture.deleteStarted = true
                         fixture.deleteGate?.await(60, java.util.concurrent.TimeUnit.SECONDS)
@@ -495,6 +505,7 @@ abstract class SkillWorkbenchCases {
         role: String = "owner",
         dark: Boolean = false,
         shownState: (Workspace) -> Workspace = { it },
+        systemBar: androidx.compose.ui.unit.Dp = 0.dp,
     ): MockWebServer {
         val server = MockWebServer()
         server.dispatcher = skillDispatcher(fixture, role)
@@ -527,7 +538,9 @@ abstract class SkillWorkbenchCases {
                     color = MaterialTheme.colorScheme.background,
                 ) {
                     if (state.session.authenticated && state.skills.isNotEmpty())
-                        SkillsScreen(vm, shownState(state), openAgent = { openedAgents += it })
+                        CompositionLocalProvider(LocalChatBottomInset provides systemBar) {
+                            SkillsScreen(vm, shownState(state), openAgent = { openedAgents += it })
+                        }
                 }
             }
         }
@@ -1105,6 +1118,41 @@ abstract class SkillWorkbenchCases {
             shown(hasText("Agents indisponibles.", substring = true))
             compose.onNodeWithText("Aucun agent n’a accès à ce skill.").assertDoesNotExist()
         }
+    }
+
+    @Test
+    fun theSaveBarStaysAboveTheSystemBar() {
+        launch(Fixture(), systemBar = 48.dp).use {
+            openSkill("global-review")
+            treeRow("old.md")
+            fileActions("old.md")
+            compose.onNodeWithText("Supprimer").performClick()
+            gone(hasTestTag("skill-file-actions"))
+            val page = compose.onNodeWithTag("skill-workbench").getUnclippedBoundsInRoot()
+            val bar = compose.onNodeWithTag("skill-save-bar").getUnclippedBoundsInRoot()
+            val screen = compose.onAllNodes(isRoot()).onFirst().getUnclippedBoundsInRoot()
+            assertTrue("$bar in $page", bar.bottom <= page.bottom)
+            assertTrue("$bar over $screen", bar.bottom <= screen.bottom - 48.dp)
+        }
+    }
+
+    @Test
+    fun skillsAddedElsewhereAppearAndUnreadOnesAreNotPresentedAsNone() {
+        val fixture = Fixture()
+        fixture.addedLater = Skill(name = "added-elsewhere", description = "Depuis le web.")
+        var unread by mutableStateOf(false)
+        launch(
+                fixture,
+                shownState = {
+                    if (unread) it.copy(skills = emptyList(), skillsLoaded = false) else it
+                },
+            )
+            .use {
+                shown(hasTestTag("skill-card-global-added-elsewhere"))
+                compose.runOnIdle { unread = true }
+                gone(hasTestTag("skill-card-global-review"))
+                compose.onNodeWithText("Aucun skill").assertDoesNotExist()
+            }
     }
 
     @Test

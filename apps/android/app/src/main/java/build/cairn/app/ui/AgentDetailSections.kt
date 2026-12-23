@@ -518,7 +518,9 @@ internal fun NodesSection(
         change { it.withAllNodes(all, nodes) }
     }
     if (native && loaded && choices.isEmpty())
-        Note("Aucune node native. Inscrivez une machine en exécution native depuis Nodes.")
+        Note(
+            "Aucune node native. Inscrivez une machine en exécution native depuis Espace › Machines."
+        )
     if (!loaded) {
         // The machines are unknown: what the agent holds is listed as saved, read-only.
         Note(

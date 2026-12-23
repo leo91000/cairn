@@ -222,6 +222,12 @@ internal fun SkillWorkbench(
             if (uri != null) model.export(vm, context.contentResolver, uri)
         }
 
+    /** The skill's own error is part of the list: both are read again. */
+    fun reload() {
+        model.load(vm)
+        vm.perform { refreshSkills() }
+    }
+
     fun leave() {
         leavingFor = null
         if (dirty && owner) discarding = true else close()
@@ -236,7 +242,8 @@ internal fun SkillWorkbench(
 
     // A surface also sets the content colour, so text stays legible in both themes.
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        BoxWithConstraints(Modifier.fillMaxSize()) {
+        // Nothing here scrolls behind the system bar, the save bar least of all.
+        BoxWithConstraints(Modifier.fillMaxSize().padding(bottom = LocalChatBottomInset.current)) {
             val wide = maxWidth >= 700.dp
             val editing = model.selected
             BackHandler(!wide && editing != null) { model.selected = null }
@@ -304,7 +311,7 @@ internal fun SkillWorkbench(
                                                 enabled = !model.busy,
                                                 onClick = {
                                                     menu = false
-                                                    model.load(vm)
+                                                    reload()
                                                 },
                                             )
                                         if (owner)
@@ -348,8 +355,7 @@ internal fun SkillWorkbench(
                         signal.attentionSoft,
                         Modifier.testTag("skill-conflict"),
                     ) {
-                        if (!target.create)
-                            SignalButton("Recharger", height = 34.dp) { model.load(vm) }
+                        if (!target.create) SignalButton("Recharger", height = 34.dp) { reload() }
                     }
                 }
                 model.error?.let { message ->

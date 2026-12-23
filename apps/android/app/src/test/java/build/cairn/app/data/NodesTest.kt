@@ -344,7 +344,6 @@ class NodesTest {
         val unused =
             ready.copy(local = true, status = "local", lastSeen = null, agents = emptyList())
         assertEquals(NodeHealthState.SETUP, nodeHealth(unused).state)
-        assertEquals(0, fleetSummary(listOf(unused, switchedOff)).attention)
         // Revoked machines leave the summary.
         assertEquals(0, fleetSummary(listOf(ready.copy(revoked = true))).machines)
         assertEquals(3L, slotCapacity(ready.copy(slots = null, runtimeSlots = 3)))
@@ -374,11 +373,11 @@ class NodesTest {
                 lastSeen = 0,
             )
         assertEquals(
-            FleetSummary(machines = 4, connected = 2, usedSlots = 2, totalSlots = 8, attention = 3),
+            FleetSummary(machines = 4, connected = 2),
             fleetSummary(listOf(runner, online, setup, offline), 0, 120_000),
         )
         assertEquals(
-            FleetSummary(machines = 2, connected = 2, usedSlots = 3, totalSlots = 6, attention = 0),
+            FleetSummary(machines = 2, connected = 2),
             fleetSummary(listOf(runner.copy(lastSeen = 120_000), online), 0, 120_000),
         )
     }

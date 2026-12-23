@@ -1329,8 +1329,9 @@ and device), and the Beacon `notifications` suite.
 
 ## Node health and fleet summary (2026-10-28)
 
-Both apps summarize the fleet (connected machines, slots in use, machines needing
-attention) and give each node one health state with a short reason: ready, full,
+Both apps summarize the fleet: connected machines on both, with slots in use and
+machines needing attention on the web, and the slots free now on Android, where each
+card says what its machine needs. Both give each node one health state with a short reason: ready, full,
 busy, reserved, paused, updating, setup needed, needs attention, offline or
 revoked. Failed updates or privilege changes and an agent's pending privilege
 request count as needing attention; a runtime not yet ready without a reported

@@ -458,15 +458,11 @@ fun nodeHealth(
 data class FleetSummary(
     val machines: Int,
     val connected: Int,
-    val usedSlots: Long,
-    val totalSlots: Long,
-    val attention: Int,
 )
 
 /**
  * The fleet at a glance. Connected machines answer heartbeats, the built-in runner too unless it
- * went silent; their slots are counted within each runtime pool, whether or not the machine takes
- * work now. Offline machines, those needing attention and those waiting for setup need the owner.
+ * went silent.
  */
 fun fleetSummary(
     nodes: List<ExecutionNode>,
@@ -485,16 +481,6 @@ fun fleetSummary(
     return FleetSummary(
         machines = active.size,
         connected = live.size,
-        usedSlots = live.sumOf { minOf(it.occupiedSlots, slotCapacity(it)) },
-        totalSlots = live.sumOf { slotCapacity(it) },
-        // A built-in runner no agent may use is a common choice (remote machines only), not a task
-        // for the owner.
-        attention =
-            healths.count { (node, health) ->
-                health.state == NodeHealthState.OFFLINE ||
-                    health.state == NodeHealthState.ATTENTION ||
-                    (health.state == NodeHealthState.SETUP && !node.local)
-            },
     )
 }
 
