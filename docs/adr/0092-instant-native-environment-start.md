@@ -154,17 +154,22 @@ active. With five projects, none of 46 observed first starts found a spare.
 - **First to leave.** An initial seed or a cold archive that does not fit stops the
   running copy or prefetch and pauses preparation for five minutes. A start or a
   grant that the controller cannot fit also removes spares, least used first,
-  until they free what is missing, then unused bases. Neither goes when all
-  that could be reclaimed would still leave it refused. Only bytes that a spare
+  until they free what is missing. When that is not enough, unused bases go with
+  their spares, again least used first. Neither goes when all that could be
+  reclaimed would still leave it refused. Only bytes that a spare
   does not share with its base count as freed. While conversations run, a new
-  base may take only a quarter of the room. Budget changes and restarts also
+  base may take only a quarter of the room. Growth that a
+  running copy or prefetch held up stops it first and takes spares or bases only
+  if the manager's next request still does not fit. Budget changes and restarts also
   remove the spares. The manager's growth reply tells the node when a queued start
   waits for its disk space, which also stops the copy or prefetch.
 - **Not charged twice.** The manager admits starts and growth from the pool's quota
   totals, where XFS charges a spare in full. While a spare is ready its base owns
   the same blocks and nothing writes to either. The controller measures the shared
   bytes once after the clone and leaves them out of that total, so ready spares do
-  not make active allowances look unbacked.
+  not make active allowances look unbacked. A clone that is still being made or
+  deleted is charged in full; on a nearly full node this can delay a grant until
+  the refusal has stopped the copy.
 - **One base per project.** Starts of 4 GiB or more use the 32 GiB catalogue base
   when its full copy fits their grant. A plan that already pinned another base
   keeps it. Separate bases per grant size had no spare and competed for the cache.

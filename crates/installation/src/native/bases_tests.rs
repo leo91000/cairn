@@ -721,7 +721,7 @@ async fn a_base_makes_way_with_its_spare_only_when_that_is_known_to_help() {
     // One block of free space is missing. Clones may still share the base's.
     let admission = bases
         .admit_build(&another, 128, 4096, limit, reserve, |_| {
-            Some(Eviction::LessUsed)
+            Some(Eviction::LessUsed(1))
         })
         .await
         .unwrap();
@@ -737,7 +737,7 @@ async fn a_base_makes_way_with_its_spare_only_when_that_is_known_to_help() {
 
     let admission = bases
         .admit_build(&another, 128, budget - reserve, limit, u64::MAX, |_| {
-            Some(Eviction::LessUsed)
+            Some(Eviction::LessUsed(1))
         })
         .await
         .unwrap();

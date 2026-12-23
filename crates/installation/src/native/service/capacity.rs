@@ -712,13 +712,27 @@ impl Controller {
     }
 
     /// Caller holds the storage gate. Removes the least used spares that free
-    /// `needed` bytes, never the one this start will claim, and none when the
-    /// `other` reclaimable bytes would still leave the start refused.
+    /// `needed` bytes, never the one this start will claim, and none that would
+    /// go in vain beside the `other` reclaimable bytes.
     async fn release_spares(&self, needed: u64, other: u64, keep: Option<&str>) -> Result<bool> {
         let withdrawn = self
             .base_warmer
             .withdraw_covering(&self.bases(), needed, other, keep)?;
         Ok(super::super::spares::discard(&self.state, withdrawn).await)
+    }
+
+    /// Caller holds the storage gate and measures again before relying on the
+    /// space: deleted bases can still share blocks with retained clones.
+    async fn release_prepared(
+        &self,
+        needed: u64,
+        spare: Option<&str>,
+        base: Option<&str>,
+    ) -> Result<bool> {
+        let bases = self.bases();
+        let unused = bases.unused_bytes(base).await?;
+        Ok(self.release_spares(needed, unused, spare).await?
+            || self.base_warmer.trim_covering(&bases, needed, base).await? > 0)
     }
 
     /// Ceilings are not preallocated reservations. Charge actual retained
@@ -856,55 +870,50 @@ impl Controller {
             }
         };
         let mut missing = shortfall(usage).await?;
-        let needed = |usage: disk::Usage, missing: u64| {
+        let excess = |usage: disk::Usage| {
             let growth = disk::available(limit, usage.used_with_uncovered_preparations());
-            missing.max(incoming.saturating_sub(growth))
+            incoming.saturating_sub(growth)
         };
-        if needed(usage, missing) > 0 {
+        if excess(usage) > 0 || missing > 0 {
             let mut released = self.stop_background_copies().await?;
             loop {
                 if released {
                     usage = load_usage().await?;
                     missing = shortfall(usage).await?;
                 }
-                let needed = needed(usage, missing);
-                if needed == 0 {
+                if missing > 0 {
+                    released = self
+                        .release_prepared(missing, spare_key.as_deref(), base_key.as_deref())
+                        .await?;
+                } else if excess(usage) > 0 {
+                    // Cached archives and bases follow below.
+                    let unused = self.bases().unused_bytes(base_key.as_deref()).await?;
+                    let archives = crate::project_archives::reclaimable(&self.data).await?;
+                    let other = unused.saturating_add(archives);
+                    released = self
+                        .release_spares(excess(usage), other, spare_key.as_deref())
+                        .await?;
+                } else {
                     break;
                 }
-                let other = self
-                    .bases()
-                    .unused_bytes(base_key.as_deref())
-                    .await?
-                    .saturating_add(crate::project_archives::reclaimable(&self.data).await?);
-                released = self
-                    .release_spares(needed, other, spare_key.as_deref())
-                    .await?;
                 if !released {
                     break;
                 }
             }
         }
         if missing > 0 {
-            // Cache allocation can be shared with retained reflink clones.
-            // Recheck actual free space before relying on an eviction's credit.
-            let bases = self.bases();
-            loop {
-                let credited = bases.trim(u64::MAX, missing, base_key.as_deref()).await?;
-                missing = shortfall(usage).await?;
-                if missing == 0 || credited == 0 {
-                    break;
-                }
-            }
-            if missing > 0 {
-                return Err(crate::nodes::disk_capacity::preparation_refusal(0, missing));
-            }
-            usage = load_usage().await?;
+            return Err(crate::nodes::disk_capacity::preparation_refusal(0, missing));
         }
-        let growth = disk::available(limit, usage.used_with_uncovered_preparations());
-        if incoming > growth {
-            let reclaimed =
-                crate::project_archives::reclaim_for_foreground(&self.data, incoming - growth, &[])
+        let needed = excess(usage);
+        if needed > 0 {
+            let mut reclaimed =
+                crate::project_archives::reclaim_archives(&self.data, needed, &[]).await?;
+            if reclaimed < needed {
+                reclaimed += self
+                    .base_warmer
+                    .trim_covering(&self.bases(), needed - reclaimed, base_key.as_deref())
                     .await?;
+            }
             if reclaimed > 0 {
                 usage = load_usage().await?;
             }
@@ -930,14 +939,9 @@ impl Controller {
             while let Err(refusal) = &admitted {
                 let needed = refusal.disk_shortfall_bytes.unwrap_or(u64::MAX);
                 if !released {
-                    let unused = self.bases().unused_bytes(base_key.as_deref()).await?;
                     released = self
-                        .release_spares(needed, unused, spare_key.as_deref())
+                        .release_prepared(needed, spare_key.as_deref(), base_key.as_deref())
                         .await?;
-                }
-                if !released {
-                    let keep = base_key.as_deref();
-                    released = self.bases().trim_covering(needed, keep).await? > 0;
                 }
                 if !released {
                     break;

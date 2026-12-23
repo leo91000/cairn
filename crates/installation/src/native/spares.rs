@@ -190,7 +190,15 @@ async fn forget(state: &Path, spare: &Spare) -> Result<()> {
     remove_file(&index.join(&spare.run)).await?;
     tokio::fs::File::open(index).await?.sync_all().await?;
     let control = workspace::directory(state, &spare.run)?;
-    match tokio::fs::remove_dir_all(&control).await {
+    let mut removed = tokio::fs::remove_dir_all(&control).await;
+    if removed
+        .as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::DirectoryNotEmpty)
+    {
+        // A usage sample can create a lock file here while it is removed.
+        removed = tokio::fs::remove_dir_all(&control).await;
+    }
+    match removed {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -330,8 +338,9 @@ pub(super) fn withdraw_excess(
 }
 
 /// Caller holds the storage gate. Withdraw spares in `order` until they free
-/// `needed` bytes. None leaves when all of them and the `other` reclaimable
-/// bytes would not be enough: the operation would stay refused without them.
+/// `needed` bytes. None leaves when the `other` reclaimable bytes are enough
+/// where spares are not, nor when both together would leave the operation
+/// refused.
 pub(super) fn withdraw_covering(
     state: &Path,
     needed: u64,
@@ -346,10 +355,10 @@ pub(super) fn withdraw_covering(
             candidates.push((own_bytes(state, &spare)?, spare));
         }
     }
-    let available = candidates
+    let own = candidates
         .iter()
-        .fold(other, |total, (bytes, _)| total.saturating_add(*bytes));
-    if available < needed {
+        .fold(0u64, |total, (bytes, _)| total.saturating_add(*bytes));
+    if own < needed && (other >= needed || own.saturating_add(other) < needed) {
         return Ok(Vec::new());
     }
 
@@ -1038,6 +1047,9 @@ mod tests {
             leaving(3 * disk::MIB, disk::MIB),
             [unused.run.clone(), used.run.clone()]
         );
+
+        // A few bases with their own spares then cost less than every spare.
+        assert!(leaving(3 * disk::MIB, 3 * disk::MIB).is_empty());
 
         // Blocks that the base still holds are not freed.
         let control = workspace::directory(state, &used.run).unwrap();

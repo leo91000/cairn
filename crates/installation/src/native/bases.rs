@@ -150,14 +150,16 @@ pub(super) struct Evicted {
 }
 
 /// Why a cached base may make way for another one.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Eviction {
     /// No current project uses it.
     Obsolete,
-    LessUsed,
+    /// Its projects started longer ago; the lowest order leaves first.
+    LessUsed(u64),
 }
 
-/// The entries to remove, obsolete ones first and then least recently used.
+/// The entries to remove, obsolete ones first and then those of the least used
+/// projects. Entries arrive least recently used first, which settles ties.
 /// The cache budget counts recorded sizes, so eviction always restores it. A
 /// deleted base frees less space than recorded while clones share its blocks:
 /// only an obsolete one, which costs nothing to lose, goes for `missing` bytes.
@@ -166,7 +168,7 @@ fn select_evictions(
     excess: u64,
     missing: u64,
 ) -> Option<Vec<String>> {
-    candidates.sort_by_key(|(eviction, _)| *eviction != Eviction::Obsolete);
+    candidates.sort_by_key(|(eviction, _)| *eviction);
     let mut needed = if missing > 0 { missing } else { excess };
     let mut evicted = Vec::new();
     for (eviction, entry) in candidates {
@@ -599,13 +601,22 @@ impl Bases {
         Ok(freed)
     }
 
-    /// As `trim`, but only when unused bases can cover all of `needed`. Losing
-    /// them for an operation that stays refused would only slow later starts.
-    pub(super) async fn trim_covering(&self, needed: u64, keep: Option<&str>) -> Result<u64> {
-        if self.covering(needed, keep).await?.is_empty() {
-            return Ok(0);
+    /// Caller owns storage.lock. Remove unused bases, and their spares, only when
+    /// they can cover all of `needed`. Losing them for an operation that stays
+    /// refused would only slow later starts.
+    pub(crate) async fn trim_covering(
+        &self,
+        needed: u64,
+        keep: Option<&str>,
+        order: impl Fn(&[(String, String)]) -> u64,
+    ) -> Result<u64> {
+        let mut freed = 0u64;
+        for (name, bytes) in self.covering(needed, keep, order).await? {
+            self.remove_entry(&name).await?;
+            // Clones may still share these extents; callers measure again.
+            freed = freed.saturating_add(bytes);
         }
-        self.trim(u64::MAX, needed, keep).await
+        Ok(freed)
     }
 
     /// What evicting every unused base except `keep` could free.
@@ -617,29 +628,45 @@ impl Bases {
             .fold(0, |total, entry| total.saturating_add(entry.reclaimable)))
     }
 
-    /// Least recently used bases that together record `needed` bytes, or none.
-    async fn covering(&self, needed: u64, keep: Option<&str>) -> Result<Vec<String>> {
+    /// Unused bases, first in `order` of their projects and then least recently
+    /// used, that together record `needed` bytes, or none.
+    async fn covering(
+        &self,
+        needed: u64,
+        keep: Option<&str>,
+        order: impl Fn(&[(String, String)]) -> u64,
+    ) -> Result<Vec<(String, u64)>> {
+        let (_, mut unused) = self.unpinned_entries().await?;
+        unused.sort_by_key(|entry| {
+            let ready = entry.ready.as_ref();
+            ready.map_or(0, |ready| order(ready.projects()))
+        });
         let mut freed = 0u64;
-        let mut names = Vec::new();
-        for entry in self.unpinned_entries().await?.1 {
+        let mut selected = Vec::new();
+        for entry in unused {
             if freed >= needed {
                 break;
             }
             if keep != Some(entry.name.as_str()) {
                 freed = freed.saturating_add(entry.reclaimable);
-                names.push(entry.name);
+                selected.push((entry.name, entry.reclaimable));
             }
         }
         if freed < needed {
-            names.clear();
+            selected.clear();
         }
-        Ok(names)
+        Ok(selected)
     }
 
     /// Caller owns the storage gate and deletes the result without it.
-    pub(super) async fn evict_covering(&self, needed: u64) -> Result<Evicted> {
-        let names = self.covering(needed, None).await?;
-        self.evict(names).await
+    pub(super) async fn evict_covering(
+        &self,
+        needed: u64,
+        order: impl Fn(&[(String, String)]) -> u64,
+    ) -> Result<Evicted> {
+        let selected = self.covering(needed, None, order).await?;
+        self.evict(selected.into_iter().map(|(name, _)| name).collect())
+            .await
     }
 
     async fn evict(&self, names: Vec<String>) -> Result<Evicted> {
@@ -1619,6 +1646,31 @@ pub(crate) async fn request(operation: &str, value: &Value) -> Result<Value> {
 #[cfg(test)]
 mod payload_size_tests {
     use super::*;
+
+    #[test]
+    fn the_base_of_the_least_used_project_leaves_the_cache_first() {
+        let entry = |name: &str| CacheEntry {
+            name: name.into(),
+            ready: None,
+            bytes: 10,
+            reclaimable: 10,
+        };
+        // Least recently written first, which says nothing about use.
+        let candidates = || {
+            vec![
+                (Eviction::LessUsed(9), entry("used")),
+                (Eviction::LessUsed(1), entry("unused")),
+                (Eviction::Obsolete, entry("obsolete")),
+            ]
+        };
+        assert_eq!(
+            select_evictions(candidates(), 20, 0).unwrap(),
+            ["obsolete", "unused"]
+        );
+        // Only an obsolete base goes for lack of free space.
+        assert_eq!(select_evictions(candidates(), 0, 10).unwrap(), ["obsolete"]);
+        assert!(select_evictions(candidates(), 0, 20).is_none());
+    }
 
     #[tokio::test]
     #[ignore = "requires an explicitly disposable XFS project-quota pool"]

@@ -785,26 +785,36 @@ async fn physical_shortfall_reclaims_only_unpinned_bases() {
             .is_some_and(|bytes| bytes >= 6 * disk::MIB)
     );
     drop(pending);
-    let (_, free) = storage::policy::physical_space(&workspace::data_root(state)).unwrap();
-    let seed = free + 64 * disk::MIB;
     // A sparse source models logical bytes allocated by preparation without
     // filling the machine where this fixture runs.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(project.join("seed"))
-        .unwrap()
-        .set_len(seed)
-        .unwrap();
-    let limit = seed.div_ceil(disk::MIB) + 128;
-    plan["resources"]["diskMiB"] = limit.into();
-    // The logical budget must cover both the source and the incoming copy.
-    controller.budget.lock().await["limits"]["diskMiB"] = (limit + seed.div_ceil(disk::MIB)).into();
-    assert!(controller.disk_growth().await.unwrap() > seed);
-    let error = controller
-        .check_preparation_space(&plan, false)
-        .await
-        .unwrap_err();
-    assert_eq!(error.status, 507);
+    let mut exceed_free_space = async || {
+        let (_, free) = storage::policy::physical_space(&directory).unwrap();
+        let seed = free + 64 * disk::MIB;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(project.join("seed"))
+            .unwrap()
+            .set_len(seed)
+            .unwrap();
+        let limit = seed.div_ceil(disk::MIB) + 128;
+        plan["resources"]["diskMiB"] = limit.into();
+        // The logical budget must cover the source, the incoming copy and the
+        // cached base.
+        let budget = limit + seed.div_ceil(disk::MIB) + 1024;
+        controller.budget.lock().await["limits"]["diskMiB"] = budget.into();
+        assert!(controller.disk_growth().await.unwrap() > seed);
+        controller.check_preparation_space(&plan, false).await
+    };
+    assert_eq!(exceed_free_space().await.unwrap_err().status, 507);
+    assert!(pool.join(&evictable).is_dir(), "no base may go in vain");
+
+    let cached = std::fs::File::create(pool.join(&evictable).join("cached")).unwrap();
+    let bytes = 512 * 1024 * 1024;
+    let result = unsafe { libc::fallocate(std::os::fd::AsRawFd::as_raw_fd(&cached), 0, 0, bytes) };
+    assert_eq!(result, 0);
+    drop(cached);
+    // Other tests use the same disk, so only the choice of base is certain.
+    let _ = exceed_free_space().await;
     assert!(!pool.join(evictable).exists());
     assert!(pool.join(pinned).is_dir());
 }

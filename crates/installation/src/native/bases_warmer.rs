@@ -157,9 +157,8 @@ impl Ranks {
     }
 
     /// Least useful first, when space must be found regardless of rank.
-    fn eviction_order(&self, spare: &Spare) -> u64 {
-        self.evictable(&spare.projects, u64::MAX)
-            .unwrap_or(u64::MAX)
+    fn eviction_order(&self, projects: &Projects) -> u64 {
+        self.evictable(projects, u64::MAX).unwrap_or(u64::MAX)
     }
 }
 
@@ -378,8 +377,20 @@ impl Warmer {
     ) -> Result<Vec<Withdrawn>> {
         let ranks = self.queue().ranks.clone();
         spares::withdraw_covering(&bases.state, needed, other, keep, |spare| {
-            ranks.eviction_order(spare)
+            ranks.eviction_order(&spare.projects)
         })
+    }
+
+    /// Caller holds the storage gate. As `Bases::trim_covering`, least used first.
+    pub(super) async fn trim_covering(
+        &self,
+        bases: &Bases,
+        needed: u64,
+        keep: Option<&str>,
+    ) -> Result<u64> {
+        let ranks = self.queue().ranks.clone();
+        let order = |projects: &Projects| ranks.eviction_order(projects);
+        bases.trim_covering(needed, keep, order).await
     }
 
     /// Give back prepared environments in the background when that can free
@@ -403,8 +414,13 @@ impl Warmer {
     }
 
     async fn release(&self, bases: &Bases, needed: u64, stop: &CancellationToken) -> Result<()> {
-        self.interrupt().await;
-        crate::project_archives::stop_prefetch(&bases.state).await?;
+        let stopped =
+            self.interrupt().await | crate::project_archives::stop_prefetch(&bases.state).await?;
+        if stopped {
+            // The shortfall included their reservations. If it persists, the
+            // manager repeats the request and prepared environments go then.
+            return Ok(());
+        }
         let mut delay = FIRST_RETRY;
         while !stop.is_cancelled() {
             match storage_gate(bases, "") {
@@ -413,7 +429,9 @@ impl Warmer {
                     let withdrawn = self.withdraw_covering(bases, needed, unused, None)?;
                     let mut evicted = Evicted::default();
                     if withdrawn.is_empty() {
-                        evicted = bases.evict_covering(needed).await?;
+                        let ranks = self.queue().ranks.clone();
+                        let order = |projects: &Projects| ranks.eviction_order(projects);
+                        evicted = bases.evict_covering(needed, order).await?;
                     }
                     evicted.spares.extend(withdrawn);
                     let _deleting = self.deleting();
@@ -698,7 +716,7 @@ impl Warmer {
                             if order == OBSOLETE {
                                 Eviction::Obsolete
                             } else {
-                                Eviction::LessUsed
+                                Eviction::LessUsed(order)
                             }
                         })
                     },
@@ -862,8 +880,9 @@ impl Warmer {
         } else {
             self.room(bases, gate.limit, &policy).await?
         };
-        let withdrawn =
-            spares::withdraw_excess(&bases.state, room, |spare| ranks.eviction_order(spare))?;
+        let withdrawn = spares::withdraw_excess(&bases.state, room, |spare| {
+            ranks.eviction_order(&spare.projects)
+        })?;
         let _deleting = self.deleting();
         drop(gate);
         let state = bases.state.clone();
@@ -1082,6 +1101,38 @@ async fn low_priority<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn growth_takes_no_spare_when_stopping_a_copy_can_be_enough() {
+        let (_root, bases, archive, policy) = crate::native::bases_tests::fixture().await;
+        let archives = std::slice::from_ref(&archive);
+        let stop = CancellationToken::new();
+        bases
+            .warm(archives, 128, 16 * 1024 * disk::MIB, &policy, &stop)
+            .await
+            .unwrap();
+        let ready = bases.lookup(archives, 128).await.unwrap().unwrap();
+        spares::record_ready(&bases.state, &ready).await;
+        let warmer = Arc::new(Warmer::default());
+        let relieve = async || {
+            warmer.relieve(bases.clone(), 1, stop.clone());
+            tokio::time::timeout(Duration::from_secs(20), warmer.wait_idle())
+                .await
+                .unwrap();
+            spares::is_prepared(&bases.state, &ready.key).unwrap()
+        };
+
+        let copying = warmer.copying(&stop);
+        let copy = async {
+            copying.stop.cancelled().await;
+            drop(copying.warmer.copying(&stop));
+        };
+        let (kept, ()) = tokio::join!(relieve(), copy);
+        assert!(kept);
+
+        // The manager repeats a request that still does not fit.
+        assert!(!relieve().await);
+    }
 
     fn job(project: &str) -> Job {
         Job {
