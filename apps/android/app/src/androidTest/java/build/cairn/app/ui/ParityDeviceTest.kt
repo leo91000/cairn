@@ -4,7 +4,12 @@ package build.cairn.app.ui
 
 import android.Manifest
 import android.app.Application
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalDensity
@@ -272,7 +277,18 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                     )
                 val vm = fixture(server, filChats)
                 try {
-                    compose.setContent { CairnTheme("light") { CairnApp(vm = vm) } }
+                    compose.setContent {
+                        // The composer meets the keyboard only in the app's own window setup.
+                        val activity = LocalActivity.current as ComponentActivity
+                        SideEffect {
+                            activity.enableEdgeToEdge()
+                            @Suppress("DEPRECATION")
+                            activity.window.setSoftInputMode(
+                                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                            )
+                        }
+                        CairnTheme("light") { CairnApp(vm = vm) }
+                    }
                     compose.waitUntil(30000) {
                         compose
                             .onAllNodesWithTag("fil-section-needs_you")
@@ -286,9 +302,7 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                             SemanticsProperties.StateDescription,
                             "Repliée",
                         )
-                    compose
-                        .onNodeWithTag("fil-section-needs_you")
-                        .assertTextContains("Besoin de vous")
+                    compose.onNodeWithTag("fil-section-needs_you").assertTextContains("À traiter")
                     list.performScrollToNode(hasTestTag("fil-section-unread"))
                     compose.onNodeWithTag("fil-section-unread").assertTextContains("À lire")
                     compose.onNodeWithText("Tout marquer lu").assertExists()
@@ -299,6 +313,38 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                     compose.onNodeWithText(chat.title).assertDoesNotExist()
                     list.performScrollToIndex(0)
                     capture("fil-sections")
+
+                    // The page stays visible, blurred, under the conversation it unfolds into.
+                    compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+                    compose.waitUntil(15000) {
+                        compose
+                            .onAllNodesWithTag("page-backdrop")
+                            .fetchSemanticsNodes()
+                            .isNotEmpty()
+                    }
+                    compose.waitUntil(15000) {
+                        compose.onAllNodesWithTag("fil").fetchSemanticsNodes().isEmpty()
+                    }
+                    compose
+                        .onNode(
+                            hasContentDescription("Agent : ", substring = true) and
+                                hasAnyAncestor(hasTestTag("composer-target"))
+                        )
+                        .performClick()
+                    compose.onNodeWithTag("new-conversation-target").assertExists()
+                    capture("new-conversation-target")
+                    compose
+                        .onNode(
+                            hasContentDescription("Agent : ", substring = true) and
+                                hasAnyAncestor(hasTestTag("composer-target"))
+                        )
+                        .performClick()
+                    compose.onNodeWithTag("new-conversation-target").assertDoesNotExist()
+                    capture("new-conversation-backdrop")
+                    compose.onNodeWithContentDescription("Fermer").performClick()
+                    compose.waitUntil(15000) {
+                        compose.onAllNodesWithTag("page-backdrop").fetchSemanticsNodes().isEmpty()
+                    }
 
                     val waiting = compose.onNodeWithTag("fil-section-waiting")
                     list.performScrollToNode(hasTestTag("fil-section-waiting"))
@@ -436,9 +482,22 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                     .performTextInput("Un brouillon sur téléphone")
                 compose.onNode(hasSetTextAction()).assertIsFocused()
                 // Showing the IME is best-effort while Android establishes the input
-                // connection. Retry that request until real insets confirm visibility.
+                // connection. Android ignores a request while it still counts the previous one,
+                // even a lost one: withdraw it before asking again, until real insets confirm
+                // visibility.
+                var asked: Long? = null
                 compose.waitUntil(30000) {
-                    compose.runOnIdle { if (!imeVisible) checkNotNull(keyboard).show() }
+                    compose.runOnIdle {
+                        val controller = checkNotNull(keyboard)
+                        val since = asked
+                        if (!imeVisible && since == null) {
+                            controller.show()
+                            asked = SystemClock.uptimeMillis()
+                        } else if (!imeVisible && SystemClock.uptimeMillis() - since!! > 3000) {
+                            controller.hide()
+                            asked = null
+                        }
+                    }
                     imeVisible
                 }
                 compose.onNodeWithContentDescription("Envoyer").assertIsDisplayed()

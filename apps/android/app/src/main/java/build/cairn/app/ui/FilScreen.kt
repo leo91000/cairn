@@ -6,25 +6,22 @@
 package build.cairn.app.ui
 
 import android.content.Context
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -37,31 +34,37 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.collapse
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.expand
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import build.cairn.app.R
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 internal enum class FeedKind {
     QUESTION,
@@ -109,6 +112,10 @@ internal data class FeedItem(
     /** It finished as expected: its row shows no status label, only a quiet mark. */
     val finished: Boolean = false,
 ) {
+    /** Reading it changes something: it is unread, or a reminder still holds it. */
+    val readable
+        get() = (unread || kind == FeedKind.SNOOZED) && readAt > 0
+
     /** What reading this item marks, with the end of the work it reads. */
     val read
         get() = key to readAt
@@ -146,11 +153,11 @@ internal data class Feed(
 }
 
 internal enum class FeedSectionKind(val label: String, val collapsedByDefault: Boolean = false) {
-    NEEDS_YOU("Besoin de vous"),
+    NEEDS_YOU("À traiter"),
     UNREAD("À lire"),
     LIVE("En cours"),
-    WAITING("En attente"),
-    RECENT("Récent", collapsedByDefault = true);
+    WAITING("Prévues"),
+    RECENT("Récentes", collapsedByDefault = true);
 
     val key
         get() = name.lowercase()
@@ -180,6 +187,8 @@ internal fun buildFeed(
     read: Map<String, Long> = emptyMap(),
     now: Long = System.currentTimeMillis(),
     usable: List<String>? = null,
+    /** Every conversation, when [chats] is a part of them: access may come from a requester. */
+    everyChat: List<Chat> = chats,
 ): Feed {
     fun unreadNow(key: String, finishedAt: Long?) =
         (read[key] ?: Long.MIN_VALUE) < (finishedAt ?: 0)
@@ -254,7 +263,7 @@ internal fun buildFeed(
                 } else null
             when {
                 snoozed -> waiting += item(FeedKind.SNOOZED, "Reportée").copy(wakeAt = until)
-                chat.pendingQuestions > 0 && !canDirectChat(usable, chat, chats) ->
+                chat.pendingQuestions > 0 && !canDirectChat(usable, chat, everyChat) ->
                     waiting +=
                         item(
                             FeedKind.WAITING_CHAT,
@@ -289,7 +298,9 @@ internal fun buildFeed(
                             item(FeedKind.CHAT, label).copy(unread = false, statusLabel = "Bloquée")
                 }
                 reminderDue && unread ->
-                    toRead += item(FeedKind.UNREAD_CHAT, "Report terminé").copy(stamp = activityAt)
+                    toRead +=
+                        item(FeedKind.UNREAD_CHAT, "Report terminé")
+                            .copy(stamp = activityAt, statusLabel = "Report terminé")
                 !chat.paused &&
                     !chat.exclusiveSuspended &&
                     isQuotaWait(
@@ -438,11 +449,22 @@ fun FilScreen(
     search: () -> Unit,
     openAccount: () -> Unit = {},
     openSettings: () -> Unit = openAccount,
+    /** Shows only this project's conversations. */
+    project: String? = null,
+    chooseProject: (String?) -> Unit = {},
+    /** Another part of the list is shown. */
+    filtered: () -> Unit = {},
 ) {
     val live = rememberFilConversations(vm, state)
     var connection by rememberSaveable { mutableStateOf(false) }
     if (connection)
-        ConnectionSheet(vm, state, close = { connection = false }, openSettings = openSettings)
+        ConnectionSheet(
+            vm,
+            state,
+            close = { connection = false },
+            openSettings = openSettings,
+            openAccount = openAccount,
+        )
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -451,10 +473,34 @@ fun FilScreen(
         }
     }
     val deletion = rememberConversationDeletion(vm)
-    val chats = live.state?.chats?.filter { it.id !in deletion.hidden }
-    val feed = buildFeed(chats.orEmpty(), vm.localReads, now, state.usableAgents)
+    val everyChat = live.state?.chats?.filter { it.id !in deletion.hidden }
+    val selectedProject = state.projects.find { it.id == project }
+    val chats =
+        if (selectedProject == null) everyChat
+        else everyChat?.filter { it.projectId == selectedProject.id }
+    // The dock moving under the list recomposes this screen, not what it lists.
+    val feed by
+        remember(chats, everyChat, now, state.usableAgents) {
+            derivedStateOf {
+                buildFeed(
+                    chats.orEmpty(),
+                    vm.localReads,
+                    now,
+                    state.usableAgents,
+                    everyChat.orEmpty(),
+                )
+            }
+        }
     val depths = remember(feed) { threadFeed(feed.all).associate { it.item.key to it.depth } }
     val sections = feed.sections
+    var filterName by rememberSaveable { mutableStateOf<String?>(null) }
+    // A chip leaves with its last conversation: the whole list comes back.
+    val filter = sections.find { it.kind.name == filterName }?.kind
+    // It would otherwise narrow the list again, unasked, when such a conversation returns.
+    LaunchedEffect(chats != null, filter) {
+        if (chats != null && filter == null) filterName = null
+    }
+    val shownSections = if (filter == null) sections else sections.filter { it.kind == filter }
     val context = LocalContext.current
     val sectionPreferences =
         remember(context) {
@@ -473,13 +519,49 @@ fun FilScreen(
         sectionPreferences.edit().putBoolean(kind.key, value).apply()
     }
     val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
-    // A finished result previewed by a long press, without opening or reading it.
-    var peeked by remember { mutableStateOf<FeedItem?>(null) }
     fun open(item: FeedItem) {
         when {
             item.kind == FeedKind.RECONNECT && state.isOwner -> openConnections()
             item.chatId != null -> openChat(item.chatId)
+        }
+    }
+    fun markRead(item: FeedItem) {
+        val deadline = item.wakeAt.takeIf { item.kind == FeedKind.SNOOZED }
+        vm.markRead(listOf(item.read), snoozedUntil = deadline)
+    }
+    fun deletable(item: FeedItem) =
+        item.chatId?.takeIf { canUseAgent(state.usableAgents, item.agentKey) }
+
+    var choosingProject by rememberSaveable { mutableStateOf(false) }
+    if (choosingProject) {
+        val counts =
+            remember(everyChat, now, state.usableAgents) {
+                everyChat
+                    .orEmpty()
+                    .groupBy { it.projectId.orEmpty() }
+                    .mapValues { (_, chats) ->
+                        val feed =
+                            buildFeed(
+                                chats,
+                                vm.localReads,
+                                now,
+                                state.usableAgents,
+                                everyChat.orEmpty(),
+                            )
+                        feed.forYou.size + feed.running.size + feed.waiting.size
+                    }
+            }
+        FilProjectSheet(
+            state.projects,
+            selectedProject?.id,
+            counts,
+            close = { choosingProject = false },
+        ) {
+            choosingProject = false
+            if (it != selectedProject?.id)
+                Analytics.track("fil_project_filtered", mapOf("filtered" to (it != null)))
+            listState.requestScrollToItem(0)
+            chooseProject(it)
         }
     }
     var snoozing by remember { mutableStateOf<FeedItem?>(null) }
@@ -489,213 +571,232 @@ fun FilScreen(
             item.chatId?.let { vm.snooze(it, item.snoozeAt, until) }
         }
     }
-    peeked?.let { item ->
-        PeekSheet(item, now, close = { peeked = null }) {
-            peeked = null
-            open(item)
-        }
+    // A long press shows what a conversation holds and what can be done with it, unread.
+    var held by remember { mutableStateOf<FeedItem?>(null) }
+    held?.let { item ->
+        FilActionsSheet(
+            item,
+            now,
+            close = { held = null },
+            // Unlike its button, which leads to the accounts, this names the conversation.
+            open = { item.chatId?.let(openChat) },
+            markRead = { markRead(item) },
+            snooze = { snoozing = item },
+            restore = { item.chatId?.let(vm::restoreSnooze) },
+            delete = deletable(item)?.let { id -> { deletion.delete(id) } },
+        )
     }
-    LazyColumn(
-        Modifier.fillMaxSize().testTag("fil"),
-        state = listState,
-        contentPadding = PaddingValues(bottom = 24.dp),
-    ) {
-        item(key = "header") {
-            Column(Modifier.widthIn(max = 760.dp).padding(horizontal = 20.dp)) {
-                InstallationHeader(
-                    state,
-                    openConnection = { connection = true },
-                    search = search,
-                    account = openAccount,
-                )
-                Spacer(Modifier.height(12.dp))
-                FilHeader(
-                    working = feed.running.filter { it.working }.distinctBy { it.agentKey },
-                    showOngoing = {
-                        val liveHeaderIndex =
-                            1 +
-                                sections
-                                    .takeWhile { it.kind != FeedSectionKind.LIVE }
-                                    .sumOf {
-                                        1 + if (collapsed.getValue(it.kind)) 0 else it.items.size
+
+    var headerHeight by remember { mutableIntStateOf(0) }
+    val top = with(LocalDensity.current) { headerHeight.toDp() }
+    val bottom = LocalChatBottomInset.current
+    val background = MaterialTheme.colorScheme.background
+    // The header and the dock float over the list: a focused row must stay between them.
+    val original = LocalBringIntoViewSpec.current
+    val hidden = headerHeight + with(LocalDensity.current) { bottom.roundToPx() }
+    val unobscured = rememberUnobscured(original, hidden, headerHeight)
+    Box(Modifier.fillMaxSize()) {
+        CompositionLocalProvider(LocalBringIntoViewSpec provides unobscured) {
+            LazyColumn(
+                Modifier.fillMaxSize()
+                    .testTag("fil")
+                    .headerBackdrop(headerHeight, background, listState),
+                state = listState,
+                contentPadding = PaddingValues(top = top, bottom = bottom + 24.dp),
+            ) {
+                item(key = "header") {
+                    Column(Modifier.widthIn(max = 760.dp)) {
+                        val calm =
+                            feed.forYou.isEmpty() && feed.unread.isEmpty() && feed.running.isEmpty()
+                        if (chats != null && calm)
+                            FilCalm(
+                                feed.empty,
+                                state.agents
+                                    .find {
+                                        it.id == proposedAgent(state, project)
                                     }
-                        setCollapsed(FeedSectionKind.LIVE, false)
-                        scope.launch { listState.animateScrollToItem(liveHeaderIndex) }
-                    },
-                    readAll =
-                        if (feed.unread.isNotEmpty()) {
-                            { vm.markRead(feed.unread.map { it.read }) }
-                        } else null,
-                )
-                if (chats == null)
-                    LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 12.dp))
-                live.error?.let {
-                    Text(it, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.error)
+                                    ?.takeIf { canUseAgent(state.usableAgents, it.id) }
+                                    ?.name,
+                                oneProject = selectedProject != null,
+                            )
+                        if (sections.size > 1)
+                            CompositionLocalProvider(LocalBringIntoViewSpec provides original) {
+                                FilFilters(sections, filter) {
+                                    Analytics.track(
+                                        "fil_filtered",
+                                        mapOf("section" to (it?.key ?: "all")),
+                                    )
+                                    filterName = it?.name
+                                    filtered()
+                                }
+                            }
+                        if (chats == null)
+                            LinearProgressIndicator(
+                                Modifier.fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                            )
+                        live.error?.let {
+                            Text(
+                                it,
+                                Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
                 }
-            }
-        }
-        if (chats != null && feed.empty)
-            item(key = "empty") {
-                Box(Modifier.padding(20.dp)) {
-                    Empty(
-                        "Aucune conversation",
-                        "Appuyez sur + pour démarrer une conversation.",
-                    )
-                }
-            }
-        sections.forEach { section ->
-            val isCollapsed = collapsed.getValue(section.kind)
-            item(key = "section:${section.kind.key}") {
-                FilSectionHeader(
-                    section,
-                    isCollapsed,
-                    toggle = { setCollapsed(section.kind, !isCollapsed) },
-                    readAll =
-                        if (section.kind == FeedSectionKind.UNREAD) {
-                            { vm.markRead(section.items.map { it.read }) }
-                        } else null,
-                )
-            }
-            if (!isCollapsed) {
-                items(threadFeed(section.items, depths), key = { it.item.key }) {
-                    (item, nested, depth) ->
-                    FeedRow(
-                        item,
-                        { open(item) },
-                        onDelete =
-                            item.chatId
-                                ?.takeIf { canUseAgent(state.usableAgents, item.agentKey) }
-                                ?.let { id -> { deletion.delete(id) } },
-                        now = now,
-                        nested = nested,
-                        depth = depth,
-                        onPeek = item.preview?.ifBlank { null }?.let { { peeked = item } },
-                        onPress = item.chatId?.let { id -> { vm.readAheadOnPress(id) } },
-                    ) {
-                        FilRowActions(
-                            item,
-                            {
-                                val deadline = item.wakeAt.takeIf { item.kind == FeedKind.SNOOZED }
-                                vm.markRead(listOf(item.read), snoozedUntil = deadline)
-                            },
-                            snooze = { snoozing = item },
-                            restore = { item.chatId?.let(vm::restoreSnooze) },
+                shownSections.forEach { section ->
+                    // A chosen chip is an explicit request: its section never stays folded.
+                    val isCollapsed = filter == null && collapsed.getValue(section.kind)
+                    val unread = section.items.filter { it.unread }
+                    item(key = "section:${section.kind.key}") {
+                        FilSectionHeader(
+                            section,
+                            isCollapsed,
+                            toggle =
+                                { setCollapsed(section.kind, !isCollapsed) }.takeIf {
+                                    filter == null
+                                },
+                            readAll =
+                                if (unread.isNotEmpty()) {
+                                    { vm.markRead(unread.map { it.read }) }
+                                } else null,
                         )
+                    }
+                    if (!isCollapsed) {
+                        val rows = threadFeed(section.items, depths)
+                        itemsIndexed(rows, key = { _, row -> row.item.key }) { index, row ->
+                            val (item, nested, depth) = row
+                            FeedRow(
+                                item,
+                                { open(item) },
+                                onDelete = deletable(item)?.let { id -> { deletion.delete(id) } },
+                                now = now,
+                                nested = nested,
+                                depth = depth,
+                                onHold = { held = item },
+                                onMarkRead = { markRead(item) }.takeIf { item.readable },
+                                onPress = item.chatId?.let { id -> { vm.readAheadOnPress(id) } },
+                                divider = index < rows.lastIndex,
+                                canReconnect = state.isOwner,
+                            )
+                        }
                     }
                 }
             }
         }
+        FilHeader(
+            state,
+            selectedProject,
+            openConnection = { connection = true },
+            chooseProject = { choosingProject = true },
+            search = search,
+            // Between the controls, a drag still scrolls the list, but a press never reaches the
+            // row blurred behind them.
+            Modifier.onSizeChanged { headerHeight = it.height }
+                .scrollable(listState, Orientation.Vertical, reverseDirection = true),
+        )
     }
 }
 
+/** The conversation's latest words and every action on it, without opening or reading it. */
 @Composable
-internal fun PeekSheet(item: FeedItem, now: Long, close: () -> Unit, open: () -> Unit) {
+internal fun FilActionsSheet(
+    item: FeedItem,
+    now: Long,
+    close: () -> Unit,
+    open: () -> Unit,
+    markRead: () -> Unit,
+    snooze: () -> Unit,
+    restore: () -> Unit,
+    delete: (() -> Unit)?,
+) {
+    fun leave(action: () -> Unit) {
+        close()
+        action()
+    }
     ModalBottomSheet(
         onDismissRequest = close,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        modifier = Modifier.testTag("fil-peek"),
+        modifier = Modifier.testTag("fil-actions"),
     ) {
         Column(
             Modifier.verticalScroll(rememberScrollState())
-                .padding(start = 24.dp, end = 24.dp, bottom = 24.dp)
+                .padding(start = 20.dp, end = 20.dp, bottom = 20.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                AgentAvatar(item.agent, item.agentKey.ifBlank { item.agent }, 24.dp)
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    listOfNotNull(item.agent, item.project?.ifBlank { null }).joinToString(" · "),
-                    Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Stamp(item.stamp, now)
+                AgentAvatar(item.agent, item.agentKey.ifBlank { item.agent }, 44.dp)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        item.title,
+                        Modifier.semantics { heading() },
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        listOf(context(item.agent, item.project), shortStamp(item.stamp, now))
+                            .filter { it.isNotBlank() }
+                            .joinToString(" · "),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
-            Text(
-                item.title,
-                Modifier.padding(top = 12.dp),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                item.preview.orEmpty(),
-                Modifier.padding(top = 8.dp),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 12,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                "Reste non lu jusqu’à l’ouverture.",
-                Modifier.padding(top = 12.dp),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            item.preview
+                ?.ifBlank { null }
+                ?.let {
+                    Text(
+                        it,
+                        Modifier.padding(top = 12.dp).testTag("fil-preview"),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 12,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             androidx.compose.material3.Button(
-                onClick = open,
-                modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                onClick = { leave(open) },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp).heightIn(min = 48.dp),
             ) {
-                Text("Ouvrir")
+                Text("Ouvrir la conversation")
+            }
+            if (item.readable) {
+                SheetAction("Marquer comme lue", CairnIcons.Check) { leave(markRead) }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
+            if (item.kind == FeedKind.SNOOZED)
+                SheetAction("Rétablir", CairnIcons.Undo) { leave(restore) }
+            else SheetAction("Reporter jusqu’à…", CairnIcons.Clock) { leave(snooze) }
+            if (delete != null) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SheetAction("Supprimer", CairnIcons.Trash, MaterialTheme.colorScheme.error) {
+                    leave(delete)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun FilHeader(
-    working: List<FeedItem>,
-    showOngoing: () -> Unit,
-    readAll: (() -> Unit)?,
+private fun SheetAction(
+    label: String,
+    icon: ImageVector,
+    color: Color = MaterialTheme.colorScheme.onSurface,
+    action: () -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        Modifier.fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clickable(role = Role.Button, onClick = action)
+            .padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text(
-            "Fil",
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold,
-        )
-        if (working.isNotEmpty()) {
-            Spacer(Modifier.width(10.dp))
-            Surface(
-                onClick = showOngoing,
-                shape = RoundedCornerShape(50),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.testTag("fil-at-work"),
-            ) {
-                Row(
-                    Modifier.padding(start = 3.dp, end = 10.dp, top = 3.dp, bottom = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    working.take(3).forEachIndexed { index, item ->
-                        Box(
-                            Modifier.offset(x = (-6 * index).dp)
-                                .background(
-                                    MaterialTheme.colorScheme.primaryContainer,
-                                    RoundedCornerShape(7.dp),
-                                )
-                                .padding(1.5.dp)
-                        ) {
-                            AgentAvatar(item.agent, item.agentKey.ifBlank { item.agent }, 20.dp)
-                        }
-                    }
-                    Text(
-                        "${working.size} au travail",
-                        Modifier.offset(x = (-6 * (minOf(working.size, 3) - 1)).dp)
-                            .padding(start = 6.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-        }
-        if (readAll != null) {
-            Spacer(Modifier.weight(1f))
-            RoundAction("Tout marquer comme lu", CairnIcons.Check, size = 36.dp, onClick = readAll)
-        }
+        Icon(icon, null, Modifier.size(20.dp), tint = color)
+        Text(label, style = MaterialTheme.typography.titleSmall, color = color)
     }
 }
 
@@ -703,109 +804,69 @@ private fun FilHeader(
 private fun FilSectionHeader(
     section: FeedSection,
     collapsed: Boolean,
-    toggle: () -> Unit,
+    /** Null while a chip shows this section alone. */
+    toggle: (() -> Unit)?,
     readAll: (() -> Unit)?,
 ) {
     Row(
         Modifier.widthIn(max = 760.dp)
             .fillMaxWidth()
-            .padding(start = 12.dp, end = 12.dp, top = 8.dp),
+            .padding(start = 12.dp, end = 8.dp, top = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
             Modifier.weight(1f)
                 .clip(RoundedCornerShape(12.dp))
-                .clickable(role = Role.Button, onClick = toggle)
+                .then(
+                    if (toggle != null) Modifier.clickable(role = Role.Button, onClick = toggle)
+                    else Modifier
+                )
                 .testTag("fil-section-${section.kind.key}")
-                .semantics {
+                .semantics(mergeDescendants = true) {
                     heading()
+                    if (toggle == null) return@semantics
                     stateDescription = if (collapsed) "Repliée" else "Dépliée"
-                    if (collapsed) {
+                    if (collapsed)
                         expand {
                             toggle()
                             true
                         }
-                    } else {
+                    else
                         collapse {
                             toggle()
                             true
                         }
-                    }
                 }
                 .heightIn(min = 48.dp)
                 .padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                if (collapsed) CairnIcons.Right else CairnIcons.Down,
-                null,
-                Modifier.size(16.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(section.kind.label, style = MaterialTheme.typography.titleSmall)
+            Text(section.kind.label, style = MaterialTheme.typography.titleMedium)
             Text(
                 section.items.size.toString(),
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (toggle != null)
+                Icon(
+                    if (collapsed) CairnIcons.Right else CairnIcons.Down,
+                    null,
+                    Modifier.size(14.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
         }
-        if (readAll != null) {
-            TextButton(onClick = readAll, modifier = Modifier.testTag("read-all")) {
+        if (readAll != null)
+            TextButton(
+                onClick = readAll,
+                modifier =
+                    Modifier.testTag("read-all-${section.kind.key}").semantics {
+                        contentDescription = "Tout marquer lu : ${section.kind.label}"
+                    },
+            ) {
                 Text("Tout marquer lu")
             }
-        }
     }
-}
-
-@Composable
-internal fun FilRowActions(
-    item: FeedItem,
-    markRead: () -> Unit,
-    snooze: () -> Unit,
-    restore: () -> Unit,
-) {
-    if (item.unread && item.readAt > 0)
-        RoundAction(
-            "Marquer comme lu : ${item.title}",
-            CairnIcons.Check,
-            size = 36.dp,
-            onClick = markRead,
-        )
-    var menu by remember { mutableStateOf(false) }
-    Box {
-        RoundAction("Autres actions pour ${item.title}", CairnIcons.More, size = 36.dp) {
-            menu = true
-        }
-        DropdownMenu(menu, { menu = false }) {
-            if ((item.unread || item.kind == FeedKind.SNOOZED) && item.readAt > 0)
-                DropdownMenuItem(
-                    text = { Text("Marquer comme lu") },
-                    onClick = {
-                        menu = false
-                        markRead()
-                    },
-                )
-            DropdownMenuItem(
-                text = {
-                    Text(if (item.kind == FeedKind.SNOOZED) "Rétablir" else "Reporter jusqu’à…")
-                },
-                onClick = {
-                    menu = false
-                    if (item.kind == FeedKind.SNOOZED) restore() else snooze()
-                },
-            )
-        }
-    }
-}
-
-@Composable
-private fun Stamp(value: Long, now: Long) {
-    Text(
-        shortStamp(value, now),
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
 }
 
 @Composable
@@ -834,11 +895,18 @@ internal fun Wordmark() {
     }
 }
 
-/** The agent's avatar with what the row asks for in its corner; finished work stays quiet. */
+/** The agent's avatar: a comet while it works, else what the row asks for in its corner. */
 @Composable
 internal fun FilAvatar(item: FeedItem, size: androidx.compose.ui.unit.Dp) {
+    val key = item.agentKey.ifBlank { item.agent }
+    if (item.working) {
+        Box(Modifier.semantics { contentDescription = item.statusLabel }) {
+            WorkingAvatar(item.agent, key, size)
+        }
+        return
+    }
     Box {
-        AgentAvatar(item.agent, item.agentKey.ifBlank { item.agent }, size)
+        AgentAvatar(item.agent, key, size)
         if (!item.finished)
             Box(
                 Modifier.align(Alignment.BottomEnd)
@@ -871,25 +939,80 @@ private fun StatusMark(item: FeedItem) {
                 CairnIcons.CirclePause to MaterialTheme.colorScheme.onSurfaceVariant
             else -> CairnIcons.Circle to MaterialTheme.colorScheme.onSurfaceVariant
         }
-    val rotation =
-        if (item.working)
-            rememberInfiniteTransition(label = "fil-working")
-                .animateFloat(
-                    0f,
-                    360f,
-                    infiniteRepeatable(tween(1000, easing = LinearEasing)),
-                    label = "rotation",
-                )
-        else null
     Icon(
         icon,
         contentDescription = item.statusLabel,
-        modifier =
-            Modifier.size(14.dp).testTag("fil-mark").graphicsLayer {
-                rotationZ = rotation?.value ?: 0f
-            },
+        modifier = Modifier.size(15.dp).testTag("fil-mark"),
         tint = tint,
     )
+}
+
+/** What the row asks for, in the colour of its status mark. */
+@Composable
+private fun FeedKind.accent(): Color =
+    when (this) {
+        FeedKind.QUESTION -> signal.answer
+        FeedKind.FAILED_CHAT -> signal.attention
+        FeedKind.RECONNECT,
+        FeedKind.REVIEW -> signal.warning
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+/** The one action that moves a conversation waiting for the reader forward. */
+private fun FeedKind.action(canReconnect: Boolean): String? =
+    when (this) {
+        FeedKind.QUESTION -> "Répondre"
+        FeedKind.RECONNECT -> "Reconnecter".takeIf { canReconnect }
+        FeedKind.FAILED_CHAT,
+        FeedKind.REVIEW -> "Voir"
+        else -> null
+    }
+
+/** The line under a title: the reason first when the row has one, then where the work happens. */
+private fun FeedItem.detail(): Pair<String?, String?> {
+    val place = project?.ifBlank { null } ?: agent
+    return when (kind) {
+        FeedKind.QUESTION,
+        FeedKind.RECONNECT,
+        FeedKind.FAILED_CHAT,
+        FeedKind.REVIEW -> subtitle to place
+        FeedKind.WAITING_CHAT,
+        FeedKind.SNOOZED -> null to if (place in subtitle) subtitle else "$subtitle · $place"
+        FeedKind.UNREAD_CHAT ->
+            statusLabel.takeUnless { finished } to
+                (preview?.ifBlank { null } ?: context(agent, project))
+        FeedKind.RUNNING_CHAT -> statusLabel.takeUnless { working } to context(agent, project)
+        FeedKind.CHAT -> statusLabel.takeUnless { finished } to context(agent, project)
+    }
+}
+
+@Composable
+private fun RowAction(label: String, title: String, primary: Boolean, action: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = action,
+        color = Color.Transparent,
+        shape = CircleShape,
+        modifier =
+            Modifier.padding(start = 8.dp).heightIn(min = 48.dp).semantics {
+                contentDescription = "$label : $title"
+            },
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                label,
+                Modifier.background(
+                        if (primary) colors.primary else colors.surfaceContainerHigh,
+                        CircleShape,
+                    )
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = if (primary) colors.onPrimary else colors.onSurface,
+                maxLines = 1,
+            )
+        }
+    }
 }
 
 @Composable
@@ -900,190 +1023,182 @@ internal fun FeedRow(
     now: Long,
     nested: Boolean = false,
     depth: Int = if (nested) 1 else 0,
-    /** Previews a finished result without opening it. */
-    onPeek: (() -> Unit)? = null,
+    /** Shows the conversation's preview and actions without opening it. */
+    onHold: (() -> Unit)? = null,
+    onMarkRead: (() -> Unit)? = null,
     /** A finger landed on the row: it may open soon. */
     onPress: (() -> Unit)? = null,
-    trailing: @Composable () -> Unit,
+    divider: Boolean = false,
+    canReconnect: Boolean = true,
 ) {
-    val thread = MaterialTheme.colorScheme.outlineVariant
     val haptics = LocalHapticFeedback.current
-    // Where the text below the title starts: after the unread dot, the avatar and its gap.
-    val inset = if (nested) 42.dp else 50.dp
+    val action = item.kind.action(canReconnect)
+    // Beside the title, a large button would leave it only a few letters.
+    val largeText = LocalDensity.current.fontScale >= 1.5f
+    val line = MaterialTheme.colorScheme.outlineVariant
+    val avatar = if (nested) 30.dp else 40.dp
+    val start = if (nested) 48.dp else 20.dp
+    val gap = 12.dp
     val requesterLabel =
         item.requester?.let {
             val level = if (depth > 1) "Niveau $depth · " else ""
             "${level}Délégué par ${it.title}"
         }
-    SwipeToDeleteRow(enabled = onDelete != null, onDelete = { onDelete?.invoke() }) { swipe ->
-        Surface(
-            color = Color.Transparent,
-            modifier =
-                swipe
-                    .fillMaxWidth()
-                    .semantics {
-                        val descriptions =
-                            listOfNotNull(
-                                item.statusLabel.takeIf { item.finished },
-                                requesterLabel.takeIf { nested && depth == 1 },
-                            )
-                        if (descriptions.isNotEmpty())
-                            stateDescription = descriptions.joinToString(". ")
-                    }
-                    .onPressDown(onPress)
-                    .combinedClickable(
-                        onClick = onClick,
-                        onLongClickLabel = onPeek?.let { "Aperçu" },
-                        onLongClick =
-                            onPeek?.let {
-                                {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    it()
-                                }
-                            },
-                    )
-                    .then(if (item.unread) Modifier.testTag("unread") else Modifier)
-                    .then(if (nested) Modifier.testTag("fil-nested") else Modifier),
-        ) {
-            Row(
-                Modifier.widthIn(max = 760.dp)
-                    .heightIn(min = if (nested) 44.dp else 56.dp)
-                    .padding(start = if (nested) 36.dp else 10.dp, end = 16.dp)
-                    .then(
-                        if (nested)
-                            Modifier.drawBehind {
-                                drawLine(
-                                    thread,
-                                    Offset(0f, 0f),
-                                    Offset(0f, size.height),
-                                    1.dp.toPx(),
-                                )
-                            }
-                        else Modifier
-                    )
-                    .padding(start = if (nested) 8.dp else 0.dp, top = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.width(12.dp)) {
-                            if (item.unread)
-                                Box(
-                                    Modifier.size(6.dp)
-                                        .background(
-                                            MaterialTheme.colorScheme.primary,
-                                            androidx.compose.foundation.shape.CircleShape,
-                                        )
-                                        .semantics { contentDescription = "Non lu" }
-                                )
-                        }
-                        FilAvatar(item, if (nested) 20.dp else 28.dp)
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            item.title,
-                            modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight =
-                                if (item.unread) FontWeight.SemiBold else FontWeight.Medium,
-                            color =
-                                if (nested && !item.unread)
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                else MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Stamp(item.stamp, now)
-                    }
-                    val needsAnswer = item.kind == FeedKind.QUESTION
-                    val failed = item.kind == FeedKind.FAILED_CHAT
-                    val label = item.statusLabel
-                    if (!nested || !item.finished)
-                        Row(
-                            Modifier.padding(start = inset, top = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (!nested)
-                                item.harness?.let {
-                                    Box(
-                                        Modifier.padding(end = 5.dp)
-                                            .testTag("harness-$it")
-                                            .semantics {
-                                                contentDescription =
-                                                    "Dernier harness : ${providerLabel(it)}"
-                                            }
-                                    ) {
-                                        ProviderMark(it, 12.dp)
-                                    }
-                                }
-                            if (!item.finished)
-                                Text(
-                                    label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color =
-                                        if (needsAnswer) signal.answer
-                                        else if (failed) signal.attention
-                                        else if (item.kind == FeedKind.REVIEW) signal.warning
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            // The avatar already names the agent: the detail line gives the
-                            // project.
-                            if (!nested)
-                                Text(
-                                    (if (item.finished) "" else " · ") +
-                                        (item.project?.ifBlank { null } ?: item.agent),
-                                    Modifier.weight(1f),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                        }
-                    if (item.kind == FeedKind.SNOOZED || item.kind == FeedKind.WAITING_CHAT)
-                        Text(
-                            item.subtitle,
-                            Modifier.padding(start = inset),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    if (item.kind == FeedKind.WAITING_CHAT || item.kind == FeedKind.SNOOZED)
-                        Text(
-                            item.wakeAt?.let { waitLeft(it, item.condition, item.resolved, now) }
-                                ?: "Selon disponibilité",
-                            Modifier.padding(start = inset).testTag("fil-wait-time"),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    item.originRule?.let { origin ->
-                        val type = if (origin.schedule) "Programmation" else "Règle"
-                        Text(
-                            "$type · ${origin.ruleName}",
-                            Modifier.padding(start = inset),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (!nested || depth != 1)
-                        requesterLabel?.let {
-                            Text(
-                                "↳ $it",
-                                Modifier.padding(start = inset).testTag("fil-requester"),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+    val accessibilityActions =
+        listOfNotNull(
+            onMarkRead?.let { action ->
+                CustomAccessibilityAction("Marquer comme lue") {
+                    action()
+                    true
                 }
-                trailing()
+            }
+        )
+    SwipeToDeleteRow(
+        Modifier.widthIn(max = 760.dp),
+        enabled = onDelete != null,
+        onDelete = { onDelete?.invoke() },
+    ) { swipe ->
+        Row(
+            swipe
+                .fillMaxWidth()
+                .semantics {
+                    val descriptions =
+                        listOfNotNull(
+                            item.statusLabel.takeIf { item.finished },
+                            // The result's first lines take the place of who worked, and where.
+                            context(item.agent, item.project).takeIf {
+                                item.kind == FeedKind.UNREAD_CHAT && !item.preview.isNullOrBlank()
+                            },
+                            requesterLabel.takeIf { nested && depth == 1 },
+                        )
+                    if (descriptions.isNotEmpty())
+                        stateDescription = descriptions.joinToString(". ")
+                    if (accessibilityActions.isNotEmpty()) customActions = accessibilityActions
+                }
+                .onPressDown(onPress)
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClickLabel = onHold?.let { "Aperçu et actions" },
+                    onLongClick =
+                        onHold?.let {
+                            {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                it()
+                            }
+                        },
+                )
+                .then(if (item.unread) Modifier.testTag("unread") else Modifier)
+                .then(if (nested) Modifier.testTag("fil-nested") else Modifier)
+                .drawBehind {
+                    if (divider)
+                        drawLine(
+                            line,
+                            Offset((start + avatar + gap).toPx(), size.height),
+                            Offset(size.width - 16.dp.toPx(), size.height),
+                            1.dp.toPx(),
+                        )
+                }
+                .heightIn(min = if (nested) 52.dp else 64.dp)
+                .padding(start = start, end = 16.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FilAvatar(item, avatar)
+            Spacer(Modifier.width(gap))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (item.unread)
+                        Box(
+                            Modifier.padding(end = 6.dp)
+                                .size(6.dp)
+                                .background(MaterialTheme.colorScheme.primary, CircleShape)
+                                .semantics { contentDescription = "Non lu" }
+                        )
+                    Text(
+                        item.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                FeedDetail(item, nested, now)
+                item.originRule?.let { origin ->
+                    val type = if (origin.schedule) "Programmation" else "Règle"
+                    FeedNote("$type · ${origin.ruleName}")
+                }
+                if (!nested || depth != 1)
+                    requesterLabel?.let {
+                        FeedNote("↳ $it", Modifier.testTag("fil-requester"))
+                    }
+                if (action != null && largeText)
+                    RowAction(action, item.title, item.kind == FeedKind.QUESTION, onClick)
+            }
+            if (action != null && largeText) Unit
+            else if (action != null)
+                RowAction(action, item.title, item.kind == FeedKind.QUESTION, onClick)
+            else {
+                Spacer(Modifier.width(8.dp))
+                val waits = item.kind == FeedKind.WAITING_CHAT || item.kind == FeedKind.SNOOZED
+                if (!waits)
+                    Text(
+                        if (item.kind == FeedKind.RUNNING_CHAT) elapsed(item.startedAt, now)
+                        else shortStamp(item.stamp, now),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
             }
         }
     }
+}
+
+@Composable
+private fun FeedDetail(item: FeedItem, nested: Boolean, now: Long) {
+    val (reason, place) = item.detail()
+    val accent = item.kind.accent()
+    // The mark stays beside the first line of a longer text.
+    Row(Modifier.padding(top = 2.dp)) {
+        if (!nested)
+            item.harness?.let {
+                Box(
+                    Modifier.padding(top = 2.dp, end = 5.dp).testTag("harness-$it").semantics {
+                        contentDescription = "Dernier harness : ${providerLabel(it)}"
+                    }
+                ) {
+                    ProviderMark(it, 12.dp)
+                }
+            }
+        Text(
+            buildAnnotatedString {
+                if (reason != null)
+                    withStyle(SpanStyle(color = accent, fontWeight = FontWeight.Medium)) {
+                        append(reason)
+                    }
+                if (place != null) append(if (reason != null) " · $place" else place)
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+    if (item.kind == FeedKind.WAITING_CHAT || item.kind == FeedKind.SNOOZED)
+        Text(
+            item.wakeAt?.let { waitLeft(it, item.condition, item.resolved, now) }
+                ?: "Selon disponibilité",
+            Modifier.testTag("fil-wait-time"),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
+}
+
+@Composable
+private fun FeedNote(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text,
+        modifier,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
 }

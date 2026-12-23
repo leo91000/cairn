@@ -160,7 +160,7 @@ class SignalPresentationTest {
         )
         assertTrue(listProjected.running.isEmpty())
         assertTrue(listProjected.recent.isEmpty())
-        // An expired snooze on a reconnect-blocked chat returns to Besoin de vous while staying
+        // An expired snooze on a reconnect-blocked chat returns to À traiter while staying
         // unread.
         val expiredReconnect =
             buildFeed(
@@ -550,8 +550,11 @@ class SignalPresentationTest {
     fun `dock selection follows the section a screen belongs to`() {
         assertEquals("fil", dockSelection("fil"))
         assertEquals("fil", dockSelection("chat/{id}"))
-        assertEquals("fil", dockSelection("new-chat?agent={agent}&project={project}"))
+        assertEquals("fil", dockSelection("new-chat?agent={agent}&project={project}&draft={draft}"))
         assertEquals("fil", dockSelection("search"))
+        assertEquals("agents", dockSelection("agents"))
+        assertEquals("rules", dockSelection("rules/edit/{id}?agent={agent}&instance={instance}"))
+        assertEquals("agents", dockSelection("agents/{id}?section={section}"))
         assertEquals("rules", dockSelection("rules?agent={agent}&instance={instance}&rule={rule}"))
         assertEquals("atelier", dockSelection("atelier"))
         assertEquals("atelier", dockSelection("connections"))

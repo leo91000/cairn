@@ -1,5 +1,45 @@
 # Android 0.6.0 / web parity
 
+## Mobile rework, first step: shared base and Fil (2026-12-23)
+
+Android changes its presentation without any new data or operation: both MCP
+tools and the web keep their contracts. These differences are specific to the
+phone.
+
+- **Bottom bar**: it takes the composer's material and leads to **Fil**,
+  **Agents**, **Règles** and **Réglages**. Above them, a « Confier une tâche à… »
+  field opens a new conversation; it folds away while the page scrolls down and
+  only appears on these four pages. A page opened from a tab stays in that tab,
+  and tapping the open tab goes back one page. A link to one of these pages, such
+  as **Règles** in a conversation's drawer, selects its tab: Back then follows that
+  tab and ends on the Fil. The web keeps its sidebar.
+- **Agents** reads its list again each time it opens, as it has no refresh button.
+- **Fil header**: the account and connection state on the left, the shown project
+  in the middle, search on the right. The account opens the **Connexion** sheet,
+  which leads to **Compte Cairn**. The Fil scrolls underneath, blurred.
+- **Shown project**: it filters the Fil and becomes the project proposed for new
+  conversations, with the default agent or, when it may not use that project, the
+  first one that may. The dock badge still counts every project. On the web, the
+  sidebar's text filter already covers projects.
+- **Sections**: **À traiter**, **À lire**, **En cours**, **Prévues** and
+  **Récentes**, in the same order and with the same rules as the web, which keeps
+  its English labels. One chip per present section shows that section alone.
+- **Rows**: the expected action is a button (**Répondre**, **Reconnecter** or
+  **Voir**), and an unread result shows its first two lines. A long press opens
+  the preview and every action: mark as read, postpone, delete.
+- **New conversation**: the agent and project are chosen from the composer,
+  without leaving the text. Recent agent and project pairs, and unsent first
+  messages, are picked up with one tap. A new conversation resumes the unsent
+  message last meant for the same agent and project; the others stay listed. They
+  last until the app is closed or shows another installation. The previous page
+  stays visible, blurred, until the phone is turned (Android 12 and later).
+- **Conversation**: the conversations button carries the number of items to read;
+  the agent's avatar opens the panel and moves while the agent works.
+
+`fil_filtered` (chosen section or `all`) and `fil_project_filtered` (boolean
+`filtered`) exist only on Android, like the controls they measure. They contain
+no title, name or identifier.
+
 ## Editing an agent’s identity
 
 On the web, the active field stays visible above the save bar when the portrait
@@ -414,12 +454,12 @@ and `cairn_installation` are unchanged.
 
 ## Navigation, Fil, and Settings (2026-11-29)
 
-The Fil lists active conversations in collapsible sections: **Besoin de vous**,
-**À lire**, **En cours**, **En attente**, and **Récent** (Android labels). Empty
-sections are hidden. **Récent** is collapsed by default, and Android remembers
-each section’s state on the device. The Fil header offers a global action to
-mark everything as read (including unread items in **Besoin de vous**), and the
-**À lire** section offers a dedicated action for finished results, reusing the
+The Fil lists active conversations in collapsible sections: **À traiter**,
+**À lire**, **En cours**, **Prévues**, and **Récentes** (Android labels). Empty
+sections are hidden. **Récentes** is collapsed by default, and Android remembers
+each section’s state on the device. The web Fil header offers a global
+action to mark everything as read; on Android, **À traiter** offers its own when
+it holds unread items. The **À lire** section offers a dedicated action for finished results, reusing the
 account’s read marks. A delegated conversation stays beneath the conversation
 that launched it when both appear in the same section. Screen readers announce
 the requester on nested rows on both platforms. Fil search also finds
@@ -468,8 +508,8 @@ restricts this navigation to settings sections and Android shows its recovery
 screen. Android keeps its dock on phones and its rail on large screens. Its main
 destinations render without a top bar, and settings open on their own screen.
 On both platforms, a running or queued conversation waiting on an account stays
-in **Besoin de vous** even if its message queue is paused. On a row flagging an
-account to reconnect in **Besoin de vous**, Android opens **Connexions** for the
+in **À traiter** even if its message queue is paused. On a row flagging an
+account to reconnect in **À traiter**, Android opens **Connexions** for the
 owner and the conversation for a member, whereas web opens the conversation in
 both cases.
 
@@ -495,7 +535,7 @@ an upcoming reminder. Mission screens have been removed. The log lets users
 inspect a run and open its conversation.
 
 On web and Android, a conversation waiting for automatic resumption—such as a
-background job finishing—stays in **En attente** without counting in **À lire**
+background job finishing—stays in **Waiting** / **Prévues** without counting in **À lire**
 solely because the turn that scheduled the wait succeeded. Questions, failures,
 blocked outcomes, and reminders remain visible under their usual rules. The
 server applies the same calculation to lists exposed by both MCP interfaces.
@@ -966,7 +1006,8 @@ conversations that can be acknowledged show a check button instead: “Mark … 
 read” / « Marquer comme lu : … ». One click marks the result read without opening
 the conversation; read conversations and work without a read action have no row
 button. Web reveals the check on hover or keyboard focus and keeps it visible on
-phones; Android uses its native round check action. Mission menus retain their
+phones. Since 2026-12-23, Android marks a row as read from its long-press sheet,
+a TalkBack action or « Tout marquer lu ». Mission menus retain their
 existing actions. This changes presentation only: both apps still use the same
 account-scoped read operation already exposed by public MCP and
 `cairn_installation`; no authorization or contract changes.
@@ -986,7 +1027,7 @@ shows a card beside the row after a short hover (or keyboard focus), on pointers
 that hover. The card stays visible while its row has focus or either the row or
 card is hovered; Escape dismisses it, including a pending opening. Android opens
 a sheet on a long press (with haptic feedback and an
-« Aperçu » action label) with an « Ouvrir » button. The sheet opens fully and scrolls so this
+« Aperçu et actions » action label) with an « Ouvrir la conversation » button. The sheet opens fully and scrolls so this
 action stays reachable on short screens and with enlarged text. Neither marks the work read.
 Android now carries a mission run's `preview`, as web did. Presentation only: no
 contract, MCP, `cairn_installation` or stored schema changes.
@@ -1011,7 +1052,7 @@ Each row now leads with its agent's avatar (portrait or initial), the status
 mark in its corner while the row asks for something; finished rows show the
 avatar alone. The detail line gives the project, or the agent without one, with
 a repeat arrow for missions. The header names the agents at work as a stack of
-up to three avatars (“2 at work” / « 2 au travail »), which opens En cours. The
+up to three avatars (“2 at work”), which opens En cours; since 2026-12-23 this stack is web only. The
 filter hides behind a search button and unfolds below the title (`/` on web),
 staying open while it holds a query; since 2026-11-08 the Fil filter is web
 only. À lire / En cours / Tout become a segmented
@@ -1339,11 +1380,11 @@ The public MCP and built-in installation tool return the same inventory fields.
 | Gmail plugin icon | Both clients render the Gmail mark in white on red from the shared plugin manifest on plugin lists and detail pages. Android uses a native vector; web uses inline SVG. | Chromium/mobile WebKit `gmail-plugin` journey checks the normalized catalog and rendered logo |
 | Gmail publishing guidance | The shared manifest separates branding from audience/publishing status. Both clients explain the seven-day limit conditionally for External apps in Testing, personal-use publication with Google's warning/user cap, and the Internal app exemption from the Testing limit. | Gmail browser journey checks the conditional warning and Audience link; native clients render the same manifest checklist |
 | Plugin setup validation and reuse | Editing a setting removes an error for its previous value even when the field does not request form refresh; save still validates on the installation. Presets refresh every changed `refresh` field in order. Shared configurations with secrets remain individually selectable even when visible labels match, and missing optional secrets do not prevent reuse. Both clients follow these same rules with native controls. | Shared `plugin-setup.json` source cases, `PluginsCases.ordinaryFieldsClearStaleErrorsAndPresetsRefreshDependentChoices`, browser TOML package journey, backend optional-secret reuse regression |
-| Navigation | Web uses one workspace sidebar on desktop (installation switcher, New conversation, Search, Rules, Runs, collapsible 5-section Fil, account menu and Settings mode with Integrations tabs for Connections/Plugins/MCPs) and a phone dock (Fil / Rules / Settings / New conversation). Android uses a Fil / Rules / Réglages floating dock with an always-available new-conversation button (rail on large windows), grouped Réglages screen (`Espace de travail`, `Activité`, `Installation et compte`) and universal search with direct actions; no workspace-owner decorations. | Workspace and Signal journeys; device review; browser plugin journey |
+| Navigation | Web uses one workspace sidebar on desktop (installation switcher, New conversation, Search, Rules, Runs, collapsible 5-section Fil, account menu and Settings mode with Integrations tabs for Connections/Plugins/MCPs) and a phone dock (Fil / Rules / Settings / New conversation). Android uses a Fil / Agents / Règles / Réglages dock with a new-conversation field on those four pages (rail with a new-conversation button on large windows), grouped Réglages screen (`Espace de travail`, `Activité`, `Installation et compte`) and universal search with direct actions; no workspace-owner decorations. | Workspace and Signal journeys; device review; browser plugin journey |
 | Conversation backend migration | Both clients offer an explicit destination and confirmation after the agent profile switches Linux backend. The same fil, history and durable files remain; the next message starts a fresh engine session. Progress and retry errors survive closing the screen. Web uses English copy and Android French Material controls. Public MCP and `cairn_installation` expose the same preview/mutation with live management/native grants. | S3 VM/native roundtrip and interrupted restore tests; MCP authorization regression; Chromium/WebKit migration journey; `NodePlacementCases.backendMigrationRequiresConfirmationAndFollowsItsCompletion` on JVM/device |
 | Conversation retention | Owner setting shared with web. Both apps support a delay of 7 days by default, custom whole days or 0 to disable automatic cleanup, and a background disk reserve of 0–65535 GiB per native node, with a default of 64 GiB and 0 disabling the reserve. Confirmation explains irreversible working-environment expiration, including early expiration before work is queued with a positive reserve, while retaining history, uploaded attachments, all artifact versions and shared links. Both clients mark each recorded expiration with an hourglass divider in the conversation, like context compaction. A fork that expires before its first run keeps the marker from the chat timestamp. Earlier publications stay above the divider even when the agent stopped before replying. Until work resumes, the divider also explains that the next message keeps history and unpushed changes are lost. Any cleanup retry appears separately. The next message starts a fresh environment with preserved history and an agent warning. An expired conversation can explicitly confirm a backend change to an empty environment with the same authorization checks. Both clients explain the loss of old working files. Explicit deletion still erases the conversation. Android uses French native text, inputs and dialogs. Web uses Settings → Installation. Android keeps native spacing and shapes. | Backend lifecycle and MCP parity tests, settings browser journey, `ConversationRetentionTest` / `ConversationRetentionDeviceTest`, backend-change browser and shared node-placement JVM/device journeys |
 | Typed conversations and messages (A7) | Both apps replace handwritten chat/message/execution/context and quota-option models with Rust-generated contracts and retain their native composers, queues, steering, confirmations and timeline presentation. Message identities persist through direct/relay retries; editing keeps an omitted Codex speed. Pause/stop/resume, compaction, mission conversion, slugs, irreversible deletion, retention and delegated conversations retain their behavior. Public MCP and `cairn_installation` use the same typed commands and redacted reads; tool message pages are bounded, while the apps keep their full frames. Retention policy commands are available to authorized management agents; Beacon account actions remain UI-only. | Shared conversation contract corpus; `chat_process`, `mission_chat`, `conversation_lifecycle`, `creation_retries`, `live`, `installation_mcp`, storage notification and delegation regressions; existing chat browser/device journeys |
-| Conversations | Fil home grouped by what needs the user, live work, conversations waiting to resume and recent conversations; one card per scheduled wait in the conversation, placed at the end of the turn that scheduled it, its reason clamped to three lines until expanded; conversation drawer with search and date groups, accessible from the left button or edge; agent and project chosen directly on screen for a new conversation (agent cards and project chips on web and Android). Web retains the current project when the newly selected agent can still use it. Android resets the project when switching agents. | Chat and Signal journeys; browser layout and conversation scope; device switching/search |
+| Conversations | Fil home grouped by what needs the user, live work, conversations waiting to resume and recent conversations; one card per scheduled wait in the conversation, placed at the end of the turn that scheduled it, its reason clamped to three lines until expanded; conversation drawer with search and date groups, accessible from the left button or edge; agent and project chosen directly on screen for a new conversation (agent cards and project chips on web and Android). Both retain the current project when the newly selected agent can still use it. | Chat and Signal journeys; browser layout and conversation scope; device switching/search |
 | Delegated tasks | An agent with « Délégation de tâches » / “Task delegation” (Droits élevés / Elevated rights, reviewed as a power, removal listed as a reduction) hands tasks to conversations on other coding agents and models. The requester's history shows them as one team card, each row with its coding agent's mark, followed through the delegated conversation's live state (working, question, reported, stopped, failed, deleted); opening a row opens that conversation. A delegated conversation shows « ↳ Délégué par … » / “Delegated by …” in the Fil, title preview and conversation panel, with links to the requester in both conversation surfaces. | `SubagentsTest`, `AgentEditingTest`; web `subagents.test.ts`, `signal.test.ts`, `agent-access.test.ts` |
 | Coding agent of the latest turn | Both clients mark each Fil conversation and mission with the brand of the coding agent (Codex, Claude Code, OpenCode, Antigravity) that ran its latest turn, which a message may switch from the agent's own; the web conversation panel shows the same brand on its avatar. Android names the provider in the accessible title. The installation reports it as `provider` on conversations and mission run summaries, and the public MCP and `cairn_installation` `list_chats` summaries include it. Web places the mark before the project in the row's detail line; Android places it at the start of the row's subtitle line. | Backend `chats_and_run_summaries_show_the_coding_agent_of_the_latest_turn`; web `signal.test.ts`; `SignalPresentationTest` |
 | Context usage and compaction | Both clients show the latest context occupancy reported by the coding agent: tokens of the latest model request against the model window, the cache share, and whether it is an estimate. A missing window or report stays "window unknown" / "unavailable"; nothing is derived from cumulative usage. Both clients show a divider for Codex and Claude Code compactions and for requested Antigravity ACP compactions. Earlier messages stay visible. Antigravity sessions requiring stream-json cannot compact. A divider whose turn fails or whose run stops before the coding agent confirms it shows as failed or stopped, never as completed. **Compact context** / « Compacter le contexte » asks for confirmation, then starts a compaction as its own execution, never as a message. It is available only when the conversation is idle after a successful turn with a saved session. Otherwise the installation's reason is shown; Android shows it as sent by the server. OpenCode compacts automatically by default without a manual action or divider. Both clients show usage in the conversation panel. Compaction is under Actions on web and « Gérer la conversation » on Android. Android also shows details in « Détails de la conversation ». Public MCP and `cairn_installation` expose `contextUsage`/`compaction` on chat summaries and the `compact_chat` operation. | Backend `context_usage`, `chats::tests`, adapter fixtures (`chat_process`, `claude`), `installation_mcp` parity; web `context-usage.test.ts` and Chromium `chats-lifecycle.spec.ts` context journeys; `ContextUsageTest`, `ContextCompactionJourneyTest` |
@@ -1772,8 +1813,8 @@ journeys, and native `PluginGrantsTest` / shared agent-page JVM and device cases
 
 ## Fil avatar activity badge
 
-Android rotates the bottom-right progress glyph only while the agent is actually
-working. Queued and exclusively suspended work stays still, and finished work has
+Android runs the same comet around the avatar as in a conversation, only while the
+agent is actually working. Queued and exclusively suspended work stays still, and finished work has
 no badge. The Compose animation follows the system animation scale. Web already
 animates the working avatar's orbit (with its reduced-motion fallback). Status
 labels and all action/tool interfaces are unchanged. Shared JVM/device

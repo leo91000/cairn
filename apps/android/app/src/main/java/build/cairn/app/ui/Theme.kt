@@ -197,8 +197,6 @@ internal data class CairnSignal(
     val warningSoft: Color,
     val ink: Color,
     val onInk: Color,
-    val dock: Color,
-    val onDock: Color,
 )
 
 internal val LightSignal =
@@ -213,8 +211,6 @@ internal val LightSignal =
         warningSoft = Color(0xFFFFF0B5),
         ink = Color(0xFF16151D),
         onInk = Color(0xFFF4F2EC),
-        dock = Color(0xFF16151D),
-        onDock = Color(0xFFBDBAC7),
     )
 internal val DarkSignal =
     CairnSignal(
@@ -228,8 +224,6 @@ internal val DarkSignal =
         warningSoft = Color(0xFF403722),
         ink = Color(0xFFF3F2F7),
         onInk = Color(0xFF0D0D12),
-        dock = Color(0xFF1E1E26),
-        onDock = Color(0xFF9D9BAB),
     )
 
 internal val LocalCairnSignal = androidx.compose.runtime.staticCompositionLocalOf { LightSignal }

@@ -5,6 +5,7 @@
 
 package build.cairn.app.ui
 
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleOut
@@ -20,13 +21,19 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
 import androidx.navigation.compose.*
 import androidx.navigation.navArgument
@@ -63,8 +70,43 @@ private fun WorkspaceBody(
 }
 
 /** Top-level destinations reached from the dock; everything else is a pushed screen. */
-private val topLevel = setOf("fil", "rules", "atelier")
+private val topLevel = setOf("fil", "agents", "rules", "atelier")
+private const val NEW_CHAT_ROUTE = "new-chat?agent={agent}&project={project}&draft={draft}"
+private const val RULES_ROUTE = "rules?agent={agent}&instance={instance}&rule={rule}"
 private const val NEW_CHAT_FOCUS_REQUEST = "new-chat-focus-request"
+
+/** The dock's field folds away while the reader scrolls down, and returns on the way up. */
+@Stable
+internal class DockScroll(
+    /** Pixels to travel before the field moves. */
+    private val distance: Float
+) : NestedScrollConnection {
+    var shown by mutableStateOf(true)
+        private set
+
+    private var travelled = 0f
+
+    fun show() {
+        shown = true
+        travelled = 0f
+    }
+
+    override fun onPostScroll(
+        consumed: Offset,
+        available: Offset,
+        source: NestedScrollSource,
+    ): Offset {
+        // Pulling down at the top, or on a list that became too short to scroll.
+        if (available.y > 0f) show()
+        if (consumed.y == 0f) return Offset.Zero
+
+        // A change of direction starts over, so a trembling finger never moves the field.
+        if (consumed.y * travelled < 0) travelled = 0f
+        travelled += consumed.y
+        if (travelled < -distance) shown = false else if (travelled > distance) shown = true
+        return Offset.Zero
+    }
+}
 
 /** Screens that take the whole height: no dock, no generic top bar. */
 private fun focusedRoute(route: String) =
@@ -81,10 +123,30 @@ internal fun dockSelection(route: String): String {
     val page = route.substringBefore('?')
     return when {
         page in topLevel -> page
+        page.startsWith("agents/") -> "agents"
+        page.startsWith("rules/") -> "rules"
         page.startsWith("chat/") || page.startsWith("new-chat") || page == "search" -> "fil"
         else -> "atelier"
     }
 }
+
+private fun tabRoot(tab: String) = if (tab == "rules") RULES_ROUTE else tab
+
+private fun NavController.holds(route: String) =
+    try {
+        getBackStackEntry(route)
+        true
+    } catch (_: IllegalArgumentException) {
+        false
+    }
+
+/**
+ * The tab the open page belongs to: the one it was opened from, whatever the page. Rules come last,
+ * since other tabs link to them.
+ */
+private fun NavController.openTab(route: String): String =
+    if (route == "fil") route
+    else listOf("agents", "atelier", "rules").find { holds(tabRoot(it)) } ?: dockSelection(route)
 
 @Composable
 fun CairnApp(
@@ -406,28 +468,32 @@ private fun WorkspaceApp(
     SideEffect { Performance.screen = performanceScreen }
     LaunchedEffect(route) {
         Analytics.trackScreen(route)
-        if (route == "search") {
-            Analytics.track("search_opened")
-        }
     }
     LifecycleStartEffect(Unit) {
         onStopOrDispose { Analytics.flushAsync() }
     }
-    LaunchedEffect(targetChat, vm.api.cacheScope) {
-        if (targetChat.isNotBlank() && targetCacheScope == vm.api.cacheScope) {
-            nav.navigate(notificationRoute(targetChat)) {
-                val current = nav.currentDestination?.route
-                if (current == "chat/{id}") {
-                    popUpTo(current) { inclusive = true }
-                }
-                launchSingleTop = true
-            }
-            consumedTarget()
-        }
+    // Shared by the Fil and by the conversations started from it.
+    var filProject by rememberSaveable { mutableStateOf<String?>(null) }
+    val backdrop = rememberPageBackdrop()
+    val foldDistance = with(LocalDensity.current) { 24.dp.toPx() }
+    val dockScroll = remember(foldDistance) { DockScroll(foldDistance) }
+    LaunchedEffect(filProject) { dockScroll.show() }
+    // A deleted project no longer filters the Fil.
+    LaunchedEffect(state.knownProjects) {
+        if (state.knownProjects?.none { it.id == filProject } == true) filProject = null
+    }
+    LaunchedEffect(route) {
+        dockScroll.show()
+        // A page opened over a new conversation leaves the same page behind it.
+        if (!nav.holds(NEW_CHAT_ROUTE)) backdrop.clear()
+    }
+    LaunchedEffect(backStack?.id) {
+        backStack?.let { if (it.destination.route == NEW_CHAT_ROUTE) backdrop.shownBy(it.id) }
     }
     var focusedContent by remember(route) { mutableStateOf(false) }
     val focused = focusedContent || focusedRoute(route)
-    val selected = dockSelection(route)
+    val selected = remember(backStack) { nav.openTab(route) }
+    val backPress = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
     val conversations = rememberFilConversations(vm, state)
     val feed =
         buildFeed(
@@ -436,15 +502,97 @@ private fun WorkspaceApp(
             usable = state.usableAgents,
         )
     val attention = filAttention(feed)
+
+    /** Only a tab is restored: what was opened from the Fil would be kept for nothing. */
+    fun leavesTab() = nav.openTab(nav.currentDestination?.route.orEmpty()) != "fil"
+
     fun navigate(target: String) {
+        dockScroll.show()
+        // The Fil is always below: opening it again would restore the page just left.
+        if (target == "fil") {
+            if (nav.currentDestination?.route == "fil") return
+            if (!nav.popBackStack("fil", inclusive = false, saveState = leavesTab()))
+                nav.navigate("fil")
+            return
+        }
+
+        // The open tab goes back one page, so an editor can still ask before losing changes.
+        val current = nav.currentDestination?.route.orEmpty()
+        if (nav.openTab(current) == target && nav.holds(tabRoot(target))) {
+            if (current != tabRoot(target)) backPress?.onBackPressed()
+            return
+        }
+
+        val leaving = leavesTab()
         nav.navigate(target) {
-            popUpTo("fil") { saveState = true }
+            popUpTo("fil") { saveState = leaving }
             launchSingleTop = true
             restoreState = true
         }
     }
+
+    LaunchedEffect(targetChat, vm.api.cacheScope) {
+        if (targetChat.isNotBlank() && targetCacheScope == vm.api.cacheScope) {
+            val target = notificationRoute(targetChat)
+            if (target == "fil") navigate(target)
+            else
+                nav.navigate(target) {
+                    val current = nav.currentDestination?.route
+                    if (current == "chat/{id}") {
+                        popUpTo(current) { inclusive = true }
+                    }
+                    launchSingleTop = true
+                }
+            consumedTarget()
+        }
+    }
+
+    /** A page still fading out must not close the one below it as well. */
+    fun close(entry: NavBackStackEntry) {
+        if (nav.currentBackStackEntry?.id == entry.id) nav.popBackStack()
+    }
+
+    /**
+     * A link to a dock destination selects its tab and shows that very page, above whatever was
+     * left open there: an unsaved editor stays one step back.
+     */
+    fun follow(target: String) {
+        if (target !in topLevel || target == "fil") {
+            if (target == "fil") navigate(target) else nav.navigate(target)
+            return
+        }
+
+        val root = tabRoot(target)
+        if (nav.currentDestination?.route == root) return
+        dockScroll.show()
+        val leaving = leavesTab()
+        nav.navigate(target) {
+            popUpTo("fil") { saveState = leaving }
+            launchSingleTop = true
+            restoreState = true
+        }
+        if (nav.currentDestination?.route != root) nav.navigate(target)
+    }
+
+    /** Every new conversation unfolds over the page behind it, in the Fil's project by default. */
+    fun startNew(agent: String, project: String = "") {
+        val place =
+            allowedProject(
+                state.agents,
+                state.knownProjects,
+                agent,
+                project.ifEmpty { filProject.orEmpty() },
+            )
+        if (!route.startsWith("new-chat")) backdrop.request()
+        nav.navigate("new-chat?agent=${segment(agent)}&project=${segment(place)}&draft=") {
+            launchSingleTop = true
+        }
+    }
+
     fun create() {
-        nav.navigate("new-chat") { launchSingleTop = true }
+        // Without both lists there is nothing to propose yet: the page does it once they load.
+        val loaded = state.agents.isNotEmpty() && state.knownProjects != null
+        startNew(if (loaded) proposedAgent(state, filProject) else "")
         val savedState = nav.currentBackStackEntry?.savedStateHandle ?: return
         savedState[NEW_CHAT_FOCUS_REQUEST] = (savedState.get<Int>(NEW_CHAT_FOCUS_REQUEST) ?: 0) + 1
     }
@@ -453,18 +601,22 @@ private fun WorkspaceApp(
         LocalSnackbar provides snackbar,
         LocalAgentPortraits provides rememberAgentPortraits(vm, state),
         LocalFilSnapshot provides FilSnapshot(conversations),
+        LocalFilAttention provides attention,
+        LocalPageBackdrop provides backdrop.picture,
     ) {
         BoxWithConstraints(
             Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
         ) {
             val wide = maxWidth >= 700.dp
+            // A phone on its side: every destination has to fit.
+            val short = maxHeight < 400.dp
             Row {
                 if (wide && !focusedContent)
                     NavigationRail(
                         Modifier.fillMaxHeight(),
                         containerColor = MaterialTheme.colorScheme.background,
                         header = {
-                            Spacer(Modifier.height(16.dp))
+                            if (!short) Spacer(Modifier.height(16.dp))
                             RoundAction(
                                 "Nouvelle conversation",
                                 CairnIcons.Plus,
@@ -474,28 +626,34 @@ private fun WorkspaceApp(
                                 size = 52.dp,
                                 onClick = ::create,
                             )
-                            Spacer(Modifier.height(8.dp))
+                            if (!short) Spacer(Modifier.height(8.dp))
                         },
                     ) {
-                        DockItems.forEach { d ->
-                            NavigationRailItem(
-                                selected == d.route,
-                                { navigate(d.route) },
-                                icon = {
-                                    FilNavigationBadge(
-                                        if (d.route == "fil") attention else FilAttention()
-                                    ) {
-                                        Icon(d.icon, d.label)
-                                    }
-                                },
-                                label = { Text(d.label) },
-                                colors =
-                                    NavigationRailItemDefaults.colors(
-                                        indicatorColor = MaterialTheme.colorScheme.primary,
-                                        selectedIconColor = MaterialTheme.colorScheme.onPrimary,
-                                        selectedTextColor = MaterialTheme.colorScheme.primary,
-                                    ),
-                            )
+                        Column(
+                            Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            DockItems.forEach { d ->
+                                NavigationRailItem(
+                                    selected == d.route,
+                                    { navigate(d.route) },
+                                    icon = {
+                                        FilNavigationBadge(
+                                            if (d.route == "fil") attention else FilAttention()
+                                        ) {
+                                            Icon(d.icon, d.label)
+                                        }
+                                    },
+                                    label = { Text(d.label) },
+                                    colors =
+                                        NavigationRailItemDefaults.colors(
+                                            indicatorColor = MaterialTheme.colorScheme.primary,
+                                            selectedIconColor = MaterialTheme.colorScheme.onPrimary,
+                                            selectedTextColor = MaterialTheme.colorScheme.primary,
+                                        ),
+                                )
+                            }
                         }
                     }
                 Scaffold(
@@ -533,10 +691,17 @@ private fun WorkspaceApp(
                                 ::create,
                                 Modifier.navigationBarsPadding(),
                                 attention,
+                                state.agents
+                                    .find {
+                                        it.id == proposedAgent(state, filProject)
+                                    }
+                                    ?.let { DockAgent(it.name, it.id) },
+                                showField =
+                                    route.substringBefore('?') in topLevel && dockScroll.shown,
                             )
                     },
                 ) { padding ->
-                    WorkspaceBody(padding, chat = route.startsWith("chat/")) {
+                    WorkspaceBody(padding, chat = route.startsWith("chat/") || route == "fil") {
                         if (pushReenrollmentRequired) PushReenrollmentNotice()
                         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         ConnectionLostNotice(state.connectionLost)
@@ -545,7 +710,7 @@ private fun WorkspaceApp(
                         NavHost(
                             nav,
                             "fil",
-                            Modifier.weight(1f),
+                            Modifier.weight(1f).nestedScroll(dockScroll).then(backdrop.modifier),
                             // The default predictive back only scales the leaving screen, so its
                             // content stayed opaque while the screen below faded in.
                             predictivePopExitTransition = {
@@ -563,20 +728,28 @@ private fun WorkspaceApp(
                                         nav.navigate("settings/account") { launchSingleTop = true }
                                     },
                                     openSettings = ::openSettings,
+                                    project = filProject,
+                                    chooseProject = { filProject = it },
+                                    filtered = dockScroll::show,
                                 )
                             }
-                            composable("search") {
+                            composable("search") { entry ->
+                                // Coming back from a conversation started here is not a new search.
+                                var counted by rememberSaveable { mutableStateOf(false) }
+                                LaunchedEffect(Unit) {
+                                    if (!counted) Analytics.track("search_opened")
+                                    counted = true
+                                }
                                 SearchScreen(
                                     vm,
                                     state,
-                                    back = { nav.popBackStack() },
+                                    back = { close(entry) },
                                     openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
-                                    newChat = { agent ->
-                                        nav.navigate("new-chat?agent=$agent&project=") {
-                                            popUpTo("fil")
-                                        }
+                                    newChat = { startNew(it) },
+                                    open = {
+                                        if (it in topLevel) follow(it)
+                                        else nav.navigate(it) { popUpTo("fil") }
                                     },
-                                    open = { nav.navigate(it) { popUpTo("fil") } },
                                 )
                             }
                             composable("chat/{id}") { entry ->
@@ -586,42 +759,64 @@ private fun WorkspaceApp(
                                     entry.arguments?.getString("id"),
                                     openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
                                     back = { nav.popBackStack("fil", inclusive = false) },
-                                    create = { nav.navigate("new-chat") },
+                                    create = ::create,
                                     openConnections = ::openConnections,
                                     openSettings = ::openSettings,
-                                    openRules = {
-                                        nav.navigate("rules") { launchSingleTop = true }
-                                    },
+                                    openRules = { follow("rules") },
                                 )
                             }
-                            composable("new-chat?agent={agent}&project={project}") { entry ->
+                            composable(NEW_CHAT_ROUTE) { entry ->
                                 val composerFocusRequest by
                                     entry.savedStateHandle
                                         .getStateFlow(NEW_CHAT_FOCUS_REQUEST, 0)
                                         .collectAsStateWithLifecycle()
-                                ChatScreen(
-                                    vm,
-                                    state,
-                                    null,
-                                    initialAgent =
-                                        entry.arguments?.getString("agent")?.takeIf {
-                                            canUseAgent(state.usableAgents, it)
-                                        } ?: defaultAgent(state.usableAgents, state.agents),
-                                    initialProject =
-                                        entry.arguments?.getString("project").orEmpty(),
-                                    composerFocusRequest = composerFocusRequest,
-                                    openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
-                                    back = { nav.popBackStack("fil", inclusive = false) },
-                                    create = { nav.navigate("new-chat") },
-                                    openConnections = ::openConnections,
-                                    openSettings = ::openSettings,
-                                    openRules = {
-                                        nav.navigate("rules") { launchSingleTop = true }
-                                    },
-                                )
+                                // Another draft is another page, even when the entry is reused.
+                                key(
+                                    entry.arguments?.getString("agent"),
+                                    entry.arguments?.getString("project"),
+                                    entry.arguments?.getString("draft"),
+                                ) {
+                                    val chosen = entry.arguments?.getString("agent").orEmpty()
+                                    ChatScreen(
+                                        vm,
+                                        state,
+                                        null,
+                                        initialAgent =
+                                            chosen.takeIf {
+                                                it.isNotEmpty() &&
+                                                    canUseAgent(state.usableAgents, it)
+                                            } ?: defaultAgent(state.usableAgents, state.agents),
+                                        proposeAgent = chosen.isEmpty(),
+                                        initialProject =
+                                            entry.arguments?.getString("project").orEmpty(),
+                                        composerFocusRequest = composerFocusRequest,
+                                        openChat = {
+                                            // Closed while the first message was being sent: stay
+                                            // on the page behind.
+                                            if (nav.currentBackStackEntry?.id == entry.id)
+                                                nav.navigate("chat/$it") { popUpTo("fil") }
+                                        },
+                                        back = { nav.popBackStack("fil", inclusive = false) },
+                                        create = ::create,
+                                        leave = { close(entry) },
+                                        openConnections = ::openConnections,
+                                        openSettings = ::openSettings,
+                                        openRules = { follow("rules") },
+                                        initialDraft =
+                                            entry.arguments?.getString("draft").orEmpty(),
+                                        openDraft = { draft ->
+                                            backdrop.handOver()
+                                            nav.navigate(
+                                                "new-chat?agent=&project=&draft=${segment(draft)}"
+                                            ) {
+                                                popUpTo(NEW_CHAT_ROUTE) { inclusive = true }
+                                            }
+                                        },
+                                    )
+                                }
                             }
                             composable(
-                                "rules?agent={agent}&instance={instance}&rule={rule}",
+                                RULES_ROUTE,
                                 arguments =
                                     listOf(
                                         navArgument("agent") { defaultValue = "" },
@@ -678,7 +873,7 @@ private fun WorkspaceApp(
                                 )
                             }
                             composable("atelier") {
-                                AtelierScreen(vm, state) { nav.navigate(it) }
+                                AtelierScreen(vm, state, ::follow)
                             }
                             composable("agents") {
                                 ResourcesScreen(
@@ -687,7 +882,7 @@ private fun WorkspaceApp(
                                     true,
                                     openAgent = { nav.navigate("agents/${segment(it)}") },
                                 ) { agent, project ->
-                                    nav.navigate("new-chat?agent=$agent&project=$project")
+                                    startNew(agent, project)
                                 }
                             }
                             if (state.isOwner)
@@ -702,15 +897,15 @@ private fun WorkspaceApp(
                                         state,
                                         if (id == "new") "" else id,
                                         back = { nav.popBackStack() },
-                                        chat = { nav.navigate("new-chat?agent=$it&project=") },
-                                        navigate = { nav.navigate(it) },
+                                        chat = { startNew(it) },
+                                        navigate = ::follow,
                                         initialSection =
                                             entry.arguments?.getString("section").orEmpty(),
                                     )
                                 }
                             composable("projects") {
                                 ResourcesScreen(vm, state, false) { agent, project ->
-                                    nav.navigate("new-chat?agent=$agent&project=$project")
+                                    startNew(agent, project)
                                 }
                             }
                             if (state.isOwner)
@@ -721,7 +916,7 @@ private fun WorkspaceApp(
                                                 browserHost.capture(entry.id)
                                             }
                                     ) {
-                                        McpsScreen(vm, state) { nav.navigate(it) }
+                                        McpsScreen(vm, state, ::follow)
                                     }
                                 }
                             if (state.isOwner)
@@ -751,7 +946,7 @@ private fun WorkspaceApp(
                                                     .orEmpty()
                                                     .isNotEmpty(),
                                             back = { nav.popBackStack() },
-                                            navigate = { nav.navigate(it) },
+                                            navigate = ::follow,
                                         )
                                     }
                                 }
@@ -773,7 +968,7 @@ private fun WorkspaceApp(
                                         state,
                                         entry.arguments?.getString("id").orEmpty(),
                                         openChat = { nav.navigate("chat/$it") },
-                                        openAgents = { nav.navigate("agents") },
+                                        openAgents = { follow("agents") },
                                         openRules = {
                                             nav.navigate("rules?instance=${segment(it)}")
                                         },
@@ -785,15 +980,15 @@ private fun WorkspaceApp(
                                         vm,
                                         state,
                                         openChat = { nav.navigate("chat/$it") },
-                                        openAgents = { nav.navigate("agents") },
+                                        openAgents = { follow("agents") },
                                     )
                                 }
                             composable("settings") {
-                                SettingsScreen(vm, state) { nav.navigate(it) }
+                                SettingsScreen(vm, state, ::follow)
                             }
                             if (state.isOwner)
                                 composable("settings/access") {
-                                    AccessSettingsScreen(vm, state) { nav.navigate(it) }
+                                    AccessSettingsScreen(vm, state, ::follow)
                                 }
                             composable("settings/app") { AppDiagnosticsScreen(vm) }
                             composable("settings/search") {
@@ -801,10 +996,8 @@ private fun WorkspaceApp(
                                     vm = vm,
                                     state = state,
                                     open = { target ->
-                                        nav.navigate(target) {
-                                            popUpTo("settings/search") { inclusive = true }
-                                            launchSingleTop = true
-                                        }
+                                        nav.popBackStack("settings/search", inclusive = true)
+                                        follow(target)
                                     },
                                     back = { nav.popBackStack() },
                                 )

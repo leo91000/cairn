@@ -634,11 +634,23 @@ abstract class CairnAccountCases {
             compose.onNodeWithText("Mot de passe").assertDoesNotExist()
             compose.onNodeWithText("Adresse e-mail").performTextInput("member@example.test")
             compose.onNodeWithText("Recevoir un code").performClick()
-            compose.waitUntil(30000) {
-                compose
-                    .onAllNodesWithText("Code reçu par e-mail")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
+            try {
+                compose.waitUntil(30000) {
+                    compose
+                        .onAllNodesWithText("Code reçu par e-mail")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+            } catch (timeout: ComposeTimeoutException) {
+                // This step once timed out on a device without saying whether the tap was lost or
+                // the request failed. The device log drops lines, so the failure states it.
+                val state = vm.state.value
+                throw AssertionError(
+                    "No code page: codeRequests=${paths.count { it == "/api/account/email-code" }}" +
+                        " accepted=${state.emailForCode != null} busy=${state.busy}" +
+                        " error=${state.error} notice=${state.notice}",
+                    timeout,
+                )
             }
             compose.onNodeWithText("Code reçu par e-mail").performTextInput("00000000")
             compose.onNodeWithText("Se connecter").performClick()

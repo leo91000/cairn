@@ -42,7 +42,7 @@ class FilAttentionDeviceTest {
                     depth = row.depth,
                     now = 0,
                     onClick = {},
-                ) {}
+                )
             }
         }
         compose
@@ -56,5 +56,7 @@ class FilAttentionDeviceTest {
     fun avatarLoaderAnimatesOnlyWhileWorking() =
         FilAttentionCases(compose).avatarLoaderAnimatesOnlyWhileWorking()
 
-    @Test fun conversationReadCheck() = FilAttentionCases(compose).conversationReadCheck()
+    @Test fun conversationActions() = FilAttentionCases(compose).conversationActions()
+
+    @Test fun dockFieldFoldsAway() = FilAttentionCases(compose).dockFieldFoldsAway()
 }

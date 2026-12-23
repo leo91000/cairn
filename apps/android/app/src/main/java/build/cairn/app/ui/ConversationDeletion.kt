@@ -98,6 +98,7 @@ private const val COMMIT_FRACTION = 0.4f
  */
 @Composable
 internal fun SwipeToDeleteRow(
+    modifier: Modifier = Modifier,
     enabled: Boolean = true,
     onDelete: () -> Unit,
     content: @Composable (Modifier) -> Unit,
@@ -124,7 +125,8 @@ internal fun SwipeToDeleteRow(
             label = "delete-icon",
         )
     Box(
-        Modifier.fillMaxWidth()
+        modifier
+            .fillMaxWidth()
             .onSizeChanged { width = it.width }
             .clip(RoundedCornerShape(16.dp))
             .semantics {
