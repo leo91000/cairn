@@ -1,24 +1,21 @@
 package build.cairn.app.ui
 
 import android.os.Build
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
 import build.cairn.contracts.AccountSignInMethod
-import kotlinx.coroutines.CancellationException
 
 val LocalCairnCredentials = staticCompositionLocalOf<CairnCredentials?> { null }
+
+internal const val DEFAULT_PASSKEY_NAME = "Téléphone"
 
 @Composable
 fun accountCredentials(): CairnCredentials {
@@ -26,90 +23,33 @@ fun accountCredentials(): CairnCredentials {
     return LocalCairnCredentials.current ?: remember(context) { AndroidCairnCredentials(context) }
 }
 
-@Composable
-fun ProviderButtons(
-    vm: CairnViewModel,
-    state: Workspace,
-    linking: Boolean = false,
-    onAvailabilityChanged: (Boolean) -> Unit = {},
-) {
-    val credentials = accountCredentials()
-    var options by remember(state.origin) { mutableStateOf(AccountOptions()) }
-    LaunchedEffect(state.origin) {
-        if (state.origin.isNotBlank())
-            try {
-                options = vm.accountOptions()
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Exception) {
-                /* Email sign-in remains available when provider discovery fails. */
-            }
+private fun methodName(kind: String) =
+    when (kind) {
+        "google" -> "Google"
+        "github" -> "GitHub"
+        "email" -> "E-mail"
+        "passkey" -> "Passkey"
+        else -> "Méthode de connexion"
     }
-    val passkeyAvailable = options.passkeys && Build.VERSION.SDK_INT >= 28 && !linking
-    val hasAny = passkeyAvailable || options.google || options.github
-    LaunchedEffect(hasAny) { onAvailabilityChanged(hasAny) }
 
-    if (hasAny || state.signingIn) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (passkeyAvailable) {
-                FilledTonalButton(
-                    onClick = { vm.perform { signIn(AccountProvider.Passkey, credentials) } },
-                    enabled = !state.busy,
-                    shape = RoundedCornerShape(12.dp),
-                    colors =
-                        ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        ),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                ) {
-                    SocialProviderIcon(AccountProvider.Passkey)
-                    Spacer(Modifier.width(10.dp))
-                    Text("Continuer avec ${AccountProvider.Passkey.label}")
-                }
-            }
-            listOf(
-                    AccountProvider.Google to options.google,
-                    AccountProvider.GitHub to options.github,
-                )
-                .forEach { (provider, available) ->
-                    if (available) {
-                        OutlinedButton(
-                            onClick = { vm.perform { signIn(provider, credentials) } },
-                            enabled = !state.busy,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        ) {
-                            SocialProviderIcon(provider)
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                if (linking) "Associer ${provider.label}"
-                                else "Continuer avec ${provider.label}"
-                            )
-                        }
-                    }
-                }
-            if (state.signingIn) {
-                TextButton(
-                    onClick = vm::cancelSignIn,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Annuler la connexion")
-                }
-            }
+/** Beacon refuses to change how an account signs in without a proof from the last minutes. */
+internal fun identityProofMissing(error: ApiException): Boolean =
+    error.status == 403 &&
+        listOf("Confirm your identity", "Confirmez votre identité").any {
+            error.message.orEmpty().contains(it, ignoreCase = true)
         }
-    }
-}
 
 @Composable
 fun AccountSettings(vm: CairnViewModel, state: Workspace) {
     val credentials = accountCredentials()
-    var methods by
-        remember(state.session.account?.id) { mutableStateOf(emptyList<AccountSignInMethod>()) }
-    var label by remember { mutableStateOf("Téléphone") }
-    var code by remember { mutableStateOf("") }
-    var challenge by remember { mutableStateOf<String?>(null) }
+    val options = rememberAccountOptions(vm, state.origin)
+    val account = state.session.account?.id
+    var methods by remember(account) { mutableStateOf<List<AccountSignInMethod>?>(null) }
+    var removing by remember(account) { mutableStateOf<AccountSignInMethod?>(null) }
+    var naming by remember(account) { mutableStateOf(false) }
+    var confirming by remember(account) { mutableStateOf(false) }
+    // What the missing proof held back: it goes on once the person has confirmed.
+    var held by remember(account) { mutableStateOf<(suspend CairnViewModel.() -> Unit)?>(null) }
     Poll("account-methods", 30_000) {
         try {
             methods = vm.accountMethods()
@@ -117,93 +57,229 @@ fun AccountSettings(vm: CairnViewModel, state: Workspace) {
             vm.report(error)
         }
     }
-    Panel {
-        Text("Compte Cairn", style = MaterialTheme.typography.titleLarge)
-        Text(state.session.account?.email.orEmpty())
-        ProviderButtons(vm, state, linking = true)
-        Text(
-            "Confirmez votre identité par e-mail ou avec une passkey avant de créer ou retirer une méthode de connexion."
-        )
-        TextButton(
-            onClick = { vm.perform { challenge = accountConfirmationCode().challenge } },
-            enabled = !state.busy,
-        ) {
-            Text("Recevoir un code de confirmation")
+
+    fun change(action: suspend CairnViewModel.() -> Unit) = vm.perform {
+        try {
+            action()
+        } catch (error: ApiException) {
+            if (!identityProofMissing(error)) throw error
+            held = action
+            confirming = true
         }
-        if (challenge != null) {
-            OutlinedTextField(
-                code,
-                { code = it },
-                label = { Text("Code de confirmation") },
-                singleLine = true,
-            )
-            TextButton(
-                onClick = {
-                    vm.perform {
-                        confirmAccountEmail(checkNotNull(challenge), code)
-                        code = ""
-                        challenge = null
-                        notify("Identité confirmée.")
+    }
+
+    Column(Modifier.fillMaxWidth()) {
+        SignalSection("Se connecter avec", methods?.size)
+        val known = methods
+        if (known == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+        known?.forEachIndexed { index, method ->
+            if (index > 0) RowDivider()
+            val name = methodName(method.kind)
+            SignalRow(
+                name,
+                method.label,
+                leading = {
+                    when (method.kind) {
+                        "google" -> ProviderMark(AccountProvider.Google)
+                        "github" -> ProviderMark(AccountProvider.GitHub)
+                        "passkey" -> RowMark(CairnIcons.Key)
+                        else -> RowMark(CairnIcons.File)
                     }
                 },
-                enabled = !state.busy && code.isNotBlank(),
+                trailing = {
+                    // The last way in stays.
+                    if (known.size > 1)
+                        ActionIcon(
+                            "Retirer $name · ${method.label}",
+                            CairnIcons.Trash,
+                            enabled = !state.busy,
+                        ) {
+                            vm.clearMessage()
+                            removing = method
+                        }
+                },
+            )
+        }
+
+        SignalSection("Ajouter")
+        if (Build.VERSION.SDK_INT >= 28)
+            SignalRow(
+                "Créer une passkey",
+                "Avec l’empreinte, le visage ou le code du téléphone",
+                leading = { RowMark(CairnIcons.Key) },
             ) {
-                Text("Confirmer mon identité")
+                naming = true
+            }
+        listOf(AccountProvider.Google, AccountProvider.GitHub).filter(options::offers).forEach {
+            provider ->
+            RowDivider()
+            SignalRow(
+                "Associer ${provider.label}",
+                leading = { ProviderMark(provider) },
+            ) {
+                change { signIn(provider, credentials) }
             }
         }
-        if (Build.VERSION.SDK_INT >= 28) {
-            if (methods.any { it.kind == "passkey" })
-                TextButton(
-                    onClick = {
-                        vm.perform {
-                            confirmAccountPasskey(credentials)
-                            notify("Identité confirmée.")
-                        }
-                    },
-                    enabled = !state.busy,
-                ) {
-                    Text("Confirmer avec une passkey")
-                }
+        if (state.signInProvider != null)
+            TextButton(onClick = vm::cancelSignIn, modifier = Modifier.fillMaxWidth()) {
+                Text("Annuler la connexion")
+            }
+
+        SignalSection("Sécurité")
+        SignalRow(
+            "Confirmer mon identité",
+            "Demandé avant un changement sensible, comme réactiver les notifications push",
+            leading = { RowMark(CairnIcons.Shield) },
+        ) {
+            vm.clearMessage()
+            confirming = true
+        }
+    }
+
+    removing?.let { method ->
+        val name = methodName(method.kind)
+        Confirm(
+            "Retirer $name ?",
+            "Vous ne pourrez plus vous connecter avec ${method.label}.",
+            state.busy,
+            null,
+            { removing = null },
+        ) {
+            removing = null
+            change {
+                removeAccountMethod(method.id)
+                methods = accountMethods()
+            }
+        }
+    }
+    if (naming)
+        PasskeyNameDialog(close = { naming = false }) { label ->
+            naming = false
+            change {
+                createAccountPasskey(label, credentials)
+                methods = accountMethods()
+                notify("Passkey créée.")
+            }
+        }
+    if (confirming)
+        ConfirmIdentitySheet(
+            vm,
+            state,
+            passkey = Build.VERSION.SDK_INT >= 28 && methods.orEmpty().any { it.kind == "passkey" },
+            credentials,
+            close = {
+                confirming = false
+                held = null
+            },
+        ) {
+            val next = held
+            confirming = false
+            held = null
+            if (next != null) next() else notify("Identité confirmée.")
+        }
+}
+
+@Composable
+private fun ProviderMark(provider: AccountProvider) {
+    Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { SocialProviderIcon(provider) }
+}
+
+@Composable
+private fun PasskeyNameDialog(close: () -> Unit, create: (String) -> Unit) {
+    var label by remember { mutableStateOf(DEFAULT_PASSKEY_NAME) }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text("Nouvelle passkey") },
+        text = {
             OutlinedTextField(
                 label,
                 { label = it.take(80) },
                 label = { Text("Nom de la passkey") },
                 singleLine = true,
             )
-            TextButton(
-                onClick = {
+        },
+        confirmButton = {
+            TextButton(onClick = { create(label) }, enabled = label.isNotBlank()) { Text("Créer") }
+        },
+        dismissButton = { TextButton(onClick = close) { Text("Annuler") } },
+    )
+}
+
+/** Proves who holds the phone, with a passkey or a code by e-mail, then goes on. */
+@Composable
+@OptIn(ExperimentalMaterial3Api::class)
+private fun ConfirmIdentitySheet(
+    vm: CairnViewModel,
+    state: Workspace,
+    passkey: Boolean,
+    credentials: CairnCredentials,
+    close: () -> Unit,
+    confirmed: suspend CairnViewModel.() -> Unit,
+) {
+    // Neither the challenge nor the code enters saved instance state.
+    var challenge by remember { mutableStateOf<String?>(null) }
+    var code by remember { mutableStateOf("") }
+    ModalBottomSheet(
+        onDismissRequest = close,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(
+            Modifier.verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("C’est bien vous ?", style = MaterialTheme.typography.headlineSmall)
+            Text(
+                "Ce changement est sensible. Confirmez votre identité pour continuer.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            ConnectionFeedbackNotice()
+            state.error?.let { ErrorNotice(it, vm::clearMessage) }
+            val sent = challenge
+            if (sent != null) {
+                OtpCodeField("Code de confirmation", code, { code = it }, enabled = !state.busy)
+                SignalButton(
+                    "Confirmer",
+                    Modifier.fillMaxWidth(),
+                    enabled = !state.busy && code.length == EMAIL_CODE_LENGTH,
+                    expand = true,
+                ) {
                     vm.perform {
-                        createAccountPasskey(label, credentials)
-                        methods = accountMethods()
-                        notify("Passkey créée.")
+                        confirmAccountEmail(sent, code)
+                        confirmed()
                     }
-                },
-                enabled = !state.busy && label.isNotBlank(),
-            ) {
-                Text("Créer une passkey")
-            }
-        }
-        methods.forEach { method ->
-            val name =
-                when (method.kind) {
-                    "google" -> "Google"
-                    "github" -> "GitHub"
-                    "email" -> "E-mail"
-                    "passkey" -> "Passkey"
-                    else -> "Méthode de connexion"
                 }
-            Text("$name · ${method.label}")
+            }
+            if (passkey && sent == null)
+                SignalButton(
+                    "Confirmer avec une passkey",
+                    Modifier.fillMaxWidth(),
+                    CairnIcons.Key,
+                    enabled = !state.busy,
+                    expand = true,
+                ) {
+                    vm.perform {
+                        confirmAccountPasskey(credentials)
+                        confirmed()
+                    }
+                }
             TextButton(
                 onClick = {
                     vm.perform {
-                        removeAccountMethod(method.id)
-                        methods = accountMethods()
+                        challenge = accountConfirmationCode().challenge
+                        code = ""
                     }
                 },
-                enabled = !state.busy && methods.size > 1,
+                enabled = !state.busy,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Retirer $name")
+                Text(
+                    if (sent == null) "Recevoir un code de confirmation"
+                    else "Demander un nouveau code"
+                )
             }
+            if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
     }
 }

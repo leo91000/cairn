@@ -35,6 +35,7 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
@@ -117,23 +118,6 @@ internal fun AuthCard(
     }
 }
 
-@Composable
-internal fun AuthDivider(label: String, modifier: Modifier = Modifier) {
-    Row(
-        modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        HorizontalDivider(Modifier.weight(1f), color = MaterialTheme.colorScheme.outlineVariant)
-        Text(
-            label,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        HorizontalDivider(Modifier.weight(1f), color = MaterialTheme.colorScheme.outlineVariant)
-    }
-}
-
 /**
  * Single real text input backing 8 visual OTP boxes so autofill, paste, keyboard navigation and
  * accessibility/UI tests targeting [label] work natively.
@@ -145,6 +129,9 @@ internal fun OtpCodeField(
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    /** Otherwise the label is only read aloud. */
+    labelShown: Boolean = true,
+    refused: Boolean = false,
 ) {
     var focused by remember { mutableStateOf(false) }
     var field by remember { mutableStateOf(TextFieldValue()) }
@@ -183,16 +170,20 @@ internal fun OtpCodeField(
         modifier =
             modifier
                 .fillMaxWidth()
-                .semantics { contentType = ContentType.SmsOtpCode }
+                .semantics {
+                    contentType = ContentType.SmsOtpCode
+                    if (!labelShown) contentDescription = label
+                }
                 .onFocusChanged { focused = it.isFocused },
         decorationBox = { innerTextField ->
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    label,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
+                if (labelShown)
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
                 Box(
                     Modifier.fillMaxWidth().pointerInput(value, layoutDirection) {
                         awaitEachGesture {
@@ -243,12 +234,14 @@ internal fun OtpCodeField(
                             val isSelected = focused && index in selection.min until selection.max
                             val borderColor =
                                 when {
+                                    refused -> signal.attention
                                     isCurrent || isSelected -> MaterialTheme.colorScheme.primary
                                     char.isNotEmpty() -> MaterialTheme.colorScheme.outlineVariant
                                     else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
                                 }
                             val fillColor =
                                 when {
+                                    refused -> signal.attentionSoft
                                     isSelected -> MaterialTheme.colorScheme.primaryContainer
                                     isCurrent || char.isNotEmpty() ->
                                         MaterialTheme.colorScheme.surface
@@ -272,7 +265,9 @@ internal fun OtpCodeField(
                                         char,
                                         style = MaterialTheme.typography.titleLarge,
                                         fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onSurface,
+                                        color =
+                                            if (refused) signal.attention
+                                            else MaterialTheme.colorScheme.onSurface,
                                     )
                                 }
                                 if (isCurrent) {

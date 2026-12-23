@@ -87,15 +87,15 @@ class AuthorizeScreenTest {
                     compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty()
                 }
                 compose.onNode(hasSetTextAction()).performTextInput("owner@example.test")
-                compose.onNodeWithText("Recevoir un code").performScrollTo().performClick()
+                compose.onNodeWithContentDescription("Recevoir un code").performClick()
                 compose.waitUntil(10_000) {
                     compose
-                        .onAllNodesWithText("Vérifiez vos e-mails")
+                        .onAllNodesWithContentDescription("Code reçu par e-mail")
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
                 compose.onNodeWithText("Réessayer dans", substring = true).assertIsNotEnabled()
-                compose.onNodeWithText("Se connecter").assertIsNotEnabled()
+                compose.onNodeWithText("Se connecter").assertDoesNotExist()
             } finally {
                 try {
                     compose.runOnIdle { mounted = false }

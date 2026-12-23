@@ -144,7 +144,10 @@ abstract class CairnAccountCases {
                 input.performScrollTo().performTextReplacement("expired")
                 save.performScrollTo().performClick()
                 compose.waitUntil(10000) {
-                    compose.onAllNodesWithText("Adresse e-mail").fetchSemanticsNodes().isNotEmpty()
+                    compose
+                        .onAllNodesWithContentDescription("Adresse e-mail")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
                 }
                 assertFalse(vm.state.value.session.authenticated)
                 assertNull(vm.state.value.installation)
@@ -224,7 +227,7 @@ abstract class CairnAccountCases {
                 compose.runOnIdle { vm.perform { api.request("GET", "/overview") } }
                 compose.waitUntil(20000) {
                     compose
-                        .onAllNodesWithText("Aucune installation")
+                        .onAllNodesWithText("Où vont travailler vos agents ?")
                         .fetchSemanticsNodes()
                         .isNotEmpty() &&
                         compose
@@ -232,7 +235,7 @@ abstract class CairnAccountCases {
                             .fetchSemanticsNodes()
                             .isNotEmpty()
                 }
-                compose.onNodeWithText("Aucune installation").assertIsDisplayed()
+                compose.onNodeWithText("Où vont travailler vos agents ?").assertIsDisplayed()
                 compose
                     .onNodeWithText("Votre accès à cette installation a changé.")
                     .assertIsDisplayed()
@@ -490,12 +493,12 @@ abstract class CairnAccountCases {
             compose.runOnIdle { model.value.perform { refreshInstallations() } }
             compose.waitUntil(30000) {
                 compose
-                    .onAllNodesWithText("Aucune installation")
+                    .onAllNodesWithText("Où vont travailler vos agents ?")
                     .fetchSemanticsNodes()
                     .isNotEmpty() && !model.value.state.value.busy
             }
             compose.onNodeWithContentDescription("Espace").assertDoesNotExist()
-            compose.onNodeWithText("Ajouter une installation").assertIsDisplayed()
+            compose.onNodeWithText("Installer Cairn sur une machine").assertIsDisplayed()
             assertTrue(model.value.state.value.session.authenticated)
         }
     }
@@ -627,17 +630,21 @@ abstract class CairnAccountCases {
                 CairnTheme { CairnApp(vm = vm) }
             }
             compose.waitUntil(30000) {
-                compose.onAllNodesWithText("Adresse e-mail").fetchSemanticsNodes().isNotEmpty() &&
-                    !vm.state.value.busy
+                compose
+                    .onAllNodesWithContentDescription("Adresse e-mail")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty() && !vm.state.value.busy
             }
             compose.onNodeWithText("Adresse du serveur").assertDoesNotExist()
             compose.onNodeWithText("Mot de passe").assertDoesNotExist()
-            compose.onNodeWithText("Adresse e-mail").performTextInput("member@example.test")
-            compose.onNodeWithText("Recevoir un code").performClick()
+            compose
+                .onNodeWithContentDescription("Adresse e-mail")
+                .performTextInput("member@example.test")
+            compose.onNodeWithContentDescription("Recevoir un code").performClick()
             try {
                 compose.waitUntil(30000) {
                     compose
-                        .onAllNodesWithText("Code reçu par e-mail")
+                        .onAllNodesWithContentDescription("Code reçu par e-mail")
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
@@ -652,15 +659,18 @@ abstract class CairnAccountCases {
                     timeout,
                 )
             }
-            compose.onNodeWithText("Code reçu par e-mail").performTextInput("00000000")
-            compose.onNodeWithText("Se connecter").performClick()
+            compose
+                .onNodeWithContentDescription("Code reçu par e-mail")
+                .performTextInput("00000000")
             compose.waitUntil(30000) {
                 compose
                     .onAllNodesWithText("Code invalide ou expiré")
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithText("Code reçu par e-mail").performTextReplacement("12345678")
+            compose
+                .onNodeWithContentDescription("Code reçu par e-mail")
+                .performTextReplacement("12345678")
             compose.onNodeWithText("Se connecter").performClick()
             compose.waitUntil(30000) {
                 compose
@@ -692,8 +702,20 @@ abstract class CairnAccountCases {
             compose.onNodeWithText("Se déconnecter ?").assertIsDisplayed()
             compose.onNodeWithText("Confirmer").performClick()
             compose.waitUntil(30000) {
-                compose.onAllNodesWithText("Adresse e-mail").fetchSemanticsNodes().isNotEmpty()
+                compose
+                    .onAllNodesWithText("Content de vous revoir")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
             }
+            compose.onNodeWithText("member@example.test").assertExists()
+            compose.onNodeWithText("Autre compte").performScrollTo().performClick()
+            compose.waitUntil(30000) {
+                compose
+                    .onAllNodesWithContentDescription("Adresse e-mail")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose.onNodeWithText("member@example.test").assertDoesNotExist()
             assertFalse(downloaded.exists())
             assertNull(vault.read(server.url("/").toString()))
             assertTrue(paths.contains("/api/account/logout"))
@@ -725,7 +747,7 @@ abstract class CairnAccountCases {
                 compose.onAllNodes(isRoot()).fetchSemanticsNodes()
                 vm.state.value.origin == origin && vm.state.value.ready && !vm.state.value.busy
             }
-            compose.onNodeWithText("Adresse e-mail").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Adresse e-mail").assertDoesNotExist()
             compose.onNodeWithText("Réessayer").assertIsDisplayed()
             assertNotNull(vault.read(origin))
             server.dispatcher =
@@ -753,10 +775,12 @@ abstract class CairnAccountCases {
             rejected.set(true)
             compose.runOnIdle { vm.perform { connect(origin) } }
             compose.waitUntil(30000) {
-                compose.onAllNodesWithText("Adresse e-mail").fetchSemanticsNodes().isNotEmpty() &&
-                    !vm.state.value.busy
+                compose
+                    .onAllNodesWithContentDescription("Adresse e-mail")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty() && !vm.state.value.busy
             }
-            compose.onNodeWithText("Adresse e-mail").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Adresse e-mail").assertIsDisplayed()
             assertNull(vault.read(origin))
         }
     }

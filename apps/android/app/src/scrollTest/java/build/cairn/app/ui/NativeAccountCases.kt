@@ -125,26 +125,29 @@ abstract class NativeAccountCases {
             compose.setContent { CairnTheme { CairnApp(vm = vm, credentials = credentials) } }
             compose.waitUntil(10_000) {
                 compose
-                    .onAllNodesWithText("Continuer avec $provider")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Continuer avec $provider").performScrollTo().performClick()
-            compose.waitUntil(10_000) {
-                compose.onAllNodesWithText("Aucune installation").fetchSemanticsNodes().isNotEmpty()
-            }
-            compose.onAllNodesWithText("alice@example.test").onFirst().assertIsDisplayed()
-            // The native account screen reads its generated contract without an installation.
-            compose.waitUntil(10_000) {
-                compose
-                    .onAllNodesWithText("E-mail · alice@example.test")
+                    .onAllNodesWithContentDescription("Continuer avec $provider")
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
             compose
-                .onNodeWithText("E-mail · alice@example.test")
+                .onNodeWithContentDescription("Continuer avec $provider")
                 .performScrollTo()
-                .assertIsDisplayed()
+                .performClick()
+            compose.waitUntil(10_000) {
+                compose
+                    .onAllNodesWithText("Où vont travailler vos agents ?")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose.onAllNodesWithText("alice@example.test").onFirst().assertIsDisplayed()
+            // The native account screen reads its generated contract without an installation.
+            compose
+                .onNodeWithContentDescription("Compte et connexion : alice@example.test")
+                .performClick()
+            compose.waitUntil(10_000) {
+                compose.onAllNodesWithText("E-mail").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("E-mail").performScrollTo().assertIsDisplayed()
             assertTrue(authenticated.get())
             assertEquals(1, exchanges.size)
             assertTrue(
