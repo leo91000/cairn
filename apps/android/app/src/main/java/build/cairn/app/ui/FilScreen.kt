@@ -535,7 +535,7 @@ fun FilScreen(
     var choosingProject by rememberSaveable { mutableStateOf(false) }
     if (choosingProject) {
         val counts =
-            remember(everyChat, now) {
+            remember(everyChat, now, state.usableAgents) {
                 everyChat
                     .orEmpty()
                     .groupBy { it.projectId.orEmpty() }

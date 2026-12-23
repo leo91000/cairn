@@ -1408,9 +1408,6 @@ class SignalJourneyTest {
             compose.waitForIdle()
             question(behind).assertIsFocused()
             val low = question(behind).fetchSemanticsNode()
-            println(
-                "DBG row=$behind y=${low.positionInRoot.y} h=${low.size.height} dockBefore=$dock dock=${bounds("dock")} fil=${bounds("fil")}"
-            )
             assertTrue(low.positionInRoot.y + low.size.height <= bounds("dock").top + 1)
 
             compose.onNodeWithTag("fil").performScrollToIndex(12)
@@ -1448,6 +1445,10 @@ class SignalJourneyTest {
             compose.waitForIdle()
             compose.onNodeWithTag("fil-header").assertExists()
             waitSelected("Fil")
+            // A screen reader reads the header first, although it is drawn over the list.
+            compose
+                .onNodeWithTag("fil-header")
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.TraversalIndex, -1f))
         }
 
     @Test
