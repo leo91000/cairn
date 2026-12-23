@@ -94,6 +94,8 @@ struct Queue {
     claimed: HashSet<String>,
     paused_until: Option<Instant>,
     copying: Option<CancellationToken>,
+    /// Withdrawn environments whose files are being deleted without the gate.
+    deleting: usize,
     /// Compare existing spares with the current room once per catalogue.
     check_room: bool,
 }
@@ -170,6 +172,17 @@ impl Drop for Copying<'_> {
         self.stop.cancel();
         self.warmer.queue().copying = None;
         self.warmer.settled.notify_waiters();
+    }
+}
+
+/// Registered under the storage gate, so that a foreground operation waits for
+/// the space instead of being refused while it is being freed.
+struct Deleting<'a>(&'a Warmer);
+
+impl Drop for Deleting<'_> {
+    fn drop(&mut self) {
+        self.0.queue().deleting -= 1;
+        self.0.settled.notify_waiters();
     }
 }
 
@@ -250,7 +263,7 @@ impl Warmer {
                 jobs.push(Job::new(&bases, group, disk_mib)?);
             }
         }
-        if jobs.is_empty() {
+        if jobs.is_empty() && !catalogue {
             return Ok(());
         }
 
@@ -292,18 +305,28 @@ impl Warmer {
         spares::miss(&bases.state, &projects(archives))
     }
 
-    /// Stop a running copy and wait until its files and reservation are gone.
-    /// Returns whether one was running. The caller may hold the storage gate.
+    /// Stop a running copy, then wait until its files and reservation are gone
+    /// and running deletions have finished. Returns whether there was anything
+    /// to wait for. The caller may hold the storage gate.
     pub(super) async fn interrupt(&self) -> bool {
-        let Some(copying) = self.queue().copying.clone() else {
-            return false;
-        };
-        copying.cancel();
+        {
+            let queue = self.queue();
+            if queue.copying.is_none() && queue.deleting == 0 {
+                return false;
+            }
+            if let Some(copying) = &queue.copying {
+                copying.cancel();
+            }
+        }
         let settled = async {
             loop {
-                let notified = self.settled.notified();
-                if self.queue().copying.is_none() {
-                    return;
+                let mut notified = std::pin::pin!(self.settled.notified());
+                notified.as_mut().enable();
+                {
+                    let queue = self.queue();
+                    if queue.copying.is_none() && queue.deleting == 0 {
+                        return;
+                    }
                 }
                 notified.await;
             }
@@ -346,6 +369,7 @@ impl Warmer {
             match storage_gate(bases, "") {
                 Ok(owner) => {
                     let withdrawn = spares::withdraw_where(&bases.state, |_| true)?;
+                    let _deleting = self.deleting();
                     drop(owner);
                     let state = bases.state.clone();
                     return low_priority(async move { spares::delete(&state, withdrawn).await })
@@ -499,6 +523,11 @@ impl Warmer {
         Copying { warmer: self, stop }
     }
 
+    fn deleting(&self) -> Deleting<'_> {
+        self.queue().deleting += 1;
+        Deleting(self)
+    }
+
     /// Room beyond every active grant. The caller owns the storage gate.
     async fn room(&self, bases: &Bases, limit: u64, policy: &Policy) -> Result<u64> {
         let capacity = self.capacity.lock().await.clone();
@@ -579,6 +608,10 @@ impl Warmer {
             let Some(gate) = self.gate(bases, budget, &job.key).await? else {
                 return Ok(Prepared::Stopped(Step::Busy));
             };
+            // Foreground work can have asked for the space since this job began.
+            if self.queue().paused() {
+                return Ok(Prepared::Stopped(Step::Interrupted));
+            }
             let room = self.room(bases, gate.limit, &policy).await?;
             let copying = self.copying(stop);
             let admission = bases
@@ -682,6 +715,9 @@ impl Warmer {
             let Some(gate) = self.gate(bases, budget, &ready.key).await? else {
                 return Ok(Step::Busy);
             };
+            if self.queue().paused() {
+                return Ok(Step::Interrupted);
+            }
             let room = self.room(bases, gate.limit, &policy).await?;
             let copying = self.copying(stop);
             let admission = spares::admit(bases, ready, room, |spare: &Spare| {
@@ -729,6 +765,7 @@ impl Warmer {
         };
         let withdrawn =
             spares::withdraw_where(&bases.state, |spare| spares::superseded(spare, ready))?;
+        let _deleting = self.deleting();
         drop(gate);
         let state = bases.state.clone();
         low_priority(async move { spares::delete(&state, withdrawn).await }).await?;
@@ -761,6 +798,7 @@ impl Warmer {
         let withdrawn = spares::withdraw_excess(&bases.state, room, |spare| {
             ranks.evictable(&spare.projects, u64::MAX).unwrap_or(0)
         })?;
+        let _deleting = self.deleting();
         drop(gate);
         let state = bases.state.clone();
         low_priority(async move { spares::delete(&state, withdrawn).await }).await?;
@@ -1043,6 +1081,26 @@ mod tests {
         queue.accept(vec![job("a")], None);
         assert_eq!(queue.jobs.len(), 1);
         assert_eq!([queue.back_off("a"), queue.back_off("a")], [10, 20]);
+    }
+
+    #[tokio::test]
+    async fn a_start_waits_for_space_that_a_deletion_is_freeing() {
+        let warmer = Arc::new(Warmer::default());
+        assert!(!warmer.interrupt().await);
+        let deleting = warmer.deleting();
+        let waiting = {
+            let warmer = warmer.clone();
+            tokio::spawn(async move { warmer.yield_space().await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished());
+        drop(deleting);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await
+                .unwrap()
+                .unwrap()
+        );
     }
 
     #[test]

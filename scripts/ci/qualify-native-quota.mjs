@@ -48,6 +48,7 @@ const spareSelectionTests = [
   'kernel_active_conversation_does_not_stop_spare_preparation',
   'kernel_claimed_and_outdated_spares_are_replaced_alone',
   'kernel_scarce_room_goes_to_used_projects_without_rotation',
+  'kernel_ready_spares_do_not_hide_the_backing_of_active_grants',
 ].map(name => `native::bases_warmer_tests::${name}`)
 // Every quota case runs on both supported pool filesystems: ext4, and XFS
 // with reflink as recommended for new nodes.

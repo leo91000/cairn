@@ -383,6 +383,55 @@ async fn kernel_scarce_room_goes_to_used_projects_without_rotation() {
     node.finish().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires scripts/ci/qualify-native-quota.mjs on its dedicated disposable filesystem"]
+async fn kernel_ready_spares_do_not_hide_the_backing_of_active_grants() {
+    let node = Node::new().await;
+    let state = &node.bases.state;
+    let (run, attempt) = (crate::config::id(), crate::config::id());
+    let control = super::workspace::directory(state, &run).unwrap();
+    let workload = super::workspace::workload(state, &run).unwrap();
+    private_dir(&control).await.unwrap();
+    private_dir(&workload).await.unwrap();
+    super::quota::prepare(state, &workload, 256 * disk::MIB)
+        .await
+        .unwrap();
+    std::fs::write(control.join("attempt"), &attempt).unwrap();
+    let mut file = std::fs::File::create(workload.join("build")).unwrap();
+    let chunk: Vec<u8> = (0..disk::MIB).map(|byte| byte as u8).collect();
+    for _ in 0..128 {
+        file.write_all(&chunk).unwrap();
+    }
+    file.sync_all().unwrap();
+
+    let pool = super::workspace::data_root(state);
+    let backed = || {
+        let used = disk::pool_usage(&pool).unwrap();
+        let free = crate::storage::policy::physical_space(&pool).unwrap().1;
+        let active = std::iter::once((attempt.clone(), run.clone()));
+        super::quota::exclusive_usage(state, active, used, |_, _| {})
+            .unwrap()
+            .expect("the active project is matched")
+            .backed_bytes(used, free)
+    };
+    let projects: Vec<_> = (0..3).map(|_| node.project(2000, "first")).collect();
+    node.catalogue(&projects).await;
+    node.settle().await;
+    assert!(node.inodes(&projects).iter().all(Option::is_some));
+
+    let with_sharing = backed();
+    let shared = spares::forget_sharing(state);
+    let without = backed();
+    drop(file);
+    std::fs::remove_file(control.join("attempt")).unwrap();
+    super::quota::retire(&control).await.unwrap();
+    node.finish().await;
+
+    // Each project has 2,000 files of one block.
+    assert!(shared >= 3 * 2000 * 4096, "{shared}");
+    assert_eq!(with_sharing, without + shared);
+}
+
 /// Foreground work on the pool while a 45,000 file project is prepared.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "measurement; requires a dedicated disposable filesystem of at least 12 GiB"]

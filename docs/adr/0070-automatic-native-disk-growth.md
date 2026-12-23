@@ -188,14 +188,15 @@ Same-node resumes can reuse recently measured exclusive extents of the retained
 generation.
 Legacy journals stored on the controller filesystem are accounted separately
 until they have been copied into the work pool.
-Background template and spare preparation waits for active grants to finish on
-negotiated pools. A startup copy already covered by an active grant consumes
+Background template and spare preparation runs beside active grants within the
+room they leave ([ADR-0092](0092-instant-native-environment-start.md#prepared-environments)).
+A startup copy already covered by an active grant consumes
 that grant once. An attempt's temporary seed bytes and inodes are reserved
 alongside its workload allowance. The reservation remains through transfer
 until an authenticated acknowledgement and a later controller sample, or until
 the attempt is fenced. A full seed can use the preferred node when its
 optional archive path would exceed the preparation headroom. Opportunistic
-archive prefetch also waits for owned workloads. Work-copy inodes remain
+archive prefetch reserves its whole transfer within the same staging budget. Work-copy inodes remain
 reserved until a controller sample observes
 that attempt after setup. Legacy journals can enter the existing conversion path
 with a full allowance. An unverified retained quota cannot justify expiry of

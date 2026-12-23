@@ -16,6 +16,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -27,6 +28,7 @@ const ROOM_SHARE: u64 = 4;
 const OWNER: &str = "spare-owner.lock";
 const READY: &str = "spare-ready";
 const BASE_PIN: &str = "spare-base.pin";
+const SHARED: &str = "spare-shared-bytes";
 pub(super) const CLAIM: &str = "base-spare-claim.json";
 pub(super) const ADOPTED_BY: &str = "spare-adopted-by";
 
@@ -547,7 +549,10 @@ pub(super) async fn fill(
             .with_reservation(Some(&reservation))?
             .with_shared_blocks(true);
         directory::copy_verified(&bases.contents(&spare.key), &data, stop, &capacity, true).await?;
-        remove_file(&control.join(BASE_PIN)).await
+        let shared = tokio::task::spawn_blocking(move || shared_bytes(&data))
+            .await
+            .map_err(Error::internal)??;
+        atomic_write(&control.join(SHARED), shared.to_string().as_bytes()).await
     }
     .await;
     if let Err(error) = cloned {
@@ -556,7 +561,64 @@ pub(super) async fn fill(
     }
 
     drop(reservation);
-    atomic_write(&control.join(READY), spare.key.as_bytes()).await
+    atomic_write(&control.join(READY), spare.key.as_bytes()).await?;
+    // Ready spares leave together with their base. Until then the pin keeps it.
+    let _ = remove_file(&control.join(BASE_PIN)).await;
+    Ok(())
+}
+
+/// Bytes of file data that a finished clone shares with its base.
+fn shared_bytes(root: &Path) -> Result<u64> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut pending = vec![root.to_owned()];
+    let mut linked = HashSet::new();
+    let mut shared = 0u64;
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        } else if metadata.is_file()
+            && metadata.len() > 0
+            && (metadata.nlink() == 1 || linked.insert(metadata.ino()))
+        {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)?;
+            let allocated = metadata.len().next_multiple_of(4096);
+            let extents = workspace::extent_usage(&file, 0..allocated, &|| Ok(()))?;
+            shared = shared.saturating_add(extents.shared);
+        }
+    }
+    Ok(shared)
+}
+
+/// The quota projects of ready spares and the bytes each shares with its base.
+/// The caller holds the storage gate, so neither can leave meanwhile.
+pub(super) fn shared_projects(state: &Path) -> Result<HashMap<u32, u64>> {
+    let mut projects = HashMap::new();
+    for spare in files(state)? {
+        let base = state.join("native-bases").join(&spare.key);
+        if !is_ready(state, &spare)? || !base.join("ready.json").exists() {
+            continue;
+        }
+        let control = workspace::directory(state, &spare.run)?;
+        let shared = std::fs::read_to_string(control.join(SHARED))
+            .ok()
+            .and_then(|bytes| bytes.parse().ok());
+        let workload = workspace::workload(state, &spare.run)?;
+        let project = std::fs::File::open(&workload)
+            .map_err(Error::from)
+            .and_then(|file| quota::owned_project(&workload, &file));
+        // Without proof the whole quota stays charged.
+        if let (Some(shared), Ok(project)) = (shared, project) {
+            projects.insert(project, shared);
+        }
+    }
+    Ok(projects)
 }
 
 fn read_claim(control: &Path) -> Result<Option<Claim>> {
@@ -588,7 +650,10 @@ pub(super) fn claimable(state: &Path, run: &str, key: &str) -> Result<bool> {
         return Ok(false);
     }
     claim.check(&available)?;
-    Ok(read_adopter(&adopted_by)?.is_none_or(|owner| owner == run))
+    match read_adopter(&adopted_by)? {
+        Some(owner) => Ok(owner == run),
+        None => is_ready(state, &claim.spare),
+    }
 }
 
 fn read_adopter(path: &Path) -> Result<Option<String>> {
@@ -670,6 +735,11 @@ async fn complete_claim(state: &Path, run: &str, claim: &Claim) -> Result<bool> 
                 return Ok(false);
             }
             Some(_) => {}
+            // Withdrawn since the claim was recorded: its files may be going.
+            None if !is_ready(state, spare)? => {
+                finish(&control).await?;
+                return Ok(false);
+            }
             None => {
                 atomic_write(&adopted_by, run.as_bytes()).await?;
             }
@@ -718,6 +788,25 @@ pub(super) async fn record_ready(state: &Path, base: &Ready) {
     std::fs::write(control.join(READY), &spare.key).unwrap();
     let contents = serde_json::to_vec(&spare).unwrap();
     std::fs::write(index(state).join(&spare.run), contents).unwrap();
+}
+
+/// What an interrupted deletion leaves of a spare's records.
+#[cfg(test)]
+pub(super) fn unfinish(state: &Path, key: &str) {
+    let spare = ready(state, key).unwrap().unwrap();
+    let control = workspace::directory(state, &spare.run).unwrap();
+    std::fs::remove_file(control.join(READY)).unwrap();
+}
+
+/// Charge every spare in full again, as without a sharing record.
+#[cfg(test)]
+pub(super) fn forget_sharing(state: &Path) -> u64 {
+    let shared = shared_projects(state).unwrap().values().sum();
+    for spare in files(state).unwrap() {
+        let control = workspace::directory(state, &spare.run).unwrap();
+        std::fs::remove_file(control.join(SHARED)).unwrap();
+    }
+    shared
 }
 
 #[cfg(test)]
@@ -794,6 +883,34 @@ mod tests {
         let withdrawn = withdraw_excess(state, u64::MAX, order).unwrap();
         delete(state, withdrawn).await.unwrap();
         assert_eq!(kept(), [u64::from(b'b'), u64::from(b'c')]);
+    }
+
+    #[tokio::test]
+    async fn a_claim_never_replays_onto_a_withdrawn_spare() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let source = spare("a");
+        record(state, &source, true).await;
+        let workload = workspace::workload(state, &source.run).unwrap();
+        std::fs::create_dir_all(&workload).unwrap();
+        let file = std::fs::File::open(&workload).unwrap();
+        let claim = Claim {
+            project: quota::project_io(&file).unwrap(),
+            filesystem: quota::pool_identity(&file).unwrap(),
+            inode: file.metadata().unwrap().ino(),
+            spare: source.clone(),
+        };
+        let run = crate::config::id();
+        let control = workspace::directory(state, &run).unwrap();
+        private_dir(&control).await.unwrap();
+        std::fs::write(control.join(CLAIM), serde_json::to_vec(&claim).unwrap()).unwrap();
+
+        assert!(claimable(state, &run, &source.key).unwrap());
+        // The claimant stopped before naming itself, then the spare was evicted.
+        let _withdrawn = withdraw(state, &source).unwrap().unwrap();
+        assert!(!claimable(state, &run, &source.key).unwrap());
+        assert!(!self::claim(state, &run, &source.key).await.unwrap());
+        assert!(workload.exists() && !control.join(CLAIM).exists());
     }
 
     #[tokio::test]

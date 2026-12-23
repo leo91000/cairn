@@ -339,6 +339,7 @@ pub(super) fn reclaimable_workload_bytes(
 
 pub(super) struct ExtentUsage {
     pub exclusive: u64,
+    pub shared: u64,
     pub fully_written: bool,
 }
 
@@ -380,6 +381,7 @@ pub(super) fn extent_usage(
     let mut start = range.start;
     let mut written_end = start;
     let mut total = 0u64;
+    let mut shared = 0u64;
     while start < range.end {
         check()?;
         let mut map = Map {
@@ -411,8 +413,11 @@ pub(super) fn extent_usage(
                 written_end = written_end.max(end);
             }
             // Reclaimable allocation can include unwritten private blocks.
+            let bytes = end.saturating_sub(extent.logical.max(start));
             if extent.flags & !(LAST | UNWRITTEN) == 0 {
-                total = total.saturating_add(end.saturating_sub(extent.logical.max(start)));
+                total = total.saturating_add(bytes);
+            } else if extent.flags & !LAST == SHARED {
+                shared = shared.saturating_add(bytes);
             }
         }
         let end = last.logical.saturating_add(last.len);
@@ -423,6 +428,7 @@ pub(super) fn extent_usage(
     }
     Ok(ExtentUsage {
         exclusive: total,
+        shared,
         fully_written: written_end == range.end,
     })
 }

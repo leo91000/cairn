@@ -142,9 +142,18 @@ active. With five projects, none of 46 observed first starts found a spare.
 - **Prepared beside conversations.** The measured room already excludes every
   active promise, so a copy cannot spend a grant. While conversations run, the
   warmer rests for three times the duration of each step, up to 30 seconds.
-- **First to leave.** A start or a grant that lacks space stops the running copy,
-  removes every unclaimed spare and pauses preparation for five minutes. Budget
-  changes and restarts also remove them.
+- **New revisions arrive beside conversations too.** On negotiated pools the
+  connector's archive prefetch reserves the whole archive, downloads it without
+  the gate and takes the gate again to publish. It stops as soon as a conversation
+  downloads an archive of its own.
+- **First to leave.** A start or a grant that the controller cannot fit stops the
+  running copy, removes every unclaimed spare and pauses preparation for five
+  minutes. Budget changes and restarts also remove them.
+- **Not charged twice.** The manager admits starts and growth from the pool's quota
+  totals, where XFS charges a spare in full. While a spare is ready its base owns
+  the same blocks and nothing writes to either. The controller measures the shared
+  bytes once after the clone and leaves them out of that total, so ready spares do
+  not make active allowances look unbacked.
 - **One base per project.** Starts of 4 GiB or more use the 32 GiB catalogue base
   when its full copy fits their grant. A plan that already pinned another base
   keeps it. Separate bases per grant size had no spare and competed for the cache.

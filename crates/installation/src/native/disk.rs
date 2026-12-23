@@ -201,32 +201,6 @@ pub(crate) fn active_allowances_only(state: &Path) -> bool {
         .is_ok_and(|saved| saved == crate::nodes::component_runtime())
 }
 
-/// Opportunistic archives use the same storage gate as native startups.
-/// An already owned workload can write without taking that gate.
-pub(crate) fn archive_prefetch_allowed(state: &Path) -> Result<bool> {
-    if !active_allowances_only(state) {
-        return Ok(true);
-    }
-    let entries = match std::fs::read_dir(state.join("native")) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        Err(error) => return Err(error.into()),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let owner = entry.path().join("owner.lock");
-        if !entry.file_type()?.is_dir() || !owner.is_file() {
-            continue;
-        }
-        match crate::file_lock::exclusive(&owner, "Native workload owns its allowance.") {
-            Ok(_) => {}
-            Err(error) if error.status == 409 => return Ok(false),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(true)
-}
-
 pub(crate) async fn bytes_if_present(path: &Path) -> Result<u64> {
     if !tokio::fs::try_exists(path).await? {
         return Ok(0);

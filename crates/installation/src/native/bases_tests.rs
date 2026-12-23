@@ -749,6 +749,26 @@ async fn deferred_growth_removes_every_unclaimed_spare_in_the_background() {
     let ready = bases.lookup(archives, 128).await.unwrap().unwrap();
     super::spares::record_ready(&bases.state, &ready).await;
 
+    // Leaving the last project also checks the room, without any job.
+    let empty = std::sync::Arc::new(super::bases_warmer::Warmer::default());
+    let budget = json!({ "limits": { "diskMiB": 16384 } });
+    let request = json!({ "archives": [], "diskMiB": 128, "individual": true });
+    super::spares::unfinish(&bases.state, &ready.key);
+    empty
+        .enqueue(
+            bases.clone(),
+            request,
+            std::sync::Arc::new(tokio::sync::Mutex::new(budget)),
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), empty.wait_idle())
+        .await
+        .unwrap();
+    assert!(!super::spares::any(&bases.state).unwrap());
+    super::spares::record_ready(&bases.state, &ready).await;
+
     // Growth decides under the gate, so removal waits until it is released.
     let growth = disk::lock(&bases.state).await.unwrap();
     let warmer = std::sync::Arc::new(super::bases_warmer::Warmer::default());
