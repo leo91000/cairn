@@ -1,3 +1,5 @@
+> [ADR-0102](0102-bounded-agent-administration.md) partially supersedes the grant restriction below. A trusted agent with browser access may enable a separate browser for a private agent within its own access.
+
 # Cairn-provided Patchright browser and encrypted persistent profiles
 
 Date: 2026-12-22.

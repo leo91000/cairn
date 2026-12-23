@@ -61,22 +61,28 @@ impl Administrator {
     }
 
     pub(crate) fn check_target(&self, db: &Db<'_>, target: &Agent) -> Result<()> {
-        let id = target.id.to_string();
+        self.check_identity(db, &target.id.to_string())?;
+        self.check_settings(db, &target.settings, &[])?;
+        let grants = db.agent_plugin_grants(&target.id.to_string())?;
+        self.check_plugins(&grants)
+    }
+
+    pub(crate) fn check_identity(&self, db: &Db<'_>, id: &str) -> Result<()> {
         // Browser sessions are per identity. Even an administrator with its
         // own browser must not redirect an authenticated profile.
         let has_session = db.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_browser_profiles WHERE agent_id=?)",
-            [&id],
+            [id],
             |row| row.get::<_, bool>(0),
         )?;
-        if self.current.id == target.id
+        if self.current.id.to_string() == id
             || has_session
-            || !db.agent_accounts(&id)?.is_empty()
+            || !db.agent_accounts(id)?.is_empty()
             || db
                 .plugin_instances()?
                 .iter()
                 .any(|instance| instance.agent_id == id)
-            || !crate::rules::agent_audience_names(db, &id)?.is_empty()
+            || !crate::rules::agent_audience_names(db, id)?.is_empty()
         {
             return Err(denied());
         }
@@ -85,14 +91,20 @@ impl Administrator {
             .iter()
             .filter(|chat| chat.agent_id == id)
         {
+            // Pending input survives a member's removal. It must not be
+            // dispatched under a more powerful profile than the sender saw.
             if chat.requested_by.is_some()
+                || chat.wakeup.is_some()
+                || db.has_pending_messages(&chat.id)?
                 || !crate::agent_access::chat_members(db, chat)?.is_empty()
             {
                 return Err(denied());
             }
         }
-        self.check_settings(db, &target.settings, &[])?;
-        let grants = db.agent_plugin_grants(&id)?;
+        Ok(())
+    }
+
+    fn check_plugins(&self, grants: &AgentPluginGrants) -> Result<()> {
         if grants.grants.iter().any(|grant| {
             !self.plugins.grants.iter().any(|held| {
                 held.instance_id == grant.instance_id

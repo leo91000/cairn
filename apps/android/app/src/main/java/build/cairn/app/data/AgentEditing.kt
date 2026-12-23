@@ -875,6 +875,8 @@ fun rebaseAgent(
     val a = base.access
     val m = mine.access
     val t = theirs.access
+    val installation = pick(a.installation, m.installation, t.installation)
+    val administration = pick(a.agentAdministration, m.agentAdministration, t.agentAdministration)
     val backend = pick(a.backend, m.backend, t.backend)
     val compatibleNodes = backend == "auto"
     val tools =
@@ -921,8 +923,8 @@ fun rebaseAgent(
                 mcps = mergeList(a.mcps, m.mcps, t.mcps),
                 mcpTools = build.cairn.contracts.McpTools(tools),
                 agentAdministration =
-                    pick(a.agentAdministration, m.agentAdministration, t.agentAdministration),
-                installation = pick(a.installation, m.installation, t.installation),
+                    if (!installation && administration == true) false else administration,
+                installation = installation,
                 delegation = pick(a.delegation, m.delegation, t.delegation),
                 browser = pick(a.browser, m.browser, t.browser),
                 sandbox = pick(a.sandbox, m.sandbox, t.sandbox),

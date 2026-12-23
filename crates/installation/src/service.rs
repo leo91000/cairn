@@ -301,6 +301,9 @@ impl Service {
                     if current.settings.plugins.iter().any(|id| !agent.settings.plugins.contains(id)) {
                         return Err(Error::forbidden("Use replace_agent_plugin_grants to remove plugin access."));
                     }
+                } else {
+                    // A deleted UUID can still be referenced by a conversation or rule.
+                    caller.check_identity(db, &agent.id.to_string())?;
                 }
                 caller.check_settings(db, &agent.settings, &review.native_node_reviews)?;
             } else if editor == AgentEditor::Installation {

@@ -192,6 +192,9 @@ export function rebaseDraft(base: AgentDraft, mine: AgentDraft, theirs: AgentDra
   const pick = <T>(old: T, edited: T, newer: T): T => same(old, edited) ? newer : edited
   const access: Record<string, unknown> = Object.fromEntries((Object.keys(theirs.access) as (keyof AgentAccess)[])
     .map(key => [key, pick(base.access[key], mine.access[key], theirs.access[key])]))
+  // Revoking installation management wins over a concurrent administration grant.
+  if (!access.installation)
+    access.agentAdministration = false
   for (const key of listAccess)
     access[key] = mergeList(base.access[key], mine.access[key], theirs.access[key])
   // Fixed backends take the switching side's selection. Automatic placement can

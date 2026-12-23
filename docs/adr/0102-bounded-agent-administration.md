@@ -2,8 +2,9 @@
 
 Accepted 2026-12-23. Partially supersedes the grant restrictions in
 [ADR-0051](0051-agent-centric-permissions.md),
-[ADR-0064](0064-opt-in-installation-tools-for-agents.md) and
-[ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md).
+[ADR-0064](0064-opt-in-installation-tools-for-agents.md),
+[ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md) and
+[ADR-0101](0101-patchright-browser-for-agents.md).
 
 ## Decision
 
@@ -39,7 +40,9 @@ Only the caller's own selected supplier can render credentials. Keep rule
 protections and instance revision checks. Setup cannot assign agents.
 
 Reject edits of self, other administrators and targets shared through member
-access, external bots, rules or delegated work. A merge and a native coding
+access, external bots, rules or delegated work. Also reject pending messages,
+wakeups and saved browser sessions, even after account access ends. Check
+retained references on creation too, since a creation ID can be reused. A merge and a native coding
 configuration edit must respect the same boundary. Account sharing remains
 exclusive to the owner. An agent may give another agent installation management
 and task delegation, but can never confer administration itself.

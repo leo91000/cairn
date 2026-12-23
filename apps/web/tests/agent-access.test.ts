@@ -173,6 +173,15 @@ it('summarizes an agent for the list and places server errors in their section',
   expect(errorSection('A revoked node cannot be reserved.')).toBe('nodes')
 })
 
+it('keeps installation revocation when rebasing an administration grant in either direction', () => {
+  const base = newAgentDraft()
+  base.access.installation = true
+  const granted = { ...base, access: { ...base.access, agentAdministration: true } }
+  const revoked = { ...base, access: { ...base.access, installation: false } }
+  for (const merged of [rebaseDraft(base, granted, revoked), rebaseDraft(base, revoked, granted)])
+    expect(merged.access).toMatchObject({ installation: false, agentAdministration: false })
+})
+
 it('starts new agents restricted until the owner widens their access', () => {
   expect(newAgentDraft().access).toEqual({
     backend: 'auto',
