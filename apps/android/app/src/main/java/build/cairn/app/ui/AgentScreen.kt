@@ -5,6 +5,7 @@ package build.cairn.app.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -81,6 +82,8 @@ fun AgentScreen(
     back: () -> Unit,
     chat: (String) -> Unit,
     navigate: (String) -> Unit,
+    /** Leaves for the page of the agent just created. */
+    created: (String) -> Unit,
     /** The section to open first, by its [AgentSection] name; the overview when empty. */
     initialSection: String = "",
 ) {
@@ -98,7 +101,17 @@ fun AgentScreen(
         }
         return
     }
-    AgentPage(vm, state, server ?: newAgent(), creating, back, chat, navigate, initialSection)
+    AgentPage(
+        vm,
+        state,
+        server ?: newAgent(),
+        creating,
+        back,
+        chat,
+        navigate,
+        created,
+        initialSection,
+    )
 }
 
 @Composable
@@ -110,6 +123,8 @@ private fun AgentPage(
     back: () -> Unit,
     chat: (String) -> Unit,
     navigate: (String) -> Unit,
+    /** Leaves for the page of the agent just created. */
+    created: (String) -> Unit,
     initialSection: String,
 ) {
     var baseline by rememberSaveable(saver = agentSaver()) { mutableStateOf(loaded) }
@@ -129,6 +144,19 @@ private fun AgentPage(
     var section by rememberSaveable {
         mutableStateOf(AgentSection.entries.find { it.name == initialSection }?.name)
     }
+    var everything by rememberSaveable { mutableStateOf(false) }
+    var tab by rememberSaveable {
+        mutableStateOf(
+            AgentSection.entries.find { it.name == section }?.tab
+                ?: if (creating) AgentTab.Settings else AgentTab.Activity
+        )
+    }
+    // Going back from a section returns to the tab that lists it.
+    fun show(target: AgentSection) {
+        tab = target.tab
+        section = target.name
+    }
+    val overview = rememberLazyListState()
     var nodes by remember { mutableStateOf<List<ExecutionNode>>(emptyList()) }
     var nodesLoaded by remember { mutableStateOf(false) }
     // Without the machine list, node access cannot be changed safely.
@@ -145,6 +173,8 @@ private fun AgentPage(
     var review by remember { mutableStateOf<PendingReview?>(null) }
     var reapprove by remember { mutableStateOf(emptySet<String>()) }
     var discarding by remember { mutableStateOf(false) }
+    // Where the reader was going when the unsaved changes stopped them.
+    var leavingTo by remember { mutableStateOf<(() -> Unit)?>(null) }
     var reloadFailed by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     var browserProfile by remember { mutableStateOf<AgentBrowserProfile?>(null) }
@@ -281,8 +311,19 @@ private fun AgentPage(
     fun leave() {
         when {
             current != null -> section = null
-            dirty || (creating && draft.agent.name.isNotBlank()) -> discarding = true
+            dirty || (creating && draft.agent.name.isNotBlank()) -> {
+                leavingTo = null
+                discarding = true
+            }
             else -> back()
+        }
+    }
+    /** A conversation leads back to the Fil: it would lose the changes without a word. */
+    fun leaveFor(open: () -> Unit) {
+        if (!dirty) open()
+        else {
+            leavingTo = open
+            discarding = true
         }
     }
     BackHandler(enabled = !saving) { leave() }
@@ -464,7 +505,7 @@ private fun AgentPage(
         reloadFailed = false
         if (!creating) browserProfileAttempt++
         vm.notify(if (creating) "Agent créé" else "Agent enregistré")
-        if (creating) back()
+        if (creating) created(saved.id)
     }
     fun fail(error: Exception) {
         if (error is CancellationException) throw error
@@ -627,47 +668,77 @@ private fun AgentPage(
         }
     }
 
+    val usable = !creating && canUseAgent(state.usableAgents, agentId)
     Column(Modifier.fillMaxSize().testTag("agent-page")) {
+        val activity =
+            if (current == null && tab == AgentTab.Activity)
+                rememberAgentActivity(
+                    vm,
+                    state,
+                    agentId,
+                    openChat = { id -> leaveFor { navigate("chat/${segment(id)}") } },
+                    navigate,
+                    everything,
+                    showEverything = { everything = true },
+                )
+            else null
         if (current == null)
-            AgentHeader(
+            AgentOverviewPage(
                 draft.agent,
                 creating,
-                main,
-                back = ::leave,
-                chat = { chat(agentId) },
-                delete = { deleting = true },
+                tab,
+                { tab = it },
+                overview,
+                working = !creating && agentWorks(vm, state, agentId),
+                modifier = Modifier.weight(1f),
+                header = { named, modifier ->
+                    AgentHeader(
+                        draft.agent,
+                        creating,
+                        main,
+                        named,
+                        back = ::leave,
+                        chat = { leaveFor { chat(agentId) } }.takeIf { usable },
+                        delete = { deleting = true },
+                        modifier,
+                    )
+                },
+                issues = { AgentIssues(issues, ::show) },
+                activity = activity,
+            ) {
+                Column(Modifier.padding(horizontal = 20.dp)) {
+                    AgentOverview(
+                        tab,
+                        displayDraft,
+                        resources,
+                        creating,
+                        errors.keys + listOfNotNull(errorSection),
+                        changes.toSet(),
+                        state.modelCatalog("codex").models,
+                        people,
+                        grantsLoaded,
+                        grantsError,
+                        ::show,
+                    )
+                }
+            }
+        else {
+            val name = draft.agent.name.ifBlank { "Nouvel agent" }
+            SignalPageHeader(
+                current.title,
+                if (current.tab == AgentTab.Settings) "Réglages de $name" else "Accès de $name",
+                ::leave,
             )
-        else DetailHeader(current.title, draft.agent.name.ifBlank { "Nouvel agent" }, ::leave) {}
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        Box(Modifier.weight(1f)) {
             Column(
-                Modifier.fillMaxSize()
+                Modifier.weight(1f)
+                    .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 errors[current]?.let { InlineError(it) }
-                if (errorSection == current && current != null) saveError?.let { InlineError(it) }
-                if (!creating && current == null)
-                    TextButton(onClick = { navigate("rules?agent=${segment(agentId)}") }) {
-                        Text("Règles utilisant cet agent ›")
-                    }
+                if (errorSection == current) saveError?.let { InlineError(it) }
                 when (current) {
-                    null ->
-                        AgentOverview(
-                            displayDraft,
-                            resources,
-                            creating,
-                            issues,
-                            errors.keys + listOfNotNull(errorSection),
-                            changes.toSet(),
-                            state.modelCatalog("codex").models,
-                            people,
-                            grantsLoaded,
-                            grantsError,
-                        ) {
-                            section = it.name
-                        }
                     AgentSection.Projects ->
                         if (main) LockedSection()
                         else
@@ -759,7 +830,7 @@ private fun AgentPage(
                                 deleteBrowserProfileError = null
                                 confirmDeleteBrowserProfile = true
                             },
-                            { section = it.name },
+                            ::show,
                             ::access,
                         )
                     AgentSection.Identity ->
@@ -822,8 +893,10 @@ private fun AgentPage(
                 },
                 save = ::save,
                 reload = ::reload,
-                open = { section = it.name },
+                open = ::show,
             )
+        else if (current == null && usable)
+            AgentTaskField(DockAgent(baseline.name, agentId)) { chat(agentId) }
     }
 
     review?.let { pending ->
@@ -866,7 +939,8 @@ private fun AgentPage(
                     onClick = {
                         discarding = false
                         draft = AgentDraft(baseline)
-                        back()
+                        grantsJson = savedGrantsJson
+                        (leavingTo ?: back)()
                     }
                 ) {
                     Text("Quitter")

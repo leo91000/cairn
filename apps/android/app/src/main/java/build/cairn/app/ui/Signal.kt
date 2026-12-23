@@ -521,6 +521,30 @@ internal fun CairnDock(
     agent: DockAgent? = null,
     showField: Boolean = true,
 ) {
+    DockSurface(modifier, "dock") {
+        AnimatedVisibility(showField) { DockField(agent, create) }
+        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).height(IntrinsicSize.Min)) {
+            DockItems.forEach { item ->
+                DockTab(
+                    item,
+                    item.route == selected,
+                    if (item.route == "fil") attention else FilAttention(),
+                    Modifier.weight(1f),
+                ) {
+                    navigate(item.route)
+                }
+            }
+        }
+    }
+}
+
+/** The composer's material, floating at the bottom of a page. */
+@Composable
+internal fun DockSurface(
+    modifier: Modifier = Modifier,
+    tag: String,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     Surface(
         modifier
             .fillMaxWidth()
@@ -528,32 +552,24 @@ internal fun CairnDock(
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .widthIn(max = 560.dp)
             .fillMaxWidth()
-            .testTag("dock"),
+            .testTag(tag),
         shape = RoundedCornerShape(26.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)),
         shadowElevation = 6.dp,
     ) {
-        Column(Modifier.padding(4.dp)) {
-            AnimatedVisibility(showField) { DockField(agent, create) }
-            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).height(IntrinsicSize.Min)) {
-                DockItems.forEach { item ->
-                    DockTab(
-                        item,
-                        item.route == selected,
-                        if (item.route == "fil") attention else FilAttention(),
-                        Modifier.weight(1f),
-                    ) {
-                        navigate(item.route)
-                    }
-                }
-            }
-        }
+        Column(Modifier.padding(4.dp), content = content)
     }
 }
 
 /** The agent a new conversation starts with. */
 internal data class DockAgent(val name: String, val id: String)
+
+/** The dock's field alone, for a page about one agent. */
+@Composable
+internal fun AgentTaskField(agent: DockAgent, create: () -> Unit) {
+    DockSurface(tag = "agent-task") { DockField(agent, create) }
+}
 
 @Composable
 private fun DockField(agent: DockAgent?, create: () -> Unit) {

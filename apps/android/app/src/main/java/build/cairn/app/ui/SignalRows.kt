@@ -123,9 +123,13 @@ private fun <T> SignalTabRow(
 internal fun SignalSection(
     title: String,
     count: Int? = null,
+    modifier: Modifier = Modifier,
+    /** What the section offers beside its name. */
+    action: String? = null,
+    onAction: () -> Unit = {},
 ) {
     Row(
-        Modifier.fillMaxWidth().padding(top = 16.dp).heightIn(min = 44.dp),
+        modifier.fillMaxWidth().padding(top = 16.dp).heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
@@ -142,6 +146,10 @@ internal fun SignalSection(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
         }
+        if (action != null)
+            androidx.compose.material3.TextButton(onClick = onAction) {
+                Text(action, fontWeight = FontWeight.SemiBold)
+            }
     }
 }
 
