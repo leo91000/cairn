@@ -655,6 +655,16 @@ private fun AgentPage(
 
     val usable = !creating && canUseAgent(state.usableAgents, agentId)
     Column(Modifier.fillMaxSize().testTag("agent-page")) {
+        val activity =
+            if (current == null && tab == AgentTab.Activity)
+                rememberAgentActivity(
+                    vm,
+                    state,
+                    agentId,
+                    openChat = { id -> leaveFor { navigate("chat/${segment(id)}") } },
+                    navigate,
+                )
+            else null
         if (current == null)
             AgentOverviewPage(
                 draft.agent,
@@ -676,32 +686,24 @@ private fun AgentPage(
                         modifier,
                     )
                 },
+                issues = { AgentIssues(issues, ::show) },
+                activity = activity,
             ) {
-                Column(Modifier.padding(horizontal = 20.dp)) { AgentIssues(issues, ::show) }
-                if (tab == AgentTab.Activity)
-                    AgentActivity(
-                        vm,
-                        state,
-                        agentId,
-                        openChat = { id -> leaveFor { navigate("chat/${segment(id)}") } },
-                        navigate,
+                Column(Modifier.padding(horizontal = 20.dp)) {
+                    AgentOverview(
+                        tab,
+                        displayDraft,
+                        resources,
+                        creating,
+                        errors.keys + listOfNotNull(errorSection),
+                        changes.toSet(),
+                        state.modelCatalog("codex").models,
+                        people,
+                        grantsLoaded,
+                        grantsError,
+                        ::show,
                     )
-                else
-                    Column(Modifier.padding(horizontal = 20.dp)) {
-                        AgentOverview(
-                            tab,
-                            displayDraft,
-                            resources,
-                            creating,
-                            errors.keys + listOfNotNull(errorSection),
-                            changes.toSet(),
-                            state.modelCatalog("codex").models,
-                            people,
-                            grantsLoaded,
-                            grantsError,
-                            ::show,
-                        )
-                    }
+                }
             }
         else {
             val name = draft.agent.name.ifBlank { "Nouvel agent" }

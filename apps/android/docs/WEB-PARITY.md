@@ -16,12 +16,12 @@ phone.
 - **Agents** takes the Fil's header, shown project and scrolling. It reads its list
   again each time it opens, as it has no refresh button. **Au travail** lists the
   agents with a running or queued conversation, or one waiting for an answer;
-  **Disponibles** the others. Each row gives the description, the coding agent and
-  one state taken from the agent's conversations, with a button that starts a
-  conversation. The summary of its access is on its page only; the web keeps it in
-  its list.
+  **Disponibles** the others, including those waiting for a quota, an account or a
+  later time. Each row gives the description, the coding agent and one state taken
+  from the agent's conversations, with a button that starts a conversation. The
+  summary of its access is on its page only; the web keeps it in its list.
 - **Agent page**: three tabs. **Activité** holds the agent's current conversations,
-  the rules that start it with their switch, and its finished conversations.
+  the rules that use it with their switch, and its finished conversations.
   **Accès** holds what it can use, its elevated rights and who may use it.
   **Réglages** holds its identity, engine and execution. Each section still opens as
   its own page, and one draft still covers all of them. A new agent starts on

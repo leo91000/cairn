@@ -40,7 +40,8 @@ internal fun ComposeContentTestRule.openPanelTab(name: String) =
 
 /** Shows one of the agent page's tabs: « Activité », « Accès » or « Réglages ». */
 internal fun ComposeContentTestRule.openAgentTab(name: String) {
-    onNodeWithTag("agent-overview").performScrollToKey("tabs")
+    // From the top: scrolled first, the tabs would sit under the header, which takes the press.
+    onNodeWithTag("agent-overview").performScrollToKey("agent")
     onNode(hasText(name) and isSelectable() and hasAnyAncestor(hasTestTag("agent-page")))
         .performClick()
     waitForIdle()

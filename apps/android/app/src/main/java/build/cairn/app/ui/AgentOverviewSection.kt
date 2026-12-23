@@ -11,6 +11,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -30,6 +32,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -154,6 +157,9 @@ private fun AgentPill(agent: Agent) {
 @Composable
 internal fun AgentHero(agent: Agent, working: Boolean) {
     val halo = identityColor(agent.id)
+    // A phone on its side keeps the tabs in sight.
+    val short = LocalConfiguration.current.screenHeightDp < 480
+    val avatar = if (short) 44.dp else 92.dp
     Column(
         Modifier.fillMaxWidth()
             .drawBehind {
@@ -170,14 +176,19 @@ internal fun AgentHero(agent: Agent, working: Boolean) {
                     center,
                 )
             }
-            .padding(start = 64.dp, end = 64.dp, top = 24.dp, bottom = 16.dp),
+            .padding(
+                start = 64.dp,
+                end = 64.dp,
+                top = if (short) 6.dp else 24.dp,
+                bottom = if (short) 6.dp else 16.dp,
+            ),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         val name = agent.name.ifBlank { "?" }
-        if (working) WorkingAvatar(name, agent.id, 92.dp) else AgentAvatar(name, agent.id, 92.dp)
+        if (working) WorkingAvatar(name, agent.id, avatar) else AgentAvatar(name, agent.id, avatar)
         Text(
             agent.name.ifBlank { "Nouvel agent" },
-            Modifier.padding(top = 14.dp).semantics { heading() },
+            Modifier.padding(top = if (short) 4.dp else 14.dp).semantics { heading() },
             style = MaterialTheme.typography.headlineMedium,
             textAlign = TextAlign.Center,
             maxLines = 2,
@@ -856,8 +867,6 @@ internal fun ReviewDialog(
     )
 }
 
-/** « Tous, y compris futurs » / « Choisir ». */
-
 /** The agent, its tabs and the chosen one, scrolling behind the way back. */
 @Composable
 internal fun AgentOverviewPage(
@@ -869,6 +878,9 @@ internal fun AgentOverviewPage(
     working: Boolean,
     modifier: Modifier = Modifier,
     header: @Composable (named: Boolean, modifier: Modifier) -> Unit,
+    issues: @Composable () -> Unit,
+    /** The rows of the « Activité » tab, which shows them instead of [content]. */
+    activity: AgentActivity?,
     content: @Composable () -> Unit,
 ) {
     var headerHeight by remember { mutableIntStateOf(0) }
@@ -895,11 +907,26 @@ internal fun AgentOverviewPage(
                         choose,
                     )
                 }
-                item(key = "content:${tab.name}") {
-                    Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) { content() }
+                item(key = "issues") {
+                    Column(
+                        Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(horizontal = 20.dp)
+                    ) {
+                        issues()
+                    }
                 }
+                if (activity != null) agentActivity(activity)
+                else
+                    item(key = "content:${tab.name}") {
+                        Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) { content() }
+                    }
             }
         }
-        header(named, Modifier.onSizeChanged { headerHeight = it.height })
+        header(
+            named,
+            // Between the controls, a drag still scrolls the page, but a press never reaches the
+            // row blurred behind them.
+            Modifier.onSizeChanged { headerHeight = it.height }
+                .scrollable(list, Orientation.Vertical, reverseDirection = true),
+        )
     }
 }

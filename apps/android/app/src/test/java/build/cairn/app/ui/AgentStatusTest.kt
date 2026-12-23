@@ -37,5 +37,22 @@ class AgentStatusTest {
         assertFalse(status.busy)
     }
 
+    @Test
+    fun anAccountToReconnectDoesNotHideTheWorkUnderWay() {
+        val blocked = chat("1", "running") { it.copy(accountRequired = "claude") }
+        val status = checkNotNull(status(blocked, chat("2", "running")))
+        assertEquals("Compte à reconnecter", status.text)
+        assertTrue(status.busy)
+        assertFalse(checkNotNull(status(blocked)).busy)
+    }
+
+    @Test
+    fun aQuotaWaitLeavesTheAgentAvailable() {
+        val waiting = chat("1", "queued") { it.copy(accountWaitReason = "Usage exhausted.") }
+        val status = checkNotNull(status(waiting))
+        assertEquals(AgentStatusKind.WAITING, status.kind)
+        assertFalse(status.busy)
+    }
+
     @Test fun anAgentWithoutConversationSaysNothing() = assertNull(status())
 }

@@ -33,13 +33,11 @@ import kotlinx.coroutines.CancellationException
 internal class AgentStatus(
     val kind: AgentStatusKind,
     val text: String,
+    /** It holds a turn, whatever the text says first: it works, or waits for an answer. */
+    val busy: Boolean,
     /** It works now, so its avatar moves. */
     val working: Boolean,
-) {
-    /** It holds a turn: the agent works, or waits for an answer to go on. */
-    val busy
-        get() = kind == AgentStatusKind.WORKING || kind == AgentStatusKind.QUESTION
-}
+)
 
 internal enum class AgentStatusKind {
     QUESTION,
@@ -53,11 +51,11 @@ internal enum class AgentStatusKind {
 
 /** What needs the reader comes before what the agent does, then what it did. */
 internal fun agentStatus(feed: Feed, now: Long): AgentStatus? {
-    val working = feed.running.any { it.working }
-    fun status(kind: AgentStatusKind, text: String) = AgentStatus(kind, text, working)
-    val asks = feed.forYou.filter { it.kind != FeedKind.UNREAD_CHAT }
-    fun asked(kind: FeedKind) = asks.any { it.kind == kind }
     val running = feed.running
+    fun asked(kind: FeedKind) = feed.forYou.any { it.kind == kind }
+    val busy = running.isNotEmpty() || asked(FeedKind.QUESTION)
+    val working = running.any { it.working }
+    fun status(kind: AgentStatusKind, text: String) = AgentStatus(kind, text, busy, working)
     return when {
         asked(FeedKind.QUESTION) -> status(AgentStatusKind.QUESTION, "Vous pose une question")
         asked(FeedKind.RECONNECT) -> status(AgentStatusKind.BLOCKED, "Compte à reconnecter")
@@ -76,7 +74,8 @@ internal fun agentStatus(feed: Feed, now: Long): AgentStatus? {
                 if (feed.unread.size == 1) "1 résultat à lire"
                 else "${feed.unread.size} résultats à lire",
             )
-        feed.waiting.isNotEmpty() -> status(AgentStatusKind.WAITING, "Reprise prévue")
+        feed.waiting.isNotEmpty() ->
+            status(AgentStatusKind.WAITING, feed.waiting.first().waitLabel())
         feed.recent.isNotEmpty() ->
             status(
                 AgentStatusKind.IDLE,
@@ -85,6 +84,13 @@ internal fun agentStatus(feed: Feed, now: Long): AgentStatus? {
         else -> null
     }
 }
+
+private fun FeedItem.waitLabel() =
+    when {
+        kind == FeedKind.SNOOZED -> "Conversation reportée"
+        wakeAt != null || condition -> "Reprise prévue"
+        else -> subtitle
+    }
 
 @Composable
 private fun AgentStatusKind.color(): Color =
@@ -209,8 +215,24 @@ internal fun AgentsScreen(
                         bottom = bottom + 24.dp,
                     ),
             ) {
+                live.error?.let {
+                    item(key = "error") {
+                        Text(
+                            it,
+                            Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
                 agentSection("Au travail", busy, create.takeIf { free.isEmpty() }, open, talk)
-                agentSection("Disponibles", free, create, open, talk)
+                agentSection(
+                    // Until their conversations are read, nothing tells who is available.
+                    if (everyChat == null) "Tous" else "Disponibles",
+                    free,
+                    create,
+                    open,
+                    talk,
+                )
                 if (entries.isEmpty())
                     item(key = "none") {
                         NoAgent(

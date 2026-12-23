@@ -1,6 +1,8 @@
 package build.cairn.app.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -19,15 +21,25 @@ import kotlinx.serialization.json.jsonObject
 /** Finished conversations shown before the reader asks for all of them. */
 private const val RECENT_CONVERSATIONS = 5
 
-/** The agent's side of the Fil: its conversations, and the rules that start it. */
+/** The agent's side of the Fil: its conversations, and the rules that use it. */
+internal class AgentActivity(
+    val browser: FeedBrowser,
+    val loading: Boolean,
+    val error: String?,
+    /** Every finished conversation is listed, not only the latest. */
+    val everything: Boolean,
+    val showEverything: () -> Unit,
+    val rules: @Composable () -> Unit,
+)
+
 @Composable
-internal fun AgentActivity(
+internal fun rememberAgentActivity(
     vm: CairnViewModel,
     state: Workspace,
     agentId: String,
     openChat: (String) -> Unit,
     navigate: (String) -> Unit,
-) {
+): AgentActivity {
     val live = rememberFilConversations(vm, state)
     val deletion = rememberConversationDeletion(vm)
     val everyChat = live.state?.chats?.filter { it.id !in deletion.hidden }
@@ -41,62 +53,76 @@ internal fun AgentActivity(
             openChat,
             openConnections = { navigate("connections") },
         )
-    val feed = browser.feed
-    val current = feed.forYou + feed.running + feed.waiting
     var everything by rememberSaveable { mutableStateOf(false) }
-    val inset = Modifier.padding(start = 20.dp, end = 8.dp)
-    Column(Modifier.fillMaxWidth().testTag("agent-activity")) {
-        if (everyChat == null && live.error == null)
-            LinearProgressIndicator(
-                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)
-            )
-        live.error?.let {
-            Text(
-                it,
-                Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
-        if (everyChat != null) {
-            SignalSection("Maintenant", current.size, inset)
-            if (current.isEmpty())
-                Note("Aucune conversation en cours.", Modifier.padding(horizontal = 20.dp))
-            AgentConversations(browser, current)
-        }
-        AgentRules(vm, agentId, navigate, inset)
-        if (feed.recent.isNotEmpty()) {
-            val more = !everything && feed.recent.size > RECENT_CONVERSATIONS
-            SignalSection(
-                "Terminées",
-                feed.recent.size,
-                inset,
-                action = "Tout voir".takeIf { more },
-                onAction = { everything = true },
-            )
-            AgentConversations(
-                browser,
-                if (more) feed.recent.take(RECENT_CONVERSATIONS) else feed.recent,
-            )
-        }
-    }
+    return AgentActivity(
+        browser,
+        loading = everyChat == null,
+        error = live.error,
+        everything = everything,
+        showEverything = { everything = true },
+        rules = { AgentRules(vm, agentId, navigate) },
+    )
 }
 
-@Composable
-private fun AgentConversations(browser: FeedBrowser, items: List<FeedItem>) {
-    items.forEachIndexed { index, item ->
-        key(item.key) {
-            FeedRow(
-                item,
-                { browser.open(item) },
-                onDelete = browser.delete(item),
-                now = browser.now,
-                onHold = { browser.hold(item) },
-                onMarkRead = { browser.markRead(listOf(item)) }.takeIf { item.readable },
-                onPress = item.chatId?.let { id -> { browser.press(id) } },
-                divider = index < items.lastIndex,
-                canReconnect = browser.canReconnect,
-            )
+private val SectionInset = Modifier.widthIn(max = 760.dp).padding(start = 20.dp, end = 8.dp)
+
+internal fun LazyListScope.agentActivity(activity: AgentActivity) {
+    val feed = activity.browser.feed
+    val current = feed.forYou + feed.running + feed.waiting
+    item(key = "activity:now") {
+        Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().testTag("agent-activity")) {
+            if (activity.loading && activity.error == null)
+                LinearProgressIndicator(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)
+                )
+            activity.error?.let {
+                Text(
+                    it,
+                    Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            if (!activity.loading) {
+                SignalSection("Maintenant", current.size, SectionInset)
+                if (current.isEmpty())
+                    Note("Aucune conversation en cours.", Modifier.padding(horizontal = 20.dp))
+            }
         }
+    }
+    conversations(activity.browser, current)
+    item(key = "activity:rules") {
+        Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) { activity.rules() }
+    }
+    if (feed.recent.isEmpty()) return
+    val more = !activity.everything && feed.recent.size > RECENT_CONVERSATIONS
+    item(key = "activity:finished") {
+        SignalSection(
+            "Terminées",
+            feed.recent.size,
+            SectionInset,
+            action = "Tout voir".takeIf { more },
+            onAction = activity.showEverything,
+        )
+    }
+    conversations(
+        activity.browser,
+        if (more) feed.recent.take(RECENT_CONVERSATIONS) else feed.recent,
+    )
+}
+
+private fun LazyListScope.conversations(browser: FeedBrowser, items: List<FeedItem>) {
+    itemsIndexed(items, key = { _, item -> item.key }) { index, item ->
+        FeedRow(
+            item,
+            { browser.open(item) },
+            onDelete = browser.delete(item),
+            now = browser.now,
+            onHold = { browser.hold(item) },
+            onMarkRead = { browser.markRead(listOf(item)) }.takeIf { item.readable },
+            onPress = item.chatId?.let { id -> { browser.press(id) } },
+            divider = index < items.lastIndex,
+            canReconnect = browser.canReconnect,
+        )
     }
 }
 
@@ -105,7 +131,6 @@ private fun AgentRules(
     vm: CairnViewModel,
     agentId: String,
     navigate: (String) -> Unit,
-    modifier: Modifier,
 ) {
     val scope = rememberCoroutineScope()
     var rules by remember(agentId) { mutableStateOf<List<JsonObject>?>(null) }
@@ -155,15 +180,15 @@ private fun AgentRules(
     val all = "rules?agent=${segment(agentId)}"
     val listed = rules
     SignalSection(
-        "Règles qui le lancent",
+        "Règles utilisant cet agent",
         listed?.size,
-        modifier,
+        SectionInset,
         action = if (listed?.isEmpty() == true) "Ajouter" else "Gérer",
         onAction = { navigate(all) },
     )
     Column(Modifier.padding(horizontal = 20.dp)) {
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        if (listed?.isEmpty() == true) Note("Aucune règle ne lance cet agent.")
+        if (listed?.isEmpty() == true) Note("Aucune règle n’utilise cet agent.")
         listed.orEmpty().forEachIndexed { index, rule ->
             val id = rule.text("id")
             val blocks = rule.list("blocks")
@@ -203,9 +228,11 @@ private fun AgentRules(
 private fun JsonObject.toggled(saved: JsonObject) =
     JsonObject(this + saved.filterKeys { it in setOf("blocks", "allowed", "nextRun", "revision") })
 
-/** Whether one of the agent's conversations is running. */
+/** Whether one of the agent's conversations is running, as its row in the list shows it. */
 @Composable
-internal fun agentWorks(vm: CairnViewModel, state: Workspace, agentId: String): Boolean =
-    rememberFilConversations(vm, state).state?.chats.orEmpty().any {
-        it.agentId == agentId && it.lifecycle == "active" && it.status == "running"
+internal fun agentWorks(vm: CairnViewModel, state: Workspace, agentId: String): Boolean {
+    val chats = rememberFilConversations(vm, state).state?.chats
+    return remember(chats, agentId) {
+        buildFeed(chats.orEmpty().filter { it.agentId == agentId }).running.any { it.working }
     }
+}

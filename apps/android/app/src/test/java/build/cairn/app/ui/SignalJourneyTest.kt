@@ -983,7 +983,7 @@ class SignalJourneyTest {
     }
 
     @Test
-    fun `an agent's page gathers its conversations and the rules that start it`() = journey {
+    fun `an agent's page gathers its conversations and the rules that use it`() = journey {
         waitText("Choisir la pagination")
         compose.onNodeWithContentDescription("Agents").performClick()
         waitTag("agent-row")
@@ -1030,6 +1030,45 @@ class SignalJourneyTest {
     }
 
     @Test
+    fun `an agent's long history is laid out as it scrolls`() {
+        val finished =
+            List(80) {
+                chats
+                    .first()
+                    .copy(
+                        id = "finished-$it",
+                        title = "Terminée $it",
+                        agentId = designer.id,
+                        status = "succeeded",
+                        pendingQuestions = 0,
+                        unread = false,
+                        updatedAt = 1_700_000_000_000 - it,
+                    )
+            }
+        journey(feedChats = finished) {
+            compose.waitForIdle()
+            waitDescription("Agents")
+            compose.onNodeWithContentDescription("Agents").performClick()
+            waitTag("agent-row")
+            compose.onNodeWithText("Designer").performClick()
+            waitTag("agent-activity")
+            compose.onNodeWithTag("agent-overview").performScrollToKey("activity:finished")
+            compose.onNodeWithText("Tout voir").performClick()
+            compose.onNodeWithTag("agent-overview").performScrollToNode(hasText("Terminée 40"))
+            val laidOut =
+                compose.onAllNodes(hasText("Terminée", substring = true)).fetchSemanticsNodes().size
+            assertTrue("$laidOut rows", laidOut in 1..30)
+
+            // The rows now pass under the header: a press between its controls stays there.
+            compose.onNodeWithTag("agent-page").performTouchInput {
+                click(Offset(80.dp.toPx(), 28.dp.toPx()))
+            }
+            compose.waitForIdle()
+            compose.onNodeWithTag("agent-overview").assertExists()
+        }
+    }
+
+    @Test
     fun `a new agent starts with its settings`() = journey {
         waitText("Choisir la pagination")
         compose.onNodeWithContentDescription("Agents").performClick()
@@ -1049,7 +1088,7 @@ class SignalJourneyTest {
         waitTag("agent-row")
         compose.onNodeWithText("Designer").performClick()
         waitTag("agent-overview")
-        compose.onNodeWithText("Règles qui le lancent").performScrollTo()
+        compose.onNodeWithText("Règles utilisant cet agent").performScrollTo()
         compose.onNodeWithText("Gérer").performClick()
         waitSelected("Agents")
         compose.onNodeWithContentDescription("Fil").performClick()
@@ -1113,7 +1152,7 @@ class SignalJourneyTest {
         waitTag("agent-row")
         compose.onNodeWithText("Designer").performClick()
         waitTag("agent-overview")
-        compose.onNodeWithText("Règles qui le lancent").performScrollTo()
+        compose.onNodeWithText("Règles utilisant cet agent").performScrollTo()
         compose.onNodeWithText("Gérer").performClick()
         waitSelected("Agents")
         compose.onNodeWithContentDescription("Fil").performClick()
