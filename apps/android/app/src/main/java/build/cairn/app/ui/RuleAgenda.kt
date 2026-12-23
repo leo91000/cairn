@@ -59,11 +59,9 @@ internal enum class RuleTab(val label: String) {
     All("Toutes"),
 }
 
-/** Blocks someone chose, against those that need a correction. */
-private val chosenBlocks = setOf("disabled", "emergencyPaused")
-
+/** Whether the rule is stopped by anything else than its own switch. */
 internal fun ruleNeedsCare(rule: JsonObject) =
-    rule.list("blocks").any { it.text("kind") !in chosenBlocks }
+    rule.list("blocks").any { it.text("kind") != "disabled" }
 
 /** « Aujourd’hui », « Demain », or the day and its date. */
 internal fun agendaDay(day: LocalDate, today: LocalDate): String =
@@ -168,6 +166,15 @@ internal fun RuleAgenda(
             section("Actives", active)
             section("Arrêtées", stopped)
             return@LazyColumn
+        }
+        // An empty week has no section to carry the offer.
+        if (offer != null && visible.isEmpty() && week != null) {
+            offer = null
+            item(key = "create") {
+                TextButton(onClick = { create?.invoke() }, Modifier.padding(horizontal = 8.dp)) {
+                    Text("Créer")
+                }
+            }
         }
         if (monday != null && upcoming.isNotEmpty()) {
             item(key = "week") {

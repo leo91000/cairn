@@ -940,7 +940,8 @@ the rule CRUD/catalog/history contracts, preserving their distinct authority.
 The agenda orders each active Clock by its server-provided next run, shown
 in the device time zone. The week starts on Monday. Pick a day, page by week
 or return to all dates. Clocks without a date, event rules and stopped rules
-stay visible in their own groups. The agenda never projects future occurrences.
+stay visible in their own groups, except that Android moves rules stopped by
+their switch to **Toutes** while others run. The agenda never projects future occurrences.
 Event and undated rows offer the creator switch when allowed. Only a sole
 disabled block offers reactivation. Other blocks open the detail for resolution.
 Android searches rules from its global search and offers **Créer** beside its first

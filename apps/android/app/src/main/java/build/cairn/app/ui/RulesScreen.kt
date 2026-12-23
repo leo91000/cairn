@@ -57,6 +57,9 @@ fun RulesScreen(
     openSettings: () -> Unit = {},
     /** Returns to the page that opened [initialRule]. */
     leave: () -> Unit = {},
+    /** The rule the editor just saved, to open; blank when there is none. */
+    savedRule: String = "",
+    savedRuleShown: () -> Unit = {},
     edit: (String) -> Unit,
 ) {
     var catalog by remember(vm.api.cacheScope) { mutableStateOf<HookRuleCatalog?>(null) }
@@ -72,6 +75,16 @@ fun RulesScreen(
         }
     }
     var selected by rememberSaveable(vm.api.cacheScope, initialRule) { mutableStateOf(initialRule) }
+    // Back leaves the page while it still shows the rule it was opened for, and no longer once the
+    // reader went through the list or to another rule.
+    var linked by
+        rememberSaveable(vm.api.cacheScope, initialRule) {
+            mutableStateOf(initialRule.isNotBlank())
+        }
+    fun select(id: String) {
+        if (id != selected) linked = false
+        selected = id
+    }
     var detail by remember(vm.api.cacheScope) { mutableStateOf<JsonObject?>(null) }
     var mine by rememberSaveable { mutableStateOf(false) }
     var tab by rememberSaveable { mutableStateOf(RuleTab.Week) }
@@ -127,7 +140,10 @@ fun RulesScreen(
         }
     }
     LaunchedEffect(selected, refresh, vm.api.cacheScope) {
-        if (detail.text("id") != selected) detail = null
+        if (detail.text("id") != selected) {
+            detail = null
+            error = ""
+        }
         if (selected.isNotBlank())
             try {
                 detail = vm.api.get("/hook-rules/${segment(selected)}")
@@ -160,10 +176,16 @@ fun RulesScreen(
                 }
         if (open || selected == saved.text("id")) {
             detail = saved
-            selected = saved.text("id")
+            select(saved.text("id"))
         }
     }
     fun changed(saved: JsonObject?) = applyChange(saved, true)
+    LaunchedEffect(savedRule) {
+        if (savedRule.isBlank()) return@LaunchedEffect
+        select(savedRule)
+        refresh++
+        savedRuleShown()
+    }
 
     var toggling by remember { mutableStateOf(false) }
     val coroutines = rememberCoroutineScope()
@@ -277,12 +299,13 @@ fun RulesScreen(
     BoxWithConstraints(Modifier.fillMaxSize().testTag("rules-screen")) {
         val shown = detail?.takeIf { selected.isNotBlank() && it.text("id") == selected }
         val scheduled = scheduling && scheduleCatalog?.agents?.isNotEmpty() == true
-        // On a phone, a rule and its creation take the whole page: no dock below them.
-        if (maxWidth < 700.dp && (selected.isNotBlank() || scheduled)) {
-            val focusMode = LocalFocusMode.current
-            DisposableEffect(Unit) {
-                focusMode(true)
-                onDispose { focusMode(false) }
+        val wide = maxWidth >= 840.dp
+        // A rule and its creation take the whole page of a phone: no dock below them.
+        if (scheduled || (!wide && selected.isNotBlank())) {
+            val pageOpen = LocalPageOpen.current
+            DisposableEffect(pageOpen) {
+                pageOpen(true)
+                onDispose { pageOpen(false) }
             }
         }
         if (scheduled && scheduleCatalog != null) {
@@ -292,11 +315,9 @@ fun RulesScreen(
             }
             return@BoxWithConstraints
         }
-        val wide = maxWidth >= 840.dp
         if (!wide && selected.isNotBlank()) {
-            val linked = selected == initialRule
-            val back = { if (linked) leave() else selected = "" }
-            BackHandler(!linked) { selected = "" }
+            val back = { if (linked) leave() else select("") }
+            BackHandler(!linked) { select("") }
             if (shown != null) detailPanel(shown, back)
             else
                 Column(Modifier.fillMaxSize()) {
@@ -328,7 +349,7 @@ fun RulesScreen(
                         { ruleAgentName(state, it) },
                         if (wide) selected else "",
                         toggling,
-                        { selected = it },
+                        ::select,
                         ::toggle,
                         create,
                         padding.modifier,

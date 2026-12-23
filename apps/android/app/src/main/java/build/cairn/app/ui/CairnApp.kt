@@ -130,6 +130,9 @@ internal fun dockSelection(route: String): String {
     }
 }
 
+/** The rule an editor just saved, for the page that opened it. */
+private const val SAVED_RULE = "savedRule"
+
 private fun tabRoot(tab: String) = if (tab == "rules") RULES_ROUTE else tab
 
 private fun NavController.holds(route: String) =
@@ -491,7 +494,8 @@ private fun WorkspaceApp(
         backStack?.let { if (it.destination.route == NEW_CHAT_ROUTE) backdrop.shownBy(it.id) }
     }
     var focusedContent by remember(route) { mutableStateOf(false) }
-    val focused = focusedContent || focusedRoute(route)
+    var pageOpen by remember(route) { mutableStateOf(false) }
+    val focused = focusedContent || pageOpen || focusedRoute(route)
     val selected = remember(backStack) { nav.openTab(route) }
     val backPress = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
     val conversations = rememberFilConversations(vm, state)
@@ -541,7 +545,8 @@ private fun WorkspaceApp(
                     if (current == "chat/{id}") {
                         popUpTo(current) { inclusive = true }
                     }
-                    launchSingleTop = true
+                    // A rule opens above the list being read: Back returns to it.
+                    launchSingleTop = !target.startsWith("rules?")
                 }
             consumedTarget()
         }
@@ -598,6 +603,7 @@ private fun WorkspaceApp(
     }
     CompositionLocalProvider(
         LocalFocusMode provides { focusedContent = it },
+        LocalPageOpen provides { pageOpen = it },
         LocalSnackbar provides snackbar,
         LocalAgentPortraits provides rememberAgentPortraits(vm, state),
         LocalFilSnapshot provides FilSnapshot(conversations),
@@ -843,6 +849,10 @@ private fun WorkspaceApp(
                             ) { entry ->
                                 val agent = entry.arguments?.getString("agent").orEmpty()
                                 val instance = entry.arguments?.getString("instance").orEmpty()
+                                val savedRule by
+                                    entry.savedStateHandle
+                                        .getStateFlow(SAVED_RULE, "")
+                                        .collectAsStateWithLifecycle()
                                 RulesScreen(
                                     vm,
                                     state,
@@ -855,7 +865,11 @@ private fun WorkspaceApp(
                                         nav.navigate("settings/account") { launchSingleTop = true }
                                     },
                                     openSettings = ::openSettings,
-                                    leave = { nav.popBackStack() },
+                                    leave = { close(entry) },
+                                    savedRule = savedRule,
+                                    savedRuleShown = {
+                                        entry.savedStateHandle[SAVED_RULE] = ""
+                                    },
                                 ) { id ->
                                     nav.navigate(
                                         "rules/edit/${id.ifBlank { "new" }}?agent=${segment(agent)}&instance=${segment(instance)}"
@@ -883,14 +897,12 @@ private fun WorkspaceApp(
                                     entry.arguments?.getString("agent").orEmpty(),
                                     entry.arguments?.getString("instance").orEmpty(),
                                     saved = { saved ->
-                                        nav.navigate("rules?rule=${segment(saved)}") {
-                                            popUpTo(
-                                                "rules/edit/{id}?agent={agent}&instance={instance}"
-                                            ) {
-                                                inclusive = true
-                                            }
-                                            launchSingleTop = true
-                                        }
+                                        // The editor only opens from the rules: they stay as they
+                                        // were, with the saved rule open.
+                                        nav.previousBackStackEntry
+                                            ?.savedStateHandle
+                                            ?.set(SAVED_RULE, saved)
+                                        nav.popBackStack()
                                     },
                                     back = { nav.popBackStack() },
                                 )

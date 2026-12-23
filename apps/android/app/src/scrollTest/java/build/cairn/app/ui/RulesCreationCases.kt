@@ -68,6 +68,11 @@ abstract class RulesCreationCases {
                         """{"name":"Revue","id":"budget","trigger":{"type":"clock"},"nextRun":0,"blocks":[{"kind":"budgetExhausted"}],"allowed":{"enable":true}}"""
                     )
                     .jsonObject,
+                wireJson
+                    .parseToJsonElement(
+                        """{"name":"Alerte","id":"paused","trigger":{"type":"clock"},"blocks":[{"kind":"emergencyPaused"}],"allowed":{}}"""
+                    )
+                    .jsonObject,
             )
         val toggled = AtomicReference<String>()
         val opened = AtomicReference<String>()
@@ -90,6 +95,7 @@ abstract class RulesCreationCases {
         // What does not run by itself comes first, and cannot be started from here.
         compose.onNodeWithText("À corriger").assertExists()
         compose.onNodeWithText("Limite horaire atteinte").assertIsDisplayed()
+        compose.onNodeWithText("Alerte").assertIsDisplayed()
         compose.onNodeWithContentDescription("Activer Revue").assertDoesNotExist()
         compose.onNodeWithText("Avant").performScrollTo().performClick()
         assertEquals("Avant", opened.get())
@@ -128,6 +134,24 @@ abstract class RulesCreationCases {
         }
         compose.onNodeWithText("Une fois").assertIsSelected()
         compose.runOnIdle { assertFalse(changes.get()) }
+    }
+
+    @Test
+    fun onlySimpleSchedulesAreShownAsChoices() {
+        val sunday = clockPreset("5 18 * * 7,1")!!
+        assertEquals(ClockMode.Weekly, sunday.mode)
+        assertEquals("5 18 * * 1,0", sunday.cron())
+        assertEquals(ClockMode.Daily, clockPreset(" 0  9 * * * ")!!.mode)
+        for (cron in
+            listOf(
+                "",
+                "0 9 * *",
+                "0 9 1 * *",
+                "0 9 * 6 *",
+                "*/5 * * * *",
+                "60 9 * * *",
+            )) assertNull(clockPreset(cron))
+        for (days in listOf("1-5", "8", "MON", "1,,2")) assertNull(clockPreset("0 9 * * $days"))
     }
 
     @Test

@@ -35,6 +35,9 @@ import kotlinx.serialization.json.*
 
 internal val LocalFocusMode = compositionLocalOf<(Boolean) -> Unit> { {} }
 
+/** Hides the dock below a page opened inside a tab. The rail of wide windows stays. */
+internal val LocalPageOpen = compositionLocalOf<(Boolean) -> Unit> { {} }
+
 /** A pending send, with an explicit label for steering and account waits. */
 internal data class SendingMessage(
     val message: ChatMessage,
