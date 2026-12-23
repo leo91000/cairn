@@ -498,12 +498,17 @@ private fun WorkspaceApp(
             usable = state.usableAgents,
         )
     val attention = filAttention(feed)
+
+    /** Only a tab is restored: what was opened from the Fil would be kept for nothing. */
+    fun leavesTab() = nav.openTab(nav.currentDestination?.route.orEmpty()) != "fil"
+
     fun navigate(target: String) {
         dockScroll.show()
         // The Fil is always below: opening it again would restore the page just left.
         if (target == "fil") {
             if (nav.currentDestination?.route == "fil") return
-            if (!nav.popBackStack("fil", inclusive = false, saveState = true)) nav.navigate("fil")
+            if (!nav.popBackStack("fil", inclusive = false, saveState = leavesTab()))
+                nav.navigate("fil")
             return
         }
 
@@ -514,8 +519,9 @@ private fun WorkspaceApp(
             return
         }
 
+        val leaving = leavesTab()
         nav.navigate(target) {
-            popUpTo("fil") { saveState = true }
+            popUpTo("fil") { saveState = leaving }
             launchSingleTop = true
             restoreState = true
         }
@@ -555,8 +561,9 @@ private fun WorkspaceApp(
         val root = tabRoot(target)
         if (nav.currentDestination?.route == root) return
         dockScroll.show()
+        val leaving = leavesTab()
         nav.navigate(target) {
-            popUpTo("fil") { saveState = true }
+            popUpTo("fil") { saveState = leaving }
             launchSingleTop = true
             restoreState = true
         }
