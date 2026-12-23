@@ -468,9 +468,6 @@ private fun WorkspaceApp(
     SideEffect { Performance.screen = performanceScreen }
     LaunchedEffect(route) {
         Analytics.trackScreen(route)
-        if (route == "search") {
-            Analytics.track("search_opened")
-        }
     }
     LifecycleStartEffect(Unit) {
         onStopOrDispose { Analytics.flushAsync() }
@@ -724,6 +721,12 @@ private fun WorkspaceApp(
                                 )
                             }
                             composable("search") { entry ->
+                                // Coming back from a conversation started here is not a new search.
+                                var counted by rememberSaveable { mutableStateOf(false) }
+                                LaunchedEffect(Unit) {
+                                    if (!counted) Analytics.track("search_opened")
+                                    counted = true
+                                }
                                 SearchScreen(
                                     vm,
                                     state,

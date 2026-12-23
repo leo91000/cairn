@@ -922,6 +922,47 @@ class SignalJourneyTest {
             assertEquals(ids[0], ids[1])
         }
 
+    @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `a page left as its message goes out starts another conversation`() {
+        val accept = java.util.concurrent.CountDownLatch(1)
+        journey(accept = accept) { vm ->
+            fun chats() = calls.count { it.first == "POST" && it.second.endsWith("/api/chats") }
+            fun rail(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
+            waitText("Choisir la pagination")
+            rail("Agents")
+            waitDescription("Discuter avec cet agent")
+            compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+            waitTag("composer-target")
+            compose.onNode(hasSetTextAction()).performTextInput("Premier")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats/$CREATED/messages")
+
+            // The message is accepted while the page is still fading out.
+            compose.mainClock.autoAdvance = false
+            rail("Fil")
+            compose.mainClock.advanceTimeByFrame()
+            accept.countDown()
+            val limit = System.currentTimeMillis() + 15000
+            while (vm.state.value.busy && System.currentTimeMillis() < limit) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(10)
+            }
+            compose.onAllNodesWithTag("composer-target").assertCountEquals(1)
+            compose.mainClock.autoAdvance = true
+            waitText("Choisir la pagination")
+
+            rail("Agents")
+            waitTag("composer-target")
+            compose.onNode(hasSetTextAction()).performTextInput("Second")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                chats() == 2
+            }
+        }
+    }
+
     /** Sends a first message the server refuses with a 409, then sends it again. */
     private fun sendAgain(
         reread: (String) -> Chat,

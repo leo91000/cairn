@@ -1000,6 +1000,8 @@ internal fun ChatPage(
                     if (planApproval == null) vm.draftSent(draftKey, content.text, open.get())
                     clearDraft()
                     if (id == null) {
+                        // This page may come back from the back stack: it then starts another one.
+                        createdId = null
                         // Plan mode follows the first message into the conversation it created.
                         if (plan) vm.chatDrafts[chatId] = ChatDraft(plan = true)
                         outgoing?.let {
