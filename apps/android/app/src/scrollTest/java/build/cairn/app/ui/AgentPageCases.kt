@@ -2843,6 +2843,56 @@ abstract class AgentPageCases {
     }
 
     @Test
+    fun aLostCreationReplyPreservesTheOwnersSubsequentRevocation() {
+        journey("") { fixture ->
+            fixture.loseCreation.set(true)
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Gestionnaire")
+            back()
+            open(AgentSection.Powers)
+            compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
+            compose
+                .onNodeWithText("Créer et administrer des agents")
+                .performScrollTo()
+                .performClick()
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            confirmReview()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+            val id = fixture.saved.single().second["creationId"]!!.jsonPrimitive.content
+            fixture.agents.set(
+                fixture.agents.get().map {
+                    if (it.name == "Gestionnaire") it.copy(id = id) else it
+                }
+            )
+            open(AgentSection.Powers)
+            compose
+                .onNodeWithText("Créer et administrer des agents")
+                .performScrollTo()
+                .performClick()
+            compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
+            back()
+            waitForEnabled("Créer l’agent")
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText("Recharger")
+            compose.onNodeWithText("Recharger").performClick()
+            waitForEnabled("Créer l’agent")
+            open(AgentSection.Powers)
+            compose
+                .onNodeWithText("Créer et administrer des agents")
+                .performScrollTo()
+                .assertIsOff()
+            compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().assertIsOff()
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            compose.waitUntil(15000) { left.get() }
+            val saved = fixture.agents.get().single { it.id == id }
+            assertFalse(saved.access.installation)
+            assertFalse(saved.access.agentAdministration == true)
+        }
+    }
+
+    @Test
     fun aRetryNeverPostsAnAdministrationGrantThatWasTurnedOff() {
         journey("") { fixture ->
             fixture.loseCreation.set(true)

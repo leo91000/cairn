@@ -339,12 +339,37 @@ private fun AgentPage(
         }
     }
 
+    fun withSettings(agent: Agent, settings: build.cairn.contracts.AgentSettings) =
+        agent.copy(
+            name = settings.name,
+            provider = settings.provider,
+            description = settings.description,
+            model = settings.model,
+            reasoning = settings.reasoning,
+            speed = settings.speed,
+            instructions = settings.instructions,
+            timeoutMinutes = settings.timeoutMinutes,
+            access = settings.access,
+            exclusiveNodes = settings.exclusiveNodes,
+            nodePriorities = settings.nodePriorities,
+            plugins = settings.plugins,
+        )
+
+    fun permissionsChanged(before: Agent, after: Agent) =
+        agentChanges(before, AgentDraft(after)).any {
+            it != AgentSection.Identity && it != AgentSection.Engine && it != AgentSection.Advanced
+        }
+
     suspend fun retryAgentCreation(input: CreateAgentInput, latest: () -> CreateAgentInput): Agent {
         val agentId = input.creationId ?: return vm.api.createAgent(input)
         val reviewed = latest().copy(creationId = agentId)
         if (
             input.settings.access.agentAdministration == true ||
-                reviewed.settings.access.agentAdministration == true
+                reviewed.settings.access.agentAdministration == true ||
+                permissionsChanged(
+                    withSettings(baseline, input.settings),
+                    withSettings(baseline, reviewed.settings),
+                )
         ) {
             try {
                 return vm.api.getAgent(AgentInput(agentId))
@@ -395,6 +420,7 @@ private fun AgentPage(
                     // Once created, the agent's revision guards the recovery update, so a change
                     // made elsewhere meanwhile is reported as a conflict instead of overwritten.
                     val replaying = creation.pendingCreation
+                    var original = edited
                     val createBody = {
                         agentSaveBody(
                                 edited.copy(revision = ""),
@@ -421,34 +447,17 @@ private fun AgentPage(
                                 onCreated = {
                                     baseline = wireJson.decodeFromJsonElement<Agent>(it)
                                     val trusted =
-                                        baseline.access.agentAdministration == true ||
+                                        original.access.agentAdministration == true ||
+                                            baseline.access.agentAdministration == true ||
                                             edited.access.agentAdministration == true
-                                    val differences = agentChanges(baseline, AgentDraft(edited))
-                                    val permissionsChanged = differences.any {
-                                        it != AgentSection.Identity &&
-                                            it != AgentSection.Engine &&
-                                            it != AgentSection.Advanced
-                                    }
-                                    if (
-                                        replaying &&
-                                            (permissionsChanged ||
-                                                grantChanges ||
-                                                (trusted && differences.isNotEmpty()))
-                                    ) {
+                                    val mismatch =
+                                        if (trusted)
+                                            agentChanges(baseline, AgentDraft(edited)).isNotEmpty()
+                                        else permissionsChanged(baseline, edited)
+                                    if (replaying && (mismatch || grantChanges)) {
                                         // Only a reload can bind the matching plugin revision.
                                         conflict = true
-                                        // Another owner edit may have narrowed other rights
-                                        // without touching the administration switch.
-                                        draft =
-                                            draft.copy(
-                                                agent =
-                                                    draft.agent.copy(
-                                                        access = baseline.access,
-                                                        exclusiveNodes = baseline.exclusiveNodes,
-                                                        nodePriorities = baseline.nodePriorities,
-                                                        plugins = baseline.plugins,
-                                                    )
-                                            )
+                                        draft = draft.rebased(original, baseline, mcpIds)
                                         throw ApiException(
                                             409,
                                             "L’administration des agents a changé. Rechargez cet agent.",
@@ -462,6 +471,7 @@ private fun AgentPage(
                                                 wireJson.decodeFromJsonElement<CreateAgentInput>(
                                                     payload
                                                 )
+                                            original = withSettings(edited, input.settings)
                                             if (replaying)
                                                 retryAgentCreation(input) {
                                                     wireJson.decodeFromJsonElement<

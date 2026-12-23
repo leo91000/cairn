@@ -723,7 +723,7 @@ isolatedWorkspaceTest('a lost creation reply cannot revoke a concurrent administ
     access: { ...current.access, installation: true, agentAdministration: true },
   })
   await submit.click()
-  await expect(bar.getByRole('alert')).toContainText('Agent administration changed elsewhere')
+  await expect(bar.getByRole('alert')).toContainText('Agent recovered. Reload to review')
   expect((await workspace.api(path)).access.agentAdministration).toBe(true)
 })
 
@@ -765,7 +765,7 @@ for (const keepAdministration of [true, false]) {
       access: { ...current.access, agentAdministration: keepAdministration, browser: false },
     })
     await submit()
-    await expect(bar.getByRole('alert')).toContainText('Agent administration changed elsewhere')
+    await expect(bar.getByRole('alert')).toContainText('Agent recovered. Reload to review')
     const recovered = await workspace.api(path)
     expect(recovered.access.browser).toBe(false)
     expect(!!recovered.access.agentAdministration).toBe(keepAdministration)
@@ -789,6 +789,45 @@ for (const keepAdministration of [true, false]) {
     await expect(review).toContainText('Weekly')
   })
 }
+
+isolatedWorkspaceTest('a committed creation with a lost reply preserves the owner’s subsequent revocation', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await signIn(page)
+  await page.goto(workspacePath('/agents/new'))
+  await page.getByLabel('Name', { exact: true }).fill('Revoked manager')
+  await openAgentSection(page, 'Elevated rights')
+  const installation = page.getByRole('switch', { name: 'Installation management', exact: true })
+  const administration = page.getByRole('switch', { name: 'Create and administer agents' })
+  await installation.check()
+  await administration.check()
+  let createdId = ''
+  await page.route('**/api/agents', async (route) => {
+    if (createdId || route.request().method() !== 'POST')
+      return route.continue()
+    const response = await route.fetch()
+    createdId = (await response.json()).id
+    await route.abort('failed')
+  })
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  const submit = bar.getByRole('button', { name: 'Create agent', exact: true })
+  await submit.click()
+  const review = page.getByRole('dialog', { name: 'Review before saving' })
+  await review.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(review.getByRole('alert')).toContainText('Could not confirm')
+  await review.getByRole('button', { name: 'Back to editing' }).click()
+  await administration.uncheck()
+  await installation.uncheck()
+  await submit.click()
+  await bar.getByRole('button', { name: 'Reload', exact: true }).click()
+  await expect(submit).toBeEnabled()
+  await expect(administration).not.toBeChecked()
+  await expect(installation).not.toBeChecked()
+  await submit.click()
+  await expect(page).toHaveURL(new RegExp(`/agents/${createdId}$`))
+  const current = await workspace.api(`/api/agents/${createdId}`)
+  expect(current.access.agentAdministration).toBeFalsy()
+  expect(current.access.installation).toBe(false)
+})
 
 isolatedWorkspaceTest('a failed creation cannot replay a superseded administration grant', async ({ page }) => {
   await useRelayForHttpMocks(page)

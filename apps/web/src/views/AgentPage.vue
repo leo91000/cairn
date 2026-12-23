@@ -903,12 +903,16 @@ async function requireCodingAgentConnection(value: AgentDraft['provider']) {
     throw new Error(`Connect ${codingAgents[value].label} in Connections or choose another coding agent.`)
 }
 
+function differentPermissions(before: AgentDraft, after: AgentDraft) {
+  return changes(before, after).some(section => !['identity', 'model', 'advanced'].includes(section))
+}
+
 async function retryAgentCreation(input: CreateAgentInput, latest: (id: string) => CreateAgentInput): Promise<Agent> {
   const agentId = input.creationId
   if (agentId) {
     const reviewed = latest(agentId)
     // Never replay a superseded grant, even briefly before the recovery PUT.
-    if (input.settings.access.agentAdministration || reviewed.settings.access.agentAdministration) {
+    if (input.settings.access.agentAdministration || reviewed.settings.access.agentAdministration || differentPermissions(input.settings, reviewed.settings)) {
       try {
         return await getAgent(api, { agentId })
       }
@@ -945,10 +949,11 @@ async function retryAgentCreation(input: CreateAgentInput, latest: (id: string) 
   return createAgent(api, input)
 }
 
-async function agentRequest<T>(options: RequestInit, replaying: boolean, createBody: (id: string) => CreateAgentInput): Promise<T> {
+async function agentRequest<T>(options: RequestInit, replaying: boolean, createBody: (id: string) => CreateAgentInput, remember: (settings: AgentDraft) => void): Promise<T> {
   const payload = JSON.parse(options.body as string)
   if (options.method === 'POST') {
     const creation = payload as CreateAgentInput
+    remember(creation.settings)
     return (replaying ? await retryAgentCreation(creation, createBody) : await createAgent(api, creation)) as T
   }
 
@@ -976,31 +981,25 @@ async function commit(reapprove: string[]) {
         return { creationId, settings: profile.settings, review: profile.review }
       }
 
+      let original = draft.value
       result = await creation.save<Agent>('/agents', {
         body: () => body(reapprove, nativeNodes),
-        request: (_path, options) => agentRequest(options, replaying, createBody),
+        request: (_path, options) => agentRequest(options, replaying, createBody, (settings) => { original = settings }),
         createBody,
         // A replayed creation updates the agent it created, at that agent's revision.
         onCreated: (created) => {
           agent.value = created
           saved.value = draftOf(created)
-          const trusted = created.access.agentAdministration || draft.value.access.agentAdministration
-          const differences = changes(saved.value, draft.value)
-          // Both editors may have turned administration off since the first POST.
-          // Every recovered permissions mismatch needs a reload, even in that case.
-          const permissionsChanged = differences.some(section => !['identity', 'model', 'advanced'].includes(section))
-          if (replaying && (permissionsChanged || grantsChanged.value || (trusted && differences.length))) {
-            // The recovered revision may include a subsequent owner edit. Never
-            // replay older rights over it, even when administration stayed on.
-            const recovered = draftOf(created)
-            draft.value.access = recovered.access
-            draft.value.exclusiveNodes = recovered.exclusiveNodes
-            draft.value.nodePriorities = recovered.nodePriorities
-            draft.value.plugins = recovered.plugins
+          const trusted = original.access.agentAdministration || created.access.agentAdministration || draft.value.access.agentAdministration
+          const mismatch = trusted ? changes(saved.value, draft.value).length > 0 : differentPermissions(saved.value, draft.value)
+          if (replaying && (mismatch || grantsChanged.value)) {
+            // Compare against the original POST to preserve an explicit local
+            // revocation as well as a concurrent revocation from another device.
+            draft.value = rebaseDraft(original, draft.value, saved.value)
             void people.load()
             const message = grantsChanged.value
               ? 'Agent recovered. Reload the agent to review outstanding plugin grants.'
-              : 'Agent administration changed elsewhere. Reload the agent to review its current permissions.'
+              : 'Agent recovered. Reload to review its permissions and your outstanding edits.'
             throw new ApiError(message, 409)
           }
         },
