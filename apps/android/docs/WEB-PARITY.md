@@ -528,7 +528,7 @@ an upcoming reminder. Mission screens have been removed. The log lets users
 inspect a run and open its conversation.
 
 On web and Android, a conversation waiting for automatic resumption—such as a
-background job finishing—stays in **En attente** without counting in **À lire**
+background job finishing—stays in **Waiting** / **Prévues** without counting in **À lire**
 solely because the turn that scheduled the wait succeeded. Questions, failures,
 blocked outcomes, and reminders remain visible under their usual rules. The
 server applies the same calculation to lists exposed by both MCP interfaces.
@@ -999,7 +999,8 @@ conversations that can be acknowledged show a check button instead: “Mark … 
 read” / « Marquer comme lu : … ». One click marks the result read without opening
 the conversation; read conversations and work without a read action have no row
 button. Web reveals the check on hover or keyboard focus and keeps it visible on
-phones; Android uses its native round check action. Mission menus retain their
+phones. Since 2026-12-23, Android marks a row as read from its long-press sheet,
+a TalkBack action or « Tout marquer lu ». Mission menus retain their
 existing actions. This changes presentation only: both apps still use the same
 account-scoped read operation already exposed by public MCP and
 `cairn_installation`; no authorization or contract changes.
@@ -1019,7 +1020,7 @@ shows a card beside the row after a short hover (or keyboard focus), on pointers
 that hover. The card stays visible while its row has focus or either the row or
 card is hovered; Escape dismisses it, including a pending opening. Android opens
 a sheet on a long press (with haptic feedback and an
-« Aperçu » action label) with an « Ouvrir » button. The sheet opens fully and scrolls so this
+« Aperçu et actions » action label) with an « Ouvrir la conversation » button. The sheet opens fully and scrolls so this
 action stays reachable on short screens and with enlarged text. Neither marks the work read.
 Android now carries a mission run's `preview`, as web did. Presentation only: no
 contract, MCP, `cairn_installation` or stored schema changes.
@@ -1044,7 +1045,7 @@ Each row now leads with its agent's avatar (portrait or initial), the status
 mark in its corner while the row asks for something; finished rows show the
 avatar alone. The detail line gives the project, or the agent without one, with
 a repeat arrow for missions. The header names the agents at work as a stack of
-up to three avatars (“2 at work” / « 2 au travail »), which opens En cours. The
+up to three avatars (“2 at work”), which opens En cours; since 2026-12-23 this stack is web only. The
 filter hides behind a search button and unfolds below the title (`/` on web),
 staying open while it holds a query; since 2026-11-08 the Fil filter is web
 only. À lire / En cours / Tout become a segmented

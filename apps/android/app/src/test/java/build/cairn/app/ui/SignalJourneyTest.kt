@@ -8,6 +8,7 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.io.File
@@ -826,6 +827,35 @@ class SignalJourneyTest {
     }
 
     private fun kept(vm: CairnViewModel) = vm.chatDrafts.values.filter { it.kept }.map { it.text }
+
+    @Test
+    fun `the actions of a conversation without account still open it`() =
+        journey(
+            feedChats =
+                listOf(
+                    chats
+                        .first()
+                        .copy(pendingQuestions = 0, status = "running", accountRequired = "claude")
+                )
+        ) {
+            waitText("Reconnecter")
+            compose.onNodeWithText("Choisir la pagination").performTouchInput { longClick() }
+            waitTag("fil-actions")
+            compose.onNodeWithText("Ouvrir la conversation").performScrollTo().performClick()
+            waitDescription("Titre de la conversation : Choisir la pagination")
+        }
+
+    @Test
+    @Config(qualifiers = "w780dp-h320dp-land-mdpi")
+    fun `every tab fits beside a phone on its side`() = journey {
+        waitTag("fil")
+        for (tab in listOf("Fil", "Agents", "Règles", "Réglages")) compose
+            .onNode(hasText(tab) and isSelectable())
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+        compose.onNode(hasText("Réglages") and isSelectable()).performClick()
+        waitTag("settings-home-title")
+    }
 
     @Test
     fun `closing twice in a row keeps the page behind`() = journey {

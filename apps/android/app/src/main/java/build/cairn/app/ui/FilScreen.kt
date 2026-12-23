@@ -566,7 +566,8 @@ fun FilScreen(
             item,
             now,
             close = { held = null },
-            open = { open(item) },
+            // Unlike its button, which leads to the accounts, this names the conversation.
+            open = { item.chatId?.let(openChat) },
             markRead = { markRead(item) },
             snooze = { snoozing = item },
             restore = { item.chatId?.let(vm::restoreSnooze) },

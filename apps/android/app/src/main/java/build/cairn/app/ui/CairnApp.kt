@@ -589,13 +589,15 @@ private fun WorkspaceApp(
             Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
         ) {
             val wide = maxWidth >= 700.dp
+            // A phone on its side: every destination has to fit.
+            val short = maxHeight < 400.dp
             Row {
                 if (wide && !focusedContent)
                     NavigationRail(
                         Modifier.fillMaxHeight(),
                         containerColor = MaterialTheme.colorScheme.background,
                         header = {
-                            Spacer(Modifier.height(16.dp))
+                            if (!short) Spacer(Modifier.height(16.dp))
                             RoundAction(
                                 "Nouvelle conversation",
                                 CairnIcons.Plus,
@@ -605,28 +607,34 @@ private fun WorkspaceApp(
                                 size = 52.dp,
                                 onClick = ::create,
                             )
-                            Spacer(Modifier.height(8.dp))
+                            if (!short) Spacer(Modifier.height(8.dp))
                         },
                     ) {
-                        DockItems.forEach { d ->
-                            NavigationRailItem(
-                                selected == d.route,
-                                { navigate(d.route) },
-                                icon = {
-                                    FilNavigationBadge(
-                                        if (d.route == "fil") attention else FilAttention()
-                                    ) {
-                                        Icon(d.icon, d.label)
-                                    }
-                                },
-                                label = { Text(d.label) },
-                                colors =
-                                    NavigationRailItemDefaults.colors(
-                                        indicatorColor = MaterialTheme.colorScheme.primary,
-                                        selectedIconColor = MaterialTheme.colorScheme.onPrimary,
-                                        selectedTextColor = MaterialTheme.colorScheme.primary,
-                                    ),
-                            )
+                        Column(
+                            Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            DockItems.forEach { d ->
+                                NavigationRailItem(
+                                    selected == d.route,
+                                    { navigate(d.route) },
+                                    icon = {
+                                        FilNavigationBadge(
+                                            if (d.route == "fil") attention else FilAttention()
+                                        ) {
+                                            Icon(d.icon, d.label)
+                                        }
+                                    },
+                                    label = { Text(d.label) },
+                                    colors =
+                                        NavigationRailItemDefaults.colors(
+                                            indicatorColor = MaterialTheme.colorScheme.primary,
+                                            selectedIconColor = MaterialTheme.colorScheme.onPrimary,
+                                            selectedTextColor = MaterialTheme.colorScheme.primary,
+                                        ),
+                                )
+                            }
                         }
                     }
                 Scaffold(
