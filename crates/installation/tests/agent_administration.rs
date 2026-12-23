@@ -1115,3 +1115,102 @@ async fn administrator_skill_revisions_restrict_both_launch_and_explicit_reads()
         }
     }
 }
+
+#[tokio::test]
+async fn retained_rule_work_protects_a_previous_target_until_it_stops() {
+    let f = hooks::granted().await;
+    let manager =
+        f.s.agent_fixture(
+            json!({
+                "name": "Manager",
+                "access": { "installation": true, "agentAdministration": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let bearer = conversation(&f, OWNER, text(&manager, "id")).await;
+    let worker =
+        f.s.agent_fixture(json!({"name":"Worker"}), None)
+            .await
+            .unwrap();
+    let target = text(&worker, "id");
+    let main = cairn_installation::config::MAIN_AGENT_ID;
+    let definition = |agent: &str| {
+        json!({
+            "name": "Delayed launch",
+            "trigger": { "type": "plugin", "instanceId": f.instance, "hook": "message" },
+            "executionAgentId": main,
+            "steps": [
+                {
+                    "type": "action", "id": "pause",
+                    "action": { "type": "wait", "seconds": { "type": "literal", "value": 600 } },
+                },
+                {
+                    "type": "action", "id": "launch",
+                    "action": {
+                        "type": "startAgent",
+                        "agentId": agent,
+                        "prompt": { "type": "literal", "value": "Prepare the report." },
+                    },
+                },
+            ],
+            "limits": { "triggeringsPerHour": 30, "conversationsPerHour": 5 },
+        })
+    };
+    let (status, rule) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({"definition": definition(target)}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rule}");
+    let rule = text(&rule, "id");
+    let path = format!("/api/hook-rules/{rule}");
+    hooks::queue_on(
+        &f,
+        &f.instance,
+        "delayed",
+        json!({"channel":"support", "author":"alice"}),
+    )
+    .await;
+    f.s.rules.notify_queued();
+    cairn_installation::rules::engine::tick(&f.s).await.unwrap();
+    let (_, history) = f.get(OWNER, &format!("{path}/triggerings")).await;
+    assert_eq!(history["triggerings"][0]["status"], "waiting");
+    let (_, current) = f.get(OWNER, &path).await;
+    let (status, changed) = f
+        .put(
+            OWNER,
+            &path,
+            json!({
+                "ruleId": rule,
+                "revision": current["revision"],
+                "definition": definition(main),
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let edit = common::agent_fixture::agent_command(
+        &f.s,
+        json!({
+            "access": { "installation": true },
+        }),
+        Some(target),
+    )
+    .await
+    .unwrap();
+    denied(&f, &bearer, "replace_agent", edit.clone()).await;
+    let (status, stopped) = f
+        .post(
+            OWNER,
+            &format!("{path}/enabled"),
+            json!({
+                "ruleId": rule, "enabled": false,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    call(&f, &bearer, "replace_agent", edit).await;
+}

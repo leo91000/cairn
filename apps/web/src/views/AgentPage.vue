@@ -1800,6 +1800,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
     <AgentReview
       v-if="review"
       :lines="review.lines"
+      :administration="!!draft.access.agentAdministration"
       :delegations="review.delegations"
       :busy="busy"
       :error="reviewError"

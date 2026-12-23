@@ -218,6 +218,18 @@ impl Db<'_> {
         Ok(())
     }
 
+    /// Work admitted under an earlier version still uses that version's targets.
+    pub(crate) fn pending_rule_versions(&self, rule: &str) -> rusqlite::Result<Vec<u32>> {
+        self.0
+            .prepare_cached(
+                "SELECT version FROM hook_rule_triggerings WHERE rule_id=?1 \
+         AND status IN ('running','waiting','retrying') \
+         UNION SELECT version FROM hook_rule_admissions WHERE rule_id=?1",
+            )?
+            .query_map([rule], |row| row.get::<_, u32>(0))?
+            .collect()
+    }
+
     pub(crate) fn hook_rule_version(
         &self,
         id: &str,

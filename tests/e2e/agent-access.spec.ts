@@ -718,6 +718,7 @@ test('installation management is a reviewed power, and the main agent keeps its 
   await expect(review).toContainText('Agent administration requires a direct conversation written only by the owner. Accounts with access to this agent: Installation owner. Hook rules that can use this agent: none configured.')
   await expect(review.getByText('Power', { exact: true }).first()).toBeVisible()
   await expect(review).toContainText('Added: create and administer agents.')
+  await expect(review).toContainText('Only the owner can ask it to administer agents.')
   await review.screenshot({ path: testInfo.outputPath('agent-rights-review-audience.png'), animations: 'disabled' })
   await review.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(page).toHaveURL(/\/agents\/[0-9a-f-]{36}$/)

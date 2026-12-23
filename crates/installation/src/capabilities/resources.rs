@@ -84,6 +84,7 @@ impl ResourceOperation {
         input: Value,
         context: ResumeContext,
     ) -> Result<Value> {
+        use crate::conversation_writers::EntryWriter;
         use crate::plugins::operations::Audience;
         let audience = match &context {
             ResumeContext::Human(_) => Audience::Owner,
@@ -94,7 +95,6 @@ impl ResourceOperation {
             ResumeContext::Installation(bearer) => Some(bearer.clone()),
             _ => None,
         };
-        use crate::conversation_writers::EntryWriter;
         let writer = if let Some(bearer) = &reader
             && matches!(
                 self.name,

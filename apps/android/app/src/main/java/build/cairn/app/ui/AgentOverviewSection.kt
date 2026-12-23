@@ -766,7 +766,10 @@ internal fun ReviewDialog(
             val changes = review.lines.filter { it.kind != ReviewKind.Audience }
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    "Toute personne pouvant utiliser cet agent peut exercer ses permissions à travers lui. Vérifiez ces modifications pour toutes ces personnes.",
+                    if (review.edited.access.agentAdministration == true)
+                        "Vérifiez les droits que chacun peut exercer à travers cet agent. Seul le propriétaire peut lui demander d’administrer des agents."
+                    else
+                        "Toute personne pouvant utiliser cet agent peut exercer ses permissions à travers lui. Vérifiez ces modifications pour toutes ces personnes.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

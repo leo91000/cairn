@@ -260,15 +260,7 @@ pub(super) fn sweep_rule(db: &Db<'_>, rule: &str) -> Result<()> {
     } else {
         stop_rule(db, rule, "The rule version no longer exists.")?;
     }
-    let versions =
-        db.0.prepare_cached(
-            "SELECT version FROM hook_rule_triggerings WHERE rule_id=?1 \
-         AND status IN ('running','waiting','retrying') \
-         UNION SELECT version FROM hook_rule_admissions WHERE rule_id=?1",
-        )?
-        .query_map([rule], |row| row.get::<_, u32>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for number in versions {
+    for number in db.pending_rule_versions(rule)? {
         let reason = match db.hook_rule_version(rule, number)? {
             Some(version) => blocked(db, &row, &version)?,
             None => Some("The triggering's rule version no longer exists.".into()),
