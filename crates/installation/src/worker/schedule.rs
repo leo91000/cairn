@@ -1621,7 +1621,7 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
     Ok(ready)
 }
 
-fn settle_workspace_refusal(
+fn settle_capacity_refusal(
     db: &crate::store::Db<'_>,
     id: &str,
     saved: &RunCheckpoint,
@@ -1631,7 +1631,7 @@ fn settle_workspace_refusal(
     };
     let at = now();
     let mut saved = saved.clone();
-    saved.consume_native_workspace_refusal();
+    saved.consume_startup_capacity_refusal();
     if !(state.status == RunStatus::Queued
         || (state.status == RunStatus::Failed && state.recovery_pending))
         || state.cancel_requested_at.is_some()
@@ -1683,16 +1683,8 @@ fn settle_workspace_refusal(
             .filter(|retry| *retry > at)
             .unwrap_or(at + super::execution::CONTROLLER_CAPACITY_RETRY_MS),
     );
-    let detail = super::held::native_workspace_wait_error().message;
-    let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
-    if !state
-        .account_wait_reason
-        .as_deref()
-        .unwrap_or_default()
-        .starts_with(CAPACITY_WAIT_REASON)
-    {
-        db.event(id, &EventKind::Status, &reason, None)?;
-    }
+    let detail = controller_wait_detail(db, &saved, &saved.startup_capacity_error().message)?;
+    let nodes = saved.node_id.clone().flatten().into_iter().collect();
     db.change_run(
         id,
         crate::runs::RunChanges {
@@ -1701,12 +1693,12 @@ fn settle_workspace_refusal(
             finished_at: Some(None),
             error: Some(None),
             summary: Some(String::new()),
-            account_wait_reason: Some(Some(reason)),
             account_required: Some(None),
             retry: retry.map(Some),
             ..Default::default()
         },
     )?;
+    report_capacity_wait_in(db, id, &detail, nodes)?;
     saved.store_in(db, id)?;
     Ok(true)
 }
@@ -1855,7 +1847,7 @@ fn finish_recovery_in(
     {
         saved.store_in(db, id)?;
         if current.cancel_requested_at.is_none()
-            && !saved.native_workspace_rejected()
+            && !saved.startup_capacity_rejected()
             && !saved.native_recovery_capacity_refused()
             && saved.terminal_code() != Some(0)
             && saved.finalization_error().is_none()
@@ -1894,9 +1886,9 @@ fn finish_recovery_in(
         if let Some(mut saved) = checkpoint.cloned() {
             // Stop can survive a manager restart while its relay disposition
             // does not. Settle that uncertainty before exposing Resume.
-            let resolved_refusal = saved.native_workspace_rejected();
+            let resolved_refusal = saved.startup_capacity_rejected();
             if resolved_refusal {
-                saved.consume_native_workspace_refusal();
+                saved.consume_startup_capacity_refusal();
             }
             if saved.fence_unobserved_antigravity_stop(turn) || resolved_refusal {
                 saved.store_in(db, id)?;
@@ -1986,8 +1978,8 @@ fn finish_recovery_in(
             )?;
             return Ok(false);
         }
-        if checkpoint.native_workspace_rejected()
-            && (settle_workspace_refusal(db, id, checkpoint)?
+        if checkpoint.startup_capacity_rejected()
+            && (settle_capacity_refusal(db, id, checkpoint)?
                 || (current.status == RunStatus::Failed && !current.recovery_pending))
         {
             return Ok(false);

@@ -596,6 +596,17 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
     } else {
         ""
     };
+    let access = policy(&run["snapshot"]["agent"]);
+    let docker = if run["isolated"] == true
+        && access["backend"] == "firecracker"
+        && matches!(
+            access["sandbox"].as_str(),
+            Some("workspace-write" | "read-only")
+        ) {
+        "This Firecracker sandbox disables sudo and the built-in Docker daemon. Use supported user-space services when available. If validation requires Docker, report the sandbox restriction and preserve the workspace.\n"
+    } else {
+        ""
+    };
     let tooling = if crate::native::policy::native(&run["snapshot"]["agent"])
         && run["nativeMode"]["mode"] == "administrator"
     {
@@ -640,7 +651,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
     };
     let prompt = format!(
         "{}\n\n{}\n\nAuthorized projects (open only those needed for the task; \
-            unopened repositories are not on disk):\n{}\n\n{tooling}\n{storage}\n\nSelected skills (read a skill's SKILL.md before using it; its \
+            unopened repositories are not on disk):\n{}\n\n{tooling}\n{docker}{storage}\n\nSelected skills (read a skill's SKILL.md before using it; its \
             scripts and references sit beside it):\n{skills}\n\n{plugins}\n{browser}\n\nRun this task to completion within \
             its stated scope. Preserve unrelated files. Do not expose credentials. \
             {interaction}\n{presentation}{deliverables}{requested}\n{waiting}{delegation} All task-authorized effects such as creating \
@@ -917,6 +928,25 @@ pub(crate) fn native_privileges(mode: &Value) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_restricted_firecracker_runs_warn_about_guest_docker() {
+        for (backend, sandbox, expected) in [
+            ("firecracker", "workspace-write", true),
+            ("firecracker", "read-only", true),
+            ("firecracker", "yolo", false),
+            ("native", "workspace-write", false),
+        ] {
+            let run = serde_json::json!({
+                "isolated": true,
+                "snapshot": {"agent": {"access": {"backend": backend, "sandbox": sandbox}}},
+            });
+            assert_eq!(
+                super::prompt(&run, true).contains("built-in Docker daemon"),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn provider_disk_diagnostics_can_span_read_boundaries() {
         let mut scan = super::DiskErrorScan::default();

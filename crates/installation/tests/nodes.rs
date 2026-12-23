@@ -3194,7 +3194,7 @@ async fn an_unreachable_owner_is_fenced_only_after_its_last_lease_and_cannot_ren
 }
 
 #[tokio::test]
-async fn legacy_disks_keep_their_size_and_resource_requests_do_not_reserve_capacity() {
+async fn legacy_disks_wait_for_capacity_without_shrinking_and_ignore_resource_requests() {
     let owner = Owner::new().await;
     let (node, agent, run) = (id(), id(), id());
     owner
@@ -3204,6 +3204,17 @@ async fn legacy_disks_keep_their_size_and_resource_requests_do_not_reserve_capac
     let mut record = agent_run(&run, &agent);
     record["resources"] = limits(8, 16384, 32768);
     record["requestedResources"] = limits(16, 32768, 65536);
+    let shortage = placement::reserve(&owner.service, &record, &id())
+        .await
+        .unwrap_err();
+    assert!(placement::is_no_capacity(&shortage));
+    assert!(shortage.message.contains("pool quota"));
+
+    // Leave enough disk for even a fifth image so only the slot limit binds.
+    let mut expanded = schedulable_node(&node, &limits(1, 1024, 196_608));
+    expanded["capabilities"]["diskMiB"] = 262_144.into();
+    expanded["capabilities"]["diskTotalMiB"] = 262_144.into();
+    owner.put_node_fixture(expanded).await;
     let selected = placement::reserve(&owner.service, &record, &id())
         .await
         .unwrap();
@@ -3215,7 +3226,7 @@ async fn legacy_disks_keep_their_size_and_resource_requests_do_not_reserve_capac
             placement::reserve(&owner.service, &another, &id())
                 .await
                 .unwrap()["resources"],
-            limits(1, 1024, 8192)
+            limits(1, 1024, 32768)
         );
     }
     assert!(placement::is_no_capacity(
@@ -3231,21 +3242,24 @@ async fn new_disks_use_the_default_size_within_shared_headroom_and_retained_disk
     let owner = Owner::new().await;
     let (node, agent) = (id(), id());
     owner.grant_nodes(&agent, json!([node])).await;
-    for (budget, expected) in [(400_844, 32_768), (8_192, 8_192)] {
+    for (budget, expected) in [(400_844, 32_768), (8_192, 8_064)] {
         owner
             .put_node_fixture(schedulable_node(&node, &limits(7, 36_352, budget)))
             .await;
-        let result = placement::reserve(&owner.service, &agent_run(&id(), &agent), &id())
+        let attempt = id();
+        let result = placement::reserve(&owner.service, &agent_run(&id(), &agent), &attempt)
             .await
             .unwrap();
         assert_eq!(result["resources"]["diskMiB"], expected);
         assert_eq!(result["resources"]["cpu"], 7);
         assert_eq!(result["resources"]["memoryMiB"], 36_352);
+        placement::release(&owner.service, &attempt).await.unwrap();
     }
 
-    owner
-        .put_node_fixture(schedulable_node(&node, &limits(7, 36_352, 400_844)))
-        .await;
+    let mut large = schedulable_node(&node, &limits(7, 36_352, 400_846));
+    large["capabilities"]["diskMiB"] = 524_288.into();
+    large["capabilities"]["diskTotalMiB"] = 524_288.into();
+    owner.put_node_fixture(large).await;
     let mut retained = agent_run(&id(), &agent);
     retained["resources"] = limits(2, 4_096, 400_844);
     let result = placement::reserve(&owner.service, &retained, &id())
@@ -3610,7 +3624,9 @@ async fn stale_disk_reclamation_unblocks_placement_only_after_receipt_and_fresh_
     let owner = Owner::with_runner(common::HOST.into(), url).await;
     let mut node = schedulable_node(LOCAL_NODE_ID, &limits(4, 8192, 65536));
     node["local"] = true.into();
-    node["usage"] = json!({ "diskMiB": 65536, "memoryMiB": 0 });
+    // A 32 GiB image and its metadata fit exactly after reclaiming 1 GiB.
+    let after_reclamation = 65_536 - 32_768 - 2;
+    node["usage"] = json!({ "diskMiB": after_reclamation + 1024, "memoryMiB": 0 });
     owner.put_node_fixture(node.clone()).await;
     let (old, run, agent) = (id(), id(), id());
     owner
@@ -3644,7 +3660,12 @@ async fn stale_disk_reclamation_unblocks_placement_only_after_receipt_and_fresh_
     s.retire_environments().await.unwrap();
     assert!(s.store.list("node-volumes").await.unwrap().is_empty());
     assert!(placement::check(s, &queued).await.is_err());
-    node["usage"]["diskMiB"] = 64512.into();
+    node["usage"]["diskMiB"] = (after_reclamation + 1).into();
+    owner.put_node_fixture(node.clone()).await;
+    assert!(placement::is_no_capacity(
+        &placement::check(s, &queued).await.unwrap_err()
+    ));
+    node["usage"]["diskMiB"] = after_reclamation.into();
     owner.put_node_fixture(node).await;
     placement::check(s, &queued).await.unwrap();
     // No push heartbeat refreshes an idle bundled runner.

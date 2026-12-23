@@ -34,6 +34,7 @@ enum TurnStart {
     Started(u64, Option<Duration>),
     Interrupted(&'static str),
     NotAdmitted,
+    VmDiskRefused,
 }
 
 const TURN_RECEIPT_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
@@ -324,7 +325,10 @@ impl Controller {
                     .ok_or_else(|| Error::bad("Invalid turn start cursor."))
             }
             status => {
-                if status == StatusCode::CONFLICT {
+                if matches!(
+                    status,
+                    StatusCode::CONFLICT | StatusCode::INSUFFICIENT_STORAGE
+                ) {
                     let stream = response
                         .bytes_stream()
                         .map(|result| result.map_err(std::io::Error::other));
@@ -343,7 +347,14 @@ impl Controller {
                         Err(error) => return Err(error),
                     };
                     let error: Value = serde_json::from_slice(&body).unwrap_or_default();
-                    if error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED {
+                    if status == StatusCode::INSUFFICIENT_STORAGE
+                        && error["code"] == super::VM_DISK_REFUSED
+                    {
+                        return Ok(TurnStart::VmDiskRefused);
+                    }
+                    if status == StatusCode::CONFLICT
+                        && error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED
+                    {
                         return Ok(TurnStart::NotAdmitted);
                     }
                 }
@@ -422,6 +433,14 @@ impl Controller {
                     }
                     interrupted = None;
                     continue;
+                }
+                TurnStart::VmDiskRefused => {
+                    let mut output = tokio::io::stdout();
+                    output
+                        .write_all(&run_output::event_line(&super::vm_capacity_event()))
+                        .await?;
+                    output.flush().await?;
+                    return Ok(CONTROLLER_INTERRUPTED);
                 }
                 TurnStart::NotAdmitted => break None,
                 TurnStart::Pending(progress) => {
@@ -941,12 +960,14 @@ async fn collect_completion<T>(
 pub enum TerminalReason {
     NativeOutputLimit,
     NativeWorkspaceBusy,
+    VmDiskRefused,
     UnstoppedProcess(u32),
 }
 
 impl TerminalReason {
     pub(crate) fn message(self) -> String {
         match self {
+            Self::VmDiskRefused => super::vm_disk_wait_error().message,
             Self::NativeOutputLimit => "Native output exceeded its bounded log budget.".into(),
             Self::NativeWorkspaceBusy => {
                 crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE.into()
@@ -1054,7 +1075,7 @@ pub(crate) async fn observe_fence_outcome(
 ) -> Result<Option<ControllerResult>> {
     let value = wait_value(http, url, token, "", None).await?;
     let attempt = url.rsplit('/').next().unwrap_or_default();
-    Ok(native_start_refusal(&value, attempt).or_else(|| fence_failure(&value)))
+    Ok(start_refusal(&value, attempt).or_else(|| fence_failure(&value)))
 }
 
 async fn wait_result(
@@ -1112,28 +1133,39 @@ async fn decode_wait_response(response: reqwest::Response) -> Result<Value> {
         .map_err(|_| Error::unavailable("Execution completion connection was interrupted."))
 }
 
-pub(crate) fn native_start_refusal(value: &Value, attempt: &str) -> Option<ControllerResult> {
+pub(crate) fn start_refusal(value: &Value, attempt: &str) -> Option<ControllerResult> {
     let refusal = &value["NativeStartupRefusal"];
+    let reason = if !attempt.is_empty()
+        && value["VmDiskRefused"] == attempt
+        && refusal.is_null()
+        && value["TerminalReason"].is_null()
+    {
+        TerminalReason::VmDiskRefused
+    } else if refusal["attemptId"].as_str() == Some(attempt)
+        && refusal["reason"] == crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY
+    {
+        TerminalReason::NativeWorkspaceBusy
+    } else {
+        return None;
+    };
     (value["StatusCode"] == super::CONTROLLER_INTERRUPTED
         && matches!(
             value["FinalizationFailed"],
             Value::Null | Value::Bool(false)
         )
         && matches!(value["PhysicalFinalized"], Value::Null | Value::Bool(false))
-        && value["NativeCleanup"].is_null()
-        && refusal["attemptId"].as_str() == Some(attempt)
-        && refusal["reason"] == crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY)
-        .then_some(ControllerResult {
-            code: super::CONTROLLER_INTERRUPTED,
-            finalization_failed: false,
-            physical_finalized: false,
-            terminal_reason: Some(TerminalReason::NativeWorkspaceBusy),
-            native_cleanup: None,
-        })
+        && value["NativeCleanup"].is_null())
+    .then_some(ControllerResult {
+        code: super::CONTROLLER_INTERRUPTED,
+        finalization_failed: false,
+        physical_finalized: false,
+        terminal_reason: Some(reason),
+        native_cleanup: None,
+    })
 }
 
 fn terminal_result(value: &Value, attempt: &str) -> Result<ControllerResult> {
-    if let Some(refusal) = native_start_refusal(value, attempt) {
+    if let Some(refusal) = start_refusal(value, attempt) {
         return Ok(refusal);
     }
     if let Some(mut cleanup) = native_cleanup_failure(value, attempt) {
@@ -1162,7 +1194,7 @@ fn terminal_result(value: &Value, attempt: &str) -> Result<ControllerResult> {
             TerminalReason::NativeOutputLimit => {
                 code == super::CONTROLLER_FAILED && physical_finalized
             }
-            TerminalReason::NativeWorkspaceBusy => false,
+            TerminalReason::NativeWorkspaceBusy | TerminalReason::VmDiskRefused => false,
             TerminalReason::UnstoppedProcess(_) => code != 0,
         });
     Ok(ControllerResult {
@@ -1892,6 +1924,57 @@ mod physical_result_tests {
             assert!(result.native_cleanup.is_none());
             server.abort();
         }
+    }
+
+    #[test]
+    fn vm_refusal_is_bound_to_the_attempt_and_cannot_mask_finalization() {
+        let receipt = json!({"StatusCode": CONTROLLER_INTERRUPTED, "VmDiskRefused": "vm"});
+        assert_eq!(
+            terminal_result(&receipt, "vm").unwrap().terminal_reason,
+            Some(TerminalReason::VmDiskRefused)
+        );
+        assert!(start_refusal(&receipt, "other").is_none());
+        for key in [
+            "FinalizationFailed",
+            "PhysicalFinalized",
+            "NativeCleanup",
+            "TerminalReason",
+        ] {
+            let mut conflicting = receipt.clone();
+            conflicting[key] = true.into();
+            assert!(start_refusal(&conflicting, "vm").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_explicit_vm_preparation_refusals_are_capacity_waits() {
+        use axum::{Router, routing::get};
+
+        let app = Router::new()
+            .route(
+                "/refused",
+                get(|| async { super::super::vm_disk_refusal(Error::new(507, "reserve")) }),
+            )
+            .route("/unknown", get(|| async { Error::new(507, "unknown") }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controller = Controller {
+            http: reqwest::Client::new(),
+            url: url.clone(),
+            token: "fixture".into(),
+        };
+        assert!(matches!(
+            controller.poll_turn_start(&format!("{url}/refused")).await,
+            Ok(TurnStart::VmDiskRefused)
+        ));
+        assert!(
+            controller
+                .poll_turn_start(&format!("{url}/unknown"))
+                .await
+                .is_err()
+        );
+        server.abort();
     }
 
     #[tokio::test]

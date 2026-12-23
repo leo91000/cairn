@@ -250,7 +250,8 @@ pub(crate) fn disk_wait_detail(detail: &str) -> Option<DiskWait> {
                 (cause, name.strip_suffix('.'))
             });
         wait.node_name = selected.map(str::to_owned);
-        if cause.contains(disk_capacity::NATIVE_PREPARATION_HEADROOM)
+        if cause.starts_with(crate::runner::VM_DISK_SHORTAGE)
+            || cause.contains(disk_capacity::NATIVE_PREPARATION_HEADROOM)
             || cause.contains(disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET)
         {
             wait.checking = false;

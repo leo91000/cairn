@@ -521,6 +521,8 @@ async fn fence_attempt_authorized(
                         && (settled_status.is_some()
                             || (saved.managed()
                                 && (supervision_failed
+                                    || cleanup.terminal_reason
+                                        == Some(crate::runner::TerminalReason::VmDiskRefused)
                                     || (cleanup.finalization_failed
                                         && cleanup.native_cleanup.is_none())))
                             || saved
@@ -795,7 +797,7 @@ async fn fence_runner(
             incomplete_reply = expects_body && body.is_err();
             if let Ok(value) = body {
                 cleanup = crate::runner::native_cleanup_failure(&value, attempt)
-                    .or_else(|| crate::runner::native_start_refusal(&value, attempt));
+                    .or_else(|| crate::runner::start_refusal(&value, attempt));
                 if cleanup.is_none() {
                     cleanup = crate::runner::fence_failure(&value);
                 }
@@ -838,9 +840,7 @@ async fn fence_runner(
     let observe_outcome = if confirmed {
         settled_status.is_some() || incomplete_reply
     } else {
-        checkpoint
-            .and_then(RunCheckpoint::prepared)
-            .is_some_and(|plan| plan["backend"] == "native")
+        checkpoint.is_some_and(RunCheckpoint::managed)
     };
     if cleanup.is_none() && observe_outcome {
         // A stop response can be interrupted. After lease expiry, only proof
@@ -856,8 +856,13 @@ async fn fence_runner(
         .flatten()
         .filter(|result| {
             confirmed
-                || result.terminal_reason
-                    == Some(crate::runner::TerminalReason::NativeWorkspaceBusy)
+                || matches!(
+                    result.terminal_reason,
+                    Some(
+                        crate::runner::TerminalReason::NativeWorkspaceBusy
+                            | crate::runner::TerminalReason::VmDiskRefused
+                    )
+                )
         });
     }
     Ok(cleanup.map_or(FencedCleanup::Clear, FencedCleanup::Failed))

@@ -75,10 +75,14 @@ explicit zero-length end marker. Control messages remain bounded JSON. Imports
 stream directly to guest extraction and preserve authorization, atomic
 publication and read-only policy.
 
-Each VM boots the current controller’s kernel and read-only root image. A sparse 32 GiB ext4
+Each VM boots the current controller’s kernel and read-only root image. A sparse ext4
 private disk supplies the writable overlay, repositories, home, sessions, installed
 tools and Docker cache. Docker and containerd data are mounted directly from that disk.
-The guest starts Docker on the first client request and owns the daemon for the VM's
+The guest Docker launcher requires the YOLO sandbox. Workspace-write and
+read-only agents run without sudo. Their instructions explain this restriction
+so agents can use supported user-space services or report the missing capability.
+A background job in the same VM cannot restore the removed sudo grant.
+With the required access, the guest starts Docker on the first client request and owns the daemon for the VM's
 lifetime. Managed turns and jobs can finish without stopping the daemon. At boot,
 the current control disk upgrades an untouched stock wrapper in the writable
 overlay, including for retained guest images.
@@ -332,6 +336,23 @@ VM suspension keeps the live process and nested KVM state; it does not serialize
 Firecracker memory snapshots.
 
 ## VM disk format
+
+New VM disks default to 32 GiB. Smaller pools cap a new disk at the configured
+quota less the current runtime's allocated blocks and 128 MiB of headroom,
+subject to the 128 MiB minimum disk size. Existing disks keep their size.
+Placement estimates how much each VM image can still grow, including concurrent
+attempts. It credits blocks already allocated to that conversation on the chosen
+node and keeps the physical reserve outside the shared disk budget. A fresh
+health report also credits allocated blocks of anonymous spares once per node,
+since foreground launches can claim or retire those images. During interrupted
+initialization, the controller reports allocated blocks for a matching owner
+even before publication. Placement can reuse that measurement without declaring
+the image available for boot. The controller
+checks the actual image under its reservation lock. If the disk fills between
+placement and image preparation, a confirmed pre-dispatch refusal puts the request back in
+the capacity queue. The disk wait identifies the selected node so a new
+heartbeat can trigger a capacity check. A generic HTTP 507 cannot prove
+that replay is safe.
 
 Firecracker attaches each retained `data.ext4` image through its asynchronous
 virtio-blk file backend. The controller reserves the image's writable capacity
