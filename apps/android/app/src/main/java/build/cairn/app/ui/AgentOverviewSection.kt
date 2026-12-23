@@ -1,11 +1,19 @@
-@file:OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@file:OptIn(
+    androidx.compose.foundation.ExperimentalFoundationApi::class,
+    ExperimentalLayoutApi::class,
+    ExperimentalMaterial3Api::class,
+)
 
 package build.cairn.app.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -17,64 +25,95 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.traversalIndex
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
 
+/** The page's tabs: what the agent does, what it reaches, and how it is set up. */
+internal enum class AgentTab(val label: String) {
+    Activity("Activité"),
+    Access("Accès"),
+    Settings("Réglages"),
+}
+
+internal val AgentSection.tab
+    get() =
+        when (this) {
+            AgentSection.Identity,
+            AgentSection.Engine,
+            AgentSection.Sandbox,
+            AgentSection.Advanced -> AgentTab.Settings
+            else -> AgentTab.Access
+        }
+
+/** The way back and the page's actions, over the agent; its name comes once it scrolled away. */
 @Composable
 internal fun AgentHeader(
     agent: Agent,
     creating: Boolean,
     main: Boolean,
+    /** The agent's own name left the screen. */
+    named: Boolean,
     back: () -> Unit,
-    chat: () -> Unit,
+    chat: (() -> Unit)?,
     delete: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     var menu by remember { mutableStateOf(false) }
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 8.dp),
+        modifier
+            .fillMaxWidth()
+            // Drawn over the page, yet read before it.
+            .semantics {
+                isTraversalGroup = true
+                traversalIndex = -1f
+            }
+            .padding(horizontal = 10.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        ActionIcon("Retour", CairnIcons.Back, onClick = back)
-        AgentAvatar(agent.name.ifBlank { "?" }, agent.id, 40.dp)
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                agent.name.ifBlank { "Nouvel agent" },
-                Modifier.semantics { heading() },
-                style = MaterialTheme.typography.titleLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (agent.description.isNotBlank())
-                Text(
-                    agent.description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+        RoundAction("Retour", CairnIcons.Back, onClick = back)
+        Box(Modifier.weight(1f).heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+            androidx.compose.animation.AnimatedVisibility(
+                named,
+                enter = androidx.compose.animation.fadeIn(),
+                exit = androidx.compose.animation.fadeOut(),
+            ) {
+                AgentPill(agent)
+            }
         }
-        if (!creating)
+        if (creating || (main && chat == null)) Spacer(Modifier.size(48.dp))
+        else
             Box {
-                ActionIcon("Plus d’actions", CairnIcons.More) { menu = true }
+                RoundAction("Plus d’actions", CairnIcons.More) { menu = true }
                 DropdownMenu(menu, { menu = false }) {
-                    DropdownMenuItem(
-                        text = { Text("Discuter avec cet agent") },
-                        onClick = {
-                            menu = false
-                            chat()
-                        },
-                    )
+                    if (chat != null)
+                        DropdownMenuItem(
+                            text = { Text("Discuter avec cet agent") },
+                            onClick = {
+                                menu = false
+                                chat()
+                            },
+                        )
                     if (!main)
                         DropdownMenuItem(
-                            text = { Text("Supprimer l’agent") },
+                            text = {
+                                Text("Supprimer l’agent", color = MaterialTheme.colorScheme.error)
+                            },
                             onClick = {
                                 menu = false
                                 delete()
@@ -82,6 +121,78 @@ internal fun AgentHeader(
                         )
                 }
             }
+    }
+}
+
+@Composable
+private fun AgentPill(agent: Agent) {
+    Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = .94f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        shadowElevation = 2.dp,
+        modifier = Modifier.testTag("agent-name-pill"),
+    ) {
+        Row(
+            Modifier.heightIn(min = 48.dp).padding(start = 12.dp, end = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            AgentAvatar(agent.name.ifBlank { "?" }, agent.id, 28.dp)
+            Text(
+                agent.name.ifBlank { "Nouvel agent" },
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** The agent itself, in the light of its own colour. */
+@Composable
+internal fun AgentHero(agent: Agent, working: Boolean) {
+    val halo = identityColor(agent.id)
+    Column(
+        Modifier.fillMaxWidth()
+            .drawBehind {
+                // Wider than the row: the light fades under the header and the tabs.
+                val center = Offset(size.width / 2, 72.dp.toPx())
+                val radius = 230.dp.toPx()
+                drawCircle(
+                    Brush.radialGradient(
+                        listOf(halo.copy(alpha = .30f), halo.copy(alpha = .12f), Color.Transparent),
+                        center,
+                        radius,
+                    ),
+                    radius,
+                    center,
+                )
+            }
+            .padding(start = 64.dp, end = 64.dp, top = 24.dp, bottom = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        val name = agent.name.ifBlank { "?" }
+        if (working) WorkingAvatar(name, agent.id, 92.dp) else AgentAvatar(name, agent.id, 92.dp)
+        Text(
+            agent.name.ifBlank { "Nouvel agent" },
+            Modifier.padding(top = 14.dp).semantics { heading() },
+            style = MaterialTheme.typography.headlineMedium,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (agent.description.isNotBlank())
+            Text(
+                agent.description,
+                Modifier.padding(top = 2.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
     }
 }
 
@@ -152,15 +263,36 @@ internal fun LockedChip() {
 }
 
 @Composable
-internal fun LockedSection() {
+private fun LockedNotice() {
     InfoBox(
-        "L’agent principal a toujours accès à tous les projets, skills et connexions MCP, y compris futurs. Créez un autre agent pour un accès restreint."
+        "L’agent principal a toujours accès à tous les projets, skills et connexions MCP, y compris futurs. Créez un autre agent pour un accès restreint.",
+        Modifier.padding(top = 12.dp),
     )
+}
+
+@Composable
+internal fun LockedSection() {
+    LockedNotice()
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Tous, y compris futurs", Modifier.weight(1f))
         LockedChip()
     }
 }
+
+private fun AgentSection.icon() =
+    when (this) {
+        AgentSection.Projects -> CairnIcons.Folder
+        AgentSection.Skills -> CairnIcons.Book
+        AgentSection.Mcp -> CairnIcons.Workflow
+        AgentSection.Plugins -> CairnIcons.Plug
+        AgentSection.Nodes -> CairnIcons.Server
+        AgentSection.Sandbox -> CairnIcons.Shield
+        AgentSection.Powers -> CairnIcons.Bolt
+        AgentSection.Identity -> CairnIcons.Pencil
+        AgentSection.Engine -> CairnIcons.Tune
+        AgentSection.Advanced -> CairnIcons.Hourglass
+        AgentSection.People -> SignalIcons.Agents
+    }
 
 /** One overview row: title, effective summary with state chips, and what opens it. */
 @Composable
@@ -170,6 +302,8 @@ internal fun OverviewRow(
     locked: Boolean = false,
     error: Boolean = false,
     changed: Boolean = false,
+    divider: Boolean = true,
+    mark: @Composable () -> Unit = { RowMark(section.icon()) },
     chips: @Composable () -> Unit = {},
     open: () -> Unit,
 ) {
@@ -180,20 +314,28 @@ internal fun OverviewRow(
         if (error) append(", à corriger")
         if (changed) append(", modifié")
     }
+    if (divider) RowDivider()
     Row(
         Modifier.fillMaxWidth()
-            .heightIn(min = 64.dp)
+            .clip(RoundedCornerShape(14.dp))
             .then(
                 if (locked) Modifier
                 else Modifier.clickable(onClickLabel = "Ouvrir ${section.title}", onClick = open)
             )
             .semantics(mergeDescendants = true) { contentDescription = description }
             .testTag("agent-section-${section.name}")
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .heightIn(min = 64.dp)
+            .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(section.title, style = MaterialTheme.typography.bodyLarge)
+        mark()
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                section.title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -203,58 +345,35 @@ internal fun OverviewRow(
                 if (summary.isNotBlank())
                     Text(
                         summary,
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
             }
         }
-        if (error)
+        if (error || changed)
             Box(
-                Modifier.padding(horizontal = 6.dp)
-                    .size(8.dp)
-                    .background(MaterialTheme.colorScheme.error, CircleShape)
-            )
-        else if (changed)
-            Box(
-                Modifier.padding(horizontal = 6.dp)
-                    .size(8.dp)
-                    .background(MaterialTheme.colorScheme.primary, CircleShape)
+                Modifier.size(8.dp)
+                    .background(
+                        if (error) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.primary,
+                        CircleShape,
+                    )
             )
         if (locked) LockedChip()
         else
-            androidx.compose.material3.Icon(
+            Icon(
                 CairnIcons.Right,
                 null,
-                Modifier.size(20.dp),
+                Modifier.size(18.dp),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
     }
-    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
 }
 
+/** What the page found wrong, unfolded on demand. */
 @Composable
-internal fun AgentOverview(
-    draft: AgentDraft,
-    resources: AgentResources,
-    creating: Boolean,
-    issues: List<AgentIssue>,
-    errors: Set<AgentSection>,
-    changed: Set<AgentSection>,
-    /** Codex's catalog, to name the agent's speed as its model runs it. */
-    codexModels: List<CodingAgentModel>,
-    people: AgentPeople,
-    grantsLoaded: Boolean,
-    grantsError: String?,
-    open: (AgentSection) -> Unit,
-) {
-    val agent = draft.agent
-    val access = agent.access
-    val main = agent.id == MAIN_AGENT_ID
+internal fun AgentIssues(issues: List<AgentIssue>, open: (AgentSection) -> Unit) {
     var showIssues by rememberSaveable { mutableStateOf(false) }
-    if (main)
-        InfoBox(
-            "L’agent principal a toujours accès à tous les projets, skills et connexions MCP, y compris futurs. Créez un autre agent pour un accès restreint."
-        )
     if (issues.isNotEmpty())
         Column(
             Modifier.fillMaxWidth()
@@ -282,22 +401,109 @@ internal fun AgentOverview(
                     )
                 }
         }
-    if (creating)
-        Note(
-            "Choisissez ce que ce nouvel agent peut voir et faire, puis créez-le avec le bouton en bas de l’écran."
-        )
+}
+
+@Composable
+private fun AgentSettings(
+    draft: AgentDraft,
+    creating: Boolean,
+    errors: Set<AgentSection>,
+    changed: Set<AgentSection>,
+    codexModels: List<CodingAgentModel>,
+    open: (AgentSection) -> Unit,
+) {
+    val agent = draft.agent
+    val access = agent.access
+    Column {
+        if (creating)
+            Note(
+                "Donnez-lui un nom et un moteur, puis choisissez ses accès. Il est créé avec le bouton en bas de l’écran.",
+                Modifier.padding(top = 12.dp),
+            )
+        SignalSection("Identité")
+        OverviewRow(
+            AgentSection.Identity,
+            agent.description.take(60),
+            error = AgentSection.Identity in errors,
+            changed = AgentSection.Identity in changed,
+            divider = false,
+            mark = { AgentAvatar(agent.name.ifBlank { "?" }, agent.id, 40.dp) },
+        ) {
+            open(AgentSection.Identity)
+        }
+        SignalSection("Moteur")
+        OverviewRow(
+            AgentSection.Engine,
+            listOfNotNull(
+                    providerLabel(agent.provider),
+                    agent.model.ifBlank { "modèle par défaut" },
+                    effortLabel(agent.reasoning).lowercase(),
+                    speedNote(agent.speed, agent.model, codexModels),
+                )
+                .joinToString(" · "),
+            error = AgentSection.Engine in errors,
+            changed = AgentSection.Engine in changed,
+            divider = false,
+            mark = { ProviderBrand(agent.provider, 40.dp) },
+        ) {
+            open(AgentSection.Engine)
+        }
+        SignalSection("Exécution")
+        OverviewRow(
+            AgentSection.Sandbox,
+            sandboxLabel(access.sandbox),
+            changed = AgentSection.Sandbox in changed,
+            divider = false,
+        ) {
+            open(AgentSection.Sandbox)
+        }
+        OverviewRow(
+            AgentSection.Advanced,
+            draft.timeout.trim().toIntOrNull()?.let(::timeoutSummary) ?: "",
+            error = AgentSection.Advanced in errors,
+            changed = AgentSection.Advanced in changed,
+        ) {
+            open(AgentSection.Advanced)
+        }
+    }
+}
+
+@Composable
+internal fun AgentOverview(
+    tab: AgentTab,
+    draft: AgentDraft,
+    resources: AgentResources,
+    creating: Boolean,
+    errors: Set<AgentSection>,
+    changed: Set<AgentSection>,
+    /** Codex's catalog, to name the agent's speed as its model runs it. */
+    codexModels: List<CodingAgentModel>,
+    people: AgentPeople,
+    grantsLoaded: Boolean,
+    grantsError: String?,
+    open: (AgentSection) -> Unit,
+) {
+    val agent = draft.agent
+    val access = agent.access
+    val main = agent.id == MAIN_AGENT_ID
+    if (tab == AgentTab.Settings) {
+        AgentSettings(draft, creating, errors, changed, codexModels, open)
+        return
+    }
+    if (main) LockedNotice()
     val disabledMcps =
         access.mcps.orEmpty().count { id -> resources.mcps.find { it.id == id }?.enabled == false }
     val plugins = pluginSummary(agent, resources.catalog)
     val exclusive = agent.effectiveExclusive(resources.nodes)
     Column {
-        Eyebrow("Accès", Modifier.padding(start = 16.dp, top = 8.dp, bottom = 6.dp))
+        SignalSection("Ce qu’il peut utiliser")
         OverviewRow(
             AgentSection.Projects,
             selectionSummary(access.projects, resources.projects.size),
             locked = main,
             error = AgentSection.Projects in errors,
             changed = AgentSection.Projects in changed,
+            divider = false,
         ) {
             open(AgentSection.Projects)
         }
@@ -352,7 +558,6 @@ internal fun AgentOverview(
         ) {
             open(AgentSection.Plugins)
         }
-        Eyebrow("Exécution", Modifier.padding(start = 16.dp, top = 16.dp, bottom = 6.dp))
         OverviewRow(
             AgentSection.Nodes,
             if (resources.nodesLoaded) nodesSummary(agent, resources.nodes) else NOT_LOADED,
@@ -364,14 +569,7 @@ internal fun AgentOverview(
         ) {
             open(AgentSection.Nodes)
         }
-        OverviewRow(
-            AgentSection.Sandbox,
-            sandboxLabel(access.sandbox),
-            changed = AgentSection.Sandbox in changed,
-        ) {
-            open(AgentSection.Sandbox)
-        }
-        Eyebrow("Droits élevés", Modifier.padding(start = 16.dp, top = 16.dp, bottom = 6.dp))
+        SignalSection("Droits élevés")
         OverviewRow(
             AgentSection.Powers,
             when {
@@ -385,6 +583,7 @@ internal fun AgentOverview(
                 else -> "· gestion désactivée"
             },
             changed = AgentSection.Powers in changed,
+            divider = false,
             chips = {
                 if (exclusive.isNotEmpty()) PowerChip("Exclusivité")
                 if (access.installation) PowerChip("Gestion de l’installation")
@@ -394,38 +593,7 @@ internal fun AgentOverview(
         ) {
             open(AgentSection.Powers)
         }
-        Eyebrow("Profil", Modifier.padding(start = 16.dp, top = 16.dp, bottom = 6.dp))
-        OverviewRow(
-            AgentSection.Identity,
-            agent.description.take(60),
-            error = AgentSection.Identity in errors,
-            changed = AgentSection.Identity in changed,
-        ) {
-            open(AgentSection.Identity)
-        }
-        OverviewRow(
-            AgentSection.Engine,
-            listOfNotNull(
-                    providerLabel(agent.provider),
-                    agent.model.ifBlank { "modèle par défaut" },
-                    effortLabel(agent.reasoning).lowercase(),
-                    speedNote(agent.speed, agent.model, codexModels),
-                )
-                .joinToString(" · "),
-            error = AgentSection.Engine in errors,
-            changed = AgentSection.Engine in changed,
-        ) {
-            open(AgentSection.Engine)
-        }
-        OverviewRow(
-            AgentSection.Advanced,
-            draft.timeout.trim().toIntOrNull()?.let(::timeoutSummary) ?: "",
-            error = AgentSection.Advanced in errors,
-            changed = AgentSection.Advanced in changed,
-        ) {
-            open(AgentSection.Advanced)
-        }
-        Eyebrow("Personnes", Modifier.padding(start = 16.dp, top = 16.dp, bottom = 6.dp))
+        SignalSection("Personnes")
         val allowed = people.rows.count { it.known && it.allowed }
         OverviewRow(
             AgentSection.People,
@@ -435,6 +603,7 @@ internal fun AgentOverview(
                 !people.loaded -> "Vérification des membres qui peuvent l’utiliser…"
                 else -> agentAccessOverview(people.rows)
             },
+            divider = false,
             chips = {
                 when {
                     people.error != null ->
@@ -465,13 +634,9 @@ internal fun SaveBar(
     reload: () -> Unit,
     open: (AgentSection) -> Unit,
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shadowElevation = 8.dp,
-        modifier = Modifier.fillMaxWidth().testTag("agent-save-bar"),
-    ) {
+    DockSurface(tag = "agent-save-bar") {
         Column(
-            Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            Modifier.padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (saving) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -692,3 +857,49 @@ internal fun ReviewDialog(
 }
 
 /** « Tous, y compris futurs » / « Choisir ». */
+
+/** The agent, its tabs and the chosen one, scrolling behind the way back. */
+@Composable
+internal fun AgentOverviewPage(
+    agent: Agent,
+    creating: Boolean,
+    tab: AgentTab,
+    choose: (AgentTab) -> Unit,
+    list: LazyListState,
+    working: Boolean,
+    modifier: Modifier = Modifier,
+    header: @Composable (named: Boolean, modifier: Modifier) -> Unit,
+    content: @Composable () -> Unit,
+) {
+    var headerHeight by remember { mutableIntStateOf(0) }
+    val named by remember(list) { derivedStateOf { list.firstVisibleItemIndex > 0 } }
+    val unobscured = rememberUnobscured(LocalBringIntoViewSpec.current, headerHeight, headerHeight)
+    Box(modifier.fillMaxWidth()) {
+        CompositionLocalProvider(LocalBringIntoViewSpec provides unobscured) {
+            LazyColumn(
+                Modifier.fillMaxSize()
+                    .testTag("agent-overview")
+                    .headerBackdrop(headerHeight, MaterialTheme.colorScheme.background, list),
+                state = list,
+                contentPadding = PaddingValues(bottom = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                item(key = "agent") { AgentHero(agent, working) }
+                item(key = "tabs") {
+                    SignalTabs(
+                        AgentTab.entries
+                            .filter { !creating || it != AgentTab.Activity }
+                            .map { SignalTab(it, it.label) },
+                        tab,
+                        Modifier.widthIn(max = 560.dp).padding(horizontal = 16.dp),
+                        choose,
+                    )
+                }
+                item(key = "content:${tab.name}") {
+                    Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) { content() }
+                }
+            }
+        }
+        header(named, Modifier.onSizeChanged { headerHeight = it.height })
+    }
+}

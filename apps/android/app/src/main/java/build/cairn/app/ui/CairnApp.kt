@@ -701,7 +701,10 @@ private fun WorkspaceApp(
                             )
                     },
                 ) { padding ->
-                    WorkspaceBody(padding, chat = route.startsWith("chat/") || route == "fil") {
+                    WorkspaceBody(
+                        padding,
+                        chat = route.startsWith("chat/") || route == "fil" || route == "agents",
+                    ) {
                         if (pushReenrollmentRequired) PushReenrollmentNotice()
                         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         ConnectionLostNotice(state.connectionLost)
@@ -880,14 +883,19 @@ private fun WorkspaceApp(
                                 AtelierScreen(vm, state, ::follow)
                             }
                             composable("agents") {
-                                ResourcesScreen(
+                                AgentsScreen(
                                     vm,
                                     state,
-                                    true,
                                     openAgent = { nav.navigate("agents/${segment(it)}") },
-                                ) { agent, project ->
-                                    startNew(agent, project)
-                                }
+                                    chat = { startNew(it) },
+                                    search = { nav.navigate("search") },
+                                    openAccount = {
+                                        nav.navigate("settings/account") { launchSingleTop = true }
+                                    },
+                                    openSettings = ::openSettings,
+                                    project = filProject,
+                                    chooseProject = { filProject = it },
+                                )
                             }
                             if (state.isOwner)
                                 composable(
@@ -908,7 +916,7 @@ private fun WorkspaceApp(
                                     )
                                 }
                             composable("projects") {
-                                ResourcesScreen(vm, state, false) { agent, project ->
+                                ProjectsScreen(vm, state) { agent, project ->
                                     startNew(agent, project)
                                 }
                             }

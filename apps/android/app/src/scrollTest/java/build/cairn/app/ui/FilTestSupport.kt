@@ -37,3 +37,11 @@ internal fun ComposeContentTestRule.openPanelTab(name: String) =
                 hasAnyAncestor(hasTestTag("conversation-tools-drawer"))
         )
         .performClick()
+
+/** Shows one of the agent page's tabs: « Activité », « Accès » or « Réglages ». */
+internal fun ComposeContentTestRule.openAgentTab(name: String) {
+    onNodeWithTag("agent-overview").performScrollToKey("tabs")
+    onNode(hasText(name) and isSelectable() and hasAnyAncestor(hasTestTag("agent-page")))
+        .performClick()
+    waitForIdle()
+}

@@ -139,6 +139,14 @@ class SignalJourneyTest {
     /** Null while the server cannot list them. */
     @Volatile private var listedProjects: List<Project>? = listOf(manager, site)
 
+    /** The rules that start an agent, and whether the one toggled runs. */
+    @Volatile private var ruleRuns = true
+
+    private fun listedRules(): String {
+        val blocks = if (ruleRuns) "" else """{"kind":"disabled","reason":""}"""
+        return """{"id":"night","name":"Sauvegarde de nuit","description":"","trigger":{"type":"clock","cron":"0 2 * * *","timezone":"UTC"},"blocks":[$blocks],"allowed":{"enable":true,"disable":true,"edit":true}}"""
+    }
+
     @org.junit.Before
     fun prepare() {
         val app = ApplicationProvider.getApplicationContext<Application>()
@@ -301,6 +309,12 @@ class SignalJourneyTest {
                                         "]}"
                                 )
                             path == "/api/installations/fixture/api/onepassword" -> json("[]")
+                            path == "/api/installations/fixture/api/hook-rules" ->
+                                json("""{"rules":[${listedRules()}]}""")
+                            path == "/api/installations/fixture/api/hook-rules/night/enabled" -> {
+                                ruleRuns = calls.last().third.contains("true")
+                                json(listedRules())
+                            }
                             path == "/api/installations/fixture/api/plugins" ->
                                 json(
                                     wireJson.encodeToString(
@@ -768,8 +782,8 @@ class SignalJourneyTest {
             waitDescription("Fil · Tous les projets")
 
             compose.onNodeWithContentDescription("Agents").performClick()
-            waitDescription("Discuter avec cet agent")
-            compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+            waitDescription("Discuter avec Agent principal")
+            compose.onNodeWithContentDescription("Discuter avec Agent principal").performClick()
             waitDescription("Agent : Agent principal")
             waitDescription("Projet : Projet")
 
@@ -931,13 +945,112 @@ class SignalJourneyTest {
     }
 
     @Test
+    fun `the agents tab shows those at work first and follows the shown project`() {
+        listedAgents =
+            listOf(
+                designer.copy(description = "Maquettes et textes"),
+                main.copy(description = "Généraliste"),
+                designer.copy(
+                    id = "5f0c7d1e-0f0a-4c0e-8f61-0d2f3b1f7a11",
+                    name = "Veille",
+                    access = checkNotNull(designer.access).copy(projects = listOf(manager.id)),
+                ),
+            )
+        val mine = chats.map { if (it.agentId.isEmpty()) it.copy(agentId = main.id) else it }
+        journey(feedChats = mine) {
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Agents").performClick()
+            waitText("Vous pose une question")
+            compose.onNodeWithText("Au travail").assertExists()
+            compose.onNodeWithText("Refonte de l’application").assertExists()
+            compose.onNodeWithText("Disponibles").assertExists()
+            capture("agents")
+            val names = compose.onAllNodesWithTag("agent-row").fetchSemanticsNodes()
+            assertEquals(3, names.size)
+
+            compose.onNodeWithTag("agents-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Agents · Site vitrine")
+            // This one only works on another project.
+            compose.onNodeWithText("Veille").assertDoesNotExist()
+            compose.onNodeWithText("Designer").assertExists()
+            compose.onNodeWithContentDescription("Fil").performClick()
+            waitDescription("Fil · Site vitrine")
+        }
+    }
+
+    @Test
+    fun `an agent's page gathers its conversations and the rules that start it`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitTag("agent-row")
+        compose.onNodeWithText("Designer").performClick()
+        waitText("Sauvegarde de nuit")
+        compose.onNodeWithText("Choisir la pagination").assertExists()
+        // Another agent's work stays on its own page.
+        compose.onNodeWithText("Refonte de l’application").assertDoesNotExist()
+        capture("agent-activity")
+
+        val rule = "Activer Sauvegarde de nuit"
+        compose.onNodeWithContentDescription(rule).assertIsOn().performClick()
+        waitCall("POST", "/api/installations/fixture/api/hook-rules/night/enabled")
+        compose.waitUntil(15000) {
+            compose
+                .onAllNodes(hasContentDescription(rule) and isOff())
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        waitText("Désactivée")
+        compose.openAgentTab("Accès")
+        capture("agent-access")
+        compose.openAgentTab("Réglages")
+        capture("agent-settings")
+        compose.onNodeWithTag("agent-section-Identity").performScrollTo().performClick()
+        waitText("Réglages de Designer")
+        capture("agent-identity")
+
+        // Leaving for a conversation would lose the change: the page asks first.
+        compose
+            .onNode(hasSetTextAction() and hasText("Designer"))
+            .performTextReplacement("Atelier graphique")
+        capture("agent-unsaved")
+        compose.onNodeWithContentDescription("Retour").performClick()
+        compose.openAgentTab("Activité")
+        compose.onNodeWithText("Choisir la pagination").performScrollTo().performClick()
+        waitText("Quitter sans enregistrer ?")
+        compose.onNodeWithText("Continuer").performClick()
+        compose.onNodeWithTag("agent-overview").assertExists()
+        compose.onNodeWithText("Choisir la pagination").performClick()
+        waitText("Quitter sans enregistrer ?")
+        compose.onNodeWithText("Quitter").performClick()
+        waitTag("chat-page:${chats.first().id}")
+    }
+
+    @Test
+    fun `a new agent starts with its settings`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitText("Créer un agent")
+        compose.onNodeWithText("Créer un agent").performClick()
+        waitTag("agent-section-Identity")
+        capture("agent-new")
+        compose.onNodeWithText("Activité").assertDoesNotExist()
+        compose.openAgentTab("Accès")
+        compose.onNodeWithTag("agent-section-Projects").assertExists()
+    }
+
+    @Test
     fun `a page linked from the agents stays in their tab`() = journey {
         waitText("Choisir la pagination")
         compose.onNodeWithContentDescription("Agents").performClick()
-        waitDescription("Discuter avec cet agent")
+        waitTag("agent-row")
         compose.onNodeWithText("Designer").performClick()
-        waitText("Règles utilisant cet agent ›")
-        compose.onNodeWithText("Règles utilisant cet agent ›").performClick()
+        waitTag("agent-overview")
+        compose.onNodeWithText("Règles qui le lancent").performScrollTo()
+        compose.onNodeWithText("Gérer").performClick()
         waitSelected("Agents")
         compose.onNodeWithContentDescription("Fil").performClick()
         waitText("Choisir la pagination")
@@ -945,7 +1058,7 @@ class SignalJourneyTest {
         waitSelected("Agents")
         // The open tab goes back one page at a time.
         compose.onNodeWithContentDescription("Agents").performClick()
-        waitText("Règles utilisant cet agent ›")
+        waitTag("agent-overview")
     }
 
     @Test
@@ -954,9 +1067,10 @@ class SignalJourneyTest {
         fun tab(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
         waitText("Choisir la pagination")
         tab("Agents")
-        waitDescription("Discuter avec cet agent")
+        waitTag("agent-row")
         compose.onNodeWithText("Designer").performClick()
-        waitText("Identité & instructions")
+        waitTag("agent-overview")
+        compose.openAgentTab("Réglages")
         compose.onNodeWithText("Identité & instructions").performScrollTo().performClick()
         waitField("Designer")
         compose
@@ -970,7 +1084,7 @@ class SignalJourneyTest {
 
         // Leaving its section, then the agent itself, asks first.
         tab("Agents")
-        waitText("Règles utilisant cet agent ›")
+        waitTag("agent-overview")
         tab("Agents")
         waitText("Quitter sans enregistrer ?")
     }
@@ -986,7 +1100,7 @@ class SignalJourneyTest {
         waitText("Espace de travail · Liste et édition des agents")
         compose.onNodeWithText("Espace de travail · Liste et édition des agents").performClick()
         waitSelected("Agents")
-        waitDescription("Discuter avec cet agent")
+        waitTag("agent-row")
         compose.onNodeWithContentDescription("Réglages").performClick()
         waitSelected("Réglages")
         waitTag("settings-home-title")
@@ -996,10 +1110,11 @@ class SignalJourneyTest {
     fun `a search result shows the agents, not the page left open in their tab`() = journey {
         waitText("Choisir la pagination")
         compose.onNodeWithContentDescription("Agents").performClick()
-        waitDescription("Discuter avec cet agent")
+        waitTag("agent-row")
         compose.onNodeWithText("Designer").performClick()
-        waitText("Règles utilisant cet agent ›")
-        compose.onNodeWithText("Règles utilisant cet agent ›").performClick()
+        waitTag("agent-overview")
+        compose.onNodeWithText("Règles qui le lancent").performScrollTo()
+        compose.onNodeWithText("Gérer").performClick()
         waitSelected("Agents")
         compose.onNodeWithContentDescription("Fil").performClick()
         waitText("Choisir la pagination")
@@ -1014,13 +1129,13 @@ class SignalJourneyTest {
             compose.onAllNodes(result).fetchSemanticsNodes().isNotEmpty()
         }
         compose.onAllNodes(result).onLast().performClick()
-        waitDescription("Discuter avec cet agent")
+        waitTag("agent-row")
         waitSelected("Agents")
         // The tab now keeps the list; the page left open is one step back.
         compose.onNodeWithContentDescription("Fil").performClick()
         waitText("Choisir la pagination")
         compose.onNodeWithContentDescription("Agents").performClick()
-        waitDescription("Discuter avec cet agent")
+        waitTag("agent-row")
     }
 
     @Test
@@ -1029,14 +1144,15 @@ class SignalJourneyTest {
         fun tab(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
         fun rename(agent: String, name: String) {
             compose.onNodeWithText(agent).performClick()
-            waitText("Identité & instructions")
+            waitTag("agent-overview")
+            compose.openAgentTab("Réglages")
             compose.onNodeWithText("Identité & instructions").performScrollTo().performClick()
             waitField(agent)
             compose.onNode(hasSetTextAction() and hasText(agent)).performTextReplacement(name)
         }
         waitText("Choisir la pagination")
         tab("Agents")
-        waitDescription("Discuter avec cet agent")
+        waitTag("agent-row")
         rename("Designer", "Atelier graphique")
         tab("Réglages")
         waitTag("settings-home-title")
@@ -1044,7 +1160,7 @@ class SignalJourneyTest {
             .onNode(hasText("Agents") and hasClickAction() and isSelectable().not())
             .performScrollTo()
             .performClick()
-        waitDescription("Discuter avec cet agent")
+        waitTag("agent-row")
         rename("Agent principal", "Chef")
         tab("Fil")
         waitText("Choisir la pagination")
@@ -1052,11 +1168,11 @@ class SignalJourneyTest {
         waitField("Chef")
 
         tab("Agents")
-        waitText("Règles utilisant cet agent ›")
+        waitTag("agent-overview")
         tab("Agents")
         waitText("Quitter sans enregistrer ?")
         compose.onNodeWithText("Quitter").performClick()
-        waitDescription("Discuter avec cet agent")
+        waitTag("agent-row")
         compose.runOnUiThread { pressBack() }
         waitField("Atelier graphique")
     }
@@ -1067,8 +1183,8 @@ class SignalJourneyTest {
         fun tab(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
         waitText("Choisir la pagination")
         tab("Agents")
-        waitDescription("Discuter avec cet agent")
-        compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+        waitDescription("Discuter avec Agent principal")
+        compose.onNodeWithContentDescription("Discuter avec Agent principal").performClick()
         waitTag("composer-target")
         compose.onNode(hasSetTextAction()).performTextInput("Version 1")
         tab("Fil")
@@ -1084,7 +1200,7 @@ class SignalJourneyTest {
         // It writes the draft again.
         compose.onNode(hasSetTextAction()).performTextReplacement("Version 3")
         compose.onNodeWithContentDescription("Fermer").performClick()
-        waitDescription("Discuter avec cet agent")
+        waitTag("agent-row")
         compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
         waitField("Version 3")
     }
@@ -1159,8 +1275,8 @@ class SignalJourneyTest {
             fun rail(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
             waitText("Choisir la pagination")
             rail("Agents")
-            waitDescription("Discuter avec cet agent")
-            compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+            waitDescription("Discuter avec Agent principal")
+            compose.onNodeWithContentDescription("Discuter avec Agent principal").performClick()
             waitTag("composer-target")
             compose.onNode(hasSetTextAction()).performTextInput("Premier")
             compose.onNodeWithContentDescription("Envoyer").performClick()
@@ -1229,14 +1345,14 @@ class SignalJourneyTest {
         fun rail(name: String) = compose.onNode(hasText(name) and isSelectable())
         waitText("Choisir la pagination")
         rail("Agents").performClick()
-        waitDescription("Discuter avec cet agent")
+        waitTag("agent-row")
         compose.runOnIdle { notification = INSTALLATION_NOTIFICATION_TARGET }
         waitText("Choisir la pagination")
         compose.onNodeWithText("Choisir la pagination").performClick()
         waitTag("chat-page:${chats.first().id}")
         rail("Fil").assertIsSelected()
         rail("Agents").performClick()
-        waitDescription("Discuter avec cet agent")
+        waitTag("agent-row")
     }
 
     @Test
@@ -1410,8 +1526,8 @@ class SignalJourneyTest {
             fun rail(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
             waitText("Choisir la pagination")
             rail("Agents")
-            waitDescription("Discuter avec cet agent")
-            compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+            waitDescription("Discuter avec Agent principal")
+            compose.onNodeWithContentDescription("Discuter avec Agent principal").performClick()
             waitTag("composer-target")
             compose.onNode(hasSetTextAction()).performTextInput("À renvoyer")
             compose.onNodeWithContentDescription("Envoyer").performClick()
@@ -1757,8 +1873,8 @@ class SignalJourneyTest {
         waitText("Choisir la pagination")
 
         compose.onNodeWithContentDescription("Agents").performClick()
-        waitDescription("Discuter avec cet agent")
-        compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+        waitDescription("Discuter avec Agent principal")
+        compose.onNodeWithContentDescription("Discuter avec Agent principal").performClick()
         waitDescription("Agent : Agent principal")
         compose.onNodeWithTag("new-conversation-draft").assertTextContains("Pour le designer")
         compose.onNodeWithTag("new-conversation-draft").performClick()
@@ -1841,8 +1957,8 @@ class SignalJourneyTest {
                 .performClick()
             waitDescription("Fil · Site vitrine")
             compose.onNodeWithContentDescription("Agents").performClick()
-            waitDescription("Discuter avec cet agent")
-            compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+            waitDescription("Discuter avec Agent principal")
+            compose.onNodeWithContentDescription("Discuter avec Agent principal").performClick()
             waitTag("composer-target")
             compose.onNodeWithContentDescription("Agent : Agent principal").performClick()
             compose.onNodeWithText("Designer").performClick()

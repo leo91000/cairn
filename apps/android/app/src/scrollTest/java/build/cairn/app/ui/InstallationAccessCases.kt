@@ -141,9 +141,10 @@ abstract class InstallationAccessCases {
 
     private fun grantAndRevoke(saved: List<Agent>) {
         compose.waitUntil(20000) {
-            compose.onAllNodesWithTag("agent-section-Powers").fetchSemanticsNodes().isNotEmpty()
+            compose.onAllNodesWithTag("agent-overview").fetchSemanticsNodes().isNotEmpty()
         }
         val label = "Gérer l’installation Cairn"
+        compose.openAgentTab("Accès")
         compose.onNodeWithTag("agent-section-Powers").performScrollTo().performClick()
         compose.onNodeWithText(label).assertIsOff().performClick()
         compose.onNodeWithText(label).assertIsOn()
@@ -165,6 +166,7 @@ abstract class InstallationAccessCases {
                 compose.onAllNodesWithTag("agent-save-bar").fetchSemanticsNodes().isEmpty()
         }
         assertTrue(saved[0].access.installation)
+        compose.openAgentTab("Accès")
         compose.onNodeWithTag("agent-section-Powers").performScrollTo().performClick()
         compose.onNodeWithText(label).assertIsOn().performClick()
         compose.onNodeWithContentDescription("Retour").performClick()

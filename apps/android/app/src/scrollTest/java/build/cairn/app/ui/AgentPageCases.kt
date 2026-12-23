@@ -858,17 +858,18 @@ abstract class AgentPageCases {
                     }
                 }
                 compose.waitUntil(30000) {
-                    compose
-                        .onAllNodesWithTag("agent-section-Nodes")
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
+                    compose.onAllNodesWithTag("agent-overview").fetchSemanticsNodes().isNotEmpty()
                 }
+                tab("Accès")
                 body(fixture)
             }
         }
     }
 
+    private fun tab(label: String) = compose.openAgentTab(label)
+
     private fun open(section: AgentSection) {
+        tab(section.tab.label)
         compose.onNodeWithTag("agent-section-${section.name}").performScrollTo().performClick()
         compose.waitForIdle()
     }
@@ -2529,7 +2530,7 @@ abstract class AgentPageCases {
             open(AgentSection.Identity)
             compose.onNodeWithText("Nom").performTextReplacement("Release bot")
             compose.runOnIdle { checkNotNull(backDispatcher).onBackPressed() }
-            compose.onNodeWithTag("agent-section-Nodes").assertExists()
+            compose.onNodeWithTag("agent-overview").assertExists()
             compose.runOnIdle { checkNotNull(backDispatcher).onBackPressed() }
             waitForText("Quitter sans enregistrer ?")
             compose.onNodeWithText("La modification non enregistrée sera perdue.").assertExists()

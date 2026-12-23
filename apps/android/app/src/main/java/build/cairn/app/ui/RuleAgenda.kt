@@ -17,6 +17,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.HookRuleCatalog
 import java.time.*
@@ -24,6 +25,7 @@ import java.time.format.DateTimeFormatter
 import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 private val calendarDay = DateTimeFormatter.ofPattern("EEE", Locale.FRENCH)
 private val calendarMonth = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.FRENCH)
@@ -257,6 +259,49 @@ private fun RuleText(
     }
 }
 
+/** What starts the rule, or what stopped it. */
+internal fun ruleSummary(
+    rule: JsonObject,
+    catalog: HookRuleCatalog?,
+    zone: ZoneId = ZoneId.systemDefault(),
+): String {
+    val stopped = rule.list("blocks").firstOrNull()
+    val trigger = rule.obj("trigger")
+    return when {
+        stopped != null -> ruleBlockTitles[stopped.text("kind")] ?: "Arrêtée"
+        trigger.text("type") == "clock" -> recurrence(rule, zone)
+        else -> describeTrigger(trigger, catalog).let { "${it.first} · ${it.second}" }
+    }
+}
+
+internal fun ruleIcon(rule: JsonObject) =
+    when {
+        rule.list("blocks").isNotEmpty() -> CairnIcons.CirclePause
+        rule.obj("trigger").text("type") == "clock" -> CairnIcons.Clock
+        else -> CairnIcons.Bolt
+    }
+
+/** Whether a switch alone starts or stops the rule for this account. */
+internal fun canToggleRule(rule: JsonObject): Boolean {
+    val blocks = rule.list("blocks")
+    return if (blocks.isEmpty()) rule.allowed("disable")
+    else blocks.size == 1 && blocks.first().text("kind") == "disabled" && rule.allowed("enable")
+}
+
+/** Stops an active rule, or starts one that was disabled. */
+internal suspend fun toggleRule(vm: CairnViewModel, rule: JsonObject): JsonObject {
+    val id = rule.text("id")
+    val enabled = rule.list("blocks").isNotEmpty()
+    val saved: JsonObject =
+        vm.api.send(
+            "POST",
+            "/hook-rules/${segment(id)}/enabled",
+            ruleObject("ruleId" to JsonPrimitive(id), "enabled" to JsonPrimitive(enabled)),
+        )
+    Analytics.track("rule_toggled", mapOf("enabled" to enabled))
+    return saved
+}
+
 @Composable
 private fun EventRow(
     rule: JsonObject,
@@ -267,18 +312,6 @@ private fun EventRow(
     toggle: () -> Unit,
 ) {
     val blocks = rule.list("blocks")
-    val reason = blocks.firstOrNull().text("kind")
-    val clock = rule.obj("trigger").text("type") == "clock"
-    val subtitle =
-        when {
-            blocks.isNotEmpty() -> ruleBlockTitles[reason] ?: "Arrêtée"
-            clock -> recurrence(rule, zone)
-            else ->
-                describeTrigger(rule.obj("trigger"), catalog).let { "${it.first} · ${it.second}" }
-        }
-    val canToggle =
-        if (blocks.isEmpty()) rule.allowed("disable")
-        else blocks.size == 1 && reason == "disabled" && rule.allowed("enable")
     Row(
         Modifier.fillMaxWidth()
             .clickable(onClick = open)
@@ -291,17 +324,18 @@ private fun EventRow(
             color = MaterialTheme.colorScheme.secondaryContainer,
         ) {
             Icon(
-                when {
-                    blocks.isNotEmpty() -> CairnIcons.CirclePause
-                    clock -> CairnIcons.Clock
-                    else -> CairnIcons.Bolt
-                },
+                ruleIcon(rule),
                 null,
                 Modifier.padding(9.dp).size(18.dp),
             )
         }
-        RuleText(rule, subtitle, Modifier.weight(1f), blocks.isNotEmpty() && reason != "disabled")
-        if (canToggle)
+        RuleText(
+            rule,
+            ruleSummary(rule, catalog, zone),
+            Modifier.weight(1f),
+            blocks.isNotEmpty() && blocks.first().text("kind") != "disabled",
+        )
+        if (canToggleRule(rule))
             Switch(
                 checked = blocks.isEmpty(),
                 onCheckedChange = { toggle() },

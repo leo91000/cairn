@@ -1,0 +1,211 @@
+package build.cairn.app.ui
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import build.cairn.app.data.*
+import build.cairn.contracts.HookRuleCatalog
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+
+/** Finished conversations shown before the reader asks for all of them. */
+private const val RECENT_CONVERSATIONS = 5
+
+/** The agent's side of the Fil: its conversations, and the rules that start it. */
+@Composable
+internal fun AgentActivity(
+    vm: CairnViewModel,
+    state: Workspace,
+    agentId: String,
+    openChat: (String) -> Unit,
+    navigate: (String) -> Unit,
+) {
+    val live = rememberFilConversations(vm, state)
+    val deletion = rememberConversationDeletion(vm)
+    val everyChat = live.state?.chats?.filter { it.id !in deletion.hidden }
+    val browser =
+        rememberFeedBrowser(
+            vm,
+            state,
+            everyChat?.filter { it.agentId == agentId },
+            everyChat,
+            deletion,
+            openChat,
+            openConnections = { navigate("connections") },
+        )
+    val feed = browser.feed
+    val current = feed.forYou + feed.running + feed.waiting
+    var everything by rememberSaveable { mutableStateOf(false) }
+    val inset = Modifier.padding(start = 20.dp, end = 8.dp)
+    Column(Modifier.fillMaxWidth().testTag("agent-activity")) {
+        if (everyChat == null && live.error == null)
+            LinearProgressIndicator(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)
+            )
+        live.error?.let {
+            Text(
+                it,
+                Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        if (everyChat != null) {
+            SignalSection("Maintenant", current.size, inset)
+            if (current.isEmpty())
+                Note("Aucune conversation en cours.", Modifier.padding(horizontal = 20.dp))
+            AgentConversations(browser, current)
+        }
+        AgentRules(vm, agentId, navigate, inset)
+        if (feed.recent.isNotEmpty()) {
+            val more = !everything && feed.recent.size > RECENT_CONVERSATIONS
+            SignalSection(
+                "Terminées",
+                feed.recent.size,
+                inset,
+                action = "Tout voir".takeIf { more },
+                onAction = { everything = true },
+            )
+            AgentConversations(
+                browser,
+                if (more) feed.recent.take(RECENT_CONVERSATIONS) else feed.recent,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AgentConversations(browser: FeedBrowser, items: List<FeedItem>) {
+    items.forEachIndexed { index, item ->
+        key(item.key) {
+            FeedRow(
+                item,
+                { browser.open(item) },
+                onDelete = browser.delete(item),
+                now = browser.now,
+                onHold = { browser.hold(item) },
+                onMarkRead = { browser.markRead(listOf(item)) }.takeIf { item.readable },
+                onPress = item.chatId?.let { id -> { browser.press(id) } },
+                divider = index < items.lastIndex,
+                canReconnect = browser.canReconnect,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AgentRules(
+    vm: CairnViewModel,
+    agentId: String,
+    navigate: (String) -> Unit,
+    modifier: Modifier,
+) {
+    val scope = rememberCoroutineScope()
+    var rules by remember(agentId) { mutableStateOf<List<JsonObject>?>(null) }
+    var catalog by remember { mutableStateOf<HookRuleCatalog?>(null) }
+    var error by remember(agentId) { mutableStateOf<String?>(null) }
+    var toggling by remember { mutableStateOf<String?>(null) }
+    // A new round drops the answer of the read under way, older than the change just made.
+    var round by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        try {
+            catalog = vm.api.get("/hook-rules/catalog")
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            // Rules then name their event without its title.
+        }
+    }
+    Poll("agent-rules:$agentId:$round", 10_000) {
+        try {
+            val output: JsonObject = vm.api.get("/hook-rules?agentId=${segment(agentId)}")
+            rules = output.list("rules").map { it.jsonObject }
+            error = null
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            error = e.message ?: "Impossible de charger les règles."
+        }
+    }
+    fun toggle(rule: JsonObject) {
+        if (toggling != null) return
+        toggling = rule.text("id")
+        scope.launch {
+            try {
+                val saved = toggleRule(vm, rule)
+                rules = rules?.map {
+                    if (it.text("id") == saved.text("id")) it.toggled(saved) else it
+                }
+                error = null
+                round++
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                error = e.message ?: "Impossible de modifier la règle."
+            } finally {
+                toggling = null
+            }
+        }
+    }
+
+    val all = "rules?agent=${segment(agentId)}"
+    val listed = rules
+    SignalSection(
+        "Règles qui le lancent",
+        listed?.size,
+        modifier,
+        action = if (listed?.isEmpty() == true) "Ajouter" else "Gérer",
+        onAction = { navigate(all) },
+    )
+    Column(Modifier.padding(horizontal = 20.dp)) {
+        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        if (listed?.isEmpty() == true) Note("Aucune règle ne lance cet agent.")
+        listed.orEmpty().forEachIndexed { index, rule ->
+            val id = rule.text("id")
+            val blocks = rule.list("blocks")
+            key(id) {
+                if (index > 0) RowDivider()
+                SignalRow(
+                    rule.text("name"),
+                    ruleSummary(rule, catalog),
+                    leading = { RowMark(ruleIcon(rule)) },
+                    subtitleColor =
+                        if (blocks.isNotEmpty() && blocks.first().text("kind") != "disabled")
+                            MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    trailing =
+                        if (canToggleRule(rule)) {
+                            {
+                                Switch(
+                                    checked = blocks.isEmpty(),
+                                    onCheckedChange = { toggle(rule) },
+                                    enabled = toggling == null,
+                                    modifier =
+                                        Modifier.semantics {
+                                            contentDescription = "Activer ${rule.text("name")}"
+                                        },
+                                )
+                            }
+                        } else null,
+                ) {
+                    navigate("$all&rule=${segment(id)}")
+                }
+            }
+        }
+    }
+}
+
+/** The listed rule with what starting or stopping it changed. */
+private fun JsonObject.toggled(saved: JsonObject) =
+    JsonObject(this + saved.filterKeys { it in setOf("blocks", "allowed", "nextRun", "revision") })
+
+/** Whether one of the agent's conversations is running. */
+@Composable
+internal fun agentWorks(vm: CairnViewModel, state: Workspace, agentId: String): Boolean =
+    rememberFilConversations(vm, state).state?.chats.orEmpty().any {
+        it.agentId == agentId && it.lifecycle == "active" && it.status == "running"
+    }
