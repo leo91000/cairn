@@ -365,6 +365,16 @@ async function main() {
       return
     }
 
+    if (req.url === '/blocked-frames-late-content') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      // Distinct sites, so each blocked frame runs in its own process.
+      const framePort = new URL(crossOriginUrl).port
+      const blocked = Array.from({ length: 3 }, (_, index) => `http://site${index}.localhost:${framePort}/blocked-widget`)
+      const healthy = `${crossOriginUrl}/late-widget`
+      res.end(`<!doctype html><title>Late Content</title><script>setTimeout(() => { for (const src of ${JSON.stringify([...blocked, healthy])}) { const frame = document.createElement('iframe'); frame.src = src; frame.style = 'width:200px;height:100px'; document.body.append(frame) } }, 100); window.showLate = () => setTimeout(() => { const late = document.createElement('p'); late.id = 'late-main'; late.textContent = 'main ready now'; document.body.append(late) }, 300)</script>`)
+      return
+    }
+
     if (req.url === '/dense-frames') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       res.end(`<!doctype html><title>Dense Frames</title><iframe src="${crossOriginUrl}/many-links-widget" style="width:420px;height:320px"></iframe><iframe src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe>`)
@@ -439,6 +449,12 @@ async function main() {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       const inputs = Array.from({ length: 30 }, (_, index) => `<label for="field-${index}">Field ${index} ${'x'.repeat(40)}</label><input id="field-${index}">`).join('')
       res.end(`<!doctype html><title>Form Widget</title>${inputs}<button>Submit form</button>`)
+      return
+    }
+
+    if (req.url === '/late-widget') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Late Widget</title><script>setTimeout(() => { const late = document.createElement("p"); late.textContent = "frame ready now"; document.body.append(late) }, 2500)</script>')
       return
     }
 
@@ -979,6 +995,21 @@ async function main() {
       const blockedShot = await session1.rpc('tools/call', { name: 'browser_screenshot', arguments: {} })
       assert.equal(blockedShot.result?.isError, true, 'screenshot fails closed beside a blocked iframe')
       assert.match(JSON.stringify(blockedShot), /no screenshot was taken/, 'screenshot explains the unresponsive frame')
+
+      // Several blocked iframes neither hide content that appears elsewhere nor extend the wait.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/blocked-frames-late-content`, waitUntil: 'commit' } })
+      const lateFrame = await session1.rpc('tools/call', { name: 'browser_wait', arguments: { text: 'frame ready now', timeoutMs: 10000 } })
+      assert.equal(lateFrame.result?.isError, undefined, `late text in a healthy frame is found beside blocked iframes: ${JSON.stringify(lateFrame)}`)
+      for (const target of [{ text: 'main ready now' }, { selector: '#late-main' }]) {
+        await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { world: 'main', expression: '() => { document.querySelector("#late-main")?.remove(); window.showLate(); return true }' } })
+        const lateMain = await session1.rpc('tools/call', { name: 'browser_wait', arguments: { ...target, timeoutMs: 1500 } })
+        assert.equal(lateMain.result?.isError, undefined, `late main-page content is found beside blocked iframes: ${JSON.stringify(lateMain)}`)
+      }
+
+      const lateStarted = Date.now()
+      const lateMissing = await session1.rpc('tools/call', { name: 'browser_wait', arguments: { selector: '#never', timeoutMs: 500 } })
+      assert.match(JSON.stringify(lateMissing), /Timeout 500ms exceeded/, 'missing content still times out')
+      assert.ok(Date.now() - lateStarted < 1500, `blocked iframes do not extend the wait (${Date.now() - lateStarted}ms)`)
 
       // Downloads and uploads.
       const filesNav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/files` } })

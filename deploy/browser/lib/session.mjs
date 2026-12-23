@@ -1412,66 +1412,65 @@ export class BrowserSession {
     }
   }
 
-  async findVisibleSelectorLocator(page, selector) {
-    for (const candidate of this.frameTargets(page)) {
-      if (candidate !== page) {
-        if (candidate.isDetached?.() || (typeof candidate.page === 'function' && candidate.page() !== page))
-          continue
-        if (await this.frameVisibility(candidate) !== 'visible')
-          continue
+  // Whether the first match in the page or one of its frames is visible. A busy or detached
+  // target counts as "not yet"; an invalid selector throws.
+  async hasVisibleMatch(page, candidate, locate, limitMs) {
+    if (typeof candidate.locator !== 'function' && typeof candidate.getByText !== 'function')
+      return false
+    const locator = locate(candidate)
+    try {
+      if (typeof locator.count !== 'function') {
+        await locator.waitFor({ state: 'visible', timeout: limitMs })
+        return true
       }
 
-      if (typeof candidate.locator !== 'function')
-        continue
-      const locator = candidate.locator(selector).first()
-      if (typeof locator.count !== 'function')
-        return locator
-      try {
-        if (await withTimeout(locator.count(), FRAME_EVALUATION_TIMEOUT_MS, 'Selector lookup') === 0)
-          continue
-        if (typeof locator.isVisible === 'function' && !(await withTimeout(locator.isVisible(), FRAME_EVALUATION_TIMEOUT_MS, 'Visibility check')))
-          continue
-        return locator
-      }
-      catch (error) {
-        if (isDetachedFrameError(error) || /timed out after/.test(String(error?.message || '')))
-          continue
-        throw error
-      }
+      if (await withTimeout(locator.count(), limitMs, 'Element lookup') === 0)
+        return false
+      if (typeof locator.isVisible === 'function' && !(await withTimeout(locator.isVisible(), limitMs, 'Visibility check')))
+        return false
+      return candidate === page || await this.frameVisibility(candidate) === 'visible'
     }
-
-    return null
+    catch (error) {
+      if (isDetachedFrameError(error) || /timed out after/.test(String(error?.message || '')))
+        return false
+      throw error
+    }
   }
 
-  async findVisibleTextLocator(page, text) {
-    for (const candidate of this.frameTargets(page)) {
-      if (candidate !== page) {
-        if (candidate.isDetached?.() || (typeof candidate.page === 'function' && candidate.page() !== page))
+  // Polls the main page and every frame independently, so a blocked frame delays only itself.
+  async waitForVisibleMatch(page, locate, { timeoutMs, description }) {
+    const deadline = Date.now() + timeoutMs
+    const pendingFrames = new Set()
+    let frameMatched = false
+    let frameError = null
+    while (true) {
+      if (page.isClosed())
+        throw new Error('Active tab was closed while waiting.')
+      for (const frame of this.frameTargets(page)) {
+        if (frame === page || pendingFrames.has(frame))
           continue
-        if (await this.frameVisibility(candidate) !== 'visible')
-          continue
+        pendingFrames.add(frame)
+        this.hasVisibleMatch(page, frame, locate, FRAME_EVALUATION_TIMEOUT_MS)
+          .then((matched) => {
+            frameMatched ||= matched
+          }, (error) => {
+            frameError ??= error
+          })
+          .finally(() => pendingFrames.delete(frame))
       }
 
-      if (typeof candidate.getByText !== 'function')
-        continue
-      const locator = candidate.getByText(text).first()
-      if (typeof locator.count !== 'function')
-        return locator
-      try {
-        if (await withTimeout(locator.count(), FRAME_EVALUATION_TIMEOUT_MS, 'Text lookup') === 0)
-          continue
-        if (typeof locator.isVisible === 'function' && !(await withTimeout(locator.isVisible(), FRAME_EVALUATION_TIMEOUT_MS, 'Visibility check')))
-          continue
-        return locator
-      }
-      catch (error) {
-        if (isDetachedFrameError(error) || /timed out after/.test(String(error?.message || '')))
-          continue
-        throw error
-      }
+      // Always leaves the main page a real last check, even at the deadline.
+      const mainLimitMs = Math.max(100, Math.min(FRAME_EVALUATION_TIMEOUT_MS, deadline - Date.now()))
+      if (await this.hasVisibleMatch(page, page, locate, mainLimitMs) || frameMatched)
+        return
+      if (frameError)
+        throw frameError
+
+      const remaining = deadline - Date.now()
+      if (remaining <= 0)
+        throw new Error(`Timeout ${timeoutMs}ms exceeded waiting for ${description}.`)
+      await sleep(Math.min(100, remaining))
     }
-
-    return null
   }
 
   async navigate({ url, waitUntil = 'domcontentloaded', timeoutMs = 30000 }) {
@@ -1879,29 +1878,11 @@ export class BrowserSession {
     const page = await this.ensureOpen()
     this.dirty = true
     if (selector || text) {
-      const deadline = Date.now() + timeoutMs
-      while (true) {
-        if (page.isClosed())
-          throw new Error('Active tab was closed while waiting.')
-        const locator = selector
-          ? await this.findVisibleSelectorLocator(page, selector)
-          : await this.findVisibleTextLocator(page, text)
-        if (locator) {
-          if (typeof locator.isVisible === 'function')
-            break
-          await locator.waitFor({ state: 'visible', timeout: Math.max(1, deadline - Date.now()) })
-          break
-        }
-
-        const remaining = deadline - Date.now()
-        if (remaining <= 0) {
-          throw new Error(selector
-            ? `Timeout ${timeoutMs}ms exceeded waiting for selector ${selector}.`
-            : `Timeout ${timeoutMs}ms exceeded waiting for text ${JSON.stringify(text)}.`)
-        }
-
-        await sleep(Math.min(100, remaining))
-      }
+      await this.waitForVisibleMatch(
+        page,
+        candidate => (selector ? candidate.locator(selector) : candidate.getByText(text)).first(),
+        { timeoutMs, description: selector ? `selector ${selector}` : `text ${JSON.stringify(text)}` },
+      )
     }
     else if (urlContains) {
       await page.waitForURL(url => url.toString().includes(urlContains), { timeout: timeoutMs })
