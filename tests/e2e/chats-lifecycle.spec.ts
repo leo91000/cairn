@@ -1346,8 +1346,7 @@ test('deletion from another client removes the open transcript', async ({ page, 
 
 test('an explicit immediate result replaces the wait despite changed wording', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Check the review' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Check the review')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   const wakeup = {
     id: randomUUID(),
