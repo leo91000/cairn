@@ -16,16 +16,32 @@ fun ChatScreen(
     id: String?,
     initialAgent: String = MAIN_AGENT_ID,
     initialProject: String = "",
+    proposeAgent: Boolean = false,
     composerFocusRequest: Int = 0,
     openChat: (String) -> Unit,
     back: () -> Unit = {},
     create: () -> Unit = back,
+    leave: () -> Unit = back,
     openConnections: () -> Unit = {},
     openSettings: () -> Unit = {},
     openRules: () -> Unit = {},
+    initialDraft: String = "",
+    openDraft: (String) -> Unit = {},
 ) {
     val conversations = rememberFilConversations(vm, state)
-    key(id) {
+    val (draftKey, page) =
+        if (id != null) id to ""
+        else rememberNewDraft(vm, initialDraft, ConversationTarget(initialAgent, initialProject))
+    if (id == null) {
+        DisposableEffect(draftKey) {
+            vm.showDraft(draftKey)
+            onDispose { vm.hideDraft(draftKey) }
+        }
+        // Sent by the page this one replaced, as when the phone was turned meanwhile.
+        val sentTo = vm.sentDrafts[draftKey]
+        LaunchedEffect(sentTo) { if (sentTo != null) openChat(sentTo) }
+    }
+    key(id, page) {
         Box(Modifier.fillMaxSize().testTag("chat-page:$id").semantics { selected = true }) {
             ChatPage(
                 vm,
@@ -34,13 +50,18 @@ fun ChatScreen(
                 conversations,
                 initialAgent = initialAgent,
                 initialProject = initialProject,
+                proposeAgent = proposeAgent,
                 composerFocusRequest = composerFocusRequest,
                 openChat = openChat,
                 back = back,
                 create = create,
+                leave = leave,
                 openConnections = openConnections,
                 openSettings = openSettings,
                 openRules = openRules,
+                draftKey = draftKey,
+                page = page,
+                openDraft = openDraft,
             )
         }
     }

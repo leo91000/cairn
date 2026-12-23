@@ -406,7 +406,15 @@ abstract class ChatSwipeCases {
             title("Nouvelle conversation").assertExists()
             // The new page has no saved history path. Exercise both directions
             // through the drawer after composing the saved chat.
-            switchTo("Chat récent")
+            title("Nouvelle conversation").performClick()
+            compose.onNodeWithText("Changer de conversation").performClick()
+            compose
+                .onNode(
+                    hasText("Chat récent") and
+                        hasAnyAncestor(hasTestTag("conversation-list-drawer"))
+                )
+                .performClick()
+            waitForChat("Chat récent")
             compose.onNodeWithContentDescription("Conversations").performClick()
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
             title("Nouvelle conversation").assertExists()

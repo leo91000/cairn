@@ -306,7 +306,7 @@ abstract class UnifiedHeaderCases {
                     choose = {},
                     diskWait = build.cairn.contracts.DiskWait(false, "Titan", "2.15"),
                 ) {
-                    RoundAction("Panneau de la conversation", CairnIcons.PanelRight) {}
+                    PanelAction("Designer", "designer", working = true) {}
                 }
             }
         }
@@ -394,7 +394,7 @@ abstract class UnifiedHeaderCases {
                     requester = ChatRequester("parent", "Bilan de la semaine"),
                     openRequester = { opened = it },
                 ) {
-                    RoundAction("Panneau de la conversation", CairnIcons.PanelRight) {}
+                    PanelAction("Designer", "designer", working = false) {}
                 }
             }
         }
@@ -426,9 +426,9 @@ abstract class UnifiedHeaderCases {
                         .isNotEmpty()
                 }
                 compose.onNodeWithText("Cairn").assertDoesNotExist()
-                assertTopsUnderSystemInsets(compose.onNodeWithTag("installation-header"))
+                assertTopsUnderSystemInsets(compose.onNodeWithTag("fil-header"))
                 compose.onNodeWithContentDescription("Rechercher").assertIsDisplayed()
-                compose.onNodeWithContentDescription("Compte et paramètres").assertIsDisplayed()
+                compose.onNodeWithContentDescription("Fil · Tous les projets").assertIsDisplayed()
                 compose
                     .onNode(installationHeader("Maison"))
                     .assert(
@@ -440,6 +440,7 @@ abstract class UnifiedHeaderCases {
                     .performClick()
                 waitText("Connexion")
                 compose.onNodeWithText("Propriétaire").assertExists()
+                compose.onNodeWithText("Compte Cairn").assertExists()
                 compose.onNodeWithText("Réglages de l’installation").assertExists()
                 compose.onNodeWithText("Agent · projet").assertDoesNotExist()
                 capture("fil-connection-sheet")
@@ -561,7 +562,7 @@ abstract class UnifiedHeaderCases {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                assertTopsUnderSystemInsets(compose.onNodeWithTag("installation-header"))
+                assertTopsUnderSystemInsets(compose.onNodeWithTag("fil-header"))
                 assertTrue("The initial refresh has completed", !vm.state.value.busy)
             } finally {
                 release.countDown()

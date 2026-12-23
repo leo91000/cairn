@@ -1,8 +1,10 @@
 package build.cairn.app.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
@@ -14,6 +16,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -25,9 +28,12 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathBuilder
 import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -335,7 +341,7 @@ internal fun SignalChip(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
-            Modifier.height(36.dp)
+            Modifier.heightIn(min = 36.dp)
                 .clip(CircleShape)
                 .background(if (selected) ink else Color.Transparent)
                 .border(
@@ -458,6 +464,7 @@ internal data class DockItem(val route: String, val label: String, val icon: Ima
 internal val DockItems =
     listOf(
         DockItem("fil", "Fil", CairnIcons.Home),
+        DockItem("agents", "Agents", SignalIcons.Agents),
         DockItem("rules", "Règles", CairnIcons.Orbit),
         DockItem("atelier", "Réglages", CairnIcons.Gear),
     )
@@ -474,6 +481,9 @@ internal data class FilAttention(val needsYou: Int = 0, val toRead: Int = 0) {
                 )
                 .joinToString(" · ")
 }
+
+/** What the Fil asks for, shown wherever a control leads back to the conversations. */
+internal val LocalFilAttention = compositionLocalOf { FilAttention() }
 
 internal fun filAttention(feed: Feed) = FilAttention(toRead = feed.unread.size)
 
@@ -497,7 +507,10 @@ internal fun FilNavigationBadge(attention: FilAttention, content: @Composable ()
     }
 }
 
-/** Floating ink dock with the three destinations and the always-available "new" action. */
+/**
+ * Floating dock in the composer's material: the field that starts a conversation above the four
+ * destinations. The field folds away while the reader scrolls down.
+ */
 @Composable
 internal fun CairnDock(
     selected: String,
@@ -505,63 +518,122 @@ internal fun CairnDock(
     create: () -> Unit,
     modifier: Modifier = Modifier,
     attention: FilAttention = FilAttention(),
+    agent: DockAgent? = null,
+    showField: Boolean = true,
 ) {
-    Row(
-        modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    Surface(
+        modifier
+            .fillMaxWidth()
+            .wrapContentWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .widthIn(max = 560.dp)
+            .fillMaxWidth()
+            .testTag("dock"),
+        shape = RoundedCornerShape(26.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)),
+        shadowElevation = 6.dp,
     ) {
-        Row(
-            Modifier.weight(1f)
-                .height(60.dp)
-                .clip(CircleShape)
-                .background(signal.dock)
-                .padding(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            DockItems.forEach { item ->
-                val on = item.route == selected
-                Row(
-                    Modifier.weight(if (on) 1.35f else 1f)
-                        .fillMaxHeight()
-                        .clip(CircleShape)
-                        .background(
-                            if (on) MaterialTheme.colorScheme.primary else Color.Transparent
-                        )
-                        .selectable(on, role = Role.Tab) { navigate(item.route) },
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    // Label once: the icon names the tab until the selected tab shows its text.
-                    FilNavigationBadge(if (item.route == "fil") attention else FilAttention()) {
-                        Icon(
-                            item.icon,
-                            if (on) null else item.label,
-                            Modifier.size(22.dp),
-                            tint = if (on) MaterialTheme.colorScheme.onPrimary else signal.onDock,
-                        )
-                    }
-                    if (on) {
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            item.label,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            maxLines = 1,
-                        )
+        Column(Modifier.padding(4.dp)) {
+            AnimatedVisibility(showField) { DockField(agent, create) }
+            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).height(IntrinsicSize.Min)) {
+                DockItems.forEach { item ->
+                    DockTab(
+                        item,
+                        item.route == selected,
+                        if (item.route == "fil") attention else FilAttention(),
+                        Modifier.weight(1f),
+                    ) {
+                        navigate(item.route)
                     }
                 }
             }
         }
-        RoundAction(
-            "Nouvelle conversation",
-            CairnIcons.Plus,
-            container = MaterialTheme.colorScheme.primary,
-            content = MaterialTheme.colorScheme.onPrimary,
-            outlined = false,
-            size = 60.dp,
-            onClick = create,
+    }
+}
+
+/** The agent a new conversation starts with. */
+internal data class DockAgent(val name: String, val id: String)
+
+@Composable
+private fun DockField(agent: DockAgent?, create: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(role = Role.Button, onClick = create)
+            .clearAndSetSemantics {
+                contentDescription = "Nouvelle conversation"
+                role = Role.Button
+                onClick {
+                    create()
+                    true
+                }
+            }
+            .padding(start = 10.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (agent != null) {
+            AgentAvatar(agent.name, agent.id, 28.dp)
+            Spacer(Modifier.width(10.dp))
+        }
+        Text(
+            if (agent != null) "Confier une tâche à ${agent.name}…" else "Confier une tâche…",
+            Modifier.weight(1f),
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Box(
+            Modifier.padding(start = 8.dp)
+                .size(40.dp)
+                .background(MaterialTheme.colorScheme.primary, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                CairnIcons.Up,
+                null,
+                Modifier.size(20.dp),
+                tint = MaterialTheme.colorScheme.onPrimary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DockTab(
+    item: DockItem,
+    selected: Boolean,
+    attention: FilAttention,
+    modifier: Modifier,
+    open: () -> Unit,
+) {
+    val tint =
+        if (selected) MaterialTheme.colorScheme.primary
+        else MaterialTheme.colorScheme.onSurfaceVariant
+    Column(
+        modifier
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(22.dp))
+            .background(if (selected) MaterialTheme.colorScheme.surface else Color.Transparent)
+            .selectable(selected, role = Role.Tab, onClick = open)
+            .padding(vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+    ) {
+        // The icon names the tab, so the visible label is not announced twice.
+        FilNavigationBadge(attention) {
+            Icon(item.icon, item.label, Modifier.size(21.dp), tint = tint)
+        }
+        Text(
+            item.label,
+            Modifier.clearAndSetSemantics {},
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -569,6 +641,34 @@ internal fun CairnDock(
 // ---------- Extra icons, same stroke family as CairnIcons ----------
 
 internal object SignalIcons {
+    val Agents =
+        line("agents") {
+            moveTo(9f, 11f)
+            arcToRelative(3.5f, 3.5f, 0f, true, false, 0f, -7f)
+            arcToRelative(3.5f, 3.5f, 0f, true, false, 0f, 7f)
+            moveTo(2.5f, 20f)
+            verticalLineToRelative(-1f)
+            arcToRelative(5f, 5f, 0f, false, true, 5f, -5f)
+            horizontalLineToRelative(3f)
+            arcToRelative(5f, 5f, 0f, false, true, 5f, 5f)
+            verticalLineToRelative(1f)
+            moveTo(16f, 4.3f)
+            arcToRelative(3.5f, 3.5f, 0f, false, true, 0f, 6.4f)
+            moveTo(18.5f, 14.4f)
+            arcToRelative(5f, 5f, 0f, false, true, 3f, 4.6f)
+            verticalLineToRelative(1f)
+        }
+
+    val List =
+        line("list") {
+            moveTo(4f, 7f)
+            horizontalLineToRelative(16f)
+            moveTo(4f, 12f)
+            horizontalLineToRelative(16f)
+            moveTo(4f, 17f)
+            horizontalLineToRelative(9f)
+        }
+
     fun line(name: String, width: Float = 1.8f, draw: PathBuilder.() -> Unit) =
         ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)
             .apply {

@@ -1,27 +1,52 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
+import build.cairn.app.analytics.Analytics
+import build.cairn.app.analytics.PostHogOptions
 import build.cairn.app.data.*
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.*
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+
+/** The conversation the server creates. */
+private const val CREATED = "7da5b743-0a48-5bb1-ae65-2edd832fe2ce"
 
 /** Journeys through the redesigned home, search, new conversation, rules and settings. */
 @RunWith(RobolectricTestRunner::class)
@@ -34,6 +59,12 @@ class SignalJourneyTest {
     }
 
     @get:Rule val compose = createComposeRule()
+    private var pressBack: () -> Unit = {}
+    /** Android ended the app in the background, then the reader came back to it. */
+    private var endProcess: () -> CairnViewModel = { error("No journey") }
+    private var inputMode: InputModeManager? = null
+    /** The target of a notification just opened. */
+    private var notification by mutableStateOf("")
 
     private val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
     private val now = System.currentTimeMillis()
@@ -104,6 +135,10 @@ class SignalJourneyTest {
             ),
         )
 
+    @Volatile private var listedAgents = listOf(main, designer)
+    /** Null while the server cannot list them. */
+    @Volatile private var listedProjects: List<Project>? = listOf(manager, site)
+
     @org.junit.Before
     fun prepare() {
         val app = ApplicationProvider.getApplicationContext<Application>()
@@ -131,12 +166,40 @@ class SignalJourneyTest {
     private fun json(body: String) =
         MockResponse().setHeader("Content-Type", "application/json").setBody(body)
 
+    /**
+     * Each journey opens two clients. Their idle threads would otherwise last a minute, and enough
+     * journeys in a row reach the machine's thread limit: a request then never gets its answer.
+     */
+    private fun briefClient() =
+        OkHttpClient.Builder()
+            .dispatcher(
+                okhttp3.Dispatcher(
+                    ThreadPoolExecutor(0, Int.MAX_VALUE, 1, TimeUnit.SECONDS, SynchronousQueue())
+                )
+            )
+            .build()
+
     private fun journey(
         claudeConnected: Boolean = true,
         liveEvents: List<ChatEvent> = emptyList(),
         feedChats: List<Chat> = chats,
+        usableAgents: List<String>? = null,
+        /** Holds the answer to a sent message until it opens. */
+        accept: java.util.concurrent.CountDownLatch? = null,
+        /** Holds the creation of a conversation until it opens. */
+        create: java.util.concurrent.CountDownLatch? = null,
+        /** How many messages the server refuses first. */
+        refused: java.util.concurrent.atomic.AtomicInteger =
+            java.util.concurrent.atomic.AtomicInteger(),
+        refusal: Int = 400,
+        /** The new conversation as the server reads it back. */
+        reread: () -> Chat? = { null },
+        restoration: StateRestorationTester? = null,
         body: (CairnViewModel) -> Unit,
     ) {
+        // Only a member has a limited list of agents.
+        fun asReader(fixture: String) =
+            if (usableAgents == null) fixture else fixture.replace("\"owner\"", "\"member\"")
         MockWebServer().use { server ->
             server.dispatcher =
                 object : Dispatcher() {
@@ -144,22 +207,28 @@ class SignalJourneyTest {
                         val path = request.path!!.substringBefore('?')
                         calls += Triple(request.method!!, request.path!!, request.body.readUtf8())
                         return when {
-                            path == "/api/installations" -> json(beaconInstallationsFixture())
-                            path == "/api/account/session" -> json(beaconAccountFixture("fixture"))
+                            path == "/api/installations" ->
+                                json(asReader(beaconInstallationsFixture()))
+                            path == "/api/account/session" ->
+                                json(asReader(beaconAccountFixture("fixture")))
                             path == "/api/installations/fixture/api/agents" ->
                                 json(
                                     wireJson.encodeToString(
-                                        build.cairn.contracts.ListAgentsOutput(
-                                            listOf(main, designer)
-                                        )
+                                        build.cairn.contracts.ListAgentsOutput(listedAgents)
                                     )
                                 )
                             path == "/api/installations/fixture/api/projects" ->
+                                listedProjects?.let {
+                                    json(
+                                        wireJson.encodeToString(
+                                            build.cairn.contracts.ListProjectsOutput(it)
+                                        )
+                                    )
+                                } ?: json("""{"error":"Indisponible"}""").setResponseCode(500)
+                            usableAgents != null && path.endsWith("/api/usable-agents") ->
                                 json(
                                     wireJson.encodeToString(
-                                        build.cairn.contracts.ListProjectsOutput(
-                                            listOf(manager, site)
-                                        )
+                                        build.cairn.contracts.UsableAgentsOutput(usableAgents)
                                     )
                                 )
                             path == "/api/installations/fixture/api/schedule/preview" ->
@@ -176,7 +245,8 @@ class SignalJourneyTest {
                             path == "/api/installations/fixture/api/chats/stream" ->
                                 stream(LiveState(chats = feedChats))
                             path == "/api/installations/fixture/api/chats" &&
-                                request.method == "POST" ->
+                                request.method == "POST" -> {
+                                create?.await(30, TimeUnit.SECONDS)
                                 json(
                                     wireJson.encodeToString(
                                         Chat(
@@ -185,6 +255,7 @@ class SignalJourneyTest {
                                         )
                                     )
                                 )
+                            }
                             path.startsWith("/api/installations/fixture/api/chats/") &&
                                 path.endsWith("/stream") -> {
                                 val id =
@@ -194,7 +265,7 @@ class SignalJourneyTest {
                                 stream(
                                     LiveState(
                                         chat =
-                                            chats.find { it.id == id }
+                                            feedChats.find { it.id == id }
                                                 ?: Chat(
                                                     id = id,
                                                     agentId =
@@ -206,12 +277,19 @@ class SignalJourneyTest {
                                 )
                             }
                             path.startsWith("/api/installations/fixture/api/chats/") &&
-                                path.endsWith("/messages") ->
-                                json(
-                                    wireJson.encodeToString(
-                                        ChatMessage(id = "00000000-0000-4000-8000-000000000089")
+                                path.endsWith("/messages") -> {
+                                accept?.await(30, TimeUnit.SECONDS)
+                                if (refused.getAndDecrement() > 0)
+                                    json("""{"error":"Refusé"}""").setResponseCode(refusal)
+                                else
+                                    json(
+                                        wireJson.encodeToString(
+                                            ChatMessage(id = "00000000-0000-4000-8000-000000000089")
+                                        )
                                     )
-                                )
+                            }
+                            path == "/api/installations/fixture/api/chats/$CREATED" ->
+                                json(reread()?.let { wireJson.encodeToString(it) } ?: "{}")
                             path == "/api/installations/fixture/api/accounts" ->
                                 json(
                                     "{\"accounts\":[{\"id\":\"a\",\"provider\":\"codex\",\"name\":\"Pro\",\"state\":\"ready\",\"remainingPercent\":64.0,\"stale\":false}" +
@@ -255,23 +333,59 @@ class SignalJourneyTest {
                         }
                     }
                 }
-            val vm =
+            val vault = MemoryVault()
+            fun workspace() =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    MemoryVault(),
+                    vault,
                     beaconOrigin = "",
-                )
-            compose.setContent {
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
+                ) { origin, installationId ->
+                    CairnApi(origin, vault, briefClient(), installationId)
                 }
-                CairnTheme("light") { CairnApp(vm = vm) }
+            // Not observed: only a composition started after the process ended sees the next one.
+            var vm = workspace()
+            endProcess = {
+                vm.api.closeStreams()
+                vm = workspace()
+                checkNotNull(restoration).emulateSavedInstanceStateRestore()
+                vm
             }
+            val content: @Composable () -> Unit = {
+                LaunchedEffect(vm) {
+                    vm.state.first { it.ready }
+                    try {
+                        if (vm.state.value.installation == null)
+                            vm.connect(server.url("/").toString())
+                    } catch (e: ApiException) {
+                        // The workspace stays open without the lists the server refused.
+                        if (listedProjects != null) throw e
+                    }
+                }
+                pressBack =
+                    checkNotNull(LocalOnBackPressedDispatcherOwner.current)
+                        .onBackPressedDispatcher::onBackPressed
+                CompositionLocalProvider(
+                    LocalInputModeManager provides (inputMode ?: LocalInputModeManager.current)
+                ) {
+                    CairnTheme("light") {
+                        CairnApp(
+                            vm = vm,
+                            targetChat = notification,
+                            targetCacheScope =
+                                if (notification.isEmpty()) ""
+                                else server.url("/").toString() + "fixture",
+                            consumedTarget = { notification = "" },
+                        )
+                    }
+                }
+            }
+            if (restoration != null) restoration.setContent(content)
+            else compose.setContent(content)
             try {
                 compose.waitUntil(30000) {
                     vm.state.value.installation != null && !vm.state.value.busy
                 }
+                assertEquals(usableAgents, vm.state.value.usableAgents)
                 body(vm)
             } finally {
                 runCatching { vm.api }.getOrNull()?.closeStreams()
@@ -285,6 +399,11 @@ class SignalJourneyTest {
                 .onAllNodesWithText(value, substring = substring)
                 .fetchSemanticsNodes()
                 .isNotEmpty()
+        }
+
+    private fun waitTag(tag: String) =
+        compose.waitUntil(15000) {
+            compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
         }
 
     private fun waitDescription(value: String, substring: Boolean = false) =
@@ -322,7 +441,7 @@ class SignalJourneyTest {
     @Test
     fun `finished rows retain their completion status for accessibility`() =
         journey(feedChats = listOf(chats.last().copy(status = "succeeded"))) {
-            waitText("Récent")
+            waitText("Récentes")
             compose.onNodeWithTag("fil-section-recent").performClick()
             waitText("Relecture de la PR")
             compose
@@ -347,8 +466,8 @@ class SignalJourneyTest {
                 )
         ) {
             waitText("Attendre le quota")
-            compose.onNodeWithTag("fil-section-waiting").assertTextContains("En attente")
-            compose.onNodeWithText("En attente de quota").assertExists()
+            compose.onNodeWithTag("fil-section-waiting").assertTextContains("Prévues")
+            compose.onNodeWithText("En attente de quota · Agent").assertExists()
             compose.onNodeWithTag("fil-section-live").assertDoesNotExist()
             compose
                 .onAllNodesWithTag("chat-working-avatar", useUnmergedTree = true)
@@ -408,7 +527,7 @@ class SignalJourneyTest {
     @Test
     fun `fil groups what needs the user, live work and recent conversations`() = journey {
         waitText("Choisir la pagination")
-        compose.onNodeWithTag("fil-section-needs_you").assertTextContains("Besoin de vous")
+        compose.onNodeWithTag("fil-section-needs_you").assertTextContains("À traiter")
         compose.onNodeWithText("Répondre").assertExists()
         compose.onNodeWithTag("fil-section-live").assertTextContains("En cours")
         compose
@@ -425,6 +544,9 @@ class SignalJourneyTest {
         compose
             .onNodeWithTag("agent-working")
             .assert(hasContentDescription("Agent principal réfléchit"))
+        compose
+            .onNodeWithContentDescription("Panneau de la conversation")
+            .assert(hasStateDescription("Agent principal travaille"))
         compose.onNodeWithContentDescription("Conversations").performClick()
         compose
             .onNode(hasText("Fil") and hasAnyAncestor(hasTestTag("conversation-list-drawer")))
@@ -504,17 +626,1273 @@ class SignalJourneyTest {
         }
 
     @Test
+    fun `fil shows one kind of conversation, then all of them again`() = journey {
+        waitText("Choisir la pagination")
+        compose
+            .onNodeWithTag("fil-filters")
+            .onChildren()
+            .filterToOne(hasText("Récentes"))
+            .performClick()
+        // A chosen chip opens its section even though it is folded in the whole list.
+        waitText("Relecture de la PR")
+        compose.onNodeWithTag("fil-section-needs_you").assertDoesNotExist()
+        compose.onNodeWithTag("fil-section-live").assertDoesNotExist()
+
+        compose
+            .onNodeWithTag("fil-filters")
+            .onChildren()
+            .filterToOne(hasText("Tout"))
+            .performClick()
+        waitTag("fil-section-needs_you")
+        compose.onNodeWithText("Relecture de la PR").assertDoesNotExist()
+    }
+
+    @Test
+    fun `a project narrows the fil and becomes the new conversation's project`() =
+        journey(
+            feedChats =
+                chats.mapIndexed { index, chat ->
+                    chat.copy(
+                        projectId = "e11e98cf-45bf-5364-83b7-7606435a2154".takeIf { index == 0 }
+                    )
+                }
+        ) {
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodesWithText("Refonte de l’application")
+                    .fetchSemanticsNodes()
+                    .isEmpty()
+            }
+            compose.onNodeWithText("Choisir la pagination").assertExists()
+            compose.onNodeWithContentDescription("Fil · Site vitrine").assertExists()
+
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            compose
+                .onNode(
+                    hasContentDescription("Projet : Site vitrine") and
+                        hasAnyAncestor(hasTestTag("composer-target"))
+                )
+                .assertExists()
+        }
+
+    @Test
+    fun `a project the default agent may not use proposes one that may`() {
+        listedAgents =
+            listOf(
+                main.copy(access = checkNotNull(main.access).copy(projects = listOf(manager.id))),
+                designer,
+            )
+        journey(feedChats = chats.map { it.copy(projectId = site.id) }) {
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Site vitrine")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            compose.onNodeWithContentDescription("Agent : Designer").assertExists()
+            compose
+                .onNode(
+                    hasContentDescription("Projet : Site vitrine") and
+                        hasAnyAncestor(hasTestTag("composer-target"))
+                )
+                .assertExists()
+        }
+    }
+
+    @Test
+    fun `a conversation opened before the agents load keeps the shown project`() {
+        listedAgents = emptyList()
+        journey(feedChats = chats.map { it.copy(projectId = site.id) }) { vm ->
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Site vitrine")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+
+            listedAgents =
+                listOf(
+                    main.copy(
+                        access = checkNotNull(main.access).copy(projects = listOf(manager.id))
+                    ),
+                    designer,
+                )
+            compose.runOnIdle { vm.perform { refresh() } }
+            waitDescription("Agent : Designer")
+            compose
+                .onNode(
+                    hasContentDescription("Projet : Site vitrine") and
+                        hasAnyAncestor(hasTestTag("composer-target"))
+                )
+                .assertExists()
+        }
+    }
+
+    @Test
+    fun `an agent chosen before the projects load is never replaced`() {
+        val restoration = StateRestorationTester(compose)
+        listedAgents =
+            listOf(
+                main.copy(access = checkNotNull(main.access).copy(projects = listOf(manager.id))),
+                designer,
+            )
+        journey(
+            feedChats = chats.map { it.copy(projectId = site.id) },
+            restoration = restoration,
+        ) {
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Site vitrine")
+            listedProjects = null
+            val vm = endProcess()
+            waitDescription("Fil · Tous les projets")
+
+            compose.onNodeWithContentDescription("Agents").performClick()
+            waitDescription("Discuter avec cet agent")
+            compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+            waitDescription("Agent : Agent principal")
+            waitDescription("Projet : Projet")
+
+            listedProjects = listOf(manager, site)
+            compose.runOnIdle { vm.perform { refresh() } }
+            waitDescription("Projet : Tous les projets")
+            compose.onNodeWithContentDescription("Agent : Agent principal").assertExists()
+        }
+    }
+
+    @Test
+    fun `a message written before the projects load still goes to the shown project`() {
+        val restoration = StateRestorationTester(compose)
+        listedAgents =
+            listOf(
+                main.copy(access = checkNotNull(main.access).copy(projects = listOf(manager.id))),
+                designer,
+            )
+        journey(
+            feedChats = chats.map { it.copy(projectId = site.id) },
+            restoration = restoration,
+        ) {
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Site vitrine")
+            listedProjects = null
+            val vm = endProcess()
+            waitDescription("Fil · Tous les projets")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitDescription("Agent : Agent")
+            compose.onNode(hasSetTextAction()).performTextInput("Refaire la page d’accueil")
+            compose.onNodeWithContentDescription("Fermer").performClick()
+            waitTag("fil")
+
+            listedProjects = listOf(manager, site)
+            compose.runOnIdle { vm.perform { refresh() } }
+            waitDescription("Fil · Site vitrine")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("new-conversation-draft")
+            compose.onNodeWithTag("new-conversation-draft").performClick()
+            waitField("Refaire la page d’accueil")
+            waitDescription("Agent : Designer")
+            compose
+                .onNode(
+                    hasContentDescription("Projet : Site vitrine") and
+                        hasAnyAncestor(hasTestTag("composer-target"))
+                )
+                .assertExists()
+        }
+    }
+
+    @Test
+    fun `deleting the shown project shows and proposes every project again`() {
+        listedProjects = listOf(site)
+        journey(feedChats = chats.map { it.copy(projectId = site.id) }) { vm ->
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Site vitrine")
+            listedProjects = emptyList()
+            compose.runOnIdle { vm.perform { refresh() } }
+            waitDescription("Fil · Tous les projets")
+
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitDescription("Projet : Tous les projets")
+            compose.onNode(hasSetTextAction()).performTextInput("Bonjour")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats")
+            val sent = calls.first { it.first == "POST" && it.second.endsWith("/api/chats") }.third
+            assertNull(
+                wireJson
+                    .parseToJsonElement(sent)
+                    .jsonObject["projectId"]
+                    ?.jsonPrimitive
+                    ?.contentOrNull
+            )
+        }
+    }
+
+    @Test
+    fun `a first message keeps its project while the projects are not loaded`() {
+        listedProjects = null
+        journey { vm ->
+            waitText("Choisir la pagination")
+            compose.runOnIdle {
+                vm.chatDrafts[newDraftKey()] = siteDraft("Reprendre la page d’accueil")
+            }
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("new-conversation-draft")
+            compose.onNodeWithTag("new-conversation-draft").performClick()
+            waitField("Reprendre la page d’accueil")
+            compose.onNodeWithContentDescription("Projet : Tous les projets").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats")
+            val sent = calls.first { it.first == "POST" && it.second.endsWith("/api/chats") }.third
+            assertEquals(
+                site.id,
+                wireJson.parseToJsonElement(sent).jsonObject["projectId"]?.jsonPrimitive?.content,
+            )
+        }
+    }
+
+    @Test
+    fun `an unsent first message can be picked up from another new conversation`() = journey { vm ->
+        waitText("Choisir la pagination")
+        compose.runOnIdle {
+            vm.chatDrafts[newDraftKey()] = siteDraft("Reprendre la page d’accueil")
+        }
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitTag("new-conversation-draft")
+        compose.onNode(hasSetTextAction()).performTextInput("Autre idée")
+        compose.onNodeWithTag("new-conversation-draft").performClick()
+        compose.waitUntil(15000) {
+            compose
+                .onAllNodes(hasSetTextAction() and hasText("Reprendre la page d’accueil"))
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        compose.onNodeWithContentDescription("Agent : Designer").assertExists()
+        // The message left behind is kept the same way.
+        compose.onNodeWithTag("new-conversation-draft").assertTextContains("Autre idée")
+        compose.onNodeWithContentDescription("Fermer").performClick()
+        waitTag("fil")
+    }
+
+    @Test
+    fun `a new conversation closes onto the page it unfolded from`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Règles").performClick()
+        waitSelected("Règles")
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitTag("composer-target")
+        compose.onNodeWithContentDescription("Fermer").performClick()
+        waitSelected("Règles")
+    }
+
+    @Test
+    fun `settings stay reachable after following their link to the agents`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Réglages").performClick()
+        waitTag("settings-home-title")
+        compose
+            .onNode(hasText("Agents") and hasAnyAncestor(hasTestTag("dock")).not())
+            .performScrollTo()
+            .performClick()
+        waitSelected("Agents")
+        compose.onNodeWithContentDescription("Réglages").performClick()
+        waitTag("settings-home-title")
+        waitSelected("Réglages")
+        compose.onNodeWithContentDescription("Fil").performClick()
+        waitText("Choisir la pagination")
+    }
+
+    @Test
+    fun `a page linked from the agents stays in their tab`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitDescription("Discuter avec cet agent")
+        compose.onNodeWithText("Designer").performClick()
+        waitText("Règles utilisant cet agent ›")
+        compose.onNodeWithText("Règles utilisant cet agent ›").performClick()
+        waitSelected("Agents")
+        compose.onNodeWithContentDescription("Fil").performClick()
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitSelected("Agents")
+        // The open tab goes back one page at a time.
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitText("Règles utilisant cet agent ›")
+    }
+
+    @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `changing tabs never drops an unsaved agent`() = journey {
+        fun tab(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
+        waitText("Choisir la pagination")
+        tab("Agents")
+        waitDescription("Discuter avec cet agent")
+        compose.onNodeWithText("Designer").performClick()
+        waitText("Identité & instructions")
+        compose.onNodeWithText("Identité & instructions").performScrollTo().performClick()
+        waitField("Designer")
+        compose
+            .onNode(hasSetTextAction() and hasText("Designer"))
+            .performTextReplacement("Atelier graphique")
+
+        tab("Fil")
+        waitText("Choisir la pagination")
+        tab("Agents")
+        waitField("Atelier graphique")
+
+        // Leaving its section, then the agent itself, asks first.
+        tab("Agents")
+        waitText("Règles utilisant cet agent ›")
+        tab("Agents")
+        waitText("Quitter sans enregistrer ?")
+    }
+
+    @Test
+    fun `settings stay reachable after finding the agents by search`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Réglages").performClick()
+        waitTag("settings-home-title")
+        compose.onNodeWithContentDescription("Rechercher dans les réglages").performClick()
+        waitTag("settings-search-input")
+        compose.onNodeWithTag("settings-search-input").performTextInput("assistant modele")
+        waitText("Espace de travail · Liste et édition des agents")
+        compose.onNodeWithText("Espace de travail · Liste et édition des agents").performClick()
+        waitSelected("Agents")
+        waitDescription("Discuter avec cet agent")
+        compose.onNodeWithContentDescription("Réglages").performClick()
+        waitSelected("Réglages")
+        waitTag("settings-home-title")
+    }
+
+    @Test
+    fun `a search result shows the agents, not the page left open in their tab`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitDescription("Discuter avec cet agent")
+        compose.onNodeWithText("Designer").performClick()
+        waitText("Règles utilisant cet agent ›")
+        compose.onNodeWithText("Règles utilisant cet agent ›").performClick()
+        waitSelected("Agents")
+        compose.onNodeWithContentDescription("Fil").performClick()
+        waitText("Choisir la pagination")
+
+        compose.onNodeWithContentDescription("Rechercher").performClick()
+        compose.waitUntil(15000) {
+            compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(hasSetTextAction()).performTextInput("Agent princ")
+        val result = hasText("Agent principal") and hasClickAction()
+        compose.waitUntil(15000) {
+            compose.onAllNodes(result).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onAllNodes(result).onLast().performClick()
+        waitDescription("Discuter avec cet agent")
+        waitSelected("Agents")
+        // The tab now keeps the list; the page left open is one step back.
+        compose.onNodeWithContentDescription("Fil").performClick()
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitDescription("Discuter avec cet agent")
+    }
+
+    @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `a link to the agents drops neither editor`() = journey {
+        fun tab(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
+        fun rename(agent: String, name: String) {
+            compose.onNodeWithText(agent).performClick()
+            waitText("Identité & instructions")
+            compose.onNodeWithText("Identité & instructions").performScrollTo().performClick()
+            waitField(agent)
+            compose.onNode(hasSetTextAction() and hasText(agent)).performTextReplacement(name)
+        }
+        waitText("Choisir la pagination")
+        tab("Agents")
+        waitDescription("Discuter avec cet agent")
+        rename("Designer", "Atelier graphique")
+        tab("Réglages")
+        waitTag("settings-home-title")
+        compose
+            .onNode(hasText("Agents") and hasClickAction() and isSelectable().not())
+            .performScrollTo()
+            .performClick()
+        waitDescription("Discuter avec cet agent")
+        rename("Agent principal", "Chef")
+        tab("Fil")
+        waitText("Choisir la pagination")
+        tab("Agents")
+        waitField("Chef")
+
+        tab("Agents")
+        waitText("Règles utilisant cet agent ›")
+        tab("Agents")
+        waitText("Quitter sans enregistrer ?")
+        compose.onNodeWithText("Quitter").performClick()
+        waitDescription("Discuter avec cet agent")
+        compose.runOnUiThread { pressBack() }
+        waitField("Atelier graphique")
+    }
+
+    @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `an older page of a new conversation follows its newer text`() = journey {
+        fun tab(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
+        waitText("Choisir la pagination")
+        tab("Agents")
+        waitDescription("Discuter avec cet agent")
+        compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+        waitTag("composer-target")
+        compose.onNode(hasSetTextAction()).performTextInput("Version 1")
+        tab("Fil")
+        waitText("Choisir la pagination")
+
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitField("Version 1")
+        compose.onNode(hasSetTextAction()).performTextReplacement("Version 2")
+        compose.onNodeWithContentDescription("Fermer").performClick()
+        waitText("Choisir la pagination")
+        tab("Agents")
+        waitField("Version 2")
+        // It writes the draft again.
+        compose.onNode(hasSetTextAction()).performTextReplacement("Version 3")
+        compose.onNodeWithContentDescription("Fermer").performClick()
+        waitDescription("Discuter avec cet agent")
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitField("Version 3")
+    }
+
+    @Test
+    fun `closing while the first message leaves neither moves the reader nor keeps it`() {
+        val accept = java.util.concurrent.CountDownLatch(1)
+        journey(accept = accept) { vm ->
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            compose.onNode(hasSetTextAction()).performTextInput("Déjà envoyé")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall(
+                "POST",
+                "/api/installations/fixture/api/chats/7da5b743-0a48-5bb1-ae65-2edd832fe2ce/messages",
+            )
+            compose.onNodeWithContentDescription("Fermer").performClick()
+            waitTag("fil")
+            accept.countDown()
+            compose.waitUntil(15000) { compose.runOnIdle { !vm.state.value.busy } }
+            waitSelected("Fil")
+            compose.runOnIdle { assertEquals(emptyList<String>(), kept(vm)) }
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            compose.onNodeWithText("Déjà envoyé").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun `sending a kept message again stays in the conversation already created`() =
+        journey(refused = java.util.concurrent.atomic.AtomicInteger(1)) { vm ->
+            fun posts(end: String) =
+                calls.filter { it.first == "POST" && it.second.endsWith(end) }.map { it.third }
+            waitText("Choisir la pagination")
+            compose.runOnIdle { vm.chatDrafts[newDraftKey()] = siteDraft("Page d’accueil") }
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            compose.onNode(hasSetTextAction()).performTextInput("À renvoyer")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats/")
+            compose.waitUntil(15000) { compose.runOnIdle { !vm.state.value.busy } }
+            compose.onNodeWithContentDescription("Fermer").performClick()
+            waitTag("fil")
+
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitField("À renvoyer")
+            // The other drafts stay within reach.
+            compose.onNodeWithTag("new-conversation-draft").performClick()
+            waitField("Page d’accueil")
+            compose.onNodeWithTag("new-conversation-draft").performClick()
+            waitField("À renvoyer")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                posts("/messages").size == 2
+            }
+            assertEquals(1, posts("/api/chats").size)
+            val ids =
+                posts("/messages").map {
+                    wireJson.parseToJsonElement(it).jsonObject["id"]?.jsonPrimitive?.content
+                }
+            assertEquals(ids[0], ids[1])
+        }
+
+    @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `a page left as its message goes out starts another conversation`() {
+        val accept = java.util.concurrent.CountDownLatch(1)
+        journey(accept = accept) { vm ->
+            fun chats() = calls.count { it.first == "POST" && it.second.endsWith("/api/chats") }
+            fun rail(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
+            waitText("Choisir la pagination")
+            rail("Agents")
+            waitDescription("Discuter avec cet agent")
+            compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+            waitTag("composer-target")
+            compose.onNode(hasSetTextAction()).performTextInput("Premier")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats/$CREATED/messages")
+
+            // The message is accepted while the page is still fading out.
+            compose.mainClock.autoAdvance = false
+            rail("Fil")
+            compose.mainClock.advanceTimeByFrame()
+            accept.countDown()
+            val limit = System.currentTimeMillis() + 15000
+            while (vm.state.value.busy && System.currentTimeMillis() < limit) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(10)
+            }
+            compose.onAllNodesWithTag("composer-target").assertCountEquals(1)
+            compose.mainClock.autoAdvance = true
+            waitText("Choisir la pagination")
+
+            rail("Agents")
+            waitTag("composer-target")
+            compose.onNode(hasSetTextAction()).performTextInput("Second")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                chats() == 2
+            }
+        }
+    }
+
+    /** Sends a first message the server refuses with a 409, then sends it again. */
+    private fun sendAgain(
+        reread: (String) -> Chat,
+        check: (chats: Int, ids: List<String?>) -> Unit,
+    ) {
+        fun posts(end: String) =
+            calls.filter { it.first == "POST" && it.second.endsWith(end) }.map { it.third }
+        fun ids() =
+            posts("/messages").map {
+                wireJson.parseToJsonElement(it).jsonObject["id"]?.jsonPrimitive?.content
+            }
+        journey(
+            refused = java.util.concurrent.atomic.AtomicInteger(1),
+            refusal = 409,
+            reread = { reread(ids().first().orEmpty()) },
+        ) { vm ->
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            compose.onNode(hasSetTextAction()).performTextInput("À renvoyer")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("GET", "/api/installations/fixture/api/chats/$CREATED")
+            compose.waitUntil(15000) { compose.runOnIdle { !vm.state.value.busy } }
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                posts("/messages").size == 2
+            }
+            check(posts("/api/chats").size, ids())
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `a notification that shows the fil leaves the tabs as they are`() = journey {
+        fun rail(name: String) = compose.onNode(hasText(name) and isSelectable())
+        waitText("Choisir la pagination")
+        rail("Agents").performClick()
+        waitDescription("Discuter avec cet agent")
+        compose.runOnIdle { notification = INSTALLATION_NOTIFICATION_TARGET }
+        waitText("Choisir la pagination")
+        compose.onNodeWithText("Choisir la pagination").performClick()
+        waitTag("chat-page:${chats.first().id}")
+        rail("Fil").assertIsSelected()
+        rail("Agents").performClick()
+        waitDescription("Discuter avec cet agent")
+    }
+
+    @Test
+    fun `filtering the fil reports neither a project nor a title`() = journey { vm ->
+        waitText("Choisir la pagination")
+        val client = OkHttpClient()
+        try {
+            Analytics.configure(
+                vm.state.value.origin.toHttpUrl(),
+                PostHogOptions(apiKey = "fixture"),
+                client,
+            )
+            compose
+                .onNodeWithTag("fil-filters")
+                .onChildren()
+                .filterToOne(hasText("Récentes"))
+                .performClick()
+            waitText("Relecture de la PR")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            compose.waitForIdle()
+            Analytics.client.flushNow()
+
+            val sent =
+                calls
+                    .filter { "/analytics/posthog/batch" in it.second }
+                    .flatMap {
+                        wireJson.parseToJsonElement(it.third).jsonObject["batch"]!!.jsonArray
+                    }
+                    .map { it.jsonObject }
+                    .associate {
+                        it["event"]!!.jsonPrimitive.content to it["properties"]!!.jsonObject
+                    }
+            assertEquals("recent", sent["fil_filtered"]!!["section"]!!.jsonPrimitive.content)
+            assertEquals("true", sent["fil_project_filtered"]!!["filtered"]!!.jsonPrimitive.content)
+            val payload = sent.values.joinToString()
+            listOf(site.id, site.name, "Relecture de la PR").forEach {
+                assertFalse(it, it in payload)
+            }
+        } finally {
+            Analytics.client.close()
+        }
+    }
+
+    @Test
+    fun `a recent pair starts the conversation with its agent and project`() =
+        journey(
+            feedChats =
+                chats.mapIndexed { index, chat ->
+                    if (index == 0) chat.copy(projectId = site.id) else chat
+                }
+        ) {
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitDescription("Récent : Designer · Site vitrine")
+            compose.onNodeWithContentDescription("Récent : Designer · Site vitrine").performClick()
+            compose.onNode(hasSetTextAction()).performTextInput("Bonjour")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats")
+            val sent =
+                calls
+                    .first { it.first == "POST" && it.second.endsWith("/api/chats") }
+                    .third
+                    .let {
+                        wireJson.parseToJsonElement(it).jsonObject
+                    }
+            assertEquals(designer.id, sent["agentId"]?.jsonPrimitive?.content)
+            assertEquals(site.id, sent["projectId"]?.jsonPrimitive?.content)
+        }
+
+    @Test
+    fun `a conversation shows how many others are to read`() =
+        journey(
+            feedChats =
+                chats +
+                    Chat(
+                        id = CREATED,
+                        title = "Bilan",
+                        agentName = "Agent principal",
+                        unread = true,
+                        status = "succeeded",
+                        execution =
+                            ConversationExecution(
+                                chatId = CREATED,
+                                status = "succeeded",
+                                finishedAt = now - 30_000,
+                            ),
+                        updatedAt = now - 30_000,
+                    )
+        ) {
+            waitText("Choisir la pagination")
+            compose.onNodeWithText("Choisir la pagination").performClick()
+            waitTag("chat-page:${chats.first().id}")
+            waitDescription("Conversations")
+            waitDescription("1 à lire")
+        }
+
+    @Test
+    fun `an agent added elsewhere is there when its page opens`() = journey {
+        waitText("Choisir la pagination")
+        listedAgents = listedAgents + designer.copy(id = CREATED, name = "Ajouté ailleurs")
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitText("Ajouté ailleurs")
+    }
+
+    @Test
+    fun `a message whose conversation was deleted starts another`() =
+        sendAgain({ Chat(id = CREATED, lifecycle = "deleted") }) { chats, ids ->
+            assertEquals(2, chats)
+            assertEquals(2, ids.distinct().size)
+        }
+
+    @Test
+    fun `a message returned unsent goes out again as a new one`() =
+        sendAgain({
+            Chat(
+                id = CREATED,
+                lifecycle = "active",
+                messages = listOf(ChatMessage(id = it, status = "cancelled", returnedTo = "me")),
+            )
+        }) { chats, ids ->
+            assertEquals(1, chats)
+            assertEquals(2, ids.distinct().size)
+        }
+
+    @Test
+    fun `a message whose delivery is unconfirmed keeps its identifier`() =
+        sendAgain({
+            Chat(
+                id = CREATED,
+                lifecycle = "active",
+                messages = listOf(ChatMessage(id = it, status = "cancelled")),
+            )
+        }) { chats, ids ->
+            assertEquals(1, chats)
+            assertEquals(1, ids.distinct().size)
+        }
+
+    @Test
+    fun `turning the phone during the first send still opens its conversation`() {
+        val accept = java.util.concurrent.CountDownLatch(1)
+        val restoration = StateRestorationTester(compose)
+        journey(accept = accept, restoration = restoration) { vm ->
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            compose.onNode(hasSetTextAction()).performTextInput("Déjà envoyé")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats/$CREATED/messages")
+            restoration.emulateSavedInstanceStateRestore()
+            waitTag("composer-target")
+            accept.countDown()
+            waitCall("GET", "/api/installations/fixture/api/chats/$CREATED/stream")
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithTag("composer-target").fetchSemanticsNodes().isEmpty()
+            }
+            compose.runOnIdle { assertEquals(emptyList<String>(), kept(vm)) }
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `a page closed while its conversation is created sends again in it`() {
+        val accept = java.util.concurrent.CountDownLatch(1)
+        journey(create = accept, refused = java.util.concurrent.atomic.AtomicInteger(1)) { vm ->
+            fun posts(end: String) =
+                calls.filter { it.first == "POST" && it.second.endsWith(end) }.map { it.third }
+            fun rail(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
+            waitText("Choisir la pagination")
+            rail("Agents")
+            waitDescription("Discuter avec cet agent")
+            compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+            waitTag("composer-target")
+            compose.onNode(hasSetTextAction()).performTextInput("À renvoyer")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats")
+            rail("Fil")
+            waitText("Choisir la pagination")
+            accept.countDown()
+            compose.waitUntil(15000) { compose.runOnIdle { !vm.state.value.busy } }
+
+            rail("Agents")
+            waitField("À renvoyer")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                posts("/messages").size == 2
+            }
+            assertEquals(1, posts("/api/chats").size)
+            val ids =
+                posts("/messages").map {
+                    wireJson.parseToJsonElement(it).jsonObject["id"]?.jsonPrimitive?.content
+                }
+            assertEquals(ids[0], ids[1])
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `rules opened from a conversation stay in their tab`() = journey {
+        fun rail(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
+        waitText("Refonte de l’application")
+        compose.onNodeWithText("Refonte de l’application").performClick()
+        waitDescription("Conversations")
+        compose.onNodeWithContentDescription("Conversations").performClick()
+        waitTag("conversation-list-drawer")
+        compose
+            .onNode(hasText("Règles") and hasAnyAncestor(hasTestTag("conversation-list-drawer")))
+            .performClick()
+        waitDescription("Rechercher une règle")
+        compose.onNodeWithContentDescription("Rechercher une règle").performClick()
+        compose.waitUntil(15000) {
+            compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(hasSetTextAction()).performTextInput("Veille")
+        rail("Fil")
+        waitText("Choisir la pagination")
+        rail("Règles")
+        waitField("Veille")
+        compose.runOnUiThread { pressBack() }
+        waitText("Choisir la pagination")
+    }
+
+    @Test
+    fun `tapping the fil on the fil leaves it as it is`() = journey {
+        waitText("Choisir la pagination")
+        compose
+            .onNodeWithTag("fil-filters")
+            .onChildren()
+            .filterToOne(hasText("Récentes"))
+            .performClick()
+        waitText("Relecture de la PR")
+        repeat(2) { compose.onNodeWithContentDescription("Fil").performClick() }
+        compose.onNodeWithText("Relecture de la PR").assertExists()
+        compose.onNodeWithTag("fil-section-needs_you").assertDoesNotExist()
+    }
+
+    private fun kept(vm: CairnViewModel) = vm.chatDrafts.values.filter { it.kept }.map { it.text }
+
+    @Test
+    fun `the actions of a conversation without account still open it`() =
+        journey(
+            feedChats =
+                listOf(
+                    chats
+                        .first()
+                        .copy(pendingQuestions = 0, status = "running", accountRequired = "claude")
+                )
+        ) {
+            waitText("Reconnecter")
+            compose.onNodeWithText("Choisir la pagination").performTouchInput { longClick() }
+            waitTag("fil-actions")
+            compose.onNodeWithText("Ouvrir la conversation").performScrollTo().performClick()
+            waitDescription("Titre de la conversation : Choisir la pagination")
+        }
+
+    @Test
+    @Config(qualifiers = "w780dp-h320dp-land-mdpi")
+    fun `every tab fits beside a phone on its side`() = journey {
+        waitTag("fil")
+        for (tab in listOf("Fil", "Agents", "Règles", "Réglages")) compose
+            .onNode(hasText(tab) and isSelectable())
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+        compose.onNode(hasText("Réglages") and isSelectable()).performClick()
+        waitTag("settings-home-title")
+    }
+
+    @Test
+    fun `a suspended conversation does not look at work`() =
+        journey(
+            feedChats =
+                listOf(
+                    chats[1].copy(
+                        suspendedByExclusive =
+                            build.cairn.contracts.ExclusiveReservation(
+                                id = "reservation",
+                                nodeId = "node",
+                                ownerChatId = "owner",
+                                reason = "Build",
+                                state = "acquired",
+                            )
+                    )
+                )
+        ) {
+            waitText("Refonte de l’application")
+            compose.onNodeWithText("Refonte de l’application").performClick()
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(
+                        hasStateDescription("Suspendue (exclusivité)") and
+                            hasAnyAncestor(hasTestTag("conversation-header")),
+                        useUnmergedTree = true,
+                    )
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose
+                .onNodeWithContentDescription("Panneau de la conversation")
+                .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
+        }
+
+    @Test
+    fun `the draft written last comes back first`() = journey { vm ->
+        waitText("Choisir la pagination")
+        fun main(text: String) =
+            build.cairn.app.data.ChatDraft(
+                text = text,
+                target = build.cairn.app.data.ConversationTarget(main.id, ""),
+            )
+        compose.runOnIdle {
+            vm.chatDrafts["new:1"] = main("Premier")
+            vm.chatDrafts["new:2"] = main("Second")
+        }
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitField("Second")
+        compose.onNodeWithTag("new-conversation-draft").performClick()
+        waitField("Premier")
+        compose.onNode(hasSetTextAction()).performTextReplacement("Premier, repris")
+        compose.onNodeWithContentDescription("Fermer").performClick()
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitField("Premier, repris")
+    }
+
+    @Test
+    fun `closing twice in a row keeps the page behind`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitTag("composer-target")
+        compose.mainClock.autoAdvance = false
+        val close =
+            compose
+                .onNodeWithContentDescription("Fermer")
+                .fetchSemanticsNode()
+                .config[androidx.compose.ui.semantics.SemanticsActions.OnClick]
+                .action!!
+        compose.runOnUiThread {
+            close()
+            close()
+        }
+        compose.mainClock.autoAdvance = true
+        waitSelected("Fil")
+        waitText("Choisir la pagination")
+    }
+
+    private val manyQuestions =
+        List(30) {
+            Chat(
+                id = "question-$it",
+                title = "Question $it",
+                agentId = designer.id,
+                pendingQuestions = 1,
+                updatedAt = now - it * 60_000,
+            )
+        }
+
+    @Test
+    fun `a focused row stays between the header and the dock`() {
+        // Rows only take the focus of a keyboard.
+        inputMode =
+            object : InputModeManager {
+                override val inputMode = InputMode.Keyboard
+
+                override fun requestInputMode(inputMode: InputMode) = false
+            }
+        journey(feedChats = manyQuestions) {
+            fun bounds(tag: String) = compose.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
+            fun question(index: Int) =
+                compose.onNode(hasText("Question $index") and hasRequestFocusAction())
+            waitText("Question 0")
+            val dock = bounds("dock")
+            val behind =
+                (0 until 30).first {
+                    val row =
+                        compose.onAllNodes(hasText("Question $it") and hasRequestFocusAction())
+                    row.fetchSemanticsNodes().firstOrNull()?.let { node ->
+                        node.positionInRoot.y + node.size.height > dock.top + 1
+                    } ?: false
+                }
+            question(behind).performSemanticsAction(SemanticsActions.RequestFocus)
+            compose.waitForIdle()
+            question(behind).assertIsFocused()
+            val low = question(behind).fetchSemanticsNode()
+            assertTrue(low.positionInRoot.y + low.size.height <= bounds("dock").top + 1)
+
+            compose.onNodeWithTag("fil").performScrollToIndex(12)
+            compose.waitForIdle()
+            val header = bounds("fil-header")
+            val above =
+                (0 until 30).first {
+                    compose
+                        .onAllNodes(hasText("Question $it") and hasRequestFocusAction())
+                        .fetchSemanticsNodes()
+                        .firstOrNull()
+                        ?.let { node -> node.positionInRoot.y + node.size.height > 0 } ?: false
+                }
+            question(above).performSemanticsAction(SemanticsActions.RequestFocus)
+            compose.waitForIdle()
+            question(above).assertIsFocused()
+            assertTrue(question(above).fetchSemanticsNode().positionInRoot.y >= header.bottom - 1)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w640dp-h900dp-mdpi")
+    fun `a press between the header controls opens nothing and the dock is centred`() =
+        journey(feedChats = manyQuestions) {
+            waitText("Question 0")
+            val page = compose.onNodeWithTag("fil").fetchSemanticsNode().boundsInRoot
+            val dock = compose.onNodeWithTag("dock").fetchSemanticsNode().boundsInRoot
+            assertEquals(page.center.x, dock.center.x, 1f)
+
+            compose.onNodeWithTag("fil").performScrollToIndex(12)
+            val header = compose.onNodeWithTag("fil-header").fetchSemanticsNode().boundsInRoot
+            compose.onNodeWithTag("fil-header").performTouchInput {
+                click(Offset(width * .2f, header.height / 2))
+            }
+            compose.waitForIdle()
+            compose.onNodeWithTag("fil-header").assertExists()
+            waitSelected("Fil")
+            // A screen reader reads the header first, although it is drawn over the list.
+            compose
+                .onNodeWithTag("fil-header")
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.TraversalIndex, -1f))
+        }
+
+    @Test
+    fun `the dock field folds while the fil scrolls down and comes back`() =
+        journey(
+            feedChats =
+                List(30) {
+                    Chat(
+                        id = "question-$it",
+                        title = "Question $it",
+                        agentId = designer.id,
+                        pendingQuestions = 1,
+                        projectId = site.id.takeIf { _ -> it == 0 },
+                        updatedAt = now - it * 60_000,
+                    )
+                }
+        ) {
+            fun field() =
+                compose
+                    .onAllNodesWithContentDescription("Nouvelle conversation")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            waitText("Question 0")
+            compose.onNodeWithTag("fil").performTouchInput { swipeUp() }
+            compose.waitUntil(15000) { !field() }
+            compose.onNodeWithTag("fil").performTouchInput { swipeDown() }
+            compose.waitUntil(15000) { field() }
+
+            // A list too short to scroll never leaves without its field.
+            compose.onNodeWithTag("fil").performTouchInput { swipeUp() }
+            compose.waitUntil(15000) { !field() }
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            compose.waitUntil(15000) { field() }
+            compose.onNodeWithText("Question 0").assertExists()
+        }
+
+    @Test
+    fun `a message for a deleted agent opens with another one`() = journey { vm ->
+        waitText("Choisir la pagination")
+        compose.runOnIdle {
+            vm.chatDrafts[newDraftKey()] =
+                build.cairn.app.data.ChatDraft(
+                    text = "Ne pas perdre",
+                    target = build.cairn.app.data.ConversationTarget("gone", ""),
+                )
+        }
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitTag("new-conversation-draft")
+        compose.onNodeWithTag("new-conversation-draft").performClick()
+        waitField("Ne pas perdre")
+        waitDescription("Agent : Agent principal")
+    }
+
+    @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `the rail never writes one unsent message over another`() = journey { vm ->
+        val designer = newDraftKey()
+        waitText("Choisir la pagination")
+        compose.runOnIdle {
+            vm.chatDrafts[designer] = siteDraft("Message B")
+        }
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitTag("new-conversation-draft")
+        compose.onNode(hasSetTextAction()).performTextInput("Message A")
+        compose.onNodeWithTag("new-conversation-draft").performClick()
+        waitField("Message B")
+
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitField("Message A")
+        compose.runOnIdle { assertEquals("Message B", vm.chatDrafts[designer]?.text) }
+    }
+
+    private fun siteDraft(text: String) =
+        build.cairn.app.data.ChatDraft(
+            text = text,
+            target = build.cairn.app.data.ConversationTarget(designer.id, site.id),
+        )
+
+    @Test
+    fun `an agent chosen from its page keeps the message meant for another one aside`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitTag("composer-target")
+        compose.onNode(hasSetTextAction()).performTextInput("Pour le designer")
+        compose.onNodeWithContentDescription("Agent : Agent principal").performClick()
+        compose.onNodeWithText("Designer").performClick()
+        compose.onNodeWithContentDescription("Fermer").performClick()
+        waitText("Choisir la pagination")
+
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitDescription("Discuter avec cet agent")
+        compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+        waitDescription("Agent : Agent principal")
+        compose.onNodeWithTag("new-conversation-draft").assertTextContains("Pour le designer")
+        compose.onNodeWithTag("new-conversation-draft").performClick()
+        waitField("Pour le designer")
+        compose.onNodeWithContentDescription("Agent : Designer").assertExists()
+        compose.onNodeWithContentDescription("Fermer").performClick()
+        waitSelected("Agents")
+    }
+
+    @Test
+    fun `a message for an agent no longer allowed opens with an allowed one`() =
+        journey(usableAgents = listOf(designer.id)) { vm ->
+            waitText("Choisir la pagination")
+            compose.runOnIdle {
+                vm.chatDrafts[newDraftKey()] =
+                    build.cairn.app.data.ChatDraft(
+                        text = "Ne pas perdre",
+                        target = build.cairn.app.data.ConversationTarget(main.id, manager.id),
+                        created = "conversation-of-the-old-agent",
+                    )
+            }
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("new-conversation-draft")
+            compose.onNodeWithTag("new-conversation-draft").performClick()
+            waitField("Ne pas perdre")
+            waitDescription("Agent : Designer")
+            waitDescription("Projet : Tous les projets")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats/7da5b743")
+            assertEquals(1, calls.count { it.first == "POST" && it.second.endsWith("/api/chats") })
+        }
+
+    @Test
+    fun `a project keeps the question a member answers through another project`() =
+        journey(
+            usableAgents = listOf(designer.id),
+            feedChats =
+                listOf(
+                    Chat(
+                        id = "parent",
+                        title = "Refaire le site",
+                        agentId = designer.id,
+                        projectId = site.id,
+                        updatedAt = now,
+                    ),
+                    Chat(
+                        id = "child",
+                        title = "Exposer l’API",
+                        agentId = main.id,
+                        projectId = manager.id,
+                        pendingQuestions = 1,
+                        updatedAt = now,
+                        requester =
+                            build.cairn.contracts.ChatRequester(
+                                chatId = "parent",
+                                title = "Refaire le site",
+                            ),
+                    ),
+                ),
+        ) {
+            waitText("Répondre")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Cairn") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Cairn")
+            compose.onNodeWithTag("fil-section-needs_you").assertExists()
+            compose.onNodeWithText("Répondre").assertExists()
+        }
+
+    @Test
+    fun `changing the agent keeps a project it may use`() =
+        journey(feedChats = chats.map { it.copy(projectId = site.id) }) {
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Site vitrine")
+            compose.onNodeWithContentDescription("Agents").performClick()
+            waitDescription("Discuter avec cet agent")
+            compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+            waitTag("composer-target")
+            compose.onNodeWithContentDescription("Agent : Agent principal").performClick()
+            compose.onNodeWithText("Designer").performClick()
+            compose.onNodeWithContentDescription("Agent : Designer").assertExists()
+            compose
+                .onNode(
+                    hasContentDescription("Projet : Site vitrine") and
+                        hasAnyAncestor(hasTestTag("composer-target"))
+                )
+                .assertExists()
+        }
+
+    private fun waitField(text: String) =
+        compose.waitUntil(15000) {
+            compose
+                .onAllNodes(hasSetTextAction() and hasText(text))
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+
+    private fun waitSelected(tab: String) =
+        compose.waitUntil(15000) {
+            compose
+                .onAllNodes(hasContentDescription(tab) and isSelected())
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+
+    @Test
     fun `new conversation chooses the agent and project on screen`() = journey {
         waitText("Choisir la pagination")
         compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
-        waitText("On lance quoi ?")
-        compose.onNodeWithTag("new-conversation").assertExists()
+        waitTag("composer-target")
+        compose.onNodeWithTag("new-conversation-target").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Agent : Agent principal").performClick()
+        compose.onNodeWithTag("new-conversation-target").assertExists()
         // The main agent may use every project.
         compose.onNodeWithText("Cairn").assertExists()
         compose.onNodeWithText("Designer").performClick()
         // The designer's access policy only allows the site project.
         compose.onNodeWithText("Cairn").assertDoesNotExist()
         compose.onNodeWithText("Site vitrine").performClick()
+        // The project ends the choice; the composer keeps showing it.
+        compose.onNodeWithTag("new-conversation-target").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Agent : Designer").assertExists()
+        compose
+            .onNode(
+                hasContentDescription("Projet : Site vitrine") and
+                    hasAnyAncestor(hasTestTag("composer-target"))
+            )
+            .assertExists()
         compose.onNode(hasSetTextAction()).performTextInput("Préparer la nouvelle page d’accueil")
         capture("new-conversation-light")
         compose.onNodeWithContentDescription("Envoyer").performClick()

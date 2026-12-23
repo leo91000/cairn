@@ -2,9 +2,11 @@ package build.cairn.app.ui
 
 import android.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import org.junit.Assert.*
 import org.junit.Test
@@ -19,6 +21,7 @@ class ChatSwipeDeviceTest : ChatSwipeCases() {
         val bounds = composer.fetchSemanticsNode().boundsInRoot
         assertTrue(bounds.height > 80 * compose.density.density)
         val root = compose.onRoot()
+        awaitDrawnFrame()
         val before = root.captureToImage().asAndroidBitmap()
         history.performScrollToIndex(12)
         compose.waitForIdle()
@@ -51,5 +54,19 @@ class ChatSwipeDeviceTest : ChatSwipeCases() {
             "Expected unblurred text below the field, found $sharpPixels high-contrast pixels",
             sharpPixels > 10,
         )
+    }
+
+    /**
+     * The first frame of a conversation compiles its shaders, which can take over two seconds on an
+     * emulator without a GPU. A screenshot gives up after two, so let that frame reach the screen.
+     */
+    private fun awaitDrawnFrame() {
+        val drawn = AtomicBoolean()
+        val view = (compose.onRoot().fetchSemanticsNode().root as ViewRootForTest).view
+        compose.runOnUiThread {
+            view.viewTreeObserver.registerFrameCommitCallback { drawn.set(true) }
+            view.invalidate()
+        }
+        compose.waitUntil(15_000) { drawn.get() }
     }
 }

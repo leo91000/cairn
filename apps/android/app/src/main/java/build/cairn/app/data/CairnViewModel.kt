@@ -1,6 +1,10 @@
 package build.cairn.app.data
 
 import android.app.Application
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import build.cairn.app.BuildConfig
@@ -93,6 +97,7 @@ data class Workspace(
     /** Agents a member may use; null for the owner, who uses every agent (ADR-0075). */
     val usableAgents: List<String>? = null,
     val projects: List<Project> = emptyList(),
+    val projectsLoaded: Boolean = false,
     val skills: List<Skill> = emptyList(),
     val transportRoute: String = "relay",
     val protocolError: String? = null,
@@ -102,6 +107,10 @@ data class Workspace(
 
     val isOwner: Boolean
         get() = installation?.role == InstallationRole.Owner
+
+    /** Null until the projects load: an empty list then means that there are none. */
+    val knownProjects: List<Project>?
+        get() = projects.takeIf { projectsLoaded || it.isNotEmpty() }
 }
 
 class CairnViewModel
@@ -181,8 +190,15 @@ internal constructor(
         chatDrafts.remove(chatId)?.let { files.discard(it.attachments) }
     }
 
-    fun canSaveChatDraft(key: String): Boolean =
-        key !in deletedChatDrafts && state.value.session.authenticated && !state.value.signingOut
+    /** The installation and account whose drafts are kept; a page left from another writes none. */
+    var draftScope = ""
+        private set
+
+    fun canSaveChatDraft(key: String, scope: String): Boolean =
+        scope == draftScope &&
+            key !in deletedChatDrafts &&
+            state.value.session.authenticated &&
+            !state.value.signingOut
 
     /**
      * The first message of a conversation this device just created, handed to its screen so the
@@ -191,10 +207,80 @@ internal constructor(
      */
     val firstMessages = mutableMapOf<String, FirstMessage>()
 
-    private fun clearDrafts() {
+    /** Drafts of the first messages being sent: no other page may pick them up meanwhile. */
+    var sendingDrafts by mutableStateOf(emptySet<String>())
+        private set
+
+    /** Changes when a send moved on after its page closed: a reopened page follows its draft. */
+    var draftRevision by mutableIntStateOf(0)
+        private set
+
+    suspend fun sendingDraft(key: String, send: suspend () -> Unit) {
+        sendingDrafts += key
+        try {
+            send()
+        } finally {
+            sendingDrafts -= key
+        }
+    }
+
+    /**
+     * What a first message already reached, so sending it again, even from another page, neither
+     * creates another conversation nor repeats the message.
+     */
+    fun draftProgress(key: String, open: Boolean, change: (ChatDraft) -> ChatDraft) {
+        val held = chatDrafts[key] ?: return
+        chatDrafts[key] = change(held).copy(page = held.page.takeIf { open }.orEmpty())
+        if (!open) draftRevision++
+    }
+
+    /** Forgets the message just sent, whether or not its page is still open. */
+    fun draftSent(key: String, text: String, open: Boolean) {
+        val held = chatDrafts[key]?.takeIf { it.text.trim() == text } ?: return
+        chatDrafts[key] =
+            held.copy(
+                text = "",
+                attachments = emptyList(),
+                rejected = emptyList(),
+                editing = null,
+                submissionId = "",
+                submissionKey = "",
+                page = held.page.takeIf { open }.orEmpty(),
+                created = null,
+            )
+        if (!open) draftRevision++
+    }
+
+    /** How many pages show each draft: a page fading out may overlap the next one. */
+    private val shownDrafts = mutableMapOf<String, Int>()
+
+    /** Conversations whose first message left after another page of the same draft took over. */
+    val sentDrafts = androidx.compose.runtime.mutableStateMapOf<String, String>()
+
+    fun showDraft(key: String) {
+        shownDrafts[key] = (shownDrafts[key] ?: 0) + 1
+    }
+
+    fun hideDraft(key: String) {
+        val left = (shownDrafts[key] ?: 1) - 1
+        if (left > 0) shownDrafts[key] = left
+        else {
+            shownDrafts -= key
+            sentDrafts.remove(key)
+        }
+    }
+
+    fun draftSentTo(key: String, chatId: String) {
+        if (key in shownDrafts) sentDrafts[key] = chatId
+    }
+
+    private fun clearDrafts(scope: String? = null) {
+        // A sign-out that fails leaves the same pages open, still writing theirs.
+        if (scope != null) draftScope = scope
         chatDrafts.values.forEach { files.discard(it.attachments) }
         chatDrafts.clear()
         deletedChatDrafts.clear()
+        sentDrafts.clear()
     }
 
     val notifications = NotificationPreferences(application)
@@ -457,7 +543,7 @@ internal constructor(
         routeCollection?.cancel()
         routeCollection = null
         clearReads()
-        clearDrafts()
+        clearDrafts(notificationScope)
         if (mcpSignIn.value != null) mcpSignIn.value = McpSignIn(null)
 
         if (forgetSession) {
@@ -1187,6 +1273,7 @@ internal constructor(
             mutable.update {
                 it.copy(
                     projects = updated.projects,
+                    projectsLoaded = true,
                     skills = updated.skills,
                     usableAgents = updated.usableAgents,
                     modelCatalogs = updated.modelCatalogs,
@@ -1310,7 +1397,21 @@ data class ChatDraft(
     /** The next messages are plan turns until the user turns it off or implements a plan. */
     val plan: Boolean = false,
     val speed: String = "",
-)
+    /** Where an unsent new conversation will start; null for an existing one. */
+    val target: ConversationTarget? = null,
+    /** The new conversation page that writes this draft; another one still open no longer does. */
+    val page: String? = null,
+    /** The conversation already created for this first message, which has yet to reach it. */
+    val created: String? = null,
+    /** Nobody chose the target's agent: it was only proposed, before the lists loaded. */
+    val agentProposed: Boolean = false,
+) {
+    val kept
+        get() = text.isNotBlank() || attachments.isNotEmpty()
+}
+
+/** Where a conversation starts: an agent, and a project or every project it may use. */
+data class ConversationTarget(val agent: String, val project: String)
 
 /** A conversation's first message, sent from this device when it opened the conversation. */
 data class FirstMessage(val message: ChatMessage, val openedAt: Long)

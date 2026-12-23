@@ -26,7 +26,7 @@ enum class PerfScreen {
             when (route) {
                 "fil" -> FIL
                 "chat/{id}",
-                "new-chat?agent={agent}&project={project}" -> CHAT
+                "new-chat?agent={agent}&project={project}&draft={draft}" -> CHAT
                 "agents",
                 "projects",
                 "skills",

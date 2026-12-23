@@ -31,11 +31,24 @@ abstract class FilPreviewCases {
             val density = LocalDensity.current
             CompositionLocalProvider(LocalDensity provides Density(density.density, 1.8f)) {
                 CairnTheme("dark") {
-                    PeekSheet(item, now = 0, close = {}, open = { opened = true })
+                    FilActionsSheet(
+                        item,
+                        now = 0,
+                        close = {},
+                        open = { opened = true },
+                        markRead = {},
+                        snooze = {},
+                        restore = {},
+                        delete = {},
+                    )
                 }
             }
         }
-        compose.onNodeWithText("Ouvrir").performScrollTo().assertIsDisplayed().performClick()
+        compose
+            .onNodeWithText("Ouvrir la conversation")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
         compose.runOnIdle { assertTrue(opened) }
     }
 }

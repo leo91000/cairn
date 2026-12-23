@@ -421,6 +421,8 @@ internal fun ConversationHeader(
     requester: ChatRequester? = null,
     openRequester: (String) -> Unit = {},
     diskWait: DiskWait? = null,
+    /** A page opened over another one closes instead of listing the conversations. */
+    leave: (() -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit,
 ) {
     var preview by remember { mutableStateOf(false) }
@@ -434,14 +436,25 @@ internal fun ConversationHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        RoundAction(
-            "Conversations",
-            CairnIcons.PanelRight,
-            Modifier.rotate(180f),
-            container = MaterialTheme.colorScheme.surface.copy(alpha = .93f),
-            outlined = true,
-            onClick = choose,
-        )
+        val container = MaterialTheme.colorScheme.surface.copy(alpha = .93f)
+        if (leave != null)
+            RoundAction(
+                "Fermer",
+                CairnIcons.Close,
+                container = container,
+                outlined = true,
+                onClick = leave,
+            )
+        else
+            FilNavigationBadge(LocalFilAttention.current) {
+                RoundAction(
+                    "Conversations",
+                    SignalIcons.List,
+                    container = container,
+                    outlined = true,
+                    onClick = choose,
+                )
+            }
         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
             Surface(
                 modifier = Modifier.widthIn(max = 540.dp),
@@ -569,6 +582,31 @@ internal fun ConversationHeader(
             }
         }
         actions()
+    }
+}
+
+/** The agent opens its conversation's panel, and shows whether it is working. */
+@Composable
+internal fun PanelAction(
+    agentName: String,
+    agentId: String,
+    working: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        modifier =
+            Modifier.size(48.dp).semantics {
+                contentDescription = "Panneau de la conversation"
+                if (working) stateDescription = "$agentName travaille"
+            },
+        color = androidx.compose.ui.graphics.Color.Transparent,
+        shape = RoundedCornerShape(16.dp),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            if (working) WorkingAvatar(agentName, agentId, 38.dp)
+            else AgentAvatar(agentName, agentId, 40.dp)
+        }
     }
 }
 
