@@ -379,6 +379,7 @@ impl Session {
             reject_request(&method, &params)
         });
         client.initialize(&json!({})).await?;
+        crate::performance::startup::phase("session_open");
         // A consumer lease is already written to the private native HOME.
         // Calling authenticate for it would start a fresh browser sign-in.
         let auth_method = match text(credentials, "kind") {

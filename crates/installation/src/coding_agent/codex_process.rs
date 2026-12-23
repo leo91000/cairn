@@ -1970,9 +1970,11 @@ pub async fn run(
     if !plan["sessionId"].is_string()
         && let Some(probe) = sandbox_probe.take()
     {
+        crate::performance::startup::phase("sandbox_check");
         check_native_sandbox(probe).await?;
     }
 
+    crate::performance::startup::phase("engine_start");
     let mut args = plan["args"]
         .as_array()
         .into_iter()
@@ -2016,6 +2018,7 @@ async fn run_session(
     reusable: bool,
     sandbox_probe: Option<Command>,
 ) -> Result<()> {
+    crate::performance::startup::phase("account_login");
     let mut auth = crate::accounts::codex::Client::new(home);
     if home.join("cairn-managed-auth").exists() && auth.is_none() {
         return Err(Error::unavailable(
@@ -2066,6 +2069,7 @@ async fn run_session(
         sides: HashMap::new(),
         samples: FuturesUnordered::new(),
     };
+    crate::performance::startup::phase("session_open");
     let mut result = chat.execute(&plan, sandbox_probe).await;
     // EOF, cancellation and transport errors can end without another provider
     // notification. Preserve the last accepted text before reporting the failure.

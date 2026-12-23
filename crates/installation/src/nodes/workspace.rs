@@ -56,6 +56,7 @@ fn unavailable_required_archives(plan: &Value) -> Error {
 }
 
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct WorkSeed {
     pub payload_bytes: u64,
     pub inodes: u64,
@@ -74,13 +75,15 @@ impl WorkSeed {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct SeedTransfer {
     staging_bytes: u64,
     staging_inodes: u64,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct InitialPreparationBound {
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) struct InitialPreparationBound {
     pub staging_bytes: u64,
     pub staging_inodes: u64,
     /// Payload that must materialize in staging, including cached skills.
@@ -230,7 +233,7 @@ pub(super) fn empty_preparation_bound() -> InitialPreparationBound {
     preparation_bound(0, 0, 0, false, false)
 }
 
-pub(super) fn prepared_seed_bound(
+pub(crate) fn prepared_seed_bound(
     root: &Path,
     project: &Path,
     archives: u64,
@@ -284,10 +287,19 @@ pub(super) fn prepared_seed_bound(
         },
     )?;
     let payload = bytes.saturating_sub(entries.saturating_mul(super::files::ENTRY_ALLOCATION));
-    let full = WorkSeed {
+    let mut full = WorkSeed {
         payload_bytes: payload,
         inodes: entries,
     };
+    // A pinned archive has the same contents as the tree it stands for.
+    for (payload_bytes, inodes) in
+        crate::project_archives::pinned_payload(&root.join(project_path))?
+    {
+        for seed in [&mut full, &mut full_without_cached_skills, &mut project] {
+            seed.payload_bytes = seed.payload_bytes.saturating_add(payload_bytes);
+            seed.inodes = seed.inodes.saturating_add(inodes);
+        }
+    }
     let mut bound = measured_preparation_bound(
         full,
         full_without_cached_skills,
@@ -730,6 +742,30 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
             {
                 return Err(unavailable_required_archives(&plan));
             }
+            // Without archives on the node, it needs the project files themselves.
+            let full = input.body["kind"] == "initial"
+                && plan["backend"] == "native"
+                && !(archives && input.body["workspace"] == false);
+            if full || input.body["kind"] == "project" {
+                timing.next("materialize");
+                let id = text(&run, "chatId");
+                let project_root = Path::new(text(&plan, "projectRoot"));
+                if full {
+                    crate::project_archives::materialize_all(
+                        s,
+                        id,
+                        project_root,
+                        &run["workspaces"],
+                    )
+                    .await?;
+                } else {
+                    let project = text(&input.body, "projectId");
+                    crate::execution::project_seed_path(&root, &plan, project)?;
+                    crate::project_archives::materialize(s, id, project_root, project).await?;
+                }
+                // Expanding a large project takes long enough to lose the attempt.
+                authorize(s, &node, attempt).await?;
+            }
             timing.next("offer");
             let response = seed_source(&run, &plan, &root, &input.body, archives).await?;
             timing.finish();
@@ -782,6 +818,7 @@ async fn renew_lease(s: &Service, attempt: &str) -> Result<u64> {
 fn initial_seed_path(path: &Path, current_project: Option<&Path>, skip_project: bool) -> bool {
     if path == Path::new(crate::conversation_deletion::retired::MANAGER_NAMESPACE)
         || crate::chat_inbox::is_staged_input(path)
+        || crate::project_archives::is_pin(path)
     {
         return false;
     }

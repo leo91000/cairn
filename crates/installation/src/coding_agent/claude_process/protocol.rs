@@ -61,6 +61,18 @@ pub(super) async fn validate_session_environment(directory: &Path, session: &str
     Ok(())
 }
 
+/// Claude Code can return MCP text directly or as a single text block.
+pub(super) fn workspace_wait_result(content: &Value) -> Option<cairn_contracts::WaitForOutput> {
+    let encoded = match content {
+        Value::String(value) => value.as_str(),
+        Value::Array(blocks) if blocks.len() == 1 && blocks[0]["type"] == "text" => {
+            blocks[0]["text"].as_str()?
+        }
+        _ => return None,
+    };
+    serde_json::from_str(encoded).ok()
+}
+
 /// Whether a failed shell tool could not start because the session environment
 /// contains NUL bytes.
 pub(super) fn shell_environment_failed(item: &Value, block: &Value) -> bool {

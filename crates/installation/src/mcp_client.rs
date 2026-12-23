@@ -238,6 +238,30 @@ impl Client {
         first
     }
 
+    /// Connects with the stored credentials as they are. Answers `None` when they
+    /// need an OAuth renewal, which only the holder of the connection's lock does.
+    pub(crate) async fn connect_current(
+        s: &Service,
+        server: &McpServer,
+        authorize: Authorization,
+    ) -> Result<Option<Self>> {
+        let authorize = authorize.for_service(s);
+        let (secrets, credentials) = s.mcps.server_credentials(s, &server.id).await?;
+        let refreshable = server.uses_oauth() && !secrets.refresh_token().is_empty();
+        let expired = secrets
+            .token_expires_at
+            .is_some_and(|time| time <= crate::config::now());
+        if refreshable && expired {
+            return Ok(None);
+        }
+
+        authorize.recheck().await?;
+        match Self::open(s, server, &secrets, credentials, authorize).await {
+            Err(error) if refreshable && error.is_unauthorized() => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
     /// Connects, reads the tool catalog and disconnects.
     pub async fn list_tools(s: &Service, server: &McpServer) -> Result<Vec<Value>> {
         Self::list_tools_authorized(s, server, |_| Ok(())).await

@@ -916,6 +916,37 @@ impl Mcps {
         Ok(())
     }
 
+    /// Records a failure met without the connection's lock. A sign-in, test or
+    /// edit that finished meanwhile knows more than this request: it is kept.
+    pub(crate) async fn record_unlocked_failure(
+        &self,
+        s: &Service,
+        server: McpServer,
+        credentials: Option<blake3::Hash>,
+        error: &Error,
+        authorize: crate::authorization::Authorization,
+    ) -> Result<()> {
+        authorize.recheck().await?;
+        let error = error.clone();
+        let mcps = Arc::clone(&s.mcps);
+        s.store
+            .transaction(move |db| {
+                authorize.authorize(db)?;
+                let used = db.mcp_credentials(&server.id)?.as_deref().map(blake3::hash);
+                if used != credentials || db.mcp_server(&server.id)?.as_ref() != Some(&server) {
+                    return Ok(());
+                }
+                let mut failed = server;
+                record_failure(&mut failed, &error);
+                db.save_mcp_server(&failed)?;
+                if failed.state == ConnectionState::NeedsAuth {
+                    mcps.gateway_catalogs.invalidate(&failed.id);
+                }
+                Ok(())
+            })
+            .await
+    }
+
     pub async fn test(&self, s: &Service, id: &str) -> Result<McpView> {
         self.test_authorized(s, id, |_| Ok(())).await
     }
