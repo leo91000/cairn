@@ -1892,7 +1892,7 @@ async fn assert_workspace_owner_refusal(recovered: bool) {
         .unwrap()
         .unwrap();
         let receipt: Value = serde_json::from_slice(&body).unwrap();
-        assert!(crate::runner::native_start_refusal(&receipt, &id).is_some());
+        assert!(crate::runner::start_refusal(&receipt, &id).is_some());
     }
     let duplicate = controller.start(&id).await.unwrap_err();
     assert_eq!(duplicate.status, 409);

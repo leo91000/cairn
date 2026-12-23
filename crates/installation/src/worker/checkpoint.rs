@@ -1095,7 +1095,7 @@ impl RunCheckpoint {
         }
         self.resolve_unobserved_antigravity_stop();
         if refusal.capacity {
-            self.refund_provisional_native_recovery(&refusal.attempt_id);
+            self.refund_provisional_recovery(&refusal.attempt_id);
         }
         self.native_resume_refused(
             deadline
@@ -1538,8 +1538,8 @@ impl RunCheckpoint {
         self.terminal_code.flatten()
     }
 
-    pub(super) fn native_workspace_rejected(&self) -> bool {
-        self.native_workspace_refusal()
+    pub(super) fn startup_capacity_rejected(&self) -> bool {
+        self.startup_capacity_refusal()
             .is_some_and(|failure| !failure.consumed)
     }
 
@@ -1562,15 +1562,30 @@ impl RunCheckpoint {
             && self.finalization_error().is_none()
     }
 
-    fn native_workspace_refusal(&self) -> Option<&ControllerFailure> {
+    fn startup_capacity_refusal(&self) -> Option<&ControllerFailure> {
         self.controller_failure.as_ref().filter(|failure| {
             self.runner_id() == Some(failure.attempt.as_str())
-                && failure.reason == crate::runner::TerminalReason::NativeWorkspaceBusy
+                && matches!(
+                    failure.reason,
+                    crate::runner::TerminalReason::NativeWorkspaceBusy
+                        | crate::runner::TerminalReason::VmDiskRefused
+                )
         })
     }
 
-    pub(super) fn consume_native_workspace_refusal(&mut self) {
-        if self.native_workspace_refusal().is_some()
+    pub(super) fn startup_capacity_error(&self) -> crate::error::Error {
+        if self
+            .startup_capacity_refusal()
+            .is_some_and(|failure| failure.reason == crate::runner::TerminalReason::VmDiskRefused)
+        {
+            crate::runner::vm_disk_wait_error()
+        } else {
+            super::held::native_workspace_wait_error()
+        }
+    }
+
+    pub(super) fn consume_startup_capacity_refusal(&mut self) {
+        if self.startup_capacity_refusal().is_some()
             && let Some(failure) = &mut self.controller_failure
         {
             failure.consumed = true;
@@ -1976,7 +1991,7 @@ impl RunCheckpoint {
         Ok(())
     }
 
-    fn refund_provisional_native_recovery(&mut self, attempt: &str) {
+    fn refund_provisional_recovery(&mut self, attempt: &str) {
         let already_restored = self.pending_paid_admission.as_ref().is_some_and(|paid| {
             paid.attempt == attempt && paid.controller && paid.capacity_refused
         });
@@ -2007,25 +2022,35 @@ impl RunCheckpoint {
         result: Option<crate::runner::ControllerResult>,
         report_failure: bool,
     ) -> Result<()> {
+        use crate::runner::TerminalReason;
+
         if self.runner_id() != Some(attempt) {
             return Err(crate::error::Error::conflict(
                 "Execution attempt changed during observation.",
             ));
         }
-        if result.as_ref().is_some_and(|result| {
-            result.terminal_reason == Some(crate::runner::TerminalReason::NativeWorkspaceBusy)
-        }) && self
-            .prepared()
-            .is_some_and(|plan| plan["backend"] == "native")
+        if let Some(reason) = result.as_ref().and_then(|result| result.terminal_reason)
+            && self.prepared().is_some_and(|plan| {
+                matches!(
+                    (plan["backend"].as_str(), reason),
+                    (Some("native"), TerminalReason::NativeWorkspaceBusy)
+                        | (Some("firecracker"), TerminalReason::VmDiskRefused)
+                )
+            })
         {
-            if self.native_workspace_refusal().is_none() {
-                self.refund_provisional_native_recovery(attempt);
+            if self.startup_capacity_refusal().is_none() {
+                self.refund_provisional_recovery(attempt);
                 self.terminal_code = Some(Some(crate::runner::CONTROLLER_INTERRUPTED));
-                super::output::record_workspace_start_refusal(self, db, id)?;
+                super::output::record_capacity_refusal(
+                    self,
+                    db,
+                    id,
+                    reason == TerminalReason::VmDiskRefused,
+                )?;
                 self.output_interrupted = None;
                 self.controller_failure = Some(ControllerFailure {
                     attempt: attempt.to_owned(),
-                    reason: crate::runner::TerminalReason::NativeWorkspaceBusy,
+                    reason,
                     consumed: false,
                 });
             }

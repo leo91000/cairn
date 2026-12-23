@@ -1051,9 +1051,15 @@ impl Reservation {
             let disk = self.owner.as_ref().unwrap().directory.clone();
             if !compatible {
                 let policy = crate::storage::policy::for_node(&plan.storage()["policy"])?;
-                self.disk_reservation =
-                    Some(self.pool.reserve_image(&disk, size, &policy, &stop).await?);
-                crate::storage::image::prepare(&disk, size, plan.storage(), &stop).await?;
+                self.disk_reservation = Some(
+                    self.pool
+                        .reserve_image(&disk, size, &policy, &stop)
+                        .await
+                        .map_err(crate::runner::vm_disk_refusal)?,
+                );
+                crate::storage::image::prepare(&disk, size, plan.storage(), &stop)
+                    .await
+                    .map_err(crate::runner::vm_disk_refusal)?;
             }
             crate::storage::image::authorize(self.owner.as_ref().unwrap(), plan.storage()).await?;
             if !compatible {
@@ -1070,6 +1076,8 @@ impl Reservation {
                 )
                 .await;
                 self.vm_in_flight = false;
+                // Boot can already have written the image. Never infer a
+                // clean refusal from an error once a VMM could have started.
                 self.vm = Some(booted?);
             }
             tracing::info!(target: "cairn_performance", operation = "vm_pool", event = "claim", run_id = crate::performance::identity(plan.run_id()), ready = compatible);

@@ -78,7 +78,11 @@ publication and read-only policy.
 Each VM boots the current controller’s kernel and read-only root image. A sparse 32 GiB ext4
 private disk supplies the writable overlay, repositories, home, sessions, installed
 tools and Docker cache. Docker and containerd data are mounted directly from that disk.
-The guest starts Docker on the first client request and owns the daemon for the VM's
+The guest Docker launcher requires the YOLO sandbox. Workspace-write and
+read-only agents run without sudo. Their instructions explain this restriction
+so agents can use supported user-space services or report the missing capability.
+A background job in the same VM cannot restore the removed sudo grant.
+With the required access, the guest starts Docker on the first client request and owns the daemon for the VM's
 lifetime. Managed turns and jobs can finish without stopping the daemon. At boot,
 the current control disk upgrades an untouched stock wrapper in the writable
 overlay, including for retained guest images.
@@ -332,6 +336,13 @@ VM suspension keeps the live process and nested KVM state; it does not serialize
 Firecracker memory snapshots.
 
 ## VM disk format
+
+Placement estimates how much each VM image can still grow, including concurrent
+attempts. It credits blocks already allocated to that conversation on the chosen
+node and keeps the physical reserve outside the shared disk budget. The controller
+checks the actual image under its reservation lock. If the disk fills between
+placement and image preparation, a confirmed pre-dispatch refusal puts the request back in
+the capacity queue. A generic HTTP 507 cannot prove that replay is safe.
 
 Firecracker attaches each retained `data.ext4` image through its asynchronous
 virtio-blk file backend. The controller reserves the image's writable capacity

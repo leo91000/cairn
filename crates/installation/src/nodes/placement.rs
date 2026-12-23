@@ -24,6 +24,9 @@ const RESERVATION_LEASE_MS: i64 = 60_000;
 pub(super) const FRESH_HEARTBEAT_MS: i64 = 30_000;
 /// Disk headroom kept for VM image preparation.
 const IMAGE_HEADROOM_MIB: u64 = 128;
+/// The controller checks a 1 MiB margin again after writing reservation
+/// metadata. Allow another MiB for those records and rounded block counts.
+const VM_METADATA_MIB: u64 = 2;
 /// The seed must be remeasured on a new worker attempt before using a pressure eviction.
 const PRESSURE_PREPARATION: &str = "nativePressurePreparation";
 
@@ -284,7 +287,10 @@ impl<'a> Request<'a> {
             if crate::native::policy::node_native(node) {
                 native_default_disk_mib(limits.disk_mi_b)
             } else {
-                defaults().disk_mi_b.min(limits.disk_mi_b)
+                // Leave space for reservation metadata even on a small pool.
+                defaults()
+                    .disk_mi_b
+                    .min(limits.disk_mi_b.saturating_sub(IMAGE_HEADROOM_MIB).max(128))
             }
         });
         let resources = Resources {
@@ -333,18 +339,45 @@ impl Fleet<'_> {
     ) -> super::disk_capacity::DiskDeficit {
         use super::disk_capacity::{DiskDeficit, MIB};
         let id = text(node, "id");
-        // Nodes reporting free space keep their reserve plus room for each pending image.
+        // A sparse VM image needs a promise for every still-writable byte.
+        // The heartbeat already accounts for allocated blocks. Credit only
+        // this node's materialized image, never a new placement's placeholder.
+        let growth = |run: &str, size: u64| {
+            let allocated = self
+                .volumes
+                .iter()
+                .find(|volume| {
+                    volume["nodeId"] == id
+                        && volume["runId"] == run
+                        && volume["materialized"] == true
+                        && volume["storageMode"] == StorageMode::VmImage.as_str()
+                })
+                .and_then(|volume| {
+                    volume["measuredDiskMiB"].as_u64().or_else(|| {
+                        // Older records lack an explicit measurement. A published
+                        // volume can still carry the provisional admission floor.
+                        volume["diskMiB"]
+                            .as_u64()
+                            .filter(|mib| *mib != IMAGE_HEADROOM_MIB)
+                    })
+                })
+                .unwrap_or_default();
+            size.saturating_sub(allocated)
+                .saturating_add(VM_METADATA_MIB)
+        };
+        let minimum = self.active_on(id).fold(
+            growth(request.run_id(), resources.disk_mi_b),
+            |sum, attempt| sum.saturating_add(growth(&attempt.run_id, attempt.resources.disk_mi_b)),
+        );
         if let Some(free) = node["capabilities"]["diskMiB"].as_u64() {
             let total = node["capabilities"]["diskTotalMiB"]
                 .as_u64()
                 .unwrap_or(free);
-            let pending = self.active_on(id).count() as u64;
-            let reserve = storage_policy.reserve(total.saturating_mul(1_048_576)) / 1_048_576;
+            let reserve = storage_policy
+                .reserve(total.saturating_mul(MIB))
+                .div_ceil(MIB);
             let limit = node["limits"]["diskMiB"].as_u64().unwrap_or(free);
             let used = node["usage"]["diskMiB"].as_u64().unwrap_or(0);
-            let images = (pending + 1) * IMAGE_HEADROOM_MIB;
-            // The VM policy requires strictly more than the image floor.
-            let minimum = images.saturating_add(1);
             return DiskDeficit {
                 budget: used
                     .saturating_add(minimum)
@@ -2970,6 +3003,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn small_vm_pool_can_prepare_the_granted_image_with_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let disk = state.join("disks").join(crate::config::id());
+        let node = json!({
+            "slots": 1,
+            "limits": {"cpu": 1, "memoryMiB": 1024, "diskMiB": 256},
+        });
+        let run = json!({"chatId": "new"});
+        let request = Request::new(&run, &Value::Null, &Value::Null);
+        let granted = request.resources_for(&node).unwrap();
+        assert_eq!(granted.disk_mi_b, 128);
+        let size = granted.disk_mi_b * super::super::disk_capacity::MIB;
+        let context =
+            json!({"owner": "small-pool", "policy": {"reserveMiB": 64, "reservePercent": 1}});
+        let policy = crate::storage::policy::for_node(&context["policy"]).unwrap();
+        std::fs::write(
+            state.join(crate::microvm::budget::FILE),
+            serde_json::to_vec(&node).unwrap(),
+        )
+        .unwrap();
+        let reservation = crate::storage::reservation::reserve(state, &disk, size, &policy)
+            .await
+            .unwrap();
+        crate::storage::image::prepare(
+            &disk,
+            size,
+            &context,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        reservation.release().await.unwrap();
+    }
+
+    #[test]
+    fn vm_growth_needs_physical_space_and_quota_after_crediting_the_current_image() {
+        use super::super::disk_capacity::MIB;
+        let run = json!({"chatId": "waiting"});
+        let request = Request::new(&run, &Value::Null, &Value::Null);
+        let mut node = json!({
+            "id": "vm",
+            "capabilities": {"diskMiB": 65509, "diskTotalMiB": 898097},
+            "limits": {"diskMiB": 428083},
+            "usage": {"diskMiB": 341874},
+        });
+        let policy = Policy {
+            reserve_percent: 5,
+            reserve_mi_b: 10240,
+        };
+        let deficit = |node: &Value, volumes: &[Value], attempts: &[Attempt]| {
+            Fleet { volumes, attempts }.vm_deficit(&request, node, &defaults(), &policy)
+        };
+        let missing = (44905 + 32768 + VM_METADATA_MIB - 65509) * MIB;
+        assert_eq!(deficit(&node, &[], &[]).physical, missing);
+        let mut image = json!({
+            "nodeId": "vm", "runId": "waiting", "storageMode": "vm-image",
+            "materialized": true, "diskMiB": 16384,
+        });
+        let pending = attempt(&json!({
+            "id": "other", "nodeId": "vm", "runId": "other", "resources": {"diskMiB": 8192},
+        }))
+        .unwrap();
+        assert_eq!(deficit(&node, std::slice::from_ref(&image), &[]).bytes(), 0);
+        assert!(deficit(&node, std::slice::from_ref(&image), &[pending]).physical > 0);
+        node["limits"]["diskMiB"] = (341874 + 16384 + VM_METADATA_MIB - 1).into();
+        assert_eq!(
+            deficit(&node, std::slice::from_ref(&image), &[]).budget,
+            MIB
+        );
+        image["nodeId"] = "elsewhere".into();
+        assert_eq!(
+            deficit(&node, std::slice::from_ref(&image), &[]).physical,
+            missing
+        );
+        image["nodeId"] = "vm".into();
+        image["diskMiB"] = IMAGE_HEADROOM_MIB.into();
+        assert_eq!(
+            deficit(&node, std::slice::from_ref(&image), &[]).physical,
+            missing
+        );
+        image["measuredDiskMiB"] = IMAGE_HEADROOM_MIB.into();
+        assert_eq!(
+            deficit(&node, std::slice::from_ref(&image), &[]).physical,
+            missing - IMAGE_HEADROOM_MIB * MIB
+        );
+        image["materialized"] = false.into();
+        assert_eq!(deficit(&node, &[image], &[]).physical, missing);
+    }
+
+    #[tokio::test]
     async fn vm_disk_pressure_reports_the_full_quota_deficit_and_still_blocks_stale_capacity() {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
@@ -2998,7 +3122,7 @@ mod tests {
                 let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
                 let message = snapshot.select(db, &request, true).err().unwrap().message;
                 assert!(
-                    message.contains("VM needs 1.21 GB more disk space (pool quota)"),
+                    message.contains("VM needs 35.44 GB more disk space (pool quota)"),
                     "{message}"
                 );
                 snapshot.nodes[0]["usage"]["diskMiB"] = 0.into();

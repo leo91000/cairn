@@ -295,6 +295,18 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
             let Some(environment) = environment else {
                 if starting {
                     check_unstarted_turn(&broker.state_file(id, UNSTARTED_TURN_FILE), turn).await?;
+                    if let Ok(bytes) = tokio::fs::read(broker.state_file(id, "exit")).await
+                        && let Ok(exit) = serde_json::from_slice::<Value>(&bytes)
+                        && super::start_refusal(&exit, id).is_some_and(|result| {
+                            result.terminal_reason == Some(super::TerminalReason::VmDiskRefused)
+                        })
+                    {
+                        return Err(Error::coded(
+                            507,
+                            super::VM_DISK_REFUSED,
+                            "Insufficient disk space to start the VM.",
+                        ));
+                    }
                 }
                 if let Some(receipt) = stopped_turn_receipt(
                     &broker.state_file(id, STOPPED_TURN_RECEIPT_FILE),
@@ -360,8 +372,11 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
                 }
             };
             json_response(
-                exit.filter(|result| super::fence_failure(result).is_some())
-                    .unwrap_or_else(|| json!({})),
+                exit.filter(|result| {
+                    super::fence_failure(result).is_some()
+                        || super::start_refusal(result, id).is_some()
+                })
+                .unwrap_or_else(|| json!({})),
             )
         }
         ("GET", ["runs", id, "logs"]) => {

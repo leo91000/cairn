@@ -491,8 +491,8 @@ async fn record_failure_for_revision(
     reconcile(s, checkpoint, cancel).await?;
     let saved = checkpoint.snapshot().await;
     let startup_wait = saved
-        .native_workspace_rejected()
-        .then(super::held::native_workspace_wait_error);
+        .startup_capacity_rejected()
+        .then(|| saved.startup_capacity_error());
     let provider_error = saved.provider_failed().then(|| {
         Error::conflict(if saved.last_error().is_empty() {
             "Agent turn failed."
@@ -850,7 +850,7 @@ async fn release(
         && (saved.settled().is_some()
             || saved.finalization_failure_attempt.is_some()
             || saved.native_recovery_capacity_refused()
-            || saved.native_workspace_rejected())
+            || saved.startup_capacity_rejected())
     {
         let id = run_id.to_owned();
         let mut expected = saved.clone();

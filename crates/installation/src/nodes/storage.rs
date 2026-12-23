@@ -42,6 +42,10 @@ fn record_volume(
     };
     volume["storageMode"] = mode.as_str().into();
     volume["diskMiB"] = local_bytes.div_ceil(1_048_576).into();
+    if mode == StorageMode::VmImage {
+        // Admission can replace diskMiB with a minimum accounting floor.
+        volume["measuredDiskMiB"] = volume["diskMiB"].clone();
+    }
     db.put("node-volumes", &volume)?;
     Ok(())
 }

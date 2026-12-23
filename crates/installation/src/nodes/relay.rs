@@ -470,15 +470,15 @@ async fn forward(
     let waited_attempt = path
         .strip_prefix("/runs/")
         .and_then(|v| v.strip_suffix("/wait"));
-    let mut native_terminal =
-        (native && waited_attempt.is_some() && response.status().is_success()).then(Vec::new);
+    let mut terminal_body =
+        (waited_attempt.is_some() && response.status().is_success()).then(Vec::new);
     let mut sequence = 1u64;
 
     let mut reply = ReplyBody::new(response);
     // Send the first controller chunk immediately, before batching subsequent output.
     while let Some(bytes) = reply.next_frame().await? {
-        if let Some(record) = &mut native_terminal {
-            // Native waits may send whitespace keepalives before the terminal JSON.
+        if let Some(record) = &mut terminal_body {
+            // Controller waits may send whitespace keepalives before the terminal JSON.
             let body = if record.is_empty() {
                 let first = bytes
                     .iter()
@@ -491,7 +491,7 @@ async fn forward(
             if record.len() + body.len() <= MAX_START_REFUSAL_BYTES {
                 record.extend_from_slice(body);
             } else {
-                native_terminal = None;
+                terminal_body = None;
             }
         }
 
@@ -505,11 +505,9 @@ async fn forward(
     }
 
     if let Some(attempt) = waited_attempt {
-        let refused = native_terminal
+        let refused = terminal_body
             .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
-            .is_some_and(|receipt| {
-                crate::runner::native_start_refusal(&receipt, attempt).is_some()
-            });
+            .is_some_and(|receipt| crate::runner::start_refusal(&receipt, attempt).is_some());
         // A refused start owns no result. Exporting could publish a previous
         // result or fail before the receipt reaches the manager.
         if !refused {
@@ -1007,7 +1005,7 @@ mod tests {
             bytes.extend(STANDARD.decode(frame["data"].as_str().unwrap()).unwrap());
         }
         let receipt = serde_json::from_slice::<Value>(&bytes).unwrap();
-        assert!(crate::runner::native_start_refusal(&receipt, &attempt).is_some());
+        assert!(crate::runner::start_refusal(&receipt, &attempt).is_some());
         server.abort();
     }
 
