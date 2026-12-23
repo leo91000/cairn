@@ -74,7 +74,10 @@ fun NodesScreen(
     var grantAfterConfigure by remember { mutableStateOf<String?>(null) }
     // The node a guided backend switch replaces, while the new runtime's enrollment is pending.
     var replacing by remember { mutableStateOf<ExecutionNode?>(null) }
+    // A code still being created when its form was left belongs to no other form.
+    var form by remember { mutableIntStateOf(0) }
     fun startOver() {
+        form++
         enrollment = null
         replacing = null
         name = ""
@@ -167,13 +170,15 @@ fun NodesScreen(
             { directAddress = it },
             enrollment,
             create = {
+                val asked = form
+                val requested = name
                 vm.perform {
-                    enrollment =
+                    val created: NodeEnrollment =
                         api.send(
                             "POST",
                             "/nodes/enrollments",
                             buildJsonObject {
-                                put("name", name)
+                                put("name", requested)
                                 put("backend", backend)
                                 directAddress
                                     ?.trim()
@@ -181,7 +186,13 @@ fun NodesScreen(
                                     ?.let { put("managerUrl", it) }
                             },
                         )
-                    Analytics.track("node_token_created", mapOf("backend" to backend))
+                    Analytics.track("node_token_created", mapOf("backend" to created.backend))
+                    if (asked == form) {
+                        // Shown beside the code, whatever was typed since.
+                        name = requested
+                        backend = created.backend
+                        enrollment = created
+                    }
                 }
             },
             forget = { enrollment = null },
@@ -219,12 +230,12 @@ fun NodesScreen(
                 reviewAgents = { granting = opened },
                 switchBackend = {
                     // A new enrollment keeps the two runtimes’ grants and checkpoints separate.
+                    startOver()
                     replacing = opened
                     backend =
                         if (opened.capabilities.backend == NATIVE_BACKEND) VM_BACKEND
                         else NATIVE_BACKEND
                     name = opened.name
-                    enrollment = null
                     adding = true
                 },
                 revoke = { revoking = opened },

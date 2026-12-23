@@ -361,7 +361,7 @@ fun Editor(
         Scaffold(
             modifier = Modifier.fillMaxSize().imePadding(),
             topBar = {
-                Column(Modifier.statusBarsPadding()) {
+                Column(Modifier.windowInsetsPadding(TopAppBarDefaults.windowInsets)) {
                     SignalPageHeader(title, back = { if (!busy) close() })
                     Column(Modifier.padding(horizontal = 20.dp)) { ConnectionFeedbackNotice() }
                 }

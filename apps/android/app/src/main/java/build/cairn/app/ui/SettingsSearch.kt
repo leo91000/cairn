@@ -89,7 +89,7 @@ private val AllSettingsSearchEntries =
             route = "nodes",
             icon = CairnIcons.Server,
             ownerOnly = true,
-            keywords = "noeuds nodes serveurs natif vm",
+            keywords = "nœuds noeuds nodes serveurs natif vm",
         ),
         SettingsSearchEntry(
             title = "Agents de code",

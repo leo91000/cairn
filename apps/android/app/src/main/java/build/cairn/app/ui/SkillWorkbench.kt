@@ -387,6 +387,9 @@ internal fun SkillWorkbench(
                     )
                 val tab =
                     chosenTab.takeIf { chosen -> tabs.any { it.value == chosen } } ?: SkillTab.Files
+                // Why agents cannot use the skill as saved.
+                val saved =
+                    state.skills.find { it.scope == target.scope && it.name == target.name }?.error
                 val overview: @Composable (Modifier) -> Unit = { modifier ->
                     Column(modifier) {
                         if (tabs.size > 1)
@@ -397,6 +400,16 @@ internal fun SkillWorkbench(
                             ) {
                                 chosenTab = it
                             }
+                        val problems = remember(draft) { draft.problems() }
+                        // The files list explains them itself, and wide screens have no content
+                        // tab to carry the saved error.
+                        if (owner && problems.isNotEmpty()) {
+                            if (tab != SkillTab.Files)
+                                SkillProblems(problems, Modifier.padding(horizontal = 16.dp))
+                        } else if (wide)
+                            saved?.let {
+                                Banner("À corriger", it, signal.warning, signal.warningSoft)
+                            }
                         when (tab) {
                             SkillTab.Content ->
                                 SkillContent(
@@ -404,11 +417,7 @@ internal fun SkillWorkbench(
                                     model,
                                     draft,
                                     owner,
-                                    state.skills
-                                        .find {
-                                            it.scope == target.scope && it.name == target.name
-                                        }
-                                        ?.error,
+                                    saved.takeUnless { owner && problems.isNotEmpty() },
                                     Modifier.weight(1f),
                                 ) {
                                     model.selected = SKILL_FILE
@@ -660,6 +669,25 @@ private fun SkillSaveBar(
     }
 }
 
+/** What keeps the draft from being saved. */
+@Composable
+private fun SkillProblems(problems: List<String>, modifier: Modifier = Modifier) {
+    Surface(
+        modifier.fillMaxWidth().padding(top = 10.dp),
+        shape = RoundedCornerShape(18.dp),
+        color = signal.warningSoft,
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                "À corriger avant d’enregistrer",
+                style = MaterialTheme.typography.titleSmall,
+                color = signal.warning,
+            )
+            problems.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
+}
+
 /** The instructions as agents read them. */
 @Composable
 private fun SkillContent(
@@ -692,7 +720,9 @@ private fun SkillContent(
                 }
             origin != null && origin in model.fileLoading ->
                 CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
-            else -> TextButton(onClick = { model.ensureLoaded(vm, SKILL_FILE) }) { Text("Charger") }
+            // Without a readable SKILL.md there is nothing to load: the problem above says why.
+            origin != null && content == null ->
+                TextButton(onClick = { model.ensureLoaded(vm, SKILL_FILE) }) { Text("Charger") }
         }
         if (owner && content != null)
             SignalButton(
@@ -832,25 +862,7 @@ private fun FilePane(
         }
         if (problems.isNotEmpty() && owner)
             item(key = "problems") {
-                Surface(
-                    Modifier.fillMaxWidth().padding(top = 10.dp),
-                    shape = RoundedCornerShape(18.dp),
-                    color = signal.warningSoft,
-                ) {
-                    Column(
-                        Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            "À corriger avant d’enregistrer",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = signal.warning,
-                        )
-                        problems.forEach {
-                            Text(it, style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                }
+                SkillProblems(problems)
             }
         item(key = "files-header") {
             Row(

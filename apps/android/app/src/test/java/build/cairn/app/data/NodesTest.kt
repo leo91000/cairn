@@ -1,6 +1,7 @@
 package build.cairn.app.data
 
 import build.cairn.app.ui.accepting
+import build.cairn.app.ui.fleetCapacity
 import build.cairn.app.ui.lastContact
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
@@ -276,6 +277,32 @@ class NodesTest {
         assertEquals(
             NodeHealthState.READY,
             nodeHealth(native.copy(nativeEnabled = true, nativeAccounts = listOf("person"))).state,
+        )
+    }
+
+    @Test
+    fun aPendingPrivilegeRequestKeepsTheSlotsOfItsMachine() {
+        val asked =
+            node.copy(
+                slots = 4,
+                availableSlots = 3,
+                occupiedSlots = 1,
+                capabilities = node.capabilities.copy(backend = NATIVE_BACKEND),
+                nativeEnabled = true,
+                nativeAccounts = listOf("trusted"),
+                nativeModeProposal =
+                    build.cairn.contracts.NativeModeProposal(
+                        mode = "administrator",
+                        previewId = "preview",
+                        status = "pending",
+                    ),
+            )
+        val health = { it: ExecutionNode -> nodeHealth(it, 0) }
+        assertEquals(NodeHealthState.ATTENTION, health(asked).state)
+        assertEquals("3 slots libres maintenant", fleetCapacity(listOf(asked), health))
+        assertEquals(
+            "Aucune machine ne prend de nouveaux travaux",
+            fleetCapacity(listOf(asked.copy(accepting = false)), health),
         )
     }
 

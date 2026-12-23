@@ -69,6 +69,7 @@ fun SkillsScreen(
                 "${it.name} ${it.description} ${it.source?.label.orEmpty()}"
                     .contains(query.trim(), true)
         }
+    val known = state.skillsLoaded || state.skills.isNotEmpty()
     SignalPage(
         "Skills",
         back,
@@ -105,11 +106,13 @@ fun SkillsScreen(
                     .padding(horizontal = 20.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SignalChip("Tous", scope == "all", state.skills.size) { scope = "all" }
+                SignalChip("Tous", scope == "all", state.skills.size.takeIf { known }) {
+                    scope = "all"
+                }
                 SignalChip(
                     "Globaux",
                     scope == "global",
-                    state.skills.count { it.scope == "global" },
+                    state.skills.count { it.scope == "global" }.takeIf { known },
                 ) {
                     scope = "global"
                 }
@@ -145,7 +148,6 @@ fun SkillsScreen(
             if (broken.isNotEmpty()) SignalSection("Prêts", sound.size)
             rows(sound)
         }
-        val known = state.skillsLoaded || state.skills.isNotEmpty()
         if (!known) Unlisted("Skills indisponibles.", failed)
         else if (skills.isEmpty())
             Empty(

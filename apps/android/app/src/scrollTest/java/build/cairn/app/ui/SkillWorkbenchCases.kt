@@ -250,6 +250,8 @@ abstract class SkillWorkbenchCases {
         @Volatile var agents: List<Agent>? = emptyList()
         /** Listed from the second read on, as if added elsewhere. */
         @Volatile var addedLater: Skill? = null
+        /** What the server holds without its SKILL.md, or with one that is not text. */
+        @Volatile var bundle: SkillBundle? = null
         val skillReads = java.util.concurrent.atomic.AtomicInteger()
     }
 
@@ -308,7 +310,7 @@ abstract class SkillWorkbenchCases {
                         )
                     path == "$api/skills/global/review/bundle" && request.method == "GET" -> {
                         fixture.bundleLoads++
-                        json(wireJson.encodeToString(reviewBundle))
+                        json(wireJson.encodeToString(fixture.bundle ?: reviewBundle))
                     }
                     path == "$api/skills/global/review/file" -> {
                         val bytes = contents.getValue(query!!)
@@ -1152,7 +1154,24 @@ abstract class SkillWorkbenchCases {
                 compose.runOnIdle { unread = true }
                 gone(hasTestTag("skill-card-global-review"))
                 compose.onNodeWithText("Aucun skill").assertDoesNotExist()
+                // Nor counted as none in the filters.
+                compose.onAllNodesWithText("0").assertCountEquals(0)
             }
+    }
+
+    @Test
+    fun aSkillWithoutItsInstructionsSaysSoInsteadOfOfferingToLoadThem() {
+        val fixture = Fixture()
+        fixture.bundle =
+            reviewBundle.copy(files = reviewBundle.files.filter { it.path != "SKILL.md" })
+        launch(fixture).use {
+            openSkill("global-review")
+            showTab("Contenu")
+            shown(hasText("Le skill doit contenir SKILL.md."))
+            compose.onNodeWithText("Charger").assertDoesNotExist()
+            showTab("Accès")
+            shown(hasText("Le skill doit contenir SKILL.md."))
+        }
     }
 
     @Test

@@ -135,12 +135,17 @@ private fun HealthDetail(node: ExecutionNode, health: NodeHealth, live: Boolean)
     }
 }
 
-/** Free slots over the machines taking work, for the « Capacité » section. */
+/**
+ * Free slots over the machines taking work, for the « Capacité » section. A pending privilege
+ * request asks for the owner without stopping placements.
+ */
 internal fun fleetCapacity(
     nodes: List<ExecutionNode>,
     health: (ExecutionNode) -> NodeHealth,
 ): String {
-    val open = nodes.filter { !it.revoked && health(it).state == NodeHealthState.READY }
+    val open = nodes.filter {
+        !it.revoked && health(it.copy(nativeModeProposal = null)).state == NodeHealthState.READY
+    }
     val free = open.sumOf(::freeSlots)
     return when {
         open.isEmpty() -> "Aucune machine ne prend de nouveaux travaux"
