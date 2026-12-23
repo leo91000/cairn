@@ -198,6 +198,35 @@ async function main() {
     emit('session.inbox.delivered', { sessionID: session.id, inboxID: input.id })
     emit('session.execution.started', { sessionID: session.id })
 
+    if (config.fixtureFailure) {
+      const error = config.fixtureFailure
+      session.messages.push({ type: 'idle', outcome: 'failed', error })
+      await persist()
+      emit('session.execution.failed', { sessionID: session.id, error })
+      return
+    }
+
+    if (body.includes('fixture:compaction')) {
+      const { auto, background, prune } = config.compaction
+      if (auto && !background && !prune) {
+        const checkpoint = {
+          id: id('msg'),
+          type: 'compaction',
+          status: 'completed',
+          reason: 'auto',
+          text: 'Internal summary',
+        }
+        session.messages.push(checkpoint)
+        emit('session.compaction.ended', { sessionID: session.id, reason: 'auto', text: checkpoint.text })
+        await finishAnswer(session, 'After compaction.')
+      }
+      else {
+        await finishAnswer(session, 'No compaction.')
+      }
+
+      return
+    }
+
     let status
     if (body.includes('fixture:opencode-limit') && provider === 'opencode-go')
       status = 429
