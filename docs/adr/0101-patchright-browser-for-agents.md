@@ -159,7 +159,10 @@ carries a role ([ADR-0051](0051-agent-centric-permissions.md),
   or frames. `browser_snapshot` and the `browser_click`, `browser_fill`,
   `browser_select`, `browser_press`, `browser_wait`, and `browser_upload`
   actions also cover elements in child frames (including CAPTCHA iframes), and
-  `browser_screenshot` lets the agent inspect visual challenges. Hidden frames
+  `browser_screenshot` lets the agent inspect visual challenges. Child-frame
+  elements are targeted by snapshot ref: CSS selectors stay on the main page, so
+  a value can never land in a third-party frame that happens to match first.
+  Only `browser_wait` also searches visible frames by selector. Hidden frames
   are skipped unless `includeHidden` is set, child-frame elements carry a
   sanitized `frameUrl`, frame text is delimited and labelled, and element and
   text quotas are reserved for frames with `truncated` reported when output was
