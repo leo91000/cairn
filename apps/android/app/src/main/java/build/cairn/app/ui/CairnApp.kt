@@ -69,7 +69,7 @@ private fun WorkspaceBody(
 
 /** Top-level destinations reached from the dock; everything else is a pushed screen. */
 private val topLevel = setOf("fil", "agents", "rules", "atelier")
-private const val NEW_CHAT_ROUTE = "new-chat?agent={agent}&project={project}"
+private const val NEW_CHAT_ROUTE = "new-chat?agent={agent}&project={project}&draft={draft}"
 private const val RULES_ROUTE = "rules?agent={agent}&instance={instance}&rule={rule}"
 private const val NEW_CHAT_FOCUS_REQUEST = "new-chat-focus-request"
 
@@ -496,14 +496,17 @@ private fun WorkspaceApp(
         }
 
         // A page opened from this tab leads back to it.
-        if (nav.popBackStack(if (target == "rules") RULES_ROUTE else target, inclusive = false))
-            return
+        val root = if (target == "rules") RULES_ROUTE else target
+        if (nav.popBackStack(root, inclusive = false)) return
 
         nav.navigate(target) {
             popUpTo("fil") { saveState = true }
             launchSingleTop = true
             restoreState = true
         }
+        // A page of another tab may have been left on top of this one.
+        val restored = nav.currentDestination?.route ?: return
+        if (dockSelection(restored) != target) nav.popBackStack(root, inclusive = false)
     }
 
     /** Links to a dock destination select its tab instead of stacking it on another one. */
@@ -511,13 +514,23 @@ private fun WorkspaceApp(
         if (target in topLevel) navigate(target) else nav.navigate(target)
     }
 
-    fun create() {
-        val agent = defaultAgent(state.usableAgents, state.agents)
-        val project = allowedProject(state.agents, state.projects, agent, filProject.orEmpty())
+    /** Every new conversation unfolds over the page behind it, in the Fil's project by default. */
+    fun startNew(agent: String, project: String = "") {
+        val place =
+            allowedProject(
+                state.agents,
+                state.projects,
+                agent,
+                project.ifEmpty { filProject.orEmpty() },
+            )
         if (!route.startsWith("new-chat")) backdrop.request()
-        nav.navigate("new-chat?agent=${segment(agent)}&project=${segment(project)}") {
+        nav.navigate("new-chat?agent=${segment(agent)}&project=${segment(place)}&draft=") {
             launchSingleTop = true
         }
+    }
+
+    fun create() {
+        startNew(defaultAgent(state.usableAgents, state.agents))
         val savedState = nav.currentBackStackEntry?.savedStateHandle ?: return
         savedState[NEW_CHAT_FOCUS_REQUEST] = (savedState.get<Int>(NEW_CHAT_FOCUS_REQUEST) ?: 0) + 1
     }
@@ -656,11 +669,7 @@ private fun WorkspaceApp(
                                     state,
                                     back = { nav.popBackStack() },
                                     openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
-                                    newChat = { agent ->
-                                        nav.navigate("new-chat?agent=$agent&project=") {
-                                            popUpTo("fil")
-                                        }
-                                    },
+                                    newChat = { startNew(it) },
                                     open = {
                                         if (it in topLevel) navigate(it)
                                         else nav.navigate(it) { popUpTo("fil") }
@@ -691,6 +700,7 @@ private fun WorkspaceApp(
                                 key(
                                     entry.arguments?.getString("agent"),
                                     entry.arguments?.getString("project"),
+                                    entry.arguments?.getString("draft"),
                                 ) {
                                     ChatScreen(
                                         vm,
@@ -712,9 +722,11 @@ private fun WorkspaceApp(
                                         openRules = {
                                             nav.navigate("rules") { launchSingleTop = true }
                                         },
-                                        openNew = { agent, project ->
+                                        initialDraft =
+                                            entry.arguments?.getString("draft").orEmpty(),
+                                        openDraft = { draft ->
                                             nav.navigate(
-                                                "new-chat?agent=${segment(agent)}&project=${segment(project)}"
+                                                "new-chat?agent=&project=&draft=${segment(draft)}"
                                             ) {
                                                 popUpTo(NEW_CHAT_ROUTE) { inclusive = true }
                                             }
@@ -789,7 +801,7 @@ private fun WorkspaceApp(
                                     true,
                                     openAgent = { nav.navigate("agents/${segment(it)}") },
                                 ) { agent, project ->
-                                    nav.navigate("new-chat?agent=$agent&project=$project")
+                                    startNew(agent, project)
                                 }
                             }
                             if (state.isOwner)
@@ -804,7 +816,7 @@ private fun WorkspaceApp(
                                         state,
                                         if (id == "new") "" else id,
                                         back = { nav.popBackStack() },
-                                        chat = { nav.navigate("new-chat?agent=$it&project=") },
+                                        chat = { startNew(it) },
                                         navigate = ::follow,
                                         initialSection =
                                             entry.arguments?.getString("section").orEmpty(),
@@ -812,7 +824,7 @@ private fun WorkspaceApp(
                                 }
                             composable("projects") {
                                 ResourcesScreen(vm, state, false) { agent, project ->
-                                    nav.navigate("new-chat?agent=$agent&project=$project")
+                                    startNew(agent, project)
                                 }
                             }
                             if (state.isOwner)

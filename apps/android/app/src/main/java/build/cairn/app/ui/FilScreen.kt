@@ -186,6 +186,8 @@ internal fun buildFeed(
     read: Map<String, Long> = emptyMap(),
     now: Long = System.currentTimeMillis(),
     usable: List<String>? = null,
+    /** Every conversation, when [chats] is a part of them: access may come from a requester. */
+    everyChat: List<Chat> = chats,
 ): Feed {
     fun unreadNow(key: String, finishedAt: Long?) =
         (read[key] ?: Long.MIN_VALUE) < (finishedAt ?: 0)
@@ -260,7 +262,7 @@ internal fun buildFeed(
                 } else null
             when {
                 snoozed -> waiting += item(FeedKind.SNOOZED, "Reportée").copy(wakeAt = until)
-                chat.pendingQuestions > 0 && !canDirectChat(usable, chat, chats) ->
+                chat.pendingQuestions > 0 && !canDirectChat(usable, chat, everyChat) ->
                     waiting +=
                         item(
                             FeedKind.WAITING_CHAT,
@@ -473,7 +475,8 @@ fun FilScreen(
     val chats =
         if (selectedProject == null) everyChat
         else everyChat?.filter { it.projectId == selectedProject.id }
-    val feed = buildFeed(chats.orEmpty(), vm.localReads, now, state.usableAgents)
+    val feed =
+        buildFeed(chats.orEmpty(), vm.localReads, now, state.usableAgents, everyChat.orEmpty())
     val depths = remember(feed) { threadFeed(feed.all).associate { it.item.key to it.depth } }
     val sections = feed.sections
     var filterName by rememberSaveable { mutableStateOf<String?>(null) }
@@ -523,7 +526,14 @@ fun FilScreen(
                     .orEmpty()
                     .groupBy { it.projectId.orEmpty() }
                     .mapValues { (_, chats) ->
-                        val feed = buildFeed(chats, vm.localReads, now, state.usableAgents)
+                        val feed =
+                            buildFeed(
+                                chats,
+                                vm.localReads,
+                                now,
+                                state.usableAgents,
+                                everyChat.orEmpty(),
+                            )
                         feed.forYou.size + feed.running.size + feed.waiting.size
                     }
             }
@@ -536,6 +546,7 @@ fun FilScreen(
             choosingProject = false
             if (it != selectedProject?.id)
                 Analytics.track("fil_project_filtered", mapOf("filtered" to (it != null)))
+            listState.requestScrollToItem(0)
             chooseProject(it)
         }
     }

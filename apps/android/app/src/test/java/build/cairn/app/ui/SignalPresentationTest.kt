@@ -550,7 +550,7 @@ class SignalPresentationTest {
     fun `dock selection follows the section a screen belongs to`() {
         assertEquals("fil", dockSelection("fil"))
         assertEquals("fil", dockSelection("chat/{id}"))
-        assertEquals("fil", dockSelection("new-chat?agent={agent}&project={project}"))
+        assertEquals("fil", dockSelection("new-chat?agent={agent}&project={project}&draft={draft}"))
         assertEquals("fil", dockSelection("search"))
         assertEquals("agents", dockSelection("agents"))
         assertEquals("agents", dockSelection("agents/{id}?section={section}"))

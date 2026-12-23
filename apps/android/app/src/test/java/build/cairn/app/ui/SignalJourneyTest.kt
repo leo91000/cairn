@@ -135,8 +135,12 @@ class SignalJourneyTest {
         claudeConnected: Boolean = true,
         liveEvents: List<ChatEvent> = emptyList(),
         feedChats: List<Chat> = chats,
+        usableAgents: List<String>? = null,
         body: (CairnViewModel) -> Unit,
     ) {
+        // Only a member has a limited list of agents.
+        fun asReader(fixture: String) =
+            if (usableAgents == null) fixture else fixture.replace("\"owner\"", "\"member\"")
         MockWebServer().use { server ->
             server.dispatcher =
                 object : Dispatcher() {
@@ -144,8 +148,10 @@ class SignalJourneyTest {
                         val path = request.path!!.substringBefore('?')
                         calls += Triple(request.method!!, request.path!!, request.body.readUtf8())
                         return when {
-                            path == "/api/installations" -> json(beaconInstallationsFixture())
-                            path == "/api/account/session" -> json(beaconAccountFixture("fixture"))
+                            path == "/api/installations" ->
+                                json(asReader(beaconInstallationsFixture()))
+                            path == "/api/account/session" ->
+                                json(asReader(beaconAccountFixture("fixture")))
                             path == "/api/installations/fixture/api/agents" ->
                                 json(
                                     wireJson.encodeToString(
@@ -160,6 +166,12 @@ class SignalJourneyTest {
                                         build.cairn.contracts.ListProjectsOutput(
                                             listOf(manager, site)
                                         )
+                                    )
+                                )
+                            usableAgents != null && path.endsWith("/api/usable-agents") ->
+                                json(
+                                    wireJson.encodeToString(
+                                        build.cairn.contracts.UsableAgentsOutput(usableAgents)
                                     )
                                 )
                             path == "/api/installations/fixture/api/schedule/preview" ->
@@ -272,6 +284,7 @@ class SignalJourneyTest {
                 compose.waitUntil(30000) {
                     vm.state.value.installation != null && !vm.state.value.busy
                 }
+                assertEquals(usableAgents, vm.state.value.usableAgents)
                 body(vm)
             } finally {
                 runCatching { vm.api }.getOrNull()?.closeStreams()
@@ -569,11 +582,7 @@ class SignalJourneyTest {
     fun `an unsent first message can be picked up from another new conversation`() = journey { vm ->
         waitText("Choisir la pagination")
         compose.runOnIdle {
-            vm.chatDrafts[
-                    newDraftKey(
-                        "23fd6447-79ef-5b16-9e92-4e5efcc9a72d",
-                        "e11e98cf-45bf-5364-83b7-7606435a2154",
-                    )] = build.cairn.app.data.ChatDraft(text = "Reprendre la page d’accueil")
+            vm.chatDrafts[newDraftKey()] = siteDraft("Reprendre la page d’accueil")
         }
         compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
         waitTag("new-conversation-draft")
@@ -621,16 +630,28 @@ class SignalJourneyTest {
     }
 
     @Test
+    fun `the agents tab comes back to the agents after a link to another tab's page`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitDescription("Discuter avec cet agent")
+        compose.onNodeWithText("Designer").performClick()
+        waitText("Règles utilisant cet agent ›")
+        compose.onNodeWithText("Règles utilisant cet agent ›").performClick()
+        waitSelected("Règles")
+        compose.onNodeWithContentDescription("Fil").performClick()
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitSelected("Agents")
+        waitDescription("Discuter avec cet agent")
+    }
+
+    @Test
     @Config(qualifiers = "w900dp-h700dp-mdpi")
     fun `the rail never writes one unsent message over another`() = journey { vm ->
-        val designer =
-            newDraftKey(
-                "23fd6447-79ef-5b16-9e92-4e5efcc9a72d",
-                "e11e98cf-45bf-5364-83b7-7606435a2154",
-            )
+        val designer = newDraftKey()
         waitText("Choisir la pagination")
         compose.runOnIdle {
-            vm.chatDrafts[designer] = build.cairn.app.data.ChatDraft(text = "Message B")
+            vm.chatDrafts[designer] = siteDraft("Message B")
         }
         compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
         waitTag("new-conversation-draft")
@@ -642,6 +663,118 @@ class SignalJourneyTest {
         waitField("Message A")
         compose.runOnIdle { assertEquals("Message B", vm.chatDrafts[designer]?.text) }
     }
+
+    private fun siteDraft(text: String) =
+        build.cairn.app.data.ChatDraft(
+            text = text,
+            target = build.cairn.app.data.ConversationTarget(designer.id, site.id),
+        )
+
+    @Test
+    fun `an agent chosen from its page keeps the message meant for another one aside`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitTag("composer-target")
+        compose.onNode(hasSetTextAction()).performTextInput("Pour le designer")
+        compose.onNodeWithContentDescription("Agent : Agent principal").performClick()
+        compose.onNodeWithText("Designer").performClick()
+        compose.onNodeWithContentDescription("Fermer").performClick()
+        waitText("Choisir la pagination")
+
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitDescription("Discuter avec cet agent")
+        compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+        waitDescription("Agent : Agent principal")
+        compose.onNodeWithTag("new-conversation-draft").assertTextContains("Pour le designer")
+        compose.onNodeWithTag("new-conversation-draft").performClick()
+        waitField("Pour le designer")
+        compose.onNodeWithContentDescription("Agent : Designer").assertExists()
+        compose.onNodeWithContentDescription("Fermer").performClick()
+        waitSelected("Agents")
+    }
+
+    @Test
+    fun `a message for an agent no longer allowed opens with an allowed one`() =
+        journey(usableAgents = listOf(designer.id)) { vm ->
+            waitText("Choisir la pagination")
+            compose.runOnIdle {
+                vm.chatDrafts[newDraftKey()] =
+                    build.cairn.app.data.ChatDraft(
+                        text = "Ne pas perdre",
+                        target = build.cairn.app.data.ConversationTarget(main.id, manager.id),
+                    )
+            }
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("new-conversation-draft")
+            compose.onNodeWithTag("new-conversation-draft").performClick()
+            waitField("Ne pas perdre")
+            waitDescription("Agent : Designer")
+            waitDescription("Projet : Tous les projets")
+        }
+
+    @Test
+    fun `a project keeps the question a member answers through another project`() =
+        journey(
+            usableAgents = listOf(designer.id),
+            feedChats =
+                listOf(
+                    Chat(
+                        id = "parent",
+                        title = "Refaire le site",
+                        agentId = designer.id,
+                        projectId = site.id,
+                        updatedAt = now,
+                    ),
+                    Chat(
+                        id = "child",
+                        title = "Exposer l’API",
+                        agentId = main.id,
+                        projectId = manager.id,
+                        pendingQuestions = 1,
+                        updatedAt = now,
+                        requester =
+                            build.cairn.contracts.ChatRequester(
+                                chatId = "parent",
+                                title = "Refaire le site",
+                            ),
+                    ),
+                ),
+        ) {
+            waitText("Répondre")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Cairn") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Cairn")
+            compose.onNodeWithTag("fil-section-needs_you").assertExists()
+            compose.onNodeWithText("Répondre").assertExists()
+        }
+
+    @Test
+    fun `changing the agent keeps a project it may use`() =
+        journey(feedChats = chats.map { it.copy(projectId = site.id) }) {
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Site vitrine")
+            compose.onNodeWithContentDescription("Agents").performClick()
+            waitDescription("Discuter avec cet agent")
+            compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+            waitTag("composer-target")
+            compose.onNodeWithContentDescription("Agent : Agent principal").performClick()
+            compose.onNodeWithText("Designer").performClick()
+            compose.onNodeWithContentDescription("Agent : Designer").assertExists()
+            compose
+                .onNode(
+                    hasContentDescription("Projet : Site vitrine") and
+                        hasAnyAncestor(hasTestTag("composer-target"))
+                )
+                .assertExists()
+        }
 
     private fun waitField(text: String) =
         compose.waitUntil(15000) {

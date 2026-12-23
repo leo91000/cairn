@@ -92,21 +92,41 @@ class NewConversationTest {
     }
 
     @Test
-    fun `other drafts are the unsent ones the reader may still send`() {
-        val open = newDraftKey(main, "")
+    fun `other drafts are the unsent ones, even for an agent no longer allowed`() {
+        val place = ConversationTarget(main, web)
         val drafts =
             mapOf(
-                open to ChatDraft(text = "ouvert"),
-                newDraftKey(main, web) to ChatDraft(text = "gardé"),
-                newDraftKey(main, api) to ChatDraft(text = "  "),
-                newDraftKey(site, web) to ChatDraft(text = "interdit"),
+                "new:open" to ChatDraft(text = "ouvert", target = place),
+                "new:kept" to ChatDraft(text = "gardé", target = place),
+                "new:blank" to ChatDraft(text = "  ", target = place),
+                "new:revoked" to
+                    ChatDraft(text = "retiré", target = ConversationTarget("gone", "")),
                 "7da5b743" to ChatDraft(text = "conversation existante"),
             )
 
         assertEquals(
-            listOf(ConversationTarget(main, web)),
-            otherNewDrafts(drafts, open, listOf(main)).map { it.page },
+            listOf("new:kept", "new:revoked"),
+            otherNewDrafts(drafts, "new:open").map { it.key },
         )
+    }
+
+    @Test
+    fun `a new conversation picks up only the draft meant for its place`() {
+        val here = ConversationTarget(main, "")
+        val chosen = ConversationTarget(site, web)
+        val drafts =
+            mapOf(
+                "new:1" to ChatDraft(text = "ancien", target = here),
+                "new:2" to ChatDraft(text = "gardé", target = here),
+                "new:3" to ChatDraft(target = here),
+                "new:4" to ChatDraft(text = "changé de place", target = chosen),
+                "7da5b743" to ChatDraft(text = "conversation existante"),
+            )
+
+        assertEquals("new:2", draftFor(drafts, here))
+        assertEquals("new:4", draftFor(drafts, chosen))
+        assertEquals(null, draftFor(drafts, ConversationTarget(main, web)))
+        assertEquals("new:3", draftFor(drafts - "new:1" - "new:2", here))
     }
 
     @Test
@@ -135,17 +155,6 @@ class NewConversationTest {
         assertFalse(scroll.shown)
         scroll.onPostScroll(Offset.Zero, Offset(0f, 1f), NestedScrollSource.UserInput)
         assertTrue(scroll.shown)
-    }
-
-    @Test
-    fun `a draft card names the place chosen from the composer`() {
-        val chosen = ConversationTarget(site, web)
-        val drafts = mapOf(newDraftKey(main, "") to ChatDraft(text = "gardé", target = chosen))
-        val card = otherNewDrafts(drafts, newDraftKey(main, web), null).single()
-
-        assertEquals(chosen, card.target)
-        assertEquals(ConversationTarget(main, ""), card.page)
-        assertTrue(otherNewDrafts(drafts, "", listOf(main)).isEmpty())
     }
 
     @Test

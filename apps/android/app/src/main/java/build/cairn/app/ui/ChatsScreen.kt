@@ -152,7 +152,9 @@ internal fun ChatPage(
     openConnections: () -> Unit = {},
     openSettings: () -> Unit = {},
     openRules: () -> Unit = {},
-    openNew: (agent: String, project: String) -> Unit = { _, _ -> },
+    /** The unsent first message to open; empty picks the one meant for the initial place. */
+    initialDraft: String = "",
+    openDraft: (String) -> Unit = {},
 ) {
     // A new conversation uses the Fil stream until it receives an id. Keep the
     // stream, reading position and activity reader on the same path for this page.
@@ -201,7 +203,14 @@ internal fun ChatPage(
     )
     var createdId by rememberSaveable(id) { mutableStateOf<String?>(null) }
     // The page keeps its draft when the member's default agent loads after it.
-    val draftKey = rememberSaveable(id) { id ?: newDraftKey(initialAgent, initialProject) }
+    val draftKey =
+        rememberSaveable(id) {
+            id
+                ?: initialDraft.ifEmpty {
+                    draftFor(vm.chatDrafts, ConversationTarget(initialAgent, initialProject))
+                        ?: newDraftKey()
+                }
+        }
     val savedDraft = remember(draftKey) { vm.chatDrafts[draftKey] ?: ChatDraft() }
     val savedTarget = savedDraft.target?.takeIf { id == null && savedDraft.kept }
     var agent by rememberSaveable(id) { mutableStateOf(savedTarget?.agent ?: initialAgent) }
@@ -1173,8 +1182,7 @@ internal fun ChatPage(
         }
     val otherDrafts =
         remember(draftKey, usableAgents) {
-            if (id != null) emptyList()
-            else otherNewDrafts(vm.chatDrafts, draftKey, state.usableAgents)
+            if (id != null) emptyList() else otherNewDrafts(vm.chatDrafts, draftKey)
         }
     fun beginWriting() {
         if (compact && !writing) Analytics.track("conversation_composer_expanded")
@@ -2009,7 +2017,13 @@ internal fun ChatPage(
                                                 chooseAgent = {
                                                     if (agent != it) {
                                                         agent = it
-                                                        project = ""
+                                                        project =
+                                                            allowedProject(
+                                                                state.agents,
+                                                                state.projects,
+                                                                it,
+                                                                project,
+                                                            )
                                                     }
                                                 },
                                                 chooseProject = {
@@ -2022,7 +2036,7 @@ internal fun ChatPage(
                                                 },
                                                 openDraft = {
                                                     persistDraft()
-                                                    openNew(it.agent, it.project)
+                                                    openDraft(it)
                                                 },
                                             )
                                         }
