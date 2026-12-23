@@ -279,13 +279,13 @@ const browserProfileSummary = computed(() => {
   if (!access.value.browser)
     return browserProfile.value?.hasProfile ? 'Off · encrypted profile stored' : 'Cannot use the managed Patchright browser'
   if (isNew.value)
-    return 'Managed Patchright Chromium with an encrypted persistent profile'
+    return 'Managed Patchright Chrome with an encrypted persistent profile'
   if (browserProfileLoading.value)
-    return 'Managed Patchright Chromium · checking profile…'
+    return 'Managed Patchright Chrome · checking profile…'
   if (browserProfileError.value)
-    return 'Managed Patchright Chromium · profile status unavailable'
+    return 'Managed Patchright Chrome · profile status unavailable'
   if (!browserProfile.value?.hasProfile)
-    return browserProfile.value?.inUse ? 'Managed Patchright Chromium · first session in use' : 'Managed Patchright Chromium · no saved session yet'
+    return browserProfile.value?.inUse ? 'Managed Patchright Chrome · first session in use' : 'Managed Patchright Chrome · no saved session yet'
   const parts = [`Encrypted profile (${formatBytes(browserProfile.value.sizeBytes)})`]
   if (browserProfile.value.inUse)
     parts.push('in use')
@@ -1689,12 +1689,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 <div class="flex items-center justify-between gap-4">
                   <div class="min-w-0">
                     <p class="flex flex-wrap items-center gap-2 text-sm font-semibold">
-                      Browser (Patchright Chromium)<AccessChip v-if="access.browser" tone="power">
+                      Browser (Patchright Chrome)<AccessChip v-if="access.browser" tone="power">
                         Power
                       </AccessChip>
                     </p>
                     <p class="mt-1 text-xs leading-relaxed text-muted">
-                      Provides the managed cairn_browser MCP server (Patchright Chromium) as the default browser in Firecracker VMs and native nodes, with an encrypted persistent profile shared across this agent’s conversations. The agent can type any text, passwords included; credentials kept in 1Password or a file are typed by Cairn without being shown to the agent, and the agent can attempt to solve CAPTCHA challenges itself with the browser tools. The agent can run JavaScript in pages, so it can read the cookies and web storage of sites where its profile is signed in.
+                      Provides the managed cairn_browser MCP server (Patchright Chrome) as the default browser in Firecracker VMs and native nodes, with an encrypted persistent profile shared across this agent’s conversations. The agent can type any text, passwords included; credentials kept in 1Password or a file are typed by Cairn without being shown to the agent, and the agent can attempt to solve CAPTCHA challenges itself with the browser tools. The agent can run JavaScript in pages, so it can read the cookies and web storage of sites where its profile is signed in.
                     </p>
                   </div>
                   <UiSwitch
@@ -1858,7 +1858,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
     <Modal v-if="confirmDeleteBrowserProfile" title="Delete persistent browser profile?" @close="!deletingBrowserProfile && (confirmDeleteBrowserProfile = false)">
       <div class="px-6.5 py-6 phone:p-5">
         <p class="text-sm">
-          Delete the encrypted Chromium profile stored for “{{ saved.name }}”? All saved browser cookies, sessions and site storage for this agent will be permanently removed.
+          Delete the encrypted Chrome profile stored for “{{ saved.name }}”? All saved browser cookies, sessions and site storage for this agent will be permanently removed.
         </p>
       </div>
       <footer class="modal-actions sticky bottom-0 flex justify-end gap-2.5 border-t border-line bg-surface px-6.5 py-4.5 phone:flex-wrap phone:px-5 phone:py-4">

@@ -73,7 +73,7 @@ pub const BROWSER_TOOLS: &[&str] = &[
 ];
 
 /// System instructions injected when `access.browser` is granted outside a plan turn.
-pub const INSTRUCTIONS: &str = "Browser (Patchright Chromium): cairn_browser is your default browser tool. \
+pub const INSTRUCTIONS: &str = "Browser (Google Chrome driven by Patchright): cairn_browser is your default browser tool. \
     Always use cairn_browser in priority when you need to inspect a website, web app, or portal; do not install \
     Chrome, Playwright, or Puppeteer manually. Your agent's persistent browser profile is automatically loaded \
     and encrypted by Cairn between conversations—call browser_close or browser_save_session after signing in or \
@@ -1426,7 +1426,6 @@ fn build_mcp_command(dir: &Path, check: bool) -> Result<std::process::Command> {
             dir.display()
         )));
     }
-    let browsers = dir.join("browsers");
     let node = ["/opt/cairn-native-tools/bin/node", "/usr/local/bin/node"]
         .into_iter()
         .find(|candidate| Path::new(candidate).is_file())
@@ -1435,11 +1434,6 @@ fn build_mcp_command(dir: &Path, check: bool) -> Result<std::process::Command> {
     command.arg(&script);
     if check {
         command.arg("--check");
-    }
-    // Always point Patchright at its bundled browsers directory so project-level
-    // PLAYWRIGHT_BROWSERS_PATH overrides never redirect cairn_browser.
-    if browsers.is_dir() {
-        command.env("PLAYWRIGHT_BROWSERS_PATH", &browsers);
     }
     let node_modules = dir.join("node_modules");
     if node_modules.is_dir() {
@@ -1515,25 +1509,21 @@ mod tests {
     }
 
     #[test]
-    fn build_mcp_command_forces_bundled_playwright_browsers_path() {
+    fn build_mcp_command_runs_the_bundled_server() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("mcp-server.mjs"), "").unwrap();
-        let browsers = dir.path().join("browsers");
-        std::fs::create_dir(&browsers).unwrap();
-        let cmd = build_mcp_command(dir.path(), false).unwrap();
-        let envs: HashMap<_, _> = cmd
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
-            .collect();
-        assert_eq!(
-            envs.get("PLAYWRIGHT_BROWSERS_PATH").copied(),
-            Some(browsers.to_str().unwrap())
-        );
-        let check_cmd = build_mcp_command(dir.path(), true).unwrap();
-        let args: Vec<_> = check_cmd
-            .get_args()
-            .filter_map(|arg| arg.to_str())
-            .collect();
-        assert!(args.contains(&"--check"));
+        assert!(build_mcp_command(dir.path(), false).is_err());
+
+        let script = dir.path().join("mcp-server.mjs");
+        std::fs::write(&script, "").unwrap();
+        let arguments = |check| {
+            let command = build_mcp_command(dir.path(), check).unwrap();
+            command
+                .get_args()
+                .map(|argument| argument.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let script = script.to_str().unwrap();
+        assert_eq!(arguments(false), [script]);
+        assert_eq!(arguments(true), [script, "--check"]);
     }
 }

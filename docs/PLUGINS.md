@@ -1718,11 +1718,11 @@ The SQL schema advances from 23 to 24 after the timeline projection upgrade. Exi
 instance. Migration retains the old enabled, name-ordered credential supplier of
 active packages that declare run credentials. Removing the selected instance or
 its credential grant leaves a cleared supplier, including across restart and
-unrelated profile saves. An old editor's first full grant can initialize a choice;
-a cleared choice requires explicit selection by the owner, a public manage
-grant or an eligible administrator within its own access. Setup's final grant is
-full access; shared setup for an installation agent still requires full access on
-the source instance. Host Git fetches for authorized projects keep their separate
+unrelated profile saves. A full grant in the profile editor does not choose
+a supplier. Setup's final grant can initialize one. The owner, a public manage
+grant or an eligible administrator within its own access can select a supplier
+explicitly. Shared setup for an installation agent still requires full access
+on the source instance. Host Git fetches for authorized projects keep their separate
 existing instance ordering; they do not publish other accounts' run credentials.
 
 Tool and command scopes expose only matching instances. Their retained authority

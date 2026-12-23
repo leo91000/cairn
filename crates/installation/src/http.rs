@@ -582,6 +582,7 @@ struct Tools {
     opencode: Option<String>,
     antigravity: Option<String>,
     patchright: Option<String>,
+    chrome: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -658,6 +659,7 @@ async fn health(State(app): State<App>, request: Request) -> Result<Response> {
             opencode: env("APP_OPENCODE_VERSION"),
             antigravity: env("APP_ANTIGRAVITY_VERSION"),
             patchright: env("APP_PATCHRIGHT_VERSION"),
+            chrome: env("APP_CHROME_VERSION"),
         },
         toolkit: &app.toolkit,
         execution,

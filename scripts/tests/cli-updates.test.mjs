@@ -10,7 +10,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
-import { buildVersions, engines } from '../release/cli-updates.mjs'
+import { buildVersions, chrome, engines } from '../release/cli-updates.mjs'
 
 // Claude Code's stable channel trails its latest channel.
 const claudeVersion = '2.1.355'
@@ -18,6 +18,24 @@ const claudeRelease = 'https://registry.npmjs.org/@anthropic-ai/claude-code/late
 const antigravityManifest = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json'
 const antigravityUrl = version => `https://storage.googleapis.com/antigravity-public/antigravity-cli/${version}-5302690847260672/linux-x64/cli_linux_x64.tar.gz`
 const antigravitySha512 = 'a'.repeat(128)
+const chromeSha256 = 'd'.repeat(64)
+const chromeFile = version => `pool/main/g/google-chrome-stable/google-chrome-stable_${version}-1_amd64.deb`
+
+function chromeIndex({ version = '159.0.8154.112', file = chromeFile(version), sha256 = chromeSha256 } = {}) {
+  return `Package: google-chrome-beta
+Version: 160.0.8200.10-1
+Filename: pool/main/g/google-chrome-beta/google-chrome-beta_160.0.8200.10-1_amd64.deb
+SHA256: ${'e'.repeat(64)}
+
+Package: google-chrome-stable
+Version: ${version}-1
+Architecture: amd64
+Filename: ${file}
+SHA256: ${sha256}
+Description: The web browser from Google
+`
+}
+
 const registry = {
   'https://registry.npmjs.org/@openai/codex/latest': { version: '0.159.0' },
   [claudeRelease]: { version: claudeVersion },
@@ -34,8 +52,11 @@ const resolved = {
   'opencode': '2.6.5',
   'antigravity': '1.5.14',
   'patchright': '1.66.1',
+  'chrome': '159.0.8154.112',
   'antigravity-url': antigravityUrl('1.5.14'),
   'antigravity-sha512': antigravitySha512,
+  'chrome-url': `https://dl.google.com/linux/chrome/deb/${chromeFile('159.0.8154.112')}`,
+  'chrome-sha256': chromeSha256,
 }
 
 function fixture(changes = {}) {
@@ -49,11 +70,13 @@ function fixture(changes = {}) {
   }
 }
 
+const buildFixture = (options = {}) => buildVersions({ request: fixture(), requestText: async () => chromeIndex(), ...options })
+
 describe('application image tool versions', () => {
   it('resolves every agent tool without Dockerfile version defaults', async () => {
-    expect(await buildVersions({ request: fixture() })).toEqual(resolved)
+    expect(await buildFixture({ request: fixture() })).toEqual(resolved)
     const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')
-    for (const name of ['CODEX_VERSION', 'GH_VERSION', 'CLAUDE_VERSION', 'OPENCODE_VERSION', 'ANTIGRAVITY_VERSION', 'PATCHRIGHT_VERSION']) {
+    for (const name of ['CODEX_VERSION', 'GH_VERSION', 'CLAUDE_VERSION', 'OPENCODE_VERSION', 'ANTIGRAVITY_VERSION', 'PATCHRIGHT_VERSION', 'CHROME_VERSION']) {
       expect(dockerfile).toMatch(new RegExp(`^ARG ${name}$`, 'm'))
       expect(dockerfile).toContain(`APP_${name}=$${name}`)
     }
@@ -71,6 +94,11 @@ describe('application image tool versions', () => {
     expect(dockerfile).toContain('printf \'%s  /tmp/antigravity.tar.gz\\n\' "$ANTIGRAVITY_SHA512" | sha512sum --check -')
     expect(dockerfile).toContain('test "$(HOME=/tmp/antigravity-home agy --version)" = "$ANTIGRAVITY_VERSION"')
     expect(dockerfile).toMatch(/^ENV AGY_CLI_DISABLE_AUTO_UPDATE=true$/m)
+    // Google Chrome is the exact package its APT index named, checked by digest.
+    for (const name of ['CHROME_URL', 'CHROME_SHA256'])
+      expect(dockerfile).toMatch(new RegExp(`^ARG ${name}$`, 'm'))
+    expect(dockerfile).toContain('printf \'%s  /tmp/chrome.deb\\n\' "$CHROME_SHA256" | sha256sum --check -')
+    expect(dockerfile).toContain('test "$(/opt/cairn-browser/chrome/chrome --version | xargs)" = "Google Chrome $CHROME_VERSION"')
   })
 
   it('shares the oldest Antigravity release its adapter supports', () => {
@@ -79,7 +107,7 @@ describe('application image tool versions', () => {
   })
 
   it('follows Claude Code\'s latest channel without falling back to stable', async () => {
-    const versions = await buildVersions({ request: fixture() })
+    const versions = await buildFixture({ request: fixture() })
     expect(versions.claude).toBe(claudeVersion)
     expect(engines.claude).toMatchObject({ package: '@anthropic-ai/claude-code', channel: 'latest', minimum: '2.1.280' })
   })
@@ -106,6 +134,7 @@ describe('application image tool versions', () => {
       opencode: 'OPENCODE_VERSION',
       antigravity: 'ANTIGRAVITY_VERSION',
       patchright: 'PATCHRIGHT_VERSION',
+      chrome: 'CHROME_VERSION',
     })) {
       const output = `\${{ needs.resolve.outputs.${tool} }}`
       expect(jobs.resolve.outputs[tool]).toBe(`\${{ steps.tools.outputs.${tool} }}`)
@@ -117,7 +146,7 @@ describe('application image tool versions', () => {
     }
 
     // The image downloads exactly the archive and digest the resolve job read.
-    for (const [output, name] of [['antigravity-url', 'ANTIGRAVITY_URL'], ['antigravity-sha512', 'ANTIGRAVITY_SHA512']]) {
+    for (const [output, name] of [['antigravity-url', 'ANTIGRAVITY_URL'], ['antigravity-sha512', 'ANTIGRAVITY_SHA512'], ['chrome-url', 'CHROME_URL'], ['chrome-sha256', 'CHROME_SHA256']]) {
       expect(jobs.resolve.outputs[output]).toBe(`\${{ steps.tools.outputs.${output} }}`)
       for (const build of builds)
         expect(build.with['build-args']).toContain(`${name}=\${{ needs.resolve.outputs.${output} }}\n`)
@@ -206,8 +235,8 @@ describe('application image tool versions', () => {
     const channel = engines.opencode.channel
     engines.opencode.channel = '2.6.4'
     try {
-      expect((await buildVersions({ request: fixture({ 'https://registry.npmjs.org/@opencode/cli/2.6.4': { version: '2.6.4' } }) })).opencode).toBe('2.6.4')
-      await expect(buildVersions({
+      expect((await buildFixture({ request: fixture({ 'https://registry.npmjs.org/@opencode/cli/2.6.4': { version: '2.6.4' } }) })).opencode).toBe('2.6.4')
+      await expect(buildFixture({
         request: fixture({ 'https://registry.npmjs.org/@opencode/cli/2.6.4': { version: '2.6.5' } }),
       })).rejects.toThrow('resolved 2.6.5 instead of pinned version 2.6.4')
     }
@@ -234,7 +263,7 @@ describe('application image tool versions', () => {
   it('authenticates only GitHub discovery and keeps npm requests public', async () => {
     const requests = []
     const request = fixture()
-    await buildVersions({
+    await buildFixture({
       githubToken: 'fixture-token',
       request: async (url, options) => {
         requests.push({ url, options })
@@ -256,14 +285,14 @@ describe('application image tool versions', () => {
   })
 
   it('rejects unstable releases and failed discovery before building', async () => {
-    await expect(buildVersions({
+    await expect(buildFixture({
       request: async () => {
         throw new Error('Registry unavailable')
       },
     })).rejects.toThrow('Registry unavailable')
-    await expect(buildVersions({ request: fixture({ 'https://registry.npmjs.org/@openai/codex/latest': { version: '0.159.0-beta' } }) })).rejects.toThrow('Codex latest channel is not a stable release.')
+    await expect(buildFixture({ request: fixture({ 'https://registry.npmjs.org/@openai/codex/latest': { version: '0.159.0-beta' } }) })).rejects.toThrow('Codex latest channel is not a stable release.')
     for (const flag of ['draft', 'prerelease']) {
-      await expect(buildVersions({ request: fixture({ 'https://api.github.com/repos/cli/cli/releases/latest': { ...registry['https://api.github.com/repos/cli/cli/releases/latest'], [flag]: true } }) })).rejects.toThrow(/not stable/)
+      await expect(buildFixture({ request: fixture({ 'https://api.github.com/repos/cli/cli/releases/latest': { ...registry['https://api.github.com/repos/cli/cli/releases/latest'], [flag]: true } }) })).rejects.toThrow(/not stable/)
     }
   })
 
@@ -274,11 +303,11 @@ describe('application image tool versions', () => {
     ['deprecated', { version: claudeVersion, deprecated: 'Use 2.1.324' }, `Claude Code ${claudeVersion} on the latest channel is deprecated.`],
     ['older than its adapter supports', { version: '2.1.279' }, 'Claude Code 2.1.279 on the latest channel is older than 2.1.280, the oldest release its adapter supports.'],
   ])('fails when the Claude Code latest channel is %s', async (_, response, message) => {
-    await expect(buildVersions({ request: fixture({ [claudeRelease]: response }) })).rejects.toThrow(message)
+    await expect(buildFixture({ request: fixture({ [claudeRelease]: response }) })).rejects.toThrow(message)
   })
 
   it('follows the Codex and OpenCode channels into new major and minor releases', async () => {
-    const versions = await buildVersions({
+    const versions = await buildFixture({
       request: fixture({
         'https://registry.npmjs.org/@openai/codex/latest': { version: '1.0.0' },
         'https://registry.npmjs.org/@opencode/cli/latest': { version: '2.7.0' },
@@ -302,23 +331,44 @@ describe('application image tool versions', () => {
     ['with a SHA-256 digest', { sha512: 'b'.repeat(64) }, 'Antigravity 1.5.14 manifest does not carry a SHA-512 digest.'],
   ])('fails when the Antigravity manifest is %s', async (_, change, message) => {
     const response = change instanceof Error ? change : { ...registry[antigravityManifest], ...change }
-    await expect(buildVersions({ request: fixture({ [antigravityManifest]: response }) })).rejects.toThrow(message)
+    await expect(buildFixture({ request: fixture({ [antigravityManifest]: response }) })).rejects.toThrow(message)
   })
 
   it('follows the Antigravity manifest into new releases', async () => {
-    const versions = await buildVersions({ request: fixture({ [antigravityManifest]: { version: '2.0.0', url: antigravityUrl('2.0.0'), sha512: 'c'.repeat(128) } }) })
+    const versions = await buildFixture({ request: fixture({ [antigravityManifest]: { version: '2.0.0', url: antigravityUrl('2.0.0'), sha512: 'c'.repeat(128) } }) })
     expect(versions).toMatchObject({ 'antigravity': '2.0.0', 'antigravity-url': antigravityUrl('2.0.0'), 'antigravity-sha512': 'c'.repeat(128) })
   })
 
+  it.each([
+    ['without a stable package', '', 'Google Chrome index does not name a stable release.'],
+    ['malformed', chromeIndex({ version: '159.0' }), 'Google Chrome index does not name a stable release.'],
+    ['for another release', chromeIndex({ file: chromeFile('158.0.8000.1') }), 'Google Chrome 159.0.8154.112 index does not name its official amd64 package.'],
+    ['hosted elsewhere', chromeIndex({ file: 'https://example.test/chrome.deb' }), 'Google Chrome 159.0.8154.112 index does not name its official amd64 package.'],
+    ['without a digest', chromeIndex({ sha256: 'f'.repeat(40) }), 'Google Chrome 159.0.8154.112 index does not carry a SHA-256 digest.'],
+  ])('fails when the Google Chrome index is %s', async (_, index, message) => {
+    await expect(buildFixture({ requestText: async () => index })).rejects.toThrow(message)
+  })
+
+  it('reads the Google Chrome package from its APT index', async () => {
+    const requests = []
+    await buildFixture({
+      requestText: async (url) => {
+        requests.push(url)
+        return chromeIndex()
+      },
+    })
+    expect(requests).toEqual([chrome.index])
+  })
+
   it('fails when OpenCode latest moves below the oldest release its adapter supports', async () => {
-    await expect(buildVersions({ request: fixture({ 'https://registry.npmjs.org/@opencode/cli/latest': { version: '2.6.3' } }) }))
+    await expect(buildFixture({ request: fixture({ 'https://registry.npmjs.org/@opencode/cli/latest': { version: '2.6.3' } }) }))
       .rejects
       .toThrow('OpenCode 2.6.3 on the latest channel is older than 2.6.4, the oldest release its adapter supports.')
   })
 })
 
 describe('build-versions command', () => {
-  const preload = `globalThis.fetch = async (url) => Response.json(${JSON.stringify(registry)}[url]);`
+  const preload = `globalThis.fetch = async (url) => url === ${JSON.stringify(chrome.index)} ? new Response(${JSON.stringify(chromeIndex())}) : Response.json(${JSON.stringify(registry)}[url]);`
   const run = (args, env = {}, setup = preload) => spawnSync(process.execPath, [
     '--import',
     `data:text/javascript,${encodeURIComponent(setup)}`,
@@ -335,7 +385,7 @@ describe('build-versions command', () => {
       expect(result.status).toBe(0)
       expect(result.stderr).toBe('')
       expect(JSON.parse(result.stdout)).toEqual(resolved)
-      expect(readFileSync(output, 'utf8')).toBe(`existing=value\ncodex=0.159.0\ngh=2.101.0\nclaude=${claudeVersion}\nopencode=2.6.5\nantigravity=1.5.14\npatchright=1.66.1\nantigravity-url=${antigravityUrl('1.5.14')}\nantigravity-sha512=${antigravitySha512}\n`)
+      expect(readFileSync(output, 'utf8')).toBe(`existing=value\ncodex=0.159.0\ngh=2.101.0\nclaude=${claudeVersion}\nopencode=2.6.5\nantigravity=1.5.14\npatchright=1.66.1\nchrome=159.0.8154.112\nantigravity-url=${antigravityUrl('1.5.14')}\nantigravity-sha512=${antigravitySha512}\nchrome-url=${resolved['chrome-url']}\nchrome-sha256=${chromeSha256}\n`)
     }
     finally {
       rmSync(directory, { recursive: true, force: true })
@@ -352,7 +402,7 @@ describe('build-versions command', () => {
         ['Promise.reject(new TypeError("fetch failed"))', `Request to ${claudeRelease} failed: fetch failed`],
         ['new Response("<html>proxy</html>")', `Request to ${claudeRelease} failed: Unexpected token '<', "<html>proxy</html>" is not valid JSON`],
       ]) {
-        const result = run(['build-versions'], { GITHUB_OUTPUT: output }, `globalThis.fetch = async (url) => url === ${JSON.stringify(claudeRelease)} ? ${failure} : Response.json(${JSON.stringify(registry)}[url]);`)
+        const result = run(['build-versions'], { GITHUB_OUTPUT: output }, `globalThis.fetch = async (url) => url === ${JSON.stringify(claudeRelease)} ? ${failure} : url === ${JSON.stringify(chrome.index)} ? new Response(${JSON.stringify(chromeIndex())}) : Response.json(${JSON.stringify(registry)}[url]);`)
         expect(result.status).toBe(1)
         expect(result.stdout).toBe('')
         // The failing source is named so an operator knows which registry to check.
