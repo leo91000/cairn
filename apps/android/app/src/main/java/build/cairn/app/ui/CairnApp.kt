@@ -495,7 +495,8 @@ private fun WorkspaceApp(
     LaunchedEffect(filProject) { dockScroll.show() }
     LaunchedEffect(route) {
         dockScroll.show()
-        if (!route.startsWith("new-chat")) backdrop.clear()
+        // A page opened over a new conversation leaves the same page behind it.
+        if (!nav.holds(NEW_CHAT_ROUTE)) backdrop.clear()
     }
     var focusedContent by remember(route) { mutableStateOf(false) }
     val focused = focusedContent || focusedRoute(route)

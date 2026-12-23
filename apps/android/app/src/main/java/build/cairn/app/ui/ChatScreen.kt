@@ -31,6 +31,15 @@ fun ChatScreen(
     val (draftKey, page) =
         if (id != null) id to ""
         else rememberNewDraft(vm, initialDraft, ConversationTarget(initialAgent, initialProject))
+    if (id == null) {
+        DisposableEffect(draftKey) {
+            vm.showDraft(draftKey)
+            onDispose { vm.hideDraft(draftKey) }
+        }
+        // Sent by the page this one replaced, as when the phone was turned meanwhile.
+        val sentTo = vm.sentDrafts[draftKey]
+        LaunchedEffect(sentTo) { if (sentTo != null) openChat(sentTo) }
+    }
     key(id, page) {
         Box(Modifier.fillMaxSize().testTag("chat-page:$id").semantics { selected = true }) {
             ChatPage(

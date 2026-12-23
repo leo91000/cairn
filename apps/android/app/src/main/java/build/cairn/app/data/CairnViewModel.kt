@@ -246,12 +246,36 @@ internal constructor(
         if (!open) draftRevision++
     }
 
+    /** How many pages show each draft: a page fading out may overlap the next one. */
+    private val shownDrafts = mutableMapOf<String, Int>()
+
+    /** Conversations whose first message left after another page of the same draft took over. */
+    val sentDrafts = androidx.compose.runtime.mutableStateMapOf<String, String>()
+
+    fun showDraft(key: String) {
+        shownDrafts[key] = (shownDrafts[key] ?: 0) + 1
+    }
+
+    fun hideDraft(key: String) {
+        val left = (shownDrafts[key] ?: 1) - 1
+        if (left > 0) shownDrafts[key] = left
+        else {
+            shownDrafts -= key
+            sentDrafts.remove(key)
+        }
+    }
+
+    fun draftSentTo(key: String, chatId: String) {
+        if (key in shownDrafts) sentDrafts[key] = chatId
+    }
+
     private fun clearDrafts(scope: String? = null) {
         // A sign-out that fails leaves the same pages open, still writing theirs.
         if (scope != null) draftScope = scope
         chatDrafts.values.forEach { files.discard(it.attachments) }
         chatDrafts.clear()
         deletedChatDrafts.clear()
+        sentDrafts.clear()
     }
 
     val notifications = NotificationPreferences(application)

@@ -2,11 +2,13 @@ package build.cairn.app.ui
 
 import android.app.Application
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
@@ -27,6 +29,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+
+/** The conversation the server creates. */
+private const val CREATED = "7da5b743-0a48-5bb1-ae65-2edd832fe2ce"
 
 /** Journeys through the redesigned home, search, new conversation, rules and settings. */
 @RunWith(RobolectricTestRunner::class)
@@ -162,6 +167,10 @@ class SignalJourneyTest {
         /** How many messages the server refuses first. */
         refused: java.util.concurrent.atomic.AtomicInteger =
             java.util.concurrent.atomic.AtomicInteger(),
+        refusal: Int = 400,
+        /** The new conversation as the server reads it back. */
+        reread: () -> Chat? = { null },
+        restoration: StateRestorationTester? = null,
         body: (CairnViewModel) -> Unit,
     ) {
         // Only a member has a limited list of agents.
@@ -249,7 +258,7 @@ class SignalJourneyTest {
                                 path.endsWith("/messages") -> {
                                 accept?.await(30, TimeUnit.SECONDS)
                                 if (refused.getAndDecrement() > 0)
-                                    json("""{"error":"Refusé"}""").setResponseCode(400)
+                                    json("""{"error":"Refusé"}""").setResponseCode(refusal)
                                 else
                                     json(
                                         wireJson.encodeToString(
@@ -257,6 +266,8 @@ class SignalJourneyTest {
                                         )
                                     )
                             }
+                            path == "/api/installations/fixture/api/chats/$CREATED" ->
+                                json(reread()?.let { wireJson.encodeToString(it) } ?: "{}")
                             path == "/api/installations/fixture/api/accounts" ->
                                 json(
                                     "{\"accounts\":[{\"id\":\"a\",\"provider\":\"codex\",\"name\":\"Pro\",\"state\":\"ready\",\"remainingPercent\":64.0,\"stale\":false}" +
@@ -309,16 +320,18 @@ class SignalJourneyTest {
                 ) { origin, installationId ->
                     CairnApi(origin, vault, briefClient(), installationId)
                 }
-            compose.setContent {
+            val content: @Composable () -> Unit = {
                 LaunchedEffect(Unit) {
                     vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
+                    if (vm.state.value.installation == null) vm.connect(server.url("/").toString())
                 }
                 pressBack =
                     checkNotNull(LocalOnBackPressedDispatcherOwner.current)
                         .onBackPressedDispatcher::onBackPressed
                 CairnTheme("light") { CairnApp(vm = vm) }
             }
+            if (restoration != null) restoration.setContent(content)
+            else compose.setContent(content)
             try {
                 compose.waitUntil(30000) {
                     vm.state.value.installation != null && !vm.state.value.busy
@@ -890,6 +903,93 @@ class SignalJourneyTest {
                 }
             assertEquals(ids[0], ids[1])
         }
+
+    /** Sends a first message the server refuses with a 409, then sends it again. */
+    private fun sendAgain(
+        reread: (String) -> Chat,
+        check: (chats: Int, ids: List<String?>) -> Unit,
+    ) {
+        fun posts(end: String) =
+            calls.filter { it.first == "POST" && it.second.endsWith(end) }.map { it.third }
+        fun ids() =
+            posts("/messages").map {
+                wireJson.parseToJsonElement(it).jsonObject["id"]?.jsonPrimitive?.content
+            }
+        journey(
+            refused = java.util.concurrent.atomic.AtomicInteger(1),
+            refusal = 409,
+            reread = { reread(ids().first().orEmpty()) },
+        ) { vm ->
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            compose.onNode(hasSetTextAction()).performTextInput("À renvoyer")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("GET", "/api/installations/fixture/api/chats/$CREATED")
+            compose.waitUntil(15000) { compose.runOnIdle { !vm.state.value.busy } }
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                posts("/messages").size == 2
+            }
+            check(posts("/api/chats").size, ids())
+        }
+    }
+
+    @Test
+    fun `a message whose conversation was deleted starts another`() =
+        sendAgain({ Chat(id = CREATED, lifecycle = "deleted") }) { chats, ids ->
+            assertEquals(2, chats)
+            assertEquals(2, ids.distinct().size)
+        }
+
+    @Test
+    fun `a message returned unsent goes out again as a new one`() =
+        sendAgain({
+            Chat(
+                id = CREATED,
+                lifecycle = "active",
+                messages = listOf(ChatMessage(id = it, status = "cancelled", returnedTo = "me")),
+            )
+        }) { chats, ids ->
+            assertEquals(1, chats)
+            assertEquals(2, ids.distinct().size)
+        }
+
+    @Test
+    fun `a message whose delivery is unconfirmed keeps its identifier`() =
+        sendAgain({
+            Chat(
+                id = CREATED,
+                lifecycle = "active",
+                messages = listOf(ChatMessage(id = it, status = "cancelled")),
+            )
+        }) { chats, ids ->
+            assertEquals(1, chats)
+            assertEquals(1, ids.distinct().size)
+        }
+
+    @Test
+    fun `turning the phone during the first send still opens its conversation`() {
+        val accept = java.util.concurrent.CountDownLatch(1)
+        val restoration = StateRestorationTester(compose)
+        journey(accept = accept, restoration = restoration) { vm ->
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            compose.onNode(hasSetTextAction()).performTextInput("Déjà envoyé")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats/$CREATED/messages")
+            restoration.emulateSavedInstanceStateRestore()
+            waitTag("composer-target")
+            accept.countDown()
+            waitCall("GET", "/api/installations/fixture/api/chats/$CREATED/stream")
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithTag("composer-target").fetchSemanticsNodes().isEmpty()
+            }
+            compose.runOnIdle { assertEquals(emptyList<String>(), kept(vm)) }
+        }
+    }
 
     @Test
     @Config(qualifiers = "w900dp-h700dp-mdpi")

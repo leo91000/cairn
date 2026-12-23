@@ -100,6 +100,7 @@ import build.cairn.contracts.sendChatMessage
 import build.cairn.contracts.setChatPaused
 import build.cairn.contracts.stopChat
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.delay
@@ -1009,12 +1010,45 @@ internal fun ChatPage(
                             vm.firstMessages[chatId] = FirstMessage(it, now)
                         }
                         // Closed meanwhile: the reader stays where they went.
-                        if (open.get()) openChat(chatId)
+                        if (open.get()) openChat(chatId) else vm.draftSentTo(draftKey, chatId)
                     }
                 }
             } catch (e: ApiException) {
-                // The conversation created for it was deleted since: sending again makes another.
-                if (id == null && e.status == 404) createdId = null
+                val created = createdId
+                if (id == null && created != null && e.status in setOf(404, 409)) {
+                    // Why it was refused: unknown when the conversation cannot be read.
+                    val found =
+                        if (e.status == 404) null
+                        else
+                            try {
+                                api.getChat(ChatInput(chatId = created))
+                            } catch (unread: ApiException) {
+                                if (unread.status != 404) throw e
+                                null
+                            } catch (_: IOException) {
+                                throw e
+                            }
+                    // Deleted since: sending again makes another conversation.
+                    val gone = found?.lifecycle != "active"
+                    // Only a message returned unsent may go out again under a new identifier: an
+                    // unconfirmed one may have been delivered.
+                    val returned =
+                        found?.messages.orEmpty().any {
+                            it.id == submissionId && it.returnedTo != null
+                        }
+                    if (gone) createdId = null
+                    if (gone || returned) {
+                        submissionKey = ""
+                        submissionId = ""
+                        vm.draftProgress(draftKey, open.get()) {
+                            it.copy(
+                                created = it.created.takeIf { !gone },
+                                submissionKey = "",
+                                submissionId = "",
+                            )
+                        }
+                    }
+                }
                 throw e
             }
         }
