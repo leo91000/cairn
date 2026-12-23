@@ -1,31 +1,30 @@
-@file:OptIn(
-    androidx.compose.material3.ExperimentalMaterial3Api::class,
-    androidx.compose.foundation.layout.ExperimentalLayoutApi::class,
-)
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 
 package build.cairn.app.ui
 
-import androidx.compose.foundation.clickable
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.HookRuleCatalog
-import build.cairn.contracts.HookRuleInput
-import build.cairn.contracts.runHookRule
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
@@ -53,6 +52,14 @@ fun RulesScreen(
     agentFilter: String = "",
     instanceFilter: String = "",
     openConversation: (String) -> Unit = {},
+    search: () -> Unit = {},
+    openAccount: () -> Unit = {},
+    openSettings: () -> Unit = {},
+    /** Returns to the page that opened [initialRule]. */
+    leave: () -> Unit = {},
+    /** The rule the editor just saved, to open; blank when there is none. */
+    savedRule: String = "",
+    savedRuleShown: () -> Unit = {},
     edit: (String) -> Unit,
 ) {
     var catalog by remember(vm.api.cacheScope) { mutableStateOf<HookRuleCatalog?>(null) }
@@ -68,9 +75,19 @@ fun RulesScreen(
         }
     }
     var selected by rememberSaveable(vm.api.cacheScope, initialRule) { mutableStateOf(initialRule) }
+    // Back leaves the page while it still shows the rule it was opened for, and no longer once the
+    // reader went through the list or to another rule.
+    var linked by
+        rememberSaveable(vm.api.cacheScope, initialRule) {
+            mutableStateOf(initialRule.isNotBlank())
+        }
+    fun select(id: String) {
+        if (id != selected) linked = false
+        selected = id
+    }
     var detail by remember(vm.api.cacheScope) { mutableStateOf<JsonObject?>(null) }
-    var query by rememberSaveable { mutableStateOf("") }
-    var filter by rememberSaveable { mutableStateOf("all") }
+    var mine by rememberSaveable { mutableStateOf(false) }
+    var tab by rememberSaveable { mutableStateOf(RuleTab.Week) }
     var refresh by remember { mutableIntStateOf(0) }
     var scopeCleared by
         rememberSaveable(vm.api.cacheScope, agentFilter, instanceFilter) { mutableStateOf(false) }
@@ -123,7 +140,10 @@ fun RulesScreen(
         }
     }
     LaunchedEffect(selected, refresh, vm.api.cacheScope) {
-        if (detail.text("id") != selected) detail = null
+        if (detail.text("id") != selected) {
+            detail = null
+            error = ""
+        }
         if (selected.isNotBlank())
             try {
                 detail = vm.api.get("/hook-rules/${segment(selected)}")
@@ -156,828 +176,393 @@ fun RulesScreen(
                 }
         if (open || selected == saved.text("id")) {
             detail = saved
-            selected = saved.text("id")
+            select(saved.text("id"))
         }
     }
     fun changed(saved: JsonObject?) = applyChange(saved, true)
+    LaunchedEffect(savedRule) {
+        if (savedRule.isBlank()) return@LaunchedEffect
+        select(savedRule)
+        refresh++
+        savedRuleShown()
+    }
 
     var toggling by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+    val coroutines = rememberCoroutineScope()
     val account = vm.api.cacheScope
     fun toggle(rule: JsonObject) {
         if (toggling) return
         toggling = true
-        scope.launch {
+        coroutines.launch {
             try {
                 val saved = toggleRule(vm, rule)
                 if (account == vm.api.cacheScope) applyChange(saved, false)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                error = e.message.orEmpty()
+                // The list may be scrolled far from its top.
+                vm.notify(e.message.orEmpty().ifBlank { "Impossible de modifier la règle." })
             } finally {
                 toggling = false
             }
         }
     }
-    var searching by rememberSaveable { mutableStateOf(false) }
-    var creating by remember { mutableStateOf(false) }
+    var creating by rememberSaveable { mutableStateOf(false) }
     var scheduling by rememberSaveable { mutableStateOf(false) }
     val scheduleCatalog = catalog
-    if (scheduling && scheduleCatalog != null && scheduleCatalog.agents.isNotEmpty())
-        ScheduleAgentDialog(vm, state, scheduleCatalog, agentFilter, { scheduling = false }) {
-            scheduling = false
-            changed(it)
+    if (creating)
+        RuleCreationSheet(
+            close = { creating = false },
+            schedule = {
+                creating = false
+                scheduling = true
+            },
+            write = {
+                creating = false
+                edit("")
+            },
+        )
+    // A schedule starts an agent: it never belongs to the instance shown.
+    val canSchedule = instanceFilter.isBlank() || scopeCleared
+    val create: (() -> Unit)? =
+        if (catalog?.agents?.isNotEmpty() == true) {
+            { if (canSchedule) creating = true else edit("") }
+        } else null
+
+    // The agent or instance the page was opened for.
+    val origin =
+        when {
+            agentFilter.isNotBlank() -> ruleAgentName(state, agentFilter)
+            instanceFilter.isNotBlank() ->
+                catalog
+                    ?.hooks
+                    ?.firstOrNull {
+                        wireJson.encodeToJsonElement(it.trigger).text("instanceId") ==
+                            instanceFilter
+                    }
+                    ?.instanceName ?: "Instance sélectionnée"
+            else -> null
         }
-    val visible = rules.filter { rule ->
-        (filter != "mine" || rule.text("creatorAccountId") == state.session.account?.id) &&
-            (filter != "blocked" || rule.list("blocks").isNotEmpty()) &&
-            "${rule.text("name")} ${rule.text("description")}".contains(query.trim(), true)
+    val scope = origin.takeUnless { scopeCleared }
+    var choosing by rememberSaveable { mutableStateOf(false) }
+    if (choosing)
+        RuleScopeSheet(
+            origin,
+            scope != null,
+            mine,
+            close = { choosing = false },
+            all = {
+                choosing = false
+                scopeCleared = true
+                mine = false
+            },
+            scoped = {
+                choosing = false
+                scopeCleared = false
+                mine = false
+            },
+            own = {
+                choosing = false
+                scopeCleared = true
+                mine = true
+            },
+        )
+    var connection by rememberSaveable { mutableStateOf(false) }
+    if (connection)
+        ConnectionSheet(
+            vm,
+            state,
+            close = { connection = false },
+            openSettings = openSettings,
+            openAccount = openAccount,
+        )
+
+    val visible = rules.filter {
+        !mine || it.text("creatorAccountId") == state.session.account?.id
+    }
+    val pages = rememberSaveableStateHolder()
+    val lists = RuleTab.entries.associateWith { rememberLazyListState() }
+    val detailPanel: @Composable (JsonObject, (() -> Unit)?) -> Unit = { rule, back ->
+        // Each rule has its own scroll position, drafts of the panel and busy state.
+        key(rule.text("id")) {
+            RuleDetailPanel(
+                vm,
+                state,
+                rule,
+                catalog,
+                ::changed,
+                edit,
+                openConversation,
+                creatorName(rule.text("creatorAccountId")),
+                back,
+            )
+        }
     }
     BoxWithConstraints(Modifier.fillMaxSize().testTag("rules-screen")) {
+        val shown = detail?.takeIf { selected.isNotBlank() && it.text("id") == selected }
+        val scheduled = scheduling && scheduleCatalog?.agents?.isNotEmpty() == true
         val wide = maxWidth >= 840.dp
-        Row(Modifier.fillMaxSize()) {
-            Column(if (wide) Modifier.width(390.dp).fillMaxHeight() else Modifier.fillMaxSize()) {
-                Column(
-                    Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "Règles",
-                            Modifier.weight(1f),
-                            style = MaterialTheme.typography.headlineLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        IconButton(
-                            onClick = {
-                                searching = !searching
-                                if (!searching) query = ""
-                            }
-                        ) {
-                            if (searching) Icon(CairnIcons.Close, "Fermer la recherche")
-                            else Icon(CairnIcons.Search, "Rechercher une règle")
-                        }
-                        Box {
-                            val canSchedule = instanceFilter.isBlank() || scopeCleared
-                            Button(
-                                onClick = { if (canSchedule) creating = true else edit("") },
-                                enabled = catalog?.agents?.isNotEmpty() == true,
-                                contentPadding = PaddingValues(horizontal = 14.dp),
-                            ) {
-                                Icon(CairnIcons.Plus, null, Modifier.size(18.dp))
-                                Text("Créer", Modifier.padding(horizontal = 4.dp))
-                                if (canSchedule) Icon(CairnIcons.Down, null, Modifier.size(16.dp))
-                            }
-                            DropdownMenu(
-                                expanded = creating && canSchedule,
-                                onDismissRequest = { creating = false },
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Programmer un agent") },
-                                    leadingIcon = { Icon(CairnIcons.Clock, null) },
-                                    onClick = {
-                                        creating = false
-                                        scheduling = true
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Créer une règle") },
-                                    leadingIcon = { Icon(CairnIcons.Bolt, null) },
-                                    onClick = {
-                                        creating = false
-                                        edit("")
-                                    },
-                                )
-                            }
-                        }
+        // A rule and its creation take the whole page of a phone: no dock below them.
+        if (scheduled || (!wide && selected.isNotBlank())) {
+            val pageOpen = LocalPageOpen.current
+            DisposableEffect(pageOpen) {
+                pageOpen(true)
+                onDispose { pageOpen(false) }
+            }
+        }
+        if (scheduled && scheduleCatalog != null) {
+            ScheduleAgentPage(vm, state, scheduleCatalog, agentFilter, { scheduling = false }) {
+                scheduling = false
+                changed(it)
+            }
+            return@BoxWithConstraints
+        }
+        if (!wide && selected.isNotBlank()) {
+            val back = { if (linked) leave() else select("") }
+            BackHandler(!linked) { select("") }
+            if (shown != null) detailPanel(shown, back)
+            else
+                Column(Modifier.fillMaxSize()) {
+                    val name = rules.find { it.text("id") == selected }.text("name")
+                    SignalPageHeader(name.ifBlank { "Règle" }, back = back)
+                    RuleBody {
+                        if (error.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
+                        else Text(error, color = MaterialTheme.colorScheme.error)
                     }
-                    if (
-                        !scopeCleared && (agentFilter.isNotBlank() || instanceFilter.isNotBlank())
-                    ) {
-                        Text(
-                            if (agentFilter.isNotBlank())
-                                "Agent : ${ruleAgentName(state, agentFilter)}"
-                            else
-                                "Instance : ${catalog?.hooks?.firstOrNull { wireJson.encodeToJsonElement(it.trigger).text("instanceId") == instanceFilter }?.instanceName ?: "sélectionnée"}",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        TextButton(onClick = { scopeCleared = true }) {
-                            Text("Afficher toutes les règles")
-                        }
-                    }
-                    if (searching) {
-                        val focus = remember { FocusRequester() }
-                        OutlinedTextField(
-                            query,
-                            { query = it },
-                            Modifier.fillMaxWidth().focusRequester(focus),
-                            label = { Text("Rechercher une règle") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(16.dp),
-                        )
-                        LaunchedEffect(Unit) { focus.requestFocus() }
-                    }
-                    val filters =
-                        listOf("all" to "Toutes", "mine" to "Les miennes", "blocked" to "Arrêtées")
-                    PrimaryTabRow(
-                        selectedTabIndex = filters.indexOfFirst { it.first == filter },
-                        containerColor = MaterialTheme.colorScheme.background,
-                    ) {
-                        filters.forEach { (id, title) ->
-                            val count =
-                                when (id) {
-                                    "all" -> rules.size
-                                    "blocked" -> rules.count { it.list("blocks").isNotEmpty() }
-                                    else -> null
-                                }
-                            Tab(selected = filter == id, onClick = { filter = id }) {
-                                Row(
-                                    Modifier.heightIn(min = 48.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                ) {
-                                    Text(title, style = MaterialTheme.typography.labelLarge)
-                                    if (count != null)
-                                        Surface(
-                                            shape = RoundedCornerShape(6.dp),
-                                            color =
-                                                if (filter == id)
-                                                    MaterialTheme.colorScheme.secondaryContainer
-                                                else MaterialTheme.colorScheme.surfaceContainerHigh,
-                                        ) {
-                                            Text(
-                                                count.toString(),
-                                                Modifier.padding(
-                                                    horizontal = 5.dp,
-                                                    vertical = 1.dp,
-                                                ),
-                                                style = MaterialTheme.typography.labelSmall,
-                                            )
-                                        }
-                                }
-                            }
-                        }
-                    }
-                    if (catalogError.isNotEmpty()) {
-                        Text(catalogError, color = MaterialTheme.colorScheme.error)
-                        TextButton(onClick = { catalogAttempt++ }) {
-                            Text("Recharger le catalogue")
-                        }
-                    }
-                    if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
-                    if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
-                key(vm.api.cacheScope, listPath, filter, query) {
+            return@BoxWithConstraints
+        }
+        Row(Modifier.fillMaxSize()) {
+            RuleList(
+                state,
+                if (wide) Modifier.width(390.dp).fillMaxHeight() else Modifier.fillMaxSize(),
+                scope = scope ?: "Les miennes".takeIf { mine },
+                openConnection = { connection = true },
+                choose = { choosing = true },
+                search = search,
+                list = lists.getValue(tab),
+            ) { padding ->
+                // The chosen week survives a rule opened over the list.
+                pages.SaveableStateProvider("list") {
                     RuleAgenda(
-                        Modifier.weight(1f),
+                        tab,
                         visible,
                         catalog,
+                        { ruleAgentName(state, it) },
                         if (wide) selected else "",
                         toggling,
-                        { selected = it },
+                        ::select,
                         ::toggle,
+                        create,
+                        padding.modifier,
+                        lists.getValue(tab),
+                        padding.content,
                     ) {
-                        if (!loading) {
-                            Column(
-                                Modifier.fillMaxWidth().padding(24.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                Text(
-                                    if (rules.isEmpty()) "Votre première règle"
-                                    else "Aucune règle correspondante",
-                                    style = MaterialTheme.typography.titleMedium,
-                                )
-                                Text(
-                                    "Écrivez une règle JavaScript pour réagir à un événement.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                )
-                                if (rules.isEmpty())
-                                    Button(
-                                        onClick = { edit("") },
-                                        enabled = catalog?.agents?.isNotEmpty() == true,
+                        item(key = "top") {
+                            Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+                                SignalTabs(
+                                    RuleTab.entries.map {
+                                        SignalTab(
+                                            it,
+                                            it.label,
+                                            visible.size.toString().takeIf { _ ->
+                                                it == RuleTab.All && !loading
+                                            },
+                                        )
+                                    },
+                                    tab,
+                                    Modifier.widthIn(max = 560.dp)
+                                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                                ) {
+                                    tab = it
+                                }
+                                if (catalogError.isNotEmpty()) {
+                                    Text(
+                                        catalogError,
+                                        Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                    TextButton(
+                                        onClick = { catalogAttempt++ },
+                                        Modifier.padding(horizontal = 8.dp),
                                     ) {
-                                        Text("Créer une règle")
+                                        Text("Recharger le catalogue")
                                     }
+                                }
+                                if (error.isNotEmpty())
+                                    Text(
+                                        error,
+                                        Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                if (loading)
+                                    LinearProgressIndicator(
+                                        Modifier.fillMaxWidth()
+                                            .padding(horizontal = 20.dp, vertical = 8.dp)
+                                    )
                             }
                         }
+                        if (visible.isEmpty() && !loading && error.isEmpty())
+                            item(key = "none") { NoRule(rules.isEmpty(), create) }
                     }
                 }
             }
             if (wide) {
                 VerticalDivider()
-                Box(
-                    Modifier.weight(1f)
-                        .fillMaxHeight()
-                        .verticalScroll(rememberScrollState())
-                        .padding(24.dp)
-                ) {
-                    detail?.let {
-                        RuleDetailPanel(
-                            vm,
-                            state,
-                            it,
-                            catalog,
-                            ::changed,
-                            edit,
-                            openConversation,
-                            creatorName(it.text("creatorAccountId")),
-                        )
-                    } ?: Text("Sélectionnez une règle pour voir son fonctionnement.")
-                }
-            }
-        }
-        if (!wide && selected.isNotBlank() && detail != null) {
-            ModalBottomSheet(
-                onDismissRequest = { selected = "" },
-                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            ) {
-                Column(
-                    Modifier.fillMaxWidth()
-                        .fillMaxHeight(0.94f)
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 20.dp)
-                        .padding(bottom = 32.dp)
-                ) {
-                    RuleDetailPanel(
-                        vm,
-                        state,
-                        detail!!,
-                        catalog,
-                        ::changed,
-                        edit,
-                        openConversation,
-                        creatorName(detail!!.text("creatorAccountId")),
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-internal fun RuleDetailPanel(
-    vm: CairnViewModel,
-    state: Workspace,
-    rule: JsonObject,
-    catalog: HookRuleCatalog?,
-    changed: (JsonObject?) -> Unit,
-    edit: (String) -> Unit,
-    openConversation: (String) -> Unit,
-    creator: String,
-) {
-    val scope = rememberCoroutineScope()
-    var tab by rememberSaveable(rule.text("id")) { mutableStateOf("code") }
-    var latestTriggering by rememberSaveable(rule.text("id")) { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf("") }
-    var deleting by remember { mutableStateOf(false) }
-    var duplicateId by
-        rememberSaveable(rule.text("id")) { mutableStateOf(java.util.UUID.randomUUID().toString()) }
-    val definition = rule.obj("definition").orEmpty()
-    val id = rule.text("id")
-    val blocks = rule.list("blocks")
-    fun action(path: String, body: JsonObject = JsonObject(emptyMap())) {
-        scope.launch {
-            busy = true
-            error = ""
-            try {
-                val saved: JsonObject =
-                    vm.api.send(
-                        "POST",
-                        "/hook-rules/${segment(id)}/$path",
-                        body.patch("ruleId" to JsonPrimitive(id)),
-                    )
-                if (path == "enabled") {
-                    Analytics.track(
-                        "rule_toggled",
-                        mapOf(
-                            "enabled" to (body["enabled"]?.jsonPrimitive?.booleanOrNull ?: false)
-                        ),
-                    )
-                }
-                if (path == "duplicate") duplicateId = java.util.UUID.randomUUID().toString()
-                changed(saved)
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                error = e.message.orEmpty()
-            } finally {
-                busy = false
-            }
-        }
-    }
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text(
-            definition.text("name"),
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-        )
-        if (definition.text("description").isNotBlank())
-            Text(definition.text("description"), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(
-            "Version ${rule.text("version")} · créée par $creator",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        val trigger = describeTrigger(definition.obj("trigger"), catalog)
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-        ) {
-            Column(
-                Modifier.fillMaxWidth().padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    "QUAND",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    "${trigger.first} · ${trigger.second}",
-                    style = MaterialTheme.typography.titleSmall,
-                )
-                rule["nextRun"]?.jsonPrimitive?.longOrNull?.let { next ->
-                    Text(
-                        "Prochaine exécution ${upcomingStamp(next)}",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                Text(
-                    "Avec les droits de ${ruleAgentName(state, definition.text("executionAgentId"))}",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-        }
-        rule.obj("repeatedOverlap")?.let {
-            RuleOverlapNotice(it, true, openConversation = openConversation)
-        }
-        blocks.forEach { block ->
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.errorContainer,
-            ) {
-                Column(
-                    Modifier.fillMaxWidth().padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        ruleBlockTitles[block.text("kind")] ?: block.text("kind"),
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(block.text("reason"), style = MaterialTheme.typography.bodySmall)
-                    Text(
-                        ruleBlockLifters[block.text("kind")].orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-            }
-        }
-        if (blocks.isEmpty())
-            Text(
-                "● Active · les événements peuvent déclencher cette règle.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.primary,
-            )
-        rule.list("warnings").forEach { warning ->
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.tertiaryContainer,
-            ) {
-                Text(
-                    warning.text("message"),
-                    Modifier.padding(14.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-        }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (rule.allowed("runNow"))
-                OutlinedButton(
-                    enabled = !busy,
-                    onClick = {
-                        scope.launch {
-                            busy = true
-                            error = ""
-                            try {
-                                latestTriggering = vm.api.runHookRule(HookRuleInput(id)).id
-                                tab = "history"
-                            } catch (e: Exception) {
-                                if (e is CancellationException) throw e
-                                error = e.message.orEmpty()
-                            } finally {
-                                busy = false
-                            }
-                        }
-                    },
-                ) {
-                    Text("Lancer maintenant")
-                }
-            if (rule.allowed("edit"))
-                Button(onClick = { edit(id) }, enabled = !busy) { Text("Modifier") }
-            val disabled = blocks.any { it.text("kind") == "disabled" }
-            if (rule.allowed(if (disabled) "enable" else "disable"))
-                OutlinedButton(
-                    onClick = {
-                        action("enabled", ruleObject("enabled" to JsonPrimitive(disabled)))
-                    },
-                    enabled = !busy,
-                ) {
-                    Text(if (disabled) "Réactiver" else "Désactiver")
-                }
-            if (rule.allowed("duplicate"))
-                OutlinedButton(
-                    onClick = {
-                        action(
-                            "duplicate",
-                            ruleObject("creationId" to JsonPrimitive(duplicateId)),
-                        )
-                    },
-                    enabled = !busy,
-                ) {
-                    Text("Dupliquer")
-                }
-            if (rule.allowed("liftBudget") && blocks.any { it.text("kind") == "budgetExhausted" })
-                OutlinedButton(onClick = { action("budget") }, enabled = !busy) {
-                    Text("Relancer le budget")
-                }
-            if (rule.allowed("emergencyPause"))
-                OutlinedButton(
-                    onClick = {
-                        action(
-                            "emergency-pause",
-                            ruleObject(
-                                "paused" to
-                                    JsonPrimitive(
-                                        blocks.none { it.text("kind") == "emergencyPaused" }
-                                    )
-                            ),
-                        )
-                    },
-                    enabled = !busy,
-                ) {
-                    Text(
-                        if (blocks.any { it.text("kind") == "emergencyPaused" }) "Lever la pause"
-                        else "Pause d’urgence"
-                    )
-                }
-            if (rule.allowed("delete"))
-                TextButton(onClick = { deleting = true }, enabled = !busy) {
-                    Text("Supprimer", color = MaterialTheme.colorScheme.error)
-                }
-        }
-        if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        TabRow(selectedTabIndex = listOf("code", "history", "versions").indexOf(tab)) {
-            listOf("code" to "Code", "history" to "Historique", "versions" to "Versions").forEach {
-                (key, title) ->
-                Tab(selected = tab == key, onClick = { tab = key }, text = { Text(title) })
-            }
-        }
-        when (tab) {
-            "code" -> SavedRuleSource(JsonObject(definition))
-            "history" -> key(latestTriggering) { RuleHistoryPanel(vm, id, openConversation) }
-            "versions" ->
-                key(id) {
-                    RuleVersionsPanel(openConversation) { cursor ->
-                        val query = cursor?.let { "?cursor=${segment(it)}" }.orEmpty()
-                        vm.api.get<JsonObject>("/hook-rules/${segment(id)}/versions$query")
-                    }
-                }
-        }
-    }
-    if (deleting)
-        AlertDialog(
-            onDismissRequest = { deleting = false },
-            title = { Text("Supprimer cette règle ?") },
-            text = {
-                Text("Ses versions, ses valeurs mémorisées et son historique seront supprimés.")
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        deleting = false
-                        scope.launch {
-                            try {
-                                vm.api.request("DELETE", "/hook-rules/${segment(id)}")
-                                Analytics.track("rule_deleted")
-                                changed(null)
-                            } catch (e: Exception) {
-                                if (e is CancellationException) throw e
-                                error = e.message.orEmpty()
-                            }
-                        }
-                    }
-                ) {
-                    Text("Supprimer")
-                }
-            },
-            dismissButton = { TextButton(onClick = { deleting = false }) { Text("Annuler") } },
-        )
-}
-
-@Composable
-internal fun RuleVersionsPanel(
-    openConversation: (String) -> Unit,
-    fetch: suspend (String?) -> JsonObject,
-) {
-    var versions by remember { mutableStateOf<List<JsonElement>>(emptyList()) }
-    var cursor by remember { mutableStateOf<String?>(null) }
-    var loading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf("") }
-    val scope = rememberCoroutineScope()
-    suspend fun loadPage() {
-        if (loading) return
-        loading = true
-        error = ""
-        try {
-            val page = fetch(cursor)
-            versions = versions + page.list("versions")
-            cursor = page["nextCursor"]?.jsonPrimitive?.contentOrNull
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            error = e.message.orEmpty()
-        } finally {
-            loading = false
-        }
-    }
-
-    LaunchedEffect(Unit) { loadPage() }
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
-        versions.forEach { version ->
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-            ) {
-                Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                    Text("Version ${version.text("version")}", fontWeight = FontWeight.SemiBold)
-                    Text(
-                        relativeStamp(
-                            version.jsonObject["savedAt"]?.jsonPrimitive?.longOrNull ?: 0
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    val source =
-                        when (version.text("source")) {
-                            "installationAgent" -> "par un agent"
-                            "publicMcp" -> "depuis le MCP public"
-                            "duplicate" -> "par duplication"
-                            "template" -> "depuis un modèle"
-                            else -> "depuis les applications"
-                        }
-                    Text("Enregistrée $source", style = MaterialTheme.typography.bodySmall)
-                    if (version.text("conversationId").isNotBlank())
-                        TextButton(onClick = { openConversation(version.text("conversationId")) }) {
-                            Text("Ouvrir la conversation d’origine")
-                        }
-                    version.obj("definition")?.let { definition ->
-                        Text(definition.text("name"))
-                        var expanded by remember { mutableStateOf(false) }
-                        TextButton(onClick = { expanded = !expanded }) {
-                            Text(if (expanded) "Masquer le code" else "Voir le code")
-                        }
-                        if (expanded) SavedRuleSource(definition)
-                    }
-                }
-            }
-        }
-        if (cursor != null || error.isNotEmpty())
-            TextButton(onClick = { scope.launch { loadPage() } }, enabled = !loading) {
-                Text(if (error.isEmpty()) "Charger les versions précédentes" else "Réessayer")
-            }
-    }
-}
-
-@Composable
-internal fun RuleOverlapNotice(
-    overlap: JsonObject,
-    repeated: Boolean,
-    checkOnly: Boolean = false,
-    openConversation: (String) -> Unit,
-) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.tertiaryContainer,
-    ) {
-        Column(Modifier.fillMaxWidth().padding(12.dp)) {
-            Text(
-                if (repeated)
-                    "La même conversation travaille encore après trois chevauchements de suite."
-                else if (checkOnly)
-                    "Aucun lancement. Une conversation de la règle travaillait encore."
-                else "Lancement ignoré car une conversation de la règle travaillait encore.",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            val chat = overlap.text("conversationId")
-            if (chat.isNotBlank()) {
-                TextButton(
-                    onClick = {
-                        Analytics.track("rule_overlap_opened", mapOf("repeated" to repeated))
-                        openConversation(chat)
-                    }
-                ) {
-                    Text("Voir la conversation en cause")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-internal fun RuleHistoryPanel(
-    vm: CairnViewModel,
-    ruleId: String,
-    openConversation: (String) -> Unit,
-) {
-    var entries by remember(ruleId) { mutableStateOf<List<JsonElement>>(emptyList()) }
-    var quiet by remember(ruleId) { mutableLongStateOf(0) }
-    var refused by remember(ruleId) { mutableLongStateOf(0) }
-    var cursor by remember(ruleId) { mutableStateOf<String?>(null) }
-    var paged by remember(ruleId) { mutableStateOf(false) }
-    var loading by remember(ruleId) { mutableStateOf(false) }
-    var expanded by rememberSaveable(ruleId) { mutableStateOf("") }
-    var detail by remember(ruleId) { mutableStateOf<JsonObject?>(null) }
-    var error by remember { mutableStateOf("") }
-    val scope = rememberCoroutineScope()
-    suspend fun load(more: Boolean = false) {
-        if (loading) return
-        loading = true
-        try {
-            val output: JsonObject =
-                vm.api.get(
-                    "/hook-rules/${segment(ruleId)}/triggerings" +
-                        if (more && cursor != null) "?cursor=${segment(cursor!!)}" else ""
-                )
-            if (more) paged = true
-            entries =
-                (if (more) entries + output.list("triggerings") else output.list("triggerings"))
-                    .distinctBy { it.text("id") }
-            quiet = output["withoutEffect"]?.jsonPrimitive?.longOrNull ?: 0
-            refused = output["notAdmitted"]?.jsonPrimitive?.longOrNull ?: 0
-            cursor = output["nextCursor"]?.jsonPrimitive?.contentOrNull
-            error = ""
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            error = e.message.orEmpty()
-        } finally {
-            loading = false
-        }
-    }
-    suspend fun loadDetail(id: String) {
-        try {
-            val loaded: JsonObject = vm.api.get("/hook-rule-triggerings/${segment(id)}")
-            if (expanded == id) {
-                detail = loaded
-                entries = entries.map { if (it.text("id") == id) loaded else it }
-                error = ""
-            }
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            if (expanded == id) error = e.message.orEmpty()
-        }
-    }
-    Poll("rule-history:${vm.api.cacheScope}:$ruleId", 5000) {
-        if (expanded.isEmpty() && !paged) load()
-        else if (detail.text("status") in setOf("running", "waiting", "retrying"))
-            loadDetail(expanded)
-    }
-    LaunchedEffect(expanded) {
-        detail = null
-        if (expanded.isNotBlank()) loadDetail(expanded)
-    }
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (quiet > 0)
-            Text(
-                "$quiet événements sans action ni chevauchement enregistré ces dernières 24 h. Ils ne consomment pas le budget.",
-                style = MaterialTheme.typography.bodySmall,
-            )
-        if (refused > 0)
-            Text(
-                "$refused événements non admis : capacité ou délai d’admission dépassé.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-            )
-        if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
-        if (entries.isEmpty())
-            Text(
-                "Les déclenchements apparaîtront ici lorsqu’un événement fera agir la règle.",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-        entries.forEach { entry ->
-            val id = entry.text("id")
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-            ) {
-                Column(
-                    Modifier.fillMaxWidth().padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().clickable {
-                            expanded = if (expanded == id) "" else id
-                        },
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "${triggeringStatusTitles[entry.text("status")] ?: entry.text("status")} · ${entry.text("actions")} actions",
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                "v${entry.text("version")} · ${relativeStamp(entry.jsonObject["createdAt"]?.jsonPrimitive?.longOrNull ?: 0)}",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                        Text(if (expanded == id) "⌃" else "⌄")
-                    }
-                    entry.obj("overlap")?.let {
-                        RuleOverlapNotice(it, false, entry.text("actions") == "0", openConversation)
-                    }
-                    (entry.jsonObject["resumesAt"] as? JsonPrimitive)
-                        ?.longOrNull
-                        ?.takeIf { entry.text("status") != "completed" }
-                        ?.let { at ->
-                            Text(
-                                "Reprise : ${upcomingStamp(at)}",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                    if (entry.text("error").isNotBlank())
+                Box(Modifier.weight(1f).fillMaxHeight()) {
+                    if (shown != null) detailPanel(shown, null)
+                    else
                         Text(
-                            entry.text("error"),
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall,
+                            "Sélectionnez une règle pour voir son fonctionnement.",
+                            Modifier.padding(24.dp),
                         )
-                    if (expanded == id) {
-                        val loaded = detail
-                        if (loaded == null) CircularProgressIndicator(Modifier.size(20.dp))
-                        else if (loaded["detailsVisible"].flag() != true)
-                            Text(
-                                "Le détail est réservé au créateur, au propriétaire et aux personnes qui peuvent utiliser l’agent d’exécution.",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        else {
-                            loaded.list("steps").forEachIndexed { index, step ->
-                                Text(
-                                    "${index + 1}. ${step.text("label").ifBlank { step.text("nodeId") }} · ${triggeringStatusTitles[step.text("status")] ?: step.text("status")}",
-                                    style = MaterialTheme.typography.labelLarge,
-                                )
-                                (step.jsonObject["attempts"] as? JsonPrimitive)
-                                    ?.intOrNull
-                                    ?.takeIf { it > 1 }
-                                    ?.let { attempts ->
-                                        Text(
-                                            "$attempts tentatives",
-                                            style = MaterialTheme.typography.bodySmall,
-                                        )
-                                    }
-                                if (step.text("error").isNotEmpty())
-                                    Text(
-                                        step.text("error"),
-                                        color = MaterialTheme.colorScheme.error,
-                                    )
-                                val started = step.obj("result").text("conversationId")
-                                if (
-                                    step.text("kind") == "startAgent" &&
-                                        step.text("status") == "completed" &&
-                                        started.isNotBlank()
-                                ) {
-                                    TextButton(onClick = { openConversation(started) }) {
-                                        Text("Ouvrir la conversation")
-                                    }
-                                }
-                                RuleDataDisclosure("Entrée", step.jsonObject["input"])
-                                RuleDataDisclosure("Résultat", step.jsonObject["result"])
-                            }
-                            RuleDataDisclosure(
-                                "Événement reçu",
-                                loaded["event"],
-                            )
-                        }
-                    }
                 }
             }
         }
-        if (cursor != null)
-            OutlinedButton(onClick = { scope.launch { load(true) } }, enabled = !loading) {
-                Text("Voir les plus anciens")
-            }
+    }
+}
+
+/** What a list drawn behind the floating header and dock needs. */
+private class RuleListPadding(val modifier: Modifier, val content: PaddingValues)
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun RuleList(
+    state: Workspace,
+    modifier: Modifier,
+    scope: String?,
+    openConnection: () -> Unit,
+    choose: () -> Unit,
+    search: () -> Unit,
+    list: LazyListState,
+    content: @Composable (RuleListPadding) -> Unit,
+) {
+    var headerHeight by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    val bottom = LocalChatBottomInset.current
+    // The header and the dock float over the list: a focused row must stay between them.
+    val unobscured =
+        rememberUnobscured(
+            LocalBringIntoViewSpec.current,
+            headerHeight + with(density) { bottom.roundToPx() },
+            headerHeight,
+        )
+    Box(modifier) {
+        CompositionLocalProvider(LocalBringIntoViewSpec provides unobscured) {
+            content(
+                RuleListPadding(
+                    Modifier.fillMaxSize()
+                        .headerBackdrop(headerHeight, MaterialTheme.colorScheme.background, list),
+                    PaddingValues(
+                        top = with(density) { headerHeight.toDp() },
+                        bottom = bottom + 24.dp,
+                    ),
+                )
+            )
+        }
+        SignalTopHeader(
+            state,
+            "Règles",
+            openConnection,
+            search,
+            Modifier.onSizeChanged { headerHeight = it.height }
+                .scrollable(list, Orientation.Vertical, reverseDirection = true),
+        ) {
+            PagePill(
+                "Règles",
+                scope ?: "Toutes",
+                "rules-scope",
+                narrowed = scope != null,
+                dot = null,
+                choose,
+            )
+        }
     }
 }
 
 @Composable
-private fun RuleDataDisclosure(title: String, value: JsonElement?) {
-    if (value == null || value is JsonNull) return
-    var open by remember { mutableStateOf(false) }
-    Column {
-        TextButton(onClick = { open = !open }) { Text(if (open) "$title ⌃" else "$title ⌄") }
-        if (open)
-            SelectionContainer {
-                Text(
-                    wireJson.encodeToString(JsonElement.serializer(), value),
-                    style = MaterialTheme.typography.bodySmall,
+private fun NoRule(first: Boolean, create: (() -> Unit)?) {
+    Column(
+        Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            if (first) "Votre première règle" else "Aucune règle ici",
+            style = MaterialTheme.typography.titleMedium,
+        )
+        Text(
+            "Une règle lance un agent à une heure choisie ou quand un événement arrive.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        if (create != null) Button(onClick = create) { Text("Créer une règle") }
+    }
+}
+
+@Composable
+private fun RuleCreationSheet(close: () -> Unit, schedule: () -> Unit, write: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = close) {
+        Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
+            SignalRow(
+                "Programmer un agent",
+                "À une date, ou à heures fixes",
+                leading = { RowMark(CairnIcons.Clock) },
+                onClick = schedule,
+            )
+            RowDivider()
+            SignalRow(
+                "Écrire une règle",
+                "En JavaScript, pour réagir à un événement",
+                leading = { RowMark(CairnIcons.Bolt) },
+                onClick = write,
+            )
+        }
+    }
+}
+
+/** Which rules the page shows. */
+@Composable
+private fun RuleScopeSheet(
+    /** The agent or instance the page was opened for. */
+    origin: String?,
+    narrowed: Boolean,
+    mine: Boolean,
+    close: () -> Unit,
+    all: () -> Unit,
+    scoped: () -> Unit,
+    own: () -> Unit,
+) {
+    @Composable
+    fun choice(title: String, detail: String, chosen: Boolean, choose: () -> Unit) =
+        SignalRow(
+            title,
+            detail,
+            Modifier.semantics { selected = chosen },
+            trailing = {
+                if (chosen) Icon(CairnIcons.Check, null, tint = MaterialTheme.colorScheme.primary)
+            },
+            onClick = choose,
+        )
+    ModalBottomSheet(onDismissRequest = close) {
+        Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
+            choice(
+                "Toutes les règles",
+                "Celles de toute l’installation",
+                !narrowed && !mine,
+                all,
+            )
+            RowDivider(0.dp)
+            choice("Les miennes", "Celles que vous avez créées", mine, own)
+            if (origin != null) {
+                RowDivider(0.dp)
+                choice(
+                    origin,
+                    "Celles liées à la page d’où vous venez",
+                    narrowed,
+                    scoped,
                 )
             }
+        }
     }
 }

@@ -134,19 +134,15 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                 }
                 compose.waitUntil(15000) {
                     compose
-                        .onAllNodes(hasText("Créer") and isEnabled())
+                        .onAllNodes(hasText("Créer une règle") and isEnabled())
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                compose.onNodeWithText("Créer").performClick()
+                compose.onNodeWithText("Créer une règle").performClick()
                 compose.onNodeWithText("Programmer un agent").performClick()
                 val name = "Revue du matin".padEnd(99, 'a') + "📚"
                 compose.onNodeWithText("Nom").performTextInput(name)
                 compose.onNodeWithText("Brief").performTextInput("Examiner les changements.")
-                compose
-                    .onNodeWithText("Prévisualiser les prochaines dates")
-                    .performScrollTo()
-                    .performClick()
                 compose.waitUntil(10000) { previewBody.get() != null }
                 assertEquals("0 9 * * *", previewBody.get().text("cron"))
                 compose.waitUntil(10000) {
@@ -155,7 +151,7 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                compose.onNodeWithText("Créer la programmation").performClick()
+                compose.onNodeWithText("Créer la règle").performScrollTo().performClick()
                 compose.waitUntil(15000) {
                     compose
                         .onAllNodesWithText("Lancer maintenant")
@@ -179,12 +175,9 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                 compose.onNodeWithText("Lancer maintenant").performClick()
                 compose.waitUntil(10000) { runs.get() == 1 }
                 compose.waitUntil(10000) {
-                    compose
-                        .onAllNodesWithText("Terminé · 1 actions")
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
+                    compose.onAllNodesWithText("1 action · v1").fetchSemanticsNodes().isNotEmpty()
                 }
-                compose.onNodeWithText("Terminé · 1 actions").performScrollTo().performClick()
+                compose.onNodeWithText("1 action · v1").performScrollTo().performClick()
                 compose.waitUntil(10000) {
                     compose
                         .onAllNodesWithText("Ouvrir la conversation")
@@ -196,10 +189,7 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                 compose.onNodeWithText("Lancer maintenant").performScrollTo().performClick()
                 compose.waitUntil(10000) {
                     runs.get() == 2 &&
-                        compose
-                            .onAllNodesWithText("Terminé · 1 actions")
-                            .fetchSemanticsNodes()
-                            .size == 2
+                        compose.onAllNodesWithText("1 action · v1").fetchSemanticsNodes().size == 2
                 }
                 compose.onNodeWithText("Versions").performScrollTo().performClick()
                 compose.waitUntil(10000) {

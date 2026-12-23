@@ -130,6 +130,9 @@ internal fun dockSelection(route: String): String {
     }
 }
 
+/** The rule an editor just saved, for the page that opened it. */
+private const val SAVED_RULE = "savedRule"
+
 private fun tabRoot(tab: String) = if (tab == "rules") RULES_ROUTE else tab
 
 private fun NavController.holds(route: String) =
@@ -491,7 +494,9 @@ private fun WorkspaceApp(
         backStack?.let { if (it.destination.route == NEW_CHAT_ROUTE) backdrop.shownBy(it.id) }
     }
     var focusedContent by remember(route) { mutableStateOf(false) }
-    val focused = focusedContent || focusedRoute(route)
+    // The entries showing a page of their own: two of them can share a route.
+    val openPages = remember { mutableStateMapOf<String, Unit>() }
+    val focused = focusedContent || backStack?.id in openPages || focusedRoute(route)
     val selected = remember(backStack) { nav.openTab(route) }
     val backPress = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
     val conversations = rememberFilConversations(vm, state)
@@ -541,7 +546,8 @@ private fun WorkspaceApp(
                     if (current == "chat/{id}") {
                         popUpTo(current) { inclusive = true }
                     }
-                    launchSingleTop = true
+                    // A rule opens above the list being read: Back returns to it.
+                    launchSingleTop = !target.startsWith("rules?")
                 }
             consumedTarget()
         }
@@ -703,7 +709,9 @@ private fun WorkspaceApp(
                 ) { padding ->
                     WorkspaceBody(
                         padding,
-                        chat = route.startsWith("chat/") || route == "fil" || route == "agents",
+                        chat =
+                            route.startsWith("chat/") ||
+                                route.substringBefore('?') in setOf("fil", "agents", "rules"),
                     ) {
                         if (pushReenrollmentRequired) PushReenrollmentNotice()
                         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -757,6 +765,8 @@ private fun WorkspaceApp(
                                     },
                                     open = {
                                         if (it in topLevel) follow(it)
+                                        // A rule is a page to read: Back returns to the results.
+                                        else if (it.startsWith("rules?")) nav.navigate(it)
                                         else nav.navigate(it) { popUpTo("fil") }
                                     },
                                 )
@@ -839,17 +849,41 @@ private fun WorkspaceApp(
                             ) { entry ->
                                 val agent = entry.arguments?.getString("agent").orEmpty()
                                 val instance = entry.arguments?.getString("instance").orEmpty()
-                                RulesScreen(
-                                    vm,
-                                    state,
-                                    entry.arguments?.getString("rule").orEmpty(),
-                                    agent,
-                                    instance,
-                                    openConversation = { nav.navigate("chat/${segment(it)}") },
-                                ) { id ->
-                                    nav.navigate(
-                                        "rules/edit/${id.ifBlank { "new" }}?agent=${segment(agent)}&instance=${segment(instance)}"
-                                    )
+                                val savedRule by
+                                    entry.savedStateHandle
+                                        .getStateFlow(SAVED_RULE, "")
+                                        .collectAsStateWithLifecycle()
+                                CompositionLocalProvider(
+                                    LocalPageOpen provides
+                                        { open ->
+                                            if (open) openPages[entry.id] = Unit
+                                            else openPages.remove(entry.id)
+                                        }
+                                ) {
+                                    RulesScreen(
+                                        vm,
+                                        state,
+                                        entry.arguments?.getString("rule").orEmpty(),
+                                        agent,
+                                        instance,
+                                        openConversation = { nav.navigate("chat/${segment(it)}") },
+                                        search = { nav.navigate("search") },
+                                        openAccount = {
+                                            nav.navigate("settings/account") {
+                                                launchSingleTop = true
+                                            }
+                                        },
+                                        openSettings = ::openSettings,
+                                        leave = { close(entry) },
+                                        savedRule = savedRule,
+                                        savedRuleShown = {
+                                            entry.savedStateHandle[SAVED_RULE] = ""
+                                        },
+                                    ) { id ->
+                                        nav.navigate(
+                                            "rules/edit/${id.ifBlank { "new" }}?agent=${segment(agent)}&instance=${segment(instance)}"
+                                        )
+                                    }
                                 }
                             }
                             composable(
@@ -873,14 +907,12 @@ private fun WorkspaceApp(
                                     entry.arguments?.getString("agent").orEmpty(),
                                     entry.arguments?.getString("instance").orEmpty(),
                                     saved = { saved ->
-                                        nav.navigate("rules?rule=${segment(saved)}") {
-                                            popUpTo(
-                                                "rules/edit/{id}?agent={agent}&instance={instance}"
-                                            ) {
-                                                inclusive = true
-                                            }
-                                            launchSingleTop = true
-                                        }
+                                        // The editor only opens from the rules: they stay as they
+                                        // were, with the saved rule open.
+                                        nav.previousBackStackEntry
+                                            ?.savedStateHandle
+                                            ?.set(SAVED_RULE, saved)
+                                        nav.popBackStack()
                                     },
                                     back = { nav.popBackStack() },
                                 )

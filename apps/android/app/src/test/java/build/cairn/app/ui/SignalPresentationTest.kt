@@ -3,6 +3,7 @@ package build.cairn.app.ui
 import build.cairn.app.data.*
 import java.time.LocalDateTime
 import java.time.ZoneId
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -511,6 +512,14 @@ class SignalPresentationTest {
         )
         assertEquals("Revue de code", hits.first { it.kind == SearchKind.CHAT }.avatar)
         assertTrue(searchWorkspace("   ", chats, state).isEmpty())
+        val rule =
+            wireJson
+                .parseToJsonElement(
+                    """{"id":"r","name":"Revue du matin","description":"","trigger":{"type":"clock","cron":"0 9 * * *"},"blocks":[]}"""
+                )
+                .jsonObject
+        val found = searchWorkspace("matin", chats, state, listOf(rule)).single()
+        assertEquals(SearchKind.RULE to "r", found.kind to found.id)
 
         // Members find only the agents they may start a conversation with.
         val member = searchWorkspace("revue", chats, state.copy(usableAgents = emptyList()))

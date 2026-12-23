@@ -59,6 +59,20 @@ internal fun FilHeader(
     search: () -> Unit,
     modifier: Modifier = Modifier,
     page: String = "Fil",
+) =
+    SignalTopHeader(state, page, openConnection, search, modifier) {
+        ProjectPill(project, page, chooseProject)
+    }
+
+/** The header of a dock page: the account, [pill] with the page's name, and the search. */
+@Composable
+internal fun SignalTopHeader(
+    state: Workspace,
+    page: String,
+    openConnection: () -> Unit,
+    search: () -> Unit,
+    modifier: Modifier = Modifier,
+    pill: @Composable () -> Unit,
 ) {
     Row(
         modifier
@@ -74,9 +88,7 @@ internal fun FilHeader(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         ConnectionAvatar(state, openConnection)
-        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-            ProjectPill(project, page, chooseProject)
-        }
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { pill() }
         RoundAction(
             "Rechercher",
             CairnIcons.Search,
@@ -89,7 +101,26 @@ internal fun FilHeader(
 
 /** The page's name with the project it is narrowed to. */
 @Composable
-internal fun ProjectPill(project: Project?, page: String = "Fil", choose: () -> Unit) {
+internal fun ProjectPill(project: Project?, page: String = "Fil", choose: () -> Unit) =
+    PagePill(
+        page,
+        project?.name ?: ALL_PROJECTS,
+        "${page.lowercase()}-project",
+        narrowed = project != null,
+        dot = project?.let { identityColor(it.id) },
+        choose,
+    )
+
+/** The page's name with the part of it that is shown, which a press changes. */
+@Composable
+internal fun PagePill(
+    page: String,
+    shown: String,
+    tag: String,
+    narrowed: Boolean,
+    dot: Color?,
+    choose: () -> Unit,
+) {
     Surface(
         onClick = choose,
         shape = CircleShape,
@@ -97,9 +128,9 @@ internal fun ProjectPill(project: Project?, page: String = "Fil", choose: () -> 
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         shadowElevation = 2.dp,
         modifier =
-            Modifier.testTag("${page.lowercase()}-project").semantics(mergeDescendants = true) {
+            Modifier.testTag(tag).semantics(mergeDescendants = true) {
                 heading()
-                contentDescription = "$page · ${project?.name ?: ALL_PROJECTS}"
+                contentDescription = "$page · $shown"
             },
     ) {
         Row(
@@ -108,14 +139,13 @@ internal fun ProjectPill(project: Project?, page: String = "Fil", choose: () -> 
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(page, style = MaterialTheme.typography.titleMedium)
-            if (project != null)
-                Box(Modifier.size(8.dp).background(identityColor(project.id), CircleShape))
+            if (dot != null) Box(Modifier.size(8.dp).background(dot, CircleShape))
             Text(
-                project?.name ?: ALL_PROJECTS,
+                shown,
                 Modifier.weight(1f, fill = false),
                 style = MaterialTheme.typography.titleSmall,
                 color =
-                    if (project != null) MaterialTheme.colorScheme.onSurface
+                    if (narrowed) MaterialTheme.colorScheme.onSurface
                     else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -135,7 +165,8 @@ internal fun ProjectPill(project: Project?, page: String = "Fil", choose: () -> 
 internal fun SignalPageHeader(
     title: String,
     subtitle: String = "",
-    back: () -> Unit,
+    /** Absent where the page sits beside its list. */
+    back: (() -> Unit)?,
     action: @Composable () -> Unit = { Spacer(Modifier.size(48.dp)) },
 ) {
     Row(
@@ -143,7 +174,7 @@ internal fun SignalPageHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        RoundAction("Retour", CairnIcons.Back, onClick = back)
+        if (back != null) RoundAction("Retour", CairnIcons.Back, onClick = back)
         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
             Surface(
                 shape = RoundedCornerShape(24.dp),
