@@ -1950,6 +1950,39 @@ isolatedWorkspaceTest('the floating composer expands on focus and keeps a draft 
   await expectSingleScroll(page)
 })
 
+test('an action pressed while the conversation panel is still appearing opens on release', async ({ page, workspace }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const trigger = page.getByRole('button', { name: 'Conversation panel', exact: true })
+  await expect(trigger).toBeVisible()
+
+  // Hold the entrance at its start, so the press and the release fall on either side of it.
+  await trigger.evaluate(async (button: HTMLElement) => {
+    button.click()
+    let entrance: Animation[] = []
+    while (!entrance.length) {
+      await new Promise(requestAnimationFrame)
+      entrance = document.querySelector('aside[aria-label="Conversation panel"]')?.getAnimations() ?? []
+    }
+
+    for (const animation of entrance) {
+      animation.pause()
+      animation.currentTime = 0
+    }
+  })
+  const panel = page.getByRole('complementary', { name: 'Conversation panel' })
+  const rename = (await panel.getByRole('button', { name: 'Rename conversation' }).boundingBox())!
+  // The edge nearest the window: any movement towards the panel's resting place leaves it behind.
+  await page.mouse.move(rename.x + rename.width - 4, rename.y + rename.height / 2)
+  await page.mouse.down()
+  await panel.evaluate(element => element.getAnimations().forEach(animation => animation.finish()))
+  await page.mouse.up()
+  await expect(page.getByRole('dialog', { name: 'Rename conversation' })).toBeVisible()
+})
+
 for (const dismissal of ['Escape', 'transcript click'] as const) {
   isolatedWorkspaceTest(`a slow send does not reopen the floating composer after dismissal by ${dismissal}`, async ({ page, workspace }) => {
     await useRelayForHttpMocks(page)

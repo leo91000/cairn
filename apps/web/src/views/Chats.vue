@@ -2597,16 +2597,21 @@ function key(event: KeyboardEvent) {
 
 <style scoped>
 @media (prefers-reduced-motion: no-preference) {
-  .conversation-panel-enter-active,
+  /* Fade in at rest: a control sliding from under the pointer mid-press loses its click. */
+  .conversation-panel-enter-active {
+    transition: opacity 180ms ease;
+  }
   .conversation-panel-leave-active {
     transition: transform 260ms var(--ease-signal), opacity 180ms ease;
     transform-origin: center right;
   }
   .conversation-panel-enter-from,
   .conversation-panel-leave-to {
-    transform: translateX(24px) scale(.97);
     opacity: 0;
     pointer-events: none;
+  }
+  .conversation-panel-leave-to {
+    transform: translateX(24px) scale(.97);
   }
 }
 .reading-chat {
