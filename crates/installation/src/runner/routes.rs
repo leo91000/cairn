@@ -189,7 +189,14 @@ async fn disk_storage(broker: &Broker, request: Request, run: &str) -> Result<Re
                 .contains(&crate::microvm::suspension::Reason::Storage);
             status = status.suspended(cpu.paused, storage.then_some("disk-space"));
         }
-        return Ok(Json(status).into_response());
+        // The user-visible total also counts metadata. Only image blocks
+        // offset the controller's promise for the remaining writable space.
+        let mut report = serde_json::to_value(status)?;
+        report["imageBytes"] = crate::storage::reservation::raw_bytes(&directory)?.into();
+        return json_response(report);
+    }
+    if let Some(bytes) = crate::storage::image::pending_bytes(&directory, run).await? {
+        return json_response(json!({ "pendingVmBytes": bytes }));
     }
     Err(Error::conflict("Conversation has no local image."))
 }
@@ -295,6 +302,18 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
             let Some(environment) = environment else {
                 if starting {
                     check_unstarted_turn(&broker.state_file(id, UNSTARTED_TURN_FILE), turn).await?;
+                    if let Ok(bytes) = tokio::fs::read(broker.state_file(id, "exit")).await
+                        && let Ok(exit) = serde_json::from_slice::<Value>(&bytes)
+                        && super::start_refusal(&exit, id).is_some_and(|result| {
+                            result.terminal_reason == Some(super::TerminalReason::VmDiskRefused)
+                        })
+                    {
+                        return Err(Error::coded(
+                            507,
+                            super::VM_DISK_REFUSED,
+                            "Insufficient disk space to start the VM.",
+                        ));
+                    }
                 }
                 if let Some(receipt) = stopped_turn_receipt(
                     &broker.state_file(id, STOPPED_TURN_RECEIPT_FILE),
@@ -360,8 +379,11 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
                 }
             };
             json_response(
-                exit.filter(|result| super::fence_failure(result).is_some())
-                    .unwrap_or_else(|| json!({})),
+                exit.filter(|result| {
+                    super::fence_failure(result).is_some()
+                        || super::start_refusal(result, id).is_some()
+                })
+                .unwrap_or_else(|| json!({})),
             )
         }
         ("GET", ["runs", id, "logs"]) => {

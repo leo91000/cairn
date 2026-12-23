@@ -17,7 +17,7 @@ pub(crate) use client::{
     wait_for_exit,
 };
 pub use client::{TerminalReason, client};
-pub(crate) use client::{native_cleanup_failure, native_start_refusal};
+pub(crate) use client::{native_cleanup_failure, start_refusal};
 
 pub(crate) const NATIVE_CURSOR_QUERY: &str = "waitForCursor=1";
 
@@ -41,6 +41,38 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 pub const CONTROLLER_INTERRUPTED: i32 = 75;
+
+pub(crate) const VM_DISK_REFUSED: &str = "vm_disk_not_admitted";
+
+pub(crate) fn vm_disk_refusal(error: Error) -> Error {
+    if error.status == 507 {
+        Error::coded(
+            507,
+            VM_DISK_REFUSED,
+            "Insufficient disk space to start the VM.",
+        )
+    } else {
+        error
+    }
+}
+
+pub(crate) const VM_DISK_SHORTAGE: &str = " has enough disk space to start the VM.";
+
+pub(crate) fn vm_disk_wait_error() -> Error {
+    Error::unavailable(format!(
+        "{}{VM_DISK_SHORTAGE} The existing environment is preserved.",
+        crate::nodes::placement::NO_CAPACITY
+    ))
+}
+
+fn vm_capacity_event() -> serde_json::Value {
+    serde_json::json!({
+        "type": "runner.start_rejected",
+        "message": vm_disk_wait_error().message,
+        "capacityRejection": true,
+        "inputNotDispatched": true,
+    })
+}
 
 /// Shared by the native environment's initial dispatch and the runner's cursor observation.
 pub(crate) const TURN_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
@@ -285,6 +317,10 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
+            assert_eq!(
+                value["imageBytes"],
+                crate::storage::reservation::raw_bytes(&disk).unwrap()
+            );
             assert_eq!(value["paused"], enabled);
             assert_eq!(
                 value.get("waitingFor"),

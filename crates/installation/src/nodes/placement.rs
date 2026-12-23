@@ -24,6 +24,9 @@ const RESERVATION_LEASE_MS: i64 = 60_000;
 pub(super) const FRESH_HEARTBEAT_MS: i64 = 30_000;
 /// Disk headroom kept for VM image preparation.
 const IMAGE_HEADROOM_MIB: u64 = 128;
+/// The controller checks a 1 MiB margin again after writing reservation
+/// metadata. Allow another MiB for those records and rounded block counts.
+const VM_METADATA_MIB: u64 = 2;
 /// The seed must be remeasured on a new worker attempt before using a pressure eviction.
 const PRESSURE_PREPARATION: &str = "nativePressurePreparation";
 
@@ -304,6 +307,30 @@ impl<'a> Request<'a> {
     }
 }
 
+/// Only anonymous spares can be reclaimed. Mandatory runtime files affect
+/// the ceiling for a new image and remain included in reported usage.
+#[derive(Default, serde::Deserialize, Serialize)]
+struct VmDisk {
+    ready_mib: u64,
+    runtime_mib: u64,
+}
+
+pub(super) fn report_vm_disk(db: &Db<'_>, node: &str, pool: &Value) -> Result<()> {
+    let key = format!("vm-pool-disk:{node}");
+    let disk = VmDisk {
+        ready_mib: if pool["ready"].as_u64().unwrap_or_default() > 0 {
+            pool["ready_disk_mi_b"].as_u64().unwrap_or_default()
+        } else {
+            0
+        },
+        runtime_mib: pool["runtime_disk_mi_b"].as_u64().unwrap_or_default(),
+    };
+    if disk.ready_mib == 0 && disk.runtime_mib == 0 {
+        return db.delete(&key);
+    }
+    db.set_as(&key, &disk, Some(now() + FRESH_HEARTBEAT_MS))
+}
+
 /// Current reservations across all nodes.
 struct Fleet<'a> {
     attempts: &'a [Attempt],
@@ -330,29 +357,64 @@ impl Fleet<'_> {
         node: &Value,
         resources: &Resources,
         storage_policy: &Policy,
+        ready_mib: u64,
     ) -> super::disk_capacity::DiskDeficit {
         use super::disk_capacity::{DiskDeficit, MIB};
         let id = text(node, "id");
-        // Nodes reporting free space keep their reserve plus room for each pending image.
+        // A sparse VM image needs a promise for every still-writable byte.
+        // The heartbeat already accounts for allocated blocks. Credit only
+        // this node's materialized image, never a new placement's placeholder.
+        let growth = |run: &str, size: u64| {
+            let allocated = self
+                .volumes
+                .iter()
+                .find(|volume| {
+                    volume["nodeId"] == id
+                        && volume["runId"] == run
+                        && volume["materialized"] == true
+                        && volume["storageMode"] == StorageMode::VmImage.as_str()
+                })
+                .and_then(|volume| {
+                    volume["measuredDiskMiB"].as_u64().or_else(|| {
+                        // Older records lack an explicit measurement. A published
+                        // volume can still carry the provisional admission floor.
+                        volume["diskMiB"]
+                            .as_u64()
+                            .filter(|mib| *mib != IMAGE_HEADROOM_MIB)
+                            // Legacy usage rounded up to MiB.
+                            .map(|mib| mib.saturating_sub(1))
+                    })
+                })
+                .unwrap_or_default();
+            size.saturating_sub(allocated)
+                .saturating_add(VM_METADATA_MIB)
+        };
+        let minimum = self.active_on(id).fold(
+            growth(request.run_id(), resources.disk_mi_b),
+            |sum, attempt| sum.saturating_add(growth(&attempt.run_id, attempt.resources.disk_mi_b)),
+        );
         if let Some(free) = node["capabilities"]["diskMiB"].as_u64() {
             let total = node["capabilities"]["diskTotalMiB"]
                 .as_u64()
                 .unwrap_or(free);
-            let pending = self.active_on(id).count() as u64;
-            let reserve = storage_policy.reserve(total.saturating_mul(1_048_576)) / 1_048_576;
+            let reserve = storage_policy
+                .reserve(total.saturating_mul(MIB))
+                .div_ceil(MIB);
             let limit = node["limits"]["diskMiB"].as_u64().unwrap_or(free);
             let used = node["usage"]["diskMiB"].as_u64().unwrap_or(0);
-            let images = (pending + 1) * IMAGE_HEADROOM_MIB;
-            // The VM policy requires strictly more than the image floor.
-            let minimum = images.saturating_add(1);
+            // Ready images contribute to both usage and physical occupancy.
+            // Credit them once across the fleet of active and pending images.
+            let reclaimable = ready_mib.min(used);
             return DiskDeficit {
                 budget: used
+                    .saturating_sub(reclaimable)
                     .saturating_add(minimum)
                     .saturating_sub(limit)
                     .saturating_mul(MIB),
                 physical: minimum
                     .saturating_add(reserve)
                     .saturating_sub(free)
+                    .saturating_sub(reclaimable)
                     .saturating_mul(MIB),
             };
         }
@@ -960,7 +1022,7 @@ impl Snapshot {
                     continue;
                 }
             }
-            let Some(resources) = request.sized_resources(node, pressure.as_ref()) else {
+            let Some(mut resources) = request.sized_resources(node, pressure.as_ref()) else {
                 let requested = request.run["resources"]["diskMiB"]
                     .as_u64()
                     .or(request.checkpoint["resources"]["diskMiB"].as_u64())
@@ -1026,7 +1088,19 @@ impl Snapshot {
                     model,
                 )
             } else {
-                fleet.vm_deficit(request, node, &resources, &storage_policy)
+                let disk = db
+                    .kv_as::<VmDisk>(&format!("vm-pool-disk:{}", text(node, "id")))?
+                    .unwrap_or_default();
+                if request.prior_disk_mib().is_none() {
+                    // Temporary occupancy can delay admission but must never
+                    // permanently reduce a conversation's writable capacity.
+                    let limit = node["limits"]["diskMiB"].as_u64().unwrap_or_default();
+                    let ceiling = limit
+                        .saturating_sub(disk.runtime_mib)
+                        .saturating_sub(IMAGE_HEADROOM_MIB);
+                    resources.disk_mi_b = resources.disk_mi_b.min(ceiling.max(128));
+                }
+                fleet.vm_deficit(request, node, &resources, &storage_policy, disk.ready_mib)
             };
             let active = fleet.active_on(text(node, "id")).next().is_some();
             let measured_staging = native
@@ -2970,6 +3044,170 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn small_vm_pool_can_prepare_the_granted_image_with_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let disk = state.join("disks").join(crate::config::id());
+        let image = state.join("images/current");
+        std::fs::create_dir_all(&image).unwrap();
+        std::fs::write(image.join("root.ext4"), vec![1; 1024 * 1024]).unwrap();
+        std::fs::write(image.join("vmlinux"), b"kernel").unwrap();
+        let pool = crate::microvm::pool::Pool::new(
+            state.into(),
+            image,
+            tokio_util::sync::CancellationToken::new(),
+            1,
+        )
+        .await
+        .unwrap();
+        let health = serde_json::to_value(pool.health().await).unwrap();
+        let runtime = health["runtime_disk_mi_b"].as_u64().unwrap();
+        assert!(runtime >= 2);
+        let budget = json!({
+            "slots": 1,
+            "limits": {"cpu": 1, "memoryMiB": 1024, "diskMiB": 256 + runtime},
+        });
+        let config = budget.clone();
+        let store = crate::store::Store::open(&state.join("manager")).unwrap();
+        let granted = store
+            .transaction(move |db| {
+                let id = crate::config::id();
+                report_vm_disk(db, &id, &health)?;
+                let node = json!({
+                    "id": id, "accepting": true, "lastSeen": now(), "executionReady": true,
+                    "runtimeId": super::super::component_runtime(), "limits": config["limits"],
+                    "capabilities": {"kvm": true, "diskMiB": 131072, "diskTotalMiB": 262144},
+                    "usage": {"diskMiB": runtime},
+                });
+                let snapshot = Snapshot {
+                    access: json!({"backend": "firecracker", "nodes": [id]}),
+                    priorities: vec![],
+                    checkpoint: Value::Null,
+                    retiring: vec![],
+                    nodes: vec![node],
+                    attempts: vec![],
+                    volumes: vec![],
+                };
+                let run = json!({"chatId": "new"});
+                let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
+                let fresh = snapshot.select(db, &request, true)?.resources;
+                let retained = json!({"chatId": "existing", "resources": {"diskMiB": 200}});
+                let request = Request::new(&retained, &snapshot.access, &snapshot.checkpoint);
+                assert_eq!(
+                    snapshot.select(db, &request, true)?.resources.disk_mi_b,
+                    200
+                );
+                Ok(fresh)
+            })
+            .await
+            .unwrap();
+        assert_eq!(granted.disk_mi_b, 128);
+        let size = granted.disk_mi_b * super::super::disk_capacity::MIB;
+        let context =
+            json!({"owner": "small-pool", "policy": {"reserveMiB": 64, "reservePercent": 1}});
+        let policy = crate::storage::policy::for_node(&context["policy"]).unwrap();
+        std::fs::write(
+            state.join(crate::microvm::budget::FILE),
+            serde_json::to_vec(&budget).unwrap(),
+        )
+        .unwrap();
+        let reservation = crate::storage::reservation::reserve(state, &disk, size, &policy)
+            .await
+            .unwrap();
+        crate::storage::image::prepare(
+            &disk,
+            size,
+            &context,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        reservation.release().await.unwrap();
+    }
+
+    #[test]
+    fn vm_growth_needs_physical_space_and_quota_after_crediting_the_current_image() {
+        use super::super::disk_capacity::MIB;
+        let run = json!({"chatId": "waiting"});
+        let request = Request::new(&run, &Value::Null, &Value::Null);
+        let mut node = json!({
+            "id": "vm",
+            "capabilities": {"diskMiB": 65509, "diskTotalMiB": 898097},
+            "limits": {"diskMiB": 428083},
+            "usage": {"diskMiB": 341874},
+        });
+        let policy = Policy {
+            reserve_percent: 5,
+            reserve_mi_b: 10240,
+        };
+        let deficit = |node: &Value, volumes: &[Value], attempts: &[Attempt]| {
+            Fleet { volumes, attempts }.vm_deficit(&request, node, &defaults(), &policy, 0)
+        };
+        let missing = (44905 + 32768 + VM_METADATA_MIB - 65509) * MIB;
+        assert_eq!(deficit(&node, &[], &[]).physical, missing);
+        let mut image = json!({
+            "nodeId": "vm", "runId": "waiting", "storageMode": "vm-image",
+            "materialized": true, "diskMiB": 16384,
+        });
+        let pending = attempt(&json!({
+            "id": "other", "nodeId": "vm", "runId": "other", "resources": {"diskMiB": 8192},
+        }))
+        .unwrap();
+        assert_eq!(deficit(&node, std::slice::from_ref(&image), &[]).bytes(), 0);
+        assert!(deficit(&node, std::slice::from_ref(&image), &[pending]).physical > 0);
+        image["measuredDiskMiB"] = 16384.into();
+        node["limits"]["diskMiB"] = (341874 + 16384 + VM_METADATA_MIB - 1).into();
+        assert_eq!(
+            deficit(&node, std::slice::from_ref(&image), &[]).budget,
+            MIB
+        );
+        image["nodeId"] = "elsewhere".into();
+        assert_eq!(
+            deficit(&node, std::slice::from_ref(&image), &[]).physical,
+            missing
+        );
+        image["nodeId"] = "vm".into();
+        image["measuredDiskMiB"] = Value::Null;
+        image["diskMiB"] = IMAGE_HEADROOM_MIB.into();
+        assert_eq!(
+            deficit(&node, std::slice::from_ref(&image), &[]).physical,
+            missing
+        );
+        image["measuredDiskMiB"] = IMAGE_HEADROOM_MIB.into();
+        assert_eq!(
+            deficit(&node, std::slice::from_ref(&image), &[]).physical,
+            missing - IMAGE_HEADROOM_MIB * MIB
+        );
+        image["materialized"] = false.into();
+        assert_eq!(
+            deficit(&node, std::slice::from_ref(&image), &[]).physical,
+            missing
+        );
+
+        // Only the four MiB from an interrupted initialization make the
+        // retry fit. A placeholder alone cannot confer that credit.
+        node["limits"]["diskMiB"] = 428083.into();
+        node["capabilities"]["diskMiB"] = (44905 + 32768 + VM_METADATA_MIB - 4).into();
+        assert_eq!(deficit(&node, &[], &[]).physical, 4 * MIB);
+        image["materialized"] = true.into();
+        image["measuredDiskMiB"] = 4.into();
+        assert_eq!(deficit(&node, std::slice::from_ref(&image), &[]).bytes(), 0);
+
+        // A 50.125 MiB image was billed as 51 MiB in a legacy volume.
+        // Even a rounded-down usage sample must reject this tight quota.
+        node["limits"]["diskMiB"] = 33793.into();
+        node["usage"]["diskMiB"] = 1074.into();
+        image["diskMiB"] = 51.into();
+        for measured in [Value::Null, json!(50)] {
+            image["measuredDiskMiB"] = measured;
+            assert_eq!(
+                deficit(&node, std::slice::from_ref(&image), &[]).budget,
+                MIB
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn vm_disk_pressure_reports_the_full_quota_deficit_and_still_blocks_stale_capacity() {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
@@ -2998,7 +3236,7 @@ mod tests {
                 let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
                 let message = snapshot.select(db, &request, true).err().unwrap().message;
                 assert!(
-                    message.contains("VM needs 1.21 GB more disk space (pool quota)"),
+                    message.contains("VM needs 35.44 GB more disk space (pool quota)"),
                     "{message}"
                 );
                 snapshot.nodes[0]["usage"]["diskMiB"] = 0.into();
@@ -3006,6 +3244,17 @@ mod tests {
                 assert!(message.contains("VM reports disk pressure"), "{message}");
                 snapshot.nodes[0]["pressure"] = Value::Null;
                 assert!(snapshot.select(db, &request, true).is_ok());
+
+                // A healthy spare can stay resident indefinitely. Its blocks
+                // fit once, but charging them twice would prevent its own claim.
+                snapshot.nodes[0]["usage"]["diskMiB"] = 4352.into();
+                snapshot.nodes[0]["limits"]["diskMiB"] = 37064.into();
+                snapshot.nodes[0]["capabilities"]["diskMiB"] = 45_824.into();
+                assert!(snapshot.select(db, &request, true).is_err());
+                report_vm_disk(db, &id, &json!({"ready": 1, "ready_disk_mi_b": 256}))?;
+                assert!(snapshot.select(db, &request, true).is_ok());
+                report_vm_disk(db, &id, &json!({"ready": 0}))?;
+                assert!(snapshot.select(db, &request, true).is_err());
                 Ok(())
             })
             .await

@@ -913,7 +913,7 @@ async fn check_antigravity_probe_rejection(capacity_rejection: bool, controller_
         let id = f.id.clone();
         f.checkpoint.decide(move |saved, db| {
             let attempt = "candidate-attempt";
-            let receipt = crate::runner::native_start_refusal(&json!({
+            let receipt = crate::runner::start_refusal(&json!({
                 "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
                 "NativeStartupRefusal": {
                     "attemptId": attempt, "reason": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,

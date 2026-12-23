@@ -266,6 +266,25 @@ pub async fn authorize(owner: &super::environment::OwnerLease, context: &Value) 
     persist(&owner.directory, &record).await
 }
 
+/// A crash between mkfs and publication can leave allocated blocks that
+/// reservation will reuse. This observation never authorizes boot or assignment.
+pub(crate) async fn pending_bytes(directory: &Path, run: &str) -> Result<Option<u64>> {
+    let pending = directory.join("image.pending.json");
+    if !regular_image_present(&pending).await? {
+        return Ok(None);
+    }
+    let record: Record = serde_json::from_slice(&tokio::fs::read(pending).await?)?;
+    if record.format != FORMAT || record.size == 0 || assigned_owner(&record.context)? != Some(run)
+    {
+        return Err(Error::conflict(
+            "VM initialization does not match the conversation.",
+        ));
+    }
+    require_fresh(directory, true)?;
+    let bytes = super::reservation::raw_bytes(directory)?;
+    Ok(Some(bytes.min(record.size)))
+}
+
 pub async fn status(directory: &Path) -> Result<super::status::DiskStatus> {
     let record = read_record(directory).await?;
     let mut status = super::status::DiskStatus::available(
