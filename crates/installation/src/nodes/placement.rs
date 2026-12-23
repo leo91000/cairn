@@ -287,10 +287,7 @@ impl<'a> Request<'a> {
             if crate::native::policy::node_native(node) {
                 native_default_disk_mib(limits.disk_mi_b)
             } else {
-                // Leave space for reservation metadata even on a small pool.
-                defaults()
-                    .disk_mi_b
-                    .min(limits.disk_mi_b.saturating_sub(IMAGE_HEADROOM_MIB).max(128))
+                defaults().disk_mi_b.min(limits.disk_mi_b)
             }
         });
         let resources = Resources {
@@ -310,15 +307,28 @@ impl<'a> Request<'a> {
     }
 }
 
-/// Keep this controller-only observation out of the public inventory. A
-/// missing measurement (including after a downgrade) gives no disk credit.
-pub(super) fn report_ready_disk(db: &Db<'_>, node: &str, pool: &Value) -> Result<()> {
-    let key = format!("vm-ready-disk:{node}");
-    let mib = pool["ready_disk_mi_b"].as_u64().unwrap_or_default();
-    if mib == 0 || pool["ready"].as_u64().unwrap_or_default() == 0 {
+/// Only anonymous spares can be reclaimed. Mandatory runtime files affect
+/// the ceiling for a new image and remain included in reported usage.
+#[derive(Default, serde::Deserialize, Serialize)]
+struct VmDisk {
+    ready_mib: u64,
+    runtime_mib: u64,
+}
+
+pub(super) fn report_vm_disk(db: &Db<'_>, node: &str, pool: &Value) -> Result<()> {
+    let key = format!("vm-pool-disk:{node}");
+    let disk = VmDisk {
+        ready_mib: if pool["ready"].as_u64().unwrap_or_default() > 0 {
+            pool["ready_disk_mi_b"].as_u64().unwrap_or_default()
+        } else {
+            0
+        },
+        runtime_mib: pool["runtime_disk_mi_b"].as_u64().unwrap_or_default(),
+    };
+    if disk.ready_mib == 0 && disk.runtime_mib == 0 {
         return db.delete(&key);
     }
-    db.set_as(&key, &mib, Some(now() + FRESH_HEARTBEAT_MS))
+    db.set_as(&key, &disk, Some(now() + FRESH_HEARTBEAT_MS))
 }
 
 /// Current reservations across all nodes.
@@ -1010,7 +1020,7 @@ impl Snapshot {
                     continue;
                 }
             }
-            let Some(resources) = request.sized_resources(node, pressure.as_ref()) else {
+            let Some(mut resources) = request.sized_resources(node, pressure.as_ref()) else {
                 let requested = request.run["resources"]["diskMiB"]
                     .as_u64()
                     .or(request.checkpoint["resources"]["diskMiB"].as_u64())
@@ -1076,10 +1086,19 @@ impl Snapshot {
                     model,
                 )
             } else {
-                let ready_mib = db
-                    .kv_as::<u64>(&format!("vm-ready-disk:{}", text(node, "id")))?
+                let disk = db
+                    .kv_as::<VmDisk>(&format!("vm-pool-disk:{}", text(node, "id")))?
                     .unwrap_or_default();
-                fleet.vm_deficit(request, node, &resources, &storage_policy, ready_mib)
+                if request.prior_disk_mib().is_none() {
+                    // Temporary occupancy can delay admission but must never
+                    // permanently reduce a conversation's writable capacity.
+                    let limit = node["limits"]["diskMiB"].as_u64().unwrap_or_default();
+                    let ceiling = limit
+                        .saturating_sub(disk.runtime_mib)
+                        .saturating_sub(IMAGE_HEADROOM_MIB);
+                    resources.disk_mi_b = resources.disk_mi_b.min(ceiling.max(128));
+                }
+                fleet.vm_deficit(request, node, &resources, &storage_policy, disk.ready_mib)
             };
             let active = fleet.active_on(text(node, "id")).next().is_some();
             let measured_staging = native
@@ -3027,13 +3046,59 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let state = root.path();
         let disk = state.join("disks").join(crate::config::id());
-        let node = json!({
+        let image = state.join("images/current");
+        std::fs::create_dir_all(&image).unwrap();
+        std::fs::write(image.join("root.ext4"), vec![1; 1024 * 1024]).unwrap();
+        std::fs::write(image.join("vmlinux"), b"kernel").unwrap();
+        let pool = crate::microvm::pool::Pool::new(
+            state.into(),
+            image,
+            tokio_util::sync::CancellationToken::new(),
+            1,
+        )
+        .await
+        .unwrap();
+        let health = serde_json::to_value(pool.health().await).unwrap();
+        let runtime = health["runtime_disk_mi_b"].as_u64().unwrap();
+        assert!(runtime >= 2);
+        let budget = json!({
             "slots": 1,
-            "limits": {"cpu": 1, "memoryMiB": 1024, "diskMiB": 256},
+            "limits": {"cpu": 1, "memoryMiB": 1024, "diskMiB": 256 + runtime},
         });
-        let run = json!({"chatId": "new"});
-        let request = Request::new(&run, &Value::Null, &Value::Null);
-        let granted = request.resources_for(&node).unwrap();
+        let config = budget.clone();
+        let store = crate::store::Store::open(&state.join("manager")).unwrap();
+        let granted = store
+            .transaction(move |db| {
+                let id = crate::config::id();
+                report_vm_disk(db, &id, &health)?;
+                let node = json!({
+                    "id": id, "accepting": true, "lastSeen": now(), "executionReady": true,
+                    "runtimeId": super::super::component_runtime(), "limits": config["limits"],
+                    "capabilities": {"kvm": true, "diskMiB": 131072, "diskTotalMiB": 262144},
+                    "usage": {"diskMiB": runtime},
+                });
+                let snapshot = Snapshot {
+                    access: json!({"backend": "firecracker", "nodes": [id]}),
+                    priorities: vec![],
+                    checkpoint: Value::Null,
+                    retiring: vec![],
+                    nodes: vec![node],
+                    attempts: vec![],
+                    volumes: vec![],
+                };
+                let run = json!({"chatId": "new"});
+                let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
+                let fresh = snapshot.select(db, &request, true)?.resources;
+                let retained = json!({"chatId": "existing", "resources": {"diskMiB": 200}});
+                let request = Request::new(&retained, &snapshot.access, &snapshot.checkpoint);
+                assert_eq!(
+                    snapshot.select(db, &request, true)?.resources.disk_mi_b,
+                    200
+                );
+                Ok(fresh)
+            })
+            .await
+            .unwrap();
         assert_eq!(granted.disk_mi_b, 128);
         let size = granted.disk_mi_b * super::super::disk_capacity::MIB;
         let context =
@@ -3041,7 +3106,7 @@ mod tests {
         let policy = crate::storage::policy::for_node(&context["policy"]).unwrap();
         std::fs::write(
             state.join(crate::microvm::budget::FILE),
-            serde_json::to_vec(&node).unwrap(),
+            serde_json::to_vec(&budget).unwrap(),
         )
         .unwrap();
         let reservation = crate::storage::reservation::reserve(state, &disk, size, &policy)
@@ -3157,9 +3222,9 @@ mod tests {
                 snapshot.nodes[0]["limits"]["diskMiB"] = 37064.into();
                 snapshot.nodes[0]["capabilities"]["diskMiB"] = 45_824.into();
                 assert!(snapshot.select(db, &request, true).is_err());
-                report_ready_disk(db, &id, &json!({"ready": 1, "ready_disk_mi_b": 256}))?;
+                report_vm_disk(db, &id, &json!({"ready": 1, "ready_disk_mi_b": 256}))?;
                 assert!(snapshot.select(db, &request, true).is_ok());
-                report_ready_disk(db, &id, &json!({"ready": 0}))?;
+                report_vm_disk(db, &id, &json!({"ready": 0}))?;
                 assert!(snapshot.select(db, &request, true).is_err());
                 Ok(())
             })

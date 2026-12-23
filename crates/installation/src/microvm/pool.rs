@@ -119,6 +119,8 @@ pub struct Health {
     pub ready_memory_mi_b: Option<u64>,
     /// Allocated blocks of anonymous spares that a foreground launch can reclaim.
     pub ready_disk_mi_b: u64,
+    /// The installed runtime is shared and remains charged even with no guests.
+    pub runtime_disk_mi_b: u64,
     pub preparing: bool,
     pub retained: usize,
     /// Completed disks still occupying a physical slot must remain monitored.
@@ -162,6 +164,7 @@ pub struct Pool {
     hardware: OnceCell<serde_json::Value>,
     state: PathBuf,
     image: PathBuf,
+    runtime_disk_mi_b: u64,
     warm_enabled: bool,
     warm_capacity: usize,
     retention: Duration,
@@ -204,7 +207,19 @@ impl Pool {
         if let Err(error) = super::images::collect(&state, &image).await {
             tracing::warn!(message = %error.message, "Runtime image collection skipped");
         }
+        // Only the current immutable image is mandatory. Older versions
+        // pinned by retained conversations still count against live usage.
+        let runtime_disk_mi_b = if image.parent() == Some(state.join("images").as_path()) {
+            let current = image.clone();
+            tokio::task::spawn_blocking(move || budget::allocated(&current))
+                .await
+                .map_err(Error::internal)??
+                .div_ceil(1_048_576)
+        } else {
+            0
+        };
         Ok(Arc::new(Self {
+            runtime_disk_mi_b,
             exclusive: AtomicBool::new(false),
             quarantined: AtomicBool::new(false),
             quarantined_owners: std::sync::Mutex::default(),
@@ -457,6 +472,7 @@ impl Pool {
             .collect();
         let mut health = Health {
             ready_disk_mi_b: 0,
+            runtime_disk_mi_b: self.runtime_disk_mi_b,
             quarantined: self.quarantined.load(Ordering::SeqCst),
             capacity: self.capacity.load(Ordering::SeqCst),
             occupied: slots.occupied.iter().filter(|v| **v).count(),

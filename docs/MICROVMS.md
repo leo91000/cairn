@@ -75,7 +75,7 @@ explicit zero-length end marker. Control messages remain bounded JSON. Imports
 stream directly to guest extraction and preserve authorization, atomic
 publication and read-only policy.
 
-Each VM boots the current controller’s kernel and read-only root image. A sparse 32 GiB ext4
+Each VM boots the current controller’s kernel and read-only root image. A sparse ext4
 private disk supplies the writable overlay, repositories, home, sessions, installed
 tools and Docker cache. Docker and containerd data are mounted directly from that disk.
 The guest Docker launcher requires the YOLO sandbox. Workspace-write and
@@ -337,6 +337,9 @@ Firecracker memory snapshots.
 
 ## VM disk format
 
+New VM disks default to 32 GiB. Smaller pools cap a new disk at the configured
+quota less the current runtime's allocated blocks and 128 MiB of headroom,
+subject to the 128 MiB minimum disk size. Existing disks keep their size.
 Placement estimates how much each VM image can still grow, including concurrent
 attempts. It credits blocks already allocated to that conversation on the chosen
 node and keeps the physical reserve outside the shared disk budget. A fresh
