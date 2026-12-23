@@ -222,15 +222,26 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
 
 #[tokio::test]
 async fn a_start_refused_beside_a_background_copy_takes_its_space() {
-    refused_beside_a_background_copy(false).await;
+    refused_beside_a_background_copy(Foreground::Start).await;
 }
 
 #[tokio::test]
 async fn a_seed_without_room_beside_a_background_copy_takes_its_space() {
-    refused_beside_a_background_copy(true).await;
+    refused_beside_a_background_copy(Foreground::Seed).await;
 }
 
-async fn refused_beside_a_background_copy(seeding: bool) {
+#[tokio::test]
+async fn a_start_waiting_at_the_manager_stops_a_background_copy() {
+    refused_beside_a_background_copy(Foreground::WaitingAtManager).await;
+}
+
+enum Foreground {
+    Start,
+    Seed,
+    WaitingAtManager,
+}
+
+async fn refused_beside_a_background_copy(foreground: Foreground) {
     use crate::native::{
         bases::{self, BuildFixture},
         bases_tests,
@@ -291,7 +302,20 @@ async fn refused_beside_a_background_copy(seeding: bool) {
         sample.available_bytes
     };
     let available = staging(0).await;
-    if seeding {
+    if matches!(foreground, Foreground::WaitingAtManager) {
+        let mut reply = json!({ "grants": [] });
+        controller.apply_growth(&reply).await.unwrap();
+        assert_eq!(copies(), 1);
+        reply["startWaiting"] = true.into();
+        controller.apply_growth(&reply).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), controller.base_warmer.wait_idle())
+            .await
+            .unwrap();
+        assert_eq!(copies(), 0);
+        assert!(staging(0).await > available);
+        return;
+    }
+    if matches!(foreground, Foreground::Seed) {
         assert_eq!(staging(available).await, available);
         assert_eq!(copies(), 1, "a seed that fits leaves the copy alone");
         assert!(staging(available + 1).await > available);

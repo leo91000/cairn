@@ -609,7 +609,10 @@ impl Warmer {
         // is worth keeping, an environment nobody else will claim is not.
         let ranks = self.queue().ranks.clone();
         if ranks.outdated(ready.projects()) {
-            self.queue().claimed.remove(&ready.key);
+            // Or the start is ahead of the catalogue: its next refresh decides.
+            let mut queue = self.queue();
+            queue.claimed.remove(&ready.key);
+            queue.park(Some(job));
             return Ok(Step::Settled);
         }
         if !spares::is_prepared(&bases.state, &ready.key)? {

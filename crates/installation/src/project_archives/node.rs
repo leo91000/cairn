@@ -967,19 +967,20 @@ impl Prefetch<'_> {
         }
 
         let mut delay = std::time::Duration::from_millis(50);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
         let _guards = loop {
             check_preparing(stop)?;
             if let Some(guards) = background_guards(self.state, &descriptor.project_id)? {
                 break guards;
             }
-            if delay > std::time::Duration::from_secs(10) {
+            if tokio::time::Instant::now() > deadline {
                 return Ok(false);
             }
             let stopped = tokio::time::timeout(delay, until_owned(&stop_request)).await;
             if stopped.is_ok() {
                 return Ok(false);
             }
-            delay *= 2;
+            delay = (delay * 2).min(std::time::Duration::from_secs(1));
         };
         // A foreground transfer that found this archive missing publishes it.
         let _transfer =

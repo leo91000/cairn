@@ -386,6 +386,23 @@ async fn kernel_claimed_and_outdated_spares_are_replaced_alone() {
     assert_eq!(node.inode(&old), None);
     assert_eq!(node.miss(&old).await, SpareUse::RevisionMismatch);
     assert_eq!(node.inodes(&projects), moved);
+
+    // A set can start with a revision that the catalogue does not list yet.
+    let newest = Archive {
+        project_id: projects[1].project_id.clone(),
+        ..node.project(32, "third")
+    };
+    let set = [newest.clone(), projects[2].clone()];
+    let key = node.bases.key(&set, DISK_MIB).unwrap();
+    let ready = || spares::ready_inode(&node.bases.state, &key).unwrap();
+    node.request(json!({ "archives": set, "diskMiB": DISK_MIB }))
+        .await;
+    node.settle().await;
+    assert_eq!(ready(), None);
+    projects[1] = newest;
+    node.catalogue(&projects).await;
+    node.settle().await;
+    assert!(ready().is_some());
     node.finish().await;
 }
 

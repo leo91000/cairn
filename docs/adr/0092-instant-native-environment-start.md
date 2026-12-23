@@ -132,8 +132,8 @@ active. With five projects, none of 46 observed first starts found a spare.
   it back. One refresh considers 64 projects: recently started ones first, then in
   the order of the catalogue.
 - **Bounded by space, not by a count.** Room is what remains of the node's budget
-  and of physical space after the reserve, in-flight copies and the unused part
-  of every active grant. Spares are charged their full logical size, as XFS
+  and of physical space after the reserve, in-flight copies and, once the manager
+  negotiated active allowances, the unused part of every active grant. Spares are charged their full logical size, as XFS
   charges their quota. A new one is admitted only while all of them stay within a
   quarter of that room, and only with a quarter of the free inodes. Later grants
   can shrink the room: the least used spares go once they hold more than remains.
@@ -156,7 +156,8 @@ active. With five projects, none of 46 observed first starts found a spare.
   grant that the controller cannot fit also removes every unclaimed spare, then
   unused bases when they can cover the shortfall. While conversations run, a new
   base may take only a quarter of the room. Budget changes and restarts also
-  remove the spares.
+  remove the spares. The manager's growth reply tells the node when a queued start
+  waits for its disk space, which also stops the copy or prefetch.
 - **Not charged twice.** The manager admits starts and growth from the pool's quota
   totals, where XFS charges a spare in full. While a spare is ready its base owns
   the same blocks and nothing writes to either. The controller measures the shared

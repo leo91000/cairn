@@ -488,6 +488,20 @@ impl Controller {
 
     pub(super) async fn apply_growth(&self, reply: &Value) -> Result<()> {
         let limit = self.disk_limit().await?;
+        if reply["startWaiting"] == true {
+            // Background reservations count against it, and a running copy
+            // withholds the generation that expiring environments requires.
+            let (warmer, state) = (self.base_warmer.clone(), self.state.clone());
+            tokio::spawn(async move {
+                warmer.yield_space().await;
+                if let Err(error) = crate::project_archives::stop_prefetch(&state).await {
+                    tracing::warn!(
+                        status = error.status,
+                        "Project archive preload did not stop"
+                    );
+                }
+            });
+        }
 
         // A new runtime cannot stamp any sample until the manager's first
         // reply has been reconciled. Advertise foreground intent so speculative
