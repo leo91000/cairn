@@ -4,6 +4,7 @@ package build.cairn.app.ui
 
 import android.Manifest
 import android.app.Application
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -481,9 +482,22 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                     .performTextInput("Un brouillon sur téléphone")
                 compose.onNode(hasSetTextAction()).assertIsFocused()
                 // Showing the IME is best-effort while Android establishes the input
-                // connection. Retry that request until real insets confirm visibility.
+                // connection. Android ignores a request while it still counts the previous one,
+                // even a lost one: withdraw it before asking again, until real insets confirm
+                // visibility.
+                var asked: Long? = null
                 compose.waitUntil(30000) {
-                    compose.runOnIdle { if (!imeVisible) checkNotNull(keyboard).show() }
+                    compose.runOnIdle {
+                        val controller = checkNotNull(keyboard)
+                        val since = asked
+                        if (!imeVisible && since == null) {
+                            controller.show()
+                            asked = SystemClock.uptimeMillis()
+                        } else if (!imeVisible && SystemClock.uptimeMillis() - since!! > 3000) {
+                            controller.hide()
+                            asked = null
+                        }
+                    }
                     imeVisible
                 }
                 compose.onNodeWithContentDescription("Envoyer").assertIsDisplayed()
