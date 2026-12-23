@@ -211,7 +211,9 @@ internal fun AuthorizeScreen(
                 ) {
                     // Beside the buttons, which work wherever the page is scrolled.
                     feedback()
-                    // Whatever is scrolled away, nobody approves without seeing where it leads.
+                    // Whatever is scrolled away, nobody approves without seeing what they grant
+                    // and where it leads.
+                    SmallPrint("Il pourra : ${permissions(details.scopes)}")
                     SmallPrint("Réponse envoyée à ${recipient(details.client.redirect_uri)}")
                     val refuse =
                         @Composable { modifier: Modifier ->
@@ -322,6 +324,7 @@ internal fun AuthorizeScreen(
                 // Apart from each other: a client names itself, and could write a sentence.
                 Fact("Assistant", assistantName(reviewed.preview.client))
                 Fact("Installation", chosen.name)
+                Fact("Il pourra", permissions(reviewed.preview.scopes))
                 Fact(
                     "Réponse envoyée à",
                     recipient(reviewed.preview.client.redirect_uri),
@@ -591,6 +594,9 @@ private fun presence(installation: Installation) =
 
 private fun destination(uri: String) =
     "Destination · ${if (isLocalMcpRedirect(uri)) "application locale" else "HTTPS"}"
+
+private fun permissions(scopes: List<String>) =
+    scopes.joinToString(", ") { presentScope(it).title.replaceFirstChar(Char::lowercase) }
 
 /**
  * The name a client gave itself, unable to close our quotes or to reorder the text around it.

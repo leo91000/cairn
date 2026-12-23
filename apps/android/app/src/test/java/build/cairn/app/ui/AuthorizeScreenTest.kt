@@ -527,7 +527,7 @@ class AuthorizeScreenTest {
                     previews.incrementAndGet()
                     MockResponse()
                         .setBody(
-                            """{"client":{"client_id":"client-1","client_name":"$clientName","redirect_uri":"https://claude.ai.example.test/cb"},"scopes":["read","manage","run"],"installations":[{"id":"inst-1","name":"Atelier","role":"owner","online":true}],"confirmationRequired":true}"""
+                            """{"client":{"client_id":"client-1","client_name":"$clientName","redirect_uri":"https://claude.ai.example.test/cb?x=${"0".repeat(1900)}"},"scopes":["read","manage","run"],"installations":[{"id":"inst-1","name":"Atelier","role":"owner","online":true}],"confirmationRequired":true}"""
                         )
                 }
                 "/api/account/passkeys/reauth/start" ->
@@ -641,12 +641,24 @@ class AuthorizeScreenTest {
     @Config(qualifiers = "w360dp-h640dp-mdpi", fontScale = 1.3f)
     fun `closing the confirmation gives the approval up and the destination stays in sight`() =
         slowProof { beacon, vm, _ ->
+            // Neither the client's name nor its long address can keep these out of sight.
+            compose
+                .onNodeWithText(
+                    "Il pourra : lire, gérer l’installation, lancer et arrêter des tâches"
+                )
+                .assertIsDisplayed()
             // Whole, before any scrolling: its familiar start belongs to another site.
             compose.onNodeWithText("Réponse envoyée à claude.ai.example.test").assertIsDisplayed()
             compose.onNodeWithText("Autoriser").performClick()
             // The sheet covers the page: it says again who, where and to whom, each apart.
             compose.onNode(hasText("Assistant") and hasText(longName)).assertExists()
             compose.onNode(hasText("Installation") and hasText("Atelier")).assertExists()
+            compose
+                .onNode(
+                    hasText("Il pourra") and
+                        hasText("lire, gérer l’installation, lancer et arrêter des tâches")
+                )
+                .assertExists()
             compose
                 .onNode(hasText("Réponse envoyée à") and hasText("claude.ai.example.test"))
                 .assertExists()

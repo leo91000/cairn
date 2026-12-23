@@ -1052,10 +1052,10 @@ private fun WorkspaceApp(
                                     }
                                 }
                             if (state.isOwner)
-                                composable("authorize") {
+                                composable("authorize") { entry ->
                                     // The scaffold already keeps clear of the system bars.
                                     Box(Modifier.consumeWindowInsets(padding)) {
-                                        AuthorizeScreen(vm, state, close = { nav.popBackStack() })
+                                        AuthorizeScreen(vm, state, close = { close(entry) })
                                     }
                                 }
                         }
