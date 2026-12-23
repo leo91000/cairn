@@ -691,6 +691,38 @@ class SignalJourneyTest {
     }
 
     @Test
+    fun `a conversation opened before the agents load keeps the shown project`() {
+        listedAgents = emptyList()
+        journey(feedChats = chats.map { it.copy(projectId = site.id) }) { vm ->
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Site vitrine")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+
+            listedAgents =
+                listOf(
+                    main.copy(
+                        access = checkNotNull(main.access).copy(projects = listOf(manager.id))
+                    ),
+                    designer,
+                )
+            compose.runOnIdle { vm.perform { refresh() } }
+            waitDescription("Agent : Designer")
+            compose
+                .onNode(
+                    hasContentDescription("Projet : Site vitrine") and
+                        hasAnyAncestor(hasTestTag("composer-target"))
+                )
+                .assertExists()
+        }
+    }
+
+    @Test
     fun `an unsent first message can be picked up from another new conversation`() = journey { vm ->
         waitText("Choisir la pagination")
         compose.runOnIdle {

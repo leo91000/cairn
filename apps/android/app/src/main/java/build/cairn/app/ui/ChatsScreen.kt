@@ -209,21 +209,32 @@ internal fun ChatPage(
     var createdId by
         rememberSaveable(id) { mutableStateOf(savedDraft.created.takeIf { savedTarget != null }) }
     var agent by rememberSaveable(id) { mutableStateOf(savedTarget?.agent ?: initialAgent) }
+    var project by rememberSaveable(id) { mutableStateOf(savedTarget?.project ?: initialProject) }
+    // Opened before the lists loaded: nobody chose this agent, so the project comes first.
+    var agentGuessed by
+        rememberSaveable(id) {
+            mutableStateOf(
+                savedTarget == null && (state.agents.isEmpty() || state.projects.isEmpty())
+            )
+        }
     // The member's agents may load after the new conversation opened, and a kept message may be
     // meant for an agent deleted since.
     LaunchedEffect(state.usableAgents, state.agents, id) {
         val deleted = state.agents.isNotEmpty() && state.agents.none { it.id == agent }
         if (id == null && (deleted || !canUseAgent(state.usableAgents, agent))) {
-            agent = defaultAgent(state.usableAgents, state.agents)
+            agent = proposedAgent(state, project)
             // The conversation already created belongs to the agent that is gone.
             createdId = null
         }
     }
-    var project by rememberSaveable(id) { mutableStateOf(savedTarget?.project ?: initialProject) }
     // The server refuses a project the chosen agent may not use.
     LaunchedEffect(state.agents, state.projects, agent, id) {
-        if (id == null && state.agents.any { it.id == agent } && state.projects.isNotEmpty())
+        if (id == null && state.agents.any { it.id == agent } && state.projects.isNotEmpty()) {
+            val refused = allowedProject(state.agents, state.projects, agent, project) != project
+            if (agentGuessed && refused) agent = proposedAgent(state, project)
+            agentGuessed = false
             project = allowedProject(state.agents, state.projects, agent, project)
+        }
     }
     // Keeps the caret and IME composition; `draft` reads its text live.
     val composer =
