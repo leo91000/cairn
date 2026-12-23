@@ -183,8 +183,9 @@ class NewConversationTest {
 
     @Test
     fun `a project chosen before the lists load is kept until then`() {
-        assertEquals(web, allowedProject(emptyList(), emptyList(), site, web))
-        assertEquals(web, allowedProject(agents, emptyList(), site, web))
+        assertEquals(web, allowedProject(emptyList(), null, site, web))
+        assertEquals(web, allowedProject(agents, null, site, web))
+        assertEquals("", allowedProject(agents, emptyList(), site, web))
         assertEquals(web, allowedProject(emptyList(), projects, site, web))
     }
 
@@ -193,6 +194,7 @@ class NewConversationTest {
         assertEquals(web, destination(projects, web))
         assertEquals("", destination(projects, "gone"))
         assertEquals("", destination(projects, ""))
-        assertEquals(web, destination(emptyList(), web))
+        assertEquals(web, destination(null, web))
+        assertEquals("", destination(emptyList(), web))
     }
 }

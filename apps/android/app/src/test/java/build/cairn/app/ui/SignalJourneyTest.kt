@@ -36,6 +36,7 @@ import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -59,6 +60,8 @@ class SignalJourneyTest {
 
     @get:Rule val compose = createComposeRule()
     private var pressBack: () -> Unit = {}
+    /** Android ended the app in the background, then the reader came back to it. */
+    private var endProcess: () -> CairnViewModel = { error("No journey") }
     private var inputMode: InputModeManager? = null
     /** The target of a notification just opened. */
     private var notification by mutableStateOf("")
@@ -133,7 +136,8 @@ class SignalJourneyTest {
         )
 
     @Volatile private var listedAgents = listOf(main, designer)
-    @Volatile private var listedProjects = listOf(manager, site)
+    /** Null while the server cannot list them. */
+    @Volatile private var listedProjects: List<Project>? = listOf(manager, site)
 
     @org.junit.Before
     fun prepare() {
@@ -214,11 +218,13 @@ class SignalJourneyTest {
                                     )
                                 )
                             path == "/api/installations/fixture/api/projects" ->
-                                json(
-                                    wireJson.encodeToString(
-                                        build.cairn.contracts.ListProjectsOutput(listedProjects)
+                                listedProjects?.let {
+                                    json(
+                                        wireJson.encodeToString(
+                                            build.cairn.contracts.ListProjectsOutput(it)
+                                        )
                                     )
-                                )
+                                } ?: json("""{"error":"Indisponible"}""").setResponseCode(500)
                             usableAgents != null && path.endsWith("/api/usable-agents") ->
                                 json(
                                     wireJson.encodeToString(
@@ -328,7 +334,7 @@ class SignalJourneyTest {
                     }
                 }
             val vault = MemoryVault()
-            val vm =
+            fun workspace() =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
                     vault,
@@ -336,10 +342,24 @@ class SignalJourneyTest {
                 ) { origin, installationId ->
                     CairnApi(origin, vault, briefClient(), installationId)
                 }
+            // Not observed: only a composition started after the process ended sees the next one.
+            var vm = workspace()
+            endProcess = {
+                vm.api.closeStreams()
+                vm = workspace()
+                checkNotNull(restoration).emulateSavedInstanceStateRestore()
+                vm
+            }
             val content: @Composable () -> Unit = {
-                LaunchedEffect(Unit) {
+                LaunchedEffect(vm) {
                     vm.state.first { it.ready }
-                    if (vm.state.value.installation == null) vm.connect(server.url("/").toString())
+                    try {
+                        if (vm.state.value.installation == null)
+                            vm.connect(server.url("/").toString())
+                    } catch (e: ApiException) {
+                        // The workspace stays open without the lists the server refused.
+                        if (listedProjects != null) throw e
+                    }
                 }
                 pressBack =
                     checkNotNull(LocalOnBackPressedDispatcherOwner.current)
@@ -723,12 +743,16 @@ class SignalJourneyTest {
 
     @Test
     fun `an agent chosen before the projects load is never replaced`() {
+        val restoration = StateRestorationTester(compose)
         listedAgents =
             listOf(
                 main.copy(access = checkNotNull(main.access).copy(projects = listOf(manager.id))),
                 designer,
             )
-        journey(feedChats = chats.map { it.copy(projectId = site.id) }) { vm ->
+        journey(
+            feedChats = chats.map { it.copy(projectId = site.id) },
+            restoration = restoration,
+        ) {
             waitText("Refonte de l’application")
             compose.onNodeWithTag("fil-project").performClick()
             waitTag("fil-projects")
@@ -736,8 +760,8 @@ class SignalJourneyTest {
                 .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
                 .performClick()
             waitDescription("Fil · Site vitrine")
-            listedProjects = emptyList()
-            compose.runOnIdle { vm.perform { refresh() } }
+            listedProjects = null
+            val vm = endProcess()
             waitDescription("Fil · Tous les projets")
 
             compose.onNodeWithContentDescription("Agents").performClick()
@@ -754,8 +778,39 @@ class SignalJourneyTest {
     }
 
     @Test
+    fun `deleting the shown project shows and proposes every project again`() {
+        listedProjects = listOf(site)
+        journey(feedChats = chats.map { it.copy(projectId = site.id) }) { vm ->
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Site vitrine")
+            listedProjects = emptyList()
+            compose.runOnIdle { vm.perform { refresh() } }
+            waitDescription("Fil · Tous les projets")
+
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitDescription("Projet : Tous les projets")
+            compose.onNode(hasSetTextAction()).performTextInput("Bonjour")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats")
+            val sent = calls.first { it.first == "POST" && it.second.endsWith("/api/chats") }.third
+            assertNull(
+                wireJson
+                    .parseToJsonElement(sent)
+                    .jsonObject["projectId"]
+                    ?.jsonPrimitive
+                    ?.contentOrNull
+            )
+        }
+    }
+
+    @Test
     fun `a first message keeps its project while the projects are not loaded`() {
-        listedProjects = emptyList()
+        listedProjects = null
         journey { vm ->
             waitText("Choisir la pagination")
             compose.runOnIdle {

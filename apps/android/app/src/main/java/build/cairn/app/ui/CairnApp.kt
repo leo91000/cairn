@@ -478,6 +478,10 @@ private fun WorkspaceApp(
     val foldDistance = with(LocalDensity.current) { 24.dp.toPx() }
     val dockScroll = remember(foldDistance) { DockScroll(foldDistance) }
     LaunchedEffect(filProject) { dockScroll.show() }
+    // A deleted project no longer filters the Fil.
+    LaunchedEffect(state.knownProjects) {
+        if (state.knownProjects?.none { it.id == filProject } == true) filProject = null
+    }
     LaunchedEffect(route) {
         dockScroll.show()
         // A page opened over a new conversation leaves the same page behind it.
@@ -575,7 +579,7 @@ private fun WorkspaceApp(
         val place =
             allowedProject(
                 state.agents,
-                state.projects,
+                state.knownProjects,
                 agent,
                 project.ifEmpty { filProject.orEmpty() },
             )
@@ -587,7 +591,7 @@ private fun WorkspaceApp(
 
     fun create() {
         // Without both lists there is nothing to propose yet: the page does it once they load.
-        val loaded = state.agents.isNotEmpty() && state.projects.isNotEmpty()
+        val loaded = state.agents.isNotEmpty() && state.knownProjects != null
         startNew(if (loaded) proposedAgent(state, filProject) else "")
         val savedState = nav.currentBackStackEntry?.savedStateHandle ?: return
         savedState[NEW_CHAT_FOCUS_REQUEST] = (savedState.get<Int>(NEW_CHAT_FOCUS_REQUEST) ?: 0) + 1

@@ -97,6 +97,7 @@ data class Workspace(
     /** Agents a member may use; null for the owner, who uses every agent (ADR-0075). */
     val usableAgents: List<String>? = null,
     val projects: List<Project> = emptyList(),
+    val projectsLoaded: Boolean = false,
     val skills: List<Skill> = emptyList(),
     val transportRoute: String = "relay",
     val protocolError: String? = null,
@@ -106,6 +107,10 @@ data class Workspace(
 
     val isOwner: Boolean
         get() = installation?.role == InstallationRole.Owner
+
+    /** Null until the projects load: an empty list then means that there are none. */
+    val knownProjects: List<Project>?
+        get() = projects.takeIf { projectsLoaded || it.isNotEmpty() }
 }
 
 class CairnViewModel
@@ -1268,6 +1273,7 @@ internal constructor(
             mutable.update {
                 it.copy(
                     projects = updated.projects,
+                    projectsLoaded = true,
                     skills = updated.skills,
                     usableAgents = updated.usableAgents,
                     modelCatalogs = updated.modelCatalogs,

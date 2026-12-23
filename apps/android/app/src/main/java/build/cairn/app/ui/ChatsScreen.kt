@@ -225,12 +225,13 @@ internal fun ChatPage(
         }
     }
     // The server refuses a project the chosen agent may not use.
-    LaunchedEffect(state.agents, state.projects, agent, id) {
-        if (id == null && state.agents.any { it.id == agent } && state.projects.isNotEmpty()) {
-            val refused = allowedProject(state.agents, state.projects, agent, project) != project
+    LaunchedEffect(state.agents, state.knownProjects, agent, id) {
+        if (id == null && state.agents.any { it.id == agent } && state.knownProjects != null) {
+            val refused =
+                allowedProject(state.agents, state.knownProjects, agent, project) != project
             if (agentProposed && refused) agent = proposedAgent(state, project)
             agentProposed = false
-            project = allowedProject(state.agents, state.projects, agent, project)
+            project = allowedProject(state.agents, state.knownProjects, agent, project)
         }
     }
     // Keeps the caret and IME composition; `draft` reads its text live.
@@ -853,7 +854,9 @@ internal fun ChatPage(
                                     CreateChatInput(
                                         agentId = agent,
                                         projectId =
-                                            destination(state.projects, project).ifEmpty { null },
+                                            destination(state.knownProjects, project).ifEmpty {
+                                                null
+                                            },
                                     )
                                 )
                                 .id
@@ -2114,7 +2117,7 @@ internal fun ChatPage(
                                                         project =
                                                             allowedProject(
                                                                 state.agents,
-                                                                state.projects,
+                                                                state.knownProjects,
                                                                 it,
                                                                 project,
                                                             )
@@ -2588,7 +2591,7 @@ internal fun ChatPage(
                                     ComposerTarget(
                                         agentName,
                                         agent,
-                                        state.projects,
+                                        state.knownProjects,
                                         project,
                                         open = choosingTarget,
                                         enabled = createdId == null && !state.busy,

@@ -87,12 +87,12 @@ private fun allows(agent: Agent, project: String) =
 /** The project a conversation with [agentId] may start in: [project], else every allowed one. */
 internal fun allowedProject(
     agents: List<Agent>,
-    projects: List<Project>,
+    projects: List<Project>?,
     agentId: String,
     project: String,
 ): String {
     // Not loaded yet: the page checks the project once both lists are there.
-    if (agents.isEmpty() || projects.isEmpty()) return project
+    if (agents.isEmpty() || projects == null) return project
     val agent = agents.find { it.id == agentId }
     val allowed = projects.any { it.id == project } && agent != null && allows(agent, project)
     return if (allowed) project else ""
@@ -102,8 +102,8 @@ internal fun allowedProject(
  * The project a conversation is created in, as its page shows it: one deleted since means every
  * project, but one that is only not loaded yet is still the reader's choice.
  */
-internal fun destination(projects: List<Project>, project: String): String =
-    if (projects.isEmpty() || projects.any { it.id == project }) project else ""
+internal fun destination(projects: List<Project>?, project: String): String =
+    if (projects == null || projects.any { it.id == project }) project else ""
 
 /** Who starts a conversation in [project]: the default agent, else the first one allowed there. */
 internal fun agentFor(agents: List<Agent>, usable: List<String>?, project: String): String {
@@ -338,7 +338,7 @@ private fun DraftCard(text: String, place: String, enabled: Boolean, open: () ->
 internal fun ComposerTarget(
     agentName: String,
     agent: String,
-    projects: List<Project>,
+    projects: List<Project>?,
     chosen: String,
     open: Boolean,
     enabled: Boolean,
@@ -362,7 +362,7 @@ internal fun ComposerTarget(
             )
         }
         val place = destination(projects, chosen)
-        val project = projects.find { it.id == place }
+        val project = projects?.find { it.id == place }
         val projectName = project?.name ?: if (place.isEmpty()) ALL_PROJECTS else "Projet"
         TargetChip("Projet : $projectName", enabled, open, toggle) {
             Icon(
