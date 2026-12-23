@@ -46,6 +46,7 @@ import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -119,7 +120,7 @@ internal fun CairnStones(lit: Int, width: Dp, modifier: Modifier = Modifier) {
  * page otherwise; [dock] always stays above the keyboard.
  */
 @Composable
-private fun AuthPage(
+internal fun AuthPage(
     header: @Composable RowScope.() -> Unit = {},
     dock: @Composable () -> Unit = {},
     bottom: @Composable ColumnScope.() -> Unit = {},
@@ -169,11 +170,12 @@ private fun AuthPage(
 }
 
 @Composable
-private fun AuthTitle(
+internal fun AuthTitle(
     title: String,
     text: String,
     modifier: Modifier = Modifier,
     centered: Boolean = true,
+    style: TextStyle = MaterialTheme.typography.headlineLarge,
 ) {
     Column(
         modifier.fillMaxWidth(),
@@ -183,7 +185,7 @@ private fun AuthTitle(
         Text(
             title,
             Modifier.semantics { heading() },
-            style = MaterialTheme.typography.headlineLarge.copy(lineBreak = LineBreak.Heading),
+            style = style.copy(lineBreak = LineBreak.Heading),
             textAlign = if (centered) TextAlign.Center else TextAlign.Start,
         )
         Text(
@@ -197,7 +199,7 @@ private fun AuthTitle(
 }
 
 @Composable
-private fun MainAction(
+internal fun MainAction(
     text: String,
     icon: ImageVector? = null,
     enabled: Boolean = true,
@@ -216,7 +218,7 @@ private fun MainAction(
     )
 
 @Composable
-private fun SideAction(
+internal fun SideAction(
     text: String,
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,

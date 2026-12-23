@@ -1,8 +1,10 @@
 package build.cairn.app.ui
 
 import android.os.Build
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -173,6 +175,7 @@ fun AccountSettings(vm: CairnViewModel, state: Workspace) {
             state,
             passkey = Build.VERSION.SDK_INT >= 28 && methods.orEmpty().any { it.kind == "passkey" },
             credentials,
+            text = "Ce changement est sensible. Confirmez votre identité pour continuer.",
             close = {
                 confirming = false
                 held = null
@@ -216,11 +219,12 @@ private fun PasskeyNameDialog(busy: Boolean, close: () -> Unit, create: (String)
 /** Proves who holds the phone, with a passkey or a code by e-mail, then goes on. */
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
-private fun ConfirmIdentitySheet(
+internal fun ConfirmIdentitySheet(
     vm: CairnViewModel,
     state: Workspace,
     passkey: Boolean,
     credentials: CairnCredentials,
+    text: String,
     close: () -> Unit,
     confirmed: suspend CairnViewModel.() -> Unit,
 ) {
@@ -237,11 +241,23 @@ private fun ConfirmIdentitySheet(
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("C’est bien vous ?", style = MaterialTheme.typography.headlineSmall)
-            Text(
-                "Ce changement est sensible. Confirmez votre identité pour continuer.",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Box(
+                Modifier.align(Alignment.CenterHorizontally)
+                    .size(72.dp)
+                    .background(
+                        MaterialTheme.colorScheme.primaryContainer,
+                        RoundedCornerShape(24.dp),
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    CairnIcons.Shield,
+                    null,
+                    Modifier.size(34.dp),
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
+            AuthTitle("C’est bien vous ?", text, style = MaterialTheme.typography.headlineSmall)
             ConnectionFeedbackNotice()
             state.error?.let { ErrorNotice(it, vm::clearMessage) }
             val sent = challenge
@@ -252,11 +268,9 @@ private fun ConfirmIdentitySheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 OtpCodeField("Code de confirmation", code, { code = it }, enabled = !state.busy)
-                SignalButton(
+                MainAction(
                     "Confirmer",
-                    Modifier.fillMaxWidth(),
                     enabled = !state.busy && code.length == EMAIL_CODE_LENGTH,
-                    expand = true,
                 ) {
                     vm.perform {
                         confirmAccountEmail(sent, code)
@@ -264,19 +278,24 @@ private fun ConfirmIdentitySheet(
                     }
                 }
             }
-            if (passkey && sent == null)
-                SignalButton(
-                    "Confirmer avec une passkey",
-                    Modifier.fillMaxWidth(),
-                    CairnIcons.Key,
-                    enabled = !state.busy,
-                    expand = true,
-                ) {
+            if (passkey) {
+                val confirm = {
                     vm.perform {
                         confirmAccountPasskey(credentials)
                         confirmed()
                     }
                 }
+                if (sent == null)
+                    MainAction("Confirmer avec une passkey", CairnIcons.Key, !state.busy, confirm)
+                else
+                    SideAction(
+                        "Utiliser une passkey",
+                        Modifier.fillMaxWidth(),
+                        CairnIcons.Key,
+                        !state.busy,
+                        confirm,
+                    )
+            }
             TextButton(
                 onClick = {
                     vm.perform {

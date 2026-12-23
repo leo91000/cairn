@@ -13,8 +13,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -109,7 +107,7 @@ internal class DockScroll(
     }
 }
 
-/** Screens that take the whole height: no dock, no generic top bar. */
+/** Screens that take the whole height, without the dock. */
 private fun focusedRoute(route: String) =
     route.startsWith("chat/") ||
         route.startsWith("new-chat") ||
@@ -117,6 +115,7 @@ private fun focusedRoute(route: String) =
         route.startsWith("mcps/") ||
         route.startsWith("coding-agent-configuration/") ||
         route == "search" ||
+        route == "authorize" ||
         route.startsWith("settings") ||
         route.startsWith("projects/") ||
         route.startsWith("rules/edit/")
@@ -124,10 +123,6 @@ private fun focusedRoute(route: String) =
 /** Pages that scroll behind the dock and take its height themselves. */
 private val behindDock =
     topLevel + setOf("projects", "connections", "plugins", "mcps", "skills", "nodes")
-
-/** Pages that draw their own header: no generic top bar above them. */
-private fun ownsHeader(route: String) =
-    focusedRoute(route) || route.substringBefore('?') in behindDock || route.startsWith("plugins/")
 
 internal fun dockSelection(route: String): String {
     val page = route.substringBefore('?')
@@ -291,7 +286,7 @@ private fun CairnAppContent(
                 DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
         ) {
             Surface(Modifier.fillMaxSize()) {
-                Box(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
+                Box(Modifier.fillMaxSize()) {
                     key(state.session.account?.id, shareRevision) {
                         AuthorizeScreen(
                             vm,
@@ -302,7 +297,10 @@ private fun CairnAppContent(
                             pendingShare = sharedUrl.isNotBlank(),
                         )
                     }
-                    SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
+                    SnackbarHost(
+                        snackbar,
+                        Modifier.align(Alignment.BottomCenter).systemBarsPadding().imePadding(),
+                    )
                 }
             }
         }
@@ -605,29 +603,6 @@ private fun WorkspaceApp(
                     modifier = Modifier.weight(1f).imePadding(),
                     containerColor = MaterialTheme.colorScheme.background,
                     snackbarHost = { SnackbarHost(snackbar) },
-                    topBar = {
-                        if (!focused && !ownsHeader(route))
-                            TopAppBar(
-                                title = {},
-                                navigationIcon = {
-                                    IconButton(onClick = { nav.popBackStack() }) {
-                                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "Retour")
-                                    }
-                                },
-                                actions = {
-                                    IconButton(
-                                        onClick = { vm.perform { refresh() } },
-                                        enabled = !state.busy,
-                                    ) {
-                                        Icon(Icons.Default.Refresh, "Actualiser l’espace")
-                                    }
-                                },
-                                colors =
-                                    TopAppBarDefaults.topAppBarColors(
-                                        containerColor = MaterialTheme.colorScheme.background
-                                    ),
-                            )
-                    },
                     bottomBar = {
                         if (!wide && !focused && !WindowInsets.isImeVisible)
                             CairnDock(
@@ -1079,7 +1054,10 @@ private fun WorkspaceApp(
                                 }
                             if (state.isOwner)
                                 composable("authorize") {
-                                    AuthorizeScreen(vm, state)
+                                    // The scaffold already keeps clear of the system bars.
+                                    Box(Modifier.consumeWindowInsets(padding)) {
+                                        AuthorizeScreen(vm, state, close = { nav.popBackStack() })
+                                    }
                                 }
                         }
                     }

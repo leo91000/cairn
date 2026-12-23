@@ -19,6 +19,7 @@ import build.cairn.app.data.*
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.Dispatcher
@@ -111,6 +112,7 @@ class AuthorizeScreenTest {
     fun `shared authorization link previews destination scopes confirmation state and records consent`() {
         MockWebServer().use { server ->
             val consents = CopyOnWriteArrayList<String>()
+            val refusals = AtomicInteger()
             server.dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
@@ -152,6 +154,10 @@ class AuthorizeScreenTest {
                             "/api/account/passkeys/reauth/finish" ->
                                 MockResponse().setResponseCode(204)
                             "/api/mcp/oauth/consent" -> {
+                                if (refusals.getAndIncrement() == 0)
+                                    return MockResponse()
+                                        .setResponseCode(403)
+                                        .setBody("""{"error":"Confirm your identity"}""")
                                 consents += request.body.readUtf8()
                                 MockResponse()
                                     .setBody("""{"redirect":"https://claude.ai/cb?code=ok"}""")
@@ -208,7 +214,7 @@ class AuthorizeScreenTest {
 
                 compose.waitUntil(10_000) {
                     compose
-                        .onAllNodesWithText("Autoriser « Claude » ?")
+                        .onAllNodesWithText("Laisser « Claude » accéder à", substring = true)
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
@@ -222,18 +228,23 @@ class AuthorizeScreenTest {
                 compose.onNodeWithText("Examiner la demande").performScrollTo().performClick()
                 compose.waitUntil(10_000) {
                     compose
-                        .onAllNodesWithText("Autoriser « Autre assistant » ?")
+                        .onAllNodesWithText(
+                            "Laisser « Autre assistant » accéder à",
+                            substring = true,
+                        )
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
                 compose.runOnIdle { incomingUrl = sharedUrl }
                 compose.waitUntil(10_000) {
                     compose
-                        .onAllNodesWithText("Autoriser « Claude » ?")
+                        .onAllNodesWithText("Laisser « Claude » accéder à", substring = true)
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                compose.onNodeWithText("Autoriser « Autre assistant » ?").assertDoesNotExist()
+                compose
+                    .onNodeWithText("Laisser « Autre assistant » accéder à", substring = true)
+                    .assertDoesNotExist()
 
                 compose.runOnIdle { incomingUrl = "https://elsewhere.example.test/authorize" }
                 compose.waitUntil(10_000) {
@@ -242,43 +253,50 @@ class AuthorizeScreenTest {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                compose.onNodeWithText("Autoriser « Claude » ?").assertDoesNotExist()
+                compose
+                    .onNodeWithText("Laisser « Claude » accéder à", substring = true)
+                    .assertDoesNotExist()
                 compose.onNodeWithText("Autoriser").assertDoesNotExist()
 
                 compose.runOnIdle { incomingUrl = sharedUrl }
                 compose.waitUntil(10_000) {
                     compose
-                        .onAllNodesWithText("Autoriser « Claude » ?")
+                        .onAllNodesWithText("Laisser « Claude » accéder à", substring = true)
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                compose.onNodeWithText("Compte Cairn · owner@example.test").assertIsDisplayed()
-                compose.onNodeWithText("Client non vérifié").assertIsDisplayed()
-                compose.onNodeWithText("https://claude.ai/cb").assertIsDisplayed()
-                compose.onNodeWithText("HTTPS").assertIsDisplayed()
-                compose.onNodeWithText("Exécution complète").performScrollTo().assertIsDisplayed()
-                compose.onNodeWithText("Accès élevé").assertIsDisplayed()
+                compose.onNodeWithText("owner@example.test").assertIsDisplayed()
                 compose
-                    .onNodeWithText("Confirmation d’identité requise")
+                    .onNodeWithText("Nom déclaré par l’assistant, non vérifié par Cairn.")
+                    .assertIsDisplayed()
+                compose
+                    .onNodeWithText("Lancer et arrêter des tâches")
                     .performScrollTo()
                     .assertIsDisplayed()
-                compose.onNodeWithText("Autoriser").performScrollTo().assertIsNotEnabled()
-
+                // Running tasks and managing the installation.
+                compose.onAllNodes(hasContentDescription("Accès élevé")).assertCountEquals(2)
+                compose.onNodeWithText("https://claude.ai/cb").performScrollTo().assertIsDisplayed()
+                compose.onNodeWithText("Destination · HTTPS").assertIsDisplayed()
                 // Switch installation to Bureau
-                compose.onNodeWithText("Atelier").performScrollTo().performClick()
+                compose.onNodeWithText("Changer").performScrollTo().performClick()
                 compose.onNodeWithText("Bureau").performClick()
-
                 compose
-                    .onNodeWithText("Recevoir un code par e-mail")
+                    .onNodeWithText("Laisser « Claude » accéder à Bureau ?")
                     .performScrollTo()
-                    .performClick()
+                    .assertIsDisplayed()
+
+                // Approving asks who is there first; nothing is recorded until then.
+                compose.onNodeWithText("Autoriser").performClick()
+                compose.onNodeWithText("C’est bien vous ?").assertIsDisplayed()
+                assertTrue(consents.isEmpty())
+                compose.onNodeWithText("Recevoir un code de confirmation").performClick()
                 // The code field appears once Beacon answers the code request.
                 compose.waitUntil(10_000) {
                     compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().size == 1
                 }
                 val codeInput = compose.onNode(hasSetTextAction())
                 codeInput.performTextInput("12")
-                compose.onNodeWithText("Valider la confirmation").assertIsNotEnabled()
+                compose.onNodeWithText("Confirmer").assertIsNotEnabled()
                 codeInput.performTextReplacement("12345678")
                 codeInput.performScrollTo().performTouchInput {
                     click(Offset(width * 0.4f, height * 0.8f))
@@ -289,7 +307,7 @@ class AuthorizeScreenTest {
                         TextRange(3),
                     )
                 )
-                compose.onNodeWithText("Valider la confirmation").performScrollTo().performClick()
+                compose.onNodeWithText("Confirmer").performClick()
                 compose.waitUntil(10_000) {
                     compose
                         .onAllNodesWithText("Invalid or expired code")
@@ -297,26 +315,30 @@ class AuthorizeScreenTest {
                         .isNotEmpty()
                 }
                 assertTrue(vm.state.value.session.authenticated)
-                compose.onNodeWithText("Autoriser « Claude » ?").assertExists()
-
                 compose
-                    .onNodeWithText("Confirmer avec une passkey")
-                    .performScrollTo()
-                    .performClick()
-                compose.waitUntil(10_000) {
-                    compose
-                        .onAllNodesWithText("Identité confirmée")
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
+                    .onNodeWithText("Laisser « Claude » accéder à", substring = true)
+                    .assertExists()
 
-                // Approve consent
-                compose.onNodeWithText("Autoriser").performScrollTo().performClick()
+                // The proof can expire before the approval arrives: it is asked for again.
+                compose.onNodeWithText("Utiliser une passkey").performClick()
+                compose.waitUntil(10_000) {
+                    compose.waitForIdle()
+                    refusals.get() == 1 && !vm.state.value.busy
+                }
+                compose.onNodeWithText("C’est bien vous ?").assertIsDisplayed()
+                assertTrue(consents.isEmpty())
+
+                // The approval follows the proof without another tap.
+                compose.onNodeWithText("Confirmer avec une passkey").performClick()
                 compose.waitUntil(10_000) {
                     compose.onAllNodesWithText("Accès autorisé").fetchSemanticsNodes().isNotEmpty()
                 }
+                compose.onNodeWithText("C’est bien vous ?").assertDoesNotExist()
                 restoration.emulateSavedInstanceStateRestore()
-                compose.onNodeWithText("Retourner au client").performScrollTo().assertIsDisplayed()
+                compose
+                    .onNodeWithText("Retourner à l’assistant")
+                    .performScrollTo()
+                    .assertIsDisplayed()
                 assertEquals(1, consents.size)
                 val payload = wireJson.parseToJsonElement(consents.first()).jsonObject
                 assertEquals("inst-2", payload["installationId"]?.jsonPrimitive?.content)
@@ -407,24 +429,29 @@ class AuthorizeScreenTest {
                 }
                 compose.waitUntil(10_000) {
                     compose
-                        .onAllNodesWithText("Autoriser « Claude » ?")
+                        .onAllNodesWithText("Laisser « Claude » accéder à", substring = true)
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                compose.onNodeWithText("Autoriser").performScrollTo().performClick()
+                compose.onNodeWithText("Autoriser").performClick()
                 compose.waitUntil(10_000) { consents.isNotEmpty() && vm.state.value.busy }
 
                 val secondUrl = firstUrl.replace("client-1", "client-2")
                 compose.runOnIdle { incomingUrl = secondUrl }
                 compose.waitForIdle()
                 assertEquals(secondUrl, incomingUrl)
-                compose.onNodeWithText("Autoriser « Claude » ?").assertExists()
+                compose
+                    .onNodeWithText("Laisser « Claude » accéder à", substring = true)
+                    .assertExists()
 
                 release.countDown()
                 compose.waitUntil(10_000) {
                     compose.onAllNodesWithText("Accès autorisé").fetchSemanticsNodes().isNotEmpty()
                 }
-                compose.onNodeWithText("Retourner au client").performScrollTo().assertIsDisplayed()
+                compose
+                    .onNodeWithText("Retourner à l’assistant")
+                    .performScrollTo()
+                    .assertIsDisplayed()
                 assertEquals(secondUrl, incomingUrl)
 
                 compose
@@ -433,7 +460,10 @@ class AuthorizeScreenTest {
                     .performClick()
                 compose.waitUntil(10_000) {
                     compose
-                        .onAllNodesWithText("Autoriser « Autre assistant » ?")
+                        .onAllNodesWithText(
+                            "Laisser « Autre assistant » accéder à",
+                            substring = true,
+                        )
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
@@ -442,7 +472,7 @@ class AuthorizeScreenTest {
                 assertTrue(consents.first().contains("client-1"))
 
                 // A summary dropped with its dialog, as on sign-out, must not hold later shares.
-                compose.onNodeWithText("Autoriser").performScrollTo().performClick()
+                compose.onNodeWithText("Autoriser").performClick()
                 compose.waitUntil(10_000) {
                     compose.onAllNodesWithText("Accès autorisé").fetchSemanticsNodes().isNotEmpty()
                 }
@@ -453,7 +483,7 @@ class AuthorizeScreenTest {
                 compose.runOnIdle { incomingUrl = firstUrl }
                 compose.waitUntil(10_000) {
                     compose
-                        .onAllNodesWithText("Autoriser « Claude » ?")
+                        .onAllNodesWithText("Laisser « Claude » accéder à", substring = true)
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }

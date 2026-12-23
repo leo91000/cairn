@@ -890,15 +890,16 @@ passkey, or resume a change by itself:
 - **Compte et connexion** asks for a proof of identity when a change needs one, then goes on
   with that change. The web asks for the proof beforehand.
 
-MCP OAuth consent (`Authorize.vue` on web and `AuthorizeScreen.kt` on Android)
-reaches parity: both display the client-to-Cairn bridge, the amber unverified-client
-trust card with redirect destination (`HTTPS` vs local app), an installation selector
-across owned installations (web defaults to the account's last-used installation and
-opens consent on Beacon's `/authorize` page even from a workspace link; Android defaults
-to its current installation), tiered scope cards highlighting elevated `run` access,
-and inline identity confirmation status driven by `/mcp/oauth/preview`'s
-`confirmationRequired` field. Android auto-previews shared authorization links and
-renders a dedicated post-decision summary card; web also wraps `McpCallback` and
+MCP OAuth consent (`Authorize.vue` on web and `AuthorizeScreen.kt` on Android) offers the same
+decision on both: the client-to-Cairn bridge, a name marked as unverified, the client's domain and
+its full redirect destination (`HTTPS` vs local app), an installation selector across owned
+installations (web defaults to the account's last-used installation and opens consent on Beacon's
+`/authorize` page even from a workspace link; Android defaults to its current installation), and the
+requested scopes. Android marks both `run` and `manage` as elevated; web marks `run` only. When
+`/mcp/oauth/preview` reports `confirmationRequired`, web confirms the identity on the page before
+Allow is available; Android asks for it once « Autoriser » is tapped, then records the approval, and
+asks again if the proof expired since the preview. Refusing never needs a proof. Android auto-previews
+shared authorization links and renders a dedicated post-decision page; web also wraps `McpCallback` and
 `PluginOAuthCallback` in a shared Signal transition card while Android surfaces
 outbound MCP OAuth progress in a dedicated status card. Account sign-in and MCP
 authorization remain Beacon-managed UI actions. As on web, Android now opens a shared
