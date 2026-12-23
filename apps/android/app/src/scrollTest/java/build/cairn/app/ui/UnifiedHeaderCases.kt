@@ -342,7 +342,12 @@ abstract class UnifiedHeaderCases {
             compose.onNodeWithText("Seul le projet Cairn est affiché.").assertIsDisplayed()
             compose.onNodeWithContentDescription("Fermer la recherche").performClick()
             compose.onNodeWithText(chat.title).assertExists()
-            compose.onNode(hasContentDescription("Agents") and isSelectable()).performClick()
+            // The tabs come back once a real keyboard has left.
+            val agents = hasContentDescription("Agents") and isSelectable()
+            compose.waitUntil(10000) {
+                compose.onAllNodes(agents).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(agents).performClick()
             compose.runOnIdle {
                 assertEquals(listOf("open:other", "project:${cairn.id}", "tab:agents"), events)
             }
