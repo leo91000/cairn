@@ -50,6 +50,7 @@ import build.cairn.app.data.Chat
 import build.cairn.app.data.ChatDraft
 import build.cairn.app.data.ConversationTarget
 import build.cairn.app.data.Project
+import build.cairn.app.data.Workspace
 import build.cairn.app.data.canUseAgent
 import build.cairn.app.data.defaultAgent
 import java.util.UUID
@@ -105,6 +106,12 @@ internal fun agentFor(agents: List<Agent>, usable: List<String>?, project: Strin
         .let { allowed -> allowed.find { it.id == default } ?: allowed.firstOrNull() }
         ?.id ?: default
 }
+
+/** Who the Fil proposes a new task to, given the [shown] project. */
+internal fun proposedAgent(state: Workspace, shown: String?): String =
+    if (state.projects.any { it.id == shown })
+        agentFor(state.agents, state.usableAgents, shown.orEmpty())
+    else defaultAgent(state.usableAgents, state.agents)
 
 private const val NEW_DRAFT = "new:"
 

@@ -613,7 +613,7 @@ fun FilScreen(
                                 feed.empty,
                                 state.agents
                                     .find {
-                                        it.id == defaultAgent(state.usableAgents, state.agents)
+                                        it.id == proposedAgent(state, project)
                                     }
                                     ?.takeIf { canUseAgent(state.usableAgents, it.id) }
                                     ?.name,

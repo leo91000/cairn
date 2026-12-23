@@ -18,7 +18,8 @@ phone.
   in the middle, search on the right. The account opens the **Connexion** sheet,
   which leads to **Compte Cairn**. The Fil scrolls underneath, blurred.
 - **Shown project**: it filters the Fil and becomes the project proposed for new
-  conversations. The dock badge still counts every project. On the web, the
+  conversations, with the default agent or, when it may not use that project, the
+  first one that may. The dock badge still counts every project. On the web, the
   sidebar's text filter already covers projects.
 - **Sections**: **À traiter**, **À lire**, **En cours**, **Prévues** and
   **Récentes**, in the same order and with the same rules as the web, which keeps

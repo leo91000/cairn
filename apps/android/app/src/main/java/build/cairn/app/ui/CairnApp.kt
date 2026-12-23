@@ -586,7 +586,7 @@ private fun WorkspaceApp(
     }
 
     fun create() {
-        startNew(defaultAgent(state.usableAgents, state.agents))
+        startNew(proposedAgent(state, filProject))
         val savedState = nav.currentBackStackEntry?.savedStateHandle ?: return
         savedState[NEW_CHAT_FOCUS_REQUEST] = (savedState.get<Int>(NEW_CHAT_FOCUS_REQUEST) ?: 0) + 1
     }
@@ -687,7 +687,7 @@ private fun WorkspaceApp(
                                 attention,
                                 state.agents
                                     .find {
-                                        it.id == defaultAgent(state.usableAgents, state.agents)
+                                        it.id == proposedAgent(state, filProject)
                                     }
                                     ?.let { DockAgent(it.name, it.id) },
                                 showField =

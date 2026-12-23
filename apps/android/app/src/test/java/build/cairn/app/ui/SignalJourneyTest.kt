@@ -664,6 +664,33 @@ class SignalJourneyTest {
         }
 
     @Test
+    fun `a project the default agent may not use proposes one that may`() {
+        listedAgents =
+            listOf(
+                main.copy(access = checkNotNull(main.access).copy(projects = listOf(manager.id))),
+                designer,
+            )
+        journey(feedChats = chats.map { it.copy(projectId = site.id) }) {
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Site vitrine")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            compose.onNodeWithContentDescription("Agent : Designer").assertExists()
+            compose
+                .onNode(
+                    hasContentDescription("Projet : Site vitrine") and
+                        hasAnyAncestor(hasTestTag("composer-target"))
+                )
+                .assertExists()
+        }
+    }
+
+    @Test
     fun `an unsent first message can be picked up from another new conversation`() = journey { vm ->
         waitText("Choisir la pagination")
         compose.runOnIdle {
