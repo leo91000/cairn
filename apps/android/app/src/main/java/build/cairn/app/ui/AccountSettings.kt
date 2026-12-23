@@ -146,7 +146,7 @@ fun AccountSettings(vm: CairnViewModel, state: Workspace) {
         val name = methodName(method.kind)
         Confirm(
             "Retirer $name ?",
-            "Vous ne pourrez plus vous connecter avec ${method.label}.",
+            "Vous ne pourrez plus vous connecter avec $name (${method.label}).",
             state.busy,
             null,
             { removing = null },

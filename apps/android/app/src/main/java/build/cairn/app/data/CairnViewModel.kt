@@ -854,6 +854,8 @@ internal constructor(
                     AccountProvider.GitHub -> signIn.github()
                     AccountProvider.Passkey -> signIn.passkey()
                 }
+            // The session is open from here on: leaving the wait no longer undoes it.
+            if (signInJob === job) signInJob = null
             // Linking a provider from the account page is not how the person signed in.
             if (!wasAuthenticated) rememberSignIn(session, provider)
             openAccount(session)
@@ -863,16 +865,22 @@ internal constructor(
         }
     }
 
-    fun cancelSignIn() {
-        signInJob?.cancel()
-    }
+    fun cancelSignIn() = leaveSignIn {}
 
     /** Starts over a sign-in left in the browser: its page opens only once. */
-    fun restartSignIn(provider: AccountProvider, credentials: CairnCredentials) {
+    fun restartSignIn(provider: AccountProvider, credentials: CairnCredentials) = leaveSignIn {
+        perform { signIn(provider, credentials) }
+    }
+
+    private fun leaveSignIn(next: () -> Unit) {
         val waiting = signInJob ?: return
         viewModelScope.launch {
             waiting.cancelAndJoin()
-            perform { signIn(provider, credentials) }
+            // The answer may have been accepted while the person was leaving: use that session,
+            // since the server would take another attempt for linking a second provider.
+            val accepted =
+                !state.value.session.authenticated && accountConnection?.hasSession == true
+            if (accepted) perform { retrySession() } else next()
         }
     }
 
@@ -908,7 +916,9 @@ internal constructor(
         val methods =
             try {
                 accountMethods()
-            } catch (_: IOException) {
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
                 return
             }
         if (methods.none { it.kind == "passkey" }) mutablePasskeyOffer.value = account

@@ -870,7 +870,9 @@ Google and GitHub with brand marks, then email code), an 8-digit segmented code
 input with inline resend cooldown, and styled Beacon HTML pages for native GitHub
 handover confirmation and completion.
 
-Android's pages outside the workspace (`AuthScreens.kt`) differ from the web's in shape only:
+Android's pages outside the workspace (`AuthScreens.kt`) reach the same sign-in methods as the web's.
+What follows is specific to the phone. The web does not remember the last sign-in, propose a
+passkey, or resume a change by itself:
 
 - The welcome page keeps the e-mail field at the bottom, with the providers above it. The
   code is asked for as a conversation. A complete code is sent once on its own; correcting a

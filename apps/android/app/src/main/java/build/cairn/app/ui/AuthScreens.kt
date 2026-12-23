@@ -11,6 +11,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -818,7 +820,7 @@ private fun CodeStep(
                     else hint = "Le presse-papiers ne contient pas de code à 8 chiffres."
                 }
         },
-        scrollToEnd = state.error ?: hint,
+        scrollToEnd = hint,
     ) {
         Column(
             Modifier.padding(top = 8.dp),
@@ -881,8 +883,15 @@ private fun CodeStep(
 /** One line of the exchange, said by the cairn. */
 @Composable
 private fun CairnSays(text: String, refused: Boolean = false) {
+    val sight = remember { BringIntoViewRequester() }
+    if (refused)
+        LaunchedEffect(text) {
+            // Once laid out: more follows it, so the end of the page would hide it again.
+            withFrameNanos {}
+            sight.bringIntoView()
+        }
     Row(
-        Modifier.fillMaxWidth().padding(end = 32.dp),
+        Modifier.fillMaxWidth().bringIntoViewRequester(sight).padding(end = 32.dp),
         verticalAlignment = Alignment.Bottom,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {

@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.height
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
@@ -15,6 +16,8 @@ import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import build.cairn.app.data.*
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import okhttp3.mockwebserver.*
 import org.junit.After
 import org.junit.Assert.*
@@ -52,6 +55,8 @@ class SignInScreensTest {
         @Volatile var proven = true
         @Volatile var reachable = true
         @Volatile var throttled = false
+        @Volatile var finished = false
+        val answered = CountDownLatch(1)
         @Volatile var installations = "[]"
         @Volatile var methods = """{"id":"email","kind":"email","label":"alice@example.test"}"""
 
@@ -93,7 +98,12 @@ class SignInScreensTest {
                     json(
                         """{"challenge":"c","secret":"s","url":"${request.requestUrl!!.resolve("/api/account/oauth/github/native/browser?token=launch")}"}"""
                     )
-                "/account/oauth/github/native/finish" -> json("""{"pending":true}""")
+                "/account/oauth/github/native/finish" ->
+                    if (finished) {
+                        signedIn = true
+                        answered.countDown()
+                        json(session).addHeader("Set-Cookie", "cairn_session=a; Path=/; HttpOnly")
+                    } else json("""{"pending":true}""")
                 "/account/passkeys/register/start" ->
                     if (!reachable)
                         MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
@@ -323,6 +333,34 @@ class SignInScreensTest {
             shown(hasText("Trop de demandes"))
             compose.onNodeWithText("Trop de demandes").assertIsDisplayed()
         }
+
+    @Test
+    @Config(qualifiers = "w360dp-h400dp-xhdpi", fontScale = 1.5f)
+    fun aRefusedCodeSaysWhyInTheRoomAKeyboardLeaves() = journey { _, _ ->
+        askForACode()
+        codeField.performTextInput("11112222")
+        shown(hasText("Code refusé"))
+        compose.waitForIdle()
+        val reason = compose.onNodeWithText("Code refusé").assertIsDisplayed()
+        assertEquals(reason.getUnclippedBoundsInRoot().height, reason.getBoundsInRoot().height)
+    }
+
+    @Test
+    fun aSignInAcceptedWhileLeavingGitHubStillOpensTheAccount() = journey { beacon, vm ->
+        shown(hasContentDescription("Continuer avec GitHub"))
+        compose.onNodeWithContentDescription("Continuer avec GitHub").performClick()
+        shown(hasText("Rouvrir GitHub"))
+        until { credentials.opened.size == 1 }
+        beacon.finished = true
+        // The answer reaches the phone, but the main thread handles the tap first.
+        compose.runOnUiThread {
+            check(beacon.answered.await(10, TimeUnit.SECONDS))
+            Thread.sleep(300)
+            vm.restartSignIn(AccountProvider.GitHub, credentials)
+        }
+        shown(hasText("Où vont travailler vos agents ?"))
+        assertEquals(1, beacon.sent("/account/oauth/github/start").size)
+    }
 
     @Test
     fun nothingElseStartsWhileAMethodIsBeingAdded() =
