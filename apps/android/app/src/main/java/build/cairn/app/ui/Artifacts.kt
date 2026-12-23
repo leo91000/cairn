@@ -197,7 +197,7 @@ fun ArtifactsPanel(
                     }
                 if (artifacts.isNotEmpty())
                     item(key = "search", span = { GridItemSpan(maxLineSpan) }) {
-                        SearchField("Rechercher un fichier", query, { query = it })
+                        SearchField("Rechercher un fichier", query) { query = it }
                     }
                 if (!selecting && artifacts.isNotEmpty())
                     item(key = "versions", span = { GridItemSpan(maxLineSpan) }) {

@@ -168,7 +168,7 @@ fun PluginProjectPicker(
                 else Icon(Icons.Default.Refresh, "Recharger les projets")
             }
         }
-        SearchField("Rechercher un projet", query, { query = it })
+        SearchField("Rechercher un projet", query) { query = it }
         error?.let {
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer,

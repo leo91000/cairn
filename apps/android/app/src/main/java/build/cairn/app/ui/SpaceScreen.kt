@@ -32,6 +32,7 @@ import build.cairn.contracts.ListAccountsInput
 import build.cairn.contracts.ListPluginPackagesInput
 import build.cairn.contracts.listCodingAgentAccounts
 import build.cairn.contracts.listPluginPackages
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -532,7 +533,7 @@ private fun QuotaTile(provider: String, connections: ConnectionSummary, modifier
         when {
             missing -> "Requis"
             !ready -> "Hors ligne"
-            remaining != null -> "${remaining.percent.toInt()} %"
+            remaining != null -> "${remaining.percent.roundToInt()} %"
             else -> "Prêt"
         }
     Column(

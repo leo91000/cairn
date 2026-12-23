@@ -91,7 +91,7 @@ fun SkillsScreen(vm: CairnViewModel, state: Workspace) {
                     importing = true
                 }
             }
-        SearchField("Rechercher un skill", query, { query = it })
+        SearchField("Rechercher un skill", query) { query = it }
         Row(
             Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),

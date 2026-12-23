@@ -32,6 +32,7 @@ import build.cairn.contracts.reconnectCodingAgentAccount
 import build.cairn.contracts.refreshCodingAgentAccounts
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** What the page is narrowed to. */
@@ -67,6 +68,13 @@ internal fun waitingProviders(view: AccountsView?, used: Set<String>): Map<Strin
         .associateWith { provider ->
             view?.accounts.orEmpty().find { it.provider == provider && !it.enabled }
         }
+
+/** Coding agents a conversation stopped on for want of an account. */
+internal fun awaitedProviders(chats: List<Chat>): Set<String> =
+    chats
+        .filter { it.status == "running" || it.status == "queued" }
+        .mapNotNull { it.accountRequired ?: it.execution?.accountRequired }
+        .toSet()
 
 /** A plugin that failed, waits for a review, or holds access requests. */
 internal fun PluginSummary.needsOwner() =
@@ -122,6 +130,7 @@ fun ConnectionsScreen(
             )
             addingAccount = false
             adding = null
+            replacing = null
         }
         view = next
         accountsFailed = false
@@ -224,9 +233,14 @@ fun ConnectionsScreen(
             }
         }
 
+    // A conversation may run on another coding agent than its agent's own.
+    val chats = LocalFilSnapshot.current?.conversations?.state?.chats
+    val awaited = remember(chats) { awaitedProviders(chats.orEmpty()) }
+
     val accounts = view?.accounts.orEmpty()
     val account = accounts.find { it.id == opened }
     val scroll = rememberScrollState()
+    val moves = rememberCoroutineScope()
     if (account != null) {
         BackHandler { opened = null }
         // Another account is another page, read from its top.
@@ -275,6 +289,8 @@ fun ConnectionsScreen(
             },
             scroll = scroll,
             pinned = {
+                if (searching || query.isNotEmpty())
+                    PinnedSearch("Rechercher un nom, une URL ou un outil", query) { query = it }
                 KindChips(
                     kind,
                     mapOf(
@@ -284,11 +300,11 @@ fun ConnectionsScreen(
                     ),
                 ) {
                     kind = it
+                    // What waits for the owner comes first in every kind.
+                    moves.launch { scroll.scrollTo(0) }
                 }
             },
         ) {
-            if (searching || query.isNotEmpty())
-                SearchField("Rechercher un nom, une URL ou un outil", query) { query = it }
             if (kind.shows(ConnectionKind.Mcp)) servers.SignInState(state)
 
             val listedAccounts =
@@ -296,7 +312,8 @@ fun ConnectionsScreen(
                     .filter { kind.shows(ConnectionKind.Accounts) && it.matches(text) }
                     .partition { it.needsOwner() }
             val waiting =
-                waitingProviders(view, usedProviders(state.agents)).filter { (provider, account) ->
+                waitingProviders(view, usedProviders(state.agents) + awaited).filter {
+                    (provider, account) ->
                     kind.shows(ConnectionKind.Accounts) &&
                         (providerLabel(provider).lowercase().contains(text) ||
                             account?.matches(text) == true)
@@ -439,6 +456,7 @@ fun ConnectionsScreen(
                 choosing = false
                 install.launch(null)
             },
+            failed = catalogFailed,
             close = { choosing = false },
         )
     servers.Sheet(state)
@@ -710,6 +728,7 @@ private fun AddConnectionSheet(
     addAccount: (String) -> Unit,
     openPlugin: (String) -> Unit,
     install: () -> Unit,
+    failed: Boolean,
     close: () -> Unit,
 ) {
     ModalBottomSheet(
@@ -739,6 +758,7 @@ private fun AddConnectionSheet(
                 leading = { RowMark(CairnIcons.Hub) },
                 onClick = addMcp,
             )
+            if (catalog == null) Unread(failed)
             catalog?.packages.orEmpty().forEach { entry ->
                 RowDivider()
                 SignalRow(

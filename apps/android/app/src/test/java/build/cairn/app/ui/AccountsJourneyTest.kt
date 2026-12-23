@@ -457,6 +457,23 @@ class AccountsJourneyTest {
     }
 
     @Test
+    fun `the search opens in view wherever the page is scrolled`() {
+        val server =
+            Accounts().apply {
+                repeat(20) {
+                    accounts +=
+                        """{"id":"extra-$it","provider":"codex","name":"Compte $it","state":"ready","status":"next"}"""
+                }
+            }
+        journey(server, { _, _ -> null }, start = ConnectionKind.All) {
+            waitText("Compte 19")
+            compose.onNodeWithText("Compte 19").performScrollTo()
+            compose.onNodeWithContentDescription("Rechercher").performClick()
+            compose.onNode(hasSetTextAction()).assertIsDisplayed().assertIsFocused()
+        }
+    }
+
+    @Test
     fun `a search finds nothing only once every kind was read`() {
         val server = Accounts().apply { accounts += work }
         journey(
@@ -469,11 +486,13 @@ class AccountsJourneyTest {
             waitText("Work")
             waitText("Indisponible pour l’instant.")
             compose.onNodeWithContentDescription("Rechercher").performClick()
-            compose.onNode(hasSetTextAction()).performTextInput("github")
+            compose.onNode(hasSetTextAction()).assertIsFocused().performTextInput("github")
             compose.waitForIdle()
             compose.onNodeWithText("Work").assertDoesNotExist()
             compose.onNodeWithText("Aucune connexion ne correspond").assertDoesNotExist()
-            compose.onNodeWithText("MCP").performClick()
+            compose
+                .onNode(hasText("MCP") and hasAnyAncestor(hasTestTag("connection-kinds")))
+                .performClick()
             waitText("Aucune connexion ne correspond")
         }
     }

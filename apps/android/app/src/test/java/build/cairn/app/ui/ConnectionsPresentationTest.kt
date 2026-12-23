@@ -6,6 +6,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+private const val WAITING_CHAT_ID = "00000000-0000-4000-8000-00000000c001"
+
 class ConnectionsPresentationTest {
     private fun account(
         id: String,
@@ -41,6 +43,23 @@ class ConnectionsPresentationTest {
         assertEquals("paused", waiting["codex"]?.id)
         assertNull(waiting["opencode"])
         assertTrue(waitingProviders(null, setOf("codex")).isEmpty())
+    }
+
+    @Test
+    fun `a conversation waiting on another coding agent than its agent's own is told`() {
+        fun chat(status: String, required: String?) =
+            Chat(id = WAITING_CHAT_ID, status = status, accountRequired = required)
+        val awaited =
+            awaitedProviders(
+                listOf(
+                    chat("queued", "claude"),
+                    chat("running", null),
+                    chat("succeeded", "opencode"),
+                )
+            )
+        assertEquals(setOf("claude"), awaited)
+        val view = AccountsView(accounts = emptyList(), required = listOf("claude", "opencode"))
+        assertEquals(setOf("claude"), waitingProviders(view, setOf("codex") + awaited).keys)
     }
 
     @Test

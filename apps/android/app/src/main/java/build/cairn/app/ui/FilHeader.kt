@@ -27,9 +27,13 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -229,6 +233,20 @@ internal fun SignalPage(
             )
         }
     }
+}
+
+/** The search a page opens from its header: always in view, and ready to type in. */
+@Composable
+internal fun PinnedSearch(label: String, value: String, change: (String) -> Unit) {
+    val focus = remember { FocusRequester() }
+    // A search brought back with its text, as after a rotation, does not reopen the keyboard.
+    LaunchedEffect(Unit) { if (value.isEmpty()) focus.requestFocus() }
+    SearchField(
+        label,
+        value,
+        Modifier.padding(horizontal = 20.dp).padding(bottom = 6.dp).focusRequester(focus),
+        change,
+    )
 }
 
 /** A pushed page: the way back, its name with where it belongs, and what else it offers. */
