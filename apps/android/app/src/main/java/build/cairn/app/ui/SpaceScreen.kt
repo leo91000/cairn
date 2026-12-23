@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -81,12 +82,39 @@ internal data class SpaceAlert(
     val icon: ImageVector = CairnIcons.Alert,
 )
 
+/** The listed nodes, with what successive listings showed of them. */
+internal class ObservedNodes
+private constructor(
+    val nodes: List<ExecutionNode>,
+    private val runner: RunnerObservation?,
+    private val unready: Map<String, UnreadyObservation>,
+) {
+    private val clock = fleetClock(nodes, runner)
+
+    fun health(node: ExecutionNode) =
+        nodeHealth(node, clock = clock, runner = runner, unready = unready)
+
+    companion object {
+        /** A built-in runner that no longer answers is only told by its unchanged contact. */
+        fun of(
+            nodes: List<ExecutionNode>,
+            previous: ObservedNodes? = null,
+            now: Long = System.currentTimeMillis(),
+        ): ObservedNodes {
+            val runner = observeRunner(nodes, previous?.runner, now)
+            val clock = fleetClock(nodes, runner)
+            val unready = observeUnready(nodes, previous?.unready.orEmpty(), now, clock, runner)
+            return ObservedNodes(nodes, runner, unready)
+        }
+    }
+}
+
 /** Accounts that hold work back come first, then what each other resource waits for. */
 internal fun spaceAlerts(
     connections: ConnectionSummary,
     plugins: PluginCatalog?,
     mcps: List<Mcp>,
-    nodes: List<ExecutionNode>?,
+    observed: ObservedNodes?,
 ): List<SpaceAlert> = buildList {
     connections.missing.forEach {
         add(
@@ -101,7 +129,7 @@ internal fun spaceAlerts(
     }
     plugins?.packages.orEmpty().forEach { entry ->
         val summary = entry.summary(plugins?.connections.orEmpty())
-        if (summary.requests == 0 && summary.badge.tone != PluginTone.ATTENTION) return@forEach
+        if (summary.requests == 0 && summary.badge.tone !in PluginNeedsOwner) return@forEach
         add(
             SpaceAlert(
                 "plugins/${segment(entry.id)}",
@@ -126,20 +154,21 @@ internal fun spaceAlerts(
                 )
             )
     }
-    val clock = nodes?.let { fleetClock(it) }
-    nodes.orEmpty().forEach { node ->
-        val health = nodeHealth(node, clock = clock)
+    observed?.nodes.orEmpty().forEach { node ->
+        val health = checkNotNull(observed).health(node)
         if (health.state == NodeHealthState.ATTENTION)
             add(SpaceAlert("nodes", node.name, health.detail, "Voir", icon = CairnIcons.Server))
     }
 }
 
+/** A plugin that failed, or whose files or update wait for approval. */
+private val PluginNeedsOwner = setOf(PluginTone.ATTENTION, PluginTone.WARNING)
+
 /** Machines that take work now, and how much more they can take. */
-internal fun nodesSummary(nodes: List<ExecutionNode>): String {
-    val listed = nodes.filter { !it.revoked }
+internal fun nodesSummary(observed: ObservedNodes): String {
+    val listed = observed.nodes.filter { !it.revoked }
     if (listed.isEmpty()) return "Aucune machine"
-    val clock = fleetClock(nodes)
-    val states = listed.groupBy { nodeHealth(it, clock = clock).state }
+    val states = listed.groupBy { observed.health(it).state }
     fun of(vararg state: NodeHealthState) = state.flatMap { states[it].orEmpty() }
     val open = of(NodeHealthState.READY, NodeHealthState.BUSY)
     val ready = open.size + of(NodeHealthState.FULL).size
@@ -181,7 +210,7 @@ internal fun skillsSummary(skills: List<Skill>): String {
 private class SpaceResources(
     val accounts: AccountsView? = null,
     val plugins: PluginCatalog? = null,
-    val nodes: List<ExecutionNode>? = null,
+    val nodes: ObservedNodes? = null,
     /** Lists the workspace holds: whether the last read answered. */
     val projects: Boolean = false,
     val skills: Boolean = false,
@@ -197,9 +226,12 @@ private class SpaceResources(
 private fun rememberSpaceResources(vm: CairnViewModel, state: Workspace): SpaceResources {
     var resources by remember { mutableStateOf(SpaceResources()) }
     val owner = state.isOwner
+    var observed by remember { mutableStateOf<ObservedNodes?>(null) }
     Poll(owner, 30_000) {
         coroutineScope {
             fun <T> read(load: suspend () -> T) = async { optional(vm, load) }
+            // The accounts to ask for depend on what the agents run on.
+            val agents = read { vm.refreshAgentList() }
             val projects = read { vm.refreshProjects() }
             val skills = read { vm.refreshSkills() }
             val mcps = if (owner) read { vm.refreshMcps() } else null
@@ -208,11 +240,14 @@ private fun rememberSpaceResources(vm: CairnViewModel, state: Workspace): SpaceR
             val plugins =
                 if (owner) read { vm.api.listPluginPackages(ListPluginPackagesInput()) } else null
             val nodes = if (owner) read { vm.api.get<List<ExecutionNode>>("/nodes") } else null
+            agents.await()
+            val listed = nodes?.await()?.let { ObservedNodes.of(it, observed) }
+            if (listed != null) observed = listed
             resources =
                 SpaceResources(
                     accounts?.await(),
                     plugins?.await(),
-                    nodes?.await(),
+                    listed,
                     projects.await() != null,
                     skills.await() != null,
                     mcps?.await() != null,
@@ -272,7 +307,9 @@ internal fun SpaceScreen(
                     .headerBackdrop(headerHeight, MaterialTheme.colorScheme.background, scroll)
                     .verticalScroll(scroll)
                     .padding(top = with(density) { headerHeight.toDp() }, bottom = bottom + 24.dp)
+                    .wrapContentWidth(Alignment.Start)
                     .widthIn(max = 760.dp)
+                    .fillMaxWidth()
                     .padding(horizontal = 20.dp)
             ) {
                 if (alerts.isNotEmpty()) {
@@ -374,7 +411,7 @@ private fun OwnerRows(
         "Nœuds",
         resources.nodes?.let(::nodesSummary) ?: pending,
         CairnIcons.Server,
-        resources.nodes?.count { !it.revoked },
+        resources.nodes?.nodes?.count { !it.revoked },
     ) {
         navigate("nodes")
     }
@@ -402,7 +439,15 @@ private fun AlertRow(alert: SpaceAlert, open: () -> Unit) {
             }
         },
         subtitleColor = signal.warning,
-        trailing = { SignalButton(alert.action, height = 40.dp, onClick = open) },
+        trailing = {
+            // The row says it all and does the same.
+            SignalButton(
+                alert.action,
+                Modifier.clearAndSetSemantics {},
+                height = 40.dp,
+                onClick = open,
+            )
+        },
         onClick = open,
     )
 }

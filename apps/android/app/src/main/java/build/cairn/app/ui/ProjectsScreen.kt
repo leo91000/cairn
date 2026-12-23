@@ -30,6 +30,8 @@ import build.cairn.contracts.importProject
 import build.cairn.contracts.listPluginPackages
 import build.cairn.contracts.replaceProject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 import kotlinx.serialization.json.decodeFromJsonElement
 
@@ -50,8 +52,8 @@ private fun Project.place() =
     listOf(origin.ifBlank { path }, baseBranch).filter { it.isNotBlank() }.joinToString(" · ")
 
 /**
- * Reads the projects again while a page shows them, as they may change elsewhere. True while the
- * server cannot list them.
+ * Reads the projects and the agents that open them again while a page shows them, as they may
+ * change elsewhere. True while the server cannot list them.
  */
 @Composable
 private fun rememberProjectsFailure(vm: CairnViewModel): Boolean {
@@ -59,7 +61,13 @@ private fun rememberProjectsFailure(vm: CairnViewModel): Boolean {
     Poll("projects", 30_000) {
         failed =
             try {
-                vm.refreshProjects()
+                coroutineScope {
+                    launch { vm.refreshProjects() }
+                    launch {
+                        vm.refreshUsableAgents()
+                        vm.refreshAgentList()
+                    }
+                }
                 false
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -71,10 +79,10 @@ private fun rememberProjectsFailure(vm: CairnViewModel): Boolean {
     return failed
 }
 
-/** Projects that were never listed: still on their way, or refused for now. */
+/** A list never read: still on its way, or refused for now. */
 @Composable
-private fun UnlistedProjects(failed: Boolean) {
-    if (failed) Note("Projets indisponibles. Nouvel essai dans quelques instants.")
+private fun Unlisted(unavailable: String, failed: Boolean) {
+    if (failed) Note("$unavailable Nouvel essai dans quelques instants.")
     else LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 12.dp))
 }
 
@@ -142,7 +150,7 @@ internal fun ProjectsScreen(
                 open(project.id)
             }
         }
-        if (state.knownProjects == null) UnlistedProjects(failed)
+        if (state.knownProjects == null) Unlisted("Projets indisponibles.", failed)
         else
             Note(
                 when {
@@ -176,7 +184,7 @@ internal fun ProjectScreen(
     val failed = rememberProjectsFailure(vm)
     if (project == null) {
         SignalPage("Projet", back) {
-            if (state.knownProjects == null) UnlistedProjects(failed)
+            if (state.knownProjects == null) Unlisted("Projets indisponibles.", failed)
             else Note("Ce projet n’existe plus.")
         }
         return
@@ -223,7 +231,9 @@ internal fun ProjectScreen(
         ) {
             projectConversations(browser, everyChat == null, live.error, showInFil)
             item(key = "agents") {
-                ProjectAgents(agents, state.isOwner) { navigate("agents/${segment(it)}") }
+                ProjectAgents(agents, state.agentsLoaded, failed, state.isOwner) {
+                    navigate("agents/${segment(it)}")
+                }
             }
             item(key = "repository") {
                 ProjectRepository(state, project, navigate) {
@@ -333,9 +343,21 @@ private fun LazyListScope.projectConversations(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ProjectAgents(agents: List<Agent>, owner: Boolean, open: (String) -> Unit) {
+private fun ProjectAgents(
+    agents: List<Agent>,
+    loaded: Boolean,
+    failed: Boolean,
+    owner: Boolean,
+    open: (String) -> Unit,
+) {
     Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
-        SignalSection("Agents avec accès", agents.size, SectionInset)
+        SignalSection("Agents avec accès", agents.size.takeIf { loaded }, SectionInset)
+        if (!loaded) {
+            Box(Modifier.padding(horizontal = 20.dp)) {
+                Unlisted("Agents indisponibles.", failed)
+            }
+            return@Column
+        }
         if (agents.isEmpty()) {
             Note(
                 if (owner) "Aucun agent ne peut ouvrir ce projet."

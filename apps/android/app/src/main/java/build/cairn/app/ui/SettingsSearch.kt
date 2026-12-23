@@ -311,7 +311,9 @@ fun SettingsSearchScreen(
             Modifier.weight(1f)
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
+                .wrapContentWidth(Alignment.Start)
                 .widthIn(max = 760.dp)
+                .fillMaxWidth()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
         ) {

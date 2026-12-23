@@ -513,7 +513,8 @@ any account that needs reconnecting, and the preview text when shown. The
 preview appears above or below the row on web. On Android, a long press opens
 its sheet.
 
-**Atelier** becomes **Réglages** (**Settings**), with the groups **Espace de
+(Android now splits this page in two, see the mobile rework above.) **Atelier**
+becomes **Réglages** (**Settings**), with the groups **Espace de
 travail**, **Activité**, and **Installation et compte**. Existing destinations
 remain accessible according to the installation role. On mobile web, opening a
 settings section scrolls back to the top and places focus on the back button

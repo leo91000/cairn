@@ -1342,6 +1342,13 @@ class SignalJourneyTest {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
+            // The agents came with the first reading that failed: they are read again here.
+            compose.onNodeWithText("Projets").performScrollTo().performClick()
+            waitTag("projects")
+            compose.onNode(hasText("Cairn") and hasTestTag("project-row")).performClick()
+            waitTag("project")
+            waitText("Agent principal")
+            compose.onNodeWithContentDescription("Nouvelle conversation").assertExists()
         }
     }
 

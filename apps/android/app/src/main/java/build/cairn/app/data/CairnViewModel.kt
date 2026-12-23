@@ -94,6 +94,8 @@ data class Workspace(
     /** The workspace could not be reached; cleared on its own once a request succeeds again. */
     val connectionLost: Boolean = false,
     val agents: List<Agent> = emptyList(),
+    /** Whether [agents] was read: an empty list then means that there are none. */
+    val agentsLoaded: Boolean = false,
     /** Agents a member may use; null for the owner, who uses every agent (ADR-0075). */
     val usableAgents: List<String>? = null,
     val projects: List<Project> = emptyList(),
@@ -1215,7 +1217,8 @@ internal constructor(
                 return
             lastAgentRead = request
             mutable.update {
-                if (connection === target && it.session.authenticated) it.copy(agents = agents)
+                if (connection === target && it.session.authenticated)
+                    it.copy(agents = agents, agentsLoaded = true)
                 else it
             }
         }

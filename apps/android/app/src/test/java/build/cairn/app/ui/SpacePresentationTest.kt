@@ -43,17 +43,22 @@ class SpacePresentationTest {
 
     @Test
     fun `machines tell which take work and how much more`() {
-        assertEquals("Aucune machine", nodesSummary(emptyList()))
-        assertEquals("Aucune machine", nodesSummary(listOf(node.copy(revoked = true))))
-        assertEquals("1 prête · 3 places libres", nodesSummary(listOf(node)))
+        assertEquals("Aucune machine", nodesSummary(ObservedNodes.of(emptyList())))
+        assertEquals(
+            "Aucune machine",
+            nodesSummary(ObservedNodes.of(listOf(node.copy(revoked = true)))),
+        )
+        assertEquals("1 prête · 3 places libres", nodesSummary(ObservedNodes.of(listOf(node))))
         val offline = node.copy(id = "5f0c7d1e-0f0a-4c0e-8f61-0d2f3b1f7a11", status = "offline")
         assertEquals(
             "2 prêtes · 1 hors ligne · 6 places libres",
             nodesSummary(
-                listOf(node, node.copy(id = "5f0c7d1e-0f0a-4c0e-8f61-0d2f3b1f7a12"), offline)
+                ObservedNodes.of(
+                    listOf(node, node.copy(id = "5f0c7d1e-0f0a-4c0e-8f61-0d2f3b1f7a12"), offline)
+                )
             ),
         )
-        assertEquals("Aucune prête · 1 hors ligne", nodesSummary(listOf(offline)))
+        assertEquals("Aucune prête · 1 hors ligne", nodesSummary(ObservedNodes.of(listOf(offline))))
     }
 
     @Test
@@ -72,11 +77,31 @@ class SpacePresentationTest {
     fun `a machine that went offline is not an alert, one in trouble is`() {
         val none = connections(emptyList())
         val offline = node.copy(status = "offline")
-        assertEquals(0, spaceAlerts(none, null, emptyList(), listOf(node, offline)).size)
+        assertEquals(
+            0,
+            spaceAlerts(none, null, emptyList(), ObservedNodes.of(listOf(node, offline))).size,
+        )
         val broken = node.copy(capabilities = node.capabilities.copy(kvm = false))
-        val alert = spaceAlerts(none, null, emptyList(), listOf(broken)).single()
+        val alert = spaceAlerts(none, null, emptyList(), ObservedNodes.of(listOf(broken))).single()
         assertEquals("nodes", alert.route)
         assertEquals("KVM indisponible", alert.detail)
+    }
+
+    @Test
+    fun `a built-in runner that stopped answering is no longer ready`() {
+        val runner = node.copy(local = true, status = "local", lastSeen = 1_000)
+        val first = ObservedNodes.of(listOf(runner), now = 0)
+        assertEquals("1 prête · 3 places libres", nodesSummary(first))
+        val answering =
+            ObservedNodes.of(listOf(runner.copy(lastSeen = 61_000)), first, now = 60_000)
+        assertEquals("1 prête · 3 places libres", nodesSummary(answering))
+        // The server keeps listing it as it last was.
+        val silent = ObservedNodes.of(listOf(runner), first, now = 60_000)
+        assertEquals("Aucune prête", nodesSummary(silent))
+        assertEquals(
+            "nodes",
+            spaceAlerts(connections(emptyList()), null, emptyList(), silent).single().route,
+        )
     }
 
     @Test
@@ -103,7 +128,7 @@ class SpacePresentationTest {
 
     @Test
     fun `a plugin asks for the owner only when someone requests access or it fails`() {
-        fun catalog(state: String, requests: Int) =
+        fun catalog(state: String, requests: Int, approval: String) =
             PluginCatalog(
                 capabilities = emptyList(),
                 connections =
@@ -132,20 +157,27 @@ class SpacePresentationTest {
                                     apiVersion = 2,
                                     capabilities = emptyList(),
                                 ),
-                            status = "active",
+                            status = approval,
                             active = null,
                             setup = null,
                             versions = emptyList(),
                         )
                     ),
             )
-        fun alerts(state: String, requests: Int = 0) =
-            spaceAlerts(connections(emptyList()), catalog(state, requests), emptyList(), null)
+        fun alerts(state: String, requests: Int = 0, approval: String = "active") =
+            spaceAlerts(
+                connections(emptyList()),
+                catalog(state, requests, approval),
+                emptyList(),
+                null,
+            )
         assertEquals(0, alerts("connected").size)
         val asked = alerts("connected", requests = 2).single()
         assertEquals("plugins/discord", asked.route)
         assertEquals("2 demandes d’accès", asked.detail)
         assertEquals("plugins/discord", alerts("needs_review").single().route)
+        val unapproved = alerts("connected", approval = "needs_approval").single()
+        assertEquals("À approuver", unapproved.detail)
     }
 
     @Test

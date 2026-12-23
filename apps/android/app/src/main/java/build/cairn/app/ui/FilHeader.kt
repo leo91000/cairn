@@ -214,7 +214,9 @@ internal fun SignalPage(
                 Modifier.weight(1f)
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
+                    .wrapContentWidth(Alignment.Start)
                     .widthIn(max = 760.dp)
+                    .fillMaxWidth()
                     .padding(horizontal = 20.dp)
                     .padding(top = 8.dp, bottom = bottom + 32.dp),
                 verticalArrangement = Arrangement.spacedBy(spacing),
