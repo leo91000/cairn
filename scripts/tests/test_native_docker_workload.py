@@ -1,6 +1,8 @@
 """Qualification readiness regressions without Docker or host services."""
-from pathlib import Path
+import base64
 import itertools
+import json
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -211,6 +213,22 @@ else:
         self.assertLess(len(str(captured.exception)), 17000)
         self.assertNotIn('old output', str(captured.exception))
         self.assertIn('last diagnostic', str(captured.exception))
+
+
+class LiveWorkloadOutputTests(unittest.TestCase):
+    def record(self, text):
+        return json.dumps(dict(type='output', data=base64.b64encode(text.encode()).decode())) + '\n'
+
+    def test_only_live_workloads_are_reported_and_secrets_are_removed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / 'live.log').write_text(self.record('certificate error private-to')
+                + self.record('ken first-grant second-grant ') + self.record(runtime.SECRET) + '{"type":"out')
+            (state / 'ended.log').write_text(self.record('already explained'))
+            (state / 'ended.exit').write_text('{}')
+            reported = list(runtime.live_workload_output(state, ['unstarted', 'ended', 'live'], 'private-token',
+                dict(one=dict(grant='first-grant'), two=dict(grant='second-grant'))))
+        self.assertEqual(reported, ['Live workload live:\ncertificate error ' + ' '.join(['[fixture-secret]'] * 4)])
 
 
 if __name__ == '__main__':

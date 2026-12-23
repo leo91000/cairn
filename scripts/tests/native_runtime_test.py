@@ -331,6 +331,26 @@ def redact_fixture_diagnostics(text, token, context):
     return text
 
 
+def live_workload_output(state, attempts, token, contexts):
+    """A failed command leaves its environment running, and cleanup removes the
+    only log naming it. Plans and grants are never logged."""
+    for attempt in attempts:
+        log = state / (attempt + '.log')
+        if (state / (attempt + '.exit')).exists() or not log.exists():
+            continue
+        chunks = []
+        for record in log.read_text().splitlines():
+            try:
+                chunks.append(base64.b64decode(json.loads(record).get('data') or ''))
+            except ValueError:
+                continue  # A running workload can leave its last record incomplete.
+        # A secret can span two records, so redact the joined text.
+        text = b''.join(chunks).decode(errors='replace')
+        for context in contexts.values():
+            text = redact_fixture_diagnostics(text, token, context)
+        yield 'Live workload ' + attempt + ':\n' + text[-16384:]
+
+
 def command(*args, **options):
     return subprocess.run(args, check=True, capture_output=True, text=True, timeout=60, **options)
 
@@ -1147,15 +1167,22 @@ fi
             if os.environ.get('CAIRN_NATIVE_DOCKER_QUALIFY') == '1':
                 docker_job = api(control, dict(operation='start_job', requestId='docker', name='container',
                     command='docker run -d --network=none --name=cairn-background alpine:3.22.2 sleep 300 && echo started > container-ready'))['jobId']
-                eventually(lambda: (managed(run) / 'container-ready').exists(), timeout=180)
-                api('/runs/' + attempt + '/lease', {'remainingMs': 300000})
-                assert api(control, dict(operation='activity', requestId=str(uuid.uuid4())))['containers'] is True
 
                 def docker_finished():
-                    result = api(control, dict(operation='job_status', requestId=str(uuid.uuid4()), jobId=docker_job))
-                    return result['outcome']['receipt'] if result['outcome']['state'] == 'finished' else None
+                    outcome = api(control, dict(operation='job_status', requestId=str(uuid.uuid4()), jobId=docker_job))['outcome']
+                    assert outcome['state'] != 'unknown', 'The Docker job was lost: ' + outcome['message']
+                    return outcome['receipt'] if outcome['state'] == 'finished' else None
 
-                assert eventually(docker_finished)['exitCode'] == 0
+                docker_result = eventually(docker_finished, timeout=180)
+                assert (managed(run) / 'container-ready').exists() and docker_result['exitCode'] == 0, 'Docker started no container: ' + redact_fixture_diagnostics(
+                    docker_result['logTail'], token, contexts[run])
+                api('/runs/' + attempt + '/lease', {'remainingMs': 300000})
+                assert api(control, dict(operation='activity', requestId=str(uuid.uuid4())))['containers'] is True
+                if not administrator:
+                    # systemd 255 leaves the unit's /run writable by everyone and
+                    # hides a missing bind. Newer versions refuse the shim socket.
+                    mounted = {line.split()[4] for line in Path('/proc', str(pid), 'mountinfo').read_text().splitlines()}
+                    assert '/run/containerd' in mounted, 'Protected Docker has no private shim directory.'
             turn = resume_turn(attempt, plan)
             second = eventually(lambda: receipt(turn))
             assert second['code'] == 0, f"Second provider turn exited with {second['code']}."
@@ -2107,6 +2134,10 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             print('PASS: real directory/project-quota ext4, unprivileged environment entry, read-only runtime secrets/skills, '
                   'environment eviction refusal, unrelated conversation retained, same-node resume without remote reads, '
                   'lease/descendant/guardian/controller fencing, crash recovery, concurrent disk retirement, final checkpoint, retry tombstone.')
+        except Exception:
+            for output in live_workload_output(state, attempts, token, contexts):
+                print(output, file=sys.stderr)
+            raise
         finally:
             # An impossible test reserve must not keep kernel writeback blocked
             # while fixture cleanup waits for the controller to stop.

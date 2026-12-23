@@ -5,6 +5,8 @@ build`, the default Buildx builder, `docker run` and `docker compose` from the
 conversation's shell. The daemon starts on the first command requiring a server;
 client version/help commands do not start it. Images are pulled only when needed.
 The host's Docker daemon, personal home and desktop sockets are never mounted.
+The sandbox mounts a private `/run/containerd` for containerd's shim sockets, since
+recent systemd versions make the unit's `/run` writable by host root only.
 
 ## Administrator execution
 
