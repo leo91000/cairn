@@ -232,6 +232,13 @@ class SettingsRevampTest {
                 assertNull(vm.state.value.error)
                 compose.onNodeWithText("Cairn").performScrollTo().assertIsDisplayed()
                 compose.onNodeWithText("1 global").performScrollTo().assertIsDisplayed()
+                // Shown once every read answered.
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithText("1 compte IA · 1 MCP")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
                 compose.onNodeWithText("1 compte IA · 1 MCP").performScrollTo().assertIsDisplayed()
                 // Low quota (< 10 %) is surfaced clearly in the quota grid.
                 compose.waitUntil(10000) {
