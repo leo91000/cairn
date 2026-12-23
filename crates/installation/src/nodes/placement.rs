@@ -2748,6 +2748,9 @@ use crate::attempt_fixture::*;
 use crate::run_fixture::DbRunFixture;
 
 #[cfg(test)]
+mod preparation_measurements;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::node_fixture::DbNodeFixture;

@@ -156,6 +156,8 @@ impl Projects {
         } else {
             std::borrow::Cow::Borrowed(&run)
         };
+        // The task's project may still be pinned at the revision this run started from.
+        crate::project_archives::materialize(s, run_id, root, project_id).await?;
         let entry = crate::execution::project_seed_authorized(
             &preparation_run,
             &project,

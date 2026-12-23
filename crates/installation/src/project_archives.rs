@@ -3,15 +3,17 @@
 mod archive;
 mod manager;
 mod node;
+mod seed;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use archive::MAX_ENTRIES as MAX_ARCHIVE_ENTRIES;
 pub(crate) use manager::{
-    archiveable_workspaces, catalog, checkout, checkout_authorized, maintain, run_archives,
-    serve_cached, serve_run,
+    Checkout, archiveable_workspaces, catalog, checkout, maintain, run_archives, serve_cached,
+    serve_run,
 };
 pub(crate) use node::{abandon_stage, foreground_waiter, prefetch, stage};
+pub(crate) use seed::{is_pin, is_pinned_path, materialize, materialize_all, pinned_payload};
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};

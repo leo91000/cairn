@@ -24,6 +24,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+const WORKSPACE_WAIT: &str = "mcp__cairn_workspace__wait_for";
 const STOPPED: &str = "Claude execution stopped.";
 const DISCONNECTED: &str = "Claude Code disconnected before completing its response.";
 pub(crate) const MAX_LINE: usize = 32_000_000;
@@ -73,6 +74,11 @@ struct Turn<'a> {
     pending: HashSet<String>,
     /// Submitted messages Claude Code has echoed back.
     consumed: HashSet<String>,
+    /// Top-level wait calls made after Claude acknowledged all current input.
+    /// Each value records which task notifications the call can answer.
+    wait_calls: HashMap<String, HashSet<String>>,
+    /// A saved workspace wait can finish this turn once concurrent calls return.
+    deferred_wait: bool,
     /// Running tools, by tool use ID.
     tools: HashMap<String, Value>,
     /// Subagents still working, by the ID of the tool use that started them.
@@ -120,7 +126,7 @@ struct Turn<'a> {
     /// Background tasks that keep the run open, with their descriptions.
     background: BTreeMap<String, String>,
     awaiting_background: HashSet<String>,
-    background_replayed: bool,
+    background_replayed: Option<HashSet<String>>,
     /// The agent finished responding and only its background tasks keep the run open.
     waiting_for_background: bool,
     /// Context usage requests sent to Claude Code.
@@ -385,6 +391,12 @@ impl Turn<'_> {
             }
             send(&mut self.stdin, input(&message, self.inbox).await?).await?;
             self.submitted.insert(id.into());
+            // An earlier wait cannot settle a new instruction, even if Claude
+            // echoes that instruction before returning the tool result.
+            if !self.operational_notices.contains(id) {
+                self.wait_calls.clear();
+                self.deferred_wait = false;
+            }
             self.pending.insert(id.into());
             self.waiting_for_background = false;
         }
@@ -566,10 +578,36 @@ impl Turn<'_> {
             }
             "control_request" => self.on_control_request(value).await?,
             "control_response" => return self.on_control_response(value).await,
-            "result" => return self.on_result(value).await,
+            "result" if self.on_result(value).await? => return Ok(true),
             _ => {}
         }
+        // A task notification or a streamed server-tool result can release the
+        // last concurrent call without another user frame.
+        if self.deferred_wait && self.can_yield_to_wait() {
+            return self.finish_turn().await;
+        }
         Ok(false)
+    }
+
+    /// Claude can keep requesting tools indefinitely after wait_for. End at
+    /// the first safe boundary without interrupting Claude-owned work.
+    fn can_yield_to_wait(&self) -> bool {
+        if self.finishing.is_some()
+            || !self.background.is_empty()
+            || !self.awaiting_background.is_empty()
+            || !self.subagents.is_empty()
+            || self.unprojected_tool_activity()
+        {
+            return false;
+        }
+
+        // Stopped children can leave calls without results. The foreground
+        // Agent call itself belongs to its caller and still needs its result.
+        let running_tool = self
+            .tools
+            .values()
+            .any(|item| self.subagent_can_work(item["parent_id"].as_str()));
+        !running_tool
     }
 
     /// Claude Code retries a failed API request itself. The turn goes on: this is not a failure,
@@ -699,6 +737,43 @@ impl Turn<'_> {
             .await
     }
 
+    fn on_wait_result(&mut self, id: &str, block: &Value, frame: &Value) {
+        let replayed = self.wait_calls.remove(id);
+        if block["is_error"] == true {
+            return;
+        }
+        let Some(result) = workspace_wait_result(&block["content"]) else {
+            return;
+        };
+
+        // The conversation has one wakeup. Even an immediate result from a
+        // child clears it, but only a top-level call can end the turn.
+        if !result.deferred {
+            self.deferred_wait = false;
+            return;
+        }
+        let Some(replayed) = replayed else {
+            return;
+        };
+        if self.parent(frame).is_some() {
+            return;
+        }
+        self.deferred_wait = result.wakeup.is_some_and(|wait| {
+            !wait.id.is_empty() && wait.message_id.as_deref() == Some(self.initial_id)
+        });
+
+        // A wait issued while handling a notification can itself be the
+        // reply. Never settle work that finished later.
+        if self.deferred_wait {
+            self.settle_notifications(&replayed);
+        }
+    }
+
+    fn settle_notifications(&mut self, replayed: &HashSet<String>) {
+        self.awaiting_background
+            .retain(|id| !replayed.contains(id) || self.background.contains_key(id));
+    }
+
     async fn on_user(&mut self, value: &Value) -> Result<()> {
         let was_active = self.unprojected_tool_activity();
         let id = self.chat_id(text(value, "uuid")).to_owned();
@@ -707,7 +782,15 @@ impl Turn<'_> {
             self.deliver(&id).await?;
         }
         if value["origin"]["kind"] == "task-notification" {
-            self.background_replayed = true;
+            // A task still running when Claude sees this notification needs
+            // its own follow-up, even if it exits during a wait_for call.
+            self.background_replayed = Some(
+                self.awaiting_background
+                    .iter()
+                    .filter(|id| !self.background.contains_key(*id))
+                    .cloned()
+                    .collect(),
+            );
         }
         let blocks = value["message"]["content"].as_array().into_iter().flatten();
         let results = blocks
@@ -767,6 +850,10 @@ impl Turn<'_> {
             }
 
             let content = &block["content"];
+            if item["tool"] == WORKSPACE_WAIT {
+                self.on_wait_result(id, block, value);
+            }
+
             // The raw spawn error includes environment exports, which can contain
             // secrets. Persist only the recovery message.
             if environment_failed {
@@ -900,6 +987,18 @@ impl Turn<'_> {
             if running {
                 if matches!(text(&item, "type"), "todo_list" | "proposed_plan") {
                     self.track_unprojected_tool(text(&item, "id"), parent.as_deref());
+                }
+                if parent.is_none()
+                    && item["tool"] == WORKSPACE_WAIT
+                    && self.delivered.contains(self.initial_id)
+                    && self.pending.iter().all(|id| {
+                        self.consumed.contains(id) || self.operational_notices.contains(id)
+                    })
+                {
+                    self.wait_calls.insert(
+                        text(&item, "id").into(),
+                        self.background_replayed.clone().unwrap_or_default(),
+                    );
                 }
                 self.tools.insert(text(&item, "id").into(), item.clone());
                 self.called
@@ -1604,11 +1703,13 @@ impl Turn<'_> {
             }
         }
         self.consumed.retain(|id| self.pending.contains(id));
-        if self.background_replayed || value["origin"]["kind"] == "task-notification" {
+        if let Some(replayed) = self.background_replayed.take() {
+            self.settle_notifications(&replayed);
+        } else if value["origin"]["kind"] == "task-notification" {
+            // Older releases may return a notification result without its echo.
             self.awaiting_background
                 .retain(|id| self.background.contains_key(id));
         }
-        self.background_replayed = false;
         let waiting = !self.pending.is_empty()
             || !self.background.is_empty()
             || !self.awaiting_background.is_empty();
@@ -1620,6 +1721,10 @@ impl Turn<'_> {
             }
             return Ok(false);
         }
+        self.finish_turn().await
+    }
+
+    async fn finish_turn(&mut self) -> Result<bool> {
         self.close_side_admission().await?;
         self.withdraw_sides().await?;
         if self.context_pending.is_some() {
@@ -1964,6 +2069,8 @@ pub async fn run(
         proposal_request: None,
         pending: HashSet::from([initial_id.to_owned()]),
         consumed: HashSet::new(),
+        wait_calls: HashMap::new(),
+        deferred_wait: false,
         tools: HashMap::new(),
         subagents: HashMap::new(),
         settled: HashMap::new(),
@@ -1988,7 +2095,7 @@ pub async fn run(
         proposals: Vec::new(),
         background: BTreeMap::new(),
         awaiting_background: HashSet::new(),
-        background_replayed: false,
+        background_replayed: None,
         waiting_for_background: false,
         context_requests: 0,
         context_measured: 0,

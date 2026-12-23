@@ -1035,6 +1035,20 @@ impl Execution<'_> {
     ) -> Result<()> {
         let s = self.s;
         let prepared = &workspace.prepared;
+        // Only a remote native node can request the archives. A VM, or a runner
+        // reading the manager's own directory, needs the project files.
+        if prepared["projectRoot"].is_string()
+            && (prepared["backend"] != "native" || placement["nodeId"] == nodes::LOCAL_NODE_ID)
+        {
+            crate::project_archives::materialize_all(
+                s,
+                &self.id,
+                Path::new(text(prepared, "projectRoot")),
+                &prepared["workspaces"],
+            )
+            .await?;
+            workspace.authorization.recheck().await?;
+        }
         let plans = s.config.data_dir.join("runner-plans");
         private_dir(&plans).await?;
         let mut imports = prepared["mounts"].as_array().unwrap().clone();
@@ -1638,8 +1652,15 @@ impl Execution<'_> {
                 self.s.config.data_dir.to_string_lossy().into_owned(),
             );
         }
+        // An isolated relay works from its plan. The manager may hold the
+        // project only as an archive, without the directory the node will use.
+        let directory = if workspace.isolated() {
+            self.directory.as_path()
+        } else {
+            workspace.cwd()
+        };
         let mut child =
-            Supervised::spawn(&launch.binary, &launch.args, &relay_env, workspace.cwd()).await?;
+            Supervised::spawn(&launch.binary, &launch.args, &relay_env, directory).await?;
         let identity = recovery::process_identity(child.child.id().unwrap()).await?;
         // A retained native turn already has a remote owner. Even during
         // maintenance its relay must collect the final output and receipt.
