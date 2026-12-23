@@ -145,6 +145,8 @@ internal fun ChatPage(
     conversations: LiveSnapshot,
     initialAgent: String = MAIN_AGENT_ID,
     initialProject: String = "",
+    /** Nobody chose [initialAgent]: the project decides once the lists are loaded. */
+    proposeAgent: Boolean = false,
     composerFocusRequest: Int = 0,
     openChat: (String) -> Unit,
     back: () -> Unit = {},
@@ -210,13 +212,8 @@ internal fun ChatPage(
         rememberSaveable(id) { mutableStateOf(savedDraft.created.takeIf { savedTarget != null }) }
     var agent by rememberSaveable(id) { mutableStateOf(savedTarget?.agent ?: initialAgent) }
     var project by rememberSaveable(id) { mutableStateOf(savedTarget?.project ?: initialProject) }
-    // Opened before the lists loaded: nobody chose this agent, so the project comes first.
-    var agentGuessed by
-        rememberSaveable(id) {
-            mutableStateOf(
-                savedTarget == null && (state.agents.isEmpty() || state.projects.isEmpty())
-            )
-        }
+    var agentProposed by
+        rememberSaveable(id) { mutableStateOf(proposeAgent && savedTarget == null) }
     // The member's agents may load after the new conversation opened, and a kept message may be
     // meant for an agent deleted since.
     LaunchedEffect(state.usableAgents, state.agents, id) {
@@ -231,8 +228,8 @@ internal fun ChatPage(
     LaunchedEffect(state.agents, state.projects, agent, id) {
         if (id == null && state.agents.any { it.id == agent } && state.projects.isNotEmpty()) {
             val refused = allowedProject(state.agents, state.projects, agent, project) != project
-            if (agentGuessed && refused) agent = proposedAgent(state, project)
-            agentGuessed = false
+            if (agentProposed && refused) agent = proposedAgent(state, project)
+            agentProposed = false
             project = allowedProject(state.agents, state.projects, agent, project)
         }
     }
@@ -2111,6 +2108,7 @@ internal fun ChatPage(
                                                 enabled = createdId == null && !state.busy,
                                                 canOpenDraft = !state.busy,
                                                 chooseAgent = {
+                                                    agentProposed = false
                                                     if (agent != it) {
                                                         agent = it
                                                         project =
@@ -2127,6 +2125,7 @@ internal fun ChatPage(
                                                     choosingTarget = false
                                                 },
                                                 chooseRecent = {
+                                                    agentProposed = false
                                                     agent = it.agent
                                                     project = it.project
                                                 },

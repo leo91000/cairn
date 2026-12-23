@@ -586,7 +586,9 @@ private fun WorkspaceApp(
     }
 
     fun create() {
-        startNew(proposedAgent(state, filProject))
+        // Without both lists there is nothing to propose yet: the page does it once they load.
+        val loaded = state.agents.isNotEmpty() && state.projects.isNotEmpty()
+        startNew(if (loaded) proposedAgent(state, filProject) else "")
         val savedState = nav.currentBackStackEntry?.savedStateHandle ?: return
         savedState[NEW_CHAT_FOCUS_REQUEST] = (savedState.get<Int>(NEW_CHAT_FOCUS_REQUEST) ?: 0) + 1
     }
@@ -770,14 +772,17 @@ private fun WorkspaceApp(
                                     entry.arguments?.getString("project"),
                                     entry.arguments?.getString("draft"),
                                 ) {
+                                    val chosen = entry.arguments?.getString("agent").orEmpty()
                                     ChatScreen(
                                         vm,
                                         state,
                                         null,
                                         initialAgent =
-                                            entry.arguments?.getString("agent")?.takeIf {
-                                                canUseAgent(state.usableAgents, it)
+                                            chosen.takeIf {
+                                                it.isNotEmpty() &&
+                                                    canUseAgent(state.usableAgents, it)
                                             } ?: defaultAgent(state.usableAgents, state.agents),
+                                        proposeAgent = chosen.isEmpty(),
                                         initialProject =
                                             entry.arguments?.getString("project").orEmpty(),
                                         composerFocusRequest = composerFocusRequest,

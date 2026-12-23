@@ -722,6 +722,38 @@ class SignalJourneyTest {
     }
 
     @Test
+    fun `an agent chosen before the projects load is never replaced`() {
+        listedAgents =
+            listOf(
+                main.copy(access = checkNotNull(main.access).copy(projects = listOf(manager.id))),
+                designer,
+            )
+        journey(feedChats = chats.map { it.copy(projectId = site.id) }) { vm ->
+            waitText("Refonte de l’application")
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            waitDescription("Fil · Site vitrine")
+            listedProjects = emptyList()
+            compose.runOnIdle { vm.perform { refresh() } }
+            waitDescription("Fil · Tous les projets")
+
+            compose.onNodeWithContentDescription("Agents").performClick()
+            waitDescription("Discuter avec cet agent")
+            compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+            waitDescription("Agent : Agent principal")
+            waitDescription("Projet : Projet")
+
+            listedProjects = listOf(manager, site)
+            compose.runOnIdle { vm.perform { refresh() } }
+            waitDescription("Projet : Tous les projets")
+            compose.onNodeWithContentDescription("Agent : Agent principal").assertExists()
+        }
+    }
+
+    @Test
     fun `a first message keeps its project while the projects are not loaded`() {
         listedProjects = emptyList()
         journey { vm ->
