@@ -173,7 +173,7 @@ See [validation](VALIDATION.md).
 | Projects | List with what happens in each, search from eight projects, a page with conversations, agents and repository, plugin project picker (such as GitHub repositories) with filtering/pagination and automatic cloning, register/edit/delete, server path, description, base branch and origin |
 | Skills | Search, global/project filters, create/edit/delete, validation errors, Markdown preview, supporting file list/read/create/edit |
 | Connections | Codex multi-account creation, renaming, reconnect, removal, pause, concurrency, quota windows, refresh, reset-credit status and active run links |
-| Espace | What needs the owner, remaining quotas, and the projects, skills, accounts, plugins, MCP servers and nodes agents work with |
+| Espace | What needs the owner, remaining quotas, and the projects, skills, connections (accounts, plugins and MCP servers) and nodes agents work with |
 | Settings | From Espace: account, installation, saved light/dark/system appearance, server/MCP details, grant list, scoped personal token creation, one-time token copying, revocation, 100 most recent audit entries |
 | OAuth authorization | Share/paste an authorization link, verify its origin, preview client/scopes, explicit allow/deny, return to client |
 | Chats | Native list/search, creation from agent/project, model/effort selection, streamed messages, queue editing/removal, steering, pause/resume/stop, blocking and optional questions, choices/custom/private answers |
@@ -331,7 +331,7 @@ The same Compose gesture regression cases run as JVM tests and device instrument
 
 ## 1Password
 
-**Espace → Plugins → 1Password** includes service account creation, token rotation,
+**Espace → Connexions → 1Password** includes service account creation, token rotation,
 connection testing and disabling/deleting accounts. Agents are granted an account on
 their own page, in **Secrets & plugins**; the account screen only lists them. No agent
 receives access by default, Main included. Tokens use masked input and are not saved

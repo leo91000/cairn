@@ -2644,7 +2644,7 @@ class SignalJourneyTest {
             compose.onNodeWithContentDescription("Espace").performClick()
             waitText("Compte Claude Code requis")
             waitText("64 %", substring = true)
-            waitText("1Password · À configurer")
+            waitText("1 compte IA", substring = true)
             compose.onNodeWithText("Avec quoi vos agents travaillent").assertExists()
             capture("space-light")
             compose.openSettingsFromSpace()
@@ -2674,7 +2674,7 @@ class SignalJourneyTest {
             compose.onNodeWithContentDescription("Retour").performClick()
             waitTag("space")
             waitText("Compte Claude Code requis")
-            waitText("1Password · À configurer")
+            waitText("1 compte IA", substring = true)
             compose.onNodeWithText("Journal des exécutions").assertDoesNotExist()
         }
 }

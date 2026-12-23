@@ -6,11 +6,8 @@ import android.content.Context
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -392,6 +389,7 @@ internal fun PollMcpConnections(
     attempt: McpSignIn?,
     onLoaded: () -> Unit,
     pageConnectionId: String? = null,
+    onError: (Exception) -> Unit = vm::report,
     onSignInOutcome: (McpSignInNotice) -> Unit,
 ) {
     // Start promptly for a new attempt. Settlement keeps this poll alive for its list read.
@@ -423,7 +421,7 @@ internal fun PollMcpConnections(
             onLoaded()
             if (!applied) return@Poll
         } catch (error: Exception) {
-            vm.report(error)
+            onError(error)
             val outcome = settled?.outcome ?: return@Poll
             if (
                 outcome.result != McpSignIn.Result.MISSING ||
@@ -515,13 +513,6 @@ internal fun McpAction(
         onClick = onClick,
     )
 
-private enum class McpFilter(val label: String) {
-    All("Tous"),
-    Attention("À traiter"),
-    Connected("Connectés"),
-    Off("Désactivés"),
-}
-
 /** Why a connection needs someone, as its row says it. */
 internal fun attentionReason(item: Mcp): String =
     when (connectionHealth(item)) {
@@ -538,18 +529,104 @@ internal fun attentionReason(item: Mcp): String =
     }
 
 /**
- * MCP connections: those that need someone first, with the action that fixes them, then the ready
- * ones and those turned off. Each opens on its own page. Owner only.
+ * The MCP part of Connexions: the list, a browser sign-in in progress, and the add sheet, whose
+ * drafts survive the page.
  */
+internal class McpList(
+    private val vm: CairnViewModel,
+    private val retained: McpRetained,
+    private val navigate: (String) -> Unit,
+    private val captureBrowser: () -> McpBrowserTarget,
+    private val createCheck: MutableState<Boolean>,
+    private val pendingCreates: MutableState<Map<String, PendingMcpCreate>>,
+    private val adding: MutableState<Boolean>,
+    private val notice: MutableState<McpSignInNotice?>,
+    /** The connection whose sign-in goes on in the browser. */
+    private val signingIn: String?,
+    val loaded: Boolean,
+    val failed: Boolean,
+) {
+    fun add() {
+        vm.clearMessage()
+        retained.forget(SHEET_STATE)
+        adding.value = true
+    }
+
+    fun open(item: Mcp, section: McpSection? = null) =
+        navigate(mcpRoute(item.id, section, signingIn = signingIn == item.id))
+
+    private fun signIn(item: Mcp) {
+        val browser = captureBrowser()
+        vm.perform {
+            if (beginSignIn(browser, item.id, item.revision)) notice.value = null
+        }
+    }
+
+    @Composable
+    fun SignInState(state: Workspace) {
+        if (notice.value == null && signingIn == null) return
+        Column(
+            Modifier.padding(top = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            notice.value?.let {
+                DismissibleNotice(it.message, it.tone) { notice.value = null }
+            }
+            if (signingIn != null)
+                SignInProgress(
+                    state.busy,
+                    showClientIdHint =
+                        state.mcps.any { it.id == signingIn && it.clientId.isBlank() },
+                ) {
+                    vm.perform { cancelMcpSignIn(signingIn) }
+                }
+        }
+    }
+
+    @Composable
+    fun AttentionRow(item: Mcp, state: Workspace) =
+        McpAttentionRow(
+            item,
+            busy = state.busy || signingIn != null,
+            open = { open(item) },
+            test = { vm.perform { testConnection(item.id, item.revision) } },
+            signIn = { signIn(item) },
+            settings = { open(item, it) },
+        )
+
+    @Composable
+    fun Sheet(state: Workspace) {
+        if (!adding.value) return
+        fun close() {
+            adding.value = false
+            retained.forget(SHEET_STATE)
+        }
+        McpAddSheet(
+            vm,
+            state,
+            state.mcps,
+            createCheck,
+            pendingCreates,
+            close = ::close,
+        ) { route ->
+            close()
+            navigate(route)
+        }
+    }
+}
+
 @Composable
-fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
-    val items = state.mcps
+internal fun rememberMcpList(
+    vm: CairnViewModel,
+    state: Workspace,
+    /** The account and installation the kept values belong to. */
+    scope: String,
+    navigate: (String) -> Unit,
+    report: (Exception) -> Unit,
+): McpList {
     var loaded by remember { mutableStateOf(state.mcps.isNotEmpty()) }
-    val scope = "${state.origin}|${state.installation?.id}|${state.session.account?.id}"
-    var query by rememberInMemory("mcp-list-query-$scope") { "" }
-    var filter by rememberSaveable { mutableStateOf(McpFilter.All) }
-    var adding by rememberSaveable { mutableStateOf(false) }
-    val retained = mcpRetained()
+    var failed by remember { mutableStateOf(false) }
+    val adding = rememberSaveable { mutableStateOf(false) }
     // Keep only the need for a fresh read when a dismissed form may have written a connection.
     val savedCreateCheck = rememberSaveable(scope) { mutableStateOf(false) }
     val createCheck = rememberInMemory("mcp-create-check-$scope", savedCreateCheck)
@@ -558,170 +635,72 @@ fun McpsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
             emptyMap<String, PendingMcpCreate>()
         }
     val attempt = rememberMcpSignIn(vm)
-    val oauth = attempt?.id
-    var oauthNotice by remember { mutableStateOf<McpSignInNotice?>(null) }
-    val captureBrowser = LocalMcpBrowserTarget.current
+    val notice = remember { mutableStateOf<McpSignInNotice?>(null) }
+    // The rows count the agents that may use each server.
     LaunchedEffect(state.origin, state.installation?.id) {
         try {
             vm.refreshAgentList()
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
-            vm.report(e)
+            report(e)
         }
     }
-    PollMcpConnections(vm, scope, attempt, onLoaded = { loaded = true }) { outcome ->
-        oauthNotice = outcome
-    }
-
-    fun test(item: Mcp) = vm.perform { testConnection(item.id, item.revision) }
-
-    fun signIn(item: Mcp) {
-        val browser = captureBrowser()
-        vm.perform {
-            if (beginSignIn(browser, item.id, item.revision)) oauthNotice = null
-        }
-    }
-
-    fun openItem(item: Mcp, section: McpSection? = null) {
-        val signingIn = oauth == item.id
-        open(mcpRoute(item.id, section, signingIn = signingIn))
-    }
-
-    val text = query.trim().lowercase()
-    val visible = items.filter { item ->
-        text.isEmpty() ||
-            (listOf(item.name, item.url, item.command) + item.args + item.tools.map { it.name })
-                .any { it.lowercase().contains(text) }
-    }
-    val counts =
-        mapOf(
-            McpFilter.All to items.size,
-            McpFilter.Attention to items.count(::needsAttention),
-            McpFilter.Connected to items.count { connectionHealth(it) == McpHealth.CONNECTED },
-            McpFilter.Off to items.count { !it.enabled },
-        )
-    val sections =
-        listOf(
-                Triple(McpFilter.Attention, "À traiter", visible.filter(::needsAttention)),
-                Triple(
-                    McpFilter.Connected,
-                    "Prêts",
-                    visible.filter { connectionHealth(it) == McpHealth.CONNECTED },
-                ),
-                Triple(McpFilter.Off, "Désactivés", visible.filter { !it.enabled }),
-            )
-            .filter { (key, _, rows) ->
-                rows.isNotEmpty() && (filter == McpFilter.All || filter == key)
-            }
-
-    Column(
-        Modifier.fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .testTag("mcps")
-            .padding(horizontal = 16.dp)
-            .padding(top = 4.dp, bottom = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+    PollMcpConnections(
+        vm,
+        scope,
+        attempt,
+        onLoaded = {
+            loaded = true
+            failed = false
+        },
+        onError = {
+            failed = true
+            report(it)
+        },
     ) {
-        ScreenTitle(
-            "MCP",
-            "Les serveurs d’outils que vos agents peuvent appeler. Chaque agent ne voit que les serveurs et outils que vous lui accordez.",
-            Modifier.padding(start = 4.dp, bottom = 6.dp),
-        ) {
-            SignalButton("Ajouter", icon = CairnIcons.Plus, height = 40.dp) {
-                vm.clearMessage()
-                retained.forget(SHEET_STATE)
-                adding = true
-            }
-        }
-        oauthNotice?.let { notice ->
-            DismissibleNotice(notice.message, notice.tone) { oauthNotice = null }
-        }
-        if (oauth != null)
-            SignInProgress(
-                state.busy,
-                showClientIdHint = items.any { it.id == oauth && it.clientId.isBlank() },
-            ) {
-                vm.perform { cancelMcpSignIn(oauth) }
-            }
-        if (items.isEmpty()) {
-            if (!loaded) LinearProgressIndicator(Modifier.fillMaxWidth())
-            else
-                SignalCard(Modifier.fillMaxWidth()) {
-                    Text("Connectez vos outils", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "Collez l’URL d’un serveur, une commande ou une configuration mcpServers. Choisissez ensuite les agents qui peuvent l’utiliser.",
-                        Modifier.padding(top = 4.dp, bottom = 12.dp),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    SignalButton(
-                        "Ajouter votre premier MCP",
-                        icon = CairnIcons.Plus,
-                        height = 40.dp,
-                    ) {
-                        retained.forget(SHEET_STATE)
-                        adding = true
-                    }
-                }
-        } else {
-            SearchField("Rechercher un nom, une URL ou un outil", query) { query = it }
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                McpFilter.entries.forEach { entry ->
-                    SignalChip(entry.label, filter == entry, counts[entry]) { filter = entry }
-                }
-            }
-            if (sections.isEmpty())
-                Empty("Aucune connexion ne correspond", "Modifiez la recherche.")
-            sections.forEach { (key, title, rows) ->
-                Eyebrow(title, Modifier.padding(start = 4.dp, top = 6.dp))
-                SignalCard(
-                    Modifier.fillMaxWidth().testTag("mcps-${key.name}"),
-                    padding = PaddingValues(0.dp),
-                ) {
-                    rows.forEachIndexed { index, item ->
-                        if (index > 0)
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        McpRow(
-                            item,
-                            state.agents,
-                            attention = key == McpFilter.Attention,
-                            busy = state.busy || oauth != null,
-                            open = { openItem(item) },
-                            test = { test(item) },
-                            signIn = { signIn(item) },
-                            settings = { openItem(item, it) },
-                        )
-                    }
-                }
-            }
-        }
+        notice.value = it
     }
-    if (adding)
-        McpAddSheet(
-            vm,
-            state,
-            items,
-            createCheck,
-            pendingCreates,
-            close = {
-                adding = false
-                retained.forget(SHEET_STATE)
-            },
-        ) { route ->
-            adding = false
-            retained.forget(SHEET_STATE)
-            open(route)
-        }
+    return McpList(
+        vm,
+        mcpRetained(),
+        navigate,
+        LocalMcpBrowserTarget.current,
+        createCheck,
+        pendingCreates,
+        adding,
+        notice,
+        attempt?.id,
+        loaded,
+        failed,
+    )
 }
 
+/** A server agents can use, or one turned off: what it offers and to whom. */
 @Composable
-private fun McpRow(
+internal fun McpRow(item: Mcp, agents: List<Agent>, open: () -> Unit) {
+    val access = agentsWithAccess(agents, item).size
+    SignalRow(
+        item.name,
+        listOf(
+                if (item.enabled) "${item.enabledToolCount()}/${item.tools.size} outils"
+                else plural(item.tools.size, "outil"),
+                when {
+                    access > 0 -> plural(access, "agent")
+                    item.enabled -> "Aucun agent"
+                    else -> "Masqué aux agents"
+                },
+            )
+            .joinToString(" · "),
+        Modifier.testTag("mcp-${item.id}"),
+        leading = { McpMark(item.name, item.id, 40.dp, muted = !item.enabled) },
+        onClick = open,
+    )
+}
+
+/** A server that needs someone: why, and the actions that fix it. */
+@Composable
+private fun McpAttentionRow(
     item: Mcp,
-    agents: List<Agent>,
-    attention: Boolean,
     busy: Boolean,
     open: () -> Unit,
     test: () -> Unit,
@@ -729,24 +708,20 @@ private fun McpRow(
     settings: (McpSection) -> Unit,
 ) {
     val health = connectionHealth(item)
-    val access = agentsWithAccess(agents, item)
     Row(
         Modifier.fillMaxWidth()
             .clickable(onClickLabel = "Ouvrir ${item.name}", onClick = open)
             .testTag("mcp-${item.id}")
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(vertical = 10.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        McpMark(item.name, item.id, 38.dp, muted = !item.enabled)
+        McpMark(item.name, item.id, 40.dp)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
                 item.name,
                 style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                color =
-                    if (item.enabled) MaterialTheme.colorScheme.onSurface
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -758,90 +733,47 @@ private fun McpRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (attention) {
+            Text(
+                attentionReason(item),
+                style = MaterialTheme.typography.bodySmall,
+                color = health.tone(),
+            )
+            val showManualClientHint =
+                item.auth == "oauth" &&
+                    item.clientId.isBlank() &&
+                    item.state != "connected" &&
+                    !oauthSettingsRequired(item)
+            if (showManualClientHint) {
                 Text(
-                    attentionReason(item),
+                    "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Réglages OAuth.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = health.tone(),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                val showManualClientHint =
-                    item.auth == "oauth" &&
-                        item.clientId.isBlank() &&
-                        item.state != "connected" &&
-                        !oauthSettingsRequired(item)
-                if (showManualClientHint) {
-                    Text(
-                        "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Réglages OAuth.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            }
+            FlowRow(
+                Modifier.padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                // A rejected token or a new demand for credentials is fixed in the sign-in
+                // section, never by an OAuth sign-in.
+                when (val fix = connectionFix(item)) {
+                    McpFix.SIGN_IN -> McpAction(fix.label, true, !busy, CairnIcons.Key, signIn)
+                    null -> {}
+                    else -> McpAction(fix.label, true, onClick = { settings(fix.section) })
                 }
-                FlowRow(
-                    Modifier.padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    // A rejected token or a new demand for credentials is fixed in the sign-in
-                    // section, never by an OAuth sign-in.
-                    when (val fix = connectionFix(item)) {
-                        McpFix.SIGN_IN -> McpAction(fix.label, true, !busy, CairnIcons.Key, signIn)
-                        null -> {}
-                        else -> McpAction(fix.label, true, onClick = { settings(fix.section) })
-                    }
+                McpAction(
+                    if (health == McpHealth.UNTESTED) "Tester" else "Réessayer",
+                    false,
+                    !busy,
+                    onClick = test,
+                )
+                if (showManualClientHint)
                     McpAction(
-                        if (health == McpHealth.UNTESTED) "Tester" else "Réessayer",
+                        "Réglages OAuth",
                         false,
-                        !busy,
-                        onClick = test,
+                        onClick = { settings(McpSection.SignIn) },
                     )
-                    if (showManualClientHint)
-                        McpAction(
-                            "Réglages OAuth",
-                            false,
-                            onClick = { settings(McpSection.SignIn) },
-                        )
-                }
-            } else {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    itemVerticalAlignment = Alignment.CenterVertically,
-                ) {
-                    ToneChip(health.badge())
-                    Text(
-                        if (item.enabled) "${item.enabledToolCount()}/${item.tools.size} outils"
-                        else plural(item.tools.size, "outil"),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (access.isNotEmpty())
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            access.take(3).forEach { entry ->
-                                Box(Modifier.padding(end = 2.dp)) {
-                                    AgentAvatar(entry.agent.name, entry.agent.id, 20.dp)
-                                }
-                            }
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                plural(access.size, "agent"),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    else
-                        Text(
-                            if (item.enabled) "Aucun agent" else "Masqué aux agents",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                }
-                item.checkedAt?.let {
-                    Text(
-                        checkedLabel(it),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
             }
         }
         Icon(

@@ -63,6 +63,10 @@ internal data class ConnectionSummary(
         get() = view?.required.orEmpty().filter { it in used }
 }
 
+/** Coding agents that at least one agent runs on. */
+internal fun usedProviders(agents: List<Agent>): Set<String> =
+    agents.map { it.provider.ifBlank { "codex" } }.toSet()
+
 private suspend fun <T> optional(vm: CairnViewModel, load: suspend () -> T): T? =
     try {
         load()
@@ -287,7 +291,7 @@ internal fun SpaceScreen(
     val resources = rememberSpaceResources(vm, state)
     val connections =
         ConnectionSummary(
-            state.agents.map { it.provider.ifBlank { "codex" } }.toSet(),
+            usedProviders(state.agents),
             resources.accounts,
         )
     val servers = knownServers(state.mcps, resources.loaded, resources.mcps)
@@ -341,7 +345,7 @@ internal fun SpaceScreen(
                     SignalSection(
                         "Quotas restants",
                         action = "Détails",
-                        onAction = { navigate("connections") },
+                        onAction = { navigate(connectionsRoute(ConnectionKind.Accounts)) },
                     )
                     QuotaCard(connections)
                 }
@@ -398,30 +402,11 @@ private fun OwnerRows(
     val pending = resources.pending
     RowDivider()
     SpaceRow(
-        "Connexions IA",
-        if (resources.accounts == null) pending else accountsSummary(connections),
-        CairnIcons.Bolt,
-        resources.accounts?.accounts?.size,
+        "Connexions",
+        connectionsSummary(connections.accounts, resources.plugins, servers) ?: pending,
+        CairnIcons.Hub,
     ) {
         navigate("connections")
-    }
-    RowDivider()
-    SpaceRow(
-        "Plugins",
-        resources.plugins?.let(::pluginsSummary) ?: pending,
-        CairnIcons.Layers,
-        resources.plugins?.packages?.size,
-    ) {
-        navigate("plugins")
-    }
-    RowDivider()
-    SpaceRow(
-        "Serveurs MCP",
-        servers?.let(::mcpsSummary) ?: pending,
-        CairnIcons.Hub,
-        servers?.size,
-    ) {
-        navigate("mcps")
     }
     RowDivider()
     SpaceRow(
@@ -432,13 +417,6 @@ private fun OwnerRows(
     ) {
         navigate("nodes")
     }
-}
-
-internal fun accountsSummary(connections: ConnectionSummary): String {
-    val ready = codingAgents.sumOf { connections.ready(it.provider).size }
-    val providers = codingAgents.count { connections.ready(it.provider).isNotEmpty() }
-    if (ready == 0) return "Aucun compte prêt"
-    return "${plural(ready, "compte")} prêt${if (ready > 1) "s" else ""} sur ${plural(providers, "fournisseur")}"
 }
 
 @Composable
@@ -618,42 +596,23 @@ private fun QuotaBar(filled: Float, color: Color) {
     }
 }
 
-/** The plugin that most needs someone, or every plugin's name when all is well. */
-internal fun pluginsSummary(catalog: PluginCatalog): String {
-    if (catalog.packages.isEmpty()) return "Aucun plugin installé"
-    val summaries = catalog.packages.map { it to it.summary(catalog.connections) }
-    fun first(tone: PluginTone) = summaries.firstOrNull { it.second.badge.tone == tone }
-    val asking = summaries.firstOrNull { it.second.requests > 0 } ?: first(PluginTone.ATTENTION)
-    asking?.let { (entry, summary) ->
-        return listOfNotNull(
-                entry.name,
-                plural(summary.requests, "demande").takeIf { summary.requests > 0 },
-                summary.badge.label,
-            )
-            .joinToString(" · ")
-    }
-    val muted =
-        summaries.firstOrNull {
-            it.second.badge.tone == PluginTone.MUTED && it.second.badge.label != "À configurer"
-        } ?: first(PluginTone.MUTED)
-    val shown = first(PluginTone.WARNING) ?: muted.takeIf { first(PluginTone.OK) == null }
-    return shown?.let { (entry, summary) -> "${entry.name} · ${summary.badge.label}" }
-        ?: namesSummary(catalog.packages.map { it.name })
-}
-
 /** Enabled servers that cannot serve agents until someone acts. */
 private val FailingMcp = setOf(McpHealth.ERROR, McpHealth.SIGN_IN, McpHealth.CREDENTIALS)
 
-internal fun mcpsSummary(mcps: List<Mcp>): String {
-    if (mcps.isEmpty()) return "Aucun serveur configuré"
-    val healths = mcps.map(::connectionHealth)
-    val failing = healths.count { it in FailingMcp }
-    val enabled = mcps.count { it.enabled }
-    return when {
-        failing > 0 -> "${plural(failing, "serveur")} à vérifier"
-        enabled == 0 -> if (mcps.size == 1) "Désactivé" else "Tous désactivés"
-        healths.all { it == McpHealth.CONNECTED } ->
-            if (mcps.size == 1) "Connecté" else "Tous connectés"
-        else -> "$enabled actif${if (enabled > 1) "s" else ""} sur ${mcps.size}"
-    }
+/** How many of each kind are connected; null until every kind has been read. */
+internal fun connectionsSummary(
+    accounts: List<Account>?,
+    plugins: PluginCatalog?,
+    servers: List<Mcp>?,
+): String? {
+    if (accounts == null || plugins == null || servers == null) return null
+    val services = plugins.connections.map { it.pluginId }.distinct().size
+    return listOfNotNull(
+            "${accounts.size} compte${if (accounts.size > 1) "s" else ""} IA"
+                .takeIf { accounts.isNotEmpty() },
+            plural(services, "service").takeIf { services > 0 },
+            "${servers.size} MCP".takeIf { servers.isNotEmpty() },
+        )
+        .joinToString(" · ")
+        .ifEmpty { "Aucune connexion" }
 }

@@ -390,10 +390,8 @@ abstract class CairnAccountCases {
             assertFalse(homeFile.exists())
             compose.onNodeWithText("Agent selection-home").assertDoesNotExist()
             compose.onNodeWithContentDescription("Espace").performClick()
-            compose.onNodeWithText("Connexions IA").assertDoesNotExist()
-            compose.onNodeWithText("Plugins").assertDoesNotExist()
+            compose.onNodeWithText("Connexions").assertDoesNotExist()
             compose.onNodeWithText("Nœuds").assertDoesNotExist()
-            compose.onNodeWithText("Serveurs MCP").assertDoesNotExist()
             compose.openSettingsFromSpace()
             compose.onNodeWithText("Agents de code").assertDoesNotExist()
             compose.onNodeWithText("Assistants et jetons").assertDoesNotExist()
@@ -482,8 +480,7 @@ abstract class CairnAccountCases {
                     !model.value.state.value.busy
             }
             compose.onNodeWithContentDescription("Espace").performClick()
-            compose.onNodeWithText("Connexions IA").assertDoesNotExist()
-            compose.onNodeWithText("Plugins").assertDoesNotExist()
+            compose.onNodeWithText("Connexions").assertDoesNotExist()
             compose.onNodeWithText("Nœuds").assertDoesNotExist()
             compose.openSettingsFromSpace()
             compose.onNodeWithText("Mises à jour et diagnostic").performScrollTo().assertExists()

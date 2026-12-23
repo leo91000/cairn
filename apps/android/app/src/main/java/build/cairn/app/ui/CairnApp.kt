@@ -121,12 +121,12 @@ private fun focusedRoute(route: String) =
         route.startsWith("projects/") ||
         route.startsWith("rules/edit/")
 
+/** Pages that scroll behind the dock and take its height themselves. */
+private val behindDock = topLevel + setOf("projects", "connections", "plugins", "mcps")
+
 /** Pages that draw their own header: no generic top bar above them. */
 private fun ownsHeader(route: String) =
-    focusedRoute(route) || route.substringBefore('?') in topLevel || route == "projects"
-
-/** Pages that scroll behind the dock and take its height themselves. */
-private val behindDock = topLevel + "projects"
+    focusedRoute(route) || route.substringBefore('?') in behindDock || route.startsWith("plugins/")
 
 internal fun dockSelection(route: String): String {
     val page = route.substringBefore('?')
@@ -997,17 +997,37 @@ private fun WorkspaceApp(
                                     navigate = ::follow,
                                 )
                             }
+                            // One page: the links to plugins and servers open it narrowed to them.
                             if (state.isOwner)
-                                composable("mcps") { entry ->
-                                    CompositionLocalProvider(
-                                        LocalMcpBrowserTarget provides
-                                            {
-                                                browserHost.capture(entry.id)
+                                listOf(
+                                        "connections?kind={kind}" to null,
+                                        "plugins" to ConnectionKind.Services,
+                                        "mcps" to ConnectionKind.Mcp,
+                                    )
+                                    .forEach { (pattern, kind) ->
+                                        composable(pattern) { entry ->
+                                            CompositionLocalProvider(
+                                                LocalMcpBrowserTarget provides
+                                                    {
+                                                        browserHost.capture(entry.id)
+                                                    }
+                                            ) {
+                                                ConnectionsScreen(
+                                                    vm,
+                                                    state,
+                                                    kind
+                                                        ?: ConnectionKind.of(
+                                                            entry.arguments?.getString("kind")
+                                                        ),
+                                                    back = { close(entry) },
+                                                    openChat = {
+                                                        nav.navigate("chat/${segment(it)}")
+                                                    },
+                                                    navigate = ::follow,
+                                                )
                                             }
-                                    ) {
-                                        McpsScreen(vm, state, ::follow)
+                                        }
                                     }
-                                }
                             if (state.isOwner)
                                 composable(
                                     "mcps/{id}?section={section}&oauth={oauth}",
@@ -1041,21 +1061,12 @@ private fun WorkspaceApp(
                                 }
                             composable("skills") { SkillsScreen(vm, state) }
                             if (state.isOwner)
-                                composable("connections") {
-                                    ConnectionsScreen(vm, state) { nav.navigate("chat/$it") }
-                                }
-                            if (state.isOwner)
-                                composable("plugins") {
-                                    PluginsScreen(vm, state) {
-                                        nav.navigate("plugins/${segment(it)}")
-                                    }
-                                }
-                            if (state.isOwner)
                                 composable("plugins/{id}") { entry ->
                                     PluginScreen(
                                         vm,
                                         state,
                                         entry.arguments?.getString("id").orEmpty(),
+                                        back = { close(entry) },
                                         openChat = { nav.navigate("chat/$it") },
                                         openAgents = { follow("agents") },
                                         openRules = {

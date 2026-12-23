@@ -93,15 +93,23 @@ class AccountsDeviceTest {
                     vm.state.first { it.ready }
                     vm.connect(server.url("/").toString())
                 }
-                CairnTheme { if (state.session.authenticated) ConnectionsScreen(vm, state) }
+                CairnTheme {
+                    if (state.session.authenticated)
+                        CompositionLocalProvider(
+                            LocalMcpBrowserTarget provides { error("No browser") }
+                        ) {
+                            ConnectionsScreen(vm, state, start = ConnectionKind.Accounts)
+                        }
+                }
             }
             compose.waitUntil(15000) {
                 compose
-                    .onAllNodesWithContentDescription("Ajouter un compte Claude Code")
+                    .onAllNodesWithText("Ajouter votre premier compte")
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithContentDescription("Ajouter un compte Claude Code").performClick()
+            compose.onNodeWithContentDescription("Ajouter un compte").performClick()
+            compose.onNodeWithText("Compte Claude", substring = true).performClick()
             compose.onNodeWithText("Continuer vers la connexion").performClick()
             compose.waitUntil(10000) {
                 compose
@@ -114,7 +122,10 @@ class AccountsDeviceTest {
             compose.waitUntil(10000) { codes.isNotEmpty() }
             assertEquals("""{"code":"fixture-code"}""", codes.single())
             compose.waitUntil(10000) {
-                compose.onAllNodesWithText("claude@example.test").fetchSemanticsNodes().isNotEmpty()
+                compose
+                    .onAllNodesWithText("claude@example.test", substring = true)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
             }
         }
     }
@@ -170,7 +181,14 @@ class AccountsDeviceTest {
                         vm.state.first { it.ready }
                         vm.connect(server.url("/").toString())
                     }
-                    CairnTheme { if (state.session.authenticated) ConnectionsScreen(vm, state) }
+                    CairnTheme {
+                        if (state.session.authenticated)
+                            CompositionLocalProvider(
+                                LocalMcpBrowserTarget provides { error("No browser") }
+                            ) {
+                                ConnectionsScreen(vm, state, start = ConnectionKind.Accounts)
+                            }
+                    }
                 }
                 val name = "Personal Google"
                 compose.waitUntil(15000) {
@@ -180,43 +198,38 @@ class AccountsDeviceTest {
                         .isNotEmpty()
                 }
                 assertFalse(checked.get())
-                compose.onNodeWithContentDescription("Vérifier l’usage maintenant").performClick()
+                compose.onNodeWithText("Vérifier l’usage").performClick()
                 compose.waitUntil(10000) {
                     compose
-                        .onAllNodesWithContentDescription(
-                            "75 % restants pour Gemini",
-                            substring = true,
-                        )
+                        .onAllNodesWithText("Gemini 5 h 100 %, 7 j 75 %", substring = true)
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
                 assertTrue(checked.get())
+                // The row keeps to the quota runs count on; the page shows the others too.
+                compose.onNodeWithText("Claude and GPT", substring = true).assertDoesNotExist()
+                compose.onNodeWithContentDescription(name, substring = true).performClick()
                 compose
                     .onNodeWithContentDescription(
-                        "5 heures · Gemini Models",
-                        useUnmergedTree = true,
+                        "5 heures · Gemini Models : 100 %",
+                        substring = true,
                     )
-                    .assertExists()
-                compose
-                    .onNodeWithContentDescription("Semaine · Gemini Models", useUnmergedTree = true)
-                    .assertExists()
-                compose
-                    .onNodeWithContentDescription(
-                        "Semaine · Claude and GPT models",
-                        useUnmergedTree = true,
-                    )
-                    .assertDoesNotExist()
-                val accountRow = compose.onNodeWithContentDescription(name, substring = true)
-                accountRow.performScrollTo()
-                compose.onNodeWithText("5 h · 100 %", useUnmergedTree = true).assertIsDisplayed()
-                compose.onNodeWithText("7 j · 75 %", useUnmergedTree = true).assertIsDisplayed()
-                accountRow.performClick()
-                compose.onNodeWithText("Semaine · Gemini Models").assertIsDisplayed()
-                compose.onNodeWithText("Semaine · Claude and GPT models").assertIsDisplayed()
-                compose
-                    .onNode(hasText("75 %") and hasAnyAncestor(hasTestTag("account-sheet")))
+                    .performScrollTo()
                     .assertIsDisplayed()
-                compose.onNodeWithText("Reprise ", substring = true).assertIsDisplayed()
+                compose
+                    .onNodeWithContentDescription(
+                        "Semaine · Claude and GPT models : 0 %",
+                        substring = true,
+                    )
+                    .performScrollTo()
+                    .assertIsDisplayed()
+                compose
+                    .onNodeWithContentDescription(
+                        "Semaine · Gemini Models : 75 % restants, Reprise",
+                        substring = true,
+                    )
+                    .performScrollTo()
+                    .assertIsDisplayed()
             }
         }
     }
