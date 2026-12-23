@@ -40,7 +40,7 @@ private val AllSettingsSearchEntries =
     listOf(
         SettingsSearchEntry(
             title = "Agents",
-            detail = "Espace · Liste et édition des agents",
+            detail = "Liste et édition des agents",
             route = "agents",
             icon = CairnIcons.Spark,
             keywords = "ia assistant modele",

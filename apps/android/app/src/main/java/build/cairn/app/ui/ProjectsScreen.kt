@@ -142,7 +142,10 @@ internal fun ProjectsScreen(
             SearchField("Rechercher un projet", query) { query = it }
         val listed =
             if (state.projects.size < SEARCHED_PROJECTS) state.projects
-            else state.projects.filter { "${it.name} ${it.path}".contains(query.trim(), true) }
+            else
+                state.projects.filter {
+                    "${it.name} ${it.path} ${it.origin}".contains(query.trim(), true)
+                }
         listed.forEachIndexed { index, project ->
             if (index > 0) RowDivider()
             val tint = identityColor(project.id)

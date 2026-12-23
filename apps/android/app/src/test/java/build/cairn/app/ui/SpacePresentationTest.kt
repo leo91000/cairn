@@ -1,6 +1,8 @@
 package build.cairn.app.ui
 
 import build.cairn.app.data.*
+import build.cairn.contracts.AntigravityQuota
+import build.cairn.contracts.AntigravityQuotaWindow
 import java.time.LocalDate
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
@@ -101,9 +103,43 @@ class SpacePresentationTest {
     }
 
     @Test
-    fun `an account is asked for while the agents that may need it are unread`() {
-        val unread = ConnectionSummary(null, connections(listOf("claude")).view)
-        assertEquals("connections", spaceAlerts(unread, null, emptyList(), null).single().route)
+    fun `a quota is told as current only when it is known and recent`() {
+        fun account(provider: String = "claude", left: Double? = null, stale: Boolean = false) =
+            Account(
+                id = "$provider-$left-$stale",
+                provider = provider,
+                name = provider,
+                state = "ready",
+                remainingPercent = left,
+                stale = stale,
+            )
+        fun left(vararg accounts: Account) =
+            ConnectionSummary(emptySet(), AccountsView(accounts = accounts.toList()))
+                .remaining(accounts.first().provider)
+        assertNull(left(account()))
+        assertEquals(QuotaLeft(40.0, stale = false), left(account(left = 40.0)))
+        // The old figure may no longer be true.
+        assertEquals(
+            QuotaLeft(40.0, stale = false),
+            left(account(left = 90.0, stale = true), account(left = 40.0)),
+        )
+        assertEquals(QuotaLeft(90.0, stale = true), left(account(left = 90.0, stale = true)))
+        val google =
+            account("antigravity")
+                .copy(
+                    antigravityQuota =
+                        AntigravityQuota(
+                            windows =
+                                listOf(
+                                    AntigravityQuotaWindow(
+                                        id = "weekly",
+                                        label = "Weekly · Gemini Models",
+                                        remainingPercent = 3.0,
+                                    )
+                                )
+                        )
+                )
+        assertEquals(QuotaLeft(3.0, stale = false), left(google))
     }
 
     @Test

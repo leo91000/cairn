@@ -1388,8 +1388,8 @@ class SignalJourneyTest {
         compose.onNodeWithContentDescription("Rechercher dans les réglages").performClick()
         waitTag("settings-search-input")
         compose.onNodeWithTag("settings-search-input").performTextInput("assistant modele")
-        waitText("Espace · Liste et édition des agents")
-        compose.onNodeWithText("Espace · Liste et édition des agents").performClick()
+        waitText("Liste et édition des agents")
+        compose.onNodeWithText("Liste et édition des agents").performClick()
     }
 
     @Test

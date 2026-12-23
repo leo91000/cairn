@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -37,8 +38,8 @@ import kotlinx.coroutines.coroutineScope
 
 /** The coding-agent account health shown in Espace. */
 internal data class ConnectionSummary(
-    /** Coding agents that at least one agent runs on; null until the agents are read. */
-    val used: Set<String>?,
+    /** Coding agents that at least one agent runs on. */
+    val used: Set<String>,
     val view: AccountsView?,
 ) {
     val accounts
@@ -49,14 +50,17 @@ internal data class ConnectionSummary(
 
     fun total(provider: String) = accounts.orEmpty().count { it.provider == provider }
 
-    fun remaining(provider: String): Double? =
-        ready(provider).mapNotNull { it.remainingPercent }.maxOrNull()
+    /** The account with the most left; a current figure counts before an old one. */
+    fun remaining(provider: String): QuotaLeft? =
+        ready(provider)
+            .mapNotNull { it.quotaLeft() }
+            .maxWithOrNull(compareBy({ !it.stale }, { it.percent }))
 
     /**
      * Coding agents in use whose runs wait for the user to connect, reconnect or resume an account.
      */
     val missing: List<String>
-        get() = view?.required.orEmpty().filter { used == null || it in used }
+        get() = view?.required.orEmpty().filter { it in used }
 }
 
 private suspend fun <T> optional(vm: CairnViewModel, load: suspend () -> T): T? =
@@ -283,10 +287,7 @@ internal fun SpaceScreen(
     val resources = rememberSpaceResources(vm, state)
     val connections =
         ConnectionSummary(
-            state.agents
-                .map { it.provider.ifBlank { "codex" } }
-                .toSet()
-                .takeIf { state.agentsLoaded || it.isNotEmpty() },
+            state.agents.map { it.provider.ifBlank { "codex" } }.toSet(),
             resources.accounts,
         )
     val servers = knownServers(state.mcps, resources.loaded, resources.mcps)
@@ -536,17 +537,19 @@ private fun QuotaTile(provider: String, connections: ConnectionSummary, modifier
     val remaining = connections.remaining(provider)
     val missing = provider in connections.missing
     val ready = connections.ready(provider).isNotEmpty()
-    val low = remaining != null && remaining < LowPercent
+    val low = remaining != null && !remaining.stale && remaining.percent < LowPercent
     val name = if (provider == "claude") "Claude" else providerLabel(provider)
     val status =
         when {
             missing -> "Requis"
             !ready -> "Hors ligne"
-            remaining != null -> "${remaining.toInt()} %"
+            remaining != null -> "${remaining.percent.toInt()} %"
             else -> "Prêt"
         }
     Column(
-        modifier.semantics(mergeDescendants = true) {},
+        modifier.semantics(mergeDescendants = true) {
+            if (remaining?.stale == true) stateDescription = "Relevé ancien"
+        },
         verticalArrangement = Arrangement.spacedBy(9.dp),
     ) {
         Row(
@@ -565,18 +568,27 @@ private fun QuotaTile(provider: String, connections: ConnectionSummary, modifier
                 status,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
-                color = if (missing || low) signal.warning else Color.Unspecified,
+                color =
+                    when {
+                        missing || low -> signal.warning
+                        remaining?.stale == true -> MaterialTheme.colorScheme.onSurfaceVariant
+                        else -> Color.Unspecified
+                    },
                 maxLines = 1,
             )
         }
-        QuotaBar(
-            when {
-                missing || !ready -> 0f
-                remaining != null -> (remaining / 100).toFloat().coerceIn(0f, 1f)
-                else -> 1f
-            },
-            if (low) signal.warning else MaterialTheme.colorScheme.primary,
-        )
+        // Without a figure, a bar would be read as one.
+        if (ready && remaining == null) Spacer(Modifier.height(5.dp))
+        else
+            QuotaBar(
+                if (missing || remaining == null) 0f
+                else (remaining.percent / 100).toFloat().coerceIn(0f, 1f),
+                when {
+                    low -> signal.warning
+                    remaining?.stale == true -> MaterialTheme.colorScheme.outline
+                    else -> MaterialTheme.colorScheme.primary
+                },
+            )
     }
 }
 
