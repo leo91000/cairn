@@ -701,7 +701,10 @@ private fun WorkspaceApp(
                             )
                     },
                 ) { padding ->
-                    WorkspaceBody(padding, chat = route.startsWith("chat/") || route == "fil") {
+                    WorkspaceBody(
+                        padding,
+                        chat = route.startsWith("chat/") || route == "fil" || route == "agents",
+                    ) {
                         if (pushReenrollmentRequired) PushReenrollmentNotice()
                         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         ConnectionLostNotice(state.connectionLost)
@@ -746,6 +749,12 @@ private fun WorkspaceApp(
                                     back = { close(entry) },
                                     openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
                                     newChat = { startNew(it) },
+                                    openAgent = {
+                                        // A member only has the list: it must hold the agent found.
+                                        if (!state.isOwner) filProject = null
+                                        follow("agents")
+                                        if (state.isOwner) nav.navigate("agents/${segment(it)}")
+                                    },
                                     open = {
                                         if (it in topLevel) follow(it)
                                         else nav.navigate(it) { popUpTo("fil") }
@@ -762,7 +771,9 @@ private fun WorkspaceApp(
                                     create = ::create,
                                     openConnections = ::openConnections,
                                     openSettings = ::openSettings,
-                                    openRules = { follow("rules") },
+                                    openTab = ::follow,
+                                    filProject = filProject,
+                                    chooseFilProject = { filProject = it },
                                 )
                             }
                             composable(NEW_CHAT_ROUTE) { entry ->
@@ -801,7 +812,9 @@ private fun WorkspaceApp(
                                         leave = { close(entry) },
                                         openConnections = ::openConnections,
                                         openSettings = ::openSettings,
-                                        openRules = { follow("rules") },
+                                        openTab = ::follow,
+                                        filProject = filProject,
+                                        chooseFilProject = { filProject = it },
                                         initialDraft =
                                             entry.arguments?.getString("draft").orEmpty(),
                                         openDraft = { draft ->
@@ -876,14 +889,19 @@ private fun WorkspaceApp(
                                 AtelierScreen(vm, state, ::follow)
                             }
                             composable("agents") {
-                                ResourcesScreen(
+                                AgentsScreen(
                                     vm,
                                     state,
-                                    true,
                                     openAgent = { nav.navigate("agents/${segment(it)}") },
-                                ) { agent, project ->
-                                    startNew(agent, project)
-                                }
+                                    chat = { startNew(it) },
+                                    search = { nav.navigate("search") },
+                                    openAccount = {
+                                        nav.navigate("settings/account") { launchSingleTop = true }
+                                    },
+                                    openSettings = ::openSettings,
+                                    project = filProject,
+                                    chooseProject = { filProject = it },
+                                )
                             }
                             if (state.isOwner)
                                 composable(
@@ -899,12 +917,17 @@ private fun WorkspaceApp(
                                         back = { nav.popBackStack() },
                                         chat = { startNew(it) },
                                         navigate = ::follow,
+                                        // The list may be showing a project it cannot use yet.
+                                        created = {
+                                            nav.popBackStack()
+                                            nav.navigate("agents/${segment(it)}")
+                                        },
                                         initialSection =
                                             entry.arguments?.getString("section").orEmpty(),
                                     )
                                 }
                             composable("projects") {
-                                ResourcesScreen(vm, state, false) { agent, project ->
+                                ProjectsScreen(vm, state) { agent, project ->
                                     startNew(agent, project)
                                 }
                             }

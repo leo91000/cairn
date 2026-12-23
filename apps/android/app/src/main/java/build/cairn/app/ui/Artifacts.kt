@@ -15,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -59,6 +60,7 @@ import androidx.core.graphics.createBitmap
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.DeleteChatArtifactsInput
+import build.cairn.contracts.TimelineContent
 import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
@@ -66,73 +68,139 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal enum class ArtifactKind(val label: String) {
+    IMAGES("Images"),
+    DOCUMENTS("Documents"),
+    CODE("Code"),
+    OTHER("Autres"),
+}
+
+internal fun artifactKind(artifact: Deliverable): ArtifactKind =
+    when (attachmentFamily(artifact.name, artifact.mediaType, artifact.kind)) {
+        AttachmentFamily.IMAGE -> ArtifactKind.IMAGES
+        AttachmentFamily.CODE -> ArtifactKind.CODE
+        AttachmentFamily.PDF,
+        AttachmentFamily.SHEET,
+        AttachmentFamily.DOC,
+        AttachmentFamily.SLIDES,
+        AttachmentFamily.TEXT -> ArtifactKind.DOCUMENTS
+        AttachmentFamily.ARCHIVE,
+        AttachmentFamily.AUDIO,
+        AttachmentFamily.VIDEO,
+        AttachmentFamily.OTHER -> ArtifactKind.OTHER
+    }
+
+// Each card reads its own preview.
+private const val SENT_SHOWN = 12
+
+/** The files the reader sent with the messages of [timeline], newest first. */
+internal fun sentAttachments(timeline: List<TimelineEntry>) =
+    timeline
+        .asReversed()
+        .flatMap { (it.card?.content as? TimelineContent.A)?.attachments.orEmpty() }
+        .distinctBy { it.id }
+
 @Composable
 fun ArtifactsPanel(
     vm: CairnViewModel,
     artifacts: List<Deliverable>,
+    /** The files the reader sent, from the messages already loaded. */
+    sent: List<build.cairn.contracts.ChatAttachment> = emptyList(),
     delete: (suspend (DeleteChatArtifactsInput) -> Unit)? = null,
 ) {
+    var kind by rememberSaveable { mutableStateOf<ArtifactKind?>(null) }
     var allVersions by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var opening by remember { mutableStateOf<Deliverable?>(null) }
+    // The field leaves with the last artifact, and its filter with it.
+    val term = if (artifacts.isEmpty()) "" else query.trim()
+    var allSent by rememberSaveable { mutableStateOf(false) }
     val latest = latestArtifacts(artifacts)
     val chatId = artifacts.firstOrNull()?.chatId
     var selecting by remember(chatId, delete != null) { mutableStateOf(false) }
     var checked by remember(chatId) { mutableStateOf(emptySet<String>()) }
     // The live list can become empty before the disk cleanup response arrives.
     var pending by remember { mutableStateOf(emptyList<Deliverable>()) }
-    val selected = latest.filter { it.id in checked }
+    val kinds = remember(latest) { latest.groupingBy(::artifactKind).eachCount() }
+    val shownKind = kind?.takeIf { it in kinds }
     val groups =
         (if (allVersions && !selecting) artifacts else latest)
+            .filter { shownKind == null || artifactKind(it) == shownKind }
             .filter {
-                "${it.title} ${it.name} ${it.group}".contains(query, true)
+                "${it.title} ${it.name} ${it.group}".contains(term, true)
             }
             .groupBy { it.group }
+    // Deleting is final: it never takes a file the search or the filter hides.
+    val selected = groups.values.flatten().filter { it.id in checked }
 
     Column(
-        Modifier.fillMaxSize().padding(horizontal = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        Modifier.fillMaxSize().padding(horizontal = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (artifacts.isEmpty()) Text("Les fichiers publiés par l’agent apparaîtront ici.")
+        if (artifacts.isEmpty() && sent.isEmpty())
+            Text(
+                "Les fichiers publiés par l’agent apparaîtront ici.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         else {
-            if (delete != null) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    TextButton(
-                        onClick = {
-                            selecting = !selecting
-                            checked = emptySet()
-                        }
-                    ) {
-                        Text(if (selecting) "Annuler" else "Sélectionner")
-                    }
-                    TextButton(
-                        enabled = !selecting || selected.isNotEmpty(),
-                        colors =
-                            ButtonDefaults.textButtonColors(
-                                contentColor = MaterialTheme.colorScheme.error
-                            ),
-                        onClick = { pending = if (selecting) selected else latest },
-                    ) {
-                        Text(
-                            if (selecting) "Supprimer (${selected.size})" else "Vider les artifacts"
-                        )
-                    }
-                }
-            }
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(150.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    SearchField("Rechercher un fichier", query, { query = it })
-                }
-                if (!selecting)
-                    item(span = { GridItemSpan(maxLineSpan) }) {
+                if (kinds.size > 1)
+                    item(key = "kinds", span = { GridItemSpan(maxLineSpan) }) {
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .testTag("artifact-kinds")
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SignalChip("Tous", shownKind == null) { kind = null }
+                            ArtifactKind.entries.forEach { entry ->
+                                val count = kinds[entry] ?: return@forEach
+                                SignalChip(entry.label, shownKind == entry, count) { kind = entry }
+                            }
+                        }
+                    }
+                if (delete != null && artifacts.isNotEmpty())
+                    item(key = "actions", span = { GridItemSpan(maxLineSpan) }) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    selecting = !selecting
+                                    checked = emptySet()
+                                }
+                            ) {
+                                Text(if (selecting) "Annuler" else "Sélectionner")
+                            }
+                            // Emptying takes every file, so it leaves while only some of them show.
+                            if (selecting || (shownKind == null && term.isBlank()))
+                                TextButton(
+                                    enabled = !selecting || selected.isNotEmpty(),
+                                    colors =
+                                        ButtonDefaults.textButtonColors(
+                                            contentColor = MaterialTheme.colorScheme.error
+                                        ),
+                                    onClick = { pending = if (selecting) selected else latest },
+                                ) {
+                                    Text(
+                                        if (selecting) "Supprimer (${selected.size})"
+                                        else "Vider les artifacts"
+                                    )
+                                }
+                        }
+                    }
+                if (artifacts.isNotEmpty())
+                    item(key = "search", span = { GridItemSpan(maxLineSpan) }) {
+                        SearchField("Rechercher un fichier", query, { query = it })
+                    }
+                if (!selecting && artifacts.isNotEmpty())
+                    item(key = "versions", span = { GridItemSpan(maxLineSpan) }) {
                         Toggle("Afficher toutes les versions", allVersions) { allVersions = it }
                     }
                 groups.forEach { (group, entries) ->
@@ -150,6 +218,24 @@ fun ArtifactsPanel(
                         }
                     }
                 }
+                if (sent.isNotEmpty() && !selecting && shownKind == null && term.isBlank())
+                    item(key = "sent", span = { GridItemSpan(maxLineSpan) }) {
+                        Column {
+                            SignalSection("Pièces jointes envoyées", sent.size)
+                            // Images already fold into their own mosaic.
+                            val (images, others) =
+                                sent.partition { it.family == AttachmentFamily.IMAGE }
+                            MessageAttachments(
+                                vm,
+                                images + if (allSent) others else others.take(SENT_SHOWN),
+                                alignment = Alignment.Start,
+                            )
+                            if (!allSent && others.size > SENT_SHOWN)
+                                TextButton({ allSent = true }) {
+                                    Text("Tout afficher (${sent.size})")
+                                }
+                        }
+                    }
             }
         }
     }

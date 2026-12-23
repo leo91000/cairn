@@ -1,41 +1,34 @@
 package build.cairn.app.ui
 
+import android.os.Build
+import android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.systemGestureExclusion
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.AbsoluteAlignment
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.dismiss as dismissAction
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -43,7 +36,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+
+private const val BLUR_STEPS = 6
 
 internal class NavigationPull {
     var distance by mutableFloatStateOf(0f)
@@ -118,6 +115,9 @@ internal fun ChatDrawer(
     title: String,
     close: () -> Unit,
     pull: NavigationPull? = null,
+    /** What went wrong with an action: the page shows it behind this window. */
+    error: String? = null,
+    clearError: () -> Unit = {},
     content: @Composable ColumnScope.(dismiss: (() -> Unit) -> Unit) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -163,6 +163,20 @@ internal fun ChatDrawer(
         // A window's default dim appears all at once, even on a barely started pull.
         val window = (LocalView.current.parent as? DialogWindowProvider)?.window
         LaunchedEffect(window) { window?.setDimAmount(0f) }
+        // The conversation blurs behind the panel as it comes in. Each step updates the window, so
+        // a few of them follow the finger.
+        val blur = with(LocalDensity.current) { 16.dp.roundToPx() }
+        if (window != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            LaunchedEffect(window) {
+                snapshotFlow { if (width == 0) 0 else ((1f - offset()) * BLUR_STEPS).roundToInt() }
+                    .distinctUntilChanged()
+                    .collect { step ->
+                        if (step == 0) window.clearFlags(FLAG_BLUR_BEHIND)
+                        else window.addFlags(FLAG_BLUR_BEHIND)
+                        window.attributes =
+                            window.attributes.apply { blurBehindRadius = blur * step / BLUR_STEPS }
+                    }
+            }
         val direction = if (left) -1 else 1
         val colors = MaterialTheme.colorScheme
         Box(Modifier.fillMaxSize()) {
@@ -177,6 +191,7 @@ internal fun ChatDrawer(
                     ) {
                         dismiss {}
                     }
+                    .semantics { contentDescription = "Revenir à la conversation" }
             )
             Surface(
                 modifier =
@@ -185,14 +200,20 @@ internal fun ChatDrawer(
                             else AbsoluteAlignment.CenterRight
                         )
                         .fillMaxHeight()
-                        .widthIn(max = 410.dp)
-                        .fillMaxWidth(.87f)
+                        .widthIn(max = 420.dp)
+                        .fillMaxWidth(.92f)
                         .onSizeChanged { width = it.width }
                         .graphicsLayer { translationX = direction * size.width * offset() }
                         .testTag(
                             if (left) "conversation-list-drawer" else "conversation-tools-drawer"
                         )
-                        .semantics { paneTitle = title }
+                        .semantics {
+                            paneTitle = title
+                            dismissAction("Fermer") {
+                                dismissNow {}
+                                true
+                            }
+                        }
                         .pointerInput(direction) {
                             var distance = 0f
                             detectHorizontalDragGestures(
@@ -213,76 +234,19 @@ internal fun ChatDrawer(
                                 val offset = distance / size.width
                                 scope.launch { if (!closing) slide.snapTo(offset) }
                             }
-                        },
-                color = colors.surface,
-                shape =
-                    if (left) RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp)
-                    else RoundedCornerShape(topStart = 28.dp, bottomStart = 28.dp),
+                        }
+                        .padding(8.dp),
+                color = colors.background,
+                shape = RoundedCornerShape(28.dp),
+                border = BorderStroke(1.dp, colors.outlineVariant),
+                shadowElevation = 8.dp,
             ) {
-                Column(
-                    Modifier.fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    colors.primary.copy(alpha = if (left) .03f else .10f),
-                                    colors.surface,
-                                ),
-                                endY = with(LocalDensity.current) { 320.dp.toPx() },
-                            )
-                        )
-                        .imePadding()
-                ) {
+                Column(Modifier.fillMaxSize().imePadding()) {
+                    Column(Modifier.padding(horizontal = 14.dp)) {
+                        ConnectionFeedbackNotice()
+                        error?.let { ErrorNotice(it, clearError) }
+                    }
                     content(dismiss)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-internal fun RowScope.DrawerDestination(label: String, icon: ImageVector, action: () -> Unit) {
-    TextButton(
-        onClick = action,
-        modifier = Modifier.weight(1f),
-        contentPadding = PaddingValues(4.dp),
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Icon(icon, null, Modifier.size(20.dp))
-            Text(label, style = MaterialTheme.typography.labelMedium)
-        }
-    }
-}
-
-// Keep destinations handy on a tall screen. With a landscape keyboard, the footer
-// scrolls with the results so it can never take the whole space below the header.
-@Composable
-internal fun DrawerList(
-    tag: String,
-    footer: (@Composable () -> Unit)?,
-    modifier: Modifier = Modifier,
-    state: LazyListState = rememberLazyListState(),
-    contentPadding: PaddingValues = PaddingValues(0.dp),
-    verticalArrangement: Arrangement.Vertical = Arrangement.Top,
-    content: LazyListScope.() -> Unit,
-) {
-    BoxWithConstraints(modifier.fillMaxSize()) {
-        val compact = maxHeight < 320.dp
-        Column {
-            LazyColumn(
-                Modifier.fillMaxWidth().weight(1f).testTag(tag),
-                state = state,
-                contentPadding = contentPadding,
-                verticalArrangement = verticalArrangement,
-            ) {
-                content()
-                if (compact && footer != null) item { footer() }
-            }
-            if (!compact && footer != null) {
-                Column(Modifier.heightIn(max = 170.dp).verticalScroll(rememberScrollState())) {
-                    footer()
                 }
             }
         }

@@ -87,9 +87,9 @@ abstract class SubagentCases {
             compose.onAllNodesWithTag("subagent-bar").fetchSemanticsNodes().isEmpty()
         }
         compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-        compose.onNodeWithText("Aller à un message").performClick()
+        compose.openPanelTab("Messages")
         compose.onNodeWithTag("subagent-bar").assertDoesNotExist()
-        compose.onNodeWithContentDescription("Retour au panneau").performClick()
+        compose.openPanelTab("Résumé")
         compose.onNodeWithTag("subagent-bar").assertIsDisplayed()
         compose.onNodeWithTag("agent-working").assertDoesNotExist()
     }

@@ -3,15 +3,16 @@ package build.cairn.app.ui
 import android.app.Application
 import android.view.View
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
+import androidx.compose.runtime.*
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
@@ -28,6 +29,7 @@ import kotlin.math.abs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import okhttp3.mockwebserver.*
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -81,6 +83,7 @@ abstract class UnifiedHeaderCases {
     private fun fixture(
         server: MockWebServer,
         chat: Chat = this.chat,
+        chats: List<Chat> = listOf(chat),
         artifactCount: Int = 4,
         beforeChatResponse: () -> Unit = {},
         beforeAgentsResponse: () -> Unit = {},
@@ -93,7 +96,7 @@ abstract class UnifiedHeaderCases {
                         beforeChatResponse()
                     when (path) {
                         "/api/installations/fixture/api/chats/stream" ->
-                            return stream(LiveState(chats = listOf(chat)))
+                            return stream(LiveState(chats = chats))
                         "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream" ->
                             return stream(
                                 LiveState(
@@ -243,32 +246,263 @@ abstract class UnifiedHeaderCases {
     }
 
     @Test
+    fun aProjectChosenInTheDrawerOpensTheFilFromItsTop() {
+        MockWebServer().use { server ->
+            val cairn = Project("2450c72e-6174-56da-b0fc-b06868e8e8e5", "Cairn")
+            val vm =
+                fixture(
+                    server,
+                    chats =
+                        (1..60).map {
+                            chat.copy(id = "$it", title = "Sujet $it", projectId = cairn.id)
+                        },
+                )
+            val origin = server.url("/").toString()
+            var project by mutableStateOf<String?>(null)
+            try {
+                compose.setContent {
+                    LaunchedEffect(Unit) {
+                        vm.state.first { it.ready }
+                        vm.connect(origin)
+                    }
+                    val state by vm.state.collectAsState()
+                    CairnTheme {
+                        FilScreen(
+                            vm,
+                            state.copy(projects = listOf(cairn)),
+                            {},
+                            {},
+                            {},
+                            project = project,
+                        )
+                    }
+                }
+                compose.openRecentFilSection()
+                waitText("Sujet 1")
+                val fil = compose.onNodeWithTag("fil")
+                fun offset() =
+                    fil.fetchSemanticsNode()
+                        .config[SemanticsProperties.VerticalScrollAxisRange]
+                        .value()
+                fil.performScrollToIndex(25)
+                assertTrue("The list did not scroll", offset() > 0f)
+                compose.runOnIdle { project = cairn.id }
+                compose.waitForIdle()
+                assertEquals(0f, offset(), 0f)
+            } finally {
+                runCatching { vm.api.closeStreams() }
+            }
+        }
+    }
+
+    @Test
     fun conversationSearchFitsAboveALandscapeKeyboard() {
         MockWebServer().use { server ->
             val vm = fixture(server)
+            var height by mutableStateOf(220.dp)
             compose.setContent {
                 CairnTheme {
-                    Box(Modifier.height(220.dp)) {
+                    Box(Modifier.height(height)) {
                         ConversationList(
+                            vm,
+                            Workspace(),
                             listOf(chat, chat.copy(id = "other", title = "Autre sujet")),
                             null,
-                            false,
                             null,
-                            {},
-                            {},
-                            vm,
-                            close = {},
-                            destinations = { Spacer(Modifier.height(72.dp)) },
+                            open = {},
+                            create = {},
+                            navigate = {},
                         )
                     }
                 }
             }
             val list = compose.onNodeWithTag("conversation-list")
-            list.performScrollToNode(hasSetTextAction())
-            compose.onNode(hasSetTextAction()).performTextInput("release")
+            compose.onNodeWithContentDescription("Rechercher une conversation").performClick()
+            // The keyboard takes its room once the field has the focus.
+            height = 136.dp
+            compose.onNode(hasSetTextAction()).assertIsFocused().performTextInput("release")
             list.performScrollToNode(hasText(chat.title))
-            compose.onNodeWithText(chat.title).assertIsDisplayed()
+            val row = compose.onNodeWithText(chat.title).assertIsDisplayed().getBoundsInRoot()
+            val field = compose.onNode(hasSetTextAction()).getBoundsInRoot()
+            assertTrue("The row $row stands behind the field $field", row.top >= field.bottom)
+            assertTrue("The row $row leaves the drawer", row.top + 40.dp <= 136.dp)
             compose.onNodeWithText("Autre sujet").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun conversationDrawerShowsTheFilOfTheChosenProject() {
+        MockWebServer().use { server ->
+            val vm = fixture(server)
+            val events = mutableListOf<String>()
+            val cairn = Project("2450c72e-6174-56da-b0fc-b06868e8e8e5", "Cairn")
+            compose.setContent {
+                var project by remember { mutableStateOf<String?>(null) }
+                CairnTheme {
+                    ConversationList(
+                        vm,
+                        Workspace(projects = listOf(cairn)),
+                        listOf(
+                            chat.copy(projectId = cairn.id),
+                            chat.copy(id = "other", title = "Autre sujet", projectName = null),
+                        ),
+                        chat.id,
+                        null,
+                        open = { events += "open:$it" },
+                        create = {},
+                        navigate = { events += "tab:$it" },
+                        project = project,
+                        chooseProject = {
+                            events += "project:$it"
+                            project = it
+                        },
+                    )
+                }
+            }
+            // The open conversation says so, and no section starts folded.
+            compose
+                .onNode(hasText("Vous êtes ici", substring = true) and isSelected())
+                .assert(hasText(chat.title))
+            compose.onNodeWithText("Autre sujet").performClick()
+            compose.onNode(hasText("Tous les projets") and hasClickAction()).performClick()
+            compose.waitUntil(5000) {
+                compose
+                    .onAllNodes(hasText("Cairn") and hasAnyAncestor(isDialog()))
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose
+                .onNode(hasText("Cairn") and hasClickAction() and hasAnyAncestor(isDialog()))
+                .performClick()
+            compose.waitUntil(5000) {
+                compose.onAllNodesWithText("Autre sujet").fetchSemanticsNodes().isEmpty()
+            }
+            compose.onNodeWithText(chat.title).assertExists()
+
+            // Folding here stays here, and a search looks into folded sections.
+            val saved =
+                ApplicationProvider.getApplicationContext<Application>()
+                    .getSharedPreferences("fil_sections", android.content.Context.MODE_PRIVATE)
+            val before = saved.all.toMap()
+            compose.onNodeWithTag("fil-section-recent").performClick()
+            compose.onNodeWithText(chat.title).assertDoesNotExist()
+            assertEquals(before, saved.all.toMap())
+            compose.onNodeWithContentDescription("Rechercher une conversation").performClick()
+            compose.onNode(hasSetTextAction()).performTextInput("release")
+            compose.onNodeWithText(chat.title).assertExists()
+            compose.onNode(hasSetTextAction()).performTextClearance()
+            compose.onNodeWithTag("fil-section-recent").performClick()
+
+            // Closing the search shows every conversation again.
+            compose.onNode(hasSetTextAction()).performTextInput("introuvable")
+            compose.onNodeWithText("Aucun résultat").assertIsDisplayed()
+            compose.onNodeWithText("Seul le projet Cairn est affiché.").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Fermer la recherche").performClick()
+            compose.onNodeWithText(chat.title).assertExists()
+            // The tabs come back once a real keyboard has left.
+            val agents = hasContentDescription("Agents") and isSelectable()
+            compose.waitUntil(10000) {
+                compose.onAllNodes(agents).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(agents).performClick()
+            compose.runOnIdle {
+                assertEquals(listOf("open:other", "project:${cairn.id}", "tab:agents"), events)
+            }
+        }
+    }
+
+    @Test
+    fun aSearchLooksPastTheChosenSectionThenGivesItBack() {
+        MockWebServer().use { server ->
+            val vm = fixture(server)
+            val running =
+                chat.copy(
+                    id = "running",
+                    title = "Vérification de la release",
+                    status = "running",
+                    execution =
+                        ConversationExecution(
+                            chatId = "running",
+                            status = "running",
+                            startedAt = now - 60_000,
+                        ),
+                )
+            compose.setContent {
+                CairnTheme {
+                    ConversationList(
+                        vm,
+                        Workspace(),
+                        listOf(chat, running),
+                        null,
+                        null,
+                        open = {},
+                        create = {},
+                        navigate = {},
+                    )
+                }
+            }
+            val recent =
+                compose.onNode(
+                    hasText("Récentes", substring = true) and
+                        hasAnyAncestor(hasTestTag("fil-filters"))
+                )
+            recent.performClick().assertIsSelected()
+            compose.onNodeWithText(running.title).assertDoesNotExist()
+            compose.onNodeWithContentDescription("Rechercher une conversation").performClick()
+            compose.onNode(hasSetTextAction()).performTextInput("vérification")
+            compose.onNodeWithText(running.title).assertExists()
+            compose.onNodeWithContentDescription("Fermer la recherche").performClick()
+            recent.assertIsSelected()
+            compose.onNodeWithText(running.title).assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun drawerHeaderKeepsPressesFromTheRowsBehindIt() {
+        MockWebServer().use { server ->
+            val vm = fixture(server)
+            val opened = mutableListOf<String>()
+            compose.setContent {
+                CairnTheme {
+                    ConversationList(
+                        vm,
+                        Workspace(),
+                        (1..40).map { chat.copy(id = "$it", title = "Sujet $it") },
+                        null,
+                        null,
+                        open = { opened += it },
+                        create = {},
+                        navigate = {},
+                    )
+                }
+            }
+            val list = compose.onNodeWithTag("conversation-list")
+            list.performScrollToNode(hasText("Sujet 25"))
+            val search =
+                compose
+                    .onNodeWithContentDescription("Rechercher une conversation")
+                    .getBoundsInRoot()
+            // Just left of the search button, where only the header stands before the rows.
+            val x = search.left - 12.dp
+            val y = (search.top + search.bottom) / 2
+            fun rowBehind() =
+                compose
+                    .onAllNodes(hasText("Sujet", substring = true) and hasClickAction())
+                    .fetchSemanticsNodes()
+                    .any { row ->
+                        with(compose.density) {
+                            val top = row.positionInRoot.y
+                            y.toPx() in top + 1..top + row.size.height - 1
+                        }
+                    }
+            repeat(8) {
+                if (!rowBehind())
+                    list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 20f) }
+                compose.waitForIdle()
+            }
+            assertTrue("No row stands behind the pressed point", rowBehind())
+            compose.onRoot().performTouchInput { click(Offset(x.toPx(), y.toPx())) }
+            compose.runOnIdle { assertEquals(emptyList<String>(), opened) }
         }
     }
 
@@ -285,9 +519,9 @@ abstract class UnifiedHeaderCases {
                 waitDescription("Panneau de la conversation")
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 waitText("Chargement de la conversation…")
-                compose.onNodeWithText("Agent principal · Prêt").assertDoesNotExist()
+                compose.onNodeWithText("Prêt · Agent principal · Cairn").assertDoesNotExist()
                 release.countDown()
-                waitText("Agent principal · Prêt")
+                waitText("Prêt · Agent principal · Cairn")
             } finally {
                 release.countDown()
                 runCatching { vm.api.closeStreams() }
@@ -480,15 +714,11 @@ abstract class UnifiedHeaderCases {
                     )
                     .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-                compose
-                    .onNodeWithContentDescription(
-                        "Connexion : Maison · Relais",
-                        useUnmergedTree = true,
-                    )
-                    .assertExists()
                 capture("conversation-drawer")
-                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
-                compose.onNodeWithText("Connexion").performScrollTo().performClick()
+                compose
+                    .onNode(hasText("Connexion") and hasText("Maison · Relais"))
+                    .performScrollTo()
+                    .performClick()
                 waitText("Agent · projet")
                 compose.onNodeWithText("Agent principal · Cairn").assertExists()
                 compose.onNodeWithText("Relais").assertExists()

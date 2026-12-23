@@ -271,30 +271,34 @@ internal fun SideQuestionButton(
             else "Poser une question à côté"
 
     val colors = MaterialTheme.colorScheme
-    Row(
-        Modifier.fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .testTag("side-question-button")
-            .semantics { contentDescription = label }
-            .clickable(role = Role.Button) {
-                if (hasQuestions) side.show() else side.ask("", "")
+    SignalRow(
+        "Questions à côté",
+        modifier =
+            Modifier.testTag("side-question-button").semantics { contentDescription = label },
+        leading = { DrawerMark(CairnIcons.SideQuestion, signal.answer) },
+        trailing = {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (isPending) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                if (hasUnreadAnswer || hasUnreadFailure) {
+                    Badge(containerColor = if (hasUnreadFailure) colors.error else colors.primary) {
+                        Text(if (hasUnreadFailure) "!" else answers.toString())
+                    }
+                } else if (hasQuestions && !isPending) {
+                    Text(chat.sideQuestions.size.toString(), color = colors.onSurfaceVariant)
+                }
+                Icon(
+                    CairnIcons.Right,
+                    null,
+                    Modifier.size(18.dp),
+                    tint = colors.onSurfaceVariant,
+                )
             }
-            .heightIn(min = 48.dp)
-            .padding(horizontal = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        },
     ) {
-        DrawerMark(CairnIcons.SideQuestion, signal.answer)
-        Text("Questions à côté", Modifier.weight(1f))
-        if (isPending) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-        if (hasUnreadAnswer || hasUnreadFailure) {
-            Badge(containerColor = if (hasUnreadFailure) colors.error else colors.primary) {
-                Text(if (hasUnreadFailure) "!" else answers.toString())
-            }
-        } else if (hasQuestions && !isPending) {
-            Text(chat.sideQuestions.size.toString(), color = colors.onSurfaceVariant)
-        }
-        Icon(CairnIcons.Right, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+        if (hasQuestions) side.show() else side.ask("", "")
     }
 }
 

@@ -154,7 +154,6 @@ class MemberConversationTest {
 
             // Resuming needs access; pausing and reading do not.
             compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-            compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
             compose.onNodeWithText("Détails de la conversation").assertExists()
             compose.onAllNodesWithText("Reprendre").assertCountEquals(0)
             compose.onNodeWithText("Suivre les réponses").performScrollTo().performClick()
@@ -169,6 +168,35 @@ class MemberConversationTest {
             assertEquals(listOf(MAIN_AGENT_ID), vm.state.value.usableAgents)
         }
     }
+
+    @Test
+    fun `a failed action shows inside the open panel and list`() =
+        asMember(chat, AtomicReference("[\"$MAIN_AGENT_ID\"]")) { vm ->
+            for ((open, drawer) in
+                listOf(
+                    "Panneau de la conversation" to "conversation-tools-drawer",
+                    "Conversations" to "conversation-list-drawer",
+                )) {
+                compose.waitUntil(20000) {
+                    compose
+                        .onAllNodesWithContentDescription(open)
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNodeWithContentDescription(open).performClick()
+                compose.runOnIdle { vm.report(ApiException(500, "Refus du serveur")) }
+                val inside = hasAnyAncestor(hasTestTag(drawer))
+                compose.waitUntil(5000) {
+                    compose
+                        .onAllNodes(hasText("Refus du serveur") and inside)
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNode(hasContentDescription("Masquer l’erreur") and inside).performClick()
+                compose.onNode(hasText("Refus du serveur") and inside).assertDoesNotExist()
+                compose.closeDrawer(drawer)
+            }
+        }
 
     @Test
     fun `a deleted conversation shows its irreversible deletion without any restore action`() {

@@ -302,7 +302,6 @@ internal fun rememberHistoryPosition(
     path: String,
     live: LiveSnapshot,
     list: LazyListState,
-    visible: Boolean,
     follow: Boolean,
     rendering: MarkdownRendering? = null,
     setFollow: (Boolean) -> Unit,
@@ -313,8 +312,8 @@ internal fun rememberHistoryPosition(
     val followLatest by rememberUpdatedState(live.followLatest)
     val api = vm.api
     val key = remember(path, api) { vm.historyCache.key(api.cacheScope, api.csrf, path) }
-    LaunchedEffect(path, live.catchingUp, visible) {
-        if (!ready && !live.catchingUp && visible) {
+    LaunchedEffect(path, live.catchingUp) {
+        if (!ready && !live.catchingUp) {
             val saved = live.position
             if (saved != null) {
                 setFollow(saved.follow)
@@ -333,8 +332,8 @@ internal fun rememberHistoryPosition(
             ready = true
         }
     }
-    LaunchedEffect(key, ready, visible) {
-        if (ready && visible) {
+    LaunchedEffect(key, ready) {
+        if (ready) {
             try {
                 snapshotFlow {
                     ReadingPosition(
@@ -366,6 +365,20 @@ internal fun rememberHistoryPosition(
         }
     }
     return ready
+}
+
+/**
+ * Brings one row to the top. An older page can arrive on the way and shift every index, so the row
+ * is looked up again at the end; a reader who takes over cancels the scroll.
+ */
+internal suspend fun LazyListState.animateScrollToRow(index: () -> Int) {
+    val target = index()
+    if (target < 0) return
+    animateScrollToItem(target)
+    // The page shows one frame after it arrived.
+    withFrameNanos {}
+    val moved = index()
+    if (moved >= 0 && moved != target) scrollToItem(moved)
 }
 
 /** Keep measuring during restoration without painting intermediate reading positions. */

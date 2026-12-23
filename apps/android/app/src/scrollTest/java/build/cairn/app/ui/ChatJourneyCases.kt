@@ -693,10 +693,11 @@ abstract class ChatJourneyCases {
             waitForComposer()
             compose.onNodeWithText("Modifier le message en attente").assertDoesNotExist()
             compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-            waitText("Tout voir · 2")
-            compose.onNodeWithText("rapport.md").assertHasClickAction()
+            waitText("Fichiers 2")
             screenshot("conversation-panel", true)
-            compose.onNodeWithText("Tout voir · 2").performClick()
+            compose.openPanelTab("Messages")
+            screenshot("conversation-messages", true)
+            compose.openPanelTab("Fichiers")
             waitText("Compte rendu")
             compose.onAllNodesWithText("Compte rendu").onLast().assertExists()
             screenshot("artifacts", true)
@@ -722,12 +723,12 @@ abstract class ChatJourneyCases {
             vm.setTheme("dark")
             compose.waitUntil(10000) {
                 compose
-                    .onAllNodesWithContentDescription("Fermer les artifacts")
+                    .onAllNodesWithContentDescription("Fermer le panneau")
                     .fetchSemanticsNodes()
                     .isNotEmpty() && kotlinx.coroutines.runBlocking { vm.theme.first() == "dark" }
             }
             compose.waitForIdle()
-            compose.onNodeWithContentDescription("Fermer les artifacts").performClick()
+            compose.onNodeWithContentDescription("Fermer le panneau").performClick()
             screenshot("chat-dark")
             compose
                 .onNodeWithTag("conversation-history")
@@ -810,6 +811,7 @@ abstract class ChatJourneyCases {
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("Revue du projet").fetchSemanticsNodes().isNotEmpty()
             }
+            screenshot("conversation-list", true)
             compose.onAllNodesWithText("Revue du projet").onLast().performClick()
             compose.waitUntil(10000) {
                 compose

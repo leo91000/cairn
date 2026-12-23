@@ -807,6 +807,9 @@ abstract class AgentPageCases {
     private var backDispatcher: OnBackPressedDispatcher? = null
     private val left = AtomicBoolean(false)
 
+    /** The agent whose page follows its creation. */
+    private val created = AtomicReference<String>()
+
     /**
      * Shows the agent page against a fresh fixture, runs [body], then unmounts the page and clears
      * its view model before the server closes, so no work leaks into the next journey.
@@ -852,23 +855,28 @@ abstract class AgentPageCases {
                                         back = { left.set(true) },
                                         chat = {},
                                         navigate = navigate,
+                                        created = {
+                                            created.set(it)
+                                            left.set(true)
+                                        },
                                     )
                             }
                         }
                     }
                 }
                 compose.waitUntil(30000) {
-                    compose
-                        .onAllNodesWithTag("agent-section-Nodes")
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
+                    compose.onAllNodesWithTag("agent-overview").fetchSemanticsNodes().isNotEmpty()
                 }
+                tab("Accès")
                 body(fixture)
             }
         }
     }
 
+    private fun tab(label: String) = compose.openAgentTab(label)
+
     private fun open(section: AgentSection) {
+        tab(section.tab.label)
         compose.onNodeWithTag("agent-section-${section.name}").performScrollTo().performClick()
         compose.waitForIdle()
     }
@@ -2529,7 +2537,7 @@ abstract class AgentPageCases {
             open(AgentSection.Identity)
             compose.onNodeWithText("Nom").performTextReplacement("Release bot")
             compose.runOnIdle { checkNotNull(backDispatcher).onBackPressed() }
-            compose.onNodeWithTag("agent-section-Nodes").assertExists()
+            compose.onNodeWithTag("agent-overview").assertExists()
             compose.runOnIdle { checkNotNull(backDispatcher).onBackPressed() }
             waitForText("Quitter sans enregistrer ?")
             compose.onNodeWithText("La modification non enregistrée sera perdue.").assertExists()
@@ -2678,6 +2686,7 @@ abstract class AgentPageCases {
             waitForEnabled("Créer l’agent")
             compose.onNodeWithText("Créer l’agent").performClick()
             compose.waitUntil(15000) { left.get() }
+            assertEquals("625c462a-fcff-5985-b84a-e212b3ac665d", created.get())
             val requests = fixture.saved.map { it.first }
             assertEquals(
                 listOf(

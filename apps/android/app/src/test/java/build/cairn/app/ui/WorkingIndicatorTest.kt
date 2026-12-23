@@ -365,8 +365,6 @@ class WorkingIndicatorTest {
                 Column(Modifier.background(MaterialTheme.colorScheme.background).padding(20.dp)) {
                     Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                         WorkingAvatar("Cairn", "cairn", 40.dp)
-                        Spacer(Modifier.width(12.dp))
-                        WorkingLabel("En cours")
                     }
                     Spacer(Modifier.height(16.dp))
                     Row { AgentAvatar("Reviewer", "reviewer", 40.dp) }
@@ -375,7 +373,6 @@ class WorkingIndicatorTest {
         }
         compose.mainClock.advanceTimeBy(500)
         compose.onNodeWithTag("chat-working-avatar").assertWidthIsEqualTo(40.dp)
-        compose.onNodeWithText("En cours").assertExists()
         capture("working-list-light")
         compose.runOnIdle { dark = true }
         compose.mainClock.advanceTimeBy(900)

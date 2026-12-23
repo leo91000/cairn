@@ -41,7 +41,6 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -625,43 +624,5 @@ internal fun WorkingAvatar(name: String, key: String, size: Dp, harness: String?
             drawCircle(primary, stroke * 0.9f, position)
         }
         AgentAvatar(name, key, size, harness = harness)
-    }
-}
-
-/** "En cours" followed by three dots rising in a wave. */
-@Composable
-internal fun WorkingLabel(text: String, modifier: Modifier = Modifier) {
-    val transition = rememberInfiniteTransition(label = "label-working")
-    val phase by
-        transition.animateFloat(
-            0f,
-            1f,
-            infiniteRepeatable(tween(1200, easing = LinearEasing)),
-            label = "wave",
-        )
-    val color = MaterialTheme.colorScheme.primary
-    Row(
-        modifier.semantics(mergeDescendants = true) {},
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(text, style = MaterialTheme.typography.bodySmall, color = color, maxLines = 1)
-        Spacer(Modifier.width(5.dp))
-        Canvas(Modifier.size(18.dp, 10.dp).clearAndSetSemantics {}) {
-            val radius = 1.6.dp.toPx()
-            repeat(3) { index ->
-                // Each dot lifts in turn, then rests for the remainder of the cycle.
-                val local = ((phase - index * 0.18f) % 1f + 1f) % 1f
-                val lift =
-                    if (local < 0.4f) kotlin.math.sin(local / 0.4f * Math.PI).toFloat() else 0f
-                drawCircle(
-                    color.copy(alpha = 0.45f + 0.55f * lift),
-                    radius,
-                    Offset(
-                        radius + index * (size.width - 2 * radius) / 2,
-                        size.height - radius - lift * (size.height - 2 * radius),
-                    ),
-                )
-            }
-        }
     }
 }

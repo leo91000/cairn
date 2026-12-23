@@ -465,45 +465,6 @@ fun nodesSummary(agent: Agent, nodes: List<ExecutionNode>): String {
 fun timeoutSummary(minutes: Int) =
     if (minutes == 0) "Sans limite de temps" else "Limite : $minutes min"
 
-/** The short access summary on an agent card: "3 projets · 2 nodes · 1 plugin". */
-fun agentAccessSummary(
-    agent: Agent,
-    catalog: PluginCatalog? = null,
-    /** Known machines, to show exclusivity only where it takes effect; null (unknown) omits it. */
-    nodes: List<ExecutionNode>? = null,
-    selectedPluginAccess: Boolean? = false,
-): String {
-    val access = agent.access
-    return buildList {
-            add(access.projects?.let { plural(it.size, "projet") } ?: "Tous les projets")
-            add(access.nodes?.let { plural(it.size, "node") } ?: "Toutes les nodes")
-            if (access.backend != VM_BACKEND) add(backendLabel(access.backend))
-            if (agent.plugins.isNotEmpty())
-                if (catalog == null) add(plural(agent.plugins.size, "plugin"))
-                else
-                    addAll(
-                        agent.plugins
-                            .map { id ->
-                                val connection = catalog.connections.find { it.id == id }
-                                catalog.packages.find { it.id == connection?.pluginId }?.name
-                                    ?: "Plugin"
-                            }
-                            .distinct()
-                    )
-            if (selectedPluginAccess == true) add("Accès plugin sélectionné")
-            if (selectedPluginAccess == null) add("Droits des plugins inconnus")
-            if (
-                // Only where it takes effect, so never while the machines are unknown.
-                nodes != null && agent.effectiveExclusive(nodes).isNotEmpty()
-            )
-                add("Exclusivité")
-            if (access.installation) add("Gestion de l’installation")
-            if (access.delegation == true) add("Délégation de tâches")
-            if (access.browser) add("Navigateur (Patchright)")
-        }
-        .joinToString(" · ")
-}
-
 /** Something on the page that needs the owner's attention, and where to fix it. */
 data class AgentIssue(val section: AgentSection, val text: String)
 

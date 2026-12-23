@@ -447,7 +447,9 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                         .isNotEmpty()
                 }
                 capture("conversation-switcher-dark")
-                compose.onNodeWithText("Rechercher une conversation").performTextInput("prochaine")
+                compose.onNodeWithContentDescription("Rechercher une conversation").performClick()
+                val drawer = hasAnyAncestor(hasTestTag("conversation-list-drawer"))
+                compose.onNode(hasSetTextAction() and drawer).performTextInput("prochaine")
                 // Removed LazyColumn rows can retain semantics during their exit animation.
                 compose.waitUntil(10000) {
                     compose
@@ -459,7 +461,7 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                 compose.onNodeWithText("Préparer la prochaine version").performClick()
                 compose.waitUntil(30000) {
                     compose
-                        .onAllNodesWithText("Rechercher une conversation")
+                        .onAllNodesWithTag("conversation-list-drawer")
                         .fetchSemanticsNodes()
                         .isEmpty() &&
                         compose
@@ -513,10 +515,9 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                     .assertIsDisplayed()
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 compose.onNodeWithText("Plein écran").assertDoesNotExist()
-                compose.onNodeWithText("Aller à un message").performClick()
-                compose.onNodeWithContentDescription("Retour au panneau").assertIsDisplayed()
+                compose.openPanelTab("Messages")
+                compose.onNodeWithText("Aller au dernier message").assertIsDisplayed()
                 capture("chat-prompts-light")
-                compose.onNodeWithContentDescription("Retour au panneau").performClick()
                 compose.onNodeWithContentDescription("Fermer le panneau").performClick()
                 compose.waitUntil(15000) {
                     compose
@@ -528,7 +529,6 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                     .onNode(hasSetTextAction() and hasText("Un brouillon sur téléphone"))
                     .assertExists()
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
                 compose
                     .onNodeWithText("Détails de la conversation")
                     .performScrollTo()
