@@ -152,16 +152,22 @@ internal fun rememberFeedBrowser(
     )
 }
 
-internal fun LazyListScope.feedSections(browser: FeedBrowser, current: String? = null) {
+internal fun LazyListScope.feedSections(
+    browser: FeedBrowser,
+    current: String? = null,
+    /** What a search found is always in sight. */
+    searching: Boolean = false,
+) {
     browser.shown.forEach { section ->
         // A chosen chip is an explicit request: its section never stays folded.
-        val folded = browser.filter == null && browser.folded(section.kind)
+        val foldable = browser.filter == null && !searching
+        val folded = foldable && browser.folded(section.kind)
         val unread = section.items.filter { it.unread }
         item(key = "section:${section.kind.key}") {
             FilSectionHeader(
                 section,
                 folded,
-                toggle = { browser.fold(section.kind, !folded) }.takeIf { browser.filter == null },
+                toggle = { browser.fold(section.kind, !folded) }.takeIf { foldable },
                 readAll = { browser.markRead(unread) }.takeIf { unread.isNotEmpty() },
             )
         }

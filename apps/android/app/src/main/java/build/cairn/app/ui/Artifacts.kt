@@ -162,18 +162,21 @@ fun ArtifactsPanel(
                     ) {
                         Text(if (selecting) "Annuler" else "Sélectionner")
                     }
-                    TextButton(
-                        enabled = !selecting || selected.isNotEmpty(),
-                        colors =
-                            ButtonDefaults.textButtonColors(
-                                contentColor = MaterialTheme.colorScheme.error
-                            ),
-                        onClick = { pending = if (selecting) selected else latest },
-                    ) {
-                        Text(
-                            if (selecting) "Supprimer (${selected.size})" else "Vider les artifacts"
-                        )
-                    }
+                    // Emptying takes every file, so it leaves while only some of them show.
+                    if (selecting || (shownKind == null && query.isBlank()))
+                        TextButton(
+                            enabled = !selecting || selected.isNotEmpty(),
+                            colors =
+                                ButtonDefaults.textButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error
+                                ),
+                            onClick = { pending = if (selecting) selected else latest },
+                        ) {
+                            Text(
+                                if (selecting) "Supprimer (${selected.size})"
+                                else "Vider les artifacts"
+                            )
+                        }
                 }
             }
             LazyVerticalGrid(

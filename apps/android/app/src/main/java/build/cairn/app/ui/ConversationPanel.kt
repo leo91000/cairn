@@ -12,6 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,6 +70,8 @@ internal fun ConversationPanel(
     more: Boolean,
     loading: Boolean,
     loadFailed: Boolean,
+    /** The oldest loaded position, which changes with each page even when it holds no message. */
+    oldest: Long,
     load: () -> Unit,
     close: () -> Unit,
     jump: (String) -> Unit,
@@ -80,92 +83,112 @@ internal fun ConversationPanel(
 ) {
     var tab by rememberSaveable { mutableStateOf(PanelTab.SUMMARY) }
     val prompts = remember(timeline) { panelPrompts(timeline) }
+    // The history can grow while the panel slides away: jump within what is loaded by then.
+    val currentJump by rememberUpdatedState(jump)
+    val currentLatest by rememberUpdatedState(latest)
+    val tabs = rememberSaveableStateHolder()
     ChatDrawer(left = false, title = "Conversation", close = close) { dismiss ->
-        Row(
-            Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (working) WorkingAvatar(agent, agentKey, 48.dp)
-            else AgentAvatar(agent, agentKey, 48.dp)
-            Column(Modifier.weight(1f)) {
-                Row(
-                    Modifier.clip(RoundedCornerShape(10.dp))
-                        .then(
-                            if (rename != null)
-                                Modifier.clickable(role = Role.Button, onClick = rename)
-                            else Modifier
-                        )
-                        .heightIn(min = if (rename != null) 32.dp else 0.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            // Above a landscape keyboard, what is typed and found comes before who it is about.
+            val cramped = maxHeight < 240.dp
+            Column {
+                if (!cramped)
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        if (working) WorkingAvatar(agent, agentKey, 48.dp)
+                        else AgentAvatar(agent, agentKey, 48.dp)
+                        Column(Modifier.weight(1f)) {
+                            Row(
+                                Modifier.clip(RoundedCornerShape(10.dp))
+                                    .then(
+                                        if (rename != null)
+                                            Modifier.clickable(role = Role.Button, onClick = rename)
+                                        else Modifier
+                                    )
+                                    .heightIn(min = if (rename != null) 32.dp else 0.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    title,
+                                    Modifier.weight(1f, fill = false).semantics { heading() },
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                if (rename != null)
+                                    Icon(
+                                        CairnIcons.Pencil,
+                                        "Renommer",
+                                        Modifier.size(14.dp),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                            }
+                            Text(
+                                status,
+                                style = MaterialTheme.typography.bodySmall,
+                                color =
+                                    if (failed) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        RoundAction("Fermer le panneau", CairnIcons.Close, outlined = true) {
+                            dismiss {}
+                        }
+                    }
+                SignalTabs(
+                    listOf(
+                        SignalTab(PanelTab.SUMMARY, "Résumé"),
+                        SignalTab(
+                            PanelTab.FILES,
+                            "Fichiers",
+                            fileCount.takeIf { it > 0 }?.toString(),
+                        ),
+                        SignalTab(
+                            PanelTab.MESSAGES,
+                            "Messages",
+                            if (prompts.isEmpty()) null
+                            else "${prompts.size}${if (more) "+" else ""}",
+                        ),
+                    ),
+                    tab,
+                    Modifier.padding(horizontal = 14.dp),
                 ) {
-                    Text(
-                        title,
-                        Modifier.weight(1f, fill = false).semantics { heading() },
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (rename != null)
-                        Icon(
-                            CairnIcons.Pencil,
-                            "Renommer",
-                            Modifier.size(14.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    tab = it
                 }
-                Text(
-                    status,
-                    style = MaterialTheme.typography.bodySmall,
-                    color =
-                        if (failed) MaterialTheme.colorScheme.error
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                tabs.SaveableStateProvider(tab.name) {
+                    when (tab) {
+                        PanelTab.SUMMARY ->
+                            Column(
+                                Modifier.fillMaxSize()
+                                    .testTag("conversation-panel")
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(
+                                        start = 18.dp,
+                                        end = 18.dp,
+                                        top = 12.dp,
+                                        bottom = 20.dp,
+                                    ),
+                                content = summary,
+                            )
+                        PanelTab.FILES ->
+                            Box(Modifier.fillMaxSize().padding(top = 12.dp)) { files() }
+                        PanelTab.MESSAGES ->
+                            PanelMessages(
+                                prompts,
+                                more,
+                                loading,
+                                loadFailed,
+                                oldest,
+                                load,
+                                jump = { key -> dismiss { currentJump(key) } },
+                                latest = { dismiss { currentLatest() } },
+                            )
+                    }
+                }
             }
-            RoundAction("Fermer le panneau", CairnIcons.Close, outlined = true) { dismiss {} }
-        }
-        SignalTabs(
-            listOf(
-                SignalTab(PanelTab.SUMMARY, "Résumé"),
-                SignalTab(
-                    PanelTab.FILES,
-                    "Fichiers",
-                    fileCount.takeIf { it > 0 }?.toString(),
-                ),
-                SignalTab(
-                    PanelTab.MESSAGES,
-                    "Messages",
-                    if (prompts.isEmpty()) null else "${prompts.size}${if (more) "+" else ""}",
-                ),
-            ),
-            tab,
-            Modifier.padding(horizontal = 14.dp),
-        ) {
-            tab = it
-        }
-        when (tab) {
-            PanelTab.SUMMARY ->
-                Column(
-                    Modifier.fillMaxSize()
-                        .testTag("conversation-panel")
-                        .verticalScroll(rememberScrollState())
-                        .padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 20.dp),
-                    content = summary,
-                )
-            PanelTab.FILES -> Box(Modifier.fillMaxSize().padding(top = 12.dp)) { files() }
-            PanelTab.MESSAGES ->
-                PanelMessages(
-                    prompts,
-                    more,
-                    loading,
-                    loadFailed,
-                    load,
-                    jump = { key -> dismiss { jump(key) } },
-                    latest = { dismiss(latest) },
-                )
         }
     }
 }
@@ -187,6 +210,7 @@ private fun PanelMessages(
     more: Boolean,
     loading: Boolean,
     failed: Boolean,
+    oldest: Long,
     load: () -> Unit,
     jump: (String) -> Unit,
     latest: () -> Unit,
@@ -209,7 +233,8 @@ private fun PanelMessages(
     val currentLoad by rememberUpdatedState(load)
     val searching = term.isNotEmpty()
     // Several pages can hold a single message: keep asking until the list extends past its window.
-    LaunchedEffect(list, more, loading, failed, searching, prompts.size) {
+    // A fast page can arrive before its loading state shows, so the boundary restarts this too.
+    LaunchedEffect(list, more, loading, failed, searching, oldest) {
         if (!more || loading || failed || searching) return@LaunchedEffect
         snapshotFlow {
             val info = list.layoutInfo

@@ -85,11 +85,9 @@ internal fun <T> SignalTabs(
 internal fun SignalSection(
     title: String,
     count: Int? = null,
-    modifier: Modifier = Modifier,
-    action: @Composable () -> Unit = {},
 ) {
     Row(
-        modifier.fillMaxWidth().padding(top = 16.dp).heightIn(min = 44.dp),
+        Modifier.fillMaxWidth().padding(top = 16.dp).heightIn(min = 44.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
@@ -106,7 +104,6 @@ internal fun SignalSection(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
         }
-        action()
     }
 }
 
@@ -136,8 +133,6 @@ internal fun SignalRow(
     modifier: Modifier = Modifier,
     leading: @Composable (() -> Unit)? = null,
     subtitleColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
-    titleColor: Color = MaterialTheme.colorScheme.onSurface,
-    subtitleLines: Int = 2,
     trailing: @Composable (() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
 ) {
@@ -160,7 +155,6 @@ internal fun SignalRow(
                 title,
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
-                color = titleColor,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -170,7 +164,7 @@ internal fun SignalRow(
                     Modifier.padding(top = 1.dp),
                     style = MaterialTheme.typography.bodySmall,
                     color = subtitleColor,
-                    maxLines = subtitleLines,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
         }

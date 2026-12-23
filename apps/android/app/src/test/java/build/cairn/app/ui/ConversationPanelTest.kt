@@ -137,6 +137,7 @@ class ConversationPanelTest {
                 more = more,
                 loading = false,
                 loadFailed = failed,
+                oldest = 0,
                 load = load,
                 close = close,
                 jump = jump,
@@ -226,6 +227,7 @@ class ConversationPanelTest {
                     more = more,
                     loading = false,
                     loadFailed = false,
+                    oldest = timeline.first().card!!.position,
                     load = {
                         loads++
                         timeline = (0..29).map { prompt(it, "Demande $it", it * 1000L) } + timeline
@@ -246,6 +248,81 @@ class ConversationPanelTest {
         list.performScrollToNode(hasText("Demande 0"))
         compose.onNodeWithText("Demande 0").assertIsDisplayed()
         assertEquals(1, loads)
+    }
+
+    @Test
+    fun pagesWithoutAnyMessageKeepLoadingEvenWhenTheirLoadingStateNeverShows() {
+        var oldest by mutableStateOf(100L)
+        compose.setContent {
+            MaterialTheme {
+                ConversationPanel(
+                    "Titre",
+                    "Prêt",
+                    "Nova",
+                    "nova",
+                    false,
+                    false,
+                    timeline = prompts(),
+                    more = oldest > 0,
+                    loading = false,
+                    loadFailed = false,
+                    oldest = oldest,
+                    load = { oldest -= 25 },
+                    close = {},
+                    jump = {},
+                )
+            }
+        }
+        compose.openPanelTab("Messages")
+        compose.waitUntil(5000) { compose.runOnIdle { oldest == 0L } }
+        compose.onNodeWithContentDescription("Chargement des messages").assertDoesNotExist()
+    }
+
+    @Test
+    fun aJumpUsesTheHistoryLoadedWhileThePanelCloses() {
+        var generation by mutableStateOf(1)
+        val jumps = mutableListOf<String>()
+        compose.setContent {
+            val current = generation
+            MaterialTheme {
+                ConversationPanel(
+                    "Titre",
+                    "Prêt",
+                    "Nova",
+                    "nova",
+                    false,
+                    false,
+                    timeline = prompts(),
+                    more = false,
+                    loading = false,
+                    loadFailed = false,
+                    oldest = 0,
+                    load = {},
+                    close = {},
+                    jump = { jumps += "$it@$current" },
+                )
+            }
+        }
+        compose.openPanelTab("Messages")
+        compose.waitForIdle()
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText("Première demande").performClick()
+        compose.mainClock.advanceTimeByFrame()
+        generation = 2
+        compose.mainClock.advanceTimeBy(1000)
+        compose.mainClock.autoAdvance = true
+        compose.runOnIdle { assertEquals(listOf("message:0@2"), jumps) }
+    }
+
+    @Test
+    fun aSearchSurvivesAVisitToAnotherTab() {
+        show()
+        compose.openPanelTab("Messages")
+        compose.onNode(hasSetTextAction()).performTextInput("demande")
+        compose.openPanelTab("Résumé")
+        compose.openPanelTab("Messages")
+        compose.onNode(hasSetTextAction() and hasText("demande")).assertExists()
+        compose.onNodeWithText("Dernier message").assertDoesNotExist()
     }
 
     @Test

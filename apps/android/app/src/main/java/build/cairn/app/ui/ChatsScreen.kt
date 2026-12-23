@@ -1592,6 +1592,7 @@ internal fun ChatPage(
                         more = live.hasOlder,
                         loading = live.loadingOlder,
                         loadFailed = live.olderError != null,
+                        oldest = live.oldest,
                         load = loadOlder,
                         close = { panelOpen = false },
                         latest = { follow = true },
@@ -1754,11 +1755,7 @@ internal fun ChatPage(
                             }
                         }
                         SignalSection("Conversation")
-                        if (
-                            sideChat != null &&
-                                sideStatus != null &&
-                                (sideChat.canAskSideQuestion || sideChat.sideQuestions.isNotEmpty())
-                        ) {
+                        if (sideChat != null && sideStatus != null) {
                             SideQuestionButton(sideChat, side, status = sideStatus)
                             RowDivider()
                         }

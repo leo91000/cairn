@@ -321,8 +321,21 @@ abstract class UnifiedHeaderCases {
             }
             compose.onNodeWithText(chat.title).assertExists()
 
-            // Closing the search shows every conversation again.
+            // Folding here stays here, and a search looks into folded sections.
+            val saved =
+                ApplicationProvider.getApplicationContext<Application>()
+                    .getSharedPreferences("fil_sections", android.content.Context.MODE_PRIVATE)
+            val before = saved.all.toMap()
+            compose.onNodeWithTag("fil-section-recent").performClick()
+            compose.onNodeWithText(chat.title).assertDoesNotExist()
+            assertEquals(before, saved.all.toMap())
             compose.onNodeWithContentDescription("Rechercher une conversation").performClick()
+            compose.onNode(hasSetTextAction()).performTextInput("release")
+            compose.onNodeWithText(chat.title).assertExists()
+            compose.onNode(hasSetTextAction()).performTextClearance()
+            compose.onNodeWithTag("fil-section-recent").performClick()
+
+            // Closing the search shows every conversation again.
             compose.onNode(hasSetTextAction()).performTextInput("introuvable")
             compose.onNodeWithText("Aucun résultat").assertIsDisplayed()
             compose.onNodeWithContentDescription("Fermer la recherche").performClick()

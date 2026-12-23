@@ -143,7 +143,7 @@ internal fun ConversationList(
                             }
                     }
                 }
-                feedSections(browser, current = selected)
+                feedSections(browser, current = selected, searching = term.isNotEmpty())
                 if (compact) item(key = "dock") { dock(Modifier) }
             }
         }
@@ -185,7 +185,10 @@ internal fun ConversationList(
                     Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
                         .focusRequester(focus)
                 ) {
-                    SearchField("Titre, agent ou projet", query) { query = it }
+                    SearchField("Titre, agent ou projet", query) {
+                        query = it
+                        list.requestScrollToItem(0)
+                    }
                 }
             }
         }

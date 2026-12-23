@@ -301,6 +301,7 @@ class ArtifactSwipeTest {
         ArtifactsPanel(
             vm,
             listOf(files[0], note),
+            delete = {},
             sent =
                 listOf(
                     build.cairn.contracts.ChatAttachment(
@@ -314,7 +315,10 @@ class ArtifactSwipeTest {
     }
         .run {
             compose.onNodeWithText("cahier.zip", substring = true).assertExists()
+            compose.onNodeWithText("Vider les artifacts").assertExists()
             compose.onNodeWithText("Images").performClick()
+            // It would also take the files this filter hides.
+            compose.onNodeWithText("Vider les artifacts").assertDoesNotExist()
             compose.onNodeWithText(files[0].name).assertExists()
             compose.onNodeWithText("Notes.pdf").assertDoesNotExist()
             // A filter is about the agent's files.
