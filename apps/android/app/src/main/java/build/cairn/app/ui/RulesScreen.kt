@@ -199,7 +199,8 @@ fun RulesScreen(
                 if (account == vm.api.cacheScope) applyChange(saved, false)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                error = e.message.orEmpty()
+                // The list may be scrolled far from its top.
+                vm.notify(e.message.orEmpty().ifBlank { "Impossible de modifier la règle." })
             } finally {
                 toggling = false
             }

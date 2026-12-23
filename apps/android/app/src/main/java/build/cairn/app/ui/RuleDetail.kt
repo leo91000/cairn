@@ -2,6 +2,7 @@ package build.cairn.app.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -55,7 +56,6 @@ internal fun RuleDetailPanel(
     var page by rememberSaveable(rule.text("id")) { mutableStateOf(RulePage.Overview) }
     var latestTriggering by rememberSaveable(rule.text("id")) { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf("") }
     var deleting by remember { mutableStateOf(false) }
     var duplicateId by
         rememberSaveable(rule.text("id")) { mutableStateOf(java.util.UUID.randomUUID().toString()) }
@@ -65,13 +65,13 @@ internal fun RuleDetailPanel(
     fun run(work: suspend () -> Unit) {
         if (busy) return
         busy = true
-        error = ""
         scope.launch {
             try {
                 work()
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                error = e.message.orEmpty().ifBlank { "Impossible de modifier la règle." }
+                // The page may be scrolled far from its top.
+                vm.notify(e.message.orEmpty().ifBlank { "Impossible de modifier la règle." })
             } finally {
                 busy = false
             }
@@ -103,6 +103,7 @@ internal fun RuleDetailPanel(
         }
 
     val name = definition.text("name")
+    val scroll = rememberScrollState()
     if (page != RulePage.Overview) {
         BackHandler { page = RulePage.Overview }
         Column(Modifier.fillMaxSize()) {
@@ -125,7 +126,7 @@ internal fun RuleDetailPanel(
     Column(Modifier.fillMaxSize().testTag("rule-detail")) {
         SignalPageHeader(
             name,
-            "Version ${rule.text("version")} · créée par $creator",
+            "Version ${rule.text("version")}",
             back = back,
         ) {
             val disabled = blocks.any { it.text("kind") == "disabled" }
@@ -150,9 +151,8 @@ internal fun RuleDetailPanel(
                 delete = { deleting = true },
             )
         }
-        RuleBody {
-            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        RuleBody(scroll) {
             blocks.forEach { block ->
                 RuleBlockNotice(block) {
                     if (block.text("kind") == "budgetExhausted" && rule.allowed("liftBudget"))
@@ -203,6 +203,7 @@ internal fun RuleDetailPanel(
             SignalSection("Historique")
             key(latestTriggering) { RuleHistoryPanel(vm, id, openConversation) }
             SignalSection("Contenu")
+            Note("Créée par $creator")
             Column {
                 SignalRow(
                     "Voir le code",
@@ -225,8 +226,11 @@ internal fun RuleDetailPanel(
 }
 
 @Composable
-internal fun RuleBody(content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+internal fun RuleBody(
+    scroll: ScrollState = rememberScrollState(),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
         Column(
             Modifier.widthIn(max = 760.dp)
                 .fillMaxWidth()

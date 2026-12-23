@@ -151,6 +151,8 @@ class SignalJourneyTest {
 
     /** Rules beside [listedRules]: one per section of the page. */
     @Volatile private var otherRules = ""
+    /** The agents a rule may start. */
+    @Volatile private var schedulable = listOf(main, designer)
 
     private fun scheduled(id: String, name: String, inDays: Long, agent: Agent, cron: String) =
         """{"id":"$id","name":"$name","description":"","startedAgentIds":["${agent.id}"],"creatorAccountId":"${if (agent == main) "someone" else "fixture-account"}","version":3,"trigger":{"type":"clock","cron":"$cron","timezone":"UTC"},"blocks":[],"nextRun":${
@@ -342,7 +344,7 @@ class SignalJourneyTest {
                                         rootSchemaCatalog()
                                             .copy(
                                                 agents =
-                                                    listOf(main, designer).map {
+                                                    schedulable.map {
                                                         build.cairn.contracts.RuleCatalogAgent(
                                                             it.id,
                                                             it.name,
@@ -352,6 +354,9 @@ class SignalJourneyTest {
                                             )
                                     )
                                 )
+                            path == "/api/installations/fixture/api/hook-rules/clean/enabled" ->
+                                json("""{"error":"Limite de règles atteinte."}""")
+                                    .setResponseCode(409)
                             path == "/api/installations/fixture/api/hook-rules/reviews" ->
                                 json("""{"error":"Règle introuvable."}""").setResponseCode(404)
                             path == "/api/installations/fixture/api/hook-rules/validate" -> {
@@ -1843,6 +1848,75 @@ class SignalJourneyTest {
             waitTag("rule-detail")
             compose.runOnUiThread { pressBack() }
             waitText("Actives")
+        }
+    }
+
+    @Test
+    fun `a schedule being written survives the loss of its agent`() {
+        otherRules = ruleSections()
+        val restoration = StateRestorationTester(compose)
+        journey(restoration = restoration) {
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Règles").performClick()
+            waitText("Créer")
+            compose.onNodeWithText("Créer").performClick()
+            waitText("Programmer un agent")
+            compose.onNodeWithText("Programmer un agent").performClick()
+            waitTag("rule-schedule")
+            compose.onNodeWithText("Nom").performTextInput("Veille")
+            compose.onNodeWithText("Agent principal").performScrollTo().performClick()
+            compose.onNodeWithText("Designer").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithText("Agent principal").fetchSemanticsNodes().isEmpty()
+            }
+
+            schedulable = listOf(main)
+            restoration.emulateSavedInstanceStateRestore()
+            waitText("Agent principal")
+            compose.onNodeWithText("Veille").assertExists()
+            compose.onNodeWithText("Designer").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun `an alert opened over a rule leaves both without the dock`() {
+        otherRules = ruleSections()
+        journey {
+            fun settled() {
+                compose.waitUntil(15000) {
+                    compose.onAllNodesWithTag("rules-screen").fetchSemanticsNodes().size == 1
+                }
+                compose.waitForIdle()
+                compose.onNodeWithTag("dock").assertDoesNotExist()
+            }
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Règles").performClick()
+            waitText("Réponses aux avis")
+            compose.onNodeWithText("Réponses aux avis").performClick()
+            waitText("Règle introuvable.")
+            compose.runOnUiThread { notification = RULE_NOTIFICATION_TARGET_PREFIX + "deps" }
+            waitTag("rule-detail")
+            settled()
+            compose.runOnUiThread { pressBack() }
+            waitText("Règle introuvable.")
+            settled()
+        }
+    }
+
+    @Test
+    fun `a switch that fails says so wherever the rules are scrolled`() {
+        otherRules = ruleSections()
+        journey {
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Règles").performClick()
+            waitText("Toutes 6")
+            compose.onNodeWithText("Toutes 6").performClick()
+            waitText("Actives")
+            val rule = hasContentDescription("Activer Nettoyage des branches")
+            compose.onNodeWithTag("rules").performScrollToNode(rule)
+            compose.onNode(rule).performClick()
+            waitText("Limite de règles atteinte.")
+            compose.onNodeWithText("Limite de règles atteinte.").assertIsDisplayed()
         }
     }
 

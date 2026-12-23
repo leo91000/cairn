@@ -143,7 +143,7 @@ fun SearchScreen(
     val live = rememberLive(vm, state, "/chats/stream")
     var query by rememberSaveable { mutableStateOf("") }
     var scope by rememberSaveable { mutableStateOf<String?>(null) }
-    var rules by remember { mutableStateOf(emptyList<JsonObject>()) }
+    var rules by remember(vm.api.cacheScope) { mutableStateOf(emptyList<JsonObject>()) }
     LaunchedEffect(vm.api.cacheScope) {
         try {
             val output: JsonObject = vm.api.get("/hook-rules")

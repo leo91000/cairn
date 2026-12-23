@@ -494,8 +494,9 @@ private fun WorkspaceApp(
         backStack?.let { if (it.destination.route == NEW_CHAT_ROUTE) backdrop.shownBy(it.id) }
     }
     var focusedContent by remember(route) { mutableStateOf(false) }
-    var pageOpen by remember(route) { mutableStateOf(false) }
-    val focused = focusedContent || pageOpen || focusedRoute(route)
+    // The entries showing a page of their own: two of them can share a route.
+    val openPages = remember { mutableStateMapOf<String, Unit>() }
+    val focused = focusedContent || backStack?.id in openPages || focusedRoute(route)
     val selected = remember(backStack) { nav.openTab(route) }
     val backPress = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
     val conversations = rememberFilConversations(vm, state)
@@ -603,7 +604,6 @@ private fun WorkspaceApp(
     }
     CompositionLocalProvider(
         LocalFocusMode provides { focusedContent = it },
-        LocalPageOpen provides { pageOpen = it },
         LocalSnackbar provides snackbar,
         LocalAgentPortraits provides rememberAgentPortraits(vm, state),
         LocalFilSnapshot provides FilSnapshot(conversations),
@@ -853,27 +853,37 @@ private fun WorkspaceApp(
                                     entry.savedStateHandle
                                         .getStateFlow(SAVED_RULE, "")
                                         .collectAsStateWithLifecycle()
-                                RulesScreen(
-                                    vm,
-                                    state,
-                                    entry.arguments?.getString("rule").orEmpty(),
-                                    agent,
-                                    instance,
-                                    openConversation = { nav.navigate("chat/${segment(it)}") },
-                                    search = { nav.navigate("search") },
-                                    openAccount = {
-                                        nav.navigate("settings/account") { launchSingleTop = true }
-                                    },
-                                    openSettings = ::openSettings,
-                                    leave = { close(entry) },
-                                    savedRule = savedRule,
-                                    savedRuleShown = {
-                                        entry.savedStateHandle[SAVED_RULE] = ""
-                                    },
-                                ) { id ->
-                                    nav.navigate(
-                                        "rules/edit/${id.ifBlank { "new" }}?agent=${segment(agent)}&instance=${segment(instance)}"
-                                    )
+                                CompositionLocalProvider(
+                                    LocalPageOpen provides
+                                        { open ->
+                                            if (open) openPages[entry.id] = Unit
+                                            else openPages.remove(entry.id)
+                                        }
+                                ) {
+                                    RulesScreen(
+                                        vm,
+                                        state,
+                                        entry.arguments?.getString("rule").orEmpty(),
+                                        agent,
+                                        instance,
+                                        openConversation = { nav.navigate("chat/${segment(it)}") },
+                                        search = { nav.navigate("search") },
+                                        openAccount = {
+                                            nav.navigate("settings/account") {
+                                                launchSingleTop = true
+                                            }
+                                        },
+                                        openSettings = ::openSettings,
+                                        leave = { close(entry) },
+                                        savedRule = savedRule,
+                                        savedRuleShown = {
+                                            entry.savedStateHandle[SAVED_RULE] = ""
+                                        },
+                                    ) { id ->
+                                        nav.navigate(
+                                            "rules/edit/${id.ifBlank { "new" }}?agent=${segment(agent)}&instance=${segment(instance)}"
+                                        )
+                                    }
                                 }
                             }
                             composable(

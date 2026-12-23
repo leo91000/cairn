@@ -176,6 +176,9 @@ abstract class RulesCreationCases {
         // The last day stays: a week without any would never run.
         compose.onNodeWithContentDescription("dimanche").performClick().assertIsOn()
         compose.runOnIdle { assertEquals("30 7 * * 0", edited.get().cron) }
+        compose.onNodeWithText("Chaque jour").performClick()
+        compose.onNodeWithText("Chaque semaine").performClick()
+        compose.runOnIdle { assertEquals("30 7 * * 0", edited.get().cron) }
         compose.onNodeWithText("Cron").performClick()
         compose.onNodeWithText("Cron (cinq champs)").performTextReplacement("*/5 * * * *")
         compose.runOnIdle { assertEquals("*/5 * * * *", edited.get().cron) }

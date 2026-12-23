@@ -228,8 +228,17 @@ internal fun ClockScheduleFields(
             else clockPreset(cron)?.mode ?: ClockMode.Custom
         )
     }
-    val preset = clockPreset(cron) ?: ClockPreset(ClockMode.Daily, LocalTime.of(9, 0))
+    // The days stay known while another frequency is tried.
+    var days by remember {
+        mutableStateOf(
+            clockPreset(cron)?.takeIf { it.mode == ClockMode.Weekly }?.days
+                ?: setOf(DayOfWeek.MONDAY)
+        )
+    }
+    val preset =
+        (clockPreset(cron) ?: ClockPreset(ClockMode.Daily, LocalTime.of(9, 0))).copy(days = days)
     fun apply(next: ClockPreset) {
+        days = next.days
         cron = next.cron()
         update()
     }
@@ -343,13 +352,18 @@ internal fun ScheduleAgentPage(
     var error by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val creationId by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
+    // The catalog may have lost the agent since this page was saved.
+    LaunchedEffect(agent, catalog) {
+        if (catalog.agents.none { it.agentId == agent }) agent = catalog.agents.first().agentId
+    }
     val allowedProjects = state.agents.find { it.id == agent }?.access?.projects
     val projects = state.projects.filter { allowedProjects == null || it.id in allowedProjects }
     LaunchedEffect(agent, projects) {
         if (projects.none { it.id == project }) project = ""
     }
     val ready =
-        name.isNotBlank() &&
+        catalog.agents.any { it.agentId == agent } &&
+            name.isNotBlank() &&
             brief.isNotBlank() &&
             (trigger.cron?.isNotBlank() == true || (trigger.at ?: 0) > System.currentTimeMillis())
     BackHandler { if (!busy) dismiss() }
@@ -381,7 +395,7 @@ internal fun ScheduleAgentPage(
             }
             Column {
                 val agents = catalog.agents.map { it.agentId to it.name }
-                val agentName = agents.first { it.first == agent }.second
+                val agentName = agents.firstOrNull { it.first == agent }?.second.orEmpty()
                 PickRow("Agent", agentName, agents, { AgentAvatar(agentName, agent, 40.dp) }) {
                     agent = it
                 }
