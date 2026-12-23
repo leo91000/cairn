@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events'
 import {
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -20,6 +21,11 @@ import {
   vi,
 } from 'vitest'
 import { detectCaptchaFromMetadata, isCaptchaSelector } from '../../deploy/browser/lib/captcha.mjs'
+import {
+  displayEnvironment,
+  startVirtualDisplay,
+  writeChromePreferences,
+} from '../../deploy/browser/lib/display.mjs'
 import {
   isInside,
   parseEnvValue,
@@ -43,7 +49,7 @@ import {
   SecretRedactor,
 } from '../../deploy/browser/lib/redaction.mjs'
 import { readSecretReference, resolveChannelOrigin } from '../../deploy/browser/lib/secret-bridge.mjs'
-import { BrowserSession, fairShares, shareFrameText } from '../../deploy/browser/lib/session.mjs'
+import { fairShares, BrowserSession as ManagedBrowserSession, shareFrameText } from '../../deploy/browser/lib/session.mjs'
 import { createHandler } from '../../deploy/browser/mcp-server.mjs'
 import { BROWSER_TOOL_NAMES } from '../../deploy/browser/tools.mjs'
 
@@ -276,6 +282,13 @@ class FakePage extends EventEmitter {
   }
 }
 
+// These sessions use a fake browser: they need no virtual screen.
+class BrowserSession extends ManagedBrowserSession {
+  constructor(options) {
+    super({ startDisplay: async () => ({ env: { DISPLAY: ':99' }, stop() {} }), ...options })
+  }
+}
+
 class FakeContext extends EventEmitter {
   constructor(page) {
     super()
@@ -298,6 +311,7 @@ class FakeContext extends EventEmitter {
 
   async close() {
     this.closed = true
+    this.emit('close')
   }
 }
 
@@ -309,6 +323,8 @@ describe('patchright browser MCP helpers', () => {
       await mkdir(path.join(source, 'Default/Network'), { recursive: true })
       await mkdir(path.join(source, 'Default/Cache'), { recursive: true })
       await mkdir(path.join(source, 'Crashpad'), { recursive: true })
+      await mkdir(path.join(source, 'Default/Web Applications/Manifest Resources/app/Icons'), { recursive: true })
+      await writeFile(path.join(source, 'Default/Web Applications/Manifest Resources/app/Icons/256.png'), 'preinstalled')
       await writeFile(path.join(source, 'Local State'), '{"os_crypt":{}}')
       await writeFile(path.join(source, 'Default/Network/Cookies'), 'cookie-db-bytes')
       await writeFile(path.join(source, 'Default/Cache/data_0'), 'huge-cache')
@@ -599,6 +615,96 @@ describe('patchright browser MCP helpers', () => {
     await expect(stat(launchedDir)).rejects.toThrow()
   })
 
+  it('opens Chrome in a real window on a private virtual screen, and stops the screen with it', async () => {
+    const launches = []
+    const stopped = []
+    let failLaunch = false
+    let startDisplay = async () => ({ env: { DISPLAY: ':42' }, stop: () => stopped.push(':42') })
+    const session = new ManagedBrowserSession({
+      syncEnabled: false,
+      startDisplay: () => startDisplay(),
+      loadChromium: async () => ({
+        async launchPersistentContext(userDataDir, options) {
+          launches.push({ options, preferences: JSON.parse(await readFile(path.join(userDataDir, 'Default/Preferences'), 'utf8')) })
+          if (failLaunch)
+            throw new Error('Chrome crashed')
+          return new FakeContext(new FakePage())
+        },
+      }),
+    })
+
+    const opened = await session.navigate({ url: 'https://portal.example.test/' })
+    expect(opened.displayWarning).toBeUndefined()
+    expect(launches[0].options).toMatchObject({ headless: false, viewport: null, env: { DISPLAY: ':42' } })
+    expect(launches[0].options.executablePath).toMatch(/deploy\/browser\/chrome\/chrome$/)
+    expect(launches[0].options.args).toEqual(['--password-store=basic', '--mute-audio', '--window-position=0,0', '--window-size=1440,900'])
+    expect(launches[0].preferences).toMatchObject({ printing: { enabled: false }, plugins: { always_open_pdf_externally: true } })
+    expect(stopped).toEqual([])
+    await session.close()
+    expect(stopped).toEqual([':42'])
+
+    failLaunch = true
+    await expect(session.navigate({ url: 'https://portal.example.test/' })).rejects.toThrow('Chrome crashed')
+    expect(stopped).toEqual([':42', ':42'])
+
+    // A machine without Xvfb keeps a working browser, and the agent is told what it loses.
+    failLaunch = false
+    startDisplay = async () => {
+      throw new Error('Xvfb is not installed')
+    }
+
+    const headless = await session.navigate({ url: 'https://portal.example.test/' })
+    expect(headless.displayWarning).toContain('Xvfb is not installed')
+    expect(launches.at(-1).options).toMatchObject({ headless: true, viewport: null })
+    expect(launches.at(-1).options.env).toBeUndefined()
+    await session.close()
+  })
+
+  it('never reaches the desktop of the machine it runs on', () => {
+    const env = displayEnvironment({
+      PATH: '/usr/bin',
+      DISPLAY: ':0',
+      WAYLAND_DISPLAY: 'wayland-0',
+      WAYLAND_SOCKET: '5',
+      XDG_SESSION_TYPE: 'wayland',
+      XAUTHORITY: '/home/person/.Xauthority',
+      DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
+    }, 42, '/tmp/private/Xauthority')
+    expect(env).toEqual({
+      PATH: '/usr/bin',
+      DISPLAY: ':42',
+      XDG_SESSION_TYPE: 'x11',
+      XAUTHORITY: '/tmp/private/Xauthority',
+      DBUS_SESSION_BUS_ADDRESS: 'disabled:',
+    })
+  })
+
+  it('reports why a virtual screen cannot start and leaves nothing behind', async () => {
+    const displays = async () => (await readdir(os.tmpdir())).filter(name => name.startsWith('cairn-browser-display-'))
+    const before = await displays()
+    await expect(startVirtualDisplay({ command: '/nonexistent/Xvfb' })).rejects.toThrow('Xvfb is not installed')
+    await expect(startVirtualDisplay({ command: 'false' })).rejects.toThrow('Xvfb exited with status 1')
+    expect(await displays()).toEqual(before)
+  })
+
+  it('keeps the saved Chrome preferences it does not manage', async () => {
+    const profile = await mkdtemp(path.join(os.tmpdir(), 'cairn-preferences-'))
+    const file = path.join(profile, 'Default/Preferences')
+    try {
+      await mkdir(path.dirname(file))
+      await writeFile(file, JSON.stringify({ printing: { enabled: true, sticky: 1 }, profile: { name: 'Agent' } }))
+      await writeChromePreferences(profile)
+      expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({
+        printing: { enabled: false, sticky: 1 },
+        plugins: { always_open_pdf_externally: true },
+        profile: { name: 'Agent' },
+      })
+    }
+    finally {
+      await rm(profile, { recursive: true, force: true })
+    }
+  })
+
   it('bundles the native browser archive with SHA-256 manifest', async () => {
     const { execFileSync } = await import('node:child_process')
     const { createNativeBrowserArchive } = await import('../../deploy/nodes/bundle-native-browser.mjs')
@@ -607,10 +713,10 @@ describe('patchright browser MCP helpers', () => {
     const outPrefix = path.join(root, 'native-browser')
     try {
       await mkdir(path.join(src, 'lib'), { recursive: true })
-      await mkdir(path.join(src, 'browsers/chromium-1234'), { recursive: true })
+      await mkdir(path.join(src, 'chrome'), { recursive: true })
       await writeFile(path.join(src, 'mcp-server.mjs'), 'console.log("ok")\n')
       await writeFile(path.join(src, 'lib/session.mjs'), 'export const ok = true\n')
-      await writeFile(path.join(src, 'browsers/chromium-1234/chrome'), '#!/bin/sh\n', { mode: 0o755 })
+      await writeFile(path.join(src, 'chrome/chrome'), '#!/bin/sh\n', { mode: 0o755 })
 
       const archive = await createNativeBrowserArchive(src, outPrefix, '1.66.1')
 
@@ -623,7 +729,7 @@ describe('patchright browser MCP helpers', () => {
       expect(manifest.version).toBe(1)
       expect(manifest.patchright).toBe('1.66.1')
       expect(manifest.files.map(file => file.path)).toEqual([
-        'browsers/chromium-1234/chrome',
+        'chrome/chrome',
         'lib/session.mjs',
         'mcp-server.mjs',
       ])
@@ -1519,10 +1625,10 @@ describe('patchright browser MCP helpers', () => {
     try {
       const src = path.join(tmp, 'src')
       await mkdir(path.join(src, 'lib'), { recursive: true })
-      await mkdir(path.join(src, 'browsers', 'chromium-1200'), { recursive: true })
+      await mkdir(path.join(src, 'chrome'), { recursive: true })
       await writeFile(path.join(src, 'mcp-server.mjs'), 'console.log("ok")\n')
       await writeFile(path.join(src, 'lib', 'a.mjs'), 'export const a = 1\n')
-      await writeFile(path.join(src, 'browsers', 'chromium-1200', 'chrome'), 'bin\n')
+      await writeFile(path.join(src, 'chrome', 'chrome'), 'bin\n')
       const out1 = path.join(tmp, 'b1')
       const out2 = path.join(tmp, 'b2')
       await createNativeBrowserArchive(src, out1, '1.66.1')
@@ -1538,7 +1644,7 @@ describe('patchright browser MCP helpers', () => {
   })
 
   it('enforces authority on network/page-errors/saveSession, redacts split OTPs, requires tmpfs, and reports CAPTCHA inspection errors without blocking', async () => {
-    const { BrowserSession, resolveVolatileProfileRoot } = await import('../../deploy/browser/lib/session.mjs')
+    const { resolveVolatileProfileRoot } = await import('../../deploy/browser/lib/session.mjs')
     const { inspectPageCaptcha } = await import('../../deploy/browser/lib/captcha.mjs')
 
     // 1. resolveVolatileProfileRoot refuses disk-backed Linux storage and accepts tmpfs.
@@ -1741,7 +1847,6 @@ describe('patchright browser MCP helpers', () => {
   })
 
   it('catches common human-verification wording + child frames, refuses unmasked screenshots, allows keyboard text in any field, and clears diagnostics on close', async () => {
-    const { BrowserSession } = await import('../../deploy/browser/lib/session.mjs')
     const { detectCaptchaFromMetadata, inspectPageCaptcha } = await import('../../deploy/browser/lib/captcha.mjs')
 
     // 1. Common human-verification phrases must all trigger detection.

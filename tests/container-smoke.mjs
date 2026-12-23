@@ -89,8 +89,9 @@ async function main() {
       opencode: 'OPENCODE_VERSION',
       antigravity: 'ANTIGRAVITY_VERSION',
       patchright: 'PATCHRIGHT_VERSION',
+      chrome: 'CHROME_VERSION',
     })) {
-      assert.match(version.tools[tool] ?? '', /^\d+\.\d+\.\d+$/, `${tool} version is recorded`)
+      assert.match(version.tools[tool] ?? '', tool === 'chrome' ? /^\d+(?:\.\d+){3}$/ : /^\d+\.\d+\.\d+$/, `${tool} version is recorded`)
       if (process.env[variable])
         assert.equal(version.tools[tool], process.env[variable], `${tool} is the resolved release`)
     }
@@ -109,7 +110,8 @@ async function main() {
     const nativeBrowser = (await docker('exec', name, 'python3', '-c', 'import json,zipfile; print(json.dumps(json.loads(zipfile.ZipFile("/opt/cairn-native-browser.zip").read("manifest.json"))))')).stdout
     const nativeBrowserManifest = JSON.parse(nativeBrowser)
     assert.equal(nativeBrowserManifest.patchright, version.tools.patchright, 'native browser bundle matches Patchright version')
-    assert.ok(nativeBrowserManifest.files.some(file => file.path === 'mcp-server.mjs'), 'native browser bundle contains MCP server')
+    for (const file of ['mcp-server.mjs', 'chrome/chrome'])
+      assert.ok(nativeBrowserManifest.files.some(entry => entry.path === file), `native browser bundle contains ${file}`)
     assert.equal(typeof version.commit, 'string')
     const expectedCommit = process.env.SMOKE_COMMIT || process.env.GITHUB_SHA
     if (expectedCommit)

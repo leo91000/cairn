@@ -4,8 +4,9 @@ Every application CI run, including tag releases, uses
 `node scripts/release/cli-updates.mjs build-versions` to resolve the agent tool versions
 before deciding whether to reuse an image. It prints JSON and, when
 `GITHUB_OUTPUT` is set, appends the exact `codex`, `gh`, `claude`, `opencode` and
-`antigravity` outputs consumed by `ci.yaml`, plus `antigravity-url` and
-`antigravity-sha512`, the archive the image installs.
+`antigravity`, `patchright` and `chrome` outputs consumed by `ci.yaml`, plus the
+archives the image installs: `antigravity-url` and `antigravity-sha512`,
+`chrome-url` and `chrome-sha256`.
 
 | Tool | Official source | Channel | Native check in CI |
 | --- | --- | --- | --- |
@@ -13,7 +14,8 @@ before deciding whether to reuse an image. It prints JSON and, when
 | Claude Code | npm `@anthropic-ai/claude-code` | dist-tag `latest` | catalog, usage, turn, resumption, plan-turn boundary, side questions |
 | OpenCode | npm `@opencode/cli` | dist-tag `latest` | catalog, turn, resumption |
 | Antigravity | Google updater manifest `linux_amd64.json` | current release only | `tests/antigravity.rs` |
-| Patchright | npm `patchright` | dist-tag `latest` | `scripts/tests/browser-mcp.test.mjs`, `tests/patchright-smoke.mjs` (offline Chromium MCP in `tests/container-smoke.mjs`) |
+| Patchright | npm `patchright` | dist-tag `latest` | `scripts/tests/browser-mcp.test.mjs`, `tests/patchright-smoke.mjs` (offline browser MCP in `tests/container-smoke.mjs`) |
+| Google Chrome | Google APT index `dl.google.com/linux/chrome/deb` | `google-chrome-stable`, current release only | `tests/patchright-smoke.mjs` |
 | GitHub CLI | GitHub `cli/cli` latest release | not draft or prerelease | none |
 
 Tools configured with a dist-tag follow it into new minor and major releases.
@@ -47,7 +49,11 @@ release at or after `antigravity::MINIMUM` (1.5.14). The URL must be the officia
 the digest must be a SHA-512. Anything else fails the `resolve` job. The image is
 built for linux/amd64 only, so the arm64 manifest is not read.
 
-Each resolved version must be a plain `MAJOR.MINOR.PATCH` release, so prereleases
+Google Chrome is the browser Patchright drives. Its APT index names the current
+stable package with its SHA-256; only that official amd64 package is accepted.
+Its version has four components.
+
+Each other resolved version must be a plain `MAJOR.MINOR.PATCH` release, so prereleases
 and snapshots are rejected, and must not be deprecated on npm. A missing channel,
 an unreachable registry, malformed metadata, a prerelease, or a deprecated channel
 release fails the `resolve` job before any build, and its error names the source
@@ -58,15 +64,15 @@ resolved one, and back.
 
 There are no default agent tool versions in the Dockerfile. CI passes the resolved
 `CODEX_VERSION`, `GH_VERSION`, `CLAUDE_VERSION`, `OPENCODE_VERSION`, `ANTIGRAVITY_VERSION`
-and `PATCHRIGHT_VERSION` build arguments, with `ANTIGRAVITY_URL` and
-`ANTIGRAVITY_SHA512`. The image build installs each tool at that exact version and
+`PATCHRIGHT_VERSION` and `CHROME_VERSION` build arguments, with `ANTIGRAVITY_URL`,
+`ANTIGRAVITY_SHA512`, `CHROME_URL` and `CHROME_SHA256`. The image build installs each tool at that exact version and
 fails unless its `--version` output matches (and for Patchright, its installed npm
-package version matches and Chromium is preinstalled in `/opt/cairn-browser/browsers`).
+package version matches). Google Chrome is extracted into `/opt/cairn-browser/chrome`.
 Native nodes also receive a separate content-addressed browser bundle
 `/opt/cairn-native-browser.zip` (within 1 GiB extracted and 512 MiB downloaded),
 cached independently of `/opt/cairn-native-tools.zip` so coding-agent updates do not
-re-download Chromium ([ADR-0101](adr/0101-patchright-browser-for-agents.md)). The Antigravity archive must match
-its SHA-512 first. The image records the versions as
+re-download the browser ([ADR-0101](adr/0101-patchright-browser-for-agents.md)). The Antigravity and
+Chrome archives must match their digest first. The image records the versions as
 `APP_*_VERSION`. `/health` reports them under `tools`. The container smoke test
 checks that they equal the versions CI resolved. Native node bundles
 (`deploy/nodes/bundle-native-tools.mjs`) refuse an executable whose version

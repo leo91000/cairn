@@ -1,4 +1,4 @@
-// Patchright Chromium session manager for Cairn's cairn_browser MCP server.
+// Patchright Google Chrome session manager for Cairn's cairn_browser MCP server.
 // - Persistent encrypted profile synced via Cairn's private run channel.
 // - No console log capture (Patchright disables Console.enable).
 // - Automatic CAPTCHA / human-verification detection reported to the agent so it can solve challenges.
@@ -23,6 +23,12 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { inspectPageCaptcha } from './captcha.mjs'
+import {
+  CHROME_EXECUTABLE,
+  SCREEN,
+  startVirtualDisplay,
+  writeChromePreferences,
+} from './display.mjs'
 import {
   createDownloadStaging,
   MAX_DOWNLOAD_BYTES,
@@ -109,43 +115,42 @@ function isSandboxLaunchError(error) {
   return /no usable sandbox|suid sandbox|user namespace|apparmor|setuid|zygote|operation not permitted|eperm|clone/i.test(message)
 }
 
-function buildLaunchOptions(noSandbox, downloadsPath) {
-  const launchOptions = {
-    headless: true,
+function buildLaunchOptions(noSandbox, downloadsPath, display) {
+  return {
+    headless: !display,
+    executablePath: CHROME_EXECUTABLE,
     acceptDownloads: true,
     ...(downloadsPath ? { downloadsPath } : {}),
-    viewport: { width: 1280, height: 800 },
+    // The page fills Chrome's own window instead of emulating a screen size.
+    viewport: null,
+    ...(display ? { env: display.env } : {}),
+    chromiumSandbox: !noSandbox,
+    // Patchright already passes the switches it needs. Every extra switch makes this
+    // Chrome less ordinary, so keep only what Cairn depends on.
     args: [
-      '--disable-blink-features=AutomationControlled',
-      '--disable-dev-shm-usage',
+      // The encrypted profile moves between machines: a desktop keyring would make its
+      // cookies unreadable elsewhere.
       '--password-store=basic',
-      // Like desktop Chrome, keep cross-site frames in their own process: a third-party
-      // frame that blocks its thread must not freeze the main page.
-      '--site-per-process',
+      // A headless browser is silent; one with a window would play on the machine's speakers.
+      '--mute-audio',
+      // Without a window manager Chrome opens a narrow window: fill the virtual screen.
+      '--window-position=0,0',
+      `--window-size=${SCREEN.width},${SCREEN.height}`,
     ],
   }
-  if (noSandbox) {
-    launchOptions.chromiumSandbox = false
-    launchOptions.args.push('--no-sandbox', '--disable-setuid-sandbox')
-  }
-  else {
-    launchOptions.chromiumSandbox = true
-  }
-
-  return launchOptions
 }
 
-async function launchPersistentContextWithFallback(chromium, userDataDir, downloadsPath) {
+async function launchPersistentContextWithFallback(chromium, userDataDir, downloadsPath, display) {
   const disableSandbox = shouldDisableSandbox()
   try {
-    return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(disableSandbox, downloadsPath))
+    return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(disableSandbox, downloadsPath, display))
   }
   catch (error) {
     if (!disableSandbox && process.env.CAIRN_BROWSER_NO_SANDBOX !== '0' && isSandboxLaunchError(error)) {
       // Inside Cairn's microVM or native enclave isolation, hosts without SUID sandbox
       // or unprivileged userns (e.g. Ubuntu 24.04 AppArmor) require disabling Chromium's
       // inner sandbox.
-      return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(true, downloadsPath))
+      return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(true, downloadsPath, display))
     }
 
     throw error
@@ -527,6 +532,8 @@ function validateSecretSource(secret) {
 export class BrowserSession {
   constructor(options = {}) {
     this.loadChromium = options.loadChromium || loadPatchright
+    this.startDisplay = options.startDisplay || startVirtualDisplay
+    this.displayWarning = null
     this.syncEnabled = options.syncEnabled ?? true
     this.volatileRoot = options.volatileRoot || null
     this.profileOps = options.profileOps || {
@@ -911,6 +918,34 @@ export class BrowserSession {
     }
   }
 
+  // Each Chrome gets its own virtual screen, which disappears with it.
+  async launchContext(userDataDir) {
+    const chromium = await this.loadChromium()
+    const downloadsPath = await this.prepareDownloadStaging()
+    await writeChromePreferences(userDataDir)
+
+    let display = null
+    this.displayWarning = null
+    try {
+      display = await this.startDisplay()
+    }
+    catch (error) {
+      // A native node may not provide Xvfb: keep the browser usable and say what is lost.
+      this.displayWarning = `Chrome runs headless because no virtual screen is available (${error.message}). Sites that block automated browsers may refuse it. Install Xvfb on this machine.`
+      process.stderr.write(`cairn_browser: ${this.displayWarning}\n`)
+    }
+
+    try {
+      const context = await launchPersistentContextWithFallback(chromium, userDataDir, downloadsPath, display)
+      context.on('close', () => display?.stop())
+      return context
+    }
+    catch (error) {
+      display?.stop()
+      throw error
+    }
+  }
+
   async ensureOpen() {
     if (this.context) {
       await this.checkAuthority()
@@ -939,8 +974,7 @@ export class BrowserSession {
       await this.checkAuthority()
       let context = null
       try {
-        const chromium = await this.loadChromium()
-        context = await launchPersistentContextWithFallback(chromium, this.userDataDir, await this.prepareDownloadStaging())
+        context = await this.launchContext(this.userDataDir)
         context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
         await restoreSessionCookies(context, this.userDataDir)
         await this.installPageErrorHook(context)
@@ -983,8 +1017,7 @@ export class BrowserSession {
           await unpackProfileArchive(pulled.archive, userDataDir)
       }
 
-      const chromium = await this.loadChromium()
-      context = await launchPersistentContextWithFallback(chromium, userDataDir, await this.prepareDownloadStaging())
+      context = await this.launchContext(userDataDir)
       context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
       await restoreSessionCookies(context, userDataDir)
       await this.installPageErrorHook(context)
@@ -1506,6 +1539,7 @@ export class BrowserSession {
       title: await page.title().catch(() => ''),
       status: response ? response.status() : null,
       ...(captcha ? { humanVerification: captcha } : {}),
+      ...(this.displayWarning ? { displayWarning: this.displayWarning } : {}),
     })
   }
 
@@ -2467,8 +2501,7 @@ export class BrowserSession {
 
     const failedTabs = []
     try {
-      const chromium = await this.loadChromium()
-      this.context = await launchPersistentContextWithFallback(chromium, this.userDataDir, await this.prepareDownloadStaging())
+      this.context = await this.launchContext(this.userDataDir)
       this.context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
       await restoreSessionCookies(this.context, this.userDataDir)
       await this.installPageErrorHook(this.context)

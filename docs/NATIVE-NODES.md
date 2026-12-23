@@ -299,13 +299,18 @@ add to these intervals.
 and reload the supervisor using steps 1 and 2 below, once the manager serves
 the updated script. A runtime update alone leaves the supervisor unchanged.
 **Managed browser runtime prerequisites**: the supervisor qualifies the
-extracted Patchright Chromium binary under `cairn-workload` via
+extracted Google Chrome binary under `cairn-workload` via
 `cairn browser-mcp --check` before activating a release. Native Linux hosts must
-provide standard Chromium runtime shared libraries (`libnss3`, `libnspr4`,
+provide standard Chrome runtime shared libraries (`libnss3`, `libnspr4`,
 `libatk1.0-0`, `libatk-bridge2.0-0`, `libcups2`, `libdrm2`, `libxkbcommon0`,
 `libxcomposite1`, `libxdamage1`, `libxfixes3`, `libxrandr2`, `libgbm1`,
 `libpango-1.0-0`, `libcairo2`, and `libasound2` or `libasound2t64`). If any
 library is missing, enrollment or update fails explicitly during qualification.
+Install Xvfb as well (`xvfb` on Debian and Ubuntu, `xorg-server-xvfb` on Arch,
+`xorg-x11-server-Xvfb` on Fedora). It gives Chrome a private virtual screen, so no
+window appears on the machine. Without it the node still updates, but Chrome runs
+headless, sites that block automated browsers may refuse it, and
+`browser_navigate` reports `displayWarning`.
 
 The combined tool and managed browser bundles require native host protocol 4. If an authenticated
 supervisor omits `nativeHostProtocol` or reports an incompatible protocol,

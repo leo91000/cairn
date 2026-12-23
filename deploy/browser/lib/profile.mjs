@@ -45,6 +45,8 @@ const EXCLUDED_DIR_NAMES = new Set([
   'OptimizationHints',
   'WidevineCdm',
   'MEIPreload',
+  // Icons of the web apps Google Chrome preinstalls in every profile.
+  'Manifest Resources',
   'CertificateRevocation',
   'FileTypePolicies',
   'OriginTrials',

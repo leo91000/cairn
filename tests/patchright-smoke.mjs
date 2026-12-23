@@ -17,8 +17,10 @@ import { createInterface } from 'node:readline'
 
 // Offline end-to-end Patchright MCP smoke executed inside the built container image.
 // Verifies:
-// 1. Missing run token refuses to start Chromium (managed capability enforcement).
-// 2. Preinstalled Patchright + Chromium launches offline overriding external PLAYWRIGHT_BROWSERS_PATH.
+// 1. Missing run token refuses to start Chrome (managed capability enforcement).
+// 2. The bundled Google Chrome opens a real window on a private virtual screen, whatever
+//    PLAYWRIGHT_BROWSERS_PATH says, prints without blocking the page, removes its screen on
+//    exit, and falls back to headless with a warning when Xvfb is missing.
 // 3. Snapshot masking of password/OTP values, hidden content and href secrets.
 // 4. Arbitrary browser_evaluate under strict CSP in the isolated and main worlds
 //    (main world reads page globals), with known Cairn secrets masked.
@@ -50,6 +52,7 @@ async function main() {
   let storedArchive = null
   let storedRevision = null
   let activeLease = null
+  let upload = null
   let heartbeats = 0
   const secretReads = []
   const totpReference = 'op://Smoke/Portal/one-time password?attribute=otp'
@@ -102,13 +105,34 @@ async function main() {
         return
       }
 
+      if (body.action === 'pull_chunk') {
+        const slice = storedArchive.subarray(body.offset, body.offset + 256 * 1024)
+        const nextOffset = body.offset + slice.length
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: slice.toString('base64'), nextOffset: nextOffset < storedArchive.length ? nextOffset : null }))
+        return
+      }
+
+      if (body.action === 'push_start') {
+        upload = { id: randomUUID(), chunks: [], sha256: body.sha256 }
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ uploadId: upload.id }))
+        return
+      }
+
+      if (body.action === 'push_chunk') {
+        assert.equal(body.uploadId, upload.id)
+        upload.chunks.push(Buffer.from(body.data, 'base64'))
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }))
+        return
+      }
+
       if (body.action === 'push_commit') {
         if (body.leaseId !== activeLease) {
           res.writeHead(409, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Lease lost' }))
           return
         }
 
-        storedArchive = Buffer.from(body.data, 'base64')
+        storedArchive = body.uploadId ? Buffer.concat(upload.chunks) : Buffer.from(body.data, 'base64')
+        assert.equal(createHash('sha256').update(storedArchive).digest('hex'), body.uploadId ? upload.sha256 : body.sha256)
         storedRevision = randomUUID()
         if (body.release)
           activeLease = null
@@ -367,10 +391,11 @@ async function main() {
 
     if (req.url === '/blocked-frames-late-content') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      // Distinct sites, so each blocked frame runs in its own process.
+      // Distinct sites, so each frame runs in its own process. The healthy one also avoids
+      // the site of the previous blocked page, which Chrome keeps in its back/forward cache.
       const framePort = new URL(crossOriginUrl).port
       const blocked = Array.from({ length: 3 }, (_, index) => `http://site${index}.localhost:${framePort}/blocked-widget`)
-      const healthy = `${crossOriginUrl}/late-widget`
+      const healthy = `http://healthy.localhost:${framePort}/late-widget`
       res.end(`<!doctype html><title>Late Content</title><script>setTimeout(() => { for (const src of ${JSON.stringify([...blocked, healthy])}) { const frame = document.createElement('iframe'); frame.src = src; frame.style = 'width:200px;height:100px'; document.body.append(frame) } }, 100); window.showLate = () => setTimeout(() => { const late = document.createElement('p'); late.id = 'late-main'; late.textContent = 'main ready now'; document.body.append(late) }, 300)</script>`)
       return
     }
@@ -507,13 +532,16 @@ async function main() {
   await new Promise(resolve => crossOrigin.listen(0, '::', resolve))
   crossOriginUrl = `http://localhost:${crossOrigin.address().port}`
   const binary = process.env.CAIRN_BIN || 'cairn'
+  const temporaryDir = await mkdtemp(path.join(os.tmpdir(), 'cairn-smoke-tmp-'))
+  const displayDirectories = async () => (await readdir(temporaryDir)).filter(name => name.startsWith('cairn-browser-display-'))
 
   function spawnMcp(extraEnv = {}) {
     const childEnv = {
       ...process.env,
       CAIRN_BROWSER_NO_SANDBOX: '1',
-      // Verify cairn browser-mcp overrides project-level PLAYWRIGHT_BROWSERS_PATH with its own bundle.
+      // A project's own Playwright browsers never replace the bundled Chrome.
       PLAYWRIGHT_BROWSERS_PATH: '/nonexistent/project-playwright',
+      TMPDIR: temporaryDir,
       ...extraEnv,
     }
     if (!('CAIRN_MCP_ORIGIN' in extraEnv))
@@ -570,7 +598,7 @@ async function main() {
   }
 
   try {
-    // 0. Native-node readiness self-check (`cairn browser-mcp --check`) must verify Chromium offline.
+    // 0. Native-node readiness self-check (`cairn browser-mcp --check`) must verify Chrome offline.
     const selfCheck = spawn(binary, ['browser-mcp', '--check'], {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: '/nonexistent/project-playwright' },
@@ -601,6 +629,24 @@ async function main() {
 
       const nav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/login` } })
       assert.equal(nav.result?.isError, undefined, `browser_navigate succeeded: ${JSON.stringify(nav)}`)
+      assert.equal(nav.result.structuredContent.displayWarning, undefined, 'Chrome has a virtual screen')
+      assert.equal((await displayDirectories()).length, 1, 'the virtual screen is private to the session')
+      const windowState = await session1.rpc('tools/call', {
+        name: 'browser_evaluate',
+        arguments: { expression: '() => { window.print(); return { agent: navigator.userAgent, brands: navigator.userAgentData?.brands.map(brand => brand.brand), automated: navigator.webdriver, width: innerWidth, chrome: outerHeight - innerHeight, screen: [screen.width, screen.height] } }' },
+      })
+      const page = windowState.result?.structuredContent?.result
+      assert.ok(page, `window.print() must not block the page: ${JSON.stringify(windowState)}`)
+      assert.match(page.agent, / Chrome\//, 'sites see desktop Chrome')
+      assert.equal(page.automated, false)
+      assert.deepEqual(page.screen, [1440, 900])
+      assert.ok(page.width > 1400, `the window fills the screen: ${page.width}`)
+      assert.ok(page.chrome > 0, 'the window has a browser frame')
+
+      // A windowed Chrome restores earlier pages from its back/forward cache.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
+      const back = await session1.rpc('tools/call', { name: 'browser_history', arguments: { action: 'back' } })
+      assert.match(back.result?.structuredContent?.url ?? '', /\/login$/, `browser_history returns to the cached page: ${JSON.stringify(back)}`)
 
       const snap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
       assert.equal(snap.result?.isError, undefined, `browser_snapshot succeeded: ${JSON.stringify(snap)}`)
@@ -1132,13 +1178,31 @@ async function main() {
         await new Promise(resolve => session2.child.once('exit', resolve))
     }
 
-    process.stdout.write('Patchright offline MCP smoke passed (run-token guard, snapshot masking, strict-CSP browser_evaluate in both worlds, popup/new-tab reporting, multi-tab save restore, downloads and uploads, one-time codes and secret fills, CAPTCHA and cross-origin child-frame solving regressions, SIGTERM persist + cross-session cookie restore).\n')
+    assert.deepEqual(await displayDirectories(), [], 'every virtual screen stops with its browser')
+
+    // Node's own directory holds the server's runtime but not Xvfb.
+    const headless = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken, PATH: path.dirname(process.execPath) })
+    try {
+      await headless.rpc('initialize', { protocolVersion: '2025-03-26' })
+      const degraded = await headless.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
+      assert.equal(degraded.result?.isError, undefined, `Chrome opens without Xvfb: ${JSON.stringify(degraded)}`)
+      assert.match(degraded.result.structuredContent.displayWarning ?? '', /Xvfb is not installed/)
+    }
+    finally {
+      headless.rl.close()
+      headless.child.stdin.end()
+      if (headless.child.exitCode === null && headless.child.signalCode === null)
+        await new Promise(resolve => headless.child.once('exit', resolve))
+    }
+
+    process.stdout.write('Patchright offline MCP smoke passed (run-token guard, windowed Chrome on a private virtual screen, headless fallback, snapshot masking, strict-CSP browser_evaluate in both worlds, popup/new-tab reporting, multi-tab save restore, downloads and uploads, one-time codes and secret fills, CAPTCHA and cross-origin child-frame solving regressions, SIGTERM persist + cross-session cookie restore).\n')
   }
   finally {
     server.close()
     crossOrigin.close()
     await rm(downloadDir, { recursive: true, force: true })
     await rm(uploadDir, { recursive: true, force: true })
+    await rm(temporaryDir, { recursive: true, force: true })
   }
 }
 

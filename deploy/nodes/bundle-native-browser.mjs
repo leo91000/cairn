@@ -98,8 +98,8 @@ export async function createNativeBrowserArchive(sourceDir, outputPrefix, patchr
   const collected = await collectFiles(sourceDir)
   if (!collected.some(entry => entry.path === 'mcp-server.mjs'))
     throw new Error('Browser bundle is missing mcp-server.mjs.')
-  if (!collected.some(entry => entry.path.startsWith('browsers/')))
-    throw new Error('Browser bundle is missing Chromium binaries under browsers/.')
+  if (!collected.some(entry => entry.path === 'chrome/chrome'))
+    throw new Error('Browser bundle is missing Google Chrome under chrome/.')
 
   const manifestFiles = collected.map(({
     path: filePath,
