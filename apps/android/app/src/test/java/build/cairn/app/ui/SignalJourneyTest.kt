@@ -13,9 +13,12 @@ import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.*
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -133,6 +136,19 @@ class SignalJourneyTest {
 
     private fun json(body: String) =
         MockResponse().setHeader("Content-Type", "application/json").setBody(body)
+
+    /**
+     * Each journey opens two clients. Their idle threads would otherwise last a minute, and enough
+     * journeys in a row reach the machine's thread limit: a request then never gets its answer.
+     */
+    private fun briefClient() =
+        OkHttpClient.Builder()
+            .dispatcher(
+                okhttp3.Dispatcher(
+                    ThreadPoolExecutor(0, Int.MAX_VALUE, 1, TimeUnit.SECONDS, SynchronousQueue())
+                )
+            )
+            .build()
 
     private fun journey(
         claudeConnected: Boolean = true,
@@ -284,12 +300,15 @@ class SignalJourneyTest {
                         }
                     }
                 }
+            val vault = MemoryVault()
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    MemoryVault(),
+                    vault,
                     beaconOrigin = "",
-                )
+                ) { origin, installationId ->
+                    CairnApi(origin, vault, briefClient(), installationId)
+                }
             compose.setContent {
                 LaunchedEffect(Unit) {
                     vm.state.first { it.ready }
