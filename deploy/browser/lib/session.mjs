@@ -1387,16 +1387,10 @@ export class BrowserSession {
       if (!element)
         return 'hidden'
       const ownVisible = await withTimeout(element.evaluate((el) => {
-        let node = el
-        while (node) {
-          if (node.hidden)
-            return false
-          const style = window.getComputedStyle(node)
-          if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')
-            return false
-          node = node.parentElement
-        }
-
+        // Computed visibility already includes inheritance and an iframe made visible again
+        // inside a hidden wrapper; display:none anywhere above leaves an empty rectangle.
+        if (window.getComputedStyle(el).visibility !== 'visible')
+          return false
         const rect = el.getBoundingClientRect()
         return rect.width > 0 && rect.height > 0
       }), FRAME_EVALUATION_TIMEOUT_MS, 'Frame visibility check')

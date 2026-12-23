@@ -357,6 +357,14 @@ async function main() {
       return
     }
 
+    if (req.url === '/visible-frames-in-hidden-wrappers') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      const visibleFrame = `<iframe src="${crossOriginUrl}/widget" style="visibility:visible;width:420px;height:320px"></iframe>`
+      const hiddenFrame = `<iframe src="${crossOriginUrl}/hidden-only" style="width:420px;height:320px"></iframe>`
+      res.end(`<!doctype html><title>Hidden Wrappers</title><div style="visibility:hidden">${visibleFrame}${hiddenFrame}</div><div style="visibility:collapse">${visibleFrame}</div><div hidden style="display:block">${visibleFrame}</div><div hidden>${hiddenFrame}</div><div style="display:none">${hiddenFrame}</div>`)
+      return
+    }
+
     if (req.url === '/dense-frames') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       res.end(`<!doctype html><title>Dense Frames</title><iframe src="${crossOriginUrl}/many-links-widget" style="width:420px;height:320px"></iframe><iframe src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe>`)
@@ -893,6 +901,14 @@ async function main() {
       assert.ok(hiddenFramesSnap.result?.structuredContent?.elements?.some(element => element.label === 'Click me' && element.frameUrl === `${crossOriginUrl}/widget`), `visible CAPTCHA frame is indexed after hidden iframes: ${JSON.stringify(hiddenFramesSnap)}`)
       const hiddenFramesWait = await session1.rpc('tools/call', { name: 'browser_wait', arguments: { selector: '#widget-button', timeoutMs: 3000 } })
       assert.equal(hiddenFramesWait.result?.isError, undefined, `visible CAPTCHA selector is found after hidden iframes: ${JSON.stringify(hiddenFramesWait)}`)
+
+      // An iframe made visible inside a hidden wrapper is listed; the ones hidden with it are not.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/visible-frames-in-hidden-wrappers` } })
+      const wrappersSnap = (await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })).result?.structuredContent
+      assert.equal(wrappersSnap?.elements?.filter(element => element.label === 'Click me').length, 3, `visible iframes in hidden wrappers are listed: ${JSON.stringify(wrappersSnap)}`)
+      assert.ok(!wrappersSnap.elements.some(element => element.frameUrl === `${crossOriginUrl}/hidden-only`), 'iframes hidden by their wrapper are omitted')
+      const wrappersWait = await session1.rpc('tools/call', { name: 'browser_wait', arguments: { selector: '#widget-button', timeoutMs: 3000 } })
+      assert.equal(wrappersWait.result?.isError, undefined, `wait finds a visible iframe in a hidden wrapper: ${JSON.stringify(wrappersWait)}`)
 
       // Unused frame budget returns to the main page when iframes are empty.
       await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/empty-frame` } })
