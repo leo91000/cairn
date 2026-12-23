@@ -84,12 +84,12 @@ private val AllSettingsSearchEntries =
             keywords = "oauth outils serveurs",
         ),
         SettingsSearchEntry(
-            title = "Nœuds",
+            title = "Machines",
             detail = "Espace · Machines d’exécution",
             route = "nodes",
             icon = CairnIcons.Server,
             ownerOnly = true,
-            keywords = "machines serveurs natif vm",
+            keywords = "noeuds nodes serveurs natif vm",
         ),
         SettingsSearchEntry(
             title = "Agents de code",

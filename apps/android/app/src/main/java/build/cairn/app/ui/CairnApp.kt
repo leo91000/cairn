@@ -122,7 +122,8 @@ private fun focusedRoute(route: String) =
         route.startsWith("rules/edit/")
 
 /** Pages that scroll behind the dock and take its height themselves. */
-private val behindDock = topLevel + setOf("projects", "connections", "plugins", "mcps")
+private val behindDock =
+    topLevel + setOf("projects", "connections", "plugins", "mcps", "skills", "nodes")
 
 /** Pages that draw their own header: no generic top bar above them. */
 private fun ownsHeader(route: String) =
@@ -1059,7 +1060,14 @@ private fun WorkspaceApp(
                                         )
                                     }
                                 }
-                            composable("skills") { SkillsScreen(vm, state) }
+                            composable("skills") { entry ->
+                                SkillsScreen(
+                                    vm,
+                                    state,
+                                    back = { close(entry) },
+                                    openAgent = { nav.navigate("agents/${segment(it)}") },
+                                )
+                            }
                             if (state.isOwner)
                                 composable("plugins/{id}") { entry ->
                                     PluginScreen(
@@ -1075,12 +1083,13 @@ private fun WorkspaceApp(
                                     )
                                 }
                             if (state.isOwner)
-                                composable("nodes") {
+                                composable("nodes") { entry ->
                                     NodesScreen(
                                         vm,
                                         state,
                                         openChat = { nav.navigate("chat/$it") },
                                         openAgents = { follow("agents") },
+                                        back = { close(entry) },
                                     )
                                 }
                             composable("settings") { entry ->

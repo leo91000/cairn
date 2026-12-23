@@ -391,7 +391,7 @@ abstract class CairnAccountCases {
             compose.onNodeWithText("Agent selection-home").assertDoesNotExist()
             compose.onNodeWithContentDescription("Espace").performClick()
             compose.onNodeWithText("Connexions").assertDoesNotExist()
-            compose.onNodeWithText("Nœuds").assertDoesNotExist()
+            compose.onNodeWithText("Machines").assertDoesNotExist()
             compose.openSettingsFromSpace()
             compose.onNodeWithText("Agents de code").assertDoesNotExist()
             compose.onNodeWithText("Assistants et jetons").assertDoesNotExist()
@@ -481,7 +481,7 @@ abstract class CairnAccountCases {
             }
             compose.onNodeWithContentDescription("Espace").performClick()
             compose.onNodeWithText("Connexions").assertDoesNotExist()
-            compose.onNodeWithText("Nœuds").assertDoesNotExist()
+            compose.onNodeWithText("Machines").assertDoesNotExist()
             compose.openSettingsFromSpace()
             compose.onNodeWithText("Mises à jour et diagnostic").performScrollTo().assertExists()
             compose.onNodeWithText("Agents de code").assertDoesNotExist()

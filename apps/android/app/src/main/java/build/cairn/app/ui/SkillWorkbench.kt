@@ -151,7 +151,17 @@ private sealed interface PathPrompt {
     }
 }
 
-/** Full-screen editor of one skill: file tree, file editor and saved-state actions. */
+/** What the page of a skill shows beside its editor. */
+private enum class SkillTab {
+    Content,
+    Files,
+    Access,
+}
+
+/**
+ * One skill, full screen: its instructions, its files and the agents that receive it, then the
+ * editor of the opened file. Edits wait in a draft until the owner saves them.
+ */
 @Composable
 internal fun SkillWorkbench(
     vm: CairnViewModel,
@@ -159,6 +169,7 @@ internal fun SkillWorkbench(
     model: SkillWorkbenchModel,
     opened: (SkillTarget) -> Unit,
     close: () -> Unit,
+    openAgent: (String) -> Unit = {},
 ) {
     val draft = model.draft
     val target = model.target ?: return
@@ -179,6 +190,10 @@ internal fun SkillWorkbench(
     var importFolder by rememberSaveable { mutableStateOf("") }
     var replacing by rememberSaveable { mutableStateOf<String?>(null) }
     val dirty = draft != null && draft.dirty
+    var chosenTab by
+        rememberSaveable(target.key) {
+            mutableStateOf(if (target.create) SkillTab.Files else SkillTab.Content)
+        }
     val changes = remember(draft) { draft?.changes().orEmpty() }
     val scopeName =
         if (target.scope == "global") "Global"
@@ -213,85 +228,95 @@ internal fun SkillWorkbench(
             BackHandler(!wide && editing != null) { model.selected = null }
             BackHandler(wide || editing == null) { leave() }
             Column(Modifier.fillMaxSize().testTag("skill-workbench")) {
-                WorkbenchHeader(
-                    title = target.name,
-                    subtitle =
+                val file = editing.takeIf { !wide }
+                if (file != null)
+                    SignalPageHeader(
+                        file.substringAfterLast('/'),
+                        listOfNotNull(
+                                target.name,
+                                file.substringBeforeLast('/', "").ifBlank { null },
+                            )
+                            .joinToString(" · "),
+                        back = { model.selected = null },
+                        action = {
+                            if (owner && file != SKILL_FILE)
+                                RoundAction(
+                                    "Actions pour ${file.substringAfterLast('/')}",
+                                    CairnIcons.More,
+                                    enabled = !model.busy,
+                                ) {
+                                    actionsFor = file
+                                }
+                            else Spacer(Modifier.size(48.dp))
+                        },
+                    )
+                else
+                    SignalPageHeader(
+                        target.name,
                         buildString {
                             append(scopeName)
                             if (target.create) append(" · Nouveau skill")
                             else if (!owner) append(" · Lecture seule")
-                            else if (changes.isNotEmpty())
-                                append(" · ${plural(changes.size, "modification")}")
                         },
-                    back = ::leave,
-                ) {
-                    if (owner)
-                        SignalButton(
-                            if (target.create) "Créer" else "Enregistrer",
-                            Modifier.testTag("skill-save"),
-                            icon = CairnIcons.Check,
-                            container = MaterialTheme.colorScheme.primary,
-                            content = MaterialTheme.colorScheme.onPrimary,
-                            enabled = dirty && !model.busy && draft?.problems().isNullOrEmpty(),
-                            height = 38.dp,
-                        ) {
-                            model.save(vm, opened)
-                        }
-                    if (!target.create)
-                        Box {
-                            ActionIcon("Plus d’actions", CairnIcons.More) { menu = true }
-                            DropdownMenu(menu, { menu = false }) {
-                                DropdownMenuItem(
-                                    text = { Text("Télécharger le .zip") },
-                                    leadingIcon = { Icon(CairnIcons.Download, null) },
-                                    enabled = !model.busy,
-                                    onClick = {
-                                        menu = false
-                                        exporter.launch("${target.name}.zip")
-                                    },
-                                )
-                                if (draft?.base?.source != null)
-                                    DropdownMenuItem(
-                                        text = { Text("Source du skill") },
-                                        leadingIcon = { Icon(CairnIcons.Branch, null) },
-                                        onClick = {
-                                            menu = false
-                                            sourceSheet = true
-                                        },
-                                    )
-                                if (owner)
-                                    DropdownMenuItem(
-                                        text = { Text("Recharger") },
-                                        leadingIcon = { Icon(CairnIcons.Retry, null) },
-                                        enabled = !model.busy,
-                                        onClick = {
-                                            menu = false
-                                            model.load(vm)
-                                        },
-                                    )
-                                if (owner)
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                "Supprimer le skill",
-                                                color = MaterialTheme.colorScheme.error,
+                        back = ::leave,
+                        action = {
+                            if (target.create) Spacer(Modifier.size(48.dp))
+                            else
+                                Box {
+                                    RoundAction("Plus d’actions", CairnIcons.More) { menu = true }
+                                    DropdownMenu(menu, { menu = false }) {
+                                        DropdownMenuItem(
+                                            text = { Text("Télécharger le .zip") },
+                                            leadingIcon = { Icon(CairnIcons.Download, null) },
+                                            enabled = !model.busy,
+                                            onClick = {
+                                                menu = false
+                                                exporter.launch("${target.name}.zip")
+                                            },
+                                        )
+                                        if (draft?.base?.source != null)
+                                            DropdownMenuItem(
+                                                text = { Text("Source du skill") },
+                                                leadingIcon = { Icon(CairnIcons.Branch, null) },
+                                                onClick = {
+                                                    menu = false
+                                                    sourceSheet = true
+                                                },
                                             )
-                                        },
-                                        leadingIcon = {
-                                            Icon(
-                                                CairnIcons.Trash,
-                                                null,
-                                                tint = MaterialTheme.colorScheme.error,
+                                        if (owner)
+                                            DropdownMenuItem(
+                                                text = { Text("Recharger") },
+                                                leadingIcon = { Icon(CairnIcons.Retry, null) },
+                                                enabled = !model.busy,
+                                                onClick = {
+                                                    menu = false
+                                                    model.load(vm)
+                                                },
                                             )
-                                        },
-                                        onClick = {
-                                            menu = false
-                                            deletingSkill = true
-                                        },
-                                    )
-                            }
-                        }
-                }
+                                        if (owner)
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        "Supprimer le skill",
+                                                        color = MaterialTheme.colorScheme.error,
+                                                    )
+                                                },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        CairnIcons.Trash,
+                                                        null,
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                    )
+                                                },
+                                                onClick = {
+                                                    menu = false
+                                                    deletingSkill = true
+                                                },
+                                            )
+                                    }
+                                }
+                        },
+                    )
                 if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 model.progress?.let {
                     Text(
@@ -332,30 +357,73 @@ internal fun SkillWorkbench(
                     }
                     return@Column
                 }
-                val files: @Composable (Modifier) -> Unit = { modifier ->
-                    FilePane(
-                        draft,
-                        model,
-                        owner && !model.busy,
-                        scopeName,
-                        modifier,
-                        open = {
-                            model.selected = it
-                            model.ensureLoaded(vm, it)
-                        },
-                        actions = { actionsFor = it },
-                        prompt = { prompt = it },
-                        importFiles = {
-                            importFolder = ""
-                            importer.launch(arrayOf("*/*"))
-                        },
-                        showChanges = { changesSheet = true },
-                        showSource = { sourceSheet = true },
+                // Beside the editor, the instructions are already open there.
+                val tabs =
+                    listOfNotNull(
+                        SignalTab(SkillTab.Content, "Contenu").takeIf { !wide && !target.create },
+                        SignalTab(SkillTab.Files, "Fichiers", draft.files.size.toString()),
+                        // Members only see their own agents.
+                        SignalTab(SkillTab.Access, "Accès").takeIf { owner && !target.create },
                     )
+                val tab =
+                    chosenTab.takeIf { chosen -> tabs.any { it.value == chosen } } ?: SkillTab.Files
+                val overview: @Composable (Modifier) -> Unit = { modifier ->
+                    Column(modifier) {
+                        if (tabs.size > 1)
+                            SignalTabs(
+                                tabs,
+                                tab,
+                                Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                            ) {
+                                chosenTab = it
+                            }
+                        when (tab) {
+                            SkillTab.Content ->
+                                SkillContent(
+                                    vm,
+                                    model,
+                                    draft,
+                                    owner,
+                                    state.skills
+                                        .find {
+                                            it.scope == target.scope && it.name == target.name
+                                        }
+                                        ?.error,
+                                    Modifier.weight(1f),
+                                ) {
+                                    model.selected = SKILL_FILE
+                                }
+                            SkillTab.Files ->
+                                FilePane(
+                                    draft,
+                                    model,
+                                    owner && !model.busy,
+                                    Modifier.weight(1f),
+                                    open = {
+                                        model.selected = it
+                                        model.ensureLoaded(vm, it)
+                                    },
+                                    actions = { actionsFor = it },
+                                    prompt = { prompt = it },
+                                    importFiles = {
+                                        importFolder = ""
+                                        importer.launch(arrayOf("*/*"))
+                                    },
+                                    showSource = { sourceSheet = true },
+                                )
+                            SkillTab.Access ->
+                                SkillAccess(
+                                    state.agents,
+                                    target,
+                                    Modifier.weight(1f),
+                                    openAgent,
+                                )
+                        }
+                    }
                 }
                 if (wide)
-                    Row(Modifier.fillMaxSize()) {
-                        files(Modifier.width(340.dp).fillMaxHeight())
+                    Row(Modifier.weight(1f).fillMaxWidth()) {
+                        overview(Modifier.width(340.dp).fillMaxHeight())
                         VerticalDivider()
                         val path = editing ?: SKILL_FILE
                         LaunchedEffect(path) { model.ensureLoaded(vm, path) }
@@ -366,7 +434,7 @@ internal fun SkillWorkbench(
                             path,
                             owner,
                             Modifier.weight(1f).fillMaxHeight(),
-                            back = null,
+                            header = true,
                             replace = {
                                 replacing = path
                                 replacer.launch(arrayOf("*/*"))
@@ -381,15 +449,24 @@ internal fun SkillWorkbench(
                         draft,
                         editing,
                         owner,
-                        Modifier.fillMaxSize(),
-                        back = { model.selected = null },
+                        Modifier.weight(1f).fillMaxWidth(),
+                        header = false,
                         replace = {
                             replacing = editing
                             replacer.launch(arrayOf("*/*"))
                         },
                         actions = { if (!model.busy) actionsFor = editing },
                     )
-                else files(Modifier.fillMaxSize())
+                else overview(Modifier.weight(1f).fillMaxWidth())
+                if (owner && dirty)
+                    SkillSaveBar(
+                        target.create,
+                        changes.size,
+                        enabled = !model.busy && draft.problems().isEmpty(),
+                        showChanges = { changesSheet = true },
+                    ) {
+                        model.save(vm, opened)
+                    }
             }
         }
     }
@@ -527,38 +604,126 @@ internal fun SkillWorkbench(
         }
 }
 
+/** Unsaved edits, always one tap away from being saved. */
 @Composable
-private fun WorkbenchHeader(
-    title: String,
-    subtitle: String,
-    back: () -> Unit,
-    actions: @Composable RowScope.() -> Unit,
+private fun SkillSaveBar(
+    creating: Boolean,
+    count: Int,
+    enabled: Boolean,
+    showChanges: () -> Unit,
+    save: () -> Unit,
 ) {
-    Row(
-        Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        ActionIcon("Retour", CairnIcons.Back, onClick = back)
-        Column(Modifier.weight(1f).padding(start = 2.dp)) {
-            Text(
-                title,
-                style = MaterialTheme.typography.titleLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
+    DockSurface(tag = "skill-save-bar") {
         Row(
+            Modifier.padding(start = 6.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            content = actions,
-        )
+        ) {
+            Box(Modifier.weight(1f)) {
+                if (creating)
+                    Text(
+                        "● Nouveau skill",
+                        Modifier.padding(start = 10.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                else
+                    TextButton(onClick = showChanges, Modifier.testTag("skill-changes")) {
+                        Text("● ${plural(count, "modification")}")
+                    }
+            }
+            Button(onClick = save, Modifier.testTag("skill-save"), enabled = enabled) {
+                Text(if (creating) "Créer" else "Enregistrer")
+            }
+        }
+    }
+}
+
+/** The instructions as agents read them. */
+@Composable
+private fun SkillContent(
+    vm: CairnViewModel,
+    model: SkillWorkbenchModel,
+    draft: SkillDraft,
+    owner: Boolean,
+    /** Why agents cannot use the saved skill. */
+    problem: String?,
+    modifier: Modifier,
+    edit: () -> Unit,
+) {
+    val content = draft.content(SKILL_FILE)
+    val origin = draft.file(SKILL_FILE)?.origin
+    LaunchedEffect(content == null) { if (content == null) model.ensureLoaded(vm, SKILL_FILE) }
+    Column(
+        modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 6.dp, bottom = 32.dp)
+            .testTag("skill-content"),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        problem?.let { Banner("À corriger", it, signal.warning, signal.warningSoft, inset = 0.dp) }
+        when {
+            content is SkillBody.Text ->
+                SignalCard(Modifier.fillMaxWidth(), padding = PaddingValues(18.dp)) {
+                    MarkdownPreview(content.value)
+                }
+            origin != null && origin in model.fileLoading ->
+                CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
+            else -> TextButton(onClick = { model.ensureLoaded(vm, SKILL_FILE) }) { Text("Charger") }
+        }
+        if (owner && content != null)
+            SignalButton(
+                "Modifier les instructions",
+                Modifier.testTag("skill-edit"),
+                icon = CairnIcons.Pencil,
+                container = MaterialTheme.colorScheme.surface,
+                content = MaterialTheme.colorScheme.onSurface,
+                border = true,
+                onClick = edit,
+            )
+    }
+}
+
+/** Agents whose access includes this skill; null grants every skill or project. */
+internal fun agentsWithSkill(agents: List<Agent>, scope: String, name: String): List<Agent> =
+    agents.filter { agent ->
+        val skills = agent.access.skills
+        val projects = agent.access.projects
+        (skills == null || "$scope/$name" in skills) &&
+            (scope == "global" || projects == null || scope in projects)
+    }
+
+/** Who receives the skill, read-only: it is granted on each agent's page. */
+@Composable
+private fun SkillAccess(
+    agents: List<Agent>,
+    target: SkillTarget,
+    modifier: Modifier,
+    open: (String) -> Unit,
+) {
+    val allowed = agentsWithSkill(agents, target.scope, target.name)
+    Column(
+        modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 32.dp)
+            .testTag("skill-access")
+    ) {
+        SignalSection("Agents avec accès", allowed.size)
+        if (allowed.isEmpty()) Note("Aucun agent n’a accès à ce skill.")
+        allowed.forEachIndexed { index, agent ->
+            if (index > 0) RowDivider()
+            SignalRow(
+                agent.name,
+                if (agent.access.skills == null) "Tous les skills" else "Choisi pour cet agent",
+                leading = { AgentAvatar(agent.name, agent.id, size = 40.dp) },
+            ) {
+                open(agent.id)
+            }
+        }
+        Note("L’accès se règle sur la page de chaque agent.", Modifier.padding(top = 10.dp))
     }
 }
 
@@ -603,13 +768,11 @@ private fun FilePane(
     draft: SkillDraft,
     model: SkillWorkbenchModel,
     owner: Boolean,
-    scopeName: String,
     modifier: Modifier,
     open: (String) -> Unit,
     actions: (String) -> Unit,
     prompt: (PathPrompt) -> Unit,
     importFiles: () -> Unit,
-    showChanges: () -> Unit,
     showSource: () -> Unit,
 ) {
     val deleted = draft.deleted
@@ -622,14 +785,13 @@ private fun FilePane(
                 model.collapsed,
             )
         }
-    val changes = remember(draft) { draft.changes() }
     val problems = remember(draft) { draft.problems() }
     LazyColumn(
         modifier.testTag("skill-files"),
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 32.dp),
     ) {
         item(key = "overview") {
-            SkillOverview(draft, scopeName, changes.size, showChanges, showSource)
+            SkillOverview(draft, showSource)
         }
         if (problems.isNotEmpty() && owner)
             item(key = "problems") {
@@ -701,50 +863,13 @@ private fun FilePane(
     }
 }
 
+/** What the skill weighs and where it comes from. */
 @Composable
-private fun SkillOverview(
-    draft: SkillDraft,
-    scopeName: String,
-    changeCount: Int,
-    showChanges: () -> Unit,
-    showSource: () -> Unit,
-) {
-    val skillText = (draft.content(SKILL_FILE) as? SkillBody.Text)?.value
-    val description =
-        skillText?.let { skillFrontmatter(it)["description"] } ?: draft.base?.description.orEmpty()
+private fun SkillOverview(draft: SkillDraft, showSource: () -> Unit) {
     SignalCard(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.size(44.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(identityColor(draft.name)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(CairnIcons.Spark, null, Modifier.size(24.dp), tint = Color.White)
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    draft.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                ProjectLabel(scopeName, if (scopeName == "Global") null else scopeName)
-            }
-        }
-        if (description.isNotBlank())
-            Text(
-                description,
-                Modifier.padding(top = 10.dp),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-            )
         val limits = draft.limits
         Row(
-            Modifier.padding(top = 12.dp).horizontalScroll(rememberScrollState()),
+            Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             SkillPill(plural(draft.files.size, "fichier"), icon = CairnIcons.File)
@@ -811,36 +936,6 @@ private fun SkillOverview(
                 }
             }
         }
-        if (changeCount > 0 && draft.base != null)
-            Surface(
-                onClick = showChanges,
-                modifier = Modifier.fillMaxWidth().padding(top = 10.dp).testTag("skill-changes"),
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-            ) {
-                Row(
-                    Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        Modifier.size(8.dp)
-                            .background(MaterialTheme.colorScheme.primary, CircleShape)
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        "${plural(changeCount, "modification")} non enregistrée${if (changeCount > 1) "s" else ""}",
-                        Modifier.weight(1f),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    )
-                    Text(
-                        "Voir",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-            }
     }
 }
 
@@ -950,7 +1045,8 @@ private fun FileEditor(
     path: String,
     owner: Boolean,
     modifier: Modifier,
-    back: (() -> Unit)?,
+    /** Beside the tree, the editor names its file itself. */
+    header: Boolean,
     replace: () -> Unit,
     actions: () -> Unit,
 ) {
@@ -970,42 +1066,41 @@ private fun FileEditor(
             mutableStateOf(!owner && kind in setOf(SkillFileKind.SKILL, SkillFileKind.MARKDOWN))
         }
     Column(modifier.testTag("skill-editor")) {
-        Row(
-            Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp, top = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (back != null) ActionIcon("Fichiers", CairnIcons.Back, onClick = back)
-            else Spacer(Modifier.width(12.dp))
-            SkillKindBadge(kind, 34.dp)
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    file.path.substringAfterLast('/'),
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    listOfNotNull(
-                            file.path.substringBeforeLast('/', "").ifBlank { null },
-                            formatBytes(file.size),
-                            if (file.text) "UTF-8" else "binaire",
-                        )
-                        .joinToString(" · "),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+        if (header)
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SkillKindBadge(kind, 34.dp)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        file.path.substringAfterLast('/'),
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        listOfNotNull(
+                                file.path.substringBeforeLast('/', "").ifBlank { null },
+                                formatBytes(file.size),
+                                if (file.text) "UTF-8" else "binaire",
+                            )
+                            .joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                StatusPill(draft.status(file))
+                if (owner && path != SKILL_FILE)
+                    ActionIcon(
+                        "Actions pour ${file.path.substringAfterLast('/')}",
+                        CairnIcons.More,
+                        onClick = actions,
+                    )
             }
-            StatusPill(draft.status(file))
-            if (owner && path != SKILL_FILE)
-                ActionIcon(
-                    "Actions pour ${file.path.substringAfterLast('/')}",
-                    CairnIcons.More,
-                    onClick = actions,
-                )
-        }
         Row(
             Modifier.fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
@@ -1048,6 +1143,10 @@ private fun FileEditor(
                     enabled = owner && !model.busy,
                     leadingIcon = { Icon(CairnIcons.Terminal, null, Modifier.size(16.dp)) },
                 )
+            if (!header) {
+                StatusPill(draft.status(file))
+                Note("${formatBytes(file.size)} · ${if (file.text) "UTF-8" else "binaire"}")
+            }
             if (owner && (kind == SkillFileKind.IMAGE || kind == SkillFileKind.BINARY))
                 AssistChip(
                     replace,

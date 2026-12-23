@@ -1,12 +1,16 @@
 package build.cairn.app.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
@@ -19,7 +23,6 @@ import build.cairn.contracts.getNodeRuntimeSettings
 import build.cairn.contracts.getStaleDiskCleanup
 import build.cairn.contracts.releaseNodeReservation
 import build.cairn.contracts.saveNodeRuntimeSettings
-import java.util.Date
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.buildJsonObject
@@ -42,6 +45,7 @@ fun NodesScreen(
     state: Workspace,
     openChat: (String) -> Unit = {},
     openAgents: () -> Unit = {},
+    back: () -> Unit = {},
 ) {
     var nodes by remember { mutableStateOf<List<ExecutionNode>>(emptyList()) }
     var loaded by remember { mutableStateOf(false) }
@@ -84,7 +88,6 @@ fun NodesScreen(
     var cleaningId by rememberSaveable(state.installation?.id) { mutableStateOf<String?>(null) }
     val screen = rememberCoroutineScope()
     val cleaning = nodes.find { it.id == cleaningId }
-    var advanced by remember { mutableStateOf(false) }
     var showRevoked by remember { mutableStateOf(false) }
     // Polls and post-action refreshes can overlap: an answer older than one already applied is
     // dropped; slow answers still apply when nothing newer arrived first.
@@ -137,380 +140,177 @@ fun NodesScreen(
             vm.report(e)
         }
     }
-    val revoked = nodes.filter { it.revoked }
-    Page {
-        FlowRow(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                "Nodes",
-                Modifier.align(Alignment.CenterVertically).padding(end = 8.dp),
-                style = MaterialTheme.typography.headlineLarge,
-            )
-            Button(
-                onClick = {
+    val clock = fleetClock(nodes, runner)
+    fun health(node: ExecutionNode) =
+        nodeHealth(node, clock = clock, runner = runner, unready = unready)
+    fun live(node: ExecutionNode) =
+        !node.revoked &&
+            health(node).state != NodeHealthState.OFFLINE &&
+            !runnerStale(node, clock, runner)
+    var openedId by rememberSaveable(state.installation?.id) { mutableStateOf<String?>(null) }
+    val opened = nodes.find { it.id == openedId && !it.revoked }
+    val scroll = rememberScrollState()
+    if (adding) {
+        BackHandler { adding = false }
+        AddMachinePage(
+            state,
+            replacing,
+            name,
+            { name = it },
+            backend,
+            { backend = it },
+            directAddress,
+            { directAddress = it },
+            enrollment,
+            create = {
+                vm.perform {
+                    enrollment =
+                        api.send(
+                            "POST",
+                            "/nodes/enrollments",
+                            buildJsonObject {
+                                put("name", name)
+                                put("backend", backend)
+                                directAddress
+                                    ?.trim()
+                                    ?.takeIf { it.isNotEmpty() }
+                                    ?.let { put("managerUrl", it) }
+                            },
+                        )
+                    Analytics.track("node_token_created", mapOf("backend" to backend))
+                }
+            },
+            forget = { enrollment = null },
+            back = { adding = false },
+        )
+    } else if (openedId != null && !loaded) {
+        BackHandler { openedId = null }
+        SignalPage("Machine", { openedId = null }) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
+    } else if (opened != null) {
+        BackHandler { openedId = null }
+        MachinePage(
+            vm,
+            state,
+            opened,
+            health(opened),
+            live(opened),
+            nodeDiagnostics(opened, clock = clock, runner = runner),
+            MachineActions(
+                configure = { editing = opened },
+                accept = { accepting ->
+                    vm.perform {
+                        api.request(
+                            "PUT",
+                            "/nodes/${opened.id}",
+                            wireJson.encodeToJsonElement(opened.accepting(accepting)),
+                        )
+                        load()
+                    }
+                },
+                storage = { storage = opened },
+                clean = { cleaningId = opened.id },
+                reviewAgents = { granting = opened },
+                switchBackend = {
+                    // A new enrollment keeps the two runtimes’ grants and checkpoints separate.
+                    replacing = opened
+                    backend =
+                        if (opened.capabilities.backend == NATIVE_BACKEND) VM_BACKEND
+                        else NATIVE_BACKEND
+                    name = opened.name
+                    enrollment = null
+                    adding = true
+                },
+                revoke = { revoking = opened },
+                release = { reservation ->
+                    vm.perform {
+                        api.releaseNodeReservation(ReleaseExclusiveInput(reservation.id))
+                        load()
+                        notify("Libération de la réservation demandée")
+                    }
+                },
+                openChat = openChat,
+                openAgents = openAgents,
+                changed = { load() },
+            ),
+            back = { openedId = null },
+        )
+    } else
+        SignalPage(
+            "Machines",
+            back,
+            Modifier.testTag("machines"),
+            action = {
+                RoundAction(
+                    "Ajouter une machine",
+                    CairnIcons.Plus,
+                    container = signal.ink,
+                    content = signal.onInk,
+                    outlined = false,
+                ) {
                     replacing = null
                     adding = true
                 }
-            ) {
-                Icon(CairnIcons.Plus, null, Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Ajouter une machine")
-            }
-        }
-
-        val clock = fleetClock(nodes, runner)
-        val summary = fleetSummary(nodes, clock = clock, runner = runner, unready = unready)
-        if (!loaded) LinearProgressIndicator(Modifier.fillMaxWidth())
-        else if (summary.machines == 0 && !showRevoked)
-            Empty("Aucune machine active", "Ajoutez une machine pour y exécuter vos agents.")
-        else FleetOverview(summary)
-
-        nodes
-            .filter { showRevoked || !it.revoked }
-            .forEach { node ->
-                key(node.id) {
-                    val health = nodeHealth(node, clock = clock, runner = runner, unready = unready)
-                    val live =
-                        !node.revoked &&
-                            health.state != NodeHealthState.OFFLINE &&
-                            !runnerStale(node, clock, runner)
-                    MachineCard(node, health, live) {
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(onClick = { editing = node }) { Text("Configurer") }
-                            OutlinedButton(onClick = { storage = node }) { Text("Stockage") }
-                        }
-
-                        Text("Capacité partagée", style = MaterialTheme.typography.titleSmall)
-                        if (!live) {
-                            // Active work can exceed the current runtime pool.
-                            CapacityLine("Slots occupés", node.occupiedSlots.toString())
-                            Text(
-                                "Aucune mesure récente. Les valeurs d’utilisation affichées peuvent être anciennes.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            CapacityLine(
-                                "Slots libres",
-                                "${freeSlots(node)} / ${slotCapacity(node)}",
-                            )
-                        }
-
-                        val limits = node.limits
-                        CapacityLine("CPU", limits.cpu.toString())
-                        CapacityLine(
-                            "RAM",
-                            (node.usage?.let { "${formatMiB(it.memoryMiB)} / " } ?: "") +
-                                formatMiB(limits.memoryMiB.toLong()),
-                        )
-                        CapacityLine(
-                            "Disque",
-                            (node.usage?.let { "${formatMiB(it.diskMiB)} / " } ?: "") +
-                                formatMiB(limits.diskMiB),
-                        )
-                        if (node.usage == null)
-                            Text(
-                                "Utilisation indisponible",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-
-                        node.diskAccounting?.let { disk ->
-                            Text("Capacité disque", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "${formatBytes(disk.localBytes)} stockés localement · ${formatBytes(disk.unusedGrantedBytes)} accordés mais inutilisés"
-                            )
-                            Text("${formatBytes(disk.hostFreeBytes)} libres sur l’hôte")
-                            disk.deduplicatedBytes?.let {
-                                Text(
-                                    "${formatBytes(it)} dédupliqués depuis le démarrage de la node"
-                                )
-                            }
-                            disk.estimatedStarts?.let {
-                                Text("Démarrages estimés avant préparation (8 Gio chacun) · $it")
-                            }
-                            Text(
-                                "Ces mesures se recoupent. Les disques restent sur cette node ; expiration et suppression libèrent de l’espace. Les conversations en attente passent avant un nouvel agrandissement.",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-
-                        HorizontalDivider()
-                        Text("Accès", style = MaterialTheme.typography.titleSmall)
-                        NodeAgents(node, state, openAgents)
-                        node.exclusiveReservation?.let { reservation ->
-                            Panel {
-                                Text(
-                                    "Réservation exclusive",
-                                    style = MaterialTheme.typography.titleSmall,
-                                )
-                                Text(exclusiveReservationState(reservation.state))
-                                Text(reservation.reason)
-                                Text(
-                                    "${reservation.pausedChatIds.size} conversation${if (reservation.pausedChatIds.size == 1) "" else "s"} suspendue${if (reservation.pausedChatIds.size == 1) "" else "s"}"
-                                )
-                                Text(
-                                    reservation.expiresAt?.let { "Expire le ${date(it)}" }
-                                        ?: "Attente jusqu’au ${date(reservation.waitUntil)}"
-                                )
-                                if (reservation.renewalPending) Text("Prolongation en attente")
-                                if (reservation.minimumAvailableMemoryMiB > 0)
-                                    Text(
-                                        "RAM disponible demandée : ${formatMiB(reservation.minimumAvailableMemoryMiB)}"
-                                    )
-                                reservation.error?.let {
-                                    Text(it, color = MaterialTheme.colorScheme.error)
-                                }
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    TextButton(onClick = { openChat(reservation.ownerChatId) }) {
-                                        Text("Ouvrir la conversation")
-                                    }
-                                    OutlinedButton(
-                                        enabled =
-                                            !state.busy &&
-                                                reservation.state in
-                                                    listOf("queued", "acquiring", "acquired"),
-                                        onClick = {
-                                            vm.perform {
-                                                api.releaseNodeReservation(
-                                                    ReleaseExclusiveInput(reservation.id)
-                                                )
-                                                load()
-                                                notify("Libération de la réservation demandée")
-                                            }
-                                        },
-                                    ) {
-                                        Text("Libérer la réservation")
-                                    }
-                                }
-                            }
-                        }
-                        if (node.staleDisks.count > 0)
-                            Row(
-                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    "Anciens disques : ${formatMiB(node.staleDisks.diskMiB)} (${node.staleDisks.count} conversation${if (node.staleDisks.count > 1) "s" else ""})",
-                                    Modifier.weight(1f),
-                                )
-                                TextButton(onClick = { cleaningId = node.id }) { Text("Libérer") }
-                            }
-                        node.maintenance?.let {
-                            Text(
-                                if (it == "draining")
-                                    "Mise en pause et sauvegarde des conversations pour une mise à jour"
-                                else "Prête à redémarrer pour la mise à jour"
-                            )
-                            node.maintenanceError?.let { message ->
-                                Text(message, color = MaterialTheme.colorScheme.error)
-                            }
-                        }
-                        nodeDiagnostics(node, clock = clock, runner = runner).forEach {
-                            Text("• $it", color = MaterialTheme.colorScheme.error)
-                        }
-                        if (node.tags.isNotEmpty()) Text(node.tags.joinToString(" · "))
-                        var technical by remember(node.id) { mutableStateOf(false) }
-                        TextButton(onClick = { technical = !technical }) {
-                            Text(if (technical) "Masquer les détails" else "Détails techniques")
-                        }
-                        if (technical) {
-                            Text(
-                                "Détecté : ${node.capabilities.cpu} CPU · ${formatMiB(node.capabilities.memoryMiB)} RAM · ${formatMiB(node.capabilities.diskMiB)} disque${if (node.capabilities.backend == NATIVE_BACKEND) "" else " · KVM ${if (node.capabilities.kvm) "disponible" else "indisponible"}"}",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                            if (node.systemTags.isNotEmpty())
-                                Text(
-                                    "Tags détectés : ${node.systemTags.joinToString(" · ")}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                            node.lastSeen?.let {
-                                Text(
-                                    "Dernier contact : ${Date(it)}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                            }
-                            node.imageDigest?.let {
-                                Text(
-                                    "Version : $it",
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                            }
-                        }
-                        if (node.capabilities.backend == NATIVE_BACKEND) {
-                            HorizontalDivider()
-                            NativeNodeMode(vm, node) { load() }
-                        }
-                        if (!node.local || node.nativeModeRequest?.mode == "administrator") {
-                            HorizontalDivider()
-                            Text("Administration", style = MaterialTheme.typography.titleSmall)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (node.nativeModeRequest?.mode == "administrator")
-                                    TextButton(onClick = { granting = node }) {
-                                        Text("Examiner l’accès administrateur des agents")
-                                    }
-                                if (!node.local)
-                                    TextButton(
-                                        onClick = {
-                                            // A new enrollment keeps the two runtimes’ grants
-                                            // and checkpoints separate.
-                                            replacing = node
-                                            backend =
-                                                if (node.capabilities.backend == NATIVE_BACKEND)
-                                                    "firecracker"
-                                                else NATIVE_BACKEND
-                                            name = node.name
-                                            enrollment = null
-                                            adding = true
-                                        }
-                                    ) {
-                                        Text(
-                                            if (node.capabilities.backend == NATIVE_BACKEND)
-                                                "Passer en VM"
-                                            else "Passer en natif"
-                                        )
-                                    }
-                                if (!node.local)
-                                    TextButton(onClick = { revoking = node }) {
-                                        Text("Révoquer", color = MaterialTheme.colorScheme.error)
-                                    }
-                            }
-                        }
-                    }
-                }
-            }
-        if (revoked.isNotEmpty())
-            TextButton(onClick = { showRevoked = !showRevoked }) {
-                Text(
-                    if (showRevoked) "Masquer les machines révoquées"
-                    else "Afficher les machines révoquées (${revoked.size})"
-                )
-            }
-        TextButton(onClick = { advanced = !advanced }) {
-            Text(if (advanced) "Masquer les réglages avancés" else "Avancé : délais des machines")
-        }
-        if (advanced)
-            Panel {
-                Text(
-                    "Délais avant mise en pause après une déconnexion et avant l’arrêt. Les valeurs par défaut conviennent à la plupart des installations.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                TextButton(
-                    onClick = {
-                        vm.perform {
-                            recovery = api.getNodeRuntimeSettings(GetNodeRuntimeSettingsInput())
-                        }
-                    }
-                ) {
-                    Text("Configurer les délais")
-                }
-            }
-    }
-    if (adding)
-        DetailSheet(
-            replacing?.let {
-                "Passer ${it.name} en ${if (backend == NATIVE_BACKEND) "natif" else "VM"}"
-            } ?: "Ajouter une machine",
-            { adding = false },
+            },
+            scroll = scroll,
         ) {
-            Text(
-                replacing?.let {
-                    "Installez le runtime ${if (backend == NATIVE_BACKEND) "natif" else "VM Firecracker"} sur la machine de ${it.name}. Il s’inscrit comme une nouvelle node ; une fois connectée et configurée, Cairn propose de révoquer ${it.name}. Les conversations gardent leur backend d’exécution, et celui de chaque agent se choisit sur sa fiche."
-                } ?: "Connectez une machine Linux, puis choisissez qui peut l’utiliser.",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            Text(
-                "Cairn met la machine en relation avec le manager : aucune adresse du manager, aucun certificat ni port ouvert n’est nécessaire. Ils se connectent directement quand les réseaux le permettent. Sinon, leurs échanges, disques des conversations compris, transitent par les serveurs de Cairn chiffrés de bout en bout : Cairn ne peut pas les lire.",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            Field("Nom de la machine", name, { name = it })
-            if (replacing == null)
-                Toggle("Exécution native sur l’hôte", backend == "native") {
-                    backend = if (it) "native" else "firecracker"
-                }
-            if (backend == "native")
-                Text(
-                    "Linux x86-64 avec systemd et un système de fichiers avec quotas de projet. Le GPU reste utilisable par le bureau, mais les travaux intensifs peuvent le ralentir. L’isolation est plus faible qu’une VM."
-                )
-            val address = directAddress
-            if (address == null)
-                TextButton(onClick = { directAddress = "" }) {
-                    Text("Se connecter directement plutôt")
-                }
-            else {
-                Field(
-                    "Adresse directe du manager",
-                    address,
-                    { directAddress = it },
-                    keyboardOptions = InputKeyboards.Uri,
-                )
-                Text(
-                    "Facultatif. Une adresse sur le réseau local ou un VPN évite que le trafic de la node passe par Cairn, même quand les réseaux empêchent une connexion directe. Utilisez HTTPS avec un certificat reconnu par la node ; HTTP n’est accepté qu’en boucle locale pour les tests. C’est l’adresse du manager, pas celle de l’application.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-            Button(
-                enabled = !state.busy && name.isNotBlank(),
-                onClick = {
-                    vm.perform {
-                        enrollment =
-                            api.send(
-                                "POST",
-                                "/nodes/enrollments",
-                                buildJsonObject {
-                                    put("name", name)
-                                    put("backend", backend)
-                                    directAddress
-                                        ?.trim()
-                                        ?.takeIf { it.isNotEmpty() }
-                                        ?.let { put("managerUrl", it) }
-                                },
-                            )
-                        Analytics.track("node_token_created", mapOf("backend" to backend))
+            val active = nodes.filter { !it.revoked }
+            val revoked = nodes.filter { it.revoked }
+            if (!loaded) LinearProgressIndicator(Modifier.fillMaxWidth())
+            else if (active.isEmpty())
+                Empty("Aucune machine active", "Ajoutez une machine pour y exécuter vos agents.")
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                active.forEach { node ->
+                    key(node.id) {
+                        MachineCard(node, health(node), live(node)) { openedId = node.id }
                     }
-                },
-            ) {
-                Text("Créer un code d’inscription")
-            }
-            enrollment?.let {
-                val command = it.installCommand
-                if (command != null) {
-                    Text(
-                        if (it.backend == "native")
-                            "1. Sur la machine Linux x86-64 avec Python 3, curl, systemd et e2fsprogs, lancez :"
-                        else
-                            "1. Sur la machine Linux (x86-64 avec KVM, Docker, curl et systemd), lancez :"
-                    )
-                    Code(command)
-                    CopyButton("Copier la commande", command)
-                    Text(
-                        "2. Saisissez ce code à usage unique quand il est demandé. Il expire le ${Date(it.expiresAt)}."
-                    )
-                } else {
-                    Text(
-                        "Installation assistée indisponible : le master n’a pas d’image de node épinglée. Définissez CAIRN_NODE_IMAGE sur le master avec l’image déployée et son digest (image@sha256:…), puis créez un nouveau code."
-                    )
-                    Text(
-                        "En attendant, une machine qui a déjà le binaire cairn correspondant peut s’inscrire avec cairn node-enroll et ce code à usage unique, qui expire le ${Date(it.expiresAt)} :"
-                    )
                 }
-                Code(it.code)
-                CopyButton("Copier le code", it.code)
-                Text(
-                    if (it.backend == NATIVE_BACKEND)
-                        "3. Cette page détecte la machine dès qu’elle se connecte, ouvre sa configuration pour activer l’exécution native et choisir les personnes de confiance, puis demande quels agents peuvent l’utiliser."
-                    else
-                        "3. Cette page détecte la machine dès qu’elle se connecte et demande quels agents peuvent l’utiliser.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                TextButton(
-                    onClick = {
-                        enrollment = null
-                        adding = false
-                    }
+            }
+            if (loaded) {
+                SignalSection("Capacité")
+                if (active.isNotEmpty()) {
+                    SignalRow(
+                        fleetCapacity(nodes, ::health),
+                        fleetSummary(nodes, clock = clock, runner = runner, unready = unready).let {
+                            "${it.connected} sur ${it.machines} en contact"
+                        },
+                        Modifier.semantics(mergeDescendants = true) {},
+                        leading = { RowMark(CairnIcons.Layers) },
+                    )
+                    RowDivider()
+                }
+                SignalRow(
+                    "Délais des machines",
+                    "Pause après une déconnexion, préparation de l’arrêt",
+                    leading = { RowMark(CairnIcons.Hourglass) },
                 ) {
-                    Text("Masquer")
+                    vm.perform {
+                        recovery = api.getNodeRuntimeSettings(GetNodeRuntimeSettingsInput())
+                    }
                 }
+            }
+            if (revoked.isNotEmpty()) {
+                SignalSection(
+                    "Révoquées",
+                    revoked.size,
+                    action = if (showRevoked) "Masquer" else "Afficher",
+                    onAction = { showRevoked = !showRevoked },
+                )
+                if (showRevoked)
+                    revoked.forEachIndexed { index, node ->
+                        if (index > 0) RowDivider()
+                        SignalRow(
+                            node.name,
+                            "N’a plus accès. Un nouveau code la reconnecte.",
+                            leading = {
+                                RowMark(
+                                    CairnIcons.Server,
+                                    MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            },
+                        )
+                    }
             }
         }
     recovery?.let { settings ->
@@ -799,6 +599,18 @@ fun NodesScreen(
     }
 }
 
+/** The configuration with only new work switched; people and native execution stay as they are. */
+internal fun ExecutionNode.accepting(accepting: Boolean) =
+    NodeConfiguration(
+        revision = revision,
+        name = name,
+        accepting = accepting,
+        tags = tags,
+        limits = limits,
+        slots = null,
+        nativeAccounts = null,
+    )
+
 /** The last step of a guided backend switch: revoke the previous node, or keep both for now. */
 @Composable
 internal fun RetireNode(
@@ -853,33 +665,6 @@ internal fun RetireNode(
             ) {
                 Text("Révoquer l’ancienne node")
             }
-        }
-    }
-}
-
-/** Who can run here and reserve the machine, read-only: grants are set on each agent's page. */
-@Composable
-private fun NodeAgents(node: ExecutionNode, state: Workspace, openAgents: () -> Unit) {
-    fun agents(count: Int) = if (count == 1) "1 agent peut" else "$count agents peuvent"
-    val runners = node.agents.map { if (it.allNodes) "${it.name} (toutes les nodes)" else it.name }
-    val exclusive =
-        node.exclusiveAgents.mapNotNull { id ->
-            node.agents.find { it.id == id }?.name ?: state.agents.find { it.id == id }?.name
-        }
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(
-            if (runners.isEmpty()) "Aucun agent ne peut exécuter ici."
-            else "${agents(runners.size)} exécuter ici : ${runners.joinToString(", ")}",
-            style = MaterialTheme.typography.bodyMedium,
-        )
-        Text(
-            if (exclusive.isEmpty()) "Aucun agent ne peut la réserver en exclusivité."
-            else
-                "${agents(exclusive.size)} la réserver en exclusivité : ${exclusive.joinToString(", ")}",
-            style = MaterialTheme.typography.bodyMedium,
-        )
-        TextButton(onClick = openAgents, contentPadding = PaddingValues(0.dp)) {
-            Text("Gérer l’accès depuis les agents ›")
         }
     }
 }
@@ -994,7 +779,7 @@ internal fun NodeEditor(
     val memoryMiB = mib(memory)
     val diskMiB = mib(disk)
     Editor(
-        "Configurer la node",
+        "Configurer la machine",
         state.busy,
         state.error,
         close = dismiss,
@@ -1110,7 +895,7 @@ private fun RuntimeSettingsEditor(
         },
     ) {
         Text(
-            "Les fichiers de travail restent sur leur node. Ces délais encadrent la déconnexion et l’arrêt de l’exécution."
+            "Les fichiers de travail restent sur leur machine. Ces délais encadrent la déconnexion et l’arrêt de l’exécution."
         )
         Panel {
             Text("Délais", style = MaterialTheme.typography.titleSmall)
@@ -1155,7 +940,7 @@ private fun NodeStorageEditor(
             )
         },
     ) {
-        Text("Les fichiers de travail restent sur cette node.")
+        Text("Les fichiers de travail restent sur cette machine.")
         Panel {
             Text("Disque local", style = MaterialTheme.typography.titleSmall)
             Field(
@@ -1173,7 +958,7 @@ private fun NodeStorageEditor(
                 keyboardOptions = InputKeyboards.Number,
             )
             Text(
-                "La plus grande réserve s’applique aux transferts du contrôleur et aux nodes de machines virtuelles. Un volume de travail natif réserve de la place pour les exécutions actives et peut libérer les environnements inactifs.",
+                "La plus grande réserve s’applique aux transferts du contrôleur et aux machines à VM. Un volume de travail natif réserve de la place pour les exécutions actives et peut libérer les environnements inactifs.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }

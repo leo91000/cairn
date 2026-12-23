@@ -411,7 +411,7 @@ private fun OwnerRows(
     }
     RowDivider()
     SpaceRow(
-        "Nœuds",
+        "Machines",
         resources.nodes?.let(::nodesSummary) ?: pending,
         CairnIcons.Server,
         resources.nodes?.nodes?.count { !it.revoked },

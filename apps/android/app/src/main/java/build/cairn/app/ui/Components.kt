@@ -14,7 +14,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -362,32 +361,35 @@ fun Editor(
         Scaffold(
             modifier = Modifier.fillMaxSize().imePadding(),
             topBar = {
-                Column {
-                    TopAppBar(
-                        title = { Text(title) },
-                        navigationIcon = {
-                            IconButton(onClick = close, enabled = !busy) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "Fermer")
-                            }
-                        },
-                        actions = {
-                            TextButton(
-                                onClick = {
-                                    // A focused field can scroll itself back into view as the IME
-                                    // resizes.
-                                    focusManager.clearFocus()
-                                    saveAttempt++
-                                    save()
-                                },
-                                enabled = valid && !busy,
-                            ) {
-                                Text("Enregistrer")
-                            }
-                        },
-                    )
+                Column(Modifier.statusBarsPadding()) {
+                    SignalPageHeader(title, back = { if (!busy) close() })
                     Column(Modifier.padding(horizontal = 20.dp)) { ConnectionFeedbackNotice() }
                 }
             },
+            bottomBar = {
+                DockSurface(Modifier.navigationBarsPadding(), tag = "editor-save-bar") {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = close, enabled = !busy) { Text("Annuler") }
+                        Button(
+                            onClick = {
+                                // A focused field can scroll itself back into view as the IME
+                                // resizes.
+                                focusManager.clearFocus()
+                                saveAttempt++
+                                save()
+                            },
+                            enabled = valid && !busy,
+                        ) {
+                            Text("Enregistrer")
+                        }
+                    }
+                }
+            },
+            containerColor = MaterialTheme.colorScheme.background,
         ) { padding ->
             Column(
                 Modifier.padding(padding).fillMaxSize().verticalScroll(scroll).padding(20.dp),

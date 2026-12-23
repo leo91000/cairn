@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -528,13 +530,34 @@ abstract class SkillWorkbenchCases {
         compose.waitForIdle()
     }
 
+    /** Opens a skill on its files. */
+    private fun openSkill(card: String) {
+        compose.onNodeWithTag("skill-card-$card").performScrollTo().performClick()
+        shown(hasTestTag("skill-workbench"))
+        showTab("Fichiers")
+    }
+
+    private fun showTab(label: String) {
+        val tab =
+            hasText(label, substring = true) and
+                SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+        shown(tab)
+        compose.onNode(tab).performClick()
+    }
+
+    private fun addSkill(choice: String) {
+        compose.onNodeWithTag("skill-add").performClick()
+        shown(hasTestTag(choice))
+        compose.onNodeWithTag(choice).performClick()
+    }
+
     private fun openFile(path: String) {
         treeRow(path).performClick()
         shown(hasTestTag("skill-editor"))
     }
 
     private fun backToFiles() {
-        compose.onNodeWithContentDescription("Fichiers").performClick()
+        compose.onNodeWithContentDescription("Retour").performClick()
         shown(hasTestTag("skill-files"))
     }
 
@@ -552,7 +575,7 @@ abstract class SkillWorkbenchCases {
         val fixture = Fixture().apply { deleteGate = gate }
         launch(fixture).use {
             try {
-                compose.onNodeWithTag("skill-card-global-review").performClick()
+                openSkill("global-review")
                 shown(hasTestTag("skill-workbench"))
                 compose.onNodeWithContentDescription("Plus d’actions").performClick()
                 compose.onNodeWithText("Supprimer le skill").performClick()
@@ -560,7 +583,7 @@ abstract class SkillWorkbenchCases {
                 compose.waitUntil(15000) { fixture.deleteStarted }
                 compose.onNodeWithContentDescription("Retour").performClick()
                 shown(hasTestTag("skill-card-global-pdf-tools"))
-                compose.onNodeWithTag("skill-card-global-pdf-tools").performClick()
+                openSkill("global-pdf-tools")
                 openFile("SKILL.md")
                 shown(hasText("# PDF", substring = true))
                 val edited =
@@ -583,7 +606,7 @@ abstract class SkillWorkbenchCases {
     @Test
     fun replacingADeletedFolderWithAFileKeepsBothTreeRowsUsable() {
         launch(Fixture()).use {
-            compose.onNodeWithTag("skill-card-global-review").performClick()
+            openSkill("global-review")
             shown(hasTestTag("skill-files"))
             fileActions("scripts")
             compose.onNodeWithText("Supprimer le dossier").performClick()
@@ -608,7 +631,7 @@ abstract class SkillWorkbenchCases {
         val fixture = Fixture().apply { saveGate = gate }
         launch(fixture).use {
             try {
-                compose.onNodeWithTag("skill-card-global-review").performClick()
+                openSkill("global-review")
                 openFile("SKILL.md")
                 shown(hasText(skillMarkdown.trimEnd(), substring = true))
                 compose
@@ -637,7 +660,7 @@ abstract class SkillWorkbenchCases {
         val fixture = Fixture().apply { saveGate = gate }
         launch(fixture).use {
             try {
-                compose.onNodeWithTag("skill-card-global-review").performClick()
+                openSkill("global-review")
                 openFile("SKILL.md")
                 shown(hasText(skillMarkdown.trimEnd(), substring = true))
                 compose
@@ -646,11 +669,12 @@ abstract class SkillWorkbenchCases {
                 compose.onNodeWithTag("skill-save").performClick()
                 compose.waitUntil(15000) { fixture.batches.size == 1 }
                 hideKeyboard()
+                backToFiles()
                 compose.onNodeWithContentDescription("Retour").performClick()
                 shown(hasText("Abandonner les modifications ?"))
                 compose.onNodeWithText("Abandonner", substring = false).performClick()
                 shown(hasTestTag("skill-card-global-pdf-tools"))
-                compose.onNodeWithTag("skill-card-global-pdf-tools").performClick()
+                openSkill("global-pdf-tools")
                 openFile("SKILL.md")
                 shown(hasText("# PDF", substring = true))
                 val edited = "---\nname: pdf-tools\ndescription: Draft B\n---\nB stays here\n"
@@ -674,7 +698,7 @@ abstract class SkillWorkbenchCases {
     @Test
     fun membersCanReadSourceMetadataWithoutOwnerOnlyActions() {
         launch(Fixture(), role = "member").use {
-            compose.onNodeWithTag("skill-card-global-pdf-tools").performClick()
+            openSkill("global-pdf-tools")
             shown(hasTestTag("skill-source-chip"))
             compose.onNodeWithTag("skill-source-chip").performClick()
             shown(hasTestTag("skill-source-sheet"))
@@ -695,7 +719,7 @@ abstract class SkillWorkbenchCases {
             }
         launch(fixture).use {
             try {
-                compose.onNodeWithTag("skill-card-global-pdf-tools").performClick()
+                openSkill("global-pdf-tools")
                 openFile("reference.md")
                 compose.waitUntil(15000) { fixture.referenceReads.get() == 1 }
                 backToFiles()
@@ -729,22 +753,29 @@ abstract class SkillWorkbenchCases {
     fun ownerEditsSeveralFilesAndSavesThemInOneBatch() {
         val fixture = Fixture()
         launch(fixture).use {
-            compose.onNodeWithText("6 fichiers").assertExists()
-            compose.onNodeWithText("anthropics/skills@9b1e2c4").assertExists()
+            compose
+                .onNodeWithText(
+                    "Relire une branche, lancer les vérifications et rédiger un compte rendu clair."
+                )
+                .assertExists()
             capture("skills-list")
 
             compose.onNodeWithTag("skill-card-global-review").performClick()
+            shown(hasTestTag("skill-content"))
+            // The body is drawn by Markwon; its metadata card is Compose text.
+            shown(hasText("description"))
+            capture("skill-content")
+            showTab("Accès")
+            shown(hasTestTag("skill-access"))
+            capture("skill-access")
+            showTab("Fichiers")
+            compose.onNodeWithText("6 fichiers").assertExists()
             treeRow("scripts/check.sh")
-            shown(
-                hasText(
-                    "Relire une branche, lancer les vérifications et rédiger un compte rendu clair."
-                )
-            )
             listOf("SKILL.md", "assets", "references", "scripts", "old.md").forEach {
                 treeRow(it).assertExists()
             }
             treeRow("SKILL.md")
-            compose.onNodeWithTag("skill-save").assertIsNotEnabled()
+            compose.onNodeWithTag("skill-save").assertDoesNotExist()
             capture("workbench-tree")
 
             openFile("scripts/check.sh")
@@ -793,7 +824,7 @@ abstract class SkillWorkbenchCases {
             treeRow("docs/guide.md")
             shown(hasText("déplacé"))
             treeRow("SKILL.md")
-            shown(hasText("5 modifications non enregistrées"))
+            shown(hasText("● 5 modifications"))
             capture("workbench-changes")
 
             compose.onNodeWithTag("skill-changes").performClick()
@@ -830,7 +861,7 @@ abstract class SkillWorkbenchCases {
             gone(hasTestTag("skill-changes"))
             gone(hasText("déplacé"))
             compose.onNodeWithTag("skill-file-old.md").assertDoesNotExist()
-            compose.onNodeWithTag("skill-save").assertIsNotEnabled()
+            compose.onNodeWithTag("skill-save").assertDoesNotExist()
         }
     }
 
@@ -838,7 +869,7 @@ abstract class SkillWorkbenchCases {
     fun conflictingSaveExplainsAndReloadsTheLatestVersion() {
         val fixture = Fixture().apply { conflict = true }
         launch(fixture).use {
-            compose.onNodeWithTag("skill-card-global-review").performClick()
+            openSkill("global-review")
             openFile("SKILL.md")
             shown(hasText("# Revue de code", substring = true))
             compose
@@ -857,14 +888,14 @@ abstract class SkillWorkbenchCases {
             compose.onNodeWithText("Recharger").performClick()
             compose.waitUntil(15000) { fixture.bundleLoads == loads + 1 }
             gone(hasTestTag("skill-conflict"))
-            compose.onNodeWithTag("skill-save").assertIsNotEnabled()
+            gone(hasTestTag("skill-save"))
         }
     }
 
     @Test
     fun leavingWithUnsavedChangesAsksBeforeDiscarding() {
         launch(Fixture()).use {
-            compose.onNodeWithTag("skill-card-global-review").performClick()
+            openSkill("global-review")
             treeRow("old.md")
             fileActions("old.md")
             compose.onNodeWithText("Supprimer").performClick()
@@ -886,7 +917,7 @@ abstract class SkillWorkbenchCases {
     private fun sourceJourney(dark: Boolean) {
         val fixture = Fixture()
         launch(fixture, dark = dark).use {
-            compose.onNodeWithTag("skill-card-global-pdf-tools").performClick()
+            openSkill("global-pdf-tools")
             shown(hasTestTag("skill-source-chip"))
             compose.onNodeWithTag("skill-source-chip").performClick()
             shown(hasTestTag("skill-source-modified"))
@@ -914,7 +945,7 @@ abstract class SkillWorkbenchCases {
     fun pluginImportLetsTheOwnerChooseAmongSeveralSkills() {
         val fixture = Fixture()
         launch(fixture).use {
-            compose.onNodeWithTag("skill-import").performClick()
+            addSkill("skill-import")
             shown(hasTestTag("skill-import-sheet"))
             compose.onNodeWithTag("skill-import-plugin").performClick()
             // The source's fields are rendered like instance settings.
@@ -941,6 +972,7 @@ abstract class SkillWorkbenchCases {
             assertEquals("main", location["ref"]!!.jsonPrimitive.content)
             assertEquals("anthropics/skills", location["repository"]!!.jsonPrimitive.content)
             shown(hasTestTag("skill-workbench"))
+            showTab("Fichiers")
             treeRow("scripts/extract.py")
         }
     }
@@ -949,7 +981,7 @@ abstract class SkillWorkbenchCases {
     fun ownerCreatesANewSkillWithANullBase() {
         val fixture = Fixture()
         launch(fixture).use {
-            compose.onNodeWithTag("skill-new").performClick()
+            addSkill("skill-new")
             compose.onNodeWithTag("skill-new-name").performTextInput("Release")
             compose.onNodeWithTag("skill-new-confirm").assertIsNotEnabled()
             compose.onNodeWithTag("skill-new-name").performTextReplacement("review")
@@ -983,9 +1015,12 @@ abstract class SkillWorkbenchCases {
     @Test
     fun membersBrowseSkillsReadOnly() {
         launch(Fixture(), role = "member").use {
-            compose.onNodeWithTag("skill-new").assertDoesNotExist()
-            compose.onNodeWithTag("skill-import").assertDoesNotExist()
+            compose.onNodeWithTag("skill-add").assertDoesNotExist()
             compose.onNodeWithTag("skill-card-global-review").performClick()
+            shown(hasTestTag("skill-content"))
+            compose.onNodeWithTag("skill-edit").assertDoesNotExist()
+            compose.onNodeWithText("Accès").assertDoesNotExist()
+            showTab("Fichiers")
             treeRow("scripts/check.sh")
             compose.onNodeWithTag("skill-save").assertDoesNotExist()
             compose.onNodeWithContentDescription("Nouveau fichier").assertDoesNotExist()
@@ -1009,7 +1044,7 @@ abstract class SkillWorkbenchCases {
     fun darkWorkbenchRendersTreeAndScript() {
         launch(Fixture(), dark = true).use {
             capture("skills-list-dark")
-            compose.onNodeWithTag("skill-card-global-review").performClick()
+            openSkill("global-review")
             treeRow("scripts/check.sh")
             capture("workbench-tree-dark")
             openFile("scripts/check.sh")

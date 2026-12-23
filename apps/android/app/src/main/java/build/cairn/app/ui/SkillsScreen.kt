@@ -1,35 +1,38 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
 package build.cairn.app.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import build.cairn.app.data.*
 
-/** Skills library: cards per skill, then a full-screen workbench for the opened one. */
+/** Skills library: one row per skill, then a full-screen page for the opened one. */
 @Composable
-fun SkillsScreen(vm: CairnViewModel, state: Workspace) {
+fun SkillsScreen(
+    vm: CairnViewModel,
+    state: Workspace,
+    back: () -> Unit = {},
+    openAgent: (String) -> Unit = {},
+) {
     var query by rememberSaveable { mutableStateOf("") }
     var scope by rememberSaveable { mutableStateOf("all") }
     var opened by rememberSaveable { mutableStateOf<String?>(null) }
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var adding by rememberSaveable { mutableStateOf(false) }
     var creating by rememberSaveable { mutableStateOf(false) }
     var importing by rememberSaveable { mutableStateOf(false) }
     val workbench = viewModel<SkillWorkbenchModel>(key = "skill-workbench")
     val target = opened?.let(SkillTarget::parse)
+    val scroll = rememberScrollState()
     if (target != null) {
         LaunchedEffect(target) { workbench.open(vm, target) }
         SkillWorkbench(
@@ -41,6 +44,7 @@ fun SkillsScreen(vm: CairnViewModel, state: Workspace) {
                 opened = null
                 workbench.reset()
             },
+            openAgent = openAgent,
         )
         return
     }
@@ -50,97 +54,118 @@ fun SkillsScreen(vm: CairnViewModel, state: Workspace) {
                 "${it.name} ${it.description} ${it.source?.label.orEmpty()}"
                     .contains(query.trim(), true)
         }
-    Column(
-        Modifier.fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .testTag("skills")
-            .padding(horizontal = 16.dp)
-            .padding(top = 12.dp, bottom = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        ScreenTitle(
-            "Skills",
-            if (state.isOwner) "Méthodes, scripts et références que vos agents emportent."
-            else "Méthodes partagées dans cette installation.",
-            Modifier.padding(start = 4.dp, bottom = 4.dp),
-        )
-        if (state.isOwner)
+    SignalPage(
+        "Skills",
+        back,
+        Modifier.testTag("skills"),
+        action = {
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                RoundAction(
+                    if (searching) "Fermer la recherche" else "Rechercher",
+                    if (searching) CairnIcons.Close else CairnIcons.Search,
+                ) {
+                    searching = !searching
+                    if (!searching) query = ""
+                }
+                if (state.isOwner)
+                    RoundAction(
+                        "Ajouter un skill",
+                        CairnIcons.Plus,
+                        Modifier.testTag("skill-add"),
+                        container = signal.ink,
+                        content = signal.onInk,
+                        outlined = false,
+                    ) {
+                        vm.clearMessage()
+                        adding = true
+                    }
+            }
+        },
+        scroll = scroll,
+        pinned = {
             Row(
-                Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                Modifier.horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SignalButton(
-                    "Nouveau skill",
-                    Modifier.weight(1f).testTag("skill-new"),
-                    icon = CairnIcons.Plus,
-                    expand = true,
+                SignalChip("Tous", scope == "all", state.skills.size) { scope = "all" }
+                SignalChip(
+                    "Globaux",
+                    scope == "global",
+                    state.skills.count { it.scope == "global" },
                 ) {
-                    vm.clearMessage()
-                    creating = true
+                    scope = "global"
                 }
-                SignalButton(
-                    "Importer",
-                    Modifier.weight(1f).testTag("skill-import"),
-                    icon = CairnIcons.Download,
-                    container = MaterialTheme.colorScheme.surface,
-                    content = MaterialTheme.colorScheme.onSurface,
-                    border = true,
-                    expand = true,
-                ) {
-                    vm.clearMessage()
-                    importing = true
-                }
-            }
-        SearchField("Rechercher un skill", query) { query = it }
-        Row(
-            Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            SignalChip("Tous", scope == "all", state.skills.size) { scope = "all" }
-            SignalChip("Global", scope == "global", state.skills.count { it.scope == "global" }) {
-                scope = "global"
-            }
-            state.projects
-                .filter { project -> state.skills.any { it.scope == project.id } }
-                .forEach { project ->
-                    SignalChip(
-                        project.name,
-                        scope == project.id,
-                        state.skills.count { it.scope == project.id },
-                        identityColor(project.id),
-                    ) {
-                        scope = project.id
+                state.projects
+                    .filter { project -> state.skills.any { it.scope == project.id } }
+                    .forEach { project ->
+                        SignalChip(
+                            project.name,
+                            scope == project.id,
+                            state.skills.count { it.scope == project.id },
+                            identityColor(project.id),
+                        ) {
+                            scope = project.id
+                        }
                     }
-                }
-        }
-        if (skills.isEmpty())
-            SignalCard(Modifier.fillMaxWidth(), padding = PaddingValues(24.dp)) {
-                Column(
-                    Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    SkillKindBadge(SkillFileKind.SKILL, 48.dp)
-                    Text(
-                        if (state.skills.isEmpty()) "Aucun skill" else "Aucun résultat",
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    Text(
-                        if (state.skills.isEmpty())
-                            "Créez un skill ou importez-en un depuis une archive ou un plugin."
-                        else "Aucun skill ne correspond à cette recherche.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
             }
-        skills.forEach { skill ->
-            SkillCard(skill, scopeLabel(state, skill.scope)) {
+        },
+    ) {
+        if (searching || query.isNotEmpty())
+            SearchField("Rechercher un skill", query) { query = it }
+        val (broken, sound) = skills.partition { !it.valid }
+        @Composable
+        fun rows(listed: List<Skill>) = listed.forEachIndexed { index, skill ->
+            if (index > 0) RowDivider()
+            SkillRow(skill, scopeLabel(state, skill.scope)) {
                 vm.clearMessage()
                 opened = SkillTarget(skill.scope, skill.name).key
             }
         }
+        if (broken.isNotEmpty()) {
+            SignalSection("À corriger", broken.size)
+            rows(broken)
+        }
+        if (sound.isNotEmpty()) {
+            if (broken.isNotEmpty()) SignalSection("Prêts", sound.size)
+            rows(sound)
+        }
+        if (skills.isEmpty())
+            Empty(
+                if (state.skills.isEmpty()) "Aucun skill" else "Aucun résultat",
+                when {
+                    state.skills.isNotEmpty() -> "Aucun skill ne correspond à ce filtre."
+                    state.isOwner ->
+                        "Créez un skill ou importez-en un depuis une archive ou un plugin."
+                    else -> "Les skills partagés dans cette installation apparaîtront ici."
+                },
+            )
     }
+    if (adding)
+        ModalBottomSheet(onDismissRequest = { adding = false }) {
+            Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
+                Text("Ajouter un skill", style = MaterialTheme.typography.titleLarge)
+                SignalRow(
+                    "Nouveau skill",
+                    "Écrire ses instructions et ses fichiers ici",
+                    Modifier.testTag("skill-new"),
+                    leading = { RowMark(CairnIcons.Pencil) },
+                ) {
+                    adding = false
+                    creating = true
+                }
+                RowDivider()
+                SignalRow(
+                    "Importer",
+                    "Depuis une archive, un dossier ou un plugin",
+                    Modifier.testTag("skill-import"),
+                    leading = { RowMark(CairnIcons.Download) },
+                ) {
+                    adding = false
+                    importing = true
+                }
+            }
+        }
     if (creating)
         NewSkillSheet(state, scope, close = { creating = false }) { skillScope, name ->
             creating = false
@@ -156,114 +181,25 @@ internal fun scopeLabel(state: Workspace, scope: String) =
     if (scope == "global") "Global" else state.projects.find { it.id == scope }?.name ?: "Projet"
 
 @Composable
-private fun SkillCard(skill: Skill, scopeName: String, open: () -> Unit) {
-    SignalCard(
-        Modifier.fillMaxWidth().testTag("skill-card-${skill.scope}-${skill.name}"),
+private fun SkillRow(skill: Skill, scopeName: String, open: () -> Unit) {
+    SignalRow(
+        skill.name,
+        skill.error
+            ?: listOfNotNull(
+                    "Modifié depuis sa source".takeIf { skill.source?.modified == true },
+                    skill.description.takeIf { it.isNotBlank() },
+                )
+                .joinToString(" · "),
+        Modifier.testTag("skill-card-${skill.scope}-${skill.name}"),
+        leading = {
+            if (skill.valid) RowMark(CairnIcons.Spark)
+            else RowMark(CairnIcons.Alert, signal.warning, signal.warningSoft)
+        },
+        subtitleColor =
+            if (skill.valid) MaterialTheme.colorScheme.onSurfaceVariant else signal.warning,
+        trailing = { SkillPill(scopeName) },
         onClick = open,
-        padding = PaddingValues(16.dp),
-    ) {
-        Row(verticalAlignment = Alignment.Top) {
-            Box(
-                Modifier.size(42.dp)
-                    .clip(RoundedCornerShape(13.dp))
-                    .background(
-                        if (skill.valid) identityColor(skill.name)
-                        else MaterialTheme.colorScheme.surfaceVariant
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    if (skill.valid) CairnIcons.Spark else CairnIcons.Alert,
-                    null,
-                    Modifier.size(22.dp),
-                    tint = if (skill.valid) Color.White else signal.attention,
-                )
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        skill.name,
-                        Modifier.weight(1f, fill = false),
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (!skill.valid) {
-                        Spacer(Modifier.width(8.dp))
-                        SkillPill("à corriger", signal.attention, signal.attentionSoft)
-                    }
-                }
-                ProjectLabel(scopeName, if (skill.scope == "global") null else skill.scope)
-            }
-            Icon(
-                CairnIcons.Right,
-                null,
-                Modifier.padding(top = 4.dp).size(16.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        if (skill.description.isNotBlank())
-            Text(
-                skill.description,
-                Modifier.padding(top = 10.dp),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        skill.error?.let {
-            Text(
-                it,
-                Modifier.padding(top = 6.dp),
-                style = MaterialTheme.typography.bodySmall,
-                color = signal.attention,
-            )
-        }
-        Row(
-            Modifier.padding(top = 12.dp).horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (skill.files > 0) {
-                SkillPill(plural(skill.files, "fichier"), icon = CairnIcons.File)
-                SkillPill(formatBytes(skill.bytes))
-            }
-            if (skill.executables > 0)
-                SkillPill(
-                    plural(skill.executables, "script"),
-                    signal.success,
-                    signal.success.copy(alpha = 0.12f),
-                    CairnIcons.Terminal,
-                )
-            skill.source?.let { source ->
-                Row(
-                    Modifier.clip(androidx.compose.foundation.shape.CircleShape)
-                        .background(signal.ink.copy(alpha = 0.07f))
-                        .padding(horizontal = 9.dp, vertical = 3.dp)
-                        .testTag("skill-source-${skill.name}"),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(CairnIcons.Branch, null, Modifier.size(13.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        source.reference,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                    )
-                    if (source.modified) {
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            "modifié",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = signal.warning,
-                        )
-                    }
-                }
-            }
-        }
-    }
+    )
 }
 
 @Composable
