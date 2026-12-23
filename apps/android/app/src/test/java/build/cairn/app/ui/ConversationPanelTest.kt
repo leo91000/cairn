@@ -279,6 +279,70 @@ class ConversationPanelTest {
     }
 
     @Test
+    fun aLongRunWithoutAnyMessageWaitsToBeAsked() {
+        var oldest by mutableStateOf(100L)
+        compose.setContent {
+            MaterialTheme {
+                ConversationPanel(
+                    "Titre",
+                    "Prêt",
+                    "Nova",
+                    "nova",
+                    false,
+                    false,
+                    timeline = prompts(),
+                    more = true,
+                    loading = false,
+                    loadFailed = false,
+                    oldest = oldest,
+                    load = { oldest-- },
+                    close = {},
+                    jump = {},
+                )
+            }
+        }
+        compose.openPanelTab("Messages")
+        compose.waitForIdle()
+        assertEquals(95L, oldest)
+        compose.onNodeWithText("Chercher plus loin").performClick()
+        compose.waitForIdle()
+        assertTrue(oldest in 88L..94L)
+    }
+
+    @Test
+    @Config(qualifiers = "w800dp-h400dp-land-mdpi")
+    fun largeTextInLandscapeLeavesRoomForTheTabs() {
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
+                CairnTheme {
+                    ConversationPanel(
+                        "Un titre très long ".repeat(5).trim(),
+                        "Agent principal · Projet au nom long · Attente programmée",
+                        "Nova",
+                        "nova",
+                        false,
+                        false,
+                        timeline = prompts(),
+                        more = false,
+                        loading = false,
+                        loadFailed = false,
+                        oldest = 0,
+                        load = {},
+                        close = {},
+                        jump = {},
+                    ) {
+                        Text("Le résumé")
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("Le résumé").assertIsDisplayed()
+        val height =
+            compose.onNodeWithTag("conversation-panel").fetchSemanticsNode().boundsInRoot.height
+        assertTrue("The summary keeps only $height dp", height > 120f)
+    }
+
+    @Test
     fun aJumpUsesTheHistoryLoadedWhileThePanelCloses() {
         var generation by mutableStateOf(1)
         val jumps = mutableListOf<String>()

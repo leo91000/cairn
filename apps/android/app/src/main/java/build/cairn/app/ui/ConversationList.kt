@@ -8,6 +8,8 @@ package build.cairn.app.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -53,6 +55,7 @@ internal fun ConversationList(
     // A drawer covers the app's own snackbar.
     val snackbar = remember { SnackbarHostState() }
     val deletion = rememberConversationDeletion(vm, snackbar)
+    LaunchedEffect(state.notice) { state.notice?.let { snackbar.showSnackbar(it) } }
     val everyChat = activeChats?.filter { it.id !in deletion.hidden }
     val selectedProject = state.projects.find { it.id == project }
     var searching by rememberSaveable { mutableStateOf(false) }
@@ -133,13 +136,21 @@ internal fun ConversationList(
                             )
                         }
                         if (chats != null && chats.isEmpty())
-                            Box(Modifier.padding(horizontal = 20.dp)) {
+                            Column(Modifier.padding(horizontal = 20.dp)) {
                                 Empty(
                                     if (term.isEmpty()) "Aucune conversation" else "Aucun résultat",
-                                    if (term.isEmpty())
-                                        "Démarrez une conversation avec votre agent."
-                                    else "Essayez un autre titre, agent ou projet.",
+                                    when {
+                                        selectedProject != null ->
+                                            "Seul le projet ${selectedProject.name} est affiché."
+                                        term.isEmpty() ->
+                                            "Démarrez une conversation avec votre agent."
+                                        else -> "Essayez un autre titre, agent ou projet."
+                                    },
                                 )
+                                if (selectedProject != null)
+                                    TextButton({ chooseProject(null) }) {
+                                        Text("Voir tous les projets")
+                                    }
                             }
                     }
                 }
@@ -149,6 +160,8 @@ internal fun ConversationList(
         }
         Column(
             Modifier.onSizeChanged { headerHeight = it.height }
+                // A press between the controls never reaches the row blurred behind them.
+                .scrollable(list, Orientation.Vertical, reverseDirection = true)
                 .semantics {
                     isTraversalGroup = true
                     traversalIndex = -1f

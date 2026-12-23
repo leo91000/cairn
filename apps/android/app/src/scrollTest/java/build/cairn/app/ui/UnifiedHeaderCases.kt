@@ -12,6 +12,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
@@ -338,12 +339,51 @@ abstract class UnifiedHeaderCases {
             // Closing the search shows every conversation again.
             compose.onNode(hasSetTextAction()).performTextInput("introuvable")
             compose.onNodeWithText("Aucun résultat").assertIsDisplayed()
+            compose.onNodeWithText("Seul le projet Cairn est affiché.").assertIsDisplayed()
             compose.onNodeWithContentDescription("Fermer la recherche").performClick()
             compose.onNodeWithText(chat.title).assertExists()
             compose.onNode(hasContentDescription("Agents") and isSelectable()).performClick()
             compose.runOnIdle {
                 assertEquals(listOf("open:other", "project:${cairn.id}", "tab:agents"), events)
             }
+        }
+    }
+
+    @Test
+    fun drawerHeaderKeepsPressesFromTheRowsBehindIt() {
+        MockWebServer().use { server ->
+            val vm = fixture(server)
+            val opened = mutableListOf<String>()
+            compose.setContent {
+                CairnTheme {
+                    ConversationList(
+                        vm,
+                        Workspace(),
+                        (1..40).map { chat.copy(id = "$it", title = "Sujet $it") },
+                        null,
+                        null,
+                        open = { opened += it },
+                        create = {},
+                        navigate = {},
+                    )
+                }
+            }
+            val list = compose.onNodeWithTag("conversation-list")
+            list.performScrollToNode(hasText("Sujet 25"))
+            val search =
+                compose
+                    .onNodeWithContentDescription("Rechercher une conversation")
+                    .getBoundsInRoot()
+            // Just left of the search button, where only the header stands before the rows.
+            compose.onRoot().performTouchInput {
+                click(
+                    Offset(
+                        search.left.toPx() - 12.dp.toPx(),
+                        (search.top.toPx() + search.bottom.toPx()) / 2,
+                    )
+                )
+            }
+            compose.runOnIdle { assertEquals(emptyList<String>(), opened) }
         }
     }
 

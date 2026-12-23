@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -91,6 +92,9 @@ internal fun ConversationPanel(
         BoxWithConstraints(Modifier.fillMaxSize()) {
             // Above a landscape keyboard, what is typed and found comes before who it is about.
             val cramped = maxHeight < 240.dp
+            // Large text in a short window: the full title stays in the conversation's details.
+            val lines =
+                if (maxHeight < 280.dp * LocalDensity.current.fontScale) 1 else Int.MAX_VALUE
             Column {
                 if (!cramped)
                     Row(
@@ -117,6 +121,8 @@ internal fun ConversationPanel(
                                     title,
                                     Modifier.weight(1f, fill = false).semantics { heading() },
                                     style = MaterialTheme.typography.titleMedium,
+                                    maxLines = lines,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 if (rename != null)
                                     Icon(
@@ -132,6 +138,8 @@ internal fun ConversationPanel(
                                 color =
                                     if (failed) MaterialTheme.colorScheme.error
                                     else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = lines,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         RoundAction("Fermer le panneau", CairnIcons.Close, outlined = true) {
@@ -234,14 +242,18 @@ private fun PanelMessages(
     val searching = term.isNotEmpty()
     // Several pages can hold a single message: keep asking until the list extends past its window.
     // A fast page can arrive before its loading state shows, so the boundary restarts this too.
-    LaunchedEffect(list, more, loading, failed, searching, oldest) {
-        if (!more || loading || failed || searching) return@LaunchedEffect
+    // Each page also downloads the replies: after a few without any message, wait to be asked.
+    var barren by remember(prompts.size) { mutableIntStateOf(0) }
+    val automatic = !failed && !searching && barren < BARREN_PAGES
+    LaunchedEffect(list, more, loading, automatic, oldest) {
+        if (!more || loading || !automatic) return@LaunchedEffect
         snapshotFlow {
             val info = list.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull()?.index ?: return@snapshotFlow false
             last >= info.totalItemsCount - MESSAGES_AHEAD
         }
             .first { it }
+        barren++
         currentLoad()
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -287,7 +299,7 @@ private fun PanelMessages(
                 if (more)
                     item(key = "more") {
                         when {
-                            loading || (!failed && !searching) ->
+                            loading || automatic ->
                                 Box(
                                     Modifier.fillMaxWidth().padding(16.dp),
                                     contentAlignment = Alignment.Center,
@@ -300,7 +312,13 @@ private fun PanelMessages(
                                     )
                                 }
                             else ->
-                                TextButton(load, Modifier.fillMaxWidth()) {
+                                TextButton(
+                                    {
+                                        barren = 0
+                                        load()
+                                    },
+                                    Modifier.fillMaxWidth(),
+                                ) {
                                     Text(
                                         if (failed) "Réessayer le chargement"
                                         else "Chercher plus loin"
@@ -316,6 +334,7 @@ private fun PanelMessages(
 }
 
 private const val MESSAGES_AHEAD = 4
+private const val BARREN_PAGES = 5
 
 internal fun messageDay(time: Long, today: LocalDate, zone: ZoneId): String {
     val day = Instant.ofEpochMilli(time).atZone(zone).toLocalDate()

@@ -136,55 +136,58 @@ fun ArtifactsPanel(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         else {
-            if (kinds.size > 1)
-                Row(
-                    Modifier.fillMaxWidth()
-                        .testTag("artifact-kinds")
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    SignalChip("Tous", shownKind == null) { kind = null }
-                    ArtifactKind.entries.forEach { entry ->
-                        val count = kinds[entry] ?: return@forEach
-                        SignalChip(entry.label, shownKind == entry, count) { kind = entry }
-                    }
-                }
-            if (delete != null && artifacts.isNotEmpty()) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    TextButton(
-                        onClick = {
-                            selecting = !selecting
-                            checked = emptySet()
-                        }
-                    ) {
-                        Text(if (selecting) "Annuler" else "Sélectionner")
-                    }
-                    // Emptying takes every file, so it leaves while only some of them show.
-                    if (selecting || (shownKind == null && query.isBlank()))
-                        TextButton(
-                            enabled = !selecting || selected.isNotEmpty(),
-                            colors =
-                                ButtonDefaults.textButtonColors(
-                                    contentColor = MaterialTheme.colorScheme.error
-                                ),
-                            onClick = { pending = if (selecting) selected else latest },
-                        ) {
-                            Text(
-                                if (selecting) "Supprimer (${selected.size})"
-                                else "Vider les artifacts"
-                            )
-                        }
-                }
-            }
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(150.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
+                if (kinds.size > 1)
+                    item(key = "kinds", span = { GridItemSpan(maxLineSpan) }) {
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .testTag("artifact-kinds")
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SignalChip("Tous", shownKind == null) { kind = null }
+                            ArtifactKind.entries.forEach { entry ->
+                                val count = kinds[entry] ?: return@forEach
+                                SignalChip(entry.label, shownKind == entry, count) { kind = entry }
+                            }
+                        }
+                    }
+                if (delete != null && artifacts.isNotEmpty())
+                    item(key = "actions", span = { GridItemSpan(maxLineSpan) }) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    selecting = !selecting
+                                    checked = emptySet()
+                                }
+                            ) {
+                                Text(if (selecting) "Annuler" else "Sélectionner")
+                            }
+                            // Emptying takes every file, so it leaves while only some of them show.
+                            if (selecting || (shownKind == null && query.isBlank()))
+                                TextButton(
+                                    enabled = !selecting || selected.isNotEmpty(),
+                                    colors =
+                                        ButtonDefaults.textButtonColors(
+                                            contentColor = MaterialTheme.colorScheme.error
+                                        ),
+                                    onClick = { pending = if (selecting) selected else latest },
+                                ) {
+                                    Text(
+                                        if (selecting) "Supprimer (${selected.size})"
+                                        else "Vider les artifacts"
+                                    )
+                                }
+                        }
+                    }
                 if (artifacts.isNotEmpty())
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         SearchField("Rechercher un fichier", query, { query = it })
