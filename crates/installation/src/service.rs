@@ -220,6 +220,11 @@ impl Service {
         let bearer = authorize.installation_bearer().map(str::to_owned);
         let administrating =
             crate::agent_administration::requested(self, bearer.as_deref()).await?;
+        let writer = if administrating {
+            crate::conversation_writers::EntryWriter::AdministeringAgent
+        } else {
+            writer
+        };
         if editor == AgentEditor::Installation
             && (!review.reapprove_delegations.is_empty()
                 || !administrating && !review.native_node_reviews.is_empty())

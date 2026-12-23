@@ -131,6 +131,12 @@ impl SettingsOperation {
                 super::plugin_packages::Authority::for_grants(s, context, self.scope).await?;
             let bearer = authority.bearer.clone();
             let mut authorize = crate::authorization::Authorization::live(s, authority);
+            let writer =
+                if guard && crate::agent_administration::requested(s, bearer.as_deref()).await? {
+                    crate::conversation_writers::EntryWriter::AdministeringAgent
+                } else {
+                    writer
+                };
             if guard {
                 let command: EditCodingAgentConfigurationInput = decode(input.clone())?;
                 authorize = crate::agent_administration::guard_edit(

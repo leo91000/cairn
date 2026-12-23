@@ -39,7 +39,9 @@ are separate decisions. The grant operation can pass on full or selected
 contributions within the caller's access. For restricted resources use the
 same roots or a subset, without assuming external ancestry from identifiers.
 Only the caller's own selected supplier can render credentials. Keep rule
-protections and instance revision checks. Setup cannot assign agents.
+protections and instance revision checks. Setup cannot issue agent grants. An ordinary installation manager retains
+its existing VM bot setup. An administrator or a conversation acting on its
+input cannot use bot setup to expose a profile or reapprove a delegation.
 
 Reject edits of self, other administrators and targets shared through member
 access, external bots, rules or delegated work. Require an idle target with no pending messages, open questions, wakeups,
@@ -50,8 +52,10 @@ exclusive to the owner. An agent may give another agent installation management
 and task delegation, but can never confer administration itself. Its delegated
 and installation-directed descendants cannot edit agents on its behalf, even
 through an ordinary installation grant. A persistent restriction follows
-administrator input through mixed VM direction, forks and the versions of
-rules the agent writes. It grants no native authority and ends with the chat.
+administrator input through mixed VM direction, forks, saved instructions
+and the versions of rules the agent writes. Conversations that follow
+administrator-written instructions retain this restriction after the profile
+changes. A new conversation can use independently written instructions. It grants no native authority and ends with the chat.
 
 ## Consequences
 

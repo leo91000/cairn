@@ -17,6 +17,11 @@ pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS administrator_directed_chats(
  chat_id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS administrator_instruction_digests(
+ agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+ digest TEXT NOT NULL CHECK(length(digest)=64),
+ PRIMARY KEY(agent_id,digest)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS administrator_stdio_revisions(
  digest TEXT NOT NULL REFERENCES mcp_chat_grants(digest) ON DELETE CASCADE,
  server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
@@ -67,7 +72,7 @@ pub(crate) fn inherit_history(db: &Db<'_>, source: &str, target: &str) -> Result
     Ok(())
 }
 
-fn mark_directed(db: &Db<'_>, chat: &str) -> Result<()> {
+pub(crate) fn mark_directed(db: &Db<'_>, chat: &str) -> Result<()> {
     db.0.execute(
         "INSERT OR IGNORE INTO administrator_directed_chats VALUES(?)",
         [chat],
@@ -108,11 +113,17 @@ pub(crate) fn check_parents(db: &Db<'_>, bearer: &str) -> Result<()> {
         let Some(parent) = directing.or(requester) else {
             return Ok(());
         };
-        let run = db.run(&parent)?.ok_or_else(denied)?;
-        let snapshot = &run["snapshot"]["agent"];
-        let current = db.agent(text(snapshot, "id"))?.ok_or_else(denied)?;
-        if snapshot["access"]["agentAdministration"] == true
-            || current.settings.access.agent_administration == Some(true)
+        // An ordinary VM can outlive a retired director. A restriction
+        // written on the child survives even a complete parent purge.
+        if from_administrator(db, &parent)? {
+            return Err(denied());
+        }
+        let Some(run) = db.run(&parent)? else {
+            return Ok(());
+        };
+        if db
+            .agent(text(&run["snapshot"]["agent"], "id"))?
+            .is_some_and(|profile| profile.settings.access.agent_administration == Some(true))
         {
             return Err(denied());
         }

@@ -79,6 +79,25 @@ impl Authority {
         self.bearer.is_some()
     }
 
+    pub(crate) fn check_bot_approval(
+        &self,
+        db: &crate::store::Db<'_>,
+        target: &cairn_contracts::Agent,
+    ) -> Result<()> {
+        if let Some(bearer) = &self.bearer {
+            crate::agent_administration::check_parents(db, bearer)?;
+            let run = crate::installation_mcp::authorize_in(db, bearer)?;
+            if run["snapshot"]["agent"]["access"]["agentAdministration"] == true
+                || target.settings.access.agent_administration == Some(true)
+            {
+                return Err(Error::forbidden(
+                    "Agent administrators cannot approve bot delegations.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn snapshot(&self) -> Option<super::grant_authorization::Snapshot> {
         self.snapshot.as_deref().cloned()
     }

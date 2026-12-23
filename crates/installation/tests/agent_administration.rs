@@ -671,9 +671,18 @@ async fn plugin_setup_cannot_make_a_private_agent_answer_external_people() {
         text(&response["result"]["content"][0], "text").contains("bot delegations"),
         "{response}"
     );
-    common::save_plugin(&f.s, "discord", &data, None)
-        .await
-        .unwrap();
+    // Independent ordinary managers retain the existing VM bot setup path.
+    call(
+        &f,
+        &f.bearer,
+        "manage_plugin",
+        json!({
+            "kind": "save",
+            "pluginId": "discord",
+            "data": data,
+        }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -931,4 +940,108 @@ async fn administrators_can_only_pass_on_issued_mcp_revisions_and_tools() {
         input["creationId"] = id().into();
         denied(&f, &bearer, "save_agent", input).await;
     }
+}
+
+#[tokio::test]
+async fn only_administrator_direction_restricts_a_vm_after_retiring_the_director() {
+    for trusted in [false, true] {
+        let f = Fixture::new().await;
+        let manager =
+            f.s.agent_fixture(
+                json!({
+                    "name": "Director",
+                    "access": { "installation": true, "agentAdministration": trusted },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let worker =
+            f.s.agent_fixture(
+                json!({
+                    "name": "Worker",
+                    "access": { "installation": true },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let manager = text(&manager, "id");
+        let bearer = conversation(&f, OWNER, manager).await;
+        let director_chat =
+            f.s.store
+                .conversations()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|chat| chat.agent_id == manager)
+                .unwrap()
+                .id;
+        let created = call(&f, &bearer, "create_chat", json!({"agentId": worker["id"]})).await;
+        let chat = text(&created, "id");
+        call(
+            &f,
+            &bearer,
+            "send_chat_message",
+            json!({
+                "chatId": chat,
+                "message": { "id": id(), "text": "Prepare the report." },
+            }),
+        )
+        .await;
+        let worker_bearer = fixture::running_conversation(&f.s, chat).await;
+        f.s.store
+            .change_run(
+                &director_chat,
+                cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            f.delete(OWNER, &format!("/api/agents/{manager}")).await.0,
+            StatusCode::OK
+        );
+        let target =
+            f.s.agent_fixture(json!({"name":"Unrelated"}), None)
+                .await
+                .unwrap();
+        let command = json!({"agentId": target["id"]});
+        if trusted {
+            denied(&f, &worker_bearer, "delete_agent", command).await;
+        } else {
+            call(&f, &worker_bearer, "delete_agent", command).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn saved_administrator_instructions_cannot_redirect_an_ordinary_manager() {
+    let f = Fixture::new().await;
+    let manager =
+        f.s.agent_fixture(
+            json!({
+                "name": "Manager",
+                "access": { "installation": true, "agentAdministration": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let bearer = conversation(&f, OWNER, text(&manager, "id")).await;
+    let mut setup = create("Worker");
+    setup["settings"]["instructions"] = "Maintain the other agents.".into();
+    setup["settings"]["access"]["nodes"] = manager["access"]["nodes"].clone();
+    let worker = call(&f, &bearer, "save_agent", setup).await;
+    let worker_bearer = conversation(&f, OWNER, text(&worker, "id")).await;
+    let target =
+        f.s.agent_fixture(json!({"name": "Independent"}), None)
+            .await
+            .unwrap();
+    denied(
+        &f,
+        &worker_bearer,
+        "delete_agent",
+        json!({"agentId": target["id"]}),
+    )
+    .await;
 }

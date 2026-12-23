@@ -111,6 +111,9 @@ pub(crate) enum EntryWriter {
     Rule(String),
     /// An agent, `cairn_installation` or a delegated task included.
     Agent,
+    /// Still recorded as an agent writer, with an additional restriction
+    /// on any conversation that later follows these instructions.
+    AdministeringAgent,
     /// Anything Cairn cannot attribute.
     Unknown,
 }
@@ -145,10 +148,25 @@ impl EntryWriter {
         match self {
             Self::Person(account) => ("person", Some(account), None),
             Self::Rule(rule) => ("rule", None, Some(rule)),
-            Self::Agent => ("agent", None, None),
+            Self::Agent | Self::AdministeringAgent => ("agent", None, None),
             Self::Unknown => ("unknown", None, None),
         }
     }
+}
+
+fn remember_administrator_input(
+    db: &Db<'_>,
+    agent: &str,
+    body: &str,
+    writer: &EntryWriter,
+) -> Result<()> {
+    if !body.is_empty() && matches!(writer, EntryWriter::AdministeringAgent) {
+        db.0.execute(
+            "INSERT OR IGNORE INTO administrator_instruction_digests VALUES(?,?)",
+            params![agent, digest(body.as_bytes())],
+        )?;
+    }
+    Ok(())
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -401,6 +419,18 @@ fn record_followed(db: &Db<'_>, run: &str, entry: &str, chat: &str) -> Result<()
         followed_digest: digest(followed.as_bytes()),
         sources,
     };
+    for source in &frozen.sources {
+        if db
+            .0
+            .prepare_cached(
+                "SELECT 1 FROM administrator_instruction_digests WHERE agent_id=? AND digest=?",
+            )?
+            .exists(params![agent, source.digest])?
+        {
+            crate::agent_administration::mark_directed(db, chat)?;
+            break;
+        }
+    }
     if frozen.sources.iter().any(|source| !source.attested) {
         db.0.execute(
             "UPDATE conversation_writers SET instruction_tainted=1 WHERE chat_id=? AND instruction_tainted=0",
@@ -509,6 +539,7 @@ pub(crate) fn record_instructions(
     if before == after {
         return Ok(());
     }
+    remember_administrator_input(db, agent, after, writer)?;
     let latest: Option<String> = db
         .0
         .prepare_cached("SELECT digest FROM agent_instruction_writers WHERE agent_id=? ORDER BY key DESC LIMIT 1")?
@@ -578,6 +609,7 @@ pub(crate) fn record_native_instructions(
     if before == after {
         return Ok(());
     }
+    remember_administrator_input(db, scope, after, writer)?;
     let latest: Option<String> = db.0.query_row(
         "SELECT digest FROM native_instruction_writers WHERE scope=? AND provider=? ORDER BY key DESC LIMIT 1",
         params![scope, provider], |row| row.get(0),

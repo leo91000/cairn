@@ -672,17 +672,6 @@ where
 {
     let package = registry::active(s, plugin_id).await?;
     let manifest = package.manifest.clone();
-    // Saving a bot also approves the answering agent's complete current
-    // policy, even when the submitted agent ID did not change.
-    if management
-        .as_ref()
-        .is_some_and(super::management::Authority::is_agent)
-        && manifest.permits_capability("conversations.submit")
-    {
-        return Err(Error::forbidden(
-            "Installation agents cannot approve bot delegations.",
-        ));
-    }
     let source = command.shared_from.map(|id| id.to_string());
     let shared = shared_from(
         s,
@@ -1053,6 +1042,10 @@ where
                 let agent = db
                     .agent(&connection.agent_id)?
                     .ok_or_else(|| Error::bad("Agent not found."))?;
+                // Even an unchanged bot destination would approve its current policy.
+                if let Some(authority) = &management {
+                    authority.check_bot_approval(db, &agent)?;
+                }
                 let access = agent.settings.access.clone();
                 delegation_rules(db, &connection, &access)?;
                 connection.granted_access = Some(access);
