@@ -1,13 +1,18 @@
 package build.cairn.app.ui
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.unit.dp
 import build.cairn.app.data.Chat
 import build.cairn.contracts.ChatRequester
 import org.junit.Rule
@@ -65,5 +70,48 @@ class FilAttentionTest {
                 )
             )
         compose.onNodeWithTag("fil-requester", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `an unread conversation that did not succeed says so`() {
+        val chats =
+            listOf("cancelled" to "Travail annulé", "succeeded" to "Travail terminé").map {
+                (status, title) ->
+                Chat(
+                    id = status,
+                    title = title,
+                    status = status,
+                    unread = true,
+                    finishedAt = 5,
+                    updatedAt = 5,
+                    preview = "Aperçu",
+                )
+            }
+        val items = buildFeed(chats).unread
+        compose.setContent {
+            CairnTheme { Column { items.forEach { FeedRow(item = it, now = 5, onClick = {}) } } }
+        }
+
+        compose.onNodeWithText("Annulée", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Terminée", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    @Config(qualifiers = "w1000dp-h700dp-mdpi")
+    fun `a wide screen deletes a row over its own width`() {
+        val item = buildFeed(listOf(Chat(id = "1", title = "À supprimer"))).all.single()
+        compose.setContent {
+            CairnTheme { Column { FeedRow(item = item, now = 0, onClick = {}, onDelete = {}) } }
+        }
+
+        compose
+            .onNode(
+                SemanticsMatcher("deletes by swipe") { node ->
+                    node.config.getOrNull(SemanticsActions.CustomActions).orEmpty().any {
+                        it.label == "Supprimer"
+                    }
+                }
+            )
+            .assertWidthIsEqualTo(760.dp)
     }
 }

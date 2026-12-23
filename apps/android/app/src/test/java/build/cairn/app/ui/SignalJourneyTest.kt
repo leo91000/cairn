@@ -630,19 +630,124 @@ class SignalJourneyTest {
     }
 
     @Test
-    fun `the agents tab comes back to the agents after a link to another tab's page`() = journey {
+    fun `a page linked from the agents stays in their tab`() = journey {
         waitText("Choisir la pagination")
         compose.onNodeWithContentDescription("Agents").performClick()
         waitDescription("Discuter avec cet agent")
         compose.onNodeWithText("Designer").performClick()
         waitText("Règles utilisant cet agent ›")
         compose.onNodeWithText("Règles utilisant cet agent ›").performClick()
-        waitSelected("Règles")
+        waitSelected("Agents")
         compose.onNodeWithContentDescription("Fil").performClick()
         waitText("Choisir la pagination")
         compose.onNodeWithContentDescription("Agents").performClick()
         waitSelected("Agents")
+        // The open tab goes back one page at a time.
+        compose.onNodeWithContentDescription("Agents").performClick()
+        waitText("Règles utilisant cet agent ›")
+    }
+
+    @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `changing tabs never drops an unsaved agent`() = journey {
+        fun tab(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
+        waitText("Choisir la pagination")
+        tab("Agents")
         waitDescription("Discuter avec cet agent")
+        compose.onNodeWithText("Designer").performClick()
+        waitText("Identité & instructions")
+        compose.onNodeWithText("Identité & instructions").performScrollTo().performClick()
+        waitField("Designer")
+        compose
+            .onNode(hasSetTextAction() and hasText("Designer"))
+            .performTextReplacement("Atelier graphique")
+
+        tab("Fil")
+        waitText("Choisir la pagination")
+        tab("Agents")
+        waitField("Atelier graphique")
+
+        // Leaving its section, then the agent itself, asks first.
+        tab("Agents")
+        waitText("Règles utilisant cet agent ›")
+        tab("Agents")
+        waitText("Quitter sans enregistrer ?")
+    }
+
+    @Test
+    fun `closing twice in a row keeps the page behind`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitTag("composer-target")
+        compose.mainClock.autoAdvance = false
+        val close =
+            compose
+                .onNodeWithContentDescription("Fermer")
+                .fetchSemanticsNode()
+                .config[androidx.compose.ui.semantics.SemanticsActions.OnClick]
+                .action!!
+        compose.runOnUiThread {
+            close()
+            close()
+        }
+        compose.mainClock.autoAdvance = true
+        waitSelected("Fil")
+        waitText("Choisir la pagination")
+    }
+
+    @Test
+    fun `the dock field folds while the fil scrolls down and comes back`() =
+        journey(
+            feedChats =
+                List(30) {
+                    Chat(
+                        id = "question-$it",
+                        title = "Question $it",
+                        agentId = designer.id,
+                        pendingQuestions = 1,
+                        projectId = site.id.takeIf { _ -> it == 0 },
+                        updatedAt = now - it * 60_000,
+                    )
+                }
+        ) {
+            fun field() =
+                compose
+                    .onAllNodesWithContentDescription("Nouvelle conversation")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            waitText("Question 0")
+            compose.onNodeWithTag("fil").performTouchInput { swipeUp() }
+            compose.waitUntil(15000) { !field() }
+            compose.onNodeWithTag("fil").performTouchInput { swipeDown() }
+            compose.waitUntil(15000) { field() }
+
+            // A list too short to scroll never leaves without its field.
+            compose.onNodeWithTag("fil").performTouchInput { swipeUp() }
+            compose.waitUntil(15000) { !field() }
+            compose.onNodeWithTag("fil-project").performClick()
+            waitTag("fil-projects")
+            compose
+                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+                .performClick()
+            compose.waitUntil(15000) { field() }
+            compose.onNodeWithText("Question 0").assertExists()
+        }
+
+    @Test
+    fun `a message for a deleted agent opens with another one`() = journey { vm ->
+        waitText("Choisir la pagination")
+        compose.runOnIdle {
+            vm.chatDrafts[newDraftKey()] =
+                build.cairn.app.data.ChatDraft(
+                    text = "Ne pas perdre",
+                    target = build.cairn.app.data.ConversationTarget("gone", ""),
+                )
+        }
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitTag("new-conversation-draft")
+        compose.onNodeWithTag("new-conversation-draft").performClick()
+        waitField("Ne pas perdre")
+        waitDescription("Agent : Agent principal")
     }
 
     @Test

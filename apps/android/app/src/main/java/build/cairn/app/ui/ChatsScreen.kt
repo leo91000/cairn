@@ -214,9 +214,11 @@ internal fun ChatPage(
     val savedDraft = remember(draftKey) { vm.chatDrafts[draftKey] ?: ChatDraft() }
     val savedTarget = savedDraft.target?.takeIf { id == null && savedDraft.kept }
     var agent by rememberSaveable(id) { mutableStateOf(savedTarget?.agent ?: initialAgent) }
-    // The member's agents may load after the new conversation opened.
-    LaunchedEffect(state.usableAgents, id) {
-        if (id == null && !canUseAgent(state.usableAgents, agent))
+    // The member's agents may load after the new conversation opened, and a kept message may be
+    // meant for an agent deleted since.
+    LaunchedEffect(state.usableAgents, state.agents, id) {
+        val deleted = state.agents.isNotEmpty() && state.agents.none { it.id == agent }
+        if (id == null && (deleted || !canUseAgent(state.usableAgents, agent)))
             agent = defaultAgent(state.usableAgents, state.agents)
     }
     var project by rememberSaveable(id) { mutableStateOf(savedTarget?.project ?: initialProject) }

@@ -158,6 +158,15 @@ class NewConversationTest {
     }
 
     @Test
+    fun `a project starts with an agent allowed in it`() {
+        assertEquals(main, agentFor(agents, null, web))
+        assertEquals(site, agentFor(agents, listOf(site), web))
+        val restricted = listOf(agent(main, listOf(api)), agent(site, listOf(web)))
+        assertEquals(site, agentFor(restricted, listOf(main, site), web))
+        assertEquals(main, agentFor(restricted, listOf(main), web))
+    }
+
+    @Test
     fun `a project the agent may not use is dropped`() {
         assertEquals(web, allowedProject(agents, projects, site, web))
         assertEquals("", allowedProject(agents, projects, site, api))

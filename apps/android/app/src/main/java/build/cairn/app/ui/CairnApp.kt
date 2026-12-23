@@ -5,6 +5,7 @@
 
 package build.cairn.app.ui
 
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleOut
@@ -32,6 +33,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
 import androidx.navigation.compose.*
 import androidx.navigation.navArgument
@@ -122,10 +124,29 @@ internal fun dockSelection(route: String): String {
     return when {
         page in topLevel -> page
         page.startsWith("agents/") -> "agents"
+        page.startsWith("rules/") -> "rules"
         page.startsWith("chat/") || page.startsWith("new-chat") || page == "search" -> "fil"
         else -> "atelier"
     }
 }
+
+private fun tabRoot(tab: String) = if (tab == "rules") RULES_ROUTE else tab
+
+private fun NavController.holds(route: String) =
+    try {
+        getBackStackEntry(route)
+        true
+    } catch (_: IllegalArgumentException) {
+        false
+    }
+
+/**
+ * The tab the open page belongs to: the one it was opened from, whatever the page. Rules come last,
+ * since other tabs link to them.
+ */
+private fun NavController.openTab(route: String): String =
+    if (route == "fil") route
+    else listOf("agents", "atelier", "rules").find { holds(tabRoot(it)) } ?: dockSelection(route)
 
 @Composable
 fun CairnApp(
@@ -478,7 +499,8 @@ private fun WorkspaceApp(
     }
     var focusedContent by remember(route) { mutableStateOf(false) }
     val focused = focusedContent || focusedRoute(route)
-    val selected = dockSelection(route)
+    val selected = remember(backStack) { nav.openTab(route) }
+    val backPress = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
     val conversations = rememberFilConversations(vm, state)
     val feed =
         buildFeed(
@@ -491,22 +513,27 @@ private fun WorkspaceApp(
         dockScroll.show()
         // The Fil is always below: opening it again would restore the page just left.
         if (target == "fil") {
-            nav.popBackStack("fil", inclusive = false, saveState = true)
+            if (!nav.popBackStack("fil", inclusive = false, saveState = true)) nav.navigate("fil")
             return
         }
 
-        // A page opened from this tab leads back to it.
-        val root = if (target == "rules") RULES_ROUTE else target
-        if (nav.popBackStack(root, inclusive = false)) return
+        // The open tab goes back one page, so an editor can still ask before losing changes.
+        val current = nav.currentDestination?.route.orEmpty()
+        if (nav.openTab(current) == target && nav.holds(tabRoot(target))) {
+            if (current != tabRoot(target)) backPress?.onBackPressed()
+            return
+        }
 
         nav.navigate(target) {
             popUpTo("fil") { saveState = true }
             launchSingleTop = true
             restoreState = true
         }
-        // A page of another tab may have been left on top of this one.
-        val restored = nav.currentDestination?.route ?: return
-        if (dockSelection(restored) != target) nav.popBackStack(root, inclusive = false)
+    }
+
+    /** A page still fading out must not close the one below it as well. */
+    fun close(entry: NavBackStackEntry) {
+        if (nav.currentBackStackEntry?.id == entry.id) nav.popBackStack()
     }
 
     /** Links to a dock destination select its tab instead of stacking it on another one. */
@@ -663,11 +690,11 @@ private fun WorkspaceApp(
                                     filtered = dockScroll::show,
                                 )
                             }
-                            composable("search") {
+                            composable("search") { entry ->
                                 SearchScreen(
                                     vm,
                                     state,
-                                    back = { nav.popBackStack() },
+                                    back = { close(entry) },
                                     openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
                                     newChat = { startNew(it) },
                                     open = {
@@ -716,7 +743,7 @@ private fun WorkspaceApp(
                                         openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
                                         back = { nav.popBackStack("fil", inclusive = false) },
                                         create = ::create,
-                                        leave = { nav.popBackStack() },
+                                        leave = { close(entry) },
                                         openConnections = ::openConnections,
                                         openSettings = ::openSettings,
                                         openRules = {

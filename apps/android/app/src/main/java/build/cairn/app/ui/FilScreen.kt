@@ -297,7 +297,9 @@ internal fun buildFeed(
                             item(FeedKind.CHAT, label).copy(unread = false, statusLabel = "Bloquée")
                 }
                 reminderDue && unread ->
-                    toRead += item(FeedKind.UNREAD_CHAT, "Report terminé").copy(stamp = activityAt)
+                    toRead +=
+                        item(FeedKind.UNREAD_CHAT, "Report terminé")
+                            .copy(stamp = activityAt, statusLabel = "Report terminé")
                 !chat.paused &&
                     !chat.exclusiveSuspended &&
                     isQuotaWait(
@@ -947,10 +949,8 @@ private fun FeedItem.detail(): Pair<String?, String?> {
         FeedKind.WAITING_CHAT,
         FeedKind.SNOOZED -> null to subtitle
         FeedKind.UNREAD_CHAT ->
-            null to
-                (preview?.ifBlank { null }
-                    ?: subtitle.takeUnless { finished }
-                    ?: context(agent, project))
+            statusLabel.takeUnless { finished } to
+                (preview?.ifBlank { null } ?: context(agent, project))
         FeedKind.RUNNING_CHAT -> statusLabel.takeUnless { working } to context(agent, project)
         FeedKind.CHAT -> statusLabel.takeUnless { finished } to context(agent, project)
     }
@@ -1020,10 +1020,13 @@ internal fun FeedRow(
                 }
             }
         )
-    SwipeToDeleteRow(enabled = onDelete != null, onDelete = { onDelete?.invoke() }) { swipe ->
+    SwipeToDeleteRow(
+        Modifier.widthIn(max = 760.dp),
+        enabled = onDelete != null,
+        onDelete = { onDelete?.invoke() },
+    ) { swipe ->
         Row(
             swipe
-                .widthIn(max = 760.dp)
                 .fillMaxWidth()
                 .semantics {
                     val descriptions =

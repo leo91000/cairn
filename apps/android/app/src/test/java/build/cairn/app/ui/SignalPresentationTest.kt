@@ -553,6 +553,7 @@ class SignalPresentationTest {
         assertEquals("fil", dockSelection("new-chat?agent={agent}&project={project}&draft={draft}"))
         assertEquals("fil", dockSelection("search"))
         assertEquals("agents", dockSelection("agents"))
+        assertEquals("rules", dockSelection("rules/edit/{id}?agent={agent}&instance={instance}"))
         assertEquals("agents", dockSelection("agents/{id}?section={section}"))
         assertEquals("rules", dockSelection("rules?agent={agent}&instance={instance}&rule={rule}"))
         assertEquals("atelier", dockSelection("atelier"))

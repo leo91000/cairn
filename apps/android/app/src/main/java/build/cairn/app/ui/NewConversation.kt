@@ -48,6 +48,7 @@ import build.cairn.app.data.ChatDraft
 import build.cairn.app.data.ConversationTarget
 import build.cairn.app.data.Project
 import build.cairn.app.data.canUseAgent
+import build.cairn.app.data.defaultAgent
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 
@@ -89,6 +90,15 @@ internal fun allowedProject(
     val agent = agents.find { it.id == agentId }
     val allowed = projects.any { it.id == project } && agent != null && allows(agent, project)
     return if (allowed) project else ""
+}
+
+/** Who starts a conversation in [project]: the default agent, else the first one allowed there. */
+internal fun agentFor(agents: List<Agent>, usable: List<String>?, project: String): String {
+    val default = defaultAgent(usable, agents)
+    return agents
+        .filter { canUseAgent(usable, it.id) && allows(it, project) }
+        .let { allowed -> allowed.find { it.id == default } ?: allowed.firstOrNull() }
+        ?.id ?: default
 }
 
 private const val NEW_DRAFT = "new:"

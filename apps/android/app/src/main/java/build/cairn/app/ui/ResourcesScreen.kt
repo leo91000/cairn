@@ -157,7 +157,10 @@ fun ResourcesScreen(
                                 "Démarrer une conversation",
                                 CairnIcons.Chat,
                                 onClick = {
-                                    chat(defaultAgent(state.usableAgents, state.agents), project.id)
+                                    chat(
+                                        agentFor(state.agents, state.usableAgents, project.id),
+                                        project.id,
+                                    )
                                 },
                             )
                             if (state.isOwner) {
