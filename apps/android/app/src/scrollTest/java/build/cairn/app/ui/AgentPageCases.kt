@@ -2869,11 +2869,23 @@ abstract class AgentPageCases {
             assertFalse(recovered.access.browser)
 
             fixture.allowed.set(listOf("member-ada"))
+            fixture.browserProfiles[id] =
+                build.cairn.contracts.AgentBrowserProfile(
+                    agentId = id,
+                    enabled = false,
+                    hasProfile = true,
+                    inUse = false,
+                    sizeBytes = 4096,
+                    revision = "rev-1",
+                    updatedAt = 1_700_000_000_000,
+                    lastUsedAt = 1_700_000_000_000,
+                )
             compose.onNodeWithText("Recharger").performClick()
             compose.waitUntil(15000) {
                 compose.onAllNodesWithText("Recharger").fetchSemanticsNodes().isEmpty()
             }
             open(AgentSection.Powers)
+            compose.onNodeWithText("Profil navigateur persistant").assertDoesNotExist()
             compose
                 .onNodeWithText("Navigateur (Patchright)")
                 .performScrollTo()
@@ -2892,6 +2904,11 @@ abstract class AgentPageCases {
             open(AgentSection.Identity)
             compose.onNodeWithText("Nom").performTextReplacement("Gestionnaire")
             back()
+            // The first attempt never arrives. The reviewed retry commits but loses its reply.
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+            fixture.agents.set(fixture.agents.get().filterNot { it.name == "Gestionnaire" })
+            fixture.loseCreation.set(true)
             open(AgentSection.Powers)
             compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
             compose
@@ -2902,7 +2919,16 @@ abstract class AgentPageCases {
             compose.onNodeWithText("Créer l’agent").performClick()
             confirmReview()
             waitForText("Sauvegarde de l’agent non confirmée", substring = true)
-            val id = fixture.saved.single().second["creationId"]!!.jsonPrimitive.content
+            assertEquals(2, fixture.saved.size)
+            val id = fixture.saved.last().second["creationId"]!!.jsonPrimitive.content
+            assertEquals(id, fixture.saved.first().second["creationId"]!!.jsonPrimitive.content)
+            assertTrue(
+                fixture.agents
+                    .get()
+                    .single { it.name == "Gestionnaire" }
+                    .access
+                    .agentAdministration == true
+            )
             fixture.agents.set(
                 fixture.agents.get().map {
                     if (it.name == "Gestionnaire") it.copy(id = id) else it

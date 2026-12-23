@@ -41,6 +41,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
 
 /** Purple marks rights that can affect other agents or the whole installation. */
 @Composable
@@ -360,8 +361,28 @@ private fun AgentPage(
             it != AgentSection.Identity && it != AgentSection.Engine && it != AgentSection.Advanced
         }
 
-    suspend fun retryAgentCreation(input: CreateAgentInput, latest: () -> CreateAgentInput): Agent {
+    suspend fun retryAgentCreation(
+        input: CreateAgentInput,
+        rememberSubmission: (CreateAgentInput) -> Unit,
+        latest: () -> CreateAgentInput,
+    ): Agent {
         val agentId = input.creationId ?: return vm.api.createAgent(input)
+        suspend fun recover(): Agent? =
+            try {
+                vm.api.getAgent(AgentInput(agentId))
+            } catch (error: ApiException) {
+                // A failed lookup is not a rejection of the earlier POST.
+                if (error.status != 404) throw IllegalStateException(error.message, error)
+                null
+            }
+
+        suspend fun submitReviewed(input: CreateAgentInput): Agent {
+            requireCodingAgentConnection(input.settings.provider)
+            creation.replacePendingCreation(wireJson.encodeToJsonElement(input).jsonObject)
+            rememberSubmission(input)
+            return vm.api.createAgent(input)
+        }
+
         val reviewed = latest().copy(creationId = agentId)
         if (
             input.settings.access.agentAdministration == true ||
@@ -371,29 +392,20 @@ private fun AgentPage(
                     withSettings(baseline, reviewed.settings),
                 )
         ) {
-            try {
-                return vm.api.getAgent(AgentInput(agentId))
-            } catch (readError: ApiException) {
-                if (readError.status != 404) throw readError
-            }
-            requireCodingAgentConnection(reviewed.settings.provider)
-            return vm.api.createAgent(reviewed)
+            return recover() ?: submitReviewed(reviewed)
         }
         try {
             requireCodingAgentConnection(input.settings.provider)
         } catch (connectionError: IllegalStateException) {
             if (connectionError is CancellationException) throw connectionError
             // Recover an existing agent without writing the original disconnected provider.
-            try {
-                return vm.api.getAgent(AgentInput(agentId))
-            } catch (readError: ApiException) {
-                if (readError.status != 404) throw readError
+            recover()?.let {
+                return it
             }
 
             val current = latest().copy(creationId = agentId)
             if (current.settings.provider == input.settings.provider) throw connectionError
-            requireCodingAgentConnection(current.settings.provider)
-            return vm.api.createAgent(current)
+            return submitReviewed(current)
         }
         return vm.api.createAgent(input)
     }
@@ -473,7 +485,12 @@ private fun AgentPage(
                                                 )
                                             original = withSettings(edited, input.settings)
                                             if (replaying)
-                                                retryAgentCreation(input) {
+                                                retryAgentCreation(
+                                                    input,
+                                                    {
+                                                        original = withSettings(edited, it.settings)
+                                                    },
+                                                ) {
                                                     wireJson.decodeFromJsonElement<
                                                         CreateAgentInput
                                                     >(
@@ -886,7 +903,7 @@ private fun AgentPage(
                     AgentSection.Powers ->
                         PowersSection(
                             draft.agent,
-                            unpublished,
+                            creating,
                             saving,
                             nodes,
                             nodesLoaded,

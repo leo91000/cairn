@@ -907,22 +907,32 @@ function differentPermissions(before: AgentDraft, after: AgentDraft) {
   return changes(before, after).some(section => !['identity', 'model', 'advanced'].includes(section))
 }
 
-async function retryAgentCreation(input: CreateAgentInput, latest: (id: string) => CreateAgentInput): Promise<Agent> {
+async function retryAgentCreation(input: CreateAgentInput, latest: (id: string) => CreateAgentInput, remember: (settings: AgentDraft) => void): Promise<Agent> {
+  async function submitReviewed(reviewed: CreateAgentInput) {
+    await requireCodingAgentConnection(reviewed.settings.provider)
+    creation.replacePendingCreation(reviewed)
+    remember(reviewed.settings)
+    return createAgent(api, reviewed)
+  }
+
+  async function recover(agentId: string) {
+    try {
+      return await getAgent(api, { agentId })
+    }
+    catch (error) {
+      if (error instanceof ApiError && error.status === 404)
+        return null
+      // A failed lookup is not a rejection of the earlier POST.
+      throw new Error((error as Error).message, { cause: error })
+    }
+  }
+
   const agentId = input.creationId
   if (agentId) {
     const reviewed = latest(agentId)
     // Never replay a superseded grant, even briefly before the recovery PUT.
     if (input.settings.access.agentAdministration || reviewed.settings.access.agentAdministration || differentPermissions(input.settings, reviewed.settings)) {
-      try {
-        return await getAgent(api, { agentId })
-      }
-      catch (readError) {
-        if (!(readError instanceof ApiError && readError.status === 404))
-          throw readError
-      }
-
-      await requireCodingAgentConnection(reviewed.settings.provider)
-      return createAgent(api, reviewed)
+      return await recover(agentId) ?? submitReviewed(reviewed)
     }
 
     try {
@@ -930,19 +940,14 @@ async function retryAgentCreation(input: CreateAgentInput, latest: (id: string) 
     }
     catch (connectionError) {
       // Recover a committed identity without asking an unavailable engine to create it again.
-      try {
-        return await getAgent(api, { agentId })
-      }
-      catch (readError) {
-        if (!(readError instanceof ApiError && readError.status === 404))
-          throw readError
-      }
+      const recovered = await recover(agentId)
+      if (recovered)
+        return recovered
 
       const current = latest(agentId)
       if (current.settings.provider === input.settings.provider)
         throw connectionError
-      await requireCodingAgentConnection(current.settings.provider)
-      return createAgent(api, current)
+      return submitReviewed(current)
     }
   }
 
@@ -954,7 +959,7 @@ async function agentRequest<T>(options: RequestInit, replaying: boolean, createB
   if (options.method === 'POST') {
     const creation = payload as CreateAgentInput
     remember(creation.settings)
-    return (replaying ? await retryAgentCreation(creation, createBody) : await createAgent(api, creation)) as T
+    return (replaying ? await retryAgentCreation(creation, createBody, remember) : await createAgent(api, creation)) as T
   }
 
   const update = payload as ReplaceAgentInput
@@ -993,7 +998,7 @@ async function commit(reapprove: string[]) {
           const trusted = original.access.agentAdministration || created.access.agentAdministration || draft.value.access.agentAdministration
           const mismatch = trusted ? changes(saved.value, draft.value).length > 0 : differentPermissions(saved.value, draft.value)
           if (replaying && (mismatch || grantsChanged.value)) {
-            // Compare against the original POST to preserve an explicit local
+            // Compare against the last POST to preserve an explicit local
             // revocation as well as a concurrent revocation from another device.
             draft.value = rebaseDraft(original, draft.value, saved.value)
             void people.load()

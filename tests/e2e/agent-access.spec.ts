@@ -798,12 +798,14 @@ isolatedWorkspaceTest('a committed creation with a lost reply preserves the owne
   await openAgentSection(page, 'Elevated rights')
   const installation = page.getByRole('switch', { name: 'Installation management', exact: true })
   const administration = page.getByRole('switch', { name: 'Create and administer agents' })
-  await installation.check()
-  await administration.check()
   let createdId = ''
+  const sent: boolean[] = []
   await page.route('**/api/agents', async (route) => {
     if (createdId || route.request().method() !== 'POST')
       return route.continue()
+    sent.push(!!route.request().postDataJSON().settings.access.agentAdministration)
+    if (sent.length === 1)
+      return route.abort('failed')
     const response = await route.fetch()
     createdId = (await response.json()).id
     await route.abort('failed')
@@ -811,9 +813,15 @@ isolatedWorkspaceTest('a committed creation with a lost reply preserves the owne
   const bar = page.getByRole('region', { name: 'Unsaved changes' })
   const submit = bar.getByRole('button', { name: 'Create agent', exact: true })
   await submit.click()
+  await expect(bar.getByRole('alert')).toContainText('Could not confirm')
+  await installation.check()
+  await administration.check()
+  await submit.click()
   const review = page.getByRole('dialog', { name: 'Review before saving' })
   await review.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(review.getByRole('alert')).toContainText('Could not confirm')
+  expect(sent).toEqual([false, true])
+  expect((await workspace.api(`/api/agents/${createdId}`)).access.agentAdministration).toBe(true)
   await review.getByRole('button', { name: 'Back to editing' }).click()
   await administration.uncheck()
   await installation.uncheck()
