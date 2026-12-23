@@ -326,7 +326,7 @@ internal fun SkillImportSheet(
                 else
                     Text(
                         catalogError
-                            ?: "Aucun plugin actif ne fournit de skills. Ajoutez-en un dans Espace → Plugins.",
+                            ?: "Aucun plugin actif ne fournit de skills. Ajoutez-en un dans Espace → Connexions.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

@@ -27,9 +27,13 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -197,6 +201,10 @@ internal fun SignalPage(
     action: @Composable () -> Unit = { Spacer(Modifier.size(48.dp)) },
     /** Between the parts of the page; rows bring their own. */
     spacing: androidx.compose.ui.unit.Dp = 0.dp,
+    leading: @Composable (() -> Unit)? = null,
+    scroll: androidx.compose.foundation.ScrollState = rememberScrollState(),
+    /** Stays under the header while the page scrolls. */
+    pinned: @Composable () -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val bottom = LocalChatBottomInset.current
@@ -208,12 +216,13 @@ internal fun SignalPage(
             0,
         )
     Column(modifier.fillMaxSize()) {
-        SignalPageHeader(title, subtitle, back, action)
+        SignalPageHeader(title, subtitle, back, leading, action)
+        pinned()
         CompositionLocalProvider(LocalBringIntoViewSpec provides unobscured) {
             Column(
                 Modifier.weight(1f)
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scroll)
                     .wrapContentWidth(Alignment.Start)
                     .widthIn(max = 760.dp)
                     .fillMaxWidth()
@@ -226,6 +235,20 @@ internal fun SignalPage(
     }
 }
 
+/** The search a page opens from its header: always in view, and ready to type in. */
+@Composable
+internal fun PinnedSearch(label: String, value: String, change: (String) -> Unit) {
+    val focus = remember { FocusRequester() }
+    // A search brought back with its text, as after a rotation, does not reopen the keyboard.
+    LaunchedEffect(Unit) { if (value.isEmpty()) focus.requestFocus() }
+    SearchField(
+        label,
+        value,
+        Modifier.padding(horizontal = 20.dp).padding(bottom = 6.dp).focusRequester(focus),
+        change,
+    )
+}
+
 /** A pushed page: the way back, its name with where it belongs, and what else it offers. */
 @Composable
 internal fun SignalPageHeader(
@@ -233,6 +256,8 @@ internal fun SignalPageHeader(
     subtitle: String = "",
     /** Absent where the page sits beside its list. */
     back: (() -> Unit)?,
+    /** The mark of what the page is about. */
+    leading: @Composable (() -> Unit)? = null,
     action: @Composable () -> Unit = { Spacer(Modifier.size(48.dp)) },
 ) {
     Row(
@@ -248,26 +273,39 @@ internal fun SignalPageHeader(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 shadowElevation = 2.dp,
             ) {
-                Column(
-                    Modifier.heightIn(min = 48.dp).padding(horizontal = 18.dp, vertical = 5.dp),
-                    verticalArrangement = Arrangement.Center,
+                Row(
+                    Modifier.heightIn(min = 48.dp)
+                        .padding(
+                            start = if (leading == null) 18.dp else 9.dp,
+                            end = 18.dp,
+                            top = 5.dp,
+                            bottom = 5.dp,
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(9.dp),
                 ) {
-                    Text(
-                        title,
-                        Modifier.semantics { heading() },
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (subtitle.isNotBlank())
+                    leading?.invoke()
+                    Column(
+                        Modifier.weight(1f, fill = false),
+                        verticalArrangement = Arrangement.Center,
+                    ) {
                         Text(
-                            subtitle,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            title,
+                            Modifier.semantics { heading() },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (subtitle.isNotBlank())
+                            Text(
+                                subtitle,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                    }
                 }
             }
         }

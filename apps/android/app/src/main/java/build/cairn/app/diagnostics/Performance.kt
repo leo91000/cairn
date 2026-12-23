@@ -32,7 +32,7 @@ enum class PerfScreen {
                 "projects/{id}",
                 "skills",
                 "nodes",
-                "connections",
+                "connections?kind={kind}",
                 "plugins",
                 "plugins/{id}",
                 "mcps",

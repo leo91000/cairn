@@ -550,7 +550,8 @@ abstract class McpJourneyCases {
             if (it.startsWith("mcps")) route = it
         }
         CompositionLocalProvider(LocalMcpBrowserTarget provides { host.capture(destination) }) {
-            if (route == "mcps") McpsScreen(vm, state, go)
+            if (route == "mcps")
+                ConnectionsScreen(vm, state, start = ConnectionKind.Mcp, navigate = go)
             else {
                 val uri = "cairn://app/$route".toUri()
                 McpScreen(
@@ -757,15 +758,17 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("Testez la connexion pour découvrir ses outils.").assertExists()
             // A plain error is retried, not fixed by replacing the token.
             compose.onNodeWithText("Remplacer le jeton").assertDoesNotExist()
-            compose.onNodeWithText("3/3 outils").assertExists()
             // The main agent, the agent granted every connection and the one granted Fichiers.
-            compose.onNodeWithText("3 agents").assertExists()
-            compose.onNodeWithText("Masqué aux agents").assertExists()
+            compose.onNodeWithText("3/3 outils · 3 agents").assertExists()
+            compose.onNodeWithText("Masqué aux agents", substring = true).assertExists()
 
-            compose.onNodeWithText("Désactivés", substring = true).performClick()
-            compose.onNodeWithTag("mcps-Attention").assertDoesNotExist()
-            compose.onNodeWithTag("mcp-00000000-0000-4000-8000-00000000b005").assertExists()
-            compose.onAllNodesWithText("Tous", substring = true).onFirst().performClick()
+            // The disabled server stays apart from those that serve agents.
+            compose
+                .onNode(
+                    hasTestTag("mcp-00000000-0000-4000-8000-00000000b005") and
+                        hasAnyAncestor(hasTestTag("mcps-Off"))
+                )
+                .assertExists()
 
             compose
                 .onNode(
@@ -962,7 +965,7 @@ abstract class McpJourneyCases {
             opened ->
             try {
                 waitForTag("mcp-${files.id}")
-                compose.onNodeWithText("Ajouter").performClick()
+                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
                 waitForTag("mcp-paste")
                 compose.onNodeWithTag("mcp-paste").performTextInput("printf delayed-create")
                 compose.onNodeWithText("Ajouter et tester").performEnabledClick()
@@ -994,7 +997,7 @@ abstract class McpJourneyCases {
     fun aBatchDisplaysGuardedTestResultsWhenTheListRefreshFails() =
         journey("mcps", mcps = listOf(files), prepare = { failListAfterCreate = true }) { _, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose
                 .onNodeWithTag("mcp-paste")
@@ -1184,7 +1187,7 @@ abstract class McpJourneyCases {
                 waitForText("Supprimer ${linear.name} ?")
                 compose.onNodeWithText("Confirmer").performClick()
                 waitForWrite(fixture, "DELETE /mcps/${linear.id}")
-                waitForTag("mcps")
+                waitForTag("connections")
 
                 assertNull(model.mcpSignIn.value?.outcome)
                 assertEquals("MCP supprimé", model.state.value.notice)
@@ -1305,7 +1308,7 @@ abstract class McpJourneyCases {
             opened ->
             try {
                 waitForTag("mcp-${files.id}")
-                compose.onNodeWithText("Ajouter").performClick()
+                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
                 waitForTag("mcp-paste")
                 compose.onNodeWithTag("mcp-paste").performTextInput("printf rotation-fixture")
                 compose.onNodeWithText("Ajouter et tester").performEnabledClick()
@@ -1344,7 +1347,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput(url)
             waitForText("Test après l’ajout", substring = true)
@@ -1381,7 +1384,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput(url)
             val secret = hasText("Jeton d’API") and hasSetTextAction()
@@ -1396,7 +1399,7 @@ abstract class McpJourneyCases {
             compose.onNode(secret).performScrollTo().performTextInput("second-token")
             compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
             compose.onNodeWithText("Annuler").performEnabledClick()
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForText("Vérifier la liste des MCP")
             assertEquals(1, fixture.bodies("POST /mcps").size)
         }
@@ -1426,7 +1429,7 @@ abstract class McpJourneyCases {
                 },
             ) { fixture, _ ->
                 waitForTag("mcp-${files.id}")
-                compose.onNodeWithText("Ajouter").performClick()
+                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
                 waitForTag("mcp-paste")
                 compose
                     .onNodeWithTag("mcp-paste")
@@ -1458,6 +1461,7 @@ abstract class McpJourneyCases {
             waitForTag("mcp-${files.id}")
             val label = "Rechercher un nom, une URL ou un outil"
             val query = "https://files.example.com/mcp?token=search-fixture"
+            compose.onNodeWithContentDescription("Rechercher").performClick()
             compose.onNodeWithText(label).performTextInput(query)
             waitForText(query)
             rotate()
@@ -1473,7 +1477,7 @@ abstract class McpJourneyCases {
             fixture,
             _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             openSecondInstallation()
             compose.onNodeWithTag("mcp-paste").performTextInput("http://127.0.0.1:41233/mcp")
@@ -1500,7 +1504,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             val paste = compose.onNodeWithTag("mcp-paste")
             paste.performTextInput("PATH=fixture printf discarded-request")
@@ -1548,7 +1552,7 @@ abstract class McpJourneyCases {
                 },
             ) { fixture, _ ->
                 waitForTag("mcp-${files.id}")
-                compose.onNodeWithText("Ajouter").performClick()
+                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
                 waitForTag("mcp-paste")
                 compose
                     .onNodeWithTag("mcp-paste")
@@ -1672,7 +1676,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             val paste = compose.onNodeWithTag("mcp-paste")
             paste.performTextInput(first)
@@ -1688,7 +1692,7 @@ abstract class McpJourneyCases {
             waitForText("Vérifiez la liste des MCP")
             compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
             compose.onNodeWithText("Annuler").performEnabledClick()
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.waitUntil(15000) {
                 compose
@@ -1729,7 +1733,7 @@ abstract class McpJourneyCases {
         ) { fixture, _ ->
             try {
                 waitForTag("mcp-${files.id}")
-                compose.onNodeWithText("Ajouter").performClick()
+                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
                 waitForTag("mcp-paste")
                 compose.onNodeWithTag("mcp-paste").performTextInput(url)
                 waitForWrite(fixture, "POST /mcps/probe")
@@ -1783,7 +1787,7 @@ abstract class McpJourneyCases {
         val verified = blocked.copy(auth = "oauth", error = "", reachable = true, toolCount = 0)
         journey("mcps", mcps = listOf(files), prepare = { probes[url] = blocked }) { fixture, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose
                 .onNodeWithTag("mcp-paste")
@@ -1851,7 +1855,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             val paste = compose.onNodeWithTag("mcp-paste")
             paste.performTextInput("""{"mcpServers":{"mixed":{"url":"$imported"}}}""")
@@ -1874,7 +1878,7 @@ abstract class McpJourneyCases {
             assertEquals(JsonPrimitive("none"), anonymous["auth"])
             assertEquals(JsonPrimitive(false), anonymous["allowPrivateNetwork"])
 
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             paste.performTextInput(url)
             waitForText("Autoriser le réseau privé")
@@ -1911,7 +1915,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose
                 .onNodeWithTag("mcp-paste")
@@ -1951,7 +1955,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput(url)
             waitForText(
@@ -2023,7 +2027,7 @@ abstract class McpJourneyCases {
             mcps = listOf(files),
         ) { fixture, opened ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
 
             // A private address asks for trust before anything is added.
@@ -2070,7 +2074,7 @@ abstract class McpJourneyCases {
     fun aCommandIsAddedWithItsEnvironmentTestedAndOpened() =
         journey("mcps", mcps = listOf(files)) { fixture, opened ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose
                 .onNodeWithTag("mcp-paste")
@@ -2132,7 +2136,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b001")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             val pasted =
                 """{"mcpServers":{""" +
@@ -2362,7 +2366,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, opened ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput("https://mcp.linear.app/mcp")
             compose.waitUntil(15000) {
@@ -2391,7 +2395,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             val paste = compose.onNodeWithTag("mcp-paste")
             val original =
@@ -2424,7 +2428,7 @@ abstract class McpJourneyCases {
     fun pastedServersGetPrivateAccessOnlyWhenAllowedAndUnsupportedHeadersStayOut() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose
                 .onNodeWithTag("mcp-paste")
@@ -2504,7 +2508,7 @@ abstract class McpJourneyCases {
         ) { fixture, _ ->
             try {
                 waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-                compose.onNodeWithText("Ajouter").performClick()
+                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
                 waitForTag("mcp-paste")
                 compose
                     .onNodeWithTag("mcp-paste")
@@ -2549,7 +2553,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose
                 .onNodeWithTag("mcp-paste")
@@ -2757,7 +2761,7 @@ abstract class McpJourneyCases {
     fun addingAnAddressAlreadyInUseWarnsButStaysPossible() =
         journey("mcps", mcps = listOf(files)) { _, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput("https://files.example.com/mcp")
             waitForText("Fichiers utilise déjà cette URL. L’ajouter crée une deuxième connexion.")
@@ -2773,7 +2777,7 @@ abstract class McpJourneyCases {
     fun variablesOfAnEarlierCommandLineAreNeverSaved() =
         journey("mcps", mcps = listOf(files)) { fixture, opened ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput("API_KEY=sk-123 npx some-mcp")
             waitForText("Valeur de API_KEY")
@@ -2798,7 +2802,7 @@ abstract class McpJourneyCases {
     fun anotherCommandLineKeepsOnlyHandAddedVariables() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput("GITHUB_TOKEN=x npx github-mcp")
             waitForText("Valeur de GITHUB_TOKEN")
@@ -2940,7 +2944,7 @@ abstract class McpJourneyCases {
             fixture.mcps += linear
             waitForTag("mcp-00000000-0000-4000-8000-00000000b001")
             assertTrue(model.state.value.mcps.any { it.id == linear.id })
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput("https://mcp.linear.app/mcp")
             waitForText("Linear utilise déjà cette URL. L’ajouter crée une deuxième connexion.")
@@ -2950,7 +2954,7 @@ abstract class McpJourneyCases {
     fun legacySseServersAreNeitherChosenNorProbed() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose
                 .onNodeWithTag("mcp-paste")
@@ -2985,7 +2989,7 @@ abstract class McpJourneyCases {
         ) { fixture, _ ->
             try {
                 waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-                compose.onNodeWithText("Ajouter").performClick()
+                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
                 waitForTag("mcp-paste")
                 compose
                     .onNodeWithTag("mcp-paste")
@@ -3062,7 +3066,7 @@ abstract class McpJourneyCases {
         ) { fixture, _ ->
             try {
                 waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-                compose.onNodeWithText("Ajouter").performClick()
+                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
                 waitForTag("mcp-paste")
                 compose.onNodeWithTag("mcp-paste").performTextInput(url)
                 compose.waitUntil(15000) {
@@ -3108,7 +3112,7 @@ abstract class McpJourneyCases {
             },
         ) { _, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             val paste = compose.onNodeWithTag("mcp-paste")
             val add = compose.onNodeWithText("Ajouter et tester")
@@ -3149,7 +3153,7 @@ abstract class McpJourneyCases {
         ) { fixture, _ ->
             try {
                 waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-                compose.onNodeWithText("Ajouter").performClick()
+                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
                 waitForTag("mcp-paste")
                 compose.onNodeWithTag("mcp-paste").performTextInput(url)
                 waitForWrite(fixture, "POST /mcps/probe")
@@ -3204,7 +3208,7 @@ abstract class McpJourneyCases {
         ) { _, _ ->
             try {
                 waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-                compose.onNodeWithText("Ajouter").performClick()
+                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
                 waitForTag("mcp-paste")
                 compose
                     .onNodeWithTag("mcp-paste")
@@ -3268,7 +3272,7 @@ abstract class McpJourneyCases {
             },
         ) { _, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             val paste = compose.onNodeWithTag("mcp-paste")
             paste.performTextInput(
@@ -3315,7 +3319,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose
                 .onNodeWithTag("mcp-paste")
@@ -3364,7 +3368,7 @@ abstract class McpJourneyCases {
         ) { fixture, _ ->
             try {
                 waitForTag("mcp-${files.id}")
-                compose.onNodeWithText("Ajouter").performClick()
+                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
                 waitForTag("mcp-paste")
                 compose
                     .onNodeWithTag("mcp-paste")
@@ -3412,7 +3416,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose
                 .onNodeWithTag("mcp-paste")
@@ -3453,7 +3457,7 @@ abstract class McpJourneyCases {
         ) { fixture, _ ->
             try {
                 waitForTag("mcp-${files.id}")
-                compose.onNodeWithText("Ajouter").performClick()
+                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
                 waitForTag("mcp-paste")
                 compose
                     .onNodeWithTag("mcp-paste")
@@ -3486,7 +3490,7 @@ abstract class McpJourneyCases {
             fixture,
             _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose
                 .onNodeWithTag("mcp-paste")
@@ -3511,7 +3515,7 @@ abstract class McpJourneyCases {
     fun anAddDraftRequiresReentryOfSecretsLostWithTheProcess() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput("printf secret-fixture")
             click("Ajouter une variable")
@@ -3556,7 +3560,7 @@ abstract class McpJourneyCases {
     fun aUrlReplacedBeforeItsProbeIsNeverProbed() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.mainClock.autoAdvance = false
             try {
@@ -3635,7 +3639,7 @@ abstract class McpJourneyCases {
     fun theAddSheetKeepsItsChoicesAndSecretsAcrossARotation() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput("https://api.example.com/mcp")
             waitForText("Jeton d’API")
@@ -3667,7 +3671,7 @@ abstract class McpJourneyCases {
     fun anImportKeepsItsSelectionAndNamesAfterTheProcessIsKilled() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose
                 .onNodeWithTag("mcp-paste")
@@ -3704,7 +3708,7 @@ abstract class McpJourneyCases {
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             try {
                 waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-                compose.onNodeWithText("Ajouter").performClick()
+                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
                 waitForTag("mcp-paste")
                 compose
                     .onNodeWithTag("mcp-paste")
@@ -3746,7 +3750,7 @@ abstract class McpJourneyCases {
             fixture,
             opened ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput("npx -y @playwright/mcp@latest")
             waitForText("Ajouter et tester")
@@ -3787,7 +3791,7 @@ abstract class McpJourneyCases {
     fun editingTheCommandKeepsTypedAndAddedVariables() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput("TOKEN=<t> npx -y pkg")
             waitForText("Valeur de TOKEN · stockée chiffrée")
@@ -3833,7 +3837,7 @@ abstract class McpJourneyCases {
     fun replacingTheCommandDoesNotCarryThePreviousPlaceholderValue() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             val paste = compose.onNodeWithTag("mcp-paste")
             paste.performTextInput("SERVICE_KEY=<TOKEN> node first.js")
@@ -3909,7 +3913,7 @@ abstract class McpJourneyCases {
     fun anEmptyAssignmentAndARequiredPlaceholderHaveDifferentValidation() =
         journey("mcps", mcps = listOf(files)) { _, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             val paste = compose.onNodeWithTag("mcp-paste")
             val add = compose.onNodeWithText("Ajouter et tester")
@@ -3933,7 +3937,7 @@ abstract class McpJourneyCases {
     fun changingAnImportedPrivateIndexRequiresItsPasswordAgain() =
         journey("mcps", mcps = listOf(files)) { _, _ ->
             waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose
                 .onNodeWithTag("mcp-paste")
@@ -4062,7 +4066,7 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("Supprimer le MCP").performClick()
             waitForText("Supprimer ${files.name} ?")
             compose.onNodeWithText("Confirmer").performClick()
-            waitForTag("mcps")
+            waitForTag("connections")
             compose.waitUntil(15000) {
                 compose.onAllNodes(isRoot()).fetchSemanticsNodes()
                 model.state.value.agents.firstOrNull { it.id == writer }?.revision ==
@@ -4095,7 +4099,7 @@ abstract class McpJourneyCases {
                 waitForWrite(fixture, "DELETE /mcps/${files.id}")
                 rotate()
                 release.countDown()
-                waitForTag("mcps")
+                waitForTag("connections")
                 compose.onNodeWithTag("mcp-${files.id}").assertDoesNotExist()
                 assertTrue(fixture.mcps.isEmpty())
                 assertEquals("MCP supprimé", model.state.value.notice)
@@ -4182,7 +4186,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput(privateDnsUrl)
             waitForText("Autoriser le réseau privé")
@@ -4265,7 +4269,7 @@ abstract class McpJourneyCases {
             },
         ) { _, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose
                 .onNodeWithTag("mcp-paste")
@@ -4293,7 +4297,7 @@ abstract class McpJourneyCases {
     fun marksUnresolvedConfigurationValuesBeforeProbingOrAdding() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             val placeholder = "${'$'}{input:mcpToken}"
             compose
@@ -4328,7 +4332,7 @@ abstract class McpJourneyCases {
                     it["url"]?.jsonPrimitive?.content == url
                 }
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             val paste = compose.onNodeWithTag("mcp-paste")
             paste.performTextInput(config(first))
@@ -4376,7 +4380,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithText("Ajouter").performClick()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
 
             // Changing the path on the same private origin requires another grant.

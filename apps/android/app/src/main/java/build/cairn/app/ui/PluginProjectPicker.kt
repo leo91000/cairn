@@ -168,7 +168,7 @@ fun PluginProjectPicker(
                 else Icon(Icons.Default.Refresh, "Recharger les projets")
             }
         }
-        SearchField("Rechercher un projet", query, { query = it })
+        SearchField("Rechercher un projet", query) { query = it }
         error?.let {
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer,
@@ -191,7 +191,7 @@ fun PluginProjectPicker(
                             style = MaterialTheme.typography.bodyMedium,
                         )
                         Text(
-                            "Vérifiez ce ${source.entry.manifest?.noun()?.lowercase() ?: "compte"} dans Espace → Plugins → ${source.entry.name}.",
+                            "Vérifiez ce ${source.entry.manifest?.noun()?.lowercase() ?: "compte"} dans Espace → Connexions → ${source.entry.name}.",
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             style = MaterialTheme.typography.bodySmall,
                         )

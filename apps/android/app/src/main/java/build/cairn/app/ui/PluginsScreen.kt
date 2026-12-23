@@ -5,21 +5,16 @@
 
 package build.cairn.app.ui
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -27,7 +22,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
 import build.cairn.contracts.ListPluginPackagesInput
-import build.cairn.contracts.installPluginPackage
 import build.cairn.contracts.listPluginPackages
 import kotlinx.serialization.json.*
 
@@ -39,166 +33,21 @@ internal fun webPage(api: CairnApi, path: String): String =
         .build()
         .toString()
 
-/** Plugins: what gives the agents new abilities and new places to work. Owner only. */
-@Composable
-fun PluginsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit) {
-    var catalog by remember { mutableStateOf<PluginCatalog?>(null) }
-    val context = LocalContext.current
-    val upload =
-        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { folder ->
-            if (folder != null)
-                vm.perform {
-                    val version = api.installPluginPackage(readPluginPackage(context, folder))
-                    catalog = api.listPluginPackages(ListPluginPackagesInput())
-                    notify(
-                        "${version.manifest?.name ?: version.version} installé · examinez-le avant activation"
-                    )
-                }
-        }
-    Poll("plugins", 10_000) {
-        try {
-            catalog = vm.api.listPluginPackages(ListPluginPackagesInput())
-        } catch (e: Exception) {
-            vm.report(e)
-        }
-    }
-    Column(
-        Modifier.fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .testTag("plugins")
-            .padding(horizontal = 16.dp)
-            .padding(top = 4.dp, bottom = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        ScreenTitle(
-            "Plugins",
-            "De nouvelles capacités et de nouveaux lieux de travail pour vos agents.",
-            Modifier.padding(start = 4.dp, bottom = 10.dp),
-        )
-        Eyebrow("Installés", Modifier.padding(start = 4.dp))
-        val current = catalog
-        if (current == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-        else
-            current.packages.forEach { entry ->
-                PluginCard(entry, entry.summary(current.connections)) {
-                    vm.clearMessage()
-                    open(entry.id)
-                }
-            }
-        SignalCard(Modifier.fillMaxWidth().padding(top = 8.dp)) {
-            Text("Installer un package", style = MaterialTheme.typography.titleSmall)
-            Text(
-                "Choisissez le dossier contenant manifest.json ou manifest.toml et main.luau, puis examinez le package avant de l’activer.",
-                Modifier.padding(top = 4.dp, bottom = 12.dp),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            SignalButton(
-                "Choisir le dossier",
-                icon = CairnIcons.External,
-                container = MaterialTheme.colorScheme.surface,
-                content = MaterialTheme.colorScheme.onSurface,
-                border = true,
-                height = 40.dp,
-            ) {
-                upload.launch(null)
-            }
-        }
-    }
-}
-
-@Composable
-private fun PluginCard(entry: PluginEntry, summary: PluginSummary, open: () -> Unit) {
-    SignalCard(Modifier.fillMaxWidth().testTag("plugin-${entry.id}"), onClick = open) {
-        Row(verticalAlignment = Alignment.Top) {
-            PluginMark(entry.id, 44.dp, entry.manifest?.brand)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        entry.name,
-                        Modifier.weight(1f, fill = false),
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Pill(
-                        if (entry.builtin) "Intégré" else "Installé",
-                        MaterialTheme.colorScheme.surfaceVariant,
-                        MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Text(
-                    entry.manifest?.description?.ifBlank { null } ?: "Aucune description.",
-                    Modifier.padding(top = 2.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        Spacer(Modifier.height(12.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            ToneChip(summary.badge)
-            // What connecting takes, until the first instance exists.
-            if (summary.effort != null) {
-                Spacer(Modifier.width(6.dp))
-                EffortPill(summary.effort)
-            }
-            if (summary.requests > 0) {
-                Spacer(Modifier.width(6.dp))
-                Pill(
-                    "${summary.requests} demande${if (summary.requests > 1) "s" else ""}",
-                    signal.attentionSoft,
-                    signal.attention,
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-            Text(
-                summary.meta,
-                Modifier.weight(1f),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Icon(
-                CairnIcons.Right,
-                null,
-                Modifier.size(16.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
 /** One plugin: its instances, what it gives agents, and its review. */
 @Composable
 fun PluginScreen(
     vm: CairnViewModel,
     state: Workspace,
     id: String,
+    back: () -> Unit = {},
     openAgents: () -> Unit = {},
     openRules: (String) -> Unit = {},
     openChat: (String) -> Unit,
-) = PluginInstances(vm, state, id, openChat, openAgents, openRules)
-
-@Composable
-private fun PluginInstances(
-    vm: CairnViewModel,
-    state: Workspace,
-    id: String,
-    openChat: (String) -> Unit,
-    openAgents: () -> Unit,
-    openRules: (String) -> Unit,
 ) {
     var catalog by remember { mutableStateOf<PluginCatalog?>(null) }
     var editing by remember { mutableStateOf<PluginConnection?>(null) }
     var removing by remember { mutableStateOf<PluginConnection?>(null) }
     var reviewing by remember { mutableStateOf(false) }
-    val context = LocalContext.current
     suspend fun load() {
         catalog = vm.api.listPluginPackages(ListPluginPackagesInput())
     }
@@ -213,17 +62,20 @@ private fun PluginInstances(
     val entry = catalog?.packages?.find { it.id == id }
     val manifest = entry?.manifest
     val instances = catalog?.connections.orEmpty().filter { it.pluginId == id }
-    Column(
-        Modifier.fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .testTag("plugin-screen")
-            .padding(horizontal = 16.dp)
-            .padding(top = 4.dp, bottom = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+    SignalPage(
+        entry?.name ?: "Service",
+        back,
+        Modifier.testTag("plugin-screen"),
+        subtitle =
+            if (entry == null || manifest == null) ""
+            else
+                "${if (entry.builtin) "Intégré" else "Installé"} · version ${entry.active ?: manifest.version}",
+        spacing = 12.dp,
+        leading = entry?.let { { PluginMark(it.id, 32.dp, it.manifest?.brand) } },
     ) {
         if (catalog == null) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
-            return@Column
+            return@SignalPage
         }
         if (entry == null || manifest == null) {
             Empty(
@@ -232,16 +84,11 @@ private fun PluginInstances(
             )
             if (entry != null)
                 SignalButton("Examiner le package", height = 40.dp) { reviewing = true }
-            return@Column
+            return@SignalPage
         }
-        PluginHeader(
-            entry.id,
-            manifest.name,
-            entry.builtin,
-            entry.active ?: manifest.version,
+        PluginSummaryText(
             manifest.description,
             manifest.capabilities.map(::capabilityLabel) + manifest.contributions(),
-            manifest.brand,
         )
         if (entry.status != "active")
             Surface(

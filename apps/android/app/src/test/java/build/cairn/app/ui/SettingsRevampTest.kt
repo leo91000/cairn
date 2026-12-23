@@ -9,7 +9,6 @@ import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.JsonObject
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -125,139 +124,6 @@ class SettingsRevampTest {
     }
 
     @Test
-    fun `the plugins row names what needs someone, or every plugin`() {
-        fun entry(id: String, name: String) =
-            PluginEntry(
-                id = id,
-                builtin = true,
-                manifest =
-                    PluginManifest(
-                        name = name,
-                        id = id,
-                        version = "1.0.0",
-                        apiVersion = 2,
-                        capabilities = emptyList(),
-                    ),
-                status = "active",
-                active = null,
-                setup = null,
-                versions = emptyList(),
-            )
-
-        fun connection(
-            id: String,
-            pluginId: String,
-            name: String,
-            state: String,
-            enabled: Boolean = true,
-            requests: Int = 0,
-        ) =
-            PluginConnection(
-                id = id,
-                pluginId = pluginId,
-                name = name,
-                enabled = enabled,
-                settings = JsonObject(emptyMap()),
-                status = PluginStatus(state = state),
-                usage = PluginUsage(),
-                requests = List(requests) { idx -> PluginRequest(id = "req-$idx", name = "U$idx") },
-            )
-
-        val discord = entry("discord", "Discord")
-        val github = entry("github", "GitHub")
-        val catalogWithRequests =
-            PluginCatalog(
-                packages = listOf(github, discord),
-                capabilities = emptyList(),
-                connections =
-                    listOf(
-                        connection("gh-1", "github", "Work", state = "disconnected"),
-                        connection("dc-1", "discord", "Bot", state = "connected", requests = 2),
-                    ),
-            )
-        val requestSummary = pluginsSummary(catalogWithRequests)
-        assertTrue(requestSummary.startsWith("Discord · 2 demandes"))
-
-        val readyCatalog =
-            PluginCatalog(
-                packages = listOf(discord, github),
-                capabilities = emptyList(),
-                connections =
-                    listOf(
-                        connection("dc-1", "discord", "Bot", state = "connected"),
-                        connection("gh-1", "github", "Work", state = "ready"),
-                    ),
-            )
-        val readySummary = pluginsSummary(readyCatalog)
-        assertEquals("Discord, GitHub", readySummary)
-
-        val pausedCatalog =
-            PluginCatalog(
-                packages = listOf(discord),
-                capabilities = emptyList(),
-                connections =
-                    listOf(
-                        connection(
-                            "dc-1",
-                            "discord",
-                            "Bot",
-                            state = "disconnected",
-                            enabled = false,
-                        )
-                    ),
-            )
-        val pausedSummary = pluginsSummary(pausedCatalog)
-        assertEquals("Discord · En pause", pausedSummary)
-
-        val connectingCatalog =
-            PluginCatalog(
-                packages = listOf(discord, github),
-                capabilities = emptyList(),
-                connections = listOf(connection("dc-1", "discord", "Bot", state = "connecting")),
-            )
-        val connectingSummary = pluginsSummary(connectingCatalog)
-        assertEquals("Discord · Connexion…", connectingSummary)
-        assertEquals(
-            "Aucun plugin installé",
-            pluginsSummary(PluginCatalog(emptyList(), emptyList(), emptyList())),
-        )
-    }
-
-    @Test
-    fun `the servers row reflects real connection health instead of enabled flag alone`() {
-        val empty = mcpsSummary(emptyList())
-        assertEquals("Aucun serveur configuré", empty)
-
-        val failing =
-            mcpsSummary(
-                listOf(
-                    testMcp("m1", "GitHub", enabled = true, state = "connected"),
-                    testMcp("m2", "Linear", enabled = true, state = "error"),
-                )
-            )
-        assertEquals("1 serveur à vérifier", failing)
-
-        val singleConnected = mcpsSummary(listOf(testMcp("m1", "GitHub", state = "connected")))
-        assertEquals("Connecté", singleConnected)
-
-        val allConnected =
-            mcpsSummary(
-                listOf(
-                    testMcp("m1", "GitHub", state = "connected"),
-                    testMcp("m2", "Sentry", state = "connected"),
-                )
-            )
-        assertEquals("Tous connectés", allConnected)
-
-        val untested = mcpsSummary(listOf(testMcp("m1", "Local", state = "untested")))
-        assertEquals("1 actif sur 1", untested)
-
-        val disabled =
-            mcpsSummary(listOf(testMcp("m1", "Off", enabled = false, state = "untested")))
-        assertEquals("Désactivé", disabled)
-    }
-
-    @Test
     fun `owner settings leads from the space to the installation switcher, theme, search and access`() {
         val application = ApplicationProvider.getApplicationContext<Application>()
         val preferences = Preferences(application)
@@ -366,7 +232,14 @@ class SettingsRevampTest {
                 assertNull(vm.state.value.error)
                 compose.onNodeWithText("Cairn").performScrollTo().assertIsDisplayed()
                 compose.onNodeWithText("1 global").performScrollTo().assertIsDisplayed()
-                compose.onNodeWithText("Connecté").performScrollTo().assertIsDisplayed()
+                // Shown once every read answered.
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithText("1 compte IA · 1 MCP")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNodeWithText("1 compte IA · 1 MCP").performScrollTo().assertIsDisplayed()
                 // Low quota (< 10 %) is surfaced clearly in the quota grid.
                 compose.waitUntil(10000) {
                     compose.onAllNodesWithText("8 %").fetchSemanticsNodes().isNotEmpty()
@@ -517,7 +390,7 @@ class SettingsRevampTest {
                 }
                 // What belongs to the installation stays with its owner.
                 compose.onNodeWithText("Projets").assertExists()
-                compose.onNodeWithText("Plugins").assertDoesNotExist()
+                compose.onNodeWithText("Connexions").assertDoesNotExist()
                 compose.onNodeWithText("Nœuds").assertDoesNotExist()
                 compose.onNodeWithText("Quotas restants").assertDoesNotExist()
                 compose.openSettingsFromSpace()

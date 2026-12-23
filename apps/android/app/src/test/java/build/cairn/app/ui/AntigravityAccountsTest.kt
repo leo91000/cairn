@@ -1,6 +1,8 @@
 package build.cairn.app.ui
 
 import build.cairn.app.data.*
+import build.cairn.contracts.AntigravityQuota
+import build.cairn.contracts.AntigravityQuotaWindow
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -10,6 +12,38 @@ class AntigravityAccountsTest {
     fun `quota group labels are displayed verbatim`() {
         val providerGroup = "Preview 2147483648-hour window"
         assertEquals("Semaine · $providerGroup", antigravityQuotaLabel("Weekly · $providerGroup"))
+    }
+
+    @Test
+    fun `a current Google quota is not called old, whatever its account's own age`() {
+        fun notes(stale: Boolean) =
+            usageNotes(
+                Account(
+                    id = "google",
+                    name = "Perso",
+                    provider = "antigravity",
+                    modelProvider = "google",
+                    state = "ready",
+                    status = "next",
+                    // The server keeps no usage for Google accounts: they always read stale.
+                    stale = true,
+                    antigravityQuota =
+                        AntigravityQuota(
+                            stale = stale,
+                            windows =
+                                listOf(
+                                    AntigravityQuotaWindow(
+                                        id = "weekly",
+                                        label = "Weekly · Gemini Models",
+                                        remainingPercent = 75.0,
+                                    )
+                                ),
+                        ),
+                ),
+                none = false,
+            )
+        assertEquals(emptyList<String>(), notes(stale = false))
+        assertTrue(notes(stale = true).single().startsWith("Ces valeurs datent."))
     }
 
     @Test

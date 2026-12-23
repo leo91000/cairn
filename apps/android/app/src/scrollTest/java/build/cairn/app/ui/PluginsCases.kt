@@ -393,14 +393,18 @@ abstract class PluginsCases {
             server.dispatcher = dispatcher { _, _ -> null }
             server.start()
             var opened = ""
-            show(server) { vm, state -> PluginsScreen(vm, state) { opened = it } }
+            show(server) { vm, state ->
+                CompositionLocalProvider(LocalMcpBrowserTarget provides { error("No browser") }) {
+                    ConnectionsScreen(vm, state, start = ConnectionKind.Services) { opened = it }
+                }
+            }
             compose.waitUntil(30000) {
                 compose.onAllNodesWithTag("plugin-onepassword").fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNodeWithText("1 demande").assertIsDisplayed()
+            compose.onNodeWithText("1 demande d’accès").assertIsDisplayed()
             capture("plugins-catalogue")
             compose.onNodeWithTag("plugin-onepassword").performClick()
-            assertEquals("onepassword", opened)
+            assertEquals("plugins/onepassword", opened)
         }
     }
 
@@ -1313,22 +1317,24 @@ abstract class PluginsCases {
                 }
             show(server) { vm, state ->
                 CompositionLocalProvider(
-                    androidx.activity.compose.LocalActivityResultRegistryOwner provides picker
+                    androidx.activity.compose.LocalActivityResultRegistryOwner provides picker,
+                    LocalMcpBrowserTarget provides { error("No browser") },
                 ) {
-                    PluginsScreen(vm, state) {}
+                    ConnectionsScreen(vm, state, start = ConnectionKind.Services)
                 }
             }
             compose.waitUntil(5000) {
                 compose.onAllNodesWithTag("plugin-onepassword").fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNodeWithText("Choisir le dossier").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Ajouter une connexion").performClick()
+            compose.onNodeWithText("Installer un package").performScrollTo().performClick()
             compose.waitUntil(5000) { launches.get() == 1 }
             compose.waitForIdle()
             assertTrue(
                 requests.toString(),
                 requests.none { it.startsWith("POST /api/plugins/packages") },
             )
-            compose.onNodeWithText("Choisir le dossier").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("plugin-onepassword").assertIsDisplayed()
         }
     }
 
