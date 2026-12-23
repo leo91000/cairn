@@ -5,7 +5,6 @@
 
 package build.cairn.app.ui
 
-import android.content.Context
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -15,7 +14,6 @@ import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -41,7 +39,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -53,6 +50,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.expand
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
@@ -62,9 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import build.cairn.app.R
-import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
-import kotlinx.coroutines.delay
 
 internal enum class FeedKind {
     QUESTION,
@@ -465,127 +461,31 @@ fun FilScreen(
             openSettings = openSettings,
             openAccount = openAccount,
         )
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(30_000)
-            now = System.currentTimeMillis()
-        }
-    }
     val deletion = rememberConversationDeletion(vm)
     val everyChat = live.state?.chats?.filter { it.id !in deletion.hidden }
     val selectedProject = state.projects.find { it.id == project }
     val chats =
         if (selectedProject == null) everyChat
         else everyChat?.filter { it.projectId == selectedProject.id }
-    // The dock moving under the list recomposes this screen, not what it lists.
-    val feed by
-        remember(chats, everyChat, now, state.usableAgents) {
-            derivedStateOf {
-                buildFeed(
-                    chats.orEmpty(),
-                    vm.localReads,
-                    now,
-                    state.usableAgents,
-                    everyChat.orEmpty(),
-                )
-            }
-        }
-    val depths = remember(feed) { threadFeed(feed.all).associate { it.item.key to it.depth } }
-    val sections = feed.sections
-    var filterName by rememberSaveable { mutableStateOf<String?>(null) }
-    // A chip leaves with its last conversation: the whole list comes back.
-    val filter = sections.find { it.kind.name == filterName }?.kind
-    // It would otherwise narrow the list again, unasked, when such a conversation returns.
-    LaunchedEffect(chats != null, filter) {
-        if (chats != null && filter == null) filterName = null
-    }
-    val shownSections = if (filter == null) sections else sections.filter { it.kind == filter }
-    val context = LocalContext.current
-    val sectionPreferences =
-        remember(context) {
-            context.getSharedPreferences("fil_sections", Context.MODE_PRIVATE)
-        }
-    val collapsed =
-        remember(sectionPreferences) {
-            mutableStateMapOf<FeedSectionKind, Boolean>().apply {
-                FeedSectionKind.entries.forEach { kind ->
-                    put(kind, sectionPreferences.getBoolean(kind.key, kind.collapsedByDefault))
-                }
-            }
-        }
-    fun setCollapsed(kind: FeedSectionKind, value: Boolean) {
-        collapsed[kind] = value
-        sectionPreferences.edit().putBoolean(kind.key, value).apply()
-    }
+    val browser =
+        rememberFeedBrowser(vm, state, chats, everyChat, deletion, openChat, openConnections)
+    val feed = browser.feed
     val listState = rememberLazyListState()
-    fun open(item: FeedItem) {
-        when {
-            item.kind == FeedKind.RECONNECT && state.isOwner -> openConnections()
-            item.chatId != null -> openChat(item.chatId)
-        }
-    }
-    fun markRead(item: FeedItem) {
-        val deadline = item.wakeAt.takeIf { item.kind == FeedKind.SNOOZED }
-        vm.markRead(listOf(item.read), snoozedUntil = deadline)
-    }
-    fun deletable(item: FeedItem) =
-        item.chatId?.takeIf { canUseAgent(state.usableAgents, item.agentKey) }
-
-    var choosingProject by rememberSaveable { mutableStateOf(false) }
-    if (choosingProject) {
-        val counts =
-            remember(everyChat, now, state.usableAgents) {
-                everyChat
-                    .orEmpty()
-                    .groupBy { it.projectId.orEmpty() }
-                    .mapValues { (_, chats) ->
-                        val feed =
-                            buildFeed(
-                                chats,
-                                vm.localReads,
-                                now,
-                                state.usableAgents,
-                                everyChat.orEmpty(),
-                            )
-                        feed.forYou.size + feed.running.size + feed.waiting.size
-                    }
-            }
-        FilProjectSheet(
-            state.projects,
-            selectedProject?.id,
-            counts,
-            close = { choosingProject = false },
-        ) {
-            choosingProject = false
-            if (it != selectedProject?.id)
-                Analytics.track("fil_project_filtered", mapOf("filtered" to (it != null)))
+    // The conversation drawer chooses the same project: its list starts from the top here too.
+    var listedProject by rememberSaveable { mutableStateOf(project) }
+    LaunchedEffect(project) {
+        if (listedProject != project) {
+            listedProject = project
             listState.requestScrollToItem(0)
-            chooseProject(it)
         }
     }
-    var snoozing by remember { mutableStateOf<FeedItem?>(null) }
-    snoozing?.let { item ->
-        SnoozeConversationDialog(item.title, dismiss = { snoozing = null }) { until ->
-            snoozing = null
-            item.chatId?.let { vm.snooze(it, item.snoozeAt, until) }
+    var choosingProject by rememberSaveable { mutableStateOf(false) }
+    if (choosingProject)
+        FeedProjectSheet(vm, state, everyChat, browser.now, selectedProject?.id) { choice ->
+            choosingProject = false
+            if (choice == null) return@FeedProjectSheet
+            chooseProject(choice.project)
         }
-    }
-    // A long press shows what a conversation holds and what can be done with it, unread.
-    var held by remember { mutableStateOf<FeedItem?>(null) }
-    held?.let { item ->
-        FilActionsSheet(
-            item,
-            now,
-            close = { held = null },
-            // Unlike its button, which leads to the accounts, this names the conversation.
-            open = { item.chatId?.let(openChat) },
-            markRead = { markRead(item) },
-            snooze = { snoozing = item },
-            restore = { item.chatId?.let(vm::restoreSnooze) },
-            delete = deletable(item)?.let { id -> { deletion.delete(id) } },
-        )
-    }
 
     var headerHeight by remember { mutableIntStateOf(0) }
     val top = with(LocalDensity.current) { headerHeight.toDp() }
@@ -619,14 +519,10 @@ fun FilScreen(
                                     ?.name,
                                 oneProject = selectedProject != null,
                             )
-                        if (sections.size > 1)
+                        if (browser.sections.size > 1)
                             CompositionLocalProvider(LocalBringIntoViewSpec provides original) {
-                                FilFilters(sections, filter) {
-                                    Analytics.track(
-                                        "fil_filtered",
-                                        mapOf("section" to (it?.key ?: "all")),
-                                    )
-                                    filterName = it?.name
+                                FilFilters(browser.sections, browser.filter) {
+                                    browser.choose(it)
                                     filtered()
                                 }
                             }
@@ -644,44 +540,7 @@ fun FilScreen(
                         }
                     }
                 }
-                shownSections.forEach { section ->
-                    // A chosen chip is an explicit request: its section never stays folded.
-                    val isCollapsed = filter == null && collapsed.getValue(section.kind)
-                    val unread = section.items.filter { it.unread }
-                    item(key = "section:${section.kind.key}") {
-                        FilSectionHeader(
-                            section,
-                            isCollapsed,
-                            toggle =
-                                { setCollapsed(section.kind, !isCollapsed) }.takeIf {
-                                    filter == null
-                                },
-                            readAll =
-                                if (unread.isNotEmpty()) {
-                                    { vm.markRead(unread.map { it.read }) }
-                                } else null,
-                        )
-                    }
-                    if (!isCollapsed) {
-                        val rows = threadFeed(section.items, depths)
-                        itemsIndexed(rows, key = { _, row -> row.item.key }) { index, row ->
-                            val (item, nested, depth) = row
-                            FeedRow(
-                                item,
-                                { open(item) },
-                                onDelete = deletable(item)?.let { id -> { deletion.delete(id) } },
-                                now = now,
-                                nested = nested,
-                                depth = depth,
-                                onHold = { held = item },
-                                onMarkRead = { markRead(item) }.takeIf { item.readable },
-                                onPress = item.chatId?.let { id -> { vm.readAheadOnPress(id) } },
-                                divider = index < rows.lastIndex,
-                                canReconnect = state.isOwner,
-                            )
-                        }
-                    }
-                }
+                feedSections(browser)
             }
         }
         FilHeader(
@@ -801,7 +660,7 @@ private fun SheetAction(
 }
 
 @Composable
-private fun FilSectionHeader(
+internal fun FilSectionHeader(
     section: FeedSection,
     collapsed: Boolean,
     /** Null while a chip shows this section alone. */
@@ -1030,6 +889,8 @@ internal fun FeedRow(
     onPress: (() -> Unit)? = null,
     divider: Boolean = false,
     canReconnect: Boolean = true,
+    /** The conversation the list was opened from. */
+    current: Boolean = false,
 ) {
     val haptics = LocalHapticFeedback.current
     val action = item.kind.action(canReconnect)
@@ -1061,7 +922,18 @@ internal fun FeedRow(
         Row(
             swipe
                 .fillMaxWidth()
+                .then(
+                    if (current)
+                        Modifier.padding(horizontal = 8.dp)
+                            .background(
+                                MaterialTheme.colorScheme.primaryContainer,
+                                RoundedCornerShape(18.dp),
+                            )
+                            .clip(RoundedCornerShape(18.dp))
+                    else Modifier
+                )
                 .semantics {
+                    if (current) selected = true
                     val descriptions =
                         listOfNotNull(
                             item.statusLabel.takeIf { item.finished },
@@ -1090,7 +962,7 @@ internal fun FeedRow(
                 .then(if (item.unread) Modifier.testTag("unread") else Modifier)
                 .then(if (nested) Modifier.testTag("fil-nested") else Modifier)
                 .drawBehind {
-                    if (divider)
+                    if (divider && !current)
                         drawLine(
                             line,
                             Offset((start + avatar + gap).toPx(), size.height),
@@ -1099,7 +971,12 @@ internal fun FeedRow(
                         )
                 }
                 .heightIn(min = if (nested) 52.dp else 64.dp)
-                .padding(start = start, end = 16.dp, top = 8.dp, bottom = 8.dp),
+                .padding(
+                    start = if (current) start - 8.dp else start,
+                    end = if (current) 8.dp else 16.dp,
+                    top = 8.dp,
+                    bottom = 8.dp,
+                ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             FilAvatar(item, avatar)
@@ -1121,6 +998,13 @@ internal fun FeedRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                if (current)
+                    Text(
+                        "Vous êtes ici",
+                        Modifier.padding(top = 2.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                 FeedDetail(item, nested, now)
                 item.originRule?.let { origin ->
                     val type = if (origin.schedule) "Programmation" else "Règle"

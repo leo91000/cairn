@@ -339,8 +339,7 @@ class ContextCompactionJourneyTest {
                 compose
                     .onNodeWithTag("menu-context")
                     .assertTextEquals("Contexte · 150 k / 200 k · 75 %")
-                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
-                compose.onNodeWithText("Avancé").assert(isHeading())
+                compose.onNodeWithText("Exécution").assert(isHeading())
                 compose.onNodeWithText("Connexion").assertExists()
                 compose.onNodeWithText("Nouvelle conversation").assertDoesNotExist()
                 compose
@@ -362,9 +361,8 @@ class ContextCompactionJourneyTest {
                 }
                 // Compaction starts from the conversation's options directly.
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
                 compose
-                    .onNodeWithText("Compacter le contexte")
+                    .onNodeWithText("Compacter")
                     .performScrollTo()
                     .assertIsEnabled()
                     .performClick()
@@ -462,9 +460,8 @@ class ContextCompactionJourneyTest {
 
                 // Revoking access retires an open directing confirmation without sending it.
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
                 compose
-                    .onNodeWithText("Compacter le contexte")
+                    .onNodeWithText("Compacter")
                     .performScrollTo()
                     .assertIsEnabled()
                     .performClick()
@@ -480,9 +477,7 @@ class ContextCompactionJourneyTest {
 
                 // Read-only members can still rename, but the menu cannot start compaction.
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
-                compose.onNodeWithText("Gérer la conversation").performScrollTo().performClick()
-                compose.onNodeWithText("Compacter le contexte").assertDoesNotExist()
-                compose.onNodeWithContentDescription("Retour au panneau").performClick()
+                compose.onNodeWithText("Compacter").assertDoesNotExist()
                 compose.onNodeWithContentDescription("Renommer").assertIsEnabled().performClick()
                 waitText("Renommer la conversation")
                 compose.onNodeWithTag("rename-title").performTextReplacement("Titre du membre")

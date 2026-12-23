@@ -485,7 +485,7 @@ class FilUnreadJourneyTest {
                 compose.waitUntil(10000) {
                     compose.onAllNodesWithText(chats[1].title).fetchSemanticsNodes().isNotEmpty()
                 }
-                compose.onNodeWithContentDescription("Fermer les conversations").performClick()
+                compose.closeDrawer("conversation-list-drawer")
                 compose.waitForIdle()
                 assertEquals(0, reads.size)
                 release.countDown()

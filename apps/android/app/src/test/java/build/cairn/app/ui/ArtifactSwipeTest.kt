@@ -296,6 +296,50 @@ class ArtifactSwipeTest {
         }
 
     @Test
+    fun filesPanelFiltersByKindAndListsWhatTheReaderSent(): Unit = withFiles { vm ->
+        val note = files[1].copy(name = "Notes.pdf", kind = "file", mediaType = "application/pdf")
+        ArtifactsPanel(
+            vm,
+            listOf(files[0], note),
+            delete = {},
+            sent =
+                listOf(
+                    build.cairn.contracts.ChatAttachment(
+                        id = "sent",
+                        chatId = "fixture",
+                        name = "cahier.zip",
+                        size = 1024,
+                    )
+                ),
+        )
+    }
+        .run {
+            compose.onNodeWithText("cahier.zip", substring = true).assertExists()
+            compose.onNodeWithText("Vider les artifacts").assertExists()
+            compose.onNodeWithText("Images").performClick()
+            // It would also take the files this filter hides.
+            compose.onNodeWithText("Vider les artifacts").assertDoesNotExist()
+            compose.onNodeWithText(files[0].name).assertExists()
+            compose.onNodeWithText("Notes.pdf").assertDoesNotExist()
+            // A filter is about the agent's files.
+            compose.onNodeWithText("Pièces jointes envoyées").assertDoesNotExist()
+            compose.onNodeWithText("Documents").performClick()
+            compose.onNodeWithText("Notes.pdf").assertExists()
+            compose.onNodeWithText(files[0].name).assertDoesNotExist()
+            compose.onNodeWithText("Tous").performClick()
+            compose.onNodeWithText("Pièces jointes envoyées").assertExists()
+
+            // Deleting never takes a chosen file that a filter hides.
+            compose.onNodeWithText("Sélectionner").performClick()
+            compose.onNodeWithText(files[0].name).performClick()
+            compose.onNodeWithText("Supprimer (1)").assertExists()
+            compose.onNodeWithText("Documents").performClick()
+            compose.onNodeWithText("Supprimer (0)").assertIsNotEnabled()
+            compose.onNodeWithText("Tous").performClick()
+            compose.onNodeWithText("Supprimer (1)").assertExists()
+        }
+
+    @Test
     fun largeNeighborsWaitUntilSelectedAndDoNotDownloadTheWholeGallery(): Unit = withFiles { vm ->
         val large = files.map { it.copy(size = 20L * 1024 * 1024) }
         ArtifactGallery(vm, large, large[0]) {}

@@ -7,256 +7,225 @@
 package build.cairn.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.traversalIndex
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
-import kotlinx.serialization.json.*
 
+/**
+ * The Fil inside a conversation: the same sections, filters and actions, with the open conversation
+ * marked and the four destinations below.
+ */
 @Composable
 internal fun ConversationList(
-    activeChats: List<Chat>,
+    vm: CairnViewModel,
+    state: Workspace,
+    activeChats: List<Chat>?,
     selected: String?,
-    loading: Boolean,
     error: String?,
     open: (String) -> Unit,
     create: () -> Unit,
-    vm: CairnViewModel,
-    close: (() -> Unit)? = null,
-    destinations: (@Composable () -> Unit)? = null,
+    navigate: (String) -> Unit,
+    openConnections: () -> Unit = {},
+    project: String? = null,
+    chooseProject: (String?) -> Unit = {},
 ) {
-    val usableAgents = vm.state.collectAsState().value.usableAgents
-    // The list can sit in a bottom sheet, above the app snackbar: it hosts its own feedback.
+    // A drawer covers the app's own snackbar.
     val snackbar = remember { SnackbarHostState() }
     val deletion = rememberConversationDeletion(vm, snackbar)
-    val chats = activeChats.filter { it.id !in deletion.hidden }
+    val everyChat = activeChats?.filter { it.id !in deletion.hidden }
+    val selectedProject = state.projects.find { it.id == project }
+    var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
-    val today =
-        java.time.LocalDate.now()
-            .atStartOfDay(java.time.ZoneId.systemDefault())
-            .toInstant()
-            .toEpochMilli()
-    val yesterday =
-        java.time.LocalDate.now()
-            .minusDays(1)
-            .atStartOfDay(java.time.ZoneId.systemDefault())
-            .toInstant()
-            .toEpochMilli()
-    val filtered =
-        chats
-            .filter {
-                "${it.title} ${it.agentName} ${it.projectName.orEmpty()}"
-                    .contains(query.trim(), true)
-            }
-            .sortedByDescending { it.updatedAt }
-    val groups =
-        listOf(
-            "Aujourd’hui" to filtered.filter { it.updatedAt >= today },
-            "Hier" to filtered.filter { it.updatedAt in yesterday until today },
-            "Plus tôt" to filtered.filter { it.updatedAt < yesterday },
-        )
-    Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                if (close != null) Box(Modifier.weight(1f).padding(vertical = 10.dp)) { Wordmark() }
-                else
-                    Text(
-                        "Conversations",
-                        Modifier.weight(1f),
-                        style = MaterialTheme.typography.headlineSmall,
-                    )
-                if (close == null)
-                    ActionIcon("Nouvelle conversation", CairnIcons.Plus, onClick = create)
-                else ActionIcon("Fermer les conversations", CairnIcons.Close, onClick = close)
-            }
-            val search: @Composable () -> Unit = {
-                SearchField("Rechercher une conversation", query) { query = it }
-                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            }
-            if (close == null) search()
-            DrawerList(
-                tag = "conversation-list",
-                footer = destinations,
-                contentPadding = PaddingValues(vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (close != null) {
-                    item {
-                        Button(
-                            create,
-                            modifier =
-                                Modifier.fillMaxWidth()
-                                    .padding(bottom = 8.dp)
-                                    .heightIn(min = 48.dp)
-                                    .semantics { contentDescription = "Nouvelle conversation" },
-                            shape = RoundedCornerShape(16.dp),
-                        ) {
-                            Icon(CairnIcons.Plus, null, Modifier.size(18.dp))
-                            Text("Nouvelle conversation", Modifier.padding(start = 8.dp))
-                        }
-                    }
-                    item { Column { search() } }
-                }
-                if (!loading && filtered.isEmpty())
-                    item {
-                        Empty(
-                            if (query.isBlank()) "Aucune conversation" else "Aucun résultat",
-                            if (query.isBlank()) "Démarrez une conversation avec votre agent."
-                            else "Essayez un autre titre, agent ou projet.",
-                        )
-                    }
-                groups
-                    .filter { it.second.isNotEmpty() }
-                    .forEach { (label, items) ->
-                        item(key = label) {
-                            Text(
-                                label,
-                                Modifier.padding(top = 12.dp, bottom = 8.dp, start = 8.dp),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        items(items, key = { it.id }) { chat ->
-                            Box(Modifier.animateItem()) {
-                                SwipeToDeleteRow(
-                                    // Deleting needs access to the conversation's agent.
-                                    enabled = canUseAgent(usableAgents, chat.agentId),
-                                    onDelete = { deletion.delete(chat.id) },
-                                ) { swipe ->
-                                    Surface(
-                                        modifier =
-                                            swipe.onPressDown {
-                                                vm.readAheadOnPress(chat.id)
-                                            },
-                                        onClick = { open(chat.id) },
-                                        color =
-                                            if (chat.id == selected)
-                                                MaterialTheme.colorScheme.primaryContainer
-                                            else
-                                                MaterialTheme.colorScheme.surfaceContainerLow.copy(
-                                                    alpha = 0f
-                                                ),
-                                        shape = RoundedCornerShape(16.dp),
-                                    ) {
-                                        Row(
-                                            Modifier.fillMaxWidth()
-                                                .heightIn(min = 64.dp)
-                                                .padding(horizontal = 8.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            val working =
-                                                chat.pendingQuestions == 0L &&
-                                                    !chat.paused &&
-                                                    !chat.exclusiveSuspended &&
-                                                    chat.status == "running"
-                                            if (working)
-                                                WorkingAvatar(
-                                                    chat.agentName.ifBlank { chat.title },
-                                                    chat.agentId,
-                                                    40.dp,
-                                                )
-                                            else
-                                                AgentAvatar(
-                                                    chat.agentName.ifBlank { chat.title },
-                                                    chat.agentId,
-                                                    40.dp,
-                                                    when {
-                                                        chat.pendingQuestions > 0 ||
-                                                            chat.status in
-                                                                setOf(
-                                                                    "failed",
-                                                                    "interrupted",
-                                                                ) -> AvatarBadge.ATTENTION
-                                                        !chat.paused &&
-                                                            !chat.exclusiveSuspended &&
-                                                            chat.status == "queued" ->
-                                                            AvatarBadge.LIVE
-                                                        else -> null
-                                                    },
-                                                )
-                                            Spacer(Modifier.width(12.dp))
-                                            Column(Modifier.weight(1f)) {
-                                                Text(
-                                                    chat.title,
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                                if (working) WorkingLabel(statusLabel(chat.status))
-                                                else
-                                                    Text(
-                                                        when {
-                                                            chat.pendingQuestions > 0 ->
-                                                                "${chat.pendingQuestions} question(s) en attente"
-                                                            chat.paused -> "En pause"
-                                                            chat.exclusiveSuspended ->
-                                                                "Suspendue (exclusivité)"
-                                                            chat.status in
-                                                                listOf(
-                                                                    "running",
-                                                                    "queued",
-                                                                    "failed",
-                                                                    "interrupted",
-                                                                ) -> statusLabel(chat.status)
-                                                            chat.wakeup != null &&
-                                                                chat.status == "succeeded" ->
-                                                                waitTarget(chat.wakeup).short
-                                                            else ->
-                                                                listOfNotNull(
-                                                                        chat.agentName.ifBlank {
-                                                                            null
-                                                                        },
-                                                                        chat.projectName,
-                                                                    )
-                                                                    .joinToString(" · ")
-                                                        },
-                                                        style = MaterialTheme.typography.bodySmall,
-                                                        color =
-                                                            if (
-                                                                chat.pendingQuestions > 0 ||
-                                                                    chat.status in
-                                                                        setOf(
-                                                                            "failed",
-                                                                            "interrupted",
-                                                                        )
-                                                            )
-                                                                signal.attention
-                                                            else
-                                                                MaterialTheme.colorScheme
-                                                                    .onSurfaceVariant,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                    )
-                                            }
-                                            Spacer(Modifier.width(8.dp))
-                                            Text(
-                                                shortStamp(chat.updatedAt),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+    val term = if (searching) query.trim() else ""
+    val chats =
+        remember(everyChat, selectedProject, term) {
+            everyChat?.filter {
+                (selectedProject == null || it.projectId == selectedProject.id) &&
+                    "${it.title} ${it.agentName} ${it.projectName.orEmpty()}".contains(term, true)
             }
         }
-        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
+    val browser =
+        rememberFeedBrowser(
+            vm,
+            state,
+            chats,
+            everyChat,
+            deletion,
+            open,
+            openConnections,
+            keepsFolding = false,
+            searching = term.isNotEmpty(),
+        )
+    val list = rememberLazyListState()
+    var choosingProject by rememberSaveable { mutableStateOf(false) }
+    if (choosingProject)
+        FeedProjectSheet(vm, state, everyChat, browser.now, selectedProject?.id) { choice ->
+            choosingProject = false
+            if (choice == null) return@FeedProjectSheet
+            list.requestScrollToItem(0)
+            chooseProject(choice.project)
+        }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        // In a short landscape window the destinations scroll with the list instead of covering it.
+        val compact = maxHeight < 320.dp
+        var headerHeight by remember { mutableIntStateOf(0) }
+        var dockHeight by remember { mutableIntStateOf(0) }
+        val density = LocalDensity.current
+        val top = with(density) { headerHeight.toDp() }
+        val bottom = with(density) { dockHeight.toDp() }
+        val dock: @Composable (Modifier) -> Unit = { modifier ->
+            CairnDock(
+                selected = "",
+                navigate = navigate,
+                create = create,
+                modifier = modifier,
+                attention = LocalFilAttention.current,
+                showField = false,
+            )
+        }
+        val pinned = !compact && !WindowInsets.isImeVisible
+        val original = LocalBringIntoViewSpec.current
+        val hidden = headerHeight + if (pinned) dockHeight else 0
+        CompositionLocalProvider(
+            LocalBringIntoViewSpec provides rememberUnobscured(original, hidden, headerHeight)
+        ) {
+            LazyColumn(
+                Modifier.fillMaxSize()
+                    .testTag("conversation-list")
+                    .headerBackdrop(headerHeight, MaterialTheme.colorScheme.background, list),
+                state = list,
+                contentPadding =
+                    PaddingValues(top = top, bottom = (if (pinned) bottom else 0.dp) + 12.dp),
+            ) {
+                item(key = "header") {
+                    Column {
+                        if (browser.sections.size > 1 && term.isEmpty())
+                            CompositionLocalProvider(LocalBringIntoViewSpec provides original) {
+                                FilFilters(browser.sections, browser.filter, browser.choose)
+                            }
+                        if (activeChats == null)
+                            LinearProgressIndicator(Modifier.fillMaxWidth().padding(16.dp))
+                        error?.let {
+                            Text(
+                                it,
+                                Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        if (chats != null && chats.isEmpty())
+                            Column(Modifier.padding(horizontal = 20.dp)) {
+                                Empty(
+                                    if (term.isEmpty()) "Aucune conversation" else "Aucun résultat",
+                                    when {
+                                        selectedProject != null ->
+                                            "Seul le projet ${selectedProject.name} est affiché."
+                                        term.isEmpty() ->
+                                            "Démarrez une conversation avec votre agent."
+                                        else -> "Essayez un autre titre, agent ou projet."
+                                    },
+                                )
+                                if (selectedProject != null)
+                                    TextButton({ chooseProject(null) }) {
+                                        Text("Voir tous les projets")
+                                    }
+                            }
+                    }
+                }
+                feedSections(browser, current = selected, searching = term.isNotEmpty())
+                if (compact) item(key = "dock") { dock(Modifier) }
+            }
+        }
+        Column(
+            Modifier.onSizeChanged { headerHeight = it.height }
+                // A press between the controls never reaches the row blurred behind them.
+                .scrollable(list, Orientation.Vertical, reverseDirection = true)
+                .semantics {
+                    isTraversalGroup = true
+                    traversalIndex = -1f
+                }
+        ) {
+            // Above a landscape keyboard, only the field stays over the results.
+            if (!compact || !searching)
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        ProjectPill(selectedProject) { choosingProject = true }
+                    }
+                    RoundAction(
+                        if (searching) "Fermer la recherche" else "Rechercher une conversation",
+                        if (searching) CairnIcons.Close else CairnIcons.Search,
+                        outlined = true,
+                    ) {
+                        searching = !searching
+                        query = ""
+                    }
+                    RoundAction(
+                        "Nouvelle conversation",
+                        CairnIcons.Plus,
+                        container = MaterialTheme.colorScheme.primary,
+                        content = MaterialTheme.colorScheme.onPrimary,
+                        onClick = create,
+                    )
+                }
+            if (searching) {
+                val focus = remember { FocusRequester() }
+                LaunchedEffect(Unit) { focus.requestFocus() }
+                Row(
+                    Modifier.padding(
+                        start = 12.dp,
+                        end = 12.dp,
+                        top = if (compact) 4.dp else 0.dp,
+                        bottom = if (compact) 4.dp else 8.dp,
+                    ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.weight(1f).focusRequester(focus)) {
+                        SearchField("Titre, agent ou projet", query) {
+                            query = it
+                            list.requestScrollToItem(0)
+                        }
+                    }
+                    if (compact)
+                        RoundAction("Fermer la recherche", CairnIcons.Close, outlined = true) {
+                            searching = false
+                            query = ""
+                        }
+                }
+            }
+        }
+        if (pinned)
+            dock(Modifier.align(Alignment.BottomCenter).onSizeChanged { dockHeight = it.height })
+        SnackbarHost(
+            snackbar,
+            Modifier.align(Alignment.BottomCenter).padding(bottom = if (pinned) bottom else 0.dp),
+        )
     }
 }
 

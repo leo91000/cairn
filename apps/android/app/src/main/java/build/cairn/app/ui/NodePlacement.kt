@@ -1,8 +1,6 @@
 package build.cairn.app.ui
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -30,6 +28,8 @@ fun NodePlacement(
     vm: CairnViewModel,
     execution: ConversationExecution,
     showCurrent: Boolean = false,
+    /** Separates it from the row below, only when it shows. */
+    divider: Boolean = false,
 ) {
     val chatId = execution.chatId
     val exclusive = execution.suspendedByExclusive.takeIf { execution.active }
@@ -96,17 +96,8 @@ fun NodePlacement(
         currentNode?.name
             ?: if (execution.nodeId == LOCAL_NODE_ID) "Runner du master" else "Node inconnue"
     if (!relevant) {
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 6.dp),
-            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-        ) {
-            Text("Node", Modifier.weight(1f))
-            Text(
-                current,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        SignalRow("Node", current, leading = { RowMark(CairnIcons.Server) })
+        if (divider) RowDivider()
         return
     }
 
@@ -140,19 +131,15 @@ fun NodePlacement(
             exclusive != null -> signal.warning
             else -> MaterialTheme.colorScheme.onSurfaceVariant
         }
-    OutlinedCard(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) {
-        ListItem(
-            headlineContent = {
-                Text("Node : $current", style = MaterialTheme.typography.titleSmall)
-            },
-            supportingContent = {
-                Column {
-                    Text(sync, color = tone, style = MaterialTheme.typography.bodySmall)
-                }
-            },
-            trailingContent = { Icon(Icons.Default.Info, "Détails d’exécution") },
-        )
+    SignalRow(
+        "Node : $current",
+        sync,
+        leading = { RowMark(CairnIcons.Server) },
+        subtitleColor = tone,
+    ) {
+        expanded = true
     }
+    if (divider) RowDivider()
     if (expanded)
         DetailSheet("Node d’exécution", { expanded = false }) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

@@ -2,7 +2,7 @@
 
 When the Beacon operator enables Live, claimed installations discover it automatically.
 The installation owner opens **Chat details → Live sessions**
-on the web or **Options de la conversation → Sessions Live** on Android.
+on the web or **Panneau de la conversation → Résumé → Sessions Live** on Android.
 Ask the agent to start a session, then refresh the list. Opening launches a
 separate tab or the system browser. The agent can continue working on a web
 preview while you use it.
