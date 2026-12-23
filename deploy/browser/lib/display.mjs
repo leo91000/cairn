@@ -253,6 +253,8 @@ export async function writeChromePreferences(userDataDir) {
     }
   })
   await mergeJson(path.join(userDataDir, 'Local State'), (state) => {
+    // Components (speech voices, lists) would be downloaded for every short-lived profile.
+    state.component_updates = { ...state.component_updates, component_updates_enabled: false }
     // Only browser_upload and browser_downloads exchange files with the machine.
     state.select_file_dialogs = { ...state.select_file_dialogs, allowed: false }
     // Without a supported scheme, an HTTP sign-in request is an ordinary 401 response.

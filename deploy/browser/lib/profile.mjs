@@ -23,6 +23,8 @@ const MAX_UNCOMPRESSED_BYTES = 192 * 1024 * 1024
 const MAX_COMPRESSED_BYTES = 64 * 1024 * 1024
 const TRANSFER_CHUNK_BYTES = 256 * 1024
 
+const PROFILE_DIR_NAME = 'Default'
+
 // Directory names anywhere in the Chromium profile that hold disposable caches,
 // crash dumps, or runtime IPC state rather than session persistence.
 const EXCLUDED_DIR_NAMES = new Set([
@@ -81,11 +83,17 @@ const EXCLUDED_EXACT_NAMES = new Set([
   'Last Version',
 ])
 
+function isSafeProfilePath(relativePath) {
+  return Boolean(relativePath) && !relativePath.startsWith('/') && !relativePath.includes('\0')
+    && relativePath.split('/').every(segment => segment && segment !== '.' && segment !== '..')
+}
+
 export function isIncludedProfilePath(relativePath) {
-  if (!relativePath || relativePath.startsWith('/') || relativePath.includes('\0'))
+  if (!isSafeProfilePath(relativePath))
     return false
   const segments = relativePath.split('/')
-  if (segments.some(seg => !seg || seg === '.' || seg === '..'))
+  // Beside the profile itself, Chrome's directories hold components it downloads.
+  if (segments.length > 1 && segments[0] !== PROFILE_DIR_NAME)
     return false
   for (let i = 0; i < segments.length - 1; i++) {
     if (EXCLUDED_DIR_NAMES.has(segments[i]))
@@ -117,7 +125,7 @@ export async function packProfileDirectory(userDataDir) {
       if (!info || info.isSymbolicLink())
         continue
       if (info.isDirectory()) {
-        if (EXCLUDED_DIR_NAMES.has(dirent.name))
+        if (EXCLUDED_DIR_NAMES.has(dirent.name) || (!prefix && dirent.name !== PROFILE_DIR_NAME))
           continue
         await walk(fullPath, relative)
         continue
@@ -171,10 +179,15 @@ export async function unpackProfileArchive(compressed, userDataDir) {
   for (const entry of metadata.files) {
     if (typeof entry?.path !== 'string' || !Number.isInteger(entry?.size) || entry.size < 0)
       throw new Error('Corrupt browser profile entry.')
-    if (!isIncludedProfilePath(entry.path))
+    if (!isSafeProfilePath(entry.path))
       throw new Error(`Unsafe browser profile path: ${entry.path}`)
     if (offset + entry.size > raw.length)
       throw new Error('Truncated browser profile archive.')
+    // An archive saved before a path was excluded still opens, without that file.
+    if (!isIncludedProfilePath(entry.path)) {
+      offset += entry.size
+      continue
+    }
 
     const destination = path.resolve(rootResolved, entry.path)
     if (destination !== rootResolved && !destination.startsWith(`${rootResolved}${path.sep}`))

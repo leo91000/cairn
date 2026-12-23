@@ -84,6 +84,7 @@ const MAX_DOWNLOAD_WAIT_MS = 300000
 const MAX_DOWNLOAD_RECORDS = 100
 const CLOSE_DOWNLOAD_WAIT_MS = 30000
 const EMBEDDED_PDF_SCAN_TIMEOUT_MS = 500
+const EMBEDDED_PDF_DOWNLOAD_TIMEOUT_MS = 2000
 const MAX_EMBEDDED_PDFS = 20
 const DOWNLOAD_ERROR_RE = /Download is starting|net::ERR_ABORTED/i
 const PAGE_CLOSED_ERROR_RE = /Target (?:page, context or browser )?(?:has been )?closed|has been closed|Execution context was destroyed|frame was detached|Navigation failed because page was closed/i
@@ -574,6 +575,8 @@ export class BrowserSession {
     this.lastDocuments = new WeakMap()
     this.openers = new WeakMap()
     this.devtools = new WeakMap()
+    this.savedPdfs = new WeakMap()
+    this.expectedPdfs = 0
     this.navigationSeq = 0
     this.pendingNavigations = new Map()
     this.uploadStaging = null
@@ -729,7 +732,6 @@ export class BrowserSession {
       page,
       startedAt: Date.now(),
     }
-    const disposition = String(response.headers()['content-disposition'] || '')
     // RFC 5987 `filename*=` values are percent-encoded; plain `filename=` values are
     // literal and may contain "%" (for example "100% Complete.pdf").
     const decode = (value) => {
@@ -741,25 +743,28 @@ export class BrowserSession {
       }
     }
 
-    const encoded = /filename\*=(?:UTF-8|ISO-8859-1)?'[^']*'([^;]+)/i.exec(disposition)?.[1]?.trim()
-    const plain = /filename="([^"]+)"|filename=([^";]+)/i.exec(disposition)
-    let fallback = 'document.pdf'
-    try {
-      fallback = decode(new URL(response.url()).pathname.split('/').pop() || '') || fallback
-    }
-    catch {}
+    const fileName = () => {
+      const disposition = String(response.headers()['content-disposition'] || '')
+      const encoded = /filename\*=(?:UTF-8|ISO-8859-1)?'[^']*'([^;]+)/i.exec(disposition)?.[1]?.trim()
+      const plain = /filename="([^"]+)"|filename=([^";]+)/i.exec(disposition)
+      let fallback = 'document.pdf'
+      try {
+        fallback = decode(new URL(response.url()).pathname.split('/').pop() || '') || fallback
+      }
+      catch {}
 
-    const named = encoded ? decode(encoded) : (plain?.[1] ?? plain?.[2]?.trim())
-    let name = sanitizeFileName(named || fallback, 'document.pdf')
-    if (!/\.pdf$/i.test(name))
-      name = `${name}.pdf`
-    record.suggestedFileName = name
+      const named = encoded ? decode(encoded) : (plain?.[1] ?? plain?.[2]?.trim())
+      const name = sanitizeFileName(named || fallback, 'document.pdf')
+      return /\.pdf$/i.test(name) ? name : `${name}.pdf`
+    }
+
+    record.suggestedFileName = fileName()
     record.done = (async () => {
       try {
         const body = await response.body()
         if (body.length > MAX_DOWNLOAD_BYTES)
           throw new Error(`Download exceeds the ${MAX_DOWNLOAD_BYTES / 1024 / 1024} MiB limit.`)
-        const target = await reserveUniquePath(this.downloadDir, name)
+        const target = await reserveUniquePath(this.downloadDir, fileName())
         await writeFile(target, body, { mode: 0o600 })
         Object.assign(record, {
           state: 'completed',
@@ -779,28 +784,106 @@ export class BrowserSession {
     return record
   }
 
-  // Chrome shows a placeholder instead of a PDF embedded in a page: save the file, read
-  // again with the browser's own session and without touching the page.
-  async saveEmbeddedPdfs(page, { framedPdfs, savedPdfs }) {
+  // Chrome shows only a placeholder for a PDF inside a page. handleDocumentResponse
+  // makes a framed one a download; the others are saved here, once per document.
+  async saveEmbeddedPdfs(page, { framedBlobs }) {
     let timer
-    const embedded = await Promise.race([
-      page.evaluate(() => [...document.querySelectorAll('embed[src], object[data]')]
-        .map(element => ({ url: element.src || element.data, type: element.type }))
-        .filter(({ url, type }) => /^https?:/i.test(url) && (type === 'application/pdf' || (!type && /\.pdf$/i.test(new URL(url).pathname))))
-        .map(({ url }) => url)).catch(() => []),
+    const found = await Promise.race([
+      page.evaluate((blobs) => {
+        // Going back to a page does not deliver its files again.
+        if (performance.getEntriesByType('navigation')[0]?.type === 'back_forward')
+          return { document: '', local: [], remote: [] }
+        const isPdfFile = ({ url, type }) => /^https?:/i.test(url)
+          && (type === 'application/pdf' || (!type && /\.pdf$/i.test(new URL(url).pathname)))
+        return {
+          document: String(performance.timeOrigin),
+          local: [...blobs, ...[...document.querySelectorAll('iframe[src^="data:application/pdf"]')].map(frame => frame.src)],
+          remote: [...document.querySelectorAll('embed[src], object[data]')]
+            .map(element => ({ url: element.src || element.data, type: element.type }))
+            .filter(isPdfFile)
+            .map(({ url }) => url),
+        }
+      }, framedBlobs).catch(() => null),
       // A page whose script thread is blocked cannot answer.
       new Promise((resolve) => {
-        timer = setTimeout(resolve, EMBEDDED_PDF_SCAN_TIMEOUT_MS, [])
+        timer = setTimeout(resolve, EMBEDDED_PDF_SCAN_TIMEOUT_MS, null)
       }),
     ])
     clearTimeout(timer)
+    if (!Array.isArray(found?.local) || !Array.isArray(found.remote))
+      return
 
-    for (const url of [...framedPdfs, ...(Array.isArray(embedded) ? embedded : [])]) {
-      if (typeof url !== 'string' || savedPdfs.has(url) || savedPdfs.size >= MAX_EMBEDDED_PDFS)
-        continue
-      savedPdfs.add(url)
-      await this.captureInlinePdf(page, { url: () => url, headers: () => ({}), body: () => this.readResource(page, url) })
+    let saved = this.savedPdfs.get(page)
+    if (saved?.document !== found.document) {
+      saved = { document: found.document, urls: new Set() }
+      this.savedPdfs.set(page, saved)
     }
+
+    const isNew = (url) => {
+      if (saved.urls.has(url) || saved.urls.size >= MAX_EMBEDDED_PDFS)
+        return false
+      saved.urls.add(url)
+      return true
+    }
+
+    // Only the page itself can read what it generated.
+    for (const url of found.local.filter(isNew)) {
+      const download = page.waitForEvent('download', { timeout: EMBEDDED_PDF_DOWNLOAD_TIMEOUT_MS }).catch(() => {})
+      await page.evaluate((href) => {
+        const link = document.createElement('a')
+        link.href = href
+        link.download = 'document.pdf'
+        link.click()
+      }, url).catch(() => {})
+      await download
+    }
+
+    for (const url of found.remote.filter(isNew)) {
+      let headers = {}
+      await this.captureInlinePdf(page, {
+        url: () => url,
+        headers: () => headers,
+        body: async () => {
+          const resource = await this.readResource(page, url)
+          headers = resource.headers
+          return resource.body
+        },
+      })
+    }
+  }
+
+  // Sees each document's response before Chrome does.
+  async handleDocumentResponse(devtools, {
+    requestId,
+    request,
+    responseStatusCode,
+    responseHeaders = [],
+  }) {
+    const header = name => responseHeaders.find(item => item.name.toLowerCase() === name)?.value ?? ''
+    if (responseStatusCode >= 300 && responseStatusCode < 400 && URL.canParse(header('location'), request.url)) {
+      // A redirect to an application keeps the page, like a link to one.
+      const { protocol } = new URL(header('location'), request.url)
+      if (protocol !== 'http:' && protocol !== 'https:')
+        return devtools.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' })
+    }
+
+    const disposition = header('content-disposition')
+    if (responseStatusCode === 200 && header('content-type').toLowerCase().includes('application/pdf')) {
+      this.expectedPdfs += 1
+      if (!/^\s*attachment/i.test(disposition)) {
+        const parameters = disposition.includes(';') ? disposition.slice(disposition.indexOf(';')) : ''
+        return devtools.send('Fetch.continueResponse', {
+          requestId,
+          responseCode: responseStatusCode,
+          responseHeaders: [
+            ...responseHeaders.filter(item => item.name.toLowerCase() !== 'content-disposition'),
+            { name: 'content-disposition', value: `attachment${parameters}` },
+          ],
+        })
+      }
+    }
+
+    return devtools.send('Fetch.continueRequest', { requestId })
   }
 
   async readResource(page, url) {
@@ -832,7 +915,8 @@ export class BrowserSession {
     const body = Buffer.concat(chunks)
     if (!body.subarray(0, 1024).includes('%PDF-'))
       throw new Error('The embedded document is not a PDF file.')
-    return body
+    const headers = Object.entries(resource.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value])
+    return { body, headers: Object.fromEntries(headers) }
   }
 
   publicDownload(record) {
@@ -1162,6 +1246,12 @@ export class BrowserSession {
         if (event.cancelable && !/^(?:https?|about|blob|data|javascript):/i.test(event.destination.url))
           event.preventDefault()
       })
+      // Patchright would wait for a form's navigation cancelled above.
+      globalThis.addEventListener('submit', (event) => {
+        const action = event.submitter?.hasAttribute('formaction') ? event.submitter.formAction : event.target.getAttribute('action')
+        if (action && URL.canParse(action, document.baseURI) && !/^(?:https?|about|blob|data|javascript):/i.test(new URL(action, document.baseURI).href))
+          event.preventDefault()
+      }, true)
 
       globalThis.addEventListener('error', (event) => {
         push(event?.error?.message || event?.message || 'Uncaught error')
@@ -1190,6 +1280,8 @@ export class BrowserSession {
       session?.send('DigitalCredentials.setVirtualWalletBehavior', { action: 'decline' }).catch(() => {})
       session?.on('FedCm.dialogShown', ({ dialogId }) => session.send('FedCm.dismissDialog', { dialogId }).catch(() => {}))
       session?.send('FedCm.enable', {}).catch(() => {})
+      session?.on('Fetch.requestPaused', event => this.handleDocumentResponse(session, event).catch(() => {}))
+      session?.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Response' }] }).catch(() => {})
     })
     // While someone listens, Chrome hands file choosers over instead of opening its own
     // dialog; browser_upload answers the ones it triggers.
@@ -1221,12 +1313,11 @@ export class BrowserSession {
             this.lastDocuments.set(page, {
               response,
               seq: ++this.documentSeq,
-              framedPdfs: [],
-              savedPdfs: new Set(),
+              framedBlobs: [],
             })
           }
-          else if (isPdf(response)) {
-            this.lastDocuments.get(page)?.framedPdfs.push(response.url())
+          else if (isPdf(response) && response.url().startsWith('blob:')) {
+            this.lastDocuments.get(page)?.framedBlobs.push(response.url())
           }
         }
       }
@@ -1294,6 +1385,7 @@ export class BrowserSession {
     const downloadsBefore = this.downloadSeq
     const navigationsBefore = this.navigationSeq
     const documentsBefore = this.documentSeq
+    const pdfsBefore = this.expectedPdfs
     const newDownloads = () => this.downloads.filter(record => Number(record.id.slice(2)) > downloadsBefore)
     let result
     let failure = null
@@ -1340,7 +1432,11 @@ export class BrowserSession {
       opened = this.openPages().filter(page => !before.has(page))
     }
 
-    // PDFs that Chromium displayed instead of downloading are saved as downloads too.
+    // The download of a PDF starts just after its response.
+    if (newDownloads().length < this.expectedPdfs - pdfsBefore)
+      await waitForEvent(EMBEDDED_PDF_DOWNLOAD_TIMEOUT_MS, () => newDownloads().length >= this.expectedPdfs - pdfsBefore)
+
+    // PDFs that Chrome displayed instead of downloading are saved as downloads too.
     for (const page of new Set([this.activePage, ...opened].filter(Boolean))) {
       const latest = this.lastDocuments.get(page)
       if (!latest || page.isClosed())
@@ -2135,6 +2231,9 @@ export class BrowserSession {
 
     if (action === 'close') {
       const closing = pages[index]
+      // Chrome exits with its last tab, and session cookies with it.
+      if (pages.length === 1)
+        this.attachPage(await this.context.newPage())
       const wasActive = closing === this.activePage
       const closingHadRefs = [...this.snapshotRefs.values()].some(target => target.page === closing)
       await closing.close()

@@ -269,6 +269,25 @@ async function main() {
       return
     }
 
+    if (req.url === '/invoice') {
+      // Only the form that generates the invoice can read it.
+      if (req.method !== 'POST') {
+        res.writeHead(405)
+        res.end()
+        return
+      }
+
+      res.writeHead(200, { 'content-type': 'application/pdf', 'content-disposition': 'inline; filename="Invoice 12.pdf"' })
+      res.end(pdfBytes)
+      return
+    }
+
+    if (req.url === '/generated-pdfs') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Generated</title><iframe name="viewer"></iframe><form method="post" action="/invoice" target="viewer"><button id="generate">Generate</button></form><button id="blob" onclick="document.querySelector(\'iframe\').src = window.URL.createObjectURL(new Blob([\'%PDF-1.4 blob\'], { type: \'application/pdf\' }))">Preview</button><form action="mailto:someone@example.test"><button id="mail">Write</button></form><a id="app" href="/app-redirect">Open the app</a>')
+      return
+    }
+
     if (req.url === '/embedded-pdfs') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       res.end('<!doctype html><title>Invoices</title><iframe src="/facture.pdf?in=iframe"></iframe><embed src="/facture.pdf?in=embed" type="application/pdf"><object data="/facture.pdf?in=object" type="application/pdf"></object><button id="popup" onclick="window.open(\'/whoami\', \'signin\', \'width=500,height=400\')">Sign in</button>')
@@ -1230,7 +1249,24 @@ async function main() {
       for (const file of embeddedFiles)
         assert.equal(await readFile(file.path, 'utf8'), pdfBytes)
 
+      // So is one the page generated, under the name the server gave it, and only once.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/generated-pdfs` } })
+      const invoice = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#generate' } })
+      assert.deepEqual(invoice.result?.structuredContent?.downloads?.map(item => [item.state, item.fileName]), [['completed', 'Invoice 12.pdf']], `PDF of a form is saved: ${JSON.stringify(invoice)}`)
+      const preview = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#blob' } })
+      const previewFile = preview.result?.structuredContent?.downloads?.[0]
+      assert.equal(previewFile?.state, 'completed', `PDF of a script is saved: ${JSON.stringify(preview)}`)
+      assert.equal(await readFile(previewFile.path, 'utf8'), '%PDF-1.4 blob')
+
+      // Neither a form nor a server redirect to an application leaves the page or holds it.
+      for (const selector of ['#mail', '#app', '#generate']) {
+        const applied = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector, timeoutMs: 5000 } })
+        assert.equal(applied.result?.isError, undefined, `${selector} answers: ${JSON.stringify(applied)}`)
+        assert.match(applied.result.structuredContent.url, /generated-pdfs$/)
+      }
+
       // A popup has the size its page asks for.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/embedded-pdfs` } })
       const popup = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#popup' } })
       const popupIndex = popup.result?.structuredContent?.newTabs?.[0]?.index
       await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: popupIndex } })
@@ -1238,12 +1274,7 @@ async function main() {
       assert.deepEqual(popupSize.result?.structuredContent?.result, ['/whoami', 500])
       await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'close', index: popupIndex } })
 
-      // A server redirect to an application fails without holding the tab.
-      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/app-redirect` } })
       await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/files` } })
-      const afterRedirect = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-csv' } })
-      assert.equal(afterRedirect.result?.structuredContent?.downloads?.[0]?.state, 'completed', `the tab still answers: ${JSON.stringify(afterRedirect)}`)
-
       const receipt = path.join(uploadDir, 'receipt.pdf')
       const notes = path.join(uploadDir, 'notes.txt')
       await writeFile(receipt, pdfBytes)
@@ -1283,6 +1314,13 @@ async function main() {
       assert.equal(check.result?.structuredContent?.result?.session, 'SESSION_KEPT', `session 2 restored a cookie without expiry: ${JSON.stringify(check)}`)
       assert.equal(check.result?.structuredContent?.result?.cookie, 'LOGGED_IN', `session 2 restored HttpOnly cookie from persisted profile: ${JSON.stringify(check)}`)
       assert.equal(check.result?.structuredContent?.result?.ls, 'persisted-ls-ok', 'session 2 restored localStorage from persisted profile')
+      // Closing the last tab does not end the session of a cookie without expiry.
+      const tabs = await session2.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })
+      for (const { index } of tabs.result.structuredContent.tabs.toReversed())
+        await session2.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'close', index } })
+      await session2.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
+      const reopened = await session2.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.querySelector("#session").textContent' } })
+      assert.equal(reopened.result?.structuredContent?.result, 'SESSION_KEPT', `closing the last tab keeps the session: ${JSON.stringify(reopened)}`)
       const closed = await session2.rpc('tools/call', { name: 'browser_close', arguments: {} })
       assert.equal(closed.result?.isError, undefined, 'session 2 closed cleanly')
     }

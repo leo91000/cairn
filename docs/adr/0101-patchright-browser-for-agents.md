@@ -109,11 +109,15 @@ earlier headless Chromium, whose user agent announces `HeadlessChrome`:
   - DevTools commands decline passkeys, digital wallets and the browser's account
     chooser (FedCM). They use one session kept for the life of the page, because
     detaching any session cancels the passkey setting.
-  - A link to an application (`zoommtg:`, `slack:`, `mailto:`) is cancelled and the
-    page stays. A server redirect to one shows Chrome's "blocked" page, whose title
-    is the application's address.
-- A PDF embedded in a page, for which Chrome then shows only a placeholder, is read
-  again with the browser's session and saved as a download.
+  - A link, a form or a server redirect to an application (`zoommtg:`, `slack:`,
+    `mailto:`) is cancelled and the page stays. The profile also blocks these
+    addresses, for the first page of a new tab.
+- Chrome shows only a placeholder for a PDF inside a page. Its response is made a
+  download before Chrome reads it (DevTools `Fetch`, documents only), so nothing is
+  requested twice. A PDF the page generated, or one in an `<embed>`, is saved after
+  the action.
+- Chrome exits with its last tab, which would sign the agent out of sites that use
+  session cookies: closing the last tab leaves a blank one.
 - Without Xvfb (possible on a native node), Chrome runs headless and
   `browser_navigate` returns `displayWarning` with the reason. An update never
   removes a node's browser because of a missing package.

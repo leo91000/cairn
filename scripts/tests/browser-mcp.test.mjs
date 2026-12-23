@@ -329,6 +329,8 @@ describe('patchright browser MCP helpers', () => {
       await writeFile(path.join(source, 'Default/Network/Cookies'), 'cookie-db-bytes')
       await writeFile(path.join(source, 'Default/Cache/data_0'), 'huge-cache')
       await writeFile(path.join(source, 'Crashpad/dump.dmp'), 'crash')
+      await mkdir(path.join(source, 'WasmTtsEngine/20260105.1'), { recursive: true })
+      await writeFile(path.join(source, 'WasmTtsEngine/20260105.1/voice.bin'), 'downloaded component')
       await writeFile(path.join(source, 'SingletonLock'), 'lock')
       await symlink('/etc/hosts', path.join(source, 'Default/evil-link'))
 
@@ -341,11 +343,21 @@ describe('patchright browser MCP helpers', () => {
       await expect(stat(path.join(target, 'SingletonLock'))).rejects.toThrow()
       await expect(stat(path.join(target, 'Default/evil-link'))).rejects.toThrow()
 
+      const archiveOf = (files, content) => {
+        const header = Buffer.from(JSON.stringify({ version: 1, files }))
+        const length = Buffer.alloc(4)
+        length.writeUInt32BE(header.length, 0)
+        return gzipSync(Buffer.concat([Buffer.from('CAIRNBP1'), length, header, Buffer.from(content)]))
+      }
+
+      // An archive that holds files excluded since then still opens, without them.
+      const older = archiveOf([{ path: 'WasmTtsEngine/1/voice.bin', size: 5 }, { path: 'Default/Network/Cookies', size: 7 }], 'voicecookies')
+      expect(await unpackProfileArchive(older, target)).toBe(1)
+      expect(await readFile(path.join(target, 'Default/Network/Cookies'), 'utf8')).toBe('cookies')
+      await expect(stat(path.join(target, 'WasmTtsEngine'))).rejects.toThrow()
+
       // Reject path traversal payloads in corrupt archives
-      const badHeader = Buffer.from(JSON.stringify({ version: 1, files: [{ path: '../escape', size: 1 }] }))
-      const len = Buffer.alloc(4)
-      len.writeUInt32BE(badHeader.length, 0)
-      const badArchive = gzipSync(Buffer.concat([Buffer.from('CAIRNBP1'), len, badHeader, Buffer.from('x')]))
+      const badArchive = archiveOf([{ path: '../escape', size: 1 }], 'x')
       await expect(unpackProfileArchive(badArchive, target)).rejects.toThrow(/Unsafe browser profile path/)
     }
     finally {
@@ -731,7 +743,12 @@ describe('patchright browser MCP helpers', () => {
           },
         },
       })
-      expect(JSON.parse(await readFile(path.join(profile, 'Local State'), 'utf8'))).toEqual({ os_crypt: { portable: true }, auth: { schemes: '' }, select_file_dialogs: { allowed: false } })
+      expect(JSON.parse(await readFile(path.join(profile, 'Local State'), 'utf8'))).toEqual({
+        os_crypt: { portable: true },
+        auth: { schemes: '' },
+        component_updates: { component_updates_enabled: false },
+        select_file_dialogs: { allowed: false },
+      })
     }
     finally {
       await rm(profile, { recursive: true, force: true })
@@ -828,7 +845,7 @@ describe('patchright browser MCP helpers', () => {
       params: { name: 'browser_tabs', arguments: { action: 'close', index: 0 } },
     })
     expect(closeTab.result.isError).toBeUndefined()
-    expect(closeTab.result.structuredContent.remainingTabs).toBe(0)
+    expect(closeTab.result.structuredContent.remainingTabs).toBe(1)
 
     const nav2 = await handler.dispatch({
       jsonrpc: '2.0',
