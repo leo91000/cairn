@@ -15,7 +15,9 @@ in the overview. On both web and Android, the same section shows the status of
 the agent’s encrypted persistent profile (presence, archive size, whether it is
 currently in use) and lets the owner delete it after confirmation when no active
 conversation is using it. Deletion emits `agent_browser_profile_deleted` with
-only the `had_profile` boolean, without any identifier or browsing data.
+only the `had_profile` boolean, without any identifier or browsing data. Both
+interfaces describe the browser as letting the agent attempt to solve CAPTCHA
+challenges itself with its tools.
 
 The public MCP and `cairn_installation` expose the same operations
 (`get_agent_browser_profile`, `delete_agent_browser_profile`, and the

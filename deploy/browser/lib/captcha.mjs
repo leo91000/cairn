@@ -1,5 +1,17 @@
-// Detects CAPTCHA and human-verification gates and refuses interacting with them.
-// Cairn agents must stop and ask the user via cairn_workspace.ask_questions instead.
+// Detects CAPTCHA and human-verification gates so agents can recognize and solve them
+// with the normal browser tools (including widgets inside child frames).
+
+const FRAME_SIGNAL_TIMEOUT_MS = 1000
+
+function evaluateSignalsWithTimeout(target) {
+  let timer
+  return Promise.race([
+    evaluateFrameCaptchaSignals(target),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('CAPTCHA signal evaluation timed out.')), FRAME_SIGNAL_TIMEOUT_MS)
+    }),
+  ]).finally(() => clearTimeout(timer))
+}
 
 const CAPTCHA_URL_PATTERNS = [
   { kind: 'cloudflare_turnstile', pattern: /challenges\.cloudflare\.com|\/cdn-cgi\/challenge-platform/i },
@@ -183,8 +195,7 @@ async function evaluateFrameCaptchaSignals(target) {
   })
 }
 
-export async function inspectPageCaptcha(page, options = {}) {
-  const failClosed = Boolean(options.failClosed)
+export async function inspectPageCaptcha(page) {
   const url = page.url()
   let title = ''
   try {
@@ -196,24 +207,8 @@ export async function inspectPageCaptcha(page, options = {}) {
 
   const frames = typeof page.frames === 'function' ? page.frames() : []
   const frameUrls = frames.map(frame => frame.url()).filter(Boolean)
-
-  const allSelectors = []
-  const allTexts = []
-  let domInspectionError = null
-
-  // Inspect the main document first, then every non-detached child frame that exposes evaluate().
-  try {
-    const mainSignals = await evaluateFrameCaptchaSignals(page)
-    if (Array.isArray(mainSignals?.selectors))
-      allSelectors.push(...mainSignals.selectors)
-    if (typeof mainSignals?.text === 'string' && mainSignals.text)
-      allTexts.push(mainSignals.text)
-  }
-  catch (error) {
-    domInspectionError = error
-  }
-
   const mainFrame = typeof page.mainFrame === 'function' ? page.mainFrame() : null
+  const targets = [page]
   for (const frame of frames) {
     if (!frame || frame === mainFrame || frame === page)
       continue
@@ -222,17 +217,27 @@ export async function inspectPageCaptcha(page, options = {}) {
     if (typeof frame.evaluate !== 'function')
       continue
     // about:blank and srcdoc frames are often populated by script: inspect them too.
+    targets.push(frame)
+  }
+
+  // Bound every evaluation and run them concurrently so one blocked or detached
+  // child frame cannot stall detection of the main page or other frames.
+  const results = await Promise.all(targets.map(async (target) => {
     try {
-      const childSignals = await evaluateFrameCaptchaSignals(frame)
-      if (Array.isArray(childSignals?.selectors))
-        allSelectors.push(...childSignals.selectors)
-      if (typeof childSignals?.text === 'string' && childSignals.text)
-        allTexts.push(childSignals.text)
+      return await evaluateSignalsWithTimeout(target)
     }
-    catch (error) {
-      if (!domInspectionError)
-        domInspectionError = error
+    catch {
+      return null
     }
+  }))
+
+  const allSelectors = []
+  const allTexts = []
+  for (const signals of results) {
+    if (Array.isArray(signals?.selectors))
+      allSelectors.push(...signals.selectors)
+    if (typeof signals?.text === 'string' && signals.text)
+      allTexts.push(signals.text)
   }
 
   const result = detectCaptchaFromMetadata({
@@ -248,14 +253,8 @@ export async function inspectPageCaptcha(page, options = {}) {
       humanVerificationRequired: true,
       kind: result.kind,
       reason: result.reason,
-      directive: 'Stop interacting with this verification gate. Ask the user via cairn_workspace.ask_questions and report blocked via cairn_workspace.report_outcome.',
+      directive: 'Solve this verification challenge with the normal browser tools (browser_snapshot, browser_screenshot, browser_click, browser_fill, browser_press, browser_wait, browser_evaluate). Ask the user via cairn_workspace.ask_questions only if you cannot complete it autonomously.',
     }
-  }
-
-  if (domInspectionError && failClosed) {
-    throw new Error(
-      'Could not verify whether this page displays a CAPTCHA or human-verification challenge; refusing to interact.',
-    )
   }
 
   return null
