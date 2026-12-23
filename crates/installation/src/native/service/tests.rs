@@ -189,7 +189,7 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
             error.message,
             crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET
         );
-        assert!(controller.staging_sample().await.unwrap().available_bytes < 320 * disk::MIB);
+        assert!(controller.staging_sample(0).await.unwrap().available_bytes < 320 * disk::MIB);
         controller.apply_growth(&reply).await.unwrap();
     }
     controller.apply_growth(&reply).await.unwrap();
@@ -218,6 +218,214 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     assert_eq!(capacity.attempts[&active].bytes, 768 * disk::MIB);
     assert!(!capacity.attempts[&active].requested);
     drop(owned);
+}
+
+#[tokio::test]
+async fn a_start_refused_beside_a_background_copy_takes_its_space() {
+    refused_beside_a_background_copy(Foreground::Start).await;
+}
+
+#[tokio::test]
+async fn a_seed_without_room_beside_a_background_copy_takes_its_space() {
+    refused_beside_a_background_copy(Foreground::Seed).await;
+}
+
+#[tokio::test]
+async fn a_start_waiting_at_the_manager_stops_a_background_copy() {
+    refused_beside_a_background_copy(Foreground::WaitingAtManager).await;
+}
+
+enum Foreground {
+    Start,
+    Seed,
+    WaitingAtManager,
+}
+
+async fn refused_beside_a_background_copy(foreground: Foreground) {
+    use crate::native::{
+        bases::{self, BuildFixture},
+        bases_tests,
+    };
+    const GRANT: u64 = 384;
+    let (_cache, mut bases, archive, policy) = bases_tests::fixture().await;
+    let (_root, mut controller) = fixture().await;
+    (controller.data, controller.state) = (bases.data.clone(), bases.state.clone());
+    controller.apply_growth(&json!({})).await.unwrap();
+    let project = controller.data.join("runs/new/workspace");
+    private_dir(&project).await.unwrap();
+    let plan = json!({
+        "runId": crate::config::id(),
+        "projectRoot": project,
+        "resources": { "diskMiB": GRANT },
+        "imports": [{ "source": project, "target": project }],
+    });
+
+    // The copy waits with its reservation of just over 16 MiB.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    bases.build_fixture = BuildFixture::WaitForCancellation(entered.clone());
+    let request = json!({ "archives": [archive], "diskMiB": 128 });
+    controller
+        .base_warmer
+        .enqueue(
+            bases,
+            request,
+            controller.budget.clone(),
+            controller.stop.clone(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap();
+
+    // Other work leaves the grant 8 MiB short until that copy yields.
+    let (sample, available) = controller
+        .reserve_copy(u64::MAX, &controller.state, &policy, None)
+        .await
+        .unwrap();
+    drop(sample);
+    let (_other, _) = controller
+        .reserve_copy(
+            available - (GRANT - 8) * disk::MIB,
+            &controller.state,
+            &policy,
+            None,
+        )
+        .await
+        .unwrap();
+    let pool = workspace::data_root(&controller.state).join(bases::POOL_DIRECTORY);
+    let copies = || std::fs::read_dir(&pool).unwrap().count();
+    assert_eq!(copies(), 1);
+    let _storage = disk::lock(&controller.state).await.unwrap();
+    let staging = async |needed| {
+        let sample = controller.staging_sample(needed).await.unwrap();
+        sample.available_bytes
+    };
+    let available = staging(0).await;
+    if matches!(foreground, Foreground::WaitingAtManager) {
+        let mut reply = json!({ "grants": [] });
+        controller.apply_growth(&reply).await.unwrap();
+        assert_eq!(copies(), 1);
+        reply["startWaiting"] = true.into();
+        controller.apply_growth(&reply).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), controller.base_warmer.wait_idle())
+            .await
+            .unwrap();
+        assert_eq!(copies(), 0);
+        assert!(staging(0).await > available);
+        return;
+    }
+    if matches!(foreground, Foreground::Seed) {
+        assert_eq!(staging(available).await, available);
+        assert_eq!(copies(), 1, "a seed that fits leaves the copy alone");
+        assert!(staging(available + 1).await > available);
+        assert_eq!(copies(), 0);
+        return;
+    }
+    controller
+        .check_preparation_space(&plan, true)
+        .await
+        .unwrap();
+    assert_eq!(copies(), 0, "the refused start must stop the copy");
+}
+
+/// A cached base of 24 MiB in a node whose other work leaves `room` free.
+async fn cached_base_beside_other_work(
+    room: u64,
+) -> (
+    (tempfile::TempDir, tempfile::TempDir),
+    Controller,
+    impl AsyncFn() -> bool,
+    disk::Preparation,
+) {
+    use rand::{RngCore, SeedableRng};
+    use std::io::Write;
+    let (cache, bases, mut archive, policy) = crate::native::bases_tests::fixture().await;
+    let mut contents = vec![0; 24 * 1024 * 1024];
+    rand::rngs::StdRng::seed_from_u64(1).fill_bytes(&mut contents);
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("file", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(&contents).unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    archive.hash = blake3::hash(&bytes).to_hex().to_string();
+    (archive.bytes, archive.logical_bytes) = (bytes.len() as u64, contents.len() as u64);
+    std::fs::write(archive.path(&bases.data), &bytes).unwrap();
+    bases
+        .warm(
+            std::slice::from_ref(&archive),
+            128,
+            1024 * disk::MIB,
+            &policy,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let (root, mut controller) = fixture().await;
+    (controller.data, controller.state) = (bases.data.clone(), bases.state.clone());
+    controller.apply_growth(&json!({})).await.unwrap();
+    let (sample, available) = controller
+        .reserve_copy(u64::MAX, &controller.state, &policy, None)
+        .await
+        .unwrap();
+    drop(sample);
+    let (other, _) = controller
+        .reserve_copy(available - room, &controller.state, &policy, None)
+        .await
+        .unwrap();
+    let cached = async move || {
+        let ready = bases.lookup(std::slice::from_ref(&archive), 128).await;
+        ready.unwrap().is_some()
+    };
+    assert!(cached().await);
+    ((cache, root), controller, cached, other)
+}
+
+#[tokio::test]
+async fn a_start_takes_the_space_of_unused_bases_only_when_that_is_enough() {
+    let (_roots, controller, cached, _other) = cached_base_beside_other_work(300 * disk::MIB).await;
+    let project = controller.data.join("runs/new/workspace");
+    private_dir(&project).await.unwrap();
+    let start = async |grant: u64| {
+        let plan = json!({
+            "runId": crate::config::id(),
+            "projectRoot": project,
+            "resources": { "diskMiB": grant },
+            "imports": [{ "source": project, "target": project }],
+        });
+        let _storage = disk::lock(&controller.state).await.unwrap();
+        controller.check_preparation_space(&plan, true).await
+    };
+
+    assert_eq!(start(400).await.unwrap_err().status, 507);
+    assert!(cached().await, "no base may go in vain");
+    start(310).await.unwrap();
+    assert!(!cached().await);
+}
+
+#[tokio::test]
+async fn deferred_growth_is_granted_once_unused_bases_have_left() {
+    let (_roots, controller, cached, _other) = cached_base_beside_other_work(300 * disk::MIB).await;
+    let active = crate::config::id();
+    controller
+        .capacity
+        .lock()
+        .await
+        .register(&active, &crate::config::id(), 100 * disk::MIB);
+    let reply = json!({
+        "grants": [{ "attemptId": active, "allowanceMiB": 310, "reason": "granted" }],
+    });
+    let granted = async || controller.capacity.lock().await.attempts[&active].bytes / disk::MIB;
+
+    controller.apply_growth(&reply).await.unwrap();
+    assert_eq!(granted().await, 100);
+    tokio::time::timeout(Duration::from_secs(20), controller.base_warmer.wait_idle())
+        .await
+        .unwrap();
+    assert!(!cached().await);
+    controller.apply_growth(&reply).await.unwrap();
+    assert_eq!(granted().await, 310);
 }
 
 #[test]
@@ -577,26 +785,36 @@ async fn physical_shortfall_reclaims_only_unpinned_bases() {
             .is_some_and(|bytes| bytes >= 6 * disk::MIB)
     );
     drop(pending);
-    let (_, free) = storage::policy::physical_space(&workspace::data_root(state)).unwrap();
-    let seed = free + 64 * disk::MIB;
     // A sparse source models logical bytes allocated by preparation without
     // filling the machine where this fixture runs.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(project.join("seed"))
-        .unwrap()
-        .set_len(seed)
-        .unwrap();
-    let limit = seed.div_ceil(disk::MIB) + 128;
-    plan["resources"]["diskMiB"] = limit.into();
-    // The logical budget must cover both the source and the incoming copy.
-    controller.budget.lock().await["limits"]["diskMiB"] = (limit + seed.div_ceil(disk::MIB)).into();
-    assert!(controller.disk_growth().await.unwrap() > seed);
-    let error = controller
-        .check_preparation_space(&plan, false)
-        .await
-        .unwrap_err();
-    assert_eq!(error.status, 507);
+    let mut exceed_free_space = async || {
+        let (_, free) = storage::policy::physical_space(&directory).unwrap();
+        let seed = free + 64 * disk::MIB;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(project.join("seed"))
+            .unwrap()
+            .set_len(seed)
+            .unwrap();
+        let limit = seed.div_ceil(disk::MIB) + 128;
+        plan["resources"]["diskMiB"] = limit.into();
+        // The logical budget must cover the source, the incoming copy and the
+        // cached base.
+        let budget = limit + seed.div_ceil(disk::MIB) + 1024;
+        controller.budget.lock().await["limits"]["diskMiB"] = budget.into();
+        assert!(controller.disk_growth().await.unwrap() > seed);
+        controller.check_preparation_space(&plan, false).await
+    };
+    assert_eq!(exceed_free_space().await.unwrap_err().status, 507);
+    assert!(pool.join(&evictable).is_dir(), "no base may go in vain");
+
+    let cached = std::fs::File::create(pool.join(&evictable).join("cached")).unwrap();
+    let bytes = 512 * 1024 * 1024;
+    let result = unsafe { libc::fallocate(std::os::fd::AsRawFd::as_raw_fd(&cached), 0, 0, bytes) };
+    assert_eq!(result, 0);
+    drop(cached);
+    // Other tests use the same disk, so only the choice of base is certain.
+    let _ = exceed_free_space().await;
     assert!(!pool.join(evictable).exists());
     assert!(pool.join(pinned).is_dir());
 }

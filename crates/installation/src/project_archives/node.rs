@@ -153,8 +153,13 @@ async fn receive(
 }
 
 async fn budget() -> Result<u64> {
+    budget_for(0).await
+}
+
+/// Background preparation makes way when `needed` bytes do not fit.
+async fn budget_for(needed: u64) -> Result<u64> {
     if crate::native::enabled() {
-        crate::native::disk::staging_budget().await
+        crate::native::disk::staging_budget(needed).await
     } else {
         Ok(CACHE_BYTES)
     }
@@ -484,7 +489,13 @@ async fn stage_files(
         // A logical eviction need not release the same physical capacity.
         // Measure both times before the private directory takes any blocks.
         drop(staging);
-        reclaim(&data, minimum - available).await?;
+        if crate::native::enabled() {
+            stop_prefetch(&state).await?;
+        }
+        let available = await_preparation(stop, budget_for(minimum)).await?;
+        if minimum > available {
+            reclaim(&data, minimum - available).await?;
+        }
         retried = true;
     };
 
@@ -659,12 +670,39 @@ async fn prefetch_into(
     descriptors: Vec<Archive>,
     stop: CancellationToken,
 ) -> Result<()> {
+    // Each refusal measured the pool under the storage gate.
+    let mut refused = u64::MAX;
     for descriptor in descriptors {
         if stop.is_cancelled() {
             return Ok(());
         }
-        // A best-effort warmer never queues behind active filesystem mutation.
+        if descriptor.bytes >= refused {
+            continue;
+        }
         let state = crate::native::state_dir();
+        if crate::native::enabled() && crate::native::disk::active_allowances_only(&state) {
+            let source = Prefetch {
+                root: &root,
+                state: &state,
+                client: &client,
+                master: &master,
+                token: &token,
+            };
+            match source.reserved(&descriptor, &stop).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(_) if stop.is_cancelled() => return Ok(()),
+                Err(error) => {
+                    if error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL) {
+                        refused = descriptor.bytes;
+                    }
+                    tracing::debug!(project_id = %descriptor.project_id, status = error.status, "Project archive preload deferred");
+                }
+            }
+            continue;
+        }
+
+        // A best-effort warmer never queues behind active filesystem mutation.
         let _disk = if crate::native::enabled() {
             match crate::native::disk::try_storage_lock(
                 &state,
@@ -679,9 +717,6 @@ async fn prefetch_into(
         } else {
             None
         };
-        if crate::native::enabled() && !crate::native::disk::archive_prefetch_allowed(&state)? {
-            return Ok(());
-        }
         let Some(_guard) = lock().try_lock().ok() else {
             return Ok(());
         };
@@ -708,23 +743,10 @@ async fn prefetch_into(
         }
         let transfer = stop.child_token();
         let fetch = async {
-            let response = await_preparation(&transfer, async {
-                client
-                    .post(
-                        master
-                            .join(&format!(
-                                "internal/node-workspace/cache/{}",
-                                descriptor.project_id
-                            ))
-                            .map_err(Error::internal)?,
-                    )
-                    .timeout(std::time::Duration::from_secs(300))
-                    .bearer_auth(&token)
-                    .json(&serde_json::json!({ "hash": descriptor.hash }))
-                    .send()
-                    .await
-                    .map_err(|_| Error::unavailable("Project archive preload interrupted."))
-            })
+            let response = await_preparation(
+                &transfer,
+                fetch_cached(&client, &master, &token, &descriptor),
+            )
             .await?;
             let _background_write = if crate::native::enabled() {
                 Some(
@@ -760,15 +782,247 @@ async fn prefetch_into(
     Ok(())
 }
 
+async fn fetch_cached(
+    client: &reqwest::Client,
+    master: &url::Url,
+    token: &str,
+    descriptor: &Archive,
+) -> Result<reqwest::Response> {
+    let path = format!("internal/node-workspace/cache/{}", descriptor.project_id);
+    client
+        .post(master.join(&path).map_err(Error::internal)?)
+        .timeout(std::time::Duration::from_secs(300))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "hash": descriptor.hash }))
+        .send()
+        .await
+        .map_err(|_| Error::unavailable("Project archive preload interrupted."))
+}
+
+type MutationGuards = (
+    crate::native::disk::StorageOwnership,
+    tokio::sync::MutexGuard<'static, ()>,
+);
+
+/// Best-effort work never queues behind active filesystem mutation.
+fn background_guards(state: &Path, project: &str) -> Result<Option<MutationGuards>> {
+    let storage = match crate::native::disk::try_storage_lock(
+        state,
+        "native_storage_archive_prefetch",
+        project,
+        "Native storage busy.",
+    ) {
+        Ok(storage) => storage,
+        Err(error) if error.is_conflict() => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(lock().try_lock().ok().map(|cache| (storage, cache)))
+}
+
+/// Held while a preload owns a reservation.
+const PREFETCH_LOCK: &str = "archive-prefetch.lock";
+/// Held by an operation that needs the space of a running preload.
+const PREFETCH_STOP_LOCK: &str = "archive-prefetch-stop.lock";
+
+/// Stop a running preload and wait until its space is free. Returns whether
+/// there was one. The caller may hold the storage gate.
+pub(crate) async fn stop_prefetch(state: &Path) -> Result<bool> {
+    let running = || match crate::file_lock::exclusive(&state.join(PREFETCH_LOCK), "") {
+        Ok(_) => Ok(false),
+        Err(error) if error.is_conflict() => Ok(true),
+        Err(error) => Err(error),
+    };
+    if !running()? {
+        return Ok(false);
+    }
+
+    let mut request = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while running()? {
+        if tokio::time::Instant::now() > deadline {
+            tracing::warn!("Project archive preload is still stopping");
+            break;
+        }
+        if request.is_none() {
+            // The preload probes this lock, so one attempt can find it taken.
+            request = crate::file_lock::shared(&state.join(PREFETCH_STOP_LOCK), "").ok();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    Ok(true)
+}
+
+struct Prefetch<'a> {
+    root: &'a Path,
+    state: &'a Path,
+    client: &'a reqwest::Client,
+    master: &'a url::Url,
+    token: &'a str,
+}
+
+impl Prefetch<'_> {
+    /// Download beside running conversations. The controller's staging budget
+    /// already excludes their allowances; a receipt then reserves the whole
+    /// archive from a share of the rest, so the transfer itself holds no storage
+    /// lock. Returns false when foreground work comes first.
+    async fn reserved(&self, descriptor: &Archive, stop: &CancellationToken) -> Result<bool> {
+        if cached(self.root, descriptor).await?.is_some() {
+            return Ok(true);
+        }
+        let Some((storage, cache)) = background_guards(self.state, &descriptor.project_id)? else {
+            return Ok(false);
+        };
+        clean_interrupted_downloads(self.root).await?;
+        // Released only after the receipt and its files are gone.
+        let _running = match crate::file_lock::exclusive(
+            &self.state.join(PREFETCH_LOCK),
+            "Archive preload in progress.",
+        ) {
+            Ok(owner) => owner,
+            Err(error) if error.is_conflict() => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let room = await_preparation(stop, budget()).await? / crate::native::ROOM_SHARE;
+        // A new node has had no conversation that would have created this.
+        let runs = self.root.join("runs");
+        tokio::fs::create_dir_all(&runs).await?;
+        let staging = tempfile::Builder::new()
+            .prefix(crate::native::disk::SEED_TEMP_PREFIX)
+            .tempdir_in(&runs)?;
+        let per_zip = archive_overhead(crate::native::disk::archive_allocation_unit(
+            staging.path(),
+        )?)?;
+        let peak = add_bytes(descriptor.bytes, per_zip)?;
+        let admission = crate::native::ingress::Admission::archive_staging(
+            self.root,
+            self.state,
+            staging.path(),
+            true,
+        )?;
+        let credit = archive_directory_credit(staging.path().metadata()?.blocks());
+        if peak > room || !admission.reserve_staging(peak - credit)? {
+            return Err(crate::native::ingress::capacity_refusal());
+        }
+
+        // Only a transfer that fits invalidates the manager's observation.
+        let _writing = crate::native::disk::begin_independent_storage_write(self.state).await?;
+        let mut reservation = Preparation::reserve_staging_with_credit(
+            self.state,
+            &crate::config::id(),
+            peak,
+            self.root,
+            staging.path(),
+            None,
+            credit,
+        )
+        .await?;
+        let mut admission = admission.with_new_reservation(&reservation)?;
+        if !admission.reserve_staging(peak - credit)? {
+            return Err(crate::native::ingress::capacity_refusal());
+        }
+
+        // From here the receipt owns the private directory.
+        let target = staging.keep().join(&descriptor.hash);
+        admission.admit_archive(per_zip - credit)?;
+        let file = tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&target)
+            .await?;
+        drop((cache, storage));
+
+        // A conversation that needs an archive now gets the bandwidth, and one
+        // that needs space gets the reservation.
+        let transfer_lock = self.state.join("archive-download.lock");
+        let stop_request = self.state.join(PREFETCH_STOP_LOCK);
+        let foreground = async {
+            tokio::select! {
+                () = until_owned(&transfer_lock) => {}
+                () = until_owned(&stop_request) => {}
+            }
+        };
+        {
+            let transfer = stop.child_token();
+            let fetch = async {
+                let response = await_preparation(
+                    &transfer,
+                    fetch_cached(self.client, self.master, self.token, descriptor),
+                )
+                .await?;
+                if !response.status().is_success() {
+                    return Err(Error::unavailable("Project archive download rejected."));
+                }
+                receive(file, descriptor, response, &transfer, &mut |bytes| {
+                    admission.admit_archive(bytes)
+                })
+                .await
+            };
+            tokio::pin!(fetch);
+            tokio::select! {
+                () = foreground => {
+                    transfer.cancel();
+                    let _ = fetch.await;
+                    return Ok(false);
+                }
+                received = &mut fetch => received?,
+            }
+        }
+
+        let mut delay = std::time::Duration::from_millis(50);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+        let _guards = loop {
+            check_preparing(stop)?;
+            if let Some(guards) = background_guards(self.state, &descriptor.project_id)? {
+                break guards;
+            }
+            if tokio::time::Instant::now() > deadline {
+                return Ok(false);
+            }
+            let stopped = tokio::time::timeout(delay, until_owned(&stop_request)).await;
+            if stopped.is_ok() {
+                return Ok(false);
+            }
+            delay = (delay * 2).min(std::time::Duration::from_secs(1));
+        };
+        // A foreground transfer that found this archive missing publishes it.
+        let _transfer =
+            match crate::file_lock::exclusive(&transfer_lock, "Archive download in progress.") {
+                Ok(owner) => owner,
+                Err(error) if error.is_conflict() => return Ok(false),
+                Err(error) => return Err(error),
+            };
+        if cached(self.root, descriptor).await?.is_some() {
+            return Ok(true);
+        }
+        let private = target.parent().expect("private staging directory");
+        admission.check_archive_commit(private, 0)?;
+        reservation.publishing_links()?;
+        prune(self.root, descriptor.bytes).await?;
+        let published = descriptor.path(self.root);
+        match tokio::fs::remove_file(&published).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        std::fs::hard_link(&target, &published)?;
+        tokio::fs::File::open(self.root.join("project-archives"))
+            .await?
+            .sync_all()
+            .await?;
+        Ok(true)
+    }
+}
+
 /// OS locks make the foreground priority visible to the controller process as
 /// well as the connector. Cancellation releases both the partial file and the
 /// exclusive mutation lock; no partially downloaded archive becomes visible.
 pub(crate) async fn foreground_waiter(state: &Path) {
+    until_owned(&state.join("storage-foreground.lock")).await;
+}
+
+async fn until_owned(lock: &Path) {
     loop {
-        match crate::file_lock::exclusive(
-            &state.join("storage-foreground.lock"),
-            "Foreground storage operation waiting.",
-        ) {
+        match crate::file_lock::exclusive(lock, "Foreground storage operation waiting.") {
             Ok(probe) => drop(probe),
             Err(_) => return,
         }

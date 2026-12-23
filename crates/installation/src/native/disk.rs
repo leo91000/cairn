@@ -155,7 +155,7 @@ pub(super) async fn lock_independent_storage_write(
     .map_err(|_| Error::unavailable("Native independent storage observation did not finish."))?
 }
 
-pub(super) fn independent_storage_generation(state: &Path) -> Option<String> {
+pub(crate) fn independent_storage_generation(state: &Path) -> Option<String> {
     let _guard = crate::file_lock::exclusive(
         &state.join(INDEPENDENT_WRITES),
         "Native independent storage is busy.",
@@ -199,32 +199,6 @@ pub(super) fn physical_reserve(
 pub(crate) fn active_allowances_only(state: &Path) -> bool {
     std::fs::read_to_string(state.join(ACTIVE_ALLOWANCES))
         .is_ok_and(|saved| saved == crate::nodes::component_runtime())
-}
-
-/// Opportunistic archives use the same storage gate as native startups.
-/// An already owned workload can write without taking that gate.
-pub(crate) fn archive_prefetch_allowed(state: &Path) -> Result<bool> {
-    if !active_allowances_only(state) {
-        return Ok(true);
-    }
-    let entries = match std::fs::read_dir(state.join("native")) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        Err(error) => return Err(error.into()),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let owner = entry.path().join("owner.lock");
-        if !entry.file_type()?.is_dir() || !owner.is_file() {
-            continue;
-        }
-        match crate::file_lock::exclusive(&owner, "Native workload owns its allowance.") {
-            Ok(_) => {}
-            Err(error) if error.status == 409 => return Ok(false),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(true)
 }
 
 pub(crate) async fn bytes_if_present(path: &Path) -> Result<u64> {
@@ -1347,9 +1321,10 @@ pub(crate) async fn observed_lock(
 }
 
 /// Called with the storage lock held, before receiving a temporary seed. A
-/// missing or incompatible controller cannot authorize unbounded staging.
-pub(crate) async fn staging_budget() -> Result<u64> {
-    Ok(staging_sample().await?.available_bytes)
+/// missing or incompatible controller cannot authorize unbounded staging. When
+/// `needed` bytes do not fit, background preparation gives its space back first.
+pub(crate) async fn staging_budget(needed: u64) -> Result<u64> {
+    Ok(staging_sample(needed).await?.available_bytes)
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -1359,19 +1334,25 @@ pub(crate) struct StagingSample {
     pub used_bytes: Option<u64>,
 }
 
-pub(crate) async fn staging_sample() -> Result<StagingSample> {
-    staging_sample_from(&crate::nodes::local_client()?, "http://localhost").await
+pub(crate) async fn staging_sample(needed: u64) -> Result<StagingSample> {
+    staging_sample_from(&crate::nodes::local_client()?, "http://localhost", needed).await
 }
 
 #[cfg(test)]
 pub(super) async fn staging_budget_from(client: &reqwest::Client, origin: &str) -> Result<u64> {
-    Ok(staging_sample_from(client, origin).await?.available_bytes)
+    Ok(staging_sample_from(client, origin, 0)
+        .await?
+        .available_bytes)
 }
 
-async fn staging_sample_from(client: &reqwest::Client, origin: &str) -> Result<StagingSample> {
+async fn staging_sample_from(
+    client: &reqwest::Client,
+    origin: &str,
+    needed: u64,
+) -> Result<StagingSample> {
     let started = std::time::Instant::now();
     let response = client
-        .get(format!("{origin}/staging-budget"))
+        .get(format!("{origin}/staging-budget?needed={needed}"))
         .timeout(Duration::from_secs(30))
         .send()
         .await

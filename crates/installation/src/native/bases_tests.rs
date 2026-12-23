@@ -8,7 +8,7 @@ use serde_json::json;
 use std::{io::Write, os::unix::fs::MetadataExt, path::Path};
 use tokio_util::sync::CancellationToken;
 
-async fn fixture() -> (tempfile::TempDir, Bases, Archive, storage::policy::Policy) {
+pub(super) async fn fixture() -> (tempfile::TempDir, Bases, Archive, storage::policy::Policy) {
     let root = tempfile::tempdir().unwrap();
     let bases = Bases {
         data: root.path().join("data"),
@@ -614,7 +614,7 @@ async fn background_preparation_yields_to_foreground_intent_and_then_finishes_ch
 }
 
 #[tokio::test]
-async fn active_background_build_releases_its_temporary_files_before_foreground_admission() {
+async fn a_background_build_runs_beside_foreground_work_and_yields_its_space_on_request() {
     use std::{sync::Arc, time::Duration};
     let (_root, mut bases, archive, policy) = fixture().await;
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -633,7 +633,7 @@ async fn active_background_build_releases_its_temporary_files_before_foreground_
         .lock()
         .await
         .register("active", "run", 1024 * disk::MIB);
-    let warmer = Arc::new(super::bases_warmer::Warmer::new(capacity.clone()));
+    let warmer = Arc::new(super::bases_warmer::Warmer::new(capacity));
     let budget = Arc::new(tokio::sync::Mutex::new(
         json!({ "limits": { "diskMiB": 16384 } }),
     ));
@@ -647,21 +647,28 @@ async fn active_background_build_releases_its_temporary_files_before_foreground_
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            biased;
-            () = entered.notified() => panic!("a background build started with an active allowance"),
-            () = warmer.allowance_deferred.notified() => {},
-        }
-        capacity.lock().await.attempts.clear();
-        entered.notified().await;
-    })
-    .await
-    .expect("native base warmer stalled during allowance deferral or build entry");
-    let foreground = tokio::time::timeout(Duration::from_secs(5), super::disk::lock(&bases.state))
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
         .await
-        .expect("foreground admission stalled while cancelling the background build")
+        .expect("an active allowance with ample room must not stop the build");
+
+    // The copy owns a reservation, not the gate.
+    let foreground = tokio::time::timeout(Duration::from_secs(1), super::disk::lock(&bases.state))
+        .await
+        .expect("foreground admission waited for a background build")
         .unwrap();
+    let entries = |path: std::path::PathBuf| std::fs::read_dir(path).unwrap().count();
+    let pool = super::workspace::data_root(&bases.state).join(POOL_DIRECTORY);
+    assert_eq!(entries(pool.clone()), 1);
+
+    // An admission that needs the space can take it while holding the gate.
+    assert!(warmer.yield_space().await);
+    assert_eq!(entries(pool), 0);
+    assert_eq!(entries(bases.state.join("environments")), 0);
+    assert_eq!(entries(bases.state.join("native-preparations")), 0);
+    drop(foreground);
+    tokio::time::timeout(Duration::from_secs(5), warmer.wait_idle())
+        .await
+        .expect("a yielding warmer must pause instead of restarting its build");
     assert!(
         bases
             .lookup(std::slice::from_ref(&archive), 128)
@@ -669,21 +676,138 @@ async fn active_background_build_releases_its_temporary_files_before_foreground_
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        std::fs::read_dir(bases.state.join("environments"))
-            .unwrap()
-            .count(),
-        0
-    );
-    assert_eq!(
-        std::fs::read_dir(super::workspace::data_root(&bases.state).join(POOL_DIRECTORY))
-            .unwrap()
-            .count(),
-        0
-    );
-    stop.cancel();
-    drop(foreground);
-    warmer.wait_idle().await;
+}
+
+#[tokio::test]
+async fn a_plan_pinned_to_a_smaller_base_keeps_it_beside_the_catalogue_base() {
+    let (_root, bases, archive, policy) = fixture().await;
+    let archives = std::slice::from_ref(&archive);
+    let stop = CancellationToken::new();
+    for size in [8192, CATALOGUE_MIB] {
+        bases
+            .warm(archives, size, 64 * 1024 * disk::MIB, &policy, &stop)
+            .await
+            .unwrap();
+    }
+    let size = async |pinned: Option<&str>| {
+        let ready = bases.lookup_pinned(archives, 8192, pinned).await.unwrap();
+        ready.unwrap().disk_mib()
+    };
+    let exact = bases.key(archives, 8192).unwrap();
+    assert_eq!(size(None).await, CATALOGUE_MIB);
+    assert_eq!(size(Some(&exact)).await, 8192);
+}
+
+#[tokio::test]
+async fn a_base_makes_way_with_its_spare_only_when_that_is_known_to_help() {
+    let (_root, bases, archive, policy) = fixture().await;
+    let archives = std::slice::from_ref(&archive);
+    let stop = CancellationToken::new();
+    let limit = 16 * 1024 * disk::MIB;
+    bases
+        .warm(archives, 128, limit, &policy, &stop)
+        .await
+        .unwrap();
+    let ready = bases.lookup(archives, 128).await.unwrap().unwrap();
+    super::spares::record_ready(&bases.state, &ready).await;
+    let another = [Archive {
+        project_id: crate::config::id(),
+        ..archive.clone()
+    }];
+    let reserve = 16 * disk::MIB;
+    let budget = cache_limit(limit);
+    let prepared = || super::spares::is_prepared(&bases.state, &ready.key).unwrap();
+
+    // One block of free space is missing. Clones may still share the base's.
+    let admission = bases
+        .admit_build(&another, 128, 4096, limit, reserve, |_| {
+            Some(Eviction::LessUsed(1))
+        })
+        .await
+        .unwrap();
+    assert!(matches!(admission, BuildAdmission::Refused));
+    // The cache budget counts recorded sizes, but this base must stay.
+    let admission = bases
+        .admit_build(&another, 128, budget - reserve, limit, u64::MAX, |_| None)
+        .await
+        .unwrap();
+    assert!(matches!(admission, BuildAdmission::Refused));
+    assert!(prepared());
+    assert!(bases.lookup(archives, 128).await.unwrap().is_some());
+
+    let admission = bases
+        .admit_build(&another, 128, budget - reserve, limit, u64::MAX, |_| {
+            Some(Eviction::LessUsed(1))
+        })
+        .await
+        .unwrap();
+    let BuildAdmission::Evicted(evicted) = admission else {
+        panic!("a less used base must leave the cache budget");
+    };
+    assert!(!prepared());
+    assert!(bases.lookup(archives, 128).await.unwrap().is_none());
+
+    // Their files are deleted by the caller, once it has released the gate.
+    let pool = super::workspace::data_root(&bases.state).join(POOL_DIRECTORY);
+    let trees = || std::fs::read_dir(&pool).unwrap().count();
+    assert_eq!(trees(), 1);
+    assert!(super::spares::any(&bases.state).unwrap());
+    bases.delete_evicted(evicted).await.unwrap();
+    assert_eq!(trees(), 0);
+    assert!(!super::spares::any(&bases.state).unwrap());
+}
+
+#[tokio::test]
+async fn deferred_growth_removes_spares_in_the_background_when_that_helps() {
+    let (_root, bases, archive, policy) = fixture().await;
+    let archives = std::slice::from_ref(&archive);
+    let stop = CancellationToken::new();
+    bases
+        .warm(archives, 128, 16 * 1024 * disk::MIB, &policy, &stop)
+        .await
+        .unwrap();
+    let ready = bases.lookup(archives, 128).await.unwrap().unwrap();
+    super::spares::record_ready(&bases.state, &ready).await;
+
+    // Leaving the last project also checks the room, without any job.
+    let empty = std::sync::Arc::new(super::bases_warmer::Warmer::default());
+    let budget = json!({ "limits": { "diskMiB": 16384 } });
+    let request = json!({ "archives": [], "diskMiB": 128, "individual": true });
+    super::spares::unfinish(&bases.state, &ready.key);
+    empty
+        .enqueue(
+            bases.clone(),
+            request,
+            std::sync::Arc::new(tokio::sync::Mutex::new(budget)),
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), empty.wait_idle())
+        .await
+        .unwrap();
+    assert!(!super::spares::any(&bases.state).unwrap());
+    super::spares::record_ready(&bases.state, &ready).await;
+
+    // A request that nothing here can satisfy leaves the spare in place.
+    let warmer = std::sync::Arc::new(super::bases_warmer::Warmer::default());
+    warmer.relieve(bases.clone(), u64::MAX, stop.clone());
+    tokio::time::timeout(std::time::Duration::from_secs(20), warmer.wait_idle())
+        .await
+        .unwrap();
+    assert!(super::spares::is_prepared(&bases.state, &ready.key).unwrap());
+
+    // Growth decides under the gate, so removal waits until it is released.
+    let growth = disk::lock(&bases.state).await.unwrap();
+    warmer.relieve(bases.clone(), 1, stop.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(super::spares::is_prepared(&bases.state, &ready.key).unwrap());
+    drop(growth);
+    tokio::time::timeout(std::time::Duration::from_secs(20), warmer.wait_idle())
+        .await
+        .unwrap();
+    assert!(!super::spares::any(&bases.state).unwrap());
+    assert!(bases.lookup(archives, 128).await.unwrap().is_some());
 }
 
 #[tokio::test]
@@ -855,17 +979,9 @@ async fn measure_prepared_native_bases() {
             "storage": { "owner": run, "policy": policy }
         });
         let spare_inode = if spare {
-            super::spares::warm(
-                &bases,
-                &ready.key,
-                256,
-                ready.allocated_for_clone(true),
-                32 * 1024 * 1024 * 1024,
-                &policy,
-                &stop,
-            )
-            .await
-            .unwrap();
+            super::spares::warm(&bases, &ready, &policy, &stop)
+                .await
+                .unwrap();
             Some(
                 super::spares::ready_inode(&state, &ready.key)
                     .unwrap()
