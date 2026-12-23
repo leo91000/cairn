@@ -223,12 +223,13 @@ private fun AuditRow(entry: AuditEntry, stamp: String) {
     ) {
         Column(Modifier.weight(1f)) {
             Text(entry.action, style = MaterialTheme.typography.titleSmall)
-            if (entry.detail.isNotBlank())
+            if (open && entry.detail.isNotBlank()) Code(entry.detail)
+            else if (entry.detail.isNotBlank())
                 Text(
                     entry.detail,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = if (open) Int.MAX_VALUE else 2,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
         }

@@ -11,9 +11,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import build.cairn.app.analytics.Analytics
@@ -30,8 +32,9 @@ import build.cairn.contracts.importProject
 import build.cairn.contracts.listPluginPackages
 import build.cairn.contracts.replaceProject
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.supervisorScope
 import kotlinx.serialization.json.*
 import kotlinx.serialization.json.decodeFromJsonElement
 
@@ -61,12 +64,16 @@ private fun rememberProjectsFailure(vm: CairnViewModel): Boolean {
     Poll("projects", 30_000) {
         failed =
             try {
-                coroutineScope {
-                    launch { vm.refreshProjects() }
-                    launch {
+                // One list that cannot be read must not stop the other.
+                supervisorScope {
+                    val projects = async { vm.refreshProjects() }
+                    val agents = async {
                         vm.refreshUsableAgents()
                         vm.refreshAgentList()
                     }
+                    joinAll(projects, agents)
+                    projects.await()
+                    agents.await()
                 }
                 false
             } catch (e: Exception) {
@@ -417,23 +424,14 @@ private fun ProjectRepository(
         )
         if (project.path.isNotBlank()) {
             RowDivider()
-            SignalRow(
-                "Dossier sur le serveur",
-                project.path,
-                leading = { RowMark(CairnIcons.Folder) },
-            )
+            Place("Dossier sur le serveur", project.path, CairnIcons.Folder)
         }
         if (project.origin.isNotBlank()) {
             RowDivider()
-            SignalRow(
-                "Dépôt distant",
-                project.origin,
-                leading = { RowMark(CairnIcons.External) },
-                onClick =
-                    if (project.origin.startsWith("https://")) {
-                        { browse(context, project.origin) }
-                    } else null,
-            )
+            Place("Dépôt distant", project.origin, CairnIcons.External) {
+                if (project.origin.startsWith("https://"))
+                    TextButton(onClick = { browse(context, project.origin) }) { Text("Ouvrir") }
+            }
         }
         val skills = state.skills.filter { it.scope == project.id }
         if (skills.isEmpty()) return@Column
@@ -446,6 +444,32 @@ private fun ProjectRepository(
         ) {
             navigate("skills")
         }
+    }
+}
+
+/** An address in full, which may be long and is worth copying. */
+@Composable
+private fun Place(
+    title: String,
+    address: String,
+    icon: ImageVector,
+    action: @Composable () -> Unit = {},
+) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        RowMark(icon)
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Code(address)
+        }
+        action()
     }
 }
 

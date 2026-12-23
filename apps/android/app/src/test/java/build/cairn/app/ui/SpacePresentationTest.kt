@@ -38,6 +38,21 @@ class SpacePresentationTest {
             occupiedSlots = 1,
         )
 
+    private fun server(id: String, state: String, enabled: Boolean = true) =
+        Mcp(
+            id = id,
+            name = id,
+            enabled = enabled,
+            state = state,
+            auth = "none",
+            hasToken = false,
+            checkedAt = null,
+            enabledTools = null,
+            signedIn = false,
+            transport = "http",
+            url = "https://mcp.example.test/$id",
+        )
+
     private fun connections(required: List<String>, vararg used: String) =
         ConnectionSummary(used.toSet(), AccountsView(accounts = emptyList(), required = required))
 
@@ -59,6 +74,36 @@ class SpacePresentationTest {
             ),
         )
         assertEquals("Aucune prête · 1 hors ligne", nodesSummary(ObservedNodes.of(listOf(offline))))
+    }
+
+    @Test
+    fun `a machine short of memory takes no work whatever slots it has left`() {
+        val loaded = node.copy(pressure = "memory")
+        assertEquals("Aucune prête · 1 chargée", nodesSummary(ObservedNodes.of(listOf(loaded))))
+        assertEquals(
+            "1 prête · 1 chargée · 3 places libres",
+            nodesSummary(
+                ObservedNodes.of(
+                    listOf(node, loaded.copy(id = "5f0c7d1e-0f0a-4c0e-8f61-0d2f3b1f7a12"))
+                )
+            ),
+        )
+    }
+
+    @Test
+    fun `servers whose last reading failed are no longer told healthy`() {
+        val listed = listOf(server("ok", "connected"))
+        assertEquals(listed, knownServers(listed, loaded = false, answered = false))
+        assertNull(knownServers(emptyList(), loaded = false, answered = false))
+        assertNull(knownServers(listed, loaded = true, answered = false))
+        assertEquals(listed, knownServers(listed, loaded = true, answered = true))
+        assertEquals(emptyList<Mcp>(), knownServers(emptyList(), loaded = true, answered = true))
+    }
+
+    @Test
+    fun `an account is asked for while the agents that may need it are unread`() {
+        val unread = ConnectionSummary(null, connections(listOf("claude")).view)
+        assertEquals("connections", spaceAlerts(unread, null, emptyList(), null).single().route)
     }
 
     @Test
@@ -106,22 +151,12 @@ class SpacePresentationTest {
 
     @Test
     fun `a server that cannot connect is an alert, a disabled one is not`() {
-        fun mcp(id: String, state: String, enabled: Boolean = true) =
-            Mcp(
-                id = id,
-                name = id,
-                enabled = enabled,
-                state = state,
-                auth = "none",
-                hasToken = false,
-                checkedAt = null,
-                enabledTools = null,
-                signedIn = false,
-                transport = "http",
-                url = "https://mcp.example.test/$id",
-            )
         val servers =
-            listOf(mcp("ok", "connected"), mcp("off", "error", enabled = false), mcp("ko", "error"))
+            listOf(
+                server("ok", "connected"),
+                server("off", "error", enabled = false),
+                server("ko", "error"),
+            )
         val alert = spaceAlerts(connections(emptyList()), null, servers, null).single()
         assertEquals("mcps/ko", alert.route)
     }

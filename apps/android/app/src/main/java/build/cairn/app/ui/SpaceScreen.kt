@@ -37,8 +37,8 @@ import kotlinx.coroutines.coroutineScope
 
 /** The coding-agent account health shown in Espace. */
 internal data class ConnectionSummary(
-    /** Coding agents that at least one agent runs on. */
-    val used: Set<String>,
+    /** Coding agents that at least one agent runs on; null until the agents are read. */
+    val used: Set<String>?,
     val view: AccountsView?,
 ) {
     val accounts
@@ -56,7 +56,7 @@ internal data class ConnectionSummary(
      * Coding agents in use whose runs wait for the user to connect, reconnect or resume an account.
      */
     val missing: List<String>
-        get() = view?.required.orEmpty().filter { it in used }
+        get() = view?.required.orEmpty().filter { used == null || it in used }
 }
 
 private suspend fun <T> optional(vm: CairnViewModel, load: suspend () -> T): T? =
@@ -170,8 +170,10 @@ internal fun nodesSummary(observed: ObservedNodes): String {
     if (listed.isEmpty()) return "Aucune machine"
     val states = listed.groupBy { observed.health(it).state }
     fun of(vararg state: NodeHealthState) = state.flatMap { states[it].orEmpty() }
-    val open = of(NodeHealthState.READY, NodeHealthState.BUSY)
+    val open = of(NodeHealthState.READY)
     val ready = open.size + of(NodeHealthState.FULL).size
+    // Short of memory or disk: new work waits, whatever slots are left.
+    val loaded = of(NodeHealthState.BUSY).size
     val offline = of(NodeHealthState.OFFLINE).size
     val free = open.sumOf(::freeSlots).toInt()
     return listOfNotNull(
@@ -180,6 +182,7 @@ internal fun nodesSummary(observed: ObservedNodes): String {
                 1 -> "1 prête"
                 else -> "$ready prêtes"
             },
+            "$loaded chargée${if (loaded > 1) "s" else ""}".takeIf { loaded > 0 },
             "$offline hors ligne".takeIf { offline > 0 },
             "$free place${if (free > 1) "s" else ""} libre${if (free > 1) "s" else ""}"
                 .takeIf { ready > 0 },
@@ -205,6 +208,15 @@ internal fun skillsSummary(skills: List<Skill>): String {
         )
         .joinToString(" · ")
 }
+
+/**
+ * The MCP servers whose health can be told: those the workspace already lists until the page has
+ * read them itself, then only what the last read answered.
+ */
+internal fun knownServers(listed: List<Mcp>, loaded: Boolean, answered: Boolean): List<Mcp>? =
+    listed.takeIf {
+        if (loaded) answered else it.isNotEmpty()
+    }
 
 /** What the page reads from the server; null until read, or when it cannot be read. */
 private class SpaceResources(
@@ -271,11 +283,16 @@ internal fun SpaceScreen(
     val resources = rememberSpaceResources(vm, state)
     val connections =
         ConnectionSummary(
-            state.agents.map { it.provider.ifBlank { "codex" } }.toSet(),
+            state.agents
+                .map { it.provider.ifBlank { "codex" } }
+                .toSet()
+                .takeIf { state.agentsLoaded || it.isNotEmpty() },
             resources.accounts,
         )
+    val servers = knownServers(state.mcps, resources.loaded, resources.mcps)
     val alerts =
-        if (state.isOwner) spaceAlerts(connections, resources.plugins, state.mcps, resources.nodes)
+        if (state.isOwner)
+            spaceAlerts(connections, resources.plugins, servers.orEmpty(), resources.nodes)
         else emptyList()
 
     var connection by rememberSaveable { mutableStateOf(false) }
@@ -350,7 +367,7 @@ internal fun SpaceScreen(
                 ) {
                     navigate("skills")
                 }
-                if (state.isOwner) OwnerRows(state, connections, resources, navigate)
+                if (state.isOwner) OwnerRows(servers, connections, resources, navigate)
                 SignalSection("Application")
                 SpaceRow("Réglages", "Compte, installation et cet appareil", CairnIcons.Gear) {
                     openSettings()
@@ -372,13 +389,12 @@ internal fun SpaceScreen(
 
 @Composable
 private fun OwnerRows(
-    state: Workspace,
+    servers: List<Mcp>?,
     connections: ConnectionSummary,
     resources: SpaceResources,
     navigate: (String) -> Unit,
 ) {
     val pending = resources.pending
-    val mcpsKnown = state.mcps.isNotEmpty() || resources.mcps
     RowDivider()
     SpaceRow(
         "Connexions IA",
@@ -400,9 +416,9 @@ private fun OwnerRows(
     RowDivider()
     SpaceRow(
         "Serveurs MCP",
-        if (mcpsKnown) mcpsSummary(state.mcps) else pending,
+        servers?.let(::mcpsSummary) ?: pending,
         CairnIcons.Hub,
-        state.mcps.size.takeIf { mcpsKnown },
+        servers?.size,
     ) {
         navigate("mcps")
     }
