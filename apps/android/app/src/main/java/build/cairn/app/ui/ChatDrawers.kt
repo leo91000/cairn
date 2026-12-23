@@ -114,6 +114,9 @@ internal fun ChatDrawer(
     title: String,
     close: () -> Unit,
     pull: NavigationPull? = null,
+    /** What went wrong with an action: the page shows it behind this window. */
+    error: String? = null,
+    clearError: () -> Unit = {},
     content: @Composable ColumnScope.(dismiss: (() -> Unit) -> Unit) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -236,7 +239,13 @@ internal fun ChatDrawer(
                 border = BorderStroke(1.dp, colors.outlineVariant),
                 shadowElevation = 8.dp,
             ) {
-                Column(Modifier.fillMaxSize().imePadding()) { content(dismiss) }
+                Column(Modifier.fillMaxSize().imePadding()) {
+                    Column(Modifier.padding(horizontal = 14.dp)) {
+                        ConnectionFeedbackNotice()
+                        error?.let { ErrorNotice(it, clearError) }
+                    }
+                    content(dismiss)
+                }
             }
         }
     }

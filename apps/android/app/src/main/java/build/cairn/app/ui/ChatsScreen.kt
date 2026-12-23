@@ -1402,6 +1402,8 @@ internal fun ChatPage(
                             navigationPull = null
                         },
                         pull = navigationPull,
+                        error = state.error,
+                        clearError = vm::clearMessage,
                     ) { dismiss ->
                         fun leave(go: () -> Unit) = dismiss {
                             persistDraft()
@@ -1606,6 +1608,8 @@ internal fun ChatPage(
                                 if (index >= 0) listState.animateScrollToItem(index)
                             }
                         },
+                        error = state.error,
+                        clearError = vm::clearMessage,
                         fileCount = publishedFiles.size,
                         files = {
                             key(id) {

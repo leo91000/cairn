@@ -170,6 +170,35 @@ class MemberConversationTest {
     }
 
     @Test
+    fun `a failed action shows inside the open panel and list`() =
+        asMember(chat, AtomicReference("[\"$MAIN_AGENT_ID\"]")) { vm ->
+            for ((open, drawer) in
+                listOf(
+                    "Panneau de la conversation" to "conversation-tools-drawer",
+                    "Conversations" to "conversation-list-drawer",
+                )) {
+                compose.waitUntil(20000) {
+                    compose
+                        .onAllNodesWithContentDescription(open)
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNodeWithContentDescription(open).performClick()
+                compose.runOnIdle { vm.report(ApiException(500, "Refus du serveur")) }
+                val inside = hasAnyAncestor(hasTestTag(drawer))
+                compose.waitUntil(5000) {
+                    compose
+                        .onAllNodes(hasText("Refus du serveur") and inside)
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNode(hasContentDescription("Masquer l’erreur") and inside).performClick()
+                compose.onNode(hasText("Refus du serveur") and inside).assertDoesNotExist()
+                compose.closeDrawer(drawer)
+            }
+        }
+
+    @Test
     fun `a deleted conversation shows its irreversible deletion without any restore action`() {
         val deleted = chat.copy(id = "deleted", lifecycle = "deleted")
         asMember(deleted, AtomicReference("[]")) { vm ->

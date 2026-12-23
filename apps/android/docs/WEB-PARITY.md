@@ -187,7 +187,7 @@ screens, the panel stays beside the thread from 520 px high and above 1,200 px
 wide. It floats in the right margin without shifting the scrollbar. Messages and
 the composer stay centered as long as space allows. On web above 640 px, the
 left button hides or re-shows the Fil navigation bar. Android uses modal
-drawers that float over the blurred conversation (dimmed only before Android 12).
+drawers that float over the dimmed conversation, also blurred from Android 12.
 On web, thread actions and messages each have their own view with a back action
 to the panel. On Android, the panel has three tabs: « Résumé » (shortcuts,
 context, delegated work, execution and conversation settings), « Fichiers » and

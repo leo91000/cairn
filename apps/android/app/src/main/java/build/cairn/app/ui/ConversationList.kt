@@ -55,7 +55,6 @@ internal fun ConversationList(
     // A drawer covers the app's own snackbar.
     val snackbar = remember { SnackbarHostState() }
     val deletion = rememberConversationDeletion(vm, snackbar)
-    LaunchedEffect(state.notice) { state.notice?.let { snackbar.showSnackbar(it) } }
     val everyChat = activeChats?.filter { it.id !in deletion.hidden }
     val selectedProject = state.projects.find { it.id == project }
     var searching by rememberSaveable { mutableStateOf(false) }

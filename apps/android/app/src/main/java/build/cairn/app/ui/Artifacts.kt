@@ -90,6 +90,9 @@ internal fun artifactKind(artifact: Deliverable): ArtifactKind =
         AttachmentFamily.OTHER -> ArtifactKind.OTHER
     }
 
+// Each card reads its own preview.
+private const val SENT_SHOWN = 12
+
 /** The files the reader sent with the messages of [timeline], newest first. */
 internal fun sentAttachments(timeline: List<TimelineEntry>) =
     timeline
@@ -109,6 +112,9 @@ fun ArtifactsPanel(
     var allVersions by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var opening by remember { mutableStateOf<Deliverable?>(null) }
+    // The field leaves with the last artifact, and its filter with it.
+    val term = if (artifacts.isEmpty()) "" else query
+    var allSent by rememberSaveable { mutableStateOf(false) }
     val latest = latestArtifacts(artifacts)
     val chatId = artifacts.firstOrNull()?.chatId
     var selecting by remember(chatId, delete != null) { mutableStateOf(false) }
@@ -122,7 +128,7 @@ fun ArtifactsPanel(
         (if (allVersions && !selecting) artifacts else latest)
             .filter { shownKind == null || artifactKind(it) == shownKind }
             .filter {
-                "${it.title} ${it.name} ${it.group}".contains(query, true)
+                "${it.title} ${it.name} ${it.group}".contains(term, true)
             }
             .groupBy { it.group }
 
@@ -172,7 +178,7 @@ fun ArtifactsPanel(
                                 Text(if (selecting) "Annuler" else "Sélectionner")
                             }
                             // Emptying takes every file, so it leaves while only some of them show.
-                            if (selecting || (shownKind == null && query.isBlank()))
+                            if (selecting || (shownKind == null && term.isBlank()))
                                 TextButton(
                                     enabled = !selecting || selected.isNotEmpty(),
                                     colors =
@@ -211,11 +217,19 @@ fun ArtifactsPanel(
                         }
                     }
                 }
-                if (sent.isNotEmpty() && !selecting && shownKind == null && query.isBlank())
+                if (sent.isNotEmpty() && !selecting && shownKind == null && term.isBlank())
                     item(key = "sent", span = { GridItemSpan(maxLineSpan) }) {
                         Column {
                             SignalSection("Pièces jointes envoyées", sent.size)
-                            MessageAttachments(vm, sent, alignment = Alignment.Start)
+                            MessageAttachments(
+                                vm,
+                                if (allSent) sent else sent.take(SENT_SHOWN),
+                                alignment = Alignment.Start,
+                            )
+                            if (!allSent && sent.size > SENT_SHOWN)
+                                TextButton({ allSent = true }) {
+                                    Text("Tout afficher (${sent.size})")
+                                }
                         }
                     }
             }

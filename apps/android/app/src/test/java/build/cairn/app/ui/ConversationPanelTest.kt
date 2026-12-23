@@ -306,7 +306,9 @@ class ConversationPanelTest {
         assertEquals(95L, oldest)
         compose.onNodeWithText("Chercher plus loin").performClick()
         compose.waitForIdle()
-        assertTrue(oldest in 88L..94L)
+        // One page asked for, then as many again on its own.
+        assertEquals(89L, oldest)
+        compose.onNodeWithText("Chercher plus loin").assertExists()
     }
 
     @Test

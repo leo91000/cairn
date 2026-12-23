@@ -77,6 +77,8 @@ internal fun ConversationPanel(
     close: () -> Unit,
     jump: (String) -> Unit,
     rename: (() -> Unit)? = null,
+    error: String? = null,
+    clearError: () -> Unit = {},
     fileCount: Int = 0,
     files: @Composable () -> Unit = {},
     latest: () -> Unit = {},
@@ -88,7 +90,13 @@ internal fun ConversationPanel(
     val currentJump by rememberUpdatedState(jump)
     val currentLatest by rememberUpdatedState(latest)
     val tabs = rememberSaveableStateHolder()
-    ChatDrawer(left = false, title = "Conversation", close = close) { dismiss ->
+    ChatDrawer(
+        left = false,
+        title = "Conversation",
+        close = close,
+        error = error,
+        clearError = clearError,
+    ) { dismiss ->
         BoxWithConstraints(Modifier.fillMaxSize()) {
             // Above a landscape keyboard, what is typed and found comes before who it is about.
             val cramped = maxHeight < 240.dp
