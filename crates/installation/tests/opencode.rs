@@ -637,6 +637,66 @@ async fn waking_queued_steering_reopens_the_original_delivery_before_the_next_st
 }
 
 #[tokio::test]
+async fn automatic_compaction_keeps_the_answer_and_respects_opt_out() {
+    for (settings, expected) in [
+        (json!({}), "After compaction."),
+        (json!({ "compaction": { "auto": false } }), "No compaction."),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        connect(&s).await;
+        let mut input = plan(&root, "fixture:compaction");
+        input["opencodeConfig"] = settings;
+
+        for _ in 0..2 {
+            let (result, events) = run(&s, input.clone()).await;
+            result.unwrap();
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+                expected
+            );
+            assert!(
+                !serde_json::to_string(&events)
+                    .unwrap()
+                    .contains("Internal summary")
+            );
+            assert!(events.iter().any(|e| e["type"] == "turn.completed"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn streamed_limits_report_safe_distinct_failures() {
+    for (failure, expected) in [
+        (json!({ "type": "output-limit" }), "output limit"),
+        (json!({ "type": "compaction.failed" }), "could not compact"),
+        (
+            json!({
+                "type": "provider.invalid-request",
+                "status": 400,
+                "message": "Input tokens plus max_tokens total 1257881, which exceeds the model context limit 1048576. Sensitive provider detail",
+            }),
+            "context window",
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        connect(&s).await;
+        let mut input = plan(&root, "Build the status panel");
+        input["opencodeConfig"] = json!({ "fixtureFailure": failure });
+        let (result, events) = run(&s, input).await;
+        let error = result.unwrap_err().message;
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("Sensitive provider detail"));
+        assert!(
+            !serde_json::to_string(&events)
+                .unwrap()
+                .contains("Sensitive provider detail")
+        );
+    }
+}
+
+#[tokio::test]
 async fn output_limit_continuation_keeps_both_fragments_in_receipt_output_and_rollback() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
@@ -717,6 +777,17 @@ async fn interrupted_turn(root: &TempDir, s: &Service, phase: &str) -> Value {
         }
         "queued" => saved["pending"] = notice,
         "promoted" => messages.push(notice),
+        "compacted" => {
+            messages.pop();
+            messages[1]["finish"] = "tool-calls".into();
+            messages.push(json!({
+                "type": "compaction",
+                "id": "msg_checkpoint",
+                "status": "completed",
+                "reason": "auto",
+                "text": "Internal summary",
+            }));
+        }
         "unconfirmed" => {
             messages.push(notice);
             messages.push(json!({
@@ -837,6 +908,7 @@ async fn restart_continues_pending_work_before_completing_the_original_request()
     for phase in [
         "queued",
         "promoted",
+        "compacted",
         "truncated",
         "continuing",
         "interrupted",
@@ -849,7 +921,9 @@ async fn restart_continues_pending_work_before_completing_the_original_request()
         let input = interrupted_turn(&root, &s, phase).await;
         run(&s, input.clone()).await.0.unwrap();
         let answer = std::fs::read_to_string(root.path().join("result.md")).unwrap();
-        let expected = if matches!(
+        let expected = if phase == "compacted" {
+            "Continued."
+        } else if matches!(
             phase,
             "truncated" | "continuing" | "interrupted" | "refused"
         ) {

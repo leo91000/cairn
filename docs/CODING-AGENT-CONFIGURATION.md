@@ -73,8 +73,12 @@ installation and transported in the frozen launch plan to native nodes and VMs;
 it does not depend on paths or configuration inherited from the manager's host.
 `CAIRN_CONFIG` remains the separate installation startup configuration.
 
-Native Codex and OpenCode plugins remain disabled. OpenCode automatic compaction,
-pruning, sharing and automatic updates remain disabled. Native Codex profiles that
+OpenCode automatically summarizes long conversations as they approach the model's
+context limit. The summary uses model capacity. Set `"compaction": { "auto": false }`
+in the native JSON editor to opt out. Background summaries, pruning, sharing and
+automatic updates remain disabled.
+
+Native Codex and OpenCode plugins remain disabled. Native Codex profiles that
 could override managed execution settings are refused. Unsupported changes fail
 before saving with an explanation; they are not accepted and silently replaced.
 These boundaries preserve [ADR-0013](adr/0013-managed-tools-without-native-plugin-catalog.md),
