@@ -305,6 +305,12 @@ async function main() {
       return
     }
 
+    if (req.url === '/closing') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Closing</title><a id="open" href="/closing" target="_blank">Open</a><button id="close" onclick="window.close()">Close this window</button>')
+      return
+    }
+
     // A document viewer of another site, which gets its own process. Its host is used
     // nowhere else: a page blocked earlier may still hold the process of `localhost`.
     if (req.url === '/viewer') {
@@ -1378,6 +1384,17 @@ async function main() {
       await session2.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
       const reopened = await session2.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.querySelector("#session").textContent' } })
       assert.equal(reopened.result?.structuredContent?.result, 'SESSION_KEPT', `closing the last tab keeps the session: ${JSON.stringify(reopened)}`)
+
+      // Nor does a page that closes the last tab itself.
+      await session2.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/closing` } })
+      await session2.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#open' } })
+      await session2.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: 1 } })
+      await session2.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'close', index: 0 } })
+      const selfClosed = await session2.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#close' } })
+      assert.equal(selfClosed.result?.structuredContent?.activeTabClosed, true, `the last tab closed itself: ${JSON.stringify(selfClosed)}`)
+      await session2.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
+      const signedIn = await session2.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.querySelector("#session").textContent' } })
+      assert.equal(signedIn.result?.structuredContent?.result, 'SESSION_KEPT', `a self-closing last tab keeps the session: ${JSON.stringify(signedIn)}`)
       const closed = await session2.rpc('tools/call', { name: 'browser_close', arguments: {} })
       assert.equal(closed.result?.isError, undefined, 'session 2 closed cleanly')
     }

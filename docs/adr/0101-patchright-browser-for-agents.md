@@ -104,8 +104,12 @@ earlier headless Chromium, whose user agent announces `HeadlessChrome`:
   a window does:
   - Profile preferences turn printing off, download PDF files, refuse permission
     requests (notifications, location, clipboard, devices), screen sharing,
-    payment applications and file dialogs, and make an HTTP sign-in request an
-    ordinary 401 response. File choosers go to `browser_upload` only.
+    payment applications and file dialogs. File choosers go to `browser_upload` only.
+  - HTTP authentication (Basic, Digest, NTLM) is off, so its request is an ordinary
+    401 page. Accepted limit: such sites cannot be opened, even by a link or script
+    that carries the credentials (`browser_navigate` already refused those URLs).
+    Answering only the dialog would mean intercepting every request, and would
+    still miss the first page of a new tab, which would then hang.
   - DevTools commands decline passkeys, digital wallets and the browser's account
     chooser (FedCM). They use one session kept for the life of the page, because
     detaching any session cancels the passkey setting.
@@ -118,7 +122,10 @@ earlier headless Chromium, whose user agent announces `HeadlessChrome`:
   answered, the page generated the file, or it is in an `<embed>`), the file is
   found after the action, from the placeholder or the element, and read again.
 - Chrome exits with its last tab, which would sign the agent out of sites that use
-  session cookies: closing the last tab leaves a blank one.
+  session cookies: closing the last tab leaves a blank one, and those cookies are
+  also kept for a page that closes the last tab itself.
+- Chrome slows down a tab that stays behind another. The active tab returns to the
+  front after an action opens one.
 - Without Xvfb (possible on a native node), Chrome runs headless and
   `browser_navigate` returns `displayWarning` with the reason. An update never
   removes a node's browser because of a missing package.

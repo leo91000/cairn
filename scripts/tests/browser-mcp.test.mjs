@@ -180,7 +180,9 @@ class FakePage extends EventEmitter {
     return this._opener && !this._opener.isClosed() ? this._opener : null
   }
 
-  async bringToFront() {}
+  async bringToFront() {
+    this.broughtToFront = (this.broughtToFront ?? 0) + 1
+  }
 
   frames() {
     return this._captcha ? [{ url: () => 'https://challenges.cloudflare.com/turnstile/v0' }] : [{ url: () => this._url }]
@@ -1121,6 +1123,8 @@ describe('patchright browser MCP helpers', () => {
     const docs = await call('browser_click', { selector: '#docs' })
     expect(docs.isError).toBeUndefined()
     expect(docs.structuredContent.newTabs).toEqual([{ index: 1, url: 'https://docs.example.test/guide?token=%5BREDACTED%5D', title: 'Guide' }])
+    // Chrome would slow the active tab down behind the new one.
+    expect(session.activePage.broughtToFront).toBe(1)
     expect(docs.structuredContent.url).toBe('https://portal.example.test/home')
     expect(await activeIndex()).toBe(0)
 

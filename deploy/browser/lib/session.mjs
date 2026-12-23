@@ -83,6 +83,7 @@ const ACTION_DOWNLOAD_WAIT_MS = 60000
 const MAX_DOWNLOAD_WAIT_MS = 300000
 const MAX_DOWNLOAD_RECORDS = 100
 const CLOSE_DOWNLOAD_WAIT_MS = 30000
+const DEVTOOLS_READY_TIMEOUT_MS = 2000
 const EMBEDDED_PDF_SCAN_TIMEOUT_MS = 500
 const EMBEDDED_PDF_DOWNLOAD_TIMEOUT_MS = 2000
 const MAX_EMBEDDED_PDFS = 20
@@ -576,6 +577,7 @@ export class BrowserSession {
     this.openers = new WeakMap()
     this.devtools = new WeakMap()
     this.savedPdfs = new WeakMap()
+    this.foregroundPage = null
     this.frameDevtools = new WeakSet()
     this.expectedPdfs = 0
     this.navigationSeq = 0
@@ -860,7 +862,7 @@ export class BrowserSession {
 
   watchDocumentResponses(devtools) {
     devtools.on('Fetch.requestPaused', event => this.handleDocumentResponse(devtools, event).catch(() => {}))
-    devtools.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Response' }] }).catch(() => {})
+    return devtools.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Response' }] })
   }
 
   // A frame of another site has its own process, which the page's session does not see.
@@ -871,7 +873,7 @@ export class BrowserSession {
     try {
       const devtools = await page.context().newCDPSession(frame)
       devtools.on('close', () => this.frameDevtools.delete(frame))
-      this.watchDocumentResponses(devtools)
+      await this.watchDocumentResponses(devtools)
     }
     catch {
       // The frame shares the page's process.
@@ -898,7 +900,8 @@ export class BrowserSession {
     if (responseStatusCode === 200 && header('content-type').toLowerCase().includes('application/pdf')) {
       this.expectedPdfs += 1
       if (!/^\s*attachment/i.test(disposition)) {
-        const parameters = disposition.includes(';') ? disposition.slice(disposition.indexOf(';')) : ''
+        // Some servers send the file name without any type.
+        const parameters = /^\s*filename/i.test(disposition) ? `; ${disposition}` : disposition.replace(/^[^;]*/, '')
         return devtools.send('Fetch.continueResponse', {
           requestId,
           responseCode: responseStatusCode,
@@ -1290,6 +1293,39 @@ export class BrowserSession {
     })
   }
 
+  // Resolves once the page's DevTools session is ready to settle its dialogs.
+  async prepareDevtools(page) {
+    const devtools = await page.context?.().newCDPSession?.(page)
+    if (!devtools)
+      return null
+    devtools.on('FedCm.dialogShown', ({ dialogId }) => devtools.send('FedCm.dismissDialog', { dialogId }).catch(() => {}))
+    await Promise.allSettled([
+      devtools.send('WebAuthn.enable', { enableUI: false }),
+      // The same goes for digital wallets and for the browser's account chooser (FedCM):
+      // decline them, so the page offers its usual sign-in.
+      devtools.send('DigitalCredentials.setVirtualWalletBehavior', { action: 'decline' }),
+      devtools.send('FedCm.enable', {}),
+      this.watchDocumentResponses(devtools),
+    ])
+    return devtools
+  }
+
+  // Chrome slows down a tab that stays behind another one, such as one the page opened.
+  async keepActivePageInFront() {
+    const page = this.activePage
+    if (!page || page.isClosed() || page === this.foregroundPage || this.openPages().length < 2)
+      return
+    this.foregroundPage = page
+    await page.bringToFront?.().catch(() => {})
+  }
+
+  // Chrome exits with its last tab, which a page may close itself: keep the cookies
+  // that would otherwise end with it.
+  async keepSessionCookies() {
+    if (this.openPages().length === 1)
+      await saveSessionCookies(this.context, this.userDataDir)
+  }
+
   attachPage(page) {
     if (this.attachedPages.has(page))
       return
@@ -1298,18 +1334,8 @@ export class BrowserSession {
     // downloads. The page's request itself stays unanswered, as without a window.
     // The setting ends when any DevTools session of the page detaches, so the page keeps
     // this one for every use.
-    const devtools = Promise.resolve(page.context?.().newCDPSession?.(page)).catch(() => null)
-    this.devtools.set(page, devtools)
-    devtools.then((session) => {
-      session?.send('WebAuthn.enable', { enableUI: false }).catch(() => {})
-      // The same goes for digital wallets and for the browser's account chooser (FedCM):
-      // decline them, so the page offers its usual sign-in.
-      session?.send('DigitalCredentials.setVirtualWalletBehavior', { action: 'decline' }).catch(() => {})
-      session?.on('FedCm.dialogShown', ({ dialogId }) => session.send('FedCm.dismissDialog', { dialogId }).catch(() => {}))
-      session?.send('FedCm.enable', {}).catch(() => {})
-      if (session)
-        this.watchDocumentResponses(session)
-    })
+    this.devtools.set(page, this.prepareDevtools(page).catch(() => null))
+    this.foregroundPage = page
     // While someone listens, Chrome hands file choosers over instead of opening its own
     // dialog; browser_upload answers the ones it triggers.
     page.on('filechooser', () => {})
@@ -1365,6 +1391,8 @@ export class BrowserSession {
     })
 
     page.on('close', () => {
+      if (this.foregroundPage === page)
+        this.foregroundPage = null
       if (this.activePage === page && this.context) {
         // A popup (for example a sign-in window) hands control back to its opener,
         // even when it closes after the action that opened it has returned.
@@ -1397,6 +1425,8 @@ export class BrowserSession {
   // - files it downloaded, including from a new tab or a PDF rendered inline,
   //   as `downloads` with their saved path, name and size.
   async trackTabs(action, { settleMs = 0, downloadWaitMs = ACTION_DOWNLOAD_WAIT_MS } = {}) {
+    await this.keepActivePageInFront()
+    await this.keepSessionCookies()
     const context = this.context
     const before = new Set(context ? this.openPages() : [])
     const activeBefore = this.activePage
@@ -1502,6 +1532,8 @@ export class BrowserSession {
       opened = opened.filter(page => !page.isClosed())
     }
 
+    await this.keepActivePageInFront()
+    await this.keepSessionCookies()
     const pages = this.openPages()
     if (opened.length > 0) {
       extra.newTabs = await Promise.all(opened.map(async page => ({
@@ -1746,6 +1778,8 @@ export class BrowserSession {
     const safeUrl = assertSafeNavigationUrl(url)
     const page = await this.ensureOpen()
     this.dirty = true
+    // A new tab settles Chrome's dialogs before its first page can open one.
+    await Promise.race([this.devtools.get(page), sleep(DEVTOOLS_READY_TIMEOUT_MS)])
     const response = await page.goto(safeUrl, { waitUntil, timeout: timeoutMs })
     const captcha = await inspectPageCaptcha(page)
     return this.redactor.redactValue({
