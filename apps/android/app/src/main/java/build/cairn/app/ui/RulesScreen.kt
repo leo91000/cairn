@@ -166,21 +166,10 @@ fun RulesScreen(
     val account = vm.api.cacheScope
     fun toggle(rule: JsonObject) {
         if (toggling) return
-        val id = rule.text("id")
         toggling = true
         scope.launch {
             try {
-                val enabled = rule.list("blocks").isNotEmpty()
-                val saved: JsonObject =
-                    vm.api.send(
-                        "POST",
-                        "/hook-rules/${segment(id)}/enabled",
-                        ruleObject(
-                            "ruleId" to JsonPrimitive(id),
-                            "enabled" to JsonPrimitive(enabled),
-                        ),
-                    )
-                Analytics.track("rule_toggled", mapOf("enabled" to enabled))
+                val saved = toggleRule(vm, rule)
                 if (account == vm.api.cacheScope) applyChange(saved, false)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e

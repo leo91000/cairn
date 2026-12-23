@@ -266,7 +266,6 @@ class AgentEditingTest {
             "lint · cairn",
             skillKeyLabel("2450c72e-6174-56da-b0fc-b06868e8e8e5/lint", projects),
         )
-        assertEquals("2 projets · 2 nodes", agentAccessSummary(agent))
         assertEquals("Limite : 120 min", timeoutSummary(120))
     }
 
@@ -469,10 +468,6 @@ class AgentEditingTest {
         )
         assertEquals(listOf(AgentSection.Powers), agentChanges(agent, AgentDraft(granted)))
         assertEquals(AgentSection.Powers, sectionOfError("Browser profile is currently in use"))
-        assertTrue(
-            agentAccessSummary(granted, resources.catalog, resources.nodes)
-                .contains("Navigateur (Patchright)")
-        )
     }
 
     @Test
@@ -749,7 +744,7 @@ class AgentEditingTest {
     }
 
     @Test
-    fun cardsAndReviewsNameTheBackendAndOnlyEffectiveExclusivity() {
+    fun reviewsNameTheBackendTheyLeave() {
         val native =
             agent
                 .withBackend(native = true)
@@ -759,27 +754,6 @@ class AgentEditingTest {
             agentReductions(native, native.withBackend(native = false), resources).filter {
                 it == "exécution native"
             },
-        )
-        assertEquals("2 projets · 1 node · Exécution native", agentAccessSummary(native))
-
-        val granted =
-            agent
-                .copy(plugins = listOf("prod", "staging"))
-                .withExclusive("17ce976c-733b-5e32-9840-7888af8907c0", true)
-        // Without the catalog or machines: counts, and no exclusivity that may not apply.
-        assertEquals("2 projets · 2 nodes · 2 plugins", agentAccessSummary(granted))
-        assertEquals(
-            "2 projets · 2 nodes · Exclusivité",
-            agentAccessSummary(
-                agent.withExclusive("475328ca-1491-5a74-abfb-fb52c2e04160", true),
-                nodes = nodes,
-            ),
-        )
-        // With them: package names, and exclusivity only where it applies (mac cannot run it).
-        assertEquals("2 projets · 2 nodes · 1Password", agentAccessSummary(granted, catalog, nodes))
-        assertEquals(
-            "2 projets · 2 nodes · 1Password · Accès plugin sélectionné",
-            agentAccessSummary(granted, catalog, nodes, selectedPluginAccess = true),
         )
     }
 

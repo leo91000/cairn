@@ -31,6 +31,19 @@ internal class FeedBrowser(
     val shown = if (filter == null) sections else sections.filter { it.kind == filter }
 }
 
+/** The time the lists show, moving forward while they stay open. */
+@Composable
+internal fun rememberFeedClock(): Long {
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000)
+            now = System.currentTimeMillis()
+        }
+    }
+    return now
+}
+
 @Composable
 internal fun rememberFeedBrowser(
     vm: CairnViewModel,
@@ -46,13 +59,7 @@ internal fun rememberFeedBrowser(
     /** A search looks into every section: the chosen one comes back with the whole list. */
     searching: Boolean = false,
 ): FeedBrowser {
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(30_000)
-            now = System.currentTimeMillis()
-        }
-    }
+    val now = rememberFeedClock()
     // The dock moving under the list recomposes its screen, not what it lists.
     val feed by
         remember(chats, everyChat, now, state.usableAgents) {

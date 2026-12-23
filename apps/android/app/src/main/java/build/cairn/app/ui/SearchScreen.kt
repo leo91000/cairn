@@ -115,6 +115,7 @@ fun SearchScreen(
     back: () -> Unit,
     openChat: (String) -> Unit,
     newChat: (String) -> Unit,
+    openAgent: (String) -> Unit,
     open: (String) -> Unit,
 ) {
     val live = rememberLive(vm, state, "/chats/stream")
@@ -254,7 +255,7 @@ fun SearchScreen(
                         ResultRow(hit, query.trim()) {
                             when (hit.kind) {
                                 SearchKind.CHAT -> openChat(hit.id)
-                                SearchKind.AGENT -> open("agents")
+                                SearchKind.AGENT -> openAgent(hit.id)
                                 SearchKind.PROJECT -> open("projects")
                                 SearchKind.SKILL -> open("skills")
                             }
