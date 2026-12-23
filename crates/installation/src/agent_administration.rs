@@ -247,9 +247,10 @@ impl Administrator {
                     return Err(denied());
                 }
             } else {
+                let revision = i64::try_from(server.revision).map_err(Error::internal)?;
                 let issued = db.0.prepare_cached(
                     "SELECT 1 FROM administrator_stdio_revisions WHERE digest=? AND server_id=? AND revision=?",
-                )?.exists(rusqlite::params![self.grant_digest, server.id, server.revision])?;
+                )?.exists(rusqlite::params![self.grant_digest, server.id, revision])?;
                 if !issued
                     || tools.is_some_and(|tools| {
                         !selection_covers(server.enabled_tools.as_deref(), Some(tools))
