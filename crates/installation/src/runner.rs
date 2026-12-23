@@ -317,6 +317,10 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
+            assert_eq!(
+                value["imageBytes"],
+                crate::storage::reservation::raw_bytes(&disk).unwrap()
+            );
             assert_eq!(value["paused"], enabled);
             assert_eq!(
                 value.get("waitingFor"),

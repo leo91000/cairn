@@ -189,7 +189,11 @@ async fn disk_storage(broker: &Broker, request: Request, run: &str) -> Result<Re
                 .contains(&crate::microvm::suspension::Reason::Storage);
             status = status.suspended(cpu.paused, storage.then_some("disk-space"));
         }
-        return Ok(Json(status).into_response());
+        // The user-visible total also counts metadata. Only image blocks
+        // offset the controller's promise for the remaining writable space.
+        let mut report = serde_json::to_value(status)?;
+        report["imageBytes"] = crate::storage::reservation::raw_bytes(&directory)?.into();
+        return json_response(report);
     }
     if let Some(bytes) = crate::storage::image::pending_bytes(&directory, run).await? {
         return json_response(json!({ "pendingVmBytes": bytes }));

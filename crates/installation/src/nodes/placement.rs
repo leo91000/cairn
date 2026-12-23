@@ -381,6 +381,8 @@ impl Fleet<'_> {
                         volume["diskMiB"]
                             .as_u64()
                             .filter(|mib| *mib != IMAGE_HEADROOM_MIB)
+                            // Legacy usage rounded up to MiB.
+                            .map(|mib| mib.saturating_sub(1))
                     })
                 })
                 .unwrap_or_default();
@@ -3153,6 +3155,7 @@ mod tests {
         .unwrap();
         assert_eq!(deficit(&node, std::slice::from_ref(&image), &[]).bytes(), 0);
         assert!(deficit(&node, std::slice::from_ref(&image), &[pending]).physical > 0);
+        image["measuredDiskMiB"] = 16384.into();
         node["limits"]["diskMiB"] = (341874 + 16384 + VM_METADATA_MIB - 1).into();
         assert_eq!(
             deficit(&node, std::slice::from_ref(&image), &[]).budget,
@@ -3164,6 +3167,7 @@ mod tests {
             missing
         );
         image["nodeId"] = "vm".into();
+        image["measuredDiskMiB"] = Value::Null;
         image["diskMiB"] = IMAGE_HEADROOM_MIB.into();
         assert_eq!(
             deficit(&node, std::slice::from_ref(&image), &[]).physical,
@@ -3187,7 +3191,20 @@ mod tests {
         assert_eq!(deficit(&node, &[], &[]).physical, 4 * MIB);
         image["materialized"] = true.into();
         image["measuredDiskMiB"] = 4.into();
-        assert_eq!(deficit(&node, &[image], &[]).bytes(), 0);
+        assert_eq!(deficit(&node, std::slice::from_ref(&image), &[]).bytes(), 0);
+
+        // A 50.125 MiB image was billed as 51 MiB in a legacy volume.
+        // Even a rounded-down usage sample must reject this tight quota.
+        node["limits"]["diskMiB"] = 33793.into();
+        node["usage"]["diskMiB"] = 1074.into();
+        image["diskMiB"] = 51.into();
+        for measured in [Value::Null, json!(50)] {
+            image["measuredDiskMiB"] = measured;
+            assert_eq!(
+                deficit(&node, std::slice::from_ref(&image), &[]).budget,
+                MIB
+            );
+        }
     }
 
     #[tokio::test]

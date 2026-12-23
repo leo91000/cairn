@@ -163,12 +163,30 @@ async fn pending_vm_measurements_credit_only_the_owner_without_publishing_a_disk
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(credit["measuredDiskMiB"], allocated.div_ceil(1_048_576));
+    assert_eq!(credit["measuredDiskMiB"], allocated / 1_048_576);
     assert_eq!(
         s.store.run(&run).await.unwrap()["storage"],
         before["storage"]
     );
     assert!(!image::exists(&disk));
+
+    let mib = 1_048_576;
+    let report = json!({
+        "mode": "vm-image", "availability": "available", "paused": false,
+        "localBytes": 51 * mib + 4096, "imageBytes": 50 * mib + mib / 8,
+    });
+    refresh_with_status(&s, &before, async { Ok(report) })
+        .await
+        .unwrap();
+    let key = format!("{run}:{node}");
+    let measured = s
+        .store
+        .read(move |db| db.get("node-volumes", &key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(measured["diskMiB"], 52);
+    assert_eq!(measured["measuredDiskMiB"], 50);
     s.shutdown.cancel();
 }
 

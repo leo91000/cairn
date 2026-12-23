@@ -94,7 +94,7 @@ fn raw_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
     }
 }
 
-pub(super) fn raw_bytes(directory: &Path) -> io::Result<u64> {
+pub(crate) fn raw_bytes(directory: &Path) -> io::Result<u64> {
     let name = if !directory.join("image.json").exists() && directory.join("image.partial").exists()
     {
         "image.partial"

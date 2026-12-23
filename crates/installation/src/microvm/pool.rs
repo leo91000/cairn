@@ -389,7 +389,7 @@ impl Pool {
                 let reserve = policy.reserve(total);
                 let pressure = budget::pressure(memory, budget.limits.memory_mi_b, free, reserve);
                 Ok((
-                    serde_json::json!({ "memoryMiB": memory, "diskMiB": disk / 1_048_576 }),
+                    serde_json::json!({ "memoryMiB": memory, "diskMiB": disk.div_ceil(1_048_576) }),
                     pressure,
                 ))
             }),
