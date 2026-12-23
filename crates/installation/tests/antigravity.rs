@@ -3260,6 +3260,8 @@ async fn presented_acp_warnings_report_the_logged_provider_error() {
     for (case, code) in [
         ("quota", "usage_limit_reached"),
         ("after-literal", "usage_limit_reached"),
+        ("subagent-woke-main", "usage_limit_reached"),
+        ("subagent-then-answer", "usage_limit_reached"),
         ("detailed", "antigravity_model_capacity"),
     ] {
         let root = TempDir::new().unwrap();
@@ -3293,7 +3295,15 @@ async fn presented_acp_warnings_report_the_logged_provider_error() {
 
 #[tokio::test]
 async fn unproven_acp_provider_errors_fail_closed() {
-    for case in ["capped", "unrecorded", "unknown-format", "silent"] {
+    for case in [
+        "capped",
+        "unrecorded",
+        "unknown-format",
+        "silent",
+        "late-silent",
+        "failed-launch",
+        "subagent-silent",
+    ] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
         connect(&s, "gemini", KEY).await;
@@ -3318,6 +3328,10 @@ async fn unproven_acp_provider_errors_fail_closed() {
 async fn acp_answers_that_resemble_provider_warnings_complete() {
     for (case, expected) in [
         ("literal", "⚠ You have exhausted your quota on this model."),
+        (
+            "early-overflow",
+            "⚠ You have exhausted your quota on this model.",
+        ),
         ("literal-then-tool", "All done."),
         ("subagent", "The reviewer failed."),
     ] {
@@ -4347,7 +4361,9 @@ async fn gemini_server(
                 let quota = contents.contains("NATIVE-QUOTA")
                     && !contents.contains("Continue the interrupted request.")
                     && !contents.contains("Continue from the saved Antigravity conversation.");
-                let quota_after_tool = contents.contains("NATIVE-QUOTA-AFTER-TOOL");
+                let quota_after_subagent = contents.contains("NATIVE-QUOTA-AFTER-SUBAGENT");
+                let quota_after_tool =
+                    quota_after_subagent || contents.contains("NATIVE-QUOTA-AFTER-TOOL");
                 if quota && (!quota_after_tool || responses > 0) {
                     let message = if contents.contains("NATIVE-QUOTA-OVERSIZED") {
                         "é".repeat(75_000)
@@ -4397,7 +4413,12 @@ async fn gemini_server(
                 } else {
                     &[]
                 };
-                let part = if quota && quota_after_tool {
+                let part = if quota && quota_after_subagent {
+                    json!({ "functionCall": { "name": "invoke_subagent", "args": {
+                        "TypeName": "self", "Role": "Reviewer",
+                        "Prompt": "NATIVE-QUOTA Reply with the word reviewed.",
+                    } } })
+                } else if quota && quota_after_tool {
                     json!({ "functionCall": { "name": "run_command", "args": {
                         "CommandLine": "printf quota-fixture",
                         "WaitMsBeforeAsync": 3000,
@@ -5152,6 +5173,38 @@ async fn native_acp_reports_quota_after_a_tool_and_allows_explicit_resume() {
             && contents.contains("quota-fixture")
             && contents.matches("NATIVE-QUOTA-AFTER-TOOL").count() == 1
     }));
+}
+
+/// The failed child wakes the main agent, which then fails again.
+#[tokio::test]
+#[ignore = "requires an ACP-capable native Antigravity binary"]
+async fn native_acp_reports_quota_shared_with_a_subagent() {
+    let root = TempDir::new().unwrap();
+    let (url, requests, server) = gemini_server(root.path()).await;
+    let s = native_service(&root, Some(&url)).await;
+    connect(&s, "gemini", KEY).await;
+    let (model, slug) = native_model(&s).await;
+    let mut input = plan(&root, &slug, "NATIVE-QUOTA-AFTER-SUBAGENT Ask a reviewer.");
+    input["model"] = model.into();
+
+    let (result, events) = run(&s, input).await;
+
+    server.abort();
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("usage_limit_reached"),
+        "{events:?}"
+    );
+    let child = |request: &Value| {
+        let contents = request["contents"].to_string();
+        contents.contains("the word reviewed") && !contents.contains("AFTER-SUBAGENT")
+    };
+    assert!(requests.lock().unwrap().iter().any(child));
+    assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
+    let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+    let reset = chrono::DateTime::parse_from_rfc3339("2030-11-28T08:35:49Z").unwrap();
+    assert_eq!(failure["error"]["resetsAt"], reset.timestamp_millis());
+    assert_eq!(failure["error"]["automaticRecovery"], false);
 }
 
 #[tokio::test]

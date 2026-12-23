@@ -67,9 +67,20 @@ pub(super) enum Compaction {
     Refused(Value),
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) enum NativeWarning {
     Complete(String),
     Incomplete,
+}
+
+impl NativeWarning {
+    /// A prompt that keeps failing the same way still has one known reason.
+    fn after(self, later: Option<Self>) -> Self {
+        match later {
+            Some(later) if later != self => Self::Incomplete,
+            _ => self,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -169,8 +180,8 @@ pub(super) struct Session {
     next_step: i64,
     stderr: Arc<WorkerStderr>,
     native_disk_diagnostics: bool,
-    /// Subagents share the worker log, so an unclaimed error can be theirs.
-    launched_subagents: bool,
+    /// Swarm workers can outlive the prompt that started them.
+    launched_swarm: bool,
 }
 
 /// The subprocess stderr pipe corroborates native warnings rendered into ACP
@@ -185,7 +196,7 @@ pub(super) struct WorkerStderr {
 struct StderrLines {
     lines: VecDeque<Vec<u8>>,
     bytes: usize,
-    evicted: bool,
+    evictions: usize,
 }
 
 struct WorkerError {
@@ -207,7 +218,7 @@ impl WorkerStderr {
         let size = line.len();
         let mut capture = self.capture.lock().unwrap();
         while capture.bytes.saturating_add(size) > LIMIT {
-            capture.evicted = true;
+            capture.evictions += 1;
             let Some(discarded) = capture.lines.pop_front() else {
                 return;
             };
@@ -222,8 +233,8 @@ impl WorkerStderr {
         *self.capture.lock().unwrap() = StderrLines::default();
     }
 
-    fn evicted(&self) -> bool {
-        self.capture.lock().unwrap().evicted
+    fn evictions(&self) -> usize {
+        self.capture.lock().unwrap().evictions
     }
 
     fn errors(&self) -> WorkerErrors {
@@ -241,7 +252,12 @@ impl WorkerStderr {
         errors
     }
 
-    async fn executor_errors(&self, text: &[DeferredText], wait: Duration) -> WorkerErrors {
+    async fn executor_errors(
+        &self,
+        text: &[DeferredText],
+        subagents: bool,
+        wait: Duration,
+    ) -> WorkerErrors {
         let mut expected = HashMap::<&str, usize>::new();
         for chunk in text {
             if let DeferredText::Warning(delta) = chunk
@@ -265,7 +281,9 @@ impl WorkerStderr {
                         .filter(|error| error.message == warning.as_bytes());
                     seen.count() >= *count
                 });
-                let complete = !presented || errors.last().is_some_and(|error| error.closed);
+                // With subagents, an earlier record can be from one of them.
+                let complete =
+                    !presented || (!subagents && errors.last().is_some_and(|error| error.closed));
                 if matched && complete && errors.len() >= total {
                     return errors;
                 }
@@ -291,6 +309,11 @@ struct Prompt {
     terminal_tool_bytes: usize,
     deferred_text: Vec<DeferredText>,
     deferred_bytes: usize,
+    /// Log evictions seen when the last warning arrived.
+    evictions: usize,
+    /// Subagents share the worker log, and can wake the main agent after a
+    /// provider error ended its own work.
+    subagents: bool,
 }
 
 impl Prompt {
@@ -324,9 +347,12 @@ impl Prompt {
         Some(answer_step(step, "ACTIVE", delta))
     }
 
-    /// agy ends the prompt after a presented warning. Later output proves
-    /// that a lone candidate was answer text, so its display can resume.
+    /// Without subagents, agy ends the prompt after a presented warning. Later
+    /// output proves that a lone candidate was answer text, so show it.
     fn release_presented(&mut self, next_step: &mut i64) -> Option<Value> {
+        if self.subagents {
+            return None;
+        }
         let [DeferredText::Presented(delta)] = self.deferred_text.as_mut_slice() else {
             return None;
         };
@@ -563,7 +589,7 @@ impl Session {
             next_step: 0,
             stderr,
             native_disk_diagnostics: plan["backend"] == "native",
-            launched_subagents: false,
+            launched_swarm: false,
         })
     }
 
@@ -706,6 +732,8 @@ impl Session {
             terminal_tool_bytes: 0,
             deferred_text: Vec::new(),
             deferred_bytes: 0,
+            evictions: 0,
+            subagents: self.launched_swarm,
         });
         Ok(())
     }
@@ -792,7 +820,7 @@ impl Session {
         }
         let mut errors = self
             .stderr
-            .executor_errors(&prompt.deferred_text, wait)
+            .executor_errors(&prompt.deferred_text, prompt.subagents, wait)
             .await;
         let mut refusal = None;
         // A terminal warning follows model text. One observed log record
@@ -802,23 +830,20 @@ impl Session {
                 && let Some(warning) = executor_warning(delta)
                 && let Some(matched) = take_worker_warning(&mut errors, warning)
             {
-                refusal = Some(match refusal {
-                    None => matched,
-                    Some(_) => NativeWarning::Incomplete,
-                });
+                refusal = Some(matched.after(refusal));
                 delta.clear();
             }
         }
-        if let Some(DeferredText::Presented(delta)) = prompt.deferred_text.last_mut()
-            && let Some(error) = errors.pop()
-        {
-            // The warning hides the provider details. The last error logged
-            // for this prompt still has them.
-            refusal = Some(match refusal {
-                None => error.into_warning(),
-                Some(_) => NativeWarning::Incomplete,
-            });
-            delta.clear();
+        // A presented warning hides the provider details. The last errors
+        // logged for this prompt still have them.
+        let candidates = if prompt.subagents { usize::MAX } else { 1 };
+        for chunk in prompt.deferred_text.iter_mut().rev().take(candidates) {
+            if let DeferredText::Presented(delta) = chunk
+                && let Some(error) = errors.pop()
+            {
+                refusal = Some(error.into_warning().after(refusal));
+                delta.clear();
+            }
         }
         if refusal.is_none()
             && let Some(reply) = completed
@@ -827,12 +852,14 @@ impl Session {
                 prompt.deferred_text.last(),
                 Some(DeferredText::Warning(_) | DeferredText::Presented(_))
             );
-            // Every model response has usage. Without it, or with a cut log,
-            // a missing record cannot prove that the warning is answer text.
-            let unverifiable =
-                ends_with_warning && (!reply["usage"].is_object() || self.stderr.evicted());
-            // An unclaimed error means agy reported it in an unknown format.
-            let unclaimed = !errors.is_empty() && !self.launched_subagents;
+            // Every model response has usage. Without it, or if the log was cut
+            // since, a missing record cannot prove that this is answer text.
+            let unverifiable = ends_with_warning
+                && (!reply["usage"].is_object() || self.stderr.evictions() > prompt.evictions);
+            // An unclaimed error means agy reported it in an unknown format,
+            // unless a subagent failed and the main agent still answered.
+            let answered = !prompt.answer.trim().is_empty() || !prompt.deferred_text.is_empty();
+            let unclaimed = !errors.is_empty() && !(prompt.subagents && answered);
             if unverifiable || unclaimed {
                 refusal = Some(NativeWarning::Incomplete);
             }
@@ -921,6 +948,7 @@ impl Session {
                         let step = if let Some(warning) = warning {
                             prompt.deferred_bytes += delta.len();
                             prompt.deferred_text.push(warning);
+                            prompt.evictions = self.stderr.evictions();
                             None
                         } else if prompt.deferred_text.is_empty() {
                             prompt.append_answer(delta, &mut self.next_step)
@@ -1011,8 +1039,12 @@ impl Session {
                         }
 
                         let step = tool_step(tool.index, call, self.native_disk_diagnostics);
-                        self.launched_subagents |=
-                            matches!(text(&step, "tool_name"), "invoke_subagent" | "swarm");
+                        // The call completes once its child starts.
+                        if step["state"] == "DONE" {
+                            let tool_name = text(&step, "tool_name");
+                            self.launched_swarm |= tool_name == "swarm";
+                            prompt.subagents |= matches!(tool_name, "invoke_subagent" | "swarm");
+                        }
                         let changes = if !was_terminal || update["content"].is_array() {
                             file_changes(tool.index, call, &mut tool.file_changes)
                         } else {
@@ -1089,7 +1121,9 @@ impl Session {
                 // Keep the pending tool state available if validating the reply fails.
                 let mut prompt = self.pending.take().unwrap();
                 let completed = result.as_ref().ok().filter(|_| status == "SUCCESS");
-                let wait = if prompt.deferred_text.is_empty() {
+                let answered = !prompt.answer.trim().is_empty()
+                    && completed.is_some_and(|reply| reply["usage"].is_object());
+                let wait = if answered && prompt.deferred_text.is_empty() {
                     Duration::from_millis(50)
                 } else {
                     Duration::from_secs(1)
@@ -1897,7 +1931,7 @@ mod tests {
             .record(format!("{header}agent executor error: Error 429, Message: One\n").as_bytes());
 
         let (errors, ()) = tokio::join!(
-            stderr.executor_errors(&warning, Duration::from_secs(5)),
+            stderr.executor_errors(&warning, false, Duration::from_secs(5)),
             async {
                 tokio::task::yield_now().await;
                 stderr.record(b"Two, Status: RESOURCE_EXHAUSTED\n");

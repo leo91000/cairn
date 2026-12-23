@@ -137,6 +137,14 @@ async function main() {
           const quota = warning.replace('reason:MODEL_CAPACITY_EXHAUSTED', 'metadata:map[quotaResetTimeStamp:2030-11-28T08:35:49Z] reason:QUOTA_EXHAUSTED')
           const log = error => process.stderr.write(record.replace(warning, error))
           const usage = { inputTokens: 3, outputTokens: 4 }
+          const launch = status => update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'launch-1',
+            name: 'invoke_subagent',
+            kind: 'other',
+            status,
+            rawInput: { Role: 'Reviewer', Prompt: 'Review the diff.' },
+          })
           const cases = {
             'quota': () => {
               log(quota)
@@ -176,21 +184,47 @@ async function main() {
               })
               say('All done.')
             },
+            'late-silent': () => {},
+            'early-overflow': () => {
+              for (let i = 0; i < 200; i++)
+                process.stderr.write(`E1201 12:00:00.000001   321 noise.go:1] ${'x'.repeat(1000)}\n`)
+              say(`\n⚠ ${message}\n`)
+            },
+            'failed-launch': () => {
+              launch('failed')
+              log(quota)
+              say(message)
+            },
+            'subagent-silent': () => {
+              launch('completed')
+              log(quota)
+            },
+            'subagent-woke-main': () => {
+              launch('completed')
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+            },
+            'subagent-then-answer': () => {
+              launch('completed')
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+              say('The reviewer finished.')
+            },
             'subagent': () => {
-              update({
-                sessionUpdate: 'tool_call',
-                toolCallId: 'launch-1',
-                name: 'invoke_subagent',
-                kind: 'other',
-                status: 'completed',
-                rawInput: { Role: 'Reviewer', Prompt: 'Review the diff.' },
-              })
+              launch('completed')
               log(quota)
               say('The reviewer failed.')
             },
           }
           cases[presented]()
-          respond({ stopReason: 'end_turn', ...(presented === 'unrecorded' ? {} : { usage }) })
+          respond({ stopReason: 'end_turn', ...(['unrecorded', 'late-silent'].includes(presented) ? {} : { usage }) })
+          if (presented === 'late-silent') {
+            await delay(200)
+            log(quota)
+          }
+
           continue
         }
 

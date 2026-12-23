@@ -266,10 +266,12 @@ during the prompt. It redirects native diagnostics to that stream with
 `--log-file /dev/stderr`. Starting with 1.6.3, the chunk can replace the error with
 a message for the user, such as "You have exhausted your quota on this model.";
 Cairn then reads the reason and reset time from the last executor error logged for
-that prompt. A final warning that cannot be checked, or a logged executor error
-that no warning accounts for, fails the turn and requires a new message. Subagents
-share the log, so after one starts an unaccounted error does not fail an answered
-turn. Confirming a refusal or account exhaustion requires
+that prompt. A logged executor error that no warning accounts for fails the turn
+and requires a new message. So does a final warning without a logged error when
+the reply has no token usage or the log was cut after it. With usage and an intact
+log, that text is an answer. Subagents share the log, and a failed one can wake the
+main agent after its own refusal. Once one starts, any warning in the turn can
+be a refusal, and an unaccounted error does not fail an answered turn. Confirming a refusal or account exhaustion requires
 this native diagnostic. A corrupted structured diagnostic prevents automatic
 retry. A warning corroborated by a truncated diagnostic signals turn failure and
 requires a new message. Cairn tracks bounded retry of a confirmed failed turn. An
