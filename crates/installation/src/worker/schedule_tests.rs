@@ -306,6 +306,14 @@ async fn disk_wait_follows_identity_through_renames_and_duplicate_names() {
         assert_eq!(run["diskWait"]["nodeName"], expected_name);
         assert_eq!(run["diskWait"]["shortfallGb"].as_str(), expected_gb);
     }
+    let waits = async |node: &str| {
+        let node = node.to_owned();
+        let wait = service
+            .store
+            .transaction(move |db| db.start_waits_for_disk(&node));
+        wait.await.unwrap()
+    };
+    assert!(waits(&a).await && !waits(&crate::config::id()).await);
     service
         .store
         .change_run(
@@ -326,6 +334,7 @@ async fn disk_wait_follows_identity_through_renames_and_duplicate_names() {
             .capacity_nodes()
             .is_empty()
     );
+    assert!(!waits(&a).await);
 }
 
 #[test]

@@ -3,6 +3,8 @@ pub(crate) mod bases;
 #[cfg(test)]
 mod bases_tests;
 mod bases_warmer;
+#[cfg(test)]
+mod bases_warmer_tests;
 mod bootstrap;
 mod capacity;
 mod cleanup;
@@ -22,6 +24,7 @@ mod protection;
 mod quota;
 
 pub(crate) use quota::starting_headroom;
+pub(crate) use spares::ROOM_SHARE;
 
 pub mod releases;
 mod service;
