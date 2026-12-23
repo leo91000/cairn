@@ -21,7 +21,8 @@ use tokio::{
     sync::Notify,
 };
 
-const EXECUTOR_WARNING: &str = "\n⚠ agent executor error: ";
+const NATIVE_WARNING: &str = "\n⚠ ";
+const EXECUTOR_ERROR: &str = "agent executor error: ";
 // agy 1.5.21 limits the raw worker record, including its header and newline.
 const WORKER_RECORD_LIMIT: usize = 15_000;
 const MAX_TOOL_STATE_BYTES: usize = 32 * 1024 * 1024;
@@ -168,6 +169,8 @@ pub(super) struct Session {
     next_step: i64,
     stderr: Arc<WorkerStderr>,
     native_disk_diagnostics: bool,
+    /// Subagents share the worker log, so an unclaimed error can be theirs.
+    launched_subagents: bool,
 }
 
 /// The subprocess stderr pipe corroborates native warnings rendered into ACP
@@ -182,15 +185,18 @@ pub(super) struct WorkerStderr {
 struct StderrLines {
     lines: VecDeque<Vec<u8>>,
     bytes: usize,
+    evicted: bool,
 }
 
-#[derive(Default)]
-struct WorkerErrorCount {
-    complete: usize,
-    capped: usize,
+struct WorkerError {
+    message: Vec<u8>,
+    capped: bool,
+    /// Another record follows, so no line of this one is still in the pipe.
+    closed: bool,
 }
 
-type WorkerErrors = HashMap<Vec<u8>, WorkerErrorCount>;
+/// Executor errors in the order the worker logged them.
+type WorkerErrors = Vec<WorkerError>;
 
 impl WorkerStderr {
     pub fn record(&self, line: &[u8]) {
@@ -201,6 +207,7 @@ impl WorkerStderr {
         let size = line.len();
         let mut capture = self.capture.lock().unwrap();
         while capture.bytes.saturating_add(size) > LIMIT {
+            capture.evicted = true;
             let Some(discarded) = capture.lines.pop_front() else {
                 return;
             };
@@ -215,6 +222,10 @@ impl WorkerStderr {
         *self.capture.lock().unwrap() = StderrLines::default();
     }
 
+    fn evicted(&self) -> bool {
+        self.capture.lock().unwrap().evicted
+    }
+
     fn errors(&self) -> WorkerErrors {
         let log: Vec<u8> = self
             .capture
@@ -225,7 +236,7 @@ impl WorkerStderr {
             .flatten()
             .copied()
             .collect();
-        let mut errors = HashMap::new();
+        let mut errors = WorkerErrors::new();
         collect_worker_errors(&log, &mut errors);
         errors
     }
@@ -239,17 +250,23 @@ impl WorkerStderr {
                 *expected.entry(warning).or_default() += 1;
             }
         }
+        // A presented warning cannot show whether its record is complete.
+        let presented = matches!(text.last(), Some(DeferredText::Presented(_)));
+        let total = expected.values().sum::<usize>() + usize::from(presented || text.is_empty());
         // The two subprocess pipes are drained independently. A reply can
         // arrive just before the corresponding stderr records are read.
         tokio::time::timeout(wait, async {
             loop {
                 let changed = self.changed.notified();
                 let errors = self.errors();
-                if expected.iter().all(|(warning, count)| {
-                    errors
-                        .get(warning.as_bytes())
-                        .is_some_and(|seen| seen.complete + seen.capped >= *count)
-                }) {
+                let matched = expected.iter().all(|(warning, count)| {
+                    let seen = errors
+                        .iter()
+                        .filter(|error| error.message == warning.as_bytes());
+                    seen.count() >= *count
+                });
+                let complete = !presented || errors.last().is_some_and(|error| error.closed);
+                if matched && complete && errors.len() >= total {
                     return errors;
                 }
                 changed.await;
@@ -281,6 +298,42 @@ impl Prompt {
         self.answer_bytes
             .saturating_add(self.answer.len())
             .saturating_add(self.deferred_bytes)
+    }
+
+    fn append_answer(&mut self, delta: &str, next_step: &mut i64) -> Option<Value> {
+        // Separate replies written after tool calls without carrying
+        // over agy's inter-step blank lines into the next bubble.
+        let delta = if self.answer.is_empty() && self.closed_answer {
+            let stripped = delta.trim_start_matches(['\r', '\n']);
+            self.answer_bytes = self
+                .answer_bytes
+                .saturating_add(delta.len() - stripped.len());
+            stripped
+        } else {
+            delta
+        };
+        if delta.is_empty() {
+            return None;
+        }
+
+        self.answer.push_str(delta);
+        let step = *self.answer_step.get_or_insert_with(|| {
+            *next_step += 1;
+            *next_step
+        });
+        Some(answer_step(step, "ACTIVE", delta))
+    }
+
+    /// agy ends the prompt after a presented warning. Later output proves
+    /// that a lone candidate was answer text, so its display can resume.
+    fn release_presented(&mut self, next_step: &mut i64) -> Option<Value> {
+        let [DeferredText::Presented(delta)] = self.deferred_text.as_mut_slice() else {
+            return None;
+        };
+        let delta = std::mem::take(delta);
+        self.deferred_text.clear();
+        self.deferred_bytes -= delta.len();
+        self.append_answer(&delta, next_step)
     }
 
     fn close_answer(&mut self) -> Option<Value> {
@@ -337,7 +390,11 @@ struct ToolCall {
 
 enum DeferredText {
     Literal(String),
+    /// Repeats the executor error that the worker logged.
     Warning(String),
+    /// agy 1.6.3 can replace that error with a message for the user, such as
+    /// "You have exhausted your quota on this model."
+    Presented(String),
 }
 
 fn offers_compaction(message: &Message, id: &str) -> Option<bool> {
@@ -506,6 +563,7 @@ impl Session {
             next_step: 0,
             stderr,
             native_disk_diagnostics: plan["backend"] == "native",
+            launched_subagents: false,
         })
     }
 
@@ -703,7 +761,7 @@ impl Session {
     pub async fn finish_interrupted_prompt(&mut self) -> Option<InterruptedPrompt> {
         let mut prompt = self.pending.take()?;
         let (delta, _) = self
-            .flush_deferred_text(&mut prompt, Duration::from_millis(100))
+            .flush_deferred_text(&mut prompt, Duration::from_millis(100), None)
             .await;
         prompt.answer.push_str(&delta);
         let cancelled_tools = prompt.settle_tools();
@@ -721,12 +779,15 @@ impl Session {
         })
     }
 
+    /// Resolves deferred warnings against the worker log. `completed` is the
+    /// reply of a prompt that agy reported as successful.
     async fn flush_deferred_text(
         &mut self,
         prompt: &mut Prompt,
         wait: Duration,
+        completed: Option<&Value>,
     ) -> (String, Option<NativeWarning>) {
-        if prompt.deferred_text.is_empty() {
+        if prompt.deferred_text.is_empty() && completed.is_none() {
             return (String::new(), None);
         }
         let mut errors = self
@@ -748,10 +809,40 @@ impl Session {
                 delta.clear();
             }
         }
+        if let Some(DeferredText::Presented(delta)) = prompt.deferred_text.last_mut()
+            && let Some(error) = errors.pop()
+        {
+            // The warning hides the provider details. The last error logged
+            // for this prompt still has them.
+            refusal = Some(match refusal {
+                None => error.into_warning(),
+                Some(_) => NativeWarning::Incomplete,
+            });
+            delta.clear();
+        }
+        if refusal.is_none()
+            && let Some(reply) = completed
+        {
+            let ends_with_warning = matches!(
+                prompt.deferred_text.last(),
+                Some(DeferredText::Warning(_) | DeferredText::Presented(_))
+            );
+            // Every model response has usage. Without it, or with a cut log,
+            // a missing record cannot prove that the warning is answer text.
+            let unverifiable =
+                ends_with_warning && (!reply["usage"].is_object() || self.stderr.evicted());
+            // An unclaimed error means agy reported it in an unknown format.
+            let unclaimed = !errors.is_empty() && !self.launched_subagents;
+            if unverifiable || unclaimed {
+                refusal = Some(NativeWarning::Incomplete);
+            }
+        }
         let text = std::mem::take(&mut prompt.deferred_text)
             .into_iter()
             .map(|chunk| match chunk {
-                DeferredText::Literal(delta) | DeferredText::Warning(delta) => delta,
+                DeferredText::Literal(delta)
+                | DeferredText::Warning(delta)
+                | DeferredText::Presented(delta) => delta,
             })
             .collect();
         (text, refusal)
@@ -819,16 +910,25 @@ impl Session {
                                 "Antigravity response exceeded the supported limit.",
                             ));
                         }
-                        let warning = executor_warning(delta).is_some();
-                        if !prompt.deferred_text.is_empty() || warning {
+                        let released = prompt.release_presented(&mut self.next_step);
+                        let warning = if executor_warning(delta).is_some() {
+                            Some(DeferredText::Warning(delta.into()))
+                        } else if presented_warning(delta) {
+                            Some(DeferredText::Presented(delta.into()))
+                        } else {
+                            None
+                        };
+                        let step = if let Some(warning) = warning {
+                            prompt.deferred_bytes += delta.len();
+                            prompt.deferred_text.push(warning);
+                            None
+                        } else if prompt.deferred_text.is_empty() {
+                            prompt.append_answer(delta, &mut self.next_step)
+                        } else {
                             // Keep succeeding text in order until the worker
                             // log can distinguish answer text from a refusal.
                             prompt.deferred_bytes += delta.len();
-                            if warning {
-                                prompt
-                                    .deferred_text
-                                    .push(DeferredText::Warning(delta.into()));
-                            } else if let Some(DeferredText::Literal(previous)) =
+                            if let Some(DeferredText::Literal(previous)) =
                                 prompt.deferred_text.last_mut()
                             {
                                 previous.push_str(delta);
@@ -837,34 +937,11 @@ impl Session {
                                     .deferred_text
                                     .push(DeferredText::Literal(delta.into()));
                             }
-                            return if warning {
-                                Ok(Vec::new())
-                            } else {
-                                // Literal text proves admission even while its
-                                // display waits behind a possible diagnostic.
-                                Ok(vec![Event::Step(json!({ "step_type": "checkpoint" }))])
-                            };
-                        }
-                        // Separate replies written after tool calls without carrying
-                        // over agy's inter-step blank lines into the next bubble.
-                        let delta = if prompt.answer.is_empty() && prompt.closed_answer {
-                            let stripped = delta.trim_start_matches(['\r', '\n']);
-                            prompt.answer_bytes = prompt
-                                .answer_bytes
-                                .saturating_add(delta.len() - stripped.len());
-                            stripped
-                        } else {
-                            delta
+                            // Literal text proves admission even while its
+                            // display waits behind a possible diagnostic.
+                            Some(json!({ "step_type": "checkpoint" }))
                         };
-                        if delta.is_empty() {
-                            return Ok(Vec::new());
-                        }
-                        prompt.answer.push_str(delta);
-                        let step = *prompt.answer_step.get_or_insert_with(|| {
-                            self.next_step += 1;
-                            self.next_step
-                        });
-                        answer_step(step, "ACTIVE", delta)
+                        return Ok(released.into_iter().chain(step).map(Event::Step).collect());
                     }
                     "tool_call" | "tool_call_update" => {
                         let id = text(&update, "toolCallId");
@@ -879,6 +956,9 @@ impl Session {
                                 "Antigravity returned too many tool calls.",
                             ));
                         }
+                        let released = new_tool
+                            .then(|| prompt.release_presented(&mut self.next_step))
+                            .flatten();
                         let tool = prompt.tools.entry(id.into()).or_insert_with(|| {
                             self.next_step += 1;
                             ToolCall {
@@ -931,6 +1011,8 @@ impl Session {
                         }
 
                         let step = tool_step(tool.index, call, self.native_disk_diagnostics);
+                        self.launched_subagents |=
+                            matches!(text(&step, "tool_name"), "invoke_subagent" | "swarm");
                         let changes = if !was_terminal || update["content"].is_array() {
                             file_changes(tool.index, call, &mut tool.file_changes)
                         } else {
@@ -956,8 +1038,9 @@ impl Session {
                             }
                         }
                         let closed_answer = new_tool.then(|| prompt.close_answer()).flatten();
-                        return Ok(closed_answer
+                        return Ok(released
                             .into_iter()
+                            .chain(closed_answer)
                             .chain(std::iter::once(step))
                             .chain(changes)
                             .map(Event::Step)
@@ -1005,9 +1088,13 @@ impl Session {
                 let explicit_stop = result.as_ref().is_ok_and(explicit_terminal_stop);
                 // Keep the pending tool state available if validating the reply fails.
                 let mut prompt = self.pending.take().unwrap();
-                let (delta, refusal) = self
-                    .flush_deferred_text(&mut prompt, Duration::from_secs(1))
-                    .await;
+                let completed = result.as_ref().ok().filter(|_| status == "SUCCESS");
+                let wait = if prompt.deferred_text.is_empty() {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_secs(1)
+                };
+                let (delta, refusal) = self.flush_deferred_text(&mut prompt, wait, completed).await;
                 let mut events = Vec::new();
                 if !delta.is_empty() {
                     prompt.answer.push_str(&delta);
@@ -1077,7 +1164,16 @@ fn explicit_terminal_stop(result: &Value) -> bool {
 }
 
 fn executor_warning(delta: &str) -> Option<&str> {
-    delta.strip_prefix(EXECUTOR_WARNING)?.strip_suffix('\n')
+    delta
+        .strip_prefix(NATIVE_WARNING)?
+        .strip_prefix(EXECUTOR_ERROR)?
+        .strip_suffix('\n')
+}
+
+fn presented_warning(delta: &str) -> bool {
+    delta
+        .strip_prefix(NATIVE_WARNING)
+        .is_some_and(|warning| warning.ends_with('\n') && !warning.trim().is_empty())
 }
 
 fn reject_request(method: &str, params: &Value) -> RequestResult {
@@ -1113,48 +1209,51 @@ fn collect_worker_errors(log: &[u8], errors: &mut WorkerErrors) {
     let mut headers = WORKER_LOG_HEADER.captures_iter(log).peekable();
     while let Some(header) = headers.next() {
         let frame = header.get(0).expect("log header capture");
-        let next = headers
-            .peek()
-            .and_then(|next| next.get(0))
-            .map_or(log.len(), |next| next.start());
+        let following = headers.peek().and_then(|next| next.get(0));
+        let next = following.map_or(log.len(), |next| next.start());
         if frame.as_bytes().starts_with(b"E")
             && &header[1] == b"errorreport.go"
             && let Some(warning) = log[frame.end()..next]
                 .strip_suffix(b"\n")
-                .and_then(|record| record.strip_prefix(b"agent executor error: "))
+                .and_then(|record| record.strip_prefix(EXECUTOR_ERROR.as_bytes()))
         {
             let capped = next - frame.start() == WORKER_RECORD_LIMIT;
             let warning = warning.strip_suffix(b"\r").unwrap_or(warning);
-            if capped {
-                errors.entry(warning.to_vec()).or_default().capped += 1;
+            let message = if capped {
+                warning.to_vec()
             } else {
-                let warning = String::from_utf8_lossy(warning).into_owned().into_bytes();
-                errors.entry(warning).or_default().complete += 1;
-            }
+                String::from_utf8_lossy(warning).into_owned().into_bytes()
+            };
+            errors.push(WorkerError {
+                message,
+                capped,
+                closed: following.is_some(),
+            });
         }
+    }
+}
+
+impl WorkerError {
+    fn into_warning(self) -> NativeWarning {
+        if self.capped {
+            return NativeWarning::Incomplete;
+        }
+        String::from_utf8(self.message).map_or(NativeWarning::Incomplete, NativeWarning::Complete)
     }
 }
 
 fn take_worker_warning(errors: &mut WorkerErrors, warning: &str) -> Option<NativeWarning> {
     let bytes = warning.as_bytes();
-    if let Some(count) = errors.get_mut(bytes) {
-        if count.complete > 0 {
-            count.complete -= 1;
-            return Some(NativeWarning::Complete(warning.to_owned()));
-        }
-        if count.capped > 0 {
-            count.capped -= 1;
-            return Some(NativeWarning::Incomplete);
-        }
-    }
-    // A cap can bisect a UTF-8 character, so compare the original prefix bytes.
-    for (prefix, count) in errors {
-        if count.capped > 0 && prefix.len() < bytes.len() && bytes.starts_with(prefix) {
-            count.capped -= 1;
-            return Some(NativeWarning::Incomplete);
-        }
-    }
-    None
+    let position = errors
+        .iter()
+        .position(|error| !error.capped && error.message == bytes)
+        // A cap can bisect a UTF-8 character, so compare the original prefix bytes.
+        .or_else(|| {
+            errors
+                .iter()
+                .position(|error| error.capped && bytes.starts_with(&error.message))
+        })?;
+    Some(errors.remove(position).into_warning())
 }
 
 fn classify_iso_bmff(name: &str, bytes: &[u8]) -> Option<(&'static str, &'static str)> {
@@ -1787,6 +1886,31 @@ mod tests {
             Some(NativeWarning::Incomplete)
         ));
         assert!(take_worker_warning(&mut errors, &warning).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_presented_warning_waits_for_the_whole_multiline_record() {
+        let header = "E1201 12:00:00.000001   321 errorreport.go:42] ";
+        let stderr = WorkerStderr::default();
+        let warning = [DeferredText::Presented("\n⚠ Quota exhausted.\n".into())];
+        stderr
+            .record(format!("{header}agent executor error: Error 429, Message: One\n").as_bytes());
+
+        let (errors, ()) = tokio::join!(
+            stderr.executor_errors(&warning, Duration::from_secs(5)),
+            async {
+                tokio::task::yield_now().await;
+                stderr.record(b"Two, Status: RESOURCE_EXHAUSTED\n");
+                tokio::task::yield_now().await;
+                stderr.record(format!("{header}generating and executing\n").as_bytes());
+            }
+        );
+
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            String::from_utf8_lossy(&errors[0].message),
+            "Error 429, Message: One\nTwo, Status: RESOURCE_EXHAUSTED"
+        );
     }
 
     #[test]

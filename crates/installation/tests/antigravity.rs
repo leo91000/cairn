@@ -3256,6 +3256,94 @@ async fn a_literal_acp_warning_does_not_hide_the_later_provider_refusal() {
 }
 
 #[tokio::test]
+async fn presented_acp_warnings_report_the_logged_provider_error() {
+    for (case, code) in [
+        ("quota", "usage_limit_reached"),
+        ("after-literal", "usage_limit_reached"),
+        ("detailed", "antigravity_model_capacity"),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        let prompt = format!("fixture:acp-presented={case}");
+
+        let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", &prompt)).await;
+
+        assert_eq!(result.unwrap_err().code.as_deref(), Some(code), "{case}");
+        assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
+        let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+        assert_ne!(failure["error"]["requiresFreshInput"], true, "{case}");
+        let quota = code == "usage_limit_reached";
+        assert_eq!(cairn_installation::run_output::exhausted(failure), quota);
+        assert_eq!(failure["error"]["automaticRecovery"], !quota, "{case}");
+        if quota {
+            let reset = chrono::DateTime::parse_from_rfc3339("2030-11-28T08:35:49Z").unwrap();
+            assert_eq!(failure["error"]["providerReason"], "QUOTA_EXHAUSTED");
+            assert_eq!(failure["error"]["resetsAt"], reset.timestamp_millis());
+        }
+        // Only the literal warning is part of the answer.
+        let answers = completed(&events, "agent_message");
+        let shown: usize = answers
+            .iter()
+            .map(|item| text(item, "text").matches("You have exhausted").count())
+            .sum();
+        assert_eq!(shown, usize::from(case == "after-literal"), "{events:?}");
+    }
+}
+
+#[tokio::test]
+async fn unproven_acp_provider_errors_fail_closed() {
+    for case in ["capped", "unrecorded", "unknown-format", "silent"] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        let prompt = format!("fixture:acp-presented={case}");
+
+        let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", &prompt)).await;
+
+        assert_eq!(
+            result.unwrap_err().code.as_deref(),
+            Some("antigravity_error"),
+            "{case}"
+        );
+        assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
+        let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+        assert_eq!(failure["error"]["requiresFreshInput"], true, "{case}");
+        assert_eq!(failure["error"]["automaticRecovery"], false, "{case}");
+        assert!(!cairn_installation::run_output::exhausted(failure));
+    }
+}
+
+#[tokio::test]
+async fn acp_answers_that_resemble_provider_warnings_complete() {
+    for (case, expected) in [
+        ("literal", "⚠ You have exhausted your quota on this model."),
+        ("literal-then-tool", "All done."),
+        ("subagent", "The reviewer failed."),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        let prompt = format!("fixture:acp-presented={case}");
+
+        let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", &prompt)).await;
+
+        result.unwrap();
+        assert!(!events.iter().any(|e| e["type"] == "turn.failed"));
+        let items: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "item.completed")
+            .map(|e| &e["item"])
+            .collect();
+        assert_eq!(text(items.last().unwrap(), "text").trim(), expected);
+        if case == "literal-then-tool" {
+            assert!(text(items[0], "text").contains("You have exhausted"));
+            assert_eq!(items[1]["type"], "command_execution");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_oversized_acp_prompt_keeps_the_receipt_prepared() {
     let root = TempDir::new().unwrap();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;

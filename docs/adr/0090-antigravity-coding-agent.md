@@ -263,7 +263,13 @@ For a temporary capacity refusal or rate limit, Cairn keeps the validated
 `AGY_ERROR` diagnostic fields. If ACP surfaces the error in a response chunk, Cairn
 verifies that the same diagnostic arrived on the `agy` process's error stream
 during the prompt. It redirects native diagnostics to that stream with
-`--log-file /dev/stderr`. Confirming a refusal or account exhaustion requires
+`--log-file /dev/stderr`. Starting with 1.6.3, the chunk can replace the error with
+a message for the user, such as "You have exhausted your quota on this model.";
+Cairn then reads the reason and reset time from the last executor error logged for
+that prompt. A final warning that cannot be checked, or a logged executor error
+that no warning accounts for, fails the turn and requires a new message. Subagents
+share the log, so after one starts an unaccounted error does not fail an answered
+turn. Confirming a refusal or account exhaustion requires
 this native diagnostic. A corrupted structured diagnostic prevents automatic
 retry. A warning corroborated by a truncated diagnostic signals turn failure and
 requires a new message. Cairn tracks bounded retry of a confirmed failed turn. An

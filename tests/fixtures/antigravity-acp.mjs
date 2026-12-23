@@ -129,6 +129,71 @@ async function main() {
           continue
         }
 
+        const presented = /fixture:acp-presented=([\w-]+)/.exec(text)?.[1]
+        if (presented) {
+          // agy 1.6.3 shows a message for the user and logs the provider error.
+          const say = text => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+          const message = 'You have exhausted your quota on this model.'
+          const quota = warning.replace('reason:MODEL_CAPACITY_EXHAUSTED', 'metadata:map[quotaResetTimeStamp:2030-11-28T08:35:49Z] reason:QUOTA_EXHAUSTED')
+          const log = error => process.stderr.write(record.replace(warning, error))
+          const usage = { inputTokens: 3, outputTokens: 4 }
+          const cases = {
+            'quota': () => {
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+            },
+            'detailed': () => {
+              log(warning)
+              say(`\n⚠ Our servers are experiencing high traffic right now. (agent executor error: ${warning})\n`)
+            },
+            'after-literal': () => {
+              say(`\n⚠ ${message}\n`)
+              say('That was an example.')
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+            },
+            'capped': () => {
+              const header = record.slice(0, record.indexOf(warning))
+              process.stderr.write(`${header}${quota.padEnd(15_000 - header.length - 1, 'x')}\n`)
+              say(`\n⚠ ${message}\n`)
+            },
+            'unrecorded': () => say(`\n⚠ ${message}\n`),
+            'unknown-format': () => {
+              log(quota)
+              say(message)
+            },
+            'silent': () => log(quota),
+            'literal': () => say(`\n⚠ ${message}\n`),
+            'literal-then-tool': () => {
+              say(`\n⚠ ${message}\n`)
+              update({
+                sessionUpdate: 'tool_call',
+                toolCallId: 'cmd-1',
+                name: 'run_command',
+                kind: 'execute',
+                status: 'completed',
+                rawInput: { CommandLine: 'true' },
+              })
+              say('All done.')
+            },
+            'subagent': () => {
+              update({
+                sessionUpdate: 'tool_call',
+                toolCallId: 'launch-1',
+                name: 'invoke_subagent',
+                kind: 'other',
+                status: 'completed',
+                rawInput: { Role: 'Reviewer', Prompt: 'Review the diff.' },
+              })
+              log(quota)
+              say('The reviewer failed.')
+            },
+          }
+          cases[presented]()
+          respond({ stopReason: 'end_turn', ...(presented === 'unrecorded' ? {} : { usage }) })
+          continue
+        }
+
         if (text.includes('fixture:hold-main-for-side')) {
           // Ending the main turn expires any side question still in progress.
           const deadline = Date.now() + 20_000
