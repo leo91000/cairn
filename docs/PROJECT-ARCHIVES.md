@@ -42,11 +42,18 @@ Pins protect extraction against concurrent eviction and are removed after the
 private filesystem is durably initialized. Cache files are private to Cairn;
 repository code receives only its independent writable filesystem.
 
-Background downloads hold the storage mutation lock to preserve budget admission,
-but yield within the 10 ms priority polling interval when any foreground waiter
-appears. The priority lock is visible across the connector and controller
-processes. Cancellation discards the incomplete download before releasing the
-mutation lock. Heartbeat and lease renewal do not await downloads.
+On nodes that negotiate active allowances, a background download reserves its
+whole archive in at most a quarter of the remaining room. It holds the storage
+mutation lock only to reserve and to publish. It stops within the 10 ms polling
+interval when a conversation downloads an archive (`archive-download.lock`) or
+when a start, seed or grant needs its space (`archive-prefetch-stop.lock`). The
+caller waits until `archive-prefetch.lock` shows that the space is free.
+
+On other nodes, background downloads hold the storage mutation lock to preserve
+budget admission, but yield within the same interval when any foreground waiter
+appears. The priority locks are visible across the connector and controller
+processes. Cancellation discards the incomplete download before releasing its
+locks. Heartbeat and lease renewal do not await downloads.
 
 ## Starting without a manager checkout
 

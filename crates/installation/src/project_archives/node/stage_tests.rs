@@ -16,6 +16,15 @@ use std::{
 
 #[tokio::test]
 async fn cold_archive_does_not_block_initial_seed_or_reclaim() {
+    run_child("cold_archive_child").await;
+}
+
+#[tokio::test]
+async fn new_revisions_are_prefetched_beside_an_active_conversation() {
+    run_child("prefetch_beside_conversation_child").await;
+}
+
+async fn run_child(name: &str) {
     // The connector resolves the controller socket and data root from the
     // environment. Isolate those and the process-global cache lock.
     let temp = tempfile::tempdir_in("/tmp").unwrap();
@@ -25,7 +34,7 @@ async fn cold_archive_does_not_block_initial_seed_or_reclaim() {
         .env("DATA_DIR", temp.path().join("data"))
         .args([
             "--exact",
-            "project_archives::node::stage_tests::cold_archive_child",
+            &format!("project_archives::node::stage_tests::{name}"),
             "--ignored",
             "--nocapture",
         ])
@@ -41,14 +50,11 @@ async fn cold_archive_does_not_block_initial_seed_or_reclaim() {
     );
 }
 
-#[tokio::test]
-#[ignore = "isolated native archive stage child"]
-async fn cold_archive_child() -> Result<()> {
+fn native_node() -> Result<(PathBuf, PathBuf)> {
     let data = crate::nodes::node_data_dir();
     let state = crate::native::state_dir();
     fs::create_dir(&state)?;
     fs::create_dir(&data)?;
-    fs::create_dir(data.join("runs"))?;
     fs::write(
         state.join("node-budget.json"),
         br#"{"slots":4,"limits":{"cpu":2,"diskMiB":1024,"memoryMiB":1024},"nativeModeProtocol":1}"#,
@@ -57,7 +63,144 @@ async fn cold_archive_child() -> Result<()> {
         state.join("storage-policy.json"),
         br#"{"reserveMiB":64,"reservePercent":1}"#,
     )?;
+    Ok((data, state))
+}
 
+#[tokio::test]
+#[ignore = "isolated native archive prefetch child"]
+async fn prefetch_beside_conversation_child() -> Result<()> {
+    let (data, state) = native_node()?;
+    fs::write(
+        state.join("native-active-allowances-only"),
+        crate::nodes::component_runtime(),
+    )?;
+    let conversation = state.join("native").join(crate::config::id());
+    fs::create_dir_all(&conversation)?;
+    let _running = crate::file_lock::exclusive(&conversation.join("owner.lock"), "busy")?;
+
+    let available = Arc::new(AtomicU64::new(0));
+    let socket = tokio::net::UnixListener::bind(state.join("controller.sock"))?;
+    let budget = available.clone();
+    let controller = Router::new().route(
+        "/staging-budget",
+        get(move || {
+            let bytes = budget.load(Ordering::Relaxed);
+            async move { axum::Json(serde_json::json!({ "availableBytes": bytes })) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(socket, controller).await.unwrap() });
+
+    let (send, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let manager = Router::new().route(
+        "/internal/node-workspace/cache/{project}",
+        post(move || {
+            let send = send.clone();
+            async move {
+                let first = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"part"))
+                });
+                let last = futures_util::stream::once(async move {
+                    let resume = CancellationToken::new();
+                    send.send(resume.clone()).unwrap();
+                    resume.cancelled().await;
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"rest"))
+                });
+                Body::from_stream(first.chain(last))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let master: url::Url = format!("http://{}", listener.local_addr()?)
+        .parse()
+        .unwrap();
+    tokio::spawn(async move { axum::serve(listener, manager).await.unwrap() });
+
+    let archive = Archive {
+        project_id: crate::config::id(),
+        key: "a".repeat(64),
+        revision: "b".repeat(40),
+        origin_hash: None,
+        hash: blake3::hash(b"partrest").to_hex().to_string(),
+        bytes: 8,
+        logical_bytes: 64 * disk::MIB,
+    };
+    let prefetch = || {
+        let run = prefetch_into(
+            data.clone(),
+            reqwest::Client::new(),
+            master.clone(),
+            "fixture".into(),
+            vec![archive.clone()],
+            CancellationToken::new(),
+        );
+        tokio::time::timeout(Duration::from_secs(10), run)
+    };
+    let settled = || {
+        staging_tree(&data).is_none()
+            && fs::read_dir(state.join("native-preparations"))
+                .is_ok_and(|mut entries| entries.next().is_none())
+    };
+
+    // Space promised to the conversation is not available to a download.
+    prefetch().await.unwrap()?;
+    assert!(requests.try_recv().is_err());
+    assert!(staging_tree(&data).is_none());
+    // Nor does the refusal invalidate what the manager has observed.
+    let generation = disk::independent_storage_generation(&state);
+    assert_eq!(generation.as_deref(), Some(""));
+
+    // Most of the rest stays free for the next one.
+    let unit = disk::archive_allocation_unit(&data)?;
+    available.store(2 * (8 + archive_overhead(unit)?), Ordering::Relaxed);
+    prefetch().await.unwrap()?;
+    assert!(requests.try_recv().is_err());
+
+    // A conversation's own transfer takes over at once.
+    available.store(512 * disk::MIB, Ordering::Relaxed);
+    let foreground = async {
+        let _resume = requests.recv().await.unwrap();
+        crate::file_lock::exclusive(&state.join("archive-download.lock"), "busy").unwrap()
+    };
+    let (yielded, transfer) = tokio::join!(prefetch(), foreground);
+    yielded.unwrap()?;
+    assert!(settled() && !archive.path(&data).exists());
+    drop(transfer);
+
+    // An operation that needs the space waits until it is free again.
+    let refused = async {
+        let _resume = requests.recv().await.unwrap();
+        assert!(!settled());
+        let _gate = disk::try_storage_lock(&state, "test", "", "busy").unwrap();
+        assert!(stop_prefetch(&state).await.unwrap());
+        assert!(settled());
+    };
+    let (yielded, ()) = tokio::join!(prefetch(), refused);
+    yielded.unwrap()?;
+    assert!(!archive.path(&data).exists());
+    assert!(!stop_prefetch(&state).await?);
+
+    // The transfer holds a reservation, not the gate, until it publishes.
+    let observe = async {
+        let resume = requests.recv().await.unwrap();
+        let gate = disk::try_storage_lock(&state, "test", "", "busy").unwrap();
+        assert!(!settled());
+        resume.cancel();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!archive.path(&data).exists());
+        drop(gate);
+    };
+    let (published, ()) = tokio::join!(prefetch(), observe);
+    published.unwrap()?;
+    assert_eq!(fs::read(archive.path(&data))?, b"partrest");
+    assert!(settled());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "isolated native archive stage child"]
+async fn cold_archive_child() -> Result<()> {
+    let (data, state) = native_node()?;
+    fs::create_dir(data.join("runs"))?;
     let socket = tokio::net::UnixListener::bind(state.join("controller.sock"))?;
     let available = Arc::new(AtomicU64::new(0));
     let controller = Router::new().route(

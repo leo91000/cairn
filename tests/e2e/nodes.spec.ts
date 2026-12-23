@@ -476,9 +476,12 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect(panel).toContainText('Local workspace storage')
   // The placement choices share the panel's full width.
   const placement = panel.getByRole('group', { name: 'Placement', exact: true })
-  const group = (await placement.boundingBox())!
-  const fixed = (await placement.getByRole('button', { name: 'Fix to a node' }).boundingBox())!
-  expect(group.x + group.width - (fixed.x + fixed.width)).toBeLessThan(5)
+  // The boxes are read one after the other, so wait until the opening panel rests.
+  await expect.poll(async () => {
+    const group = (await placement.boundingBox())!
+    const fixed = (await placement.getByRole('button', { name: 'Fix to a node' }).boundingBox())!
+    return group.x + group.width - (fixed.x + fixed.width)
+  }).toBeLessThan(5)
   const save = panel.getByRole('button', { name: 'Save preference' })
   await expect(save).toBeDisabled()
   await panel.getByRole('button', { name: 'Prefer a node' }).click()

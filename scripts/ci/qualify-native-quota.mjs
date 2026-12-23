@@ -43,6 +43,14 @@ const privilegedWriterTest = 'native::ingress::tests::kernel_privileged_parent_c
 const idmappedViewTest = 'native::identity::mounts::tests::kernel_mapped_view_keeps_disk_owners_and_uses_conversation_ids'
 const spareClaimTest = 'native::spares::tests::kernel_spare_claim_recovers_after_rename_before_quota_adoption'
 const reflinkReserveTest = 'native::bases::payload_size_tests::kernel_reflink_admission_excludes_shared_extents_from_physical_reserve'
+const spareSelectionTests = [
+  'kernel_every_catalogue_project_keeps_a_stable_spare',
+  'kernel_small_node_repeats_the_size_of_its_last_start',
+  'kernel_active_conversation_does_not_stop_spare_preparation',
+  'kernel_claimed_and_outdated_spares_are_replaced_alone',
+  'kernel_scarce_room_goes_to_used_projects_without_rotation',
+  'kernel_ready_spares_do_not_hide_the_backing_of_active_grants',
+].map(name => `native::bases_warmer_tests::${name}`)
 // Every quota case runs on both supported pool filesystems: ext4, and XFS
 // with reflink as recommended for new nodes.
 const script = `
@@ -91,7 +99,7 @@ for (const filesystem of ['ext4', 'xfs']) {
   const fixture = mkdtempSync(path.join(target, `quota-qualification-${filesystem}-`))
   const selected = [...tests, privilegedWriterTest, idmappedViewTest, spareClaimTest]
   if (filesystem === 'xfs')
-    selected.push(reflinkReserveTest, 'native::dedupe::tests::kernel_sharing_is_private_and_counted_once')
+    selected.push(reflinkReserveTest, 'native::dedupe::tests::kernel_sharing_is_private_and_counted_once', ...spareSelectionTests)
   const result = spawnSync('sudo', ['-n', 'unshare', '--mount', '--propagation', 'private', 'bash', '-c', script, 'cairn-quota-qualification', binary, fixture, filesystem, ...selected], {
     stdio: 'inherit',
   })

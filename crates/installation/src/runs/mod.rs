@@ -450,6 +450,24 @@ impl Db<'_> {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Whether a queued start waits for disk space on `node`.
+    pub(crate) fn start_waits_for_disk(&self, node: &str) -> Result<bool> {
+        let mut query = self.0.prepare_cached(
+            "SELECT account_wait_reason FROM conversation_executions
+             WHERE status='queued' AND cancel_requested_at IS NULL
+               AND account_wait_reason IS NOT NULL
+               AND EXISTS(
+                 SELECT 1 FROM json_each(boundary,'$.capacityNodes') WHERE value=?
+               )",
+        )?;
+        let reasons = query
+            .query_map([node], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(reasons
+            .iter()
+            .any(|reason| crate::worker::disk_wait(reason).is_some()))
+    }
+
     pub(crate) fn active_scheduling_run(&self, id: &str) -> Result<Value> {
         let mut query = self.0.prepare_cached(
             "SELECT s.snapshot FROM conversation_executions e
