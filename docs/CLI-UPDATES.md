@@ -3,7 +3,7 @@
 Every application CI run, including tag releases, uses
 `node scripts/release/cli-updates.mjs build-versions` to resolve the agent tool versions
 before deciding whether to reuse an image. It prints JSON and, when
-`GITHUB_OUTPUT` is set, appends the exact `codex`, `gh`, `claude`, `opencode` and
+`GITHUB_OUTPUT` is set, appends the exact `codex`, `gh`, `claude`, `opencode`,
 `antigravity`, `patchright` and `chrome` outputs consumed by `ci.yaml`, plus the
 archives the image installs: `antigravity-url` and `antigravity-sha512`,
 `chrome-url` and `chrome-sha256`.
@@ -63,7 +63,7 @@ CI also tests that sessions of the release production serves resume on the older
 resolved one, and back.
 
 There are no default agent tool versions in the Dockerfile. CI passes the resolved
-`CODEX_VERSION`, `GH_VERSION`, `CLAUDE_VERSION`, `OPENCODE_VERSION`, `ANTIGRAVITY_VERSION`
+`CODEX_VERSION`, `GH_VERSION`, `CLAUDE_VERSION`, `OPENCODE_VERSION`, `ANTIGRAVITY_VERSION`,
 `PATCHRIGHT_VERSION` and `CHROME_VERSION` build arguments, with `ANTIGRAVITY_URL`,
 `ANTIGRAVITY_SHA512`, `CHROME_URL` and `CHROME_SHA256`. The image build installs each tool at that exact version and
 fails unless its `--version` output matches (and for Patchright, its installed npm

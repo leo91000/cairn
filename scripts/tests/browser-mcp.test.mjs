@@ -22,7 +22,7 @@ import {
 } from 'vitest'
 import { detectCaptchaFromMetadata, isCaptchaSelector } from '../../deploy/browser/lib/captcha.mjs'
 import {
-  displayEnvironment,
+  browserEnvironment,
   startVirtualDisplay,
   writeChromePreferences,
 } from '../../deploy/browser/lib/display.mjs'
@@ -656,12 +656,13 @@ describe('patchright browser MCP helpers', () => {
     const headless = await session.navigate({ url: 'https://portal.example.test/' })
     expect(headless.displayWarning).toContain('Xvfb is not installed')
     expect(launches.at(-1).options).toMatchObject({ headless: true, viewport: null })
-    expect(launches.at(-1).options.env).toBeUndefined()
+    expect(launches.at(-1).options.env).toMatchObject({ DBUS_SESSION_BUS_ADDRESS: 'disabled:' })
+    expect(launches.at(-1).options.env).not.toHaveProperty('DISPLAY')
     await session.close()
   })
 
   it('never reaches the desktop of the machine it runs on', () => {
-    const env = displayEnvironment({
+    const desktop = {
       PATH: '/usr/bin',
       DISPLAY: ':0',
       WAYLAND_DISPLAY: 'wayland-0',
@@ -669,8 +670,9 @@ describe('patchright browser MCP helpers', () => {
       XDG_SESSION_TYPE: 'wayland',
       XAUTHORITY: '/home/person/.Xauthority',
       DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
-    }, 42, '/tmp/private/Xauthority')
-    expect(env).toEqual({
+    }
+    expect(browserEnvironment(desktop)).toEqual({ PATH: '/usr/bin', DBUS_SESSION_BUS_ADDRESS: 'disabled:' })
+    expect(browserEnvironment(desktop, { number: 42, authority: '/tmp/private/Xauthority' })).toEqual({
       PATH: '/usr/bin',
       DISPLAY: ':42',
       XDG_SESSION_TYPE: 'x11',
@@ -692,13 +694,23 @@ describe('patchright browser MCP helpers', () => {
     const file = path.join(profile, 'Default/Preferences')
     try {
       await mkdir(path.dirname(file))
-      await writeFile(file, JSON.stringify({ printing: { enabled: true, sticky: 1 }, profile: { name: 'Agent' } }))
+      await writeFile(file, JSON.stringify({ printing: { enabled: true, sticky: 1 }, profile: { name: 'Agent', default_content_setting_values: { images: 1, geolocation: 1 } } }))
+      await writeFile(path.join(profile, 'Local State'), JSON.stringify({ os_crypt: { portable: true } }))
       await writeChromePreferences(profile)
-      expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({
+      expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({
         printing: { enabled: false, sticky: 1 },
         plugins: { always_open_pdf_externally: true },
-        profile: { name: 'Agent' },
+        profile: {
+          name: 'Agent',
+          default_content_setting_values: {
+            images: 1,
+            geolocation: 2,
+            notifications: 2,
+            automatic_downloads: 1,
+          },
+        },
       })
+      expect(JSON.parse(await readFile(path.join(profile, 'Local State'), 'utf8'))).toEqual({ os_crypt: { portable: true }, auth: { schemes: '' } })
     }
     finally {
       await rm(profile, { recursive: true, force: true })

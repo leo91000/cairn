@@ -83,7 +83,8 @@ earlier headless Chromium, whose user agent announces `HeadlessChrome`:
 
 - `cairn_browser` launches Google Chrome with `headless: false` and
   `viewport: null`, as Patchright recommends. Its window is drawn on a private
-  Xvfb screen (1440×900) that starts and stops with each Chrome. Access requires
+  Xvfb screen (1440×900) that starts and stops with each Chrome, even when the MCP server is
+  killed. Access requires
   a random cookie stored in a `0700` directory; TCP is disabled.
 - Nothing appears on a personal computer used as a native node: Chrome receives
   that private `DISPLAY`, no Wayland socket and no session bus (which would
@@ -95,8 +96,11 @@ earlier headless Chromium, whose user agent announces `HeadlessChrome`:
   fill the screen, since no window manager can maximize the window. Desktop
   Chrome already isolates sites, so `--site-per-process` is no longer passed: a
   cross-site frame that blocks its thread does not freeze the main page.
-- Two profile preferences replace dialogs nobody can answer: printing is off, so
-  `window.print()` does not block the page, and PDF files are downloaded.
+- Chrome's own dialogs would be invisible and hold the page. Profile preferences
+  settle them in advance, as a browser without a window does: printing is off,
+  PDF files are downloaded, permission requests (notifications, location,
+  clipboard, devices) are refused, and an HTTP sign-in request is an ordinary 401
+  response. Passkey requests open no dialog (`WebAuthn.enable` without UI).
 - Without Xvfb (possible on a native node), Chrome runs headless and
   `browser_navigate` returns `displayWarning` with the reason. An update never
   removes a node's browser because of a missing package.
@@ -129,7 +133,7 @@ carries a role ([ADR-0051](0051-agent-centric-permissions.md),
   only into a verified private RAM temporary directory (`tmpfs`/`ramfs` on
   `/dev/shm/cairn-browser-profile-*`, mode `0700`, refused otherwise rather than
   writing to persistent disk, and excluded from `publish_artifact`), launches
-  Chromium in a persistent context, archives on sync only the useful session
+  Chrome in a persistent context, archives on sync only the useful session
   files (excluding caches, crashpads, preinstalled web app icons, and `Singleton*` locks), sends the
   encrypted archive back to the manager on `/browser-profile`, and immediately
   deletes the temporary directory.
@@ -243,7 +247,7 @@ carries a role ([ADR-0051](0051-agent-centric-permissions.md),
   title) without changing the active tab; the agent switches with
   `browser_tabs`. If the active tab closes during the action (login popup), the
   result reports it (`activeTabClosed`) and focus returns to the opener tab.
-  `browser_save_session` closes and relaunches Chromium to flush SQLite journals,
+  `browser_save_session` closes and relaunches Chrome to flush SQLite journals,
   then reopens all HTTP(S) tabs in the same order with the same active tab;
   unsaved page state (in-progress forms, `sessionStorage`, scroll position,
   per-tab history) is lost, which the tool description notes. Session cookies

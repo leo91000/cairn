@@ -5,11 +5,11 @@
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { rmSync } from 'node:fs'
 import {
   mkdir,
   mkdtemp,
   readFile,
+  rm,
   writeFile,
 } from 'node:fs/promises'
 import os from 'node:os'
@@ -41,6 +41,25 @@ export function xauthorityEntry(cookie) {
   ])
 }
 
+// Runs Xvfb until this process closes the script's input, which also happens when this
+// process is killed: no screen outlives its browser. The script has its own process
+// group, so a signal sent to the MCP server's group cannot take the screen away before
+// Chrome has saved its session.
+const SUPERVISOR = `
+directory=$1
+shift
+exec 4<&0
+"$@" 4<&- </dev/null &
+server=$!
+{ read -r _; kill "$server"; } <&4 3>&- 2>/dev/null &
+watcher=$!
+wait "$server"
+status=$?
+kill "$watcher" 2>/dev/null
+rm -rf "$directory"
+exit "$status"
+`
+
 function displayNumber(server) {
   return new Promise((resolve, reject) => {
     let output = ''
@@ -56,8 +75,13 @@ function displayNumber(server) {
     server.stderr.on('data', (chunk) => {
       log = `${log}${chunk}`.slice(-MAX_DISPLAY_LOG_LENGTH)
     })
-    server.once('error', error => fail(error.code === 'ENOENT' ? 'is not installed' : `could not start (${error.code || error.message})`))
-    server.once('exit', code => fail(`exited with status ${code}`))
+    server.once('error', error => fail(`could not start (${error.code || error.message})`))
+    server.once('exit', (code) => {
+      // The shell's status for a command it cannot find.
+      if (code === 127)
+        log = ''
+      fail(code === 127 ? 'is not installed' : `exited with status ${code}`)
+    })
     // Xvfb picks a free display and reports it once it accepts connections.
     server.stdio[3].on('data', (chunk) => {
       output += chunk
@@ -74,19 +98,17 @@ export async function startVirtualDisplay({ command = 'Xvfb' } = {}) {
   const authority = path.join(directory, 'Xauthority')
   let server = null
 
-  const stop = () => {
-    process.off('exit', stop)
-    server?.kill()
-    rmSync(directory, { recursive: true, force: true })
-  }
-
-  process.on('exit', stop)
   try {
     await writeFile(authority, xauthorityEntry(randomBytes(16)), { mode: 0o600 })
     // An unprivileged Xvfb does not create its socket directory itself.
     await mkdir('/tmp/.X11-unix', { mode: 0o1777 }).catch(() => {})
 
-    server = spawn(command, [
+    server = spawn('/bin/sh', [
+      '-c',
+      SUPERVISOR,
+      'cairn-display',
+      directory,
+      command,
       '-displayfd',
       '3',
       '-screen',
@@ -98,50 +120,91 @@ export async function startVirtualDisplay({ command = 'Xvfb' } = {}) {
       'tcp',
       '-noreset',
     ], {
-      stdio: ['ignore', 'ignore', 'pipe', 'pipe'],
+      detached: true,
+      stdio: ['pipe', 'ignore', 'pipe', 'pipe'],
       env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: 'C.UTF-8' },
     })
+    server.stdin.on('error', () => {})
     const number = await displayNumber(server)
 
-    return { env: displayEnvironment(process.env, number, authority), stop }
+    return {
+      env: browserEnvironment(process.env, { number, authority }),
+      stop: () => server.stdin.end(),
+    }
   }
   catch (error) {
-    stop()
+    server?.stdin?.end()
+    await rm(directory, { recursive: true, force: true })
     throw error
   }
 }
 
 // Chrome prefers Wayland and the session bus when it finds them: on a personal
 // computer, its window or its notifications would then reach the user's desktop.
-export function displayEnvironment(base, number, authority) {
-  const env = {
-    ...base,
-    DISPLAY: `:${number}`,
-    XAUTHORITY: authority,
-    XDG_SESSION_TYPE: 'x11',
-    DBUS_SESSION_BUS_ADDRESS: 'disabled:',
-  }
-  delete env.WAYLAND_DISPLAY
-  delete env.WAYLAND_SOCKET
+export function browserEnvironment(base, screen) {
+  const env = { ...base, DBUS_SESSION_BUS_ADDRESS: 'disabled:' }
+  for (const name of ['DISPLAY', 'XAUTHORITY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'XDG_SESSION_TYPE'])
+    delete env[name]
+  if (screen)
+    Object.assign(env, { DISPLAY: `:${screen.number}`, XAUTHORITY: screen.authority, XDG_SESSION_TYPE: 'x11' })
   return env
 }
 
-// Native Chrome windows are invisible to the agent. Printing would open one and block
-// the page until it is answered; PDF files would open in a viewer instead of being saved.
-export async function writeChromePreferences(userDataDir) {
-  const file = path.join(userDataDir, 'Default', 'Preferences')
-  let preferences = {}
+async function mergeJson(file, merge) {
+  let content = {}
   try {
     const saved = JSON.parse(await readFile(file, 'utf8'))
     if (saved && typeof saved === 'object' && !Array.isArray(saved))
-      preferences = saved
+      content = saved
   }
   catch {
-    // A new profile has no preferences yet.
+    // A new profile has no such file yet.
   }
 
-  preferences.printing = { ...preferences.printing, enabled: false }
-  preferences.plugins = { ...preferences.plugins, always_open_pdf_externally: true }
+  merge(content)
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
-  await writeFile(file, JSON.stringify(preferences), { mode: 0o600 })
+  await writeFile(file, JSON.stringify(content), { mode: 0o600 })
+}
+
+// Permissions a page can request. Chrome's names, from its content settings.
+const BLOCKED_PERMISSIONS = [
+  'notifications',
+  'geolocation',
+  'clipboard',
+  'media_stream_camera',
+  'media_stream_mic',
+  'midi_sysex',
+  'window_placement',
+  'local_fonts',
+  'idle_detection',
+  'local_network_access',
+  'local_network',
+  'loopback_network',
+  'serial_guard',
+  'usb_guard',
+  'hid_guard',
+  'bluetooth_guard',
+  'file_system_write_guard',
+]
+
+// Chrome's own dialogs are invisible to the agent and hold the page until someone
+// answers. Settle each question in advance, as a browser without a window does.
+export async function writeChromePreferences(userDataDir) {
+  await mergeJson(path.join(userDataDir, 'Default', 'Preferences'), (preferences) => {
+    preferences.printing = { ...preferences.printing, enabled: false }
+    // PDF files are saved instead of opening in a viewer.
+    preferences.plugins = { ...preferences.plugins, always_open_pdf_externally: true }
+    preferences.profile = {
+      ...preferences.profile,
+      default_content_setting_values: {
+        ...preferences.profile?.default_content_setting_values,
+        ...Object.fromEntries(BLOCKED_PERMISSIONS.map(name => [name, 2])),
+        automatic_downloads: 1,
+      },
+    }
+  })
+  // Without a supported scheme, an HTTP sign-in request is an ordinary 401 response.
+  await mergeJson(path.join(userDataDir, 'Local State'), (state) => {
+    state.auth = { ...state.auth, schemes: '' }
+  })
 }

@@ -258,6 +258,11 @@ async function main() {
       return
     }
 
+    if (req.url === '/basic-auth') {
+      res.writeHead(401, { 'content-type': 'text/html', 'www-authenticate': 'Basic realm="Smoke"' }).end('<title>Sign in required</title>')
+      return
+    }
+
     if (req.url === '/facture.pdf') {
       res.writeHead(200, { 'content-type': 'application/pdf', 'content-disposition': 'inline; filename="Facture-2026-12.pdf"' })
       res.end(pdfBytes)
@@ -534,6 +539,11 @@ async function main() {
   const binary = process.env.CAIRN_BIN || 'cairn'
   const temporaryDir = await mkdtemp(path.join(os.tmpdir(), 'cairn-smoke-tmp-'))
   const displayDirectories = async () => (await readdir(temporaryDir)).filter(name => name.startsWith('cairn-browser-display-'))
+  const displaysStopped = async (message) => {
+    for (let attempt = 0; attempt < 50 && (await displayDirectories()).length > 0; attempt++)
+      await new Promise(resolve => setTimeout(resolve, 100))
+    assert.deepEqual(await displayDirectories(), [], message)
+  }
 
   function spawnMcp(extraEnv = {}) {
     const childEnv = {
@@ -642,6 +652,24 @@ async function main() {
       assert.deepEqual(page.screen, [1440, 900])
       assert.ok(page.width > 1400, `the window fills the screen: ${page.width}`)
       assert.ok(page.chrome > 0, 'the window has a browser frame')
+
+      // Questions Chrome would ask in its own dialogs are settled without holding the page.
+      const settled = await session1.rpc('tools/call', {
+        name: 'browser_evaluate',
+        arguments: {
+          expression: 'async () => ({ auth: (await fetch("/basic-auth")).status, notifications: await Notification.requestPermission(), location: await new Promise(resolve => navigator.geolocation.getCurrentPosition(() => resolve("allowed"), error => resolve(error.code))), clipboard: await navigator.clipboard.readText().catch(error => error.name) })',
+          timeoutMs: 5000,
+        },
+      })
+      assert.deepEqual(settled.result?.structuredContent?.result, {
+        auth: 401,
+        notifications: 'denied',
+        location: 1,
+        clipboard: 'NotAllowedError',
+      }, `Chrome dialogs never hold the page: ${JSON.stringify(settled)}`)
+      const signIn = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/basic-auth`, timeoutMs: 10000 } })
+      assert.equal(signIn.result?.structuredContent?.status, 401, `an HTTP sign-in is an ordinary response: ${JSON.stringify(signIn)}`)
+      await session1.rpc('tools/call', { name: 'browser_history', arguments: { action: 'back' } })
 
       // A windowed Chrome restores earlier pages from its back/forward cache.
       await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
@@ -1113,6 +1141,9 @@ async function main() {
       const inTab = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-newtab' } })
       assert.equal(inTab.result?.structuredContent?.downloads?.[0]?.state, 'completed', `download from a new tab: ${JSON.stringify(inTab)}`)
       assert.equal(inTab.result?.structuredContent?.downloads?.[0]?.fileName, 'export 2026_12 (2).csv')
+      // An unanswered passkey request does not hold later downloads.
+      await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '() => { navigator.credentials.get({ publicKey: { challenge: new Uint8Array(16), timeout: 60000 } }).catch(() => {}); return true }' } })
+      await new Promise(resolve => setTimeout(resolve, 500))
       const pdf = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-pdf' } })
       const pdfDownload = pdf.result?.structuredContent?.downloads?.[0]
       assert.equal(pdfDownload?.state, 'completed', `PDF saved (downloaded or captured inline): ${JSON.stringify(pdf)}`)
@@ -1159,7 +1190,8 @@ async function main() {
     assert.ok(heartbeats > 0, 'session 1 renewed/verified lease via heartbeat')
 
     // 3. Second fresh process restores the HttpOnly cookie without re-logging in.
-    const session2 = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken })
+    // This one keeps Chrome's own sandbox where the host allows it, like a native node.
+    const session2 = spawnMcp({ CAIRN_BROWSER_NO_SANDBOX: undefined, CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken })
     try {
       await session2.rpc('initialize', { protocolVersion: '2025-03-26' })
       const whoami = await session2.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
@@ -1178,7 +1210,15 @@ async function main() {
         await new Promise(resolve => session2.child.once('exit', resolve))
     }
 
-    assert.deepEqual(await displayDirectories(), [], 'every virtual screen stops with its browser')
+    await displaysStopped('every virtual screen stops with its browser')
+
+    // Even a killed server leaves no virtual screen behind.
+    const killed = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken })
+    await killed.rpc('initialize', { protocolVersion: '2025-03-26' })
+    await killed.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
+    assert.equal((await displayDirectories()).length, 1)
+    killed.child.kill('SIGKILL')
+    await displaysStopped('a killed server leaves no virtual screen behind')
 
     // Node's own directory holds the server's runtime but not Xvfb.
     const headless = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken, PATH: path.dirname(process.execPath) })

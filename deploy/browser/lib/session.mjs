@@ -24,6 +24,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { inspectPageCaptcha } from './captcha.mjs'
 import {
+  browserEnvironment,
   CHROME_EXECUTABLE,
   SCREEN,
   startVirtualDisplay,
@@ -123,7 +124,7 @@ function buildLaunchOptions(noSandbox, downloadsPath, display) {
     ...(downloadsPath ? { downloadsPath } : {}),
     // The page fills Chrome's own window instead of emulating a screen size.
     viewport: null,
-    ...(display ? { env: display.env } : {}),
+    env: display ? display.env : browserEnvironment(process.env),
     chromiumSandbox: !noSandbox,
     // Patchright already passes the switches it needs. Every extra switch makes this
     // Chrome less ordinary, so keep only what Cairn depends on.
@@ -1105,6 +1106,9 @@ export class BrowserSession {
     if (this.attachedPages.has(page))
       return
     this.attachedPages.add(page)
+    // A passkey request would open a Chrome dialog that nobody sees and that holds later
+    // downloads. The page's request itself stays unanswered, as without a window.
+    page.context?.().newCDPSession?.(page).then(devtools => devtools.send('WebAuthn.enable', { enableUI: false })).catch(() => {})
     page.opener?.().then((opener) => {
       if (opener)
         this.openers.set(page, opener)

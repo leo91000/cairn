@@ -221,6 +221,7 @@ RUN npm install --prefix /opt/cairn-browser --no-save --omit=dev "patchright@${P
     && printf '%s  /tmp/chrome.deb\n' "$CHROME_SHA256" | sha256sum --check - \
     && dpkg-deb --extract /tmp/chrome.deb /tmp/chrome \
     && mv /tmp/chrome/opt/google/chrome /opt/cairn-browser/chrome \
+    && chmod u-s /opt/cairn-browser/chrome/chrome-sandbox \
     && chmod -R a+rX /opt/cairn-browser \
     && test "$(/opt/cairn-browser/chrome/chrome --version | xargs)" = "Google Chrome $CHROME_VERSION" \
     && command -v Xvfb \
