@@ -386,18 +386,23 @@ class ArtifactPreviewsTest {
                 .fetchSemanticsNodes()
                 .isNotEmpty()
         }
-        compose.waitForIdle()
-        assertEquals(null, findWebView(compose.activity.window.decorView))
 
-        runPages = false
-        active = true
-        compose.waitUntil(5000) { findWebView(compose.activity.window.decorView) != null }
-        assertFalse(findWebView(compose.activity.window.decorView)!!.settings.javaScriptEnabled)
+        // Let Robolectric drain the main looper after the IO read before inspecting AndroidView.
+        val root = compose.activity.window.decorView
+        fun currentPage() = compose.runOnIdle { findWebView(root) }
+        assertNull(currentPage())
 
-        runPages = true
-        compose.waitUntil(5000) {
-            findWebView(compose.activity.window.decorView)?.settings?.javaScriptEnabled == true
+        compose.runOnIdle {
+            runPages = false
+            active = true
         }
+        compose.waitUntil(5000) { currentPage() != null }
+        val attachment = currentPage()!!
+        assertFalse(attachment.settings.javaScriptEnabled)
+
+        compose.runOnIdle { runPages = true }
+        compose.waitUntil(5000) { currentPage()?.let { it !== attachment } == true }
+        assertTrue(currentPage()!!.settings.javaScriptEnabled)
         file.delete()
     }
 
