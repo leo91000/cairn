@@ -127,6 +127,7 @@ if (import.meta.main) {
     opencode: process.env.OPENCODE_VERSION,
     antigravity: process.env.ANTIGRAVITY_VERSION,
     patchright: process.env.PATCHRIGHT_VERSION,
+    chrome: process.env.CHROME_VERSION,
   }
   if (Object.values(tools).some(version => !version))
     throw new Error('Missing resolved stable tool versions')

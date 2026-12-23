@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// Stdio JSON-RPC 2.0 MCP server for Cairn's managed Patchright Chromium browser.
+// Stdio JSON-RPC 2.0 MCP server for Cairn's managed Patchright browser (Google Chrome).
 
 import { execFileSync } from 'node:child_process'
 import { accessSync, constants as fsConstants } from 'node:fs'
 import process from 'node:process'
 import readline from 'node:readline'
+import { CHROME_EXECUTABLE } from './lib/display.mjs'
 import { sanitizeUrlsInText } from './lib/redaction.mjs'
 import { BrowserSession } from './lib/session.mjs'
 import { BROWSER_TOOL_DEFINITIONS } from './tools.mjs'
@@ -171,13 +172,10 @@ export function createHandler(session = new BrowserSession()) {
 async function runSelfCheck() {
   const mod = await import('patchright')
   const chromium = mod.chromium ?? mod.default?.chromium
-  if (!chromium || typeof chromium.executablePath !== 'function')
+  if (!chromium)
     throw new Error('Patchright Chromium module is unavailable.')
-  const executable = chromium.executablePath()
-  if (!executable)
-    throw new Error('Patchright Chromium executable path is empty.')
-  accessSync(executable, fsConstants.X_OK)
-  execFileSync(executable, ['--version'], {
+  accessSync(CHROME_EXECUTABLE, fsConstants.X_OK)
+  execFileSync(CHROME_EXECUTABLE, ['--version'], {
     timeout: 15000,
     stdio: ['ignore', 'pipe', 'pipe'],
   })

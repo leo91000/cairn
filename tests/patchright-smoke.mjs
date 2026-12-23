@@ -17,8 +17,10 @@ import { createInterface } from 'node:readline'
 
 // Offline end-to-end Patchright MCP smoke executed inside the built container image.
 // Verifies:
-// 1. Missing run token refuses to start Chromium (managed capability enforcement).
-// 2. Preinstalled Patchright + Chromium launches offline overriding external PLAYWRIGHT_BROWSERS_PATH.
+// 1. Missing run token refuses to start Chrome (managed capability enforcement).
+// 2. The bundled Google Chrome opens a real window on a private virtual screen, whatever
+//    PLAYWRIGHT_BROWSERS_PATH says, prints without blocking the page, removes its screen on
+//    exit, and falls back to headless with a warning when Xvfb is missing.
 // 3. Snapshot masking of password/OTP values, hidden content and href secrets.
 // 4. Arbitrary browser_evaluate under strict CSP in the isolated and main worlds
 //    (main world reads page globals), with known Cairn secrets masked.
@@ -41,6 +43,23 @@ import { createInterface } from 'node:readline'
 //    includeHidden.
 // 10. SIGTERM persists cookies + localStorage via /browser-profile, and a second fresh
 //    process restores the persisted session cleanly.
+// The runtime image has no ps.
+async function runningProcesses() {
+  const pids = (await readdir('/proc')).filter(name => /^\d+$/.test(name))
+  const processes = await Promise.all(pids.map(async (pid) => {
+    try {
+      const status = await readFile(`/proc/${pid}/status`, 'utf8')
+      const command = (await readFile(`/proc/${pid}/cmdline`, 'utf8')).split('\0').join(' ')
+      return { pid: Number(pid), parent: Number(/^PPid:\s*(\d+)/m.exec(status)[1]), command }
+    }
+    catch {
+      // The process ended meanwhile.
+      return null
+    }
+  }))
+  return processes.filter(Boolean)
+}
+
 async function main() {
   const runToken = `smoke-token-${randomUUID()}`
   const smokeSecret = 'Smoke"Secret#4242'
@@ -50,6 +69,7 @@ async function main() {
   let storedArchive = null
   let storedRevision = null
   let activeLease = null
+  let upload = null
   let heartbeats = 0
   const secretReads = []
   const totpReference = 'op://Smoke/Portal/one-time password?attribute=otp'
@@ -102,13 +122,34 @@ async function main() {
         return
       }
 
+      if (body.action === 'pull_chunk') {
+        const slice = storedArchive.subarray(body.offset, body.offset + 256 * 1024)
+        const nextOffset = body.offset + slice.length
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: slice.toString('base64'), nextOffset: nextOffset < storedArchive.length ? nextOffset : null }))
+        return
+      }
+
+      if (body.action === 'push_start') {
+        upload = { id: randomUUID(), chunks: [], sha256: body.sha256 }
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ uploadId: upload.id }))
+        return
+      }
+
+      if (body.action === 'push_chunk') {
+        assert.equal(body.uploadId, upload.id)
+        upload.chunks.push(Buffer.from(body.data, 'base64'))
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }))
+        return
+      }
+
       if (body.action === 'push_commit') {
         if (body.leaseId !== activeLease) {
           res.writeHead(409, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Lease lost' }))
           return
         }
 
-        storedArchive = Buffer.from(body.data, 'base64')
+        storedArchive = body.uploadId ? Buffer.concat(upload.chunks) : Buffer.from(body.data, 'base64')
+        assert.equal(createHash('sha256').update(storedArchive).digest('hex'), body.uploadId ? upload.sha256 : body.sha256)
         storedRevision = randomUUID()
         if (body.release)
           activeLease = null
@@ -234,7 +275,70 @@ async function main() {
       return
     }
 
-    if (req.url === '/facture.pdf') {
+    if (req.url === '/basic-auth') {
+      res.writeHead(401, { 'content-type': 'text/html', 'www-authenticate': 'Basic realm="Smoke"' }).end('<title>Sign in required</title>')
+      return
+    }
+
+    if (req.url === '/app-redirect') {
+      res.writeHead(302, { location: 'slack://open' })
+      res.end()
+      return
+    }
+
+    if (req.url === '/invoice') {
+      // Only the form that generates the invoice can read it.
+      if (req.method !== 'POST') {
+        res.writeHead(405)
+        res.end()
+        return
+      }
+
+      res.writeHead(200, { 'content-type': 'application/pdf', 'content-disposition': 'inline; filename="Invoice 12.pdf"' })
+      res.end(pdfBytes)
+      return
+    }
+
+    if (req.url === '/generated-pdfs') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Generated</title><iframe name="viewer"></iframe><form method="post" action="/invoice" target="viewer"><button id="generate">Generate</button></form><button id="blob" onclick="document.querySelector(\'iframe\').src = window.URL.createObjectURL(new Blob([\'%PDF-1.4 blob\'], { type: \'application/pdf\' }))">Preview</button><form action="mailto:someone@example.test"><button id="mail">Write</button></form><a id="app" href="/app-redirect">Open the app</a>')
+      return
+    }
+
+    if (req.url === '/closing') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Closing</title><a id="open" href="/closing" target="_blank">Open</a><button id="close" onclick="window.close()">Close this window</button>')
+      return
+    }
+
+    // A document viewer of another site, which gets its own process. Its host is used
+    // nowhere else: a page blocked earlier may still hold the process of `localhost`.
+    if (req.url === '/viewer') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><title>Viewer</title><iframe src="http://viewer.localhost:${req.socket.localPort}/generated-pdfs"></iframe>`)
+      return
+    }
+
+    // A site whose service worker answers for its documents.
+    if (req.url === '/worker/sw.js') {
+      res.writeHead(200, { 'content-type': 'text/javascript' })
+      res.end('onactivate = event => event.waitUntil(clients.claim()); onfetch = event => event.respondWith(fetch(event.request))')
+      return
+    }
+
+    if (req.url === '/worker/page') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Installed app</title><button onclick="document.body.append(Object.assign(document.createElement(\'iframe\'), { src: \'/facture.pdf?in=worker\' }))">View</button><script>navigator.serviceWorker.register("/worker/sw.js"); navigator.serviceWorker.oncontrollerchange = () => { document.title = "Controlled" }</script>')
+      return
+    }
+
+    if (req.url === '/embedded-pdfs') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Invoices</title><iframe src="/facture.pdf?in=iframe"></iframe><embed src="/facture.pdf?in=embed" type="application/pdf"><object data="/facture.pdf?in=object" type="application/pdf"></object><button id="popup" onclick="window.open(\'/whoami\', \'signin\', \'width=500,height=400\')">Sign in</button>')
+      return
+    }
+
+    if (req.url.split('?')[0] === '/facture.pdf') {
       res.writeHead(200, { 'content-type': 'application/pdf', 'content-disposition': 'inline; filename="Facture-2026-12.pdf"' })
       res.end(pdfBytes)
       return
@@ -367,10 +471,11 @@ async function main() {
 
     if (req.url === '/blocked-frames-late-content') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      // Distinct sites, so each blocked frame runs in its own process.
+      // Distinct sites, so each frame runs in its own process. The healthy one also avoids
+      // the site of the previous blocked page, which Chrome keeps in its back/forward cache.
       const framePort = new URL(crossOriginUrl).port
       const blocked = Array.from({ length: 3 }, (_, index) => `http://site${index}.localhost:${framePort}/blocked-widget`)
-      const healthy = `${crossOriginUrl}/late-widget`
+      const healthy = `http://healthy.localhost:${framePort}/late-widget`
       res.end(`<!doctype html><title>Late Content</title><script>setTimeout(() => { for (const src of ${JSON.stringify([...blocked, healthy])}) { const frame = document.createElement('iframe'); frame.src = src; frame.style = 'width:200px;height:100px'; document.body.append(frame) } }, 100); window.showLate = () => setTimeout(() => { const late = document.createElement('p'); late.id = 'late-main'; late.textContent = 'main ready now'; document.body.append(late) }, 300)</script>`)
       return
     }
@@ -507,13 +612,21 @@ async function main() {
   await new Promise(resolve => crossOrigin.listen(0, '::', resolve))
   crossOriginUrl = `http://localhost:${crossOrigin.address().port}`
   const binary = process.env.CAIRN_BIN || 'cairn'
+  const temporaryDir = await mkdtemp(path.join(os.tmpdir(), 'cairn-smoke-tmp-'))
+  const displayDirectories = async () => (await readdir(temporaryDir)).filter(name => name.startsWith('cairn-browser-display-'))
+  const displaysStopped = async (message) => {
+    for (let attempt = 0; attempt < 50 && (await displayDirectories()).length > 0; attempt++)
+      await new Promise(resolve => setTimeout(resolve, 100))
+    assert.deepEqual(await displayDirectories(), [], message)
+  }
 
   function spawnMcp(extraEnv = {}) {
     const childEnv = {
       ...process.env,
       CAIRN_BROWSER_NO_SANDBOX: '1',
-      // Verify cairn browser-mcp overrides project-level PLAYWRIGHT_BROWSERS_PATH with its own bundle.
+      // A project's own Playwright browsers never replace the bundled Chrome.
       PLAYWRIGHT_BROWSERS_PATH: '/nonexistent/project-playwright',
+      TMPDIR: temporaryDir,
       ...extraEnv,
     }
     if (!('CAIRN_MCP_ORIGIN' in extraEnv))
@@ -570,7 +683,7 @@ async function main() {
   }
 
   try {
-    // 0. Native-node readiness self-check (`cairn browser-mcp --check`) must verify Chromium offline.
+    // 0. Native-node readiness self-check (`cairn browser-mcp --check`) must verify Chrome offline.
     const selfCheck = spawn(binary, ['browser-mcp', '--check'], {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: '/nonexistent/project-playwright' },
@@ -601,6 +714,45 @@ async function main() {
 
       const nav = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/login` } })
       assert.equal(nav.result?.isError, undefined, `browser_navigate succeeded: ${JSON.stringify(nav)}`)
+      assert.equal(nav.result.structuredContent.displayWarning, undefined, 'Chrome has a virtual screen')
+      assert.equal((await displayDirectories()).length, 1, 'the virtual screen is private to the session')
+      const [screenDirectory] = await displayDirectories()
+      const screenProcess = (await runningProcesses()).map(item => item.command).find(command => command.startsWith('Xvfb ') && command.includes(screenDirectory))
+      assert.ok(Number(/ :(\d+)/.exec(screenProcess)?.[1]) >= 1000, `the screen stays clear of a desktop's display numbers: ${screenProcess}`)
+      const windowState = await session1.rpc('tools/call', {
+        name: 'browser_evaluate',
+        arguments: { expression: '() => { window.print(); return { agent: navigator.userAgent, brands: navigator.userAgentData?.brands.map(brand => brand.brand), automated: navigator.webdriver, width: innerWidth, chrome: outerHeight - innerHeight, screen: [screen.width, screen.height] } }' },
+      })
+      const page = windowState.result?.structuredContent?.result
+      assert.ok(page, `window.print() must not block the page: ${JSON.stringify(windowState)}`)
+      assert.match(page.agent, / Chrome\//, 'sites see desktop Chrome')
+      assert.equal(page.automated, false)
+      assert.deepEqual(page.screen, [1440, 900])
+      assert.ok(page.width > 1400, `the window fills the screen: ${page.width}`)
+      assert.ok(page.chrome > 0, 'the window has a browser frame')
+
+      // Questions Chrome would ask in its own dialogs are settled without holding the page.
+      const settled = await session1.rpc('tools/call', {
+        name: 'browser_evaluate',
+        arguments: {
+          expression: 'async () => ({ auth: (await fetch("/basic-auth")).status, notifications: await Notification.requestPermission(), location: await new Promise(resolve => navigator.geolocation.getCurrentPosition(() => resolve("allowed"), error => resolve(error.code))), clipboard: await navigator.clipboard.readText().catch(error => error.name) })',
+          timeoutMs: 5000,
+        },
+      })
+      assert.deepEqual(settled.result?.structuredContent?.result, {
+        auth: 401,
+        notifications: 'denied',
+        location: 1,
+        clipboard: 'NotAllowedError',
+      }, `Chrome dialogs never hold the page: ${JSON.stringify(settled)}`)
+      const signIn = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/basic-auth`, timeoutMs: 10000 } })
+      assert.equal(signIn.result?.structuredContent?.status, 401, `an HTTP sign-in is an ordinary response: ${JSON.stringify(signIn)}`)
+      await session1.rpc('tools/call', { name: 'browser_history', arguments: { action: 'back' } })
+
+      // A windowed Chrome restores earlier pages from its back/forward cache.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
+      const back = await session1.rpc('tools/call', { name: 'browser_history', arguments: { action: 'back' } })
+      assert.match(back.result?.structuredContent?.url ?? '', /\/login$/, `browser_history returns to the cached page: ${JSON.stringify(back)}`)
 
       const snap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
       assert.equal(snap.result?.isError, undefined, `browser_snapshot succeeded: ${JSON.stringify(snap)}`)
@@ -1067,6 +1219,56 @@ async function main() {
       const inTab = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-newtab' } })
       assert.equal(inTab.result?.structuredContent?.downloads?.[0]?.state, 'completed', `download from a new tab: ${JSON.stringify(inTab)}`)
       assert.equal(inTab.result?.structuredContent?.downloads?.[0]?.fileName, 'export 2026_12 (2).csv')
+      // Dialogs of Chrome itself neither stop the browser nor hold later downloads. The
+      // page keeps its state, which a restarted browser would lose. An IP address cannot
+      // ask for a passkey, hence the host name.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl.replace('127.0.0.1', 'localhost')}/files` } })
+      const dialogs = {
+        file: 'showOpenFilePicker()',
+        folder: 'showDirectoryPicker()',
+        save: 'showSaveFilePicker()',
+        screen: 'navigator.mediaDevices.getDisplayMedia()',
+        payment: 'new PaymentRequest([{ supportedMethods: location.origin + "/pay", data: {} }], { total: { label: "x", amount: { currency: "EUR", value: "1" } } }).show()',
+        wallet: 'navigator.credentials.get({ digital: { requests: [{ protocol: "openid4vp-v1-unsigned", data: {} }] } })',
+        app: 'Promise.reject(location = "zoommtg://join")',
+        mail: 'Promise.reject(location = "mailto:someone@example.test")',
+        passkey: 'navigator.credentials.get({ publicKey: { challenge: new Uint8Array(16), timeout: 60000 } })',
+      }
+      const dialogButtons = Object.entries(dialogs).map(([name, request]) => `["${name}", () => ${request}]`).join(',')
+      await session1.rpc('tools/call', {
+        name: 'browser_evaluate',
+        arguments: {
+          world: 'main',
+          expression: `() => {
+        window.answers = {}
+        for (const [name, request] of [${dialogButtons}]) {
+          const button = document.body.appendChild(document.createElement('button'))
+          button.id = 'ask-' + name
+          button.onclick = () => request().then(() => { window.answers[name] = 'accepted' }, (error) => { window.answers[name] = error.name })
+        }
+        const label = document.body.appendChild(document.createElement('label'))
+        label.id = 'ask-label'
+        label.htmlFor = 'hidden-file'
+        label.textContent = 'Attach'
+        return true
+      }`,
+        },
+      })
+      for (const name of ['label', ...Object.keys(dialogs)]) {
+        const asked = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: `#ask-${name}` } })
+        assert.equal(asked.result?.isError, undefined, `${name} request clicked: ${JSON.stringify(asked)}`)
+        await new Promise(resolve => setTimeout(resolve, 500))
+      }
+
+      const answers = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { world: 'main', expression: 'window.answers' } })
+      assert.deepEqual(answers.result?.structuredContent?.result, {
+        file: 'AbortError',
+        folder: 'AbortError',
+        save: 'AbortError',
+        screen: 'NotAllowedError',
+        payment: 'NotSupportedError',
+        wallet: 'NotAllowedError',
+      }, 'every dialog but the passkey one is refused at once')
       const pdf = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#dl-pdf' } })
       const pdfDownload = pdf.result?.structuredContent?.downloads?.[0]
       assert.equal(pdfDownload?.state, 'completed', `PDF saved (downloaded or captured inline): ${JSON.stringify(pdf)}`)
@@ -1084,6 +1286,58 @@ async function main() {
       const savedFiles = (await readdir(downloadDir)).filter(name => !name.startsWith('.')).sort()
       assert.deepEqual(savedFiles, ['Facture-2026-12.pdf', 'export 2026_12 (1).csv', 'export 2026_12 (2).csv', 'export 2026_12 (3).csv', 'export 2026_12.csv'], 'only completed downloads are kept')
 
+      // A PDF inside a page is saved too: Chrome shows only a placeholder for it.
+      const embedded = await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/embedded-pdfs` } })
+      const embeddedFiles = embedded.result?.structuredContent?.downloads ?? []
+      assert.deepEqual(embeddedFiles.map(item => item.state), ['completed', 'completed', 'completed'], `embedded PDFs are saved: ${JSON.stringify(embedded)}`)
+      for (const file of embeddedFiles)
+        assert.equal(await readFile(file.path, 'utf8'), pdfBytes)
+
+      // So is one the page generated, under the name the server gave it, and only once.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/generated-pdfs` } })
+      const invoice = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#generate' } })
+      assert.deepEqual(invoice.result?.structuredContent?.downloads?.map(item => [item.state, item.fileName]), [['completed', 'Invoice 12.pdf']], `PDF of a form is saved: ${JSON.stringify(invoice)}`)
+      const preview = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#blob' } })
+      const previewFile = preview.result?.structuredContent?.downloads?.[0]
+      assert.equal(previewFile?.state, 'completed', `PDF of a script is saved: ${JSON.stringify(preview)}`)
+      assert.equal(await readFile(previewFile.path, 'utf8'), '%PDF-1.4 blob')
+
+      // The same holds in a frame of another site and behind a service worker.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/viewer` } })
+      await session1.rpc('tools/call', { name: 'browser_wait', arguments: { text: 'Open the app', timeoutMs: 5000 } })
+      const viewer = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      const generateRef = viewer.result?.structuredContent?.elements?.find(element => element.label === 'Generate')?.ref
+      const framedInvoice = await session1.rpc('tools/call', { name: 'browser_click', arguments: { ref: generateRef } })
+      assert.deepEqual(framedInvoice.result?.structuredContent?.downloads?.map(item => item.state), ['completed'], `PDF in a frame of another site is saved: ${JSON.stringify(framedInvoice)}`)
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/worker/page` } })
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        const title = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.title' } })
+        if (title.result?.structuredContent?.result === 'Controlled')
+          break
+        await new Promise(resolve => setTimeout(resolve, 100))
+      }
+
+      const worked = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: 'button' } })
+      assert.deepEqual(worked.result?.structuredContent?.downloads?.map(item => item.state), ['completed'], `PDF behind a service worker is saved: ${JSON.stringify(worked)}`)
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/generated-pdfs` } })
+
+      // Neither a form nor a server redirect to an application leaves the page or holds it.
+      for (const selector of ['#mail', '#app', '#generate']) {
+        const applied = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector, timeoutMs: 5000 } })
+        assert.equal(applied.result?.isError, undefined, `${selector} answers: ${JSON.stringify(applied)}`)
+        assert.match(applied.result.structuredContent.url, /generated-pdfs$/)
+      }
+
+      // A popup has the size its page asks for.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/embedded-pdfs` } })
+      const popup = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#popup' } })
+      const popupIndex = popup.result?.structuredContent?.newTabs?.[0]?.index
+      await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: popupIndex } })
+      const popupSize = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '[location.pathname, innerWidth]' } })
+      assert.deepEqual(popupSize.result?.structuredContent?.result, ['/whoami', 500])
+      await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'close', index: popupIndex } })
+
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/files` } })
       const receipt = path.join(uploadDir, 'receipt.pdf')
       const notes = path.join(uploadDir, 'notes.txt')
       await writeFile(receipt, pdfBytes)
@@ -1113,7 +1367,8 @@ async function main() {
     assert.ok(heartbeats > 0, 'session 1 renewed/verified lease via heartbeat')
 
     // 3. Second fresh process restores the HttpOnly cookie without re-logging in.
-    const session2 = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken })
+    // This one keeps Chrome's own sandbox where the host allows it, like a native node.
+    const session2 = spawnMcp({ CAIRN_BROWSER_NO_SANDBOX: undefined, CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken })
     try {
       await session2.rpc('initialize', { protocolVersion: '2025-03-26' })
       const whoami = await session2.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
@@ -1122,6 +1377,24 @@ async function main() {
       assert.equal(check.result?.structuredContent?.result?.session, 'SESSION_KEPT', `session 2 restored a cookie without expiry: ${JSON.stringify(check)}`)
       assert.equal(check.result?.structuredContent?.result?.cookie, 'LOGGED_IN', `session 2 restored HttpOnly cookie from persisted profile: ${JSON.stringify(check)}`)
       assert.equal(check.result?.structuredContent?.result?.ls, 'persisted-ls-ok', 'session 2 restored localStorage from persisted profile')
+      // Closing the last tab does not end the session of a cookie without expiry.
+      const tabs = await session2.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })
+      for (const { index } of tabs.result.structuredContent.tabs.toReversed())
+        await session2.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'close', index } })
+      await session2.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
+      const reopened = await session2.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.querySelector("#session").textContent' } })
+      assert.equal(reopened.result?.structuredContent?.result, 'SESSION_KEPT', `closing the last tab keeps the session: ${JSON.stringify(reopened)}`)
+
+      // Nor does a page that closes the last tab itself.
+      await session2.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/closing` } })
+      await session2.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#open' } })
+      await session2.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: 1 } })
+      await session2.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'close', index: 0 } })
+      const selfClosed = await session2.rpc('tools/call', { name: 'browser_click', arguments: { selector: '#close' } })
+      assert.equal(selfClosed.result?.structuredContent?.activeTabClosed, true, `the last tab closed itself: ${JSON.stringify(selfClosed)}`)
+      await session2.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
+      const signedIn = await session2.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.querySelector("#session").textContent' } })
+      assert.equal(signedIn.result?.structuredContent?.result, 'SESSION_KEPT', `a self-closing last tab keeps the session: ${JSON.stringify(signedIn)}`)
       const closed = await session2.rpc('tools/call', { name: 'browser_close', arguments: {} })
       assert.equal(closed.result?.isError, undefined, 'session 2 closed cleanly')
     }
@@ -1132,13 +1405,59 @@ async function main() {
         await new Promise(resolve => session2.child.once('exit', resolve))
     }
 
-    process.stdout.write('Patchright offline MCP smoke passed (run-token guard, snapshot masking, strict-CSP browser_evaluate in both worlds, popup/new-tab reporting, multi-tab save restore, downloads and uploads, one-time codes and secret fills, CAPTCHA and cross-origin child-frame solving regressions, SIGTERM persist + cross-session cookie restore).\n')
+    await displaysStopped('every virtual screen stops with its browser')
+
+    // Even a killed server leaves no virtual screen behind.
+    const killed = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken })
+    await killed.rpc('initialize', { protocolVersion: '2025-03-26' })
+    await killed.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
+    assert.equal((await displayDirectories()).length, 1)
+    killed.child.kill('SIGKILL')
+    await displaysStopped('a killed server leaves no virtual screen behind')
+
+    // A native unit stops by signalling all its processes at once, the screen's included.
+    const stopped = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken })
+    await stopped.rpc('initialize', { protocolVersion: '2025-03-26' })
+    await stopped.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
+    assert.equal((await displayDirectories()).length, 1)
+    const processes = await runningProcesses()
+    const unit = [stopped.child.pid]
+    for (const parent of unit)
+      unit.push(...processes.filter(item => item.parent === parent).map(item => item.pid))
+    for (const pid of unit) {
+      try {
+        process.kill(pid, 'SIGTERM')
+      }
+      catch {}
+    }
+
+    await displaysStopped('a stopped unit leaves no virtual screen behind')
+
+    // Node's own directory holds the server's runtime but not Xvfb.
+    const headless = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken, PATH: path.dirname(process.execPath) })
+    try {
+      await headless.rpc('initialize', { protocolVersion: '2025-03-26' })
+      const degraded = await headless.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/whoami` } })
+      assert.equal(degraded.result?.isError, undefined, `Chrome opens without Xvfb: ${JSON.stringify(degraded)}`)
+      assert.match(degraded.result.structuredContent.displayWarning ?? '', /Xvfb is not installed/)
+      const degradedSize = await headless.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '[outerWidth, outerHeight]' } })
+      assert.deepEqual(degradedSize.result?.structuredContent?.result, [1440, 900])
+    }
+    finally {
+      headless.rl.close()
+      headless.child.stdin.end()
+      if (headless.child.exitCode === null && headless.child.signalCode === null)
+        await new Promise(resolve => headless.child.once('exit', resolve))
+    }
+
+    process.stdout.write('Patchright offline MCP smoke passed (run-token guard, windowed Chrome on a private virtual screen, headless fallback, snapshot masking, strict-CSP browser_evaluate in both worlds, popup/new-tab reporting, multi-tab save restore, downloads and uploads, one-time codes and secret fills, CAPTCHA and cross-origin child-frame solving regressions, SIGTERM persist + cross-session cookie restore).\n')
   }
   finally {
     server.close()
     crossOrigin.close()
     await rm(downloadDir, { recursive: true, force: true })
     await rm(uploadDir, { recursive: true, force: true })
+    await rm(temporaryDir, { recursive: true, force: true })
   }
 }
 

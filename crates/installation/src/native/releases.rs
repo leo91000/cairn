@@ -23,7 +23,7 @@ const TOOLS_SIZE: u64 = 768 * 1024 * 1024;
 const BROWSER_SIZE: u64 = 512 * 1024 * 1024;
 /// The release contract between this manager and the native host supervisor
 /// (deploy/nodes/native-host.py), which outlives the runtimes it installs.
-/// Version 4 adds the content-addressed Patchright Chromium browser bundle.
+/// Version 4 adds the content-addressed Patchright browser bundle.
 const NATIVE_HOST_PROTOCOL: u64 = 4;
 // Nodes can still have this update error saved when the manager upgrades.
 const PREVIOUS_SUPERVISOR_MESSAGE: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command, then restart cairn-native-node when it is idle.";
