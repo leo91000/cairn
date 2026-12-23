@@ -33,8 +33,10 @@ tokens by the window would report occupancy that does not exist.
   token-count or model call. Before the first response and after `/compact` its total is a
   local estimate (`apiUsage: null`). Subagent responses use their own context and are
   excluded, as are synthetic local-command replies.
-- **OpenCode**: no usage is reported and compaction is unsupported, so clients show the usage
-  as unavailable.
+- **OpenCode** compacts automatically by default within the same v2 session. Its
+  checkpoint stays in the native transcript. Cairn continues to track the original
+  submission and only publishes the assistant's reply. OpenCode does not report
+  context usage to Cairn or offer manual compaction through Cairn.
 
 The web conversation menu (the ⋯ dropdown, or the sheet on phones), Android's "Conversation
 options" and its details sheet show `used / window · percent`; the web header shows
