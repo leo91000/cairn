@@ -23,6 +23,15 @@ permissions or masking the host tree. System administration and writes outside
 the workload account's permissions use sudo. This read access is part of the same
 full-machine authority, and is absent from protected executions.
 
+For Codex, systemd gives the per-UID daemon socket directory under `/tmp` a
+private 1 MiB tmpfs. This lets bubblewrap mask the directory without traversing
+the root-only backing path of the managed temporary volume. Bubblewrap refuses
+to start with the administrator capability. When both `/usr/bin/bwrap` and
+`/usr/bin/setpriv` are installed, a read-only launcher on the attempt's PATH
+uses setpriv to clear inherited and ambient capabilities when executing bwrap.
+The rest of the session retains its normal access. A failed sandbox probe still
+prevents the turn.
+
 Root can read all data and credentials present on this machine, including the
 supervisor, node identity and other local executions. Cairn does not grant any
 additional remote accounts or resources: credentials obtained on the host still
