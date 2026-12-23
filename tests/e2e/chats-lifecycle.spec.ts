@@ -1528,8 +1528,16 @@ test('context usage shows the latest request and an explicit compaction keeps th
   await expect(action('Compact context')).toBeEnabled()
   await page.screenshot({ path: testInfo.outputPath('context-details-phone.png'), animations: 'disabled' })
   await closeChatDetails(page)
+})
 
-  // A nearly full window reaches the desktop header, and compaction is one click away.
+test('a nearly full context is measured on desktop, and its compaction dialog returns focus to the panel button', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Measure the context')
+  await page.setViewportSize({ width: 1280, height: 844 })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+
+  // The panel keeps the exact measurement and compaction close at hand.
   workspace.service.store.updateRun(chat.id, {
     contextUsage: {
       contextTokens: 227400,
@@ -1538,7 +1546,6 @@ test('context usage shows the latest request and an explicit compaction keeps th
       estimated: false,
     },
   } as any)
-  await page.setViewportSize({ width: 1280, height: 844 })
   await page.reload()
   const indicator = page.getByTestId('context-usage')
   await openChatDetails(page)
@@ -1553,7 +1560,7 @@ test('context usage shows the latest request and an explicit compaction keeps th
     },
   } as any)
   await page.reload()
-  await openChatDetails(page)
+  let { action } = await openChatDetails(page)
   await indicator.click()
   await expect(page.getByTestId('conversation-panel')).toContainText('Estimated by the coding agent')
   await action('Conversation').click()
