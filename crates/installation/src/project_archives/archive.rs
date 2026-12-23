@@ -466,6 +466,38 @@ mod tests {
     }
 
     #[test]
+    fn archive_facts_report_provider_state_and_parents_that_could_redirect_to_it() {
+        let facts = |names: &[&str]| {
+            let output = tempfile::tempfile().unwrap();
+            let mut zip = ZipWriter::new(output.try_clone().unwrap());
+            for name in names {
+                zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            }
+            zip.finish().unwrap();
+            contents(output).unwrap()
+        };
+        for (names, state) in [
+            (
+                &[".codexrc", "src/.codex/config.toml", ".agents/notes"][..],
+                &[][..],
+            ),
+            (&[".codex/config.toml"], &[".codex"]),
+            (&[".codex"], &[".codex"]),
+            (&[".agents/skills/one/SKILL.md"], &[".agents/skills"]),
+            // A file or link where the parent directory is expected.
+            (&[".agents"], &[".agents/skills"]),
+            (
+                &[".codex/a", ".agents/skills/b"],
+                &[".codex", ".agents/skills"],
+            ),
+        ] {
+            let found = facts(names);
+            assert_eq!(found.entries, names.len() as u64);
+            assert_eq!(found.private_state, state, "{names:?}");
+        }
+    }
+
+    #[test]
     fn only_large_incompressible_git_packs_use_stored_entries() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source");

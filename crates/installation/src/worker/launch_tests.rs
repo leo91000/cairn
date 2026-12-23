@@ -3056,9 +3056,12 @@ enum Lookup {
 async fn check_remote_lookup(case: Lookup) {
     use crate::agent_fixture::AgentFixture;
     use axum::{Router, routing::get};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let root = tempfile::tempdir().unwrap();
     let (service, mut run) = preparation_fixture(root.path()).await;
+    let codex_home = service.config.home.join(".codex");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(codex_home.join("cairn-managed-auth"), b"1").unwrap();
     let authority = crate::capabilities::plugin_packages::Authority::for_run(&service, &run)
         .await
         .unwrap();
@@ -3067,6 +3070,14 @@ async fn check_remote_lookup(case: Lookup) {
         authority,
         &RunCredentials::default(),
     );
+    let home = service
+        .config
+        .data_dir
+        .join("runs")
+        .join(text(&run, "chatId"))
+        .join("home");
+    let overlapped = Arc::new(AtomicBool::new(false));
+    let home_seen = overlapped.clone();
     let requests = Arc::new(AtomicUsize::new(0));
     let count = requests.clone();
     let revoked = service.clone();
@@ -3078,8 +3089,15 @@ async fn check_remote_lookup(case: Lookup) {
             "/repo/info/refs",
             get(move || {
                 let (s, id, count) = (revoked.clone(), run_id.clone(), count.clone());
+                let (home, home_seen) = (home.clone(), home_seen.clone());
                 async move {
                     count.fetch_add(1, Ordering::SeqCst);
+                    // The private home does not wait for this answer.
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                    while !home.exists() && tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    home_seen.store(home.exists(), Ordering::SeqCst);
                     if !matches!(case, Lookup::Cancel) {
                         if matches!(case, Lookup::Save) {
                             s.agent_fixture(json!({}), Some(crate::config::MAIN_AGENT_ID))
@@ -3154,6 +3172,7 @@ async fn check_remote_lookup(case: Lookup) {
         1,
         "no clone may contact the remote after ls-remote revokes the run"
     );
+    assert!(overlapped.load(Ordering::SeqCst));
     assert!(
         !service
             .config
