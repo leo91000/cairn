@@ -55,7 +55,6 @@ fn native_node() -> Result<(PathBuf, PathBuf)> {
     let state = crate::native::state_dir();
     fs::create_dir(&state)?;
     fs::create_dir(&data)?;
-    fs::create_dir(data.join("runs"))?;
     fs::write(
         state.join("node-budget.json"),
         br#"{"slots":4,"limits":{"cpu":2,"diskMiB":1024,"memoryMiB":1024},"nativeModeProtocol":1}"#,
@@ -201,6 +200,7 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
 #[ignore = "isolated native archive stage child"]
 async fn cold_archive_child() -> Result<()> {
     let (data, state) = native_node()?;
+    fs::create_dir(data.join("runs"))?;
     let socket = tokio::net::UnixListener::bind(state.join("controller.sock"))?;
     let available = Arc::new(AtomicU64::new(0));
     let controller = Router::new().route(

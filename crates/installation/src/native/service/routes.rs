@@ -110,7 +110,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     disk::observed_lock(&controller.state, "native_storage_node_budget", "")
                         .await?;
                 controller.base_warmer.interrupt().await;
-                super::super::spares::discard_unclaimed(&controller.state, None).await?;
+                super::super::spares::discard_unclaimed(&controller.state).await?;
                 let limit = budget.limits.disk_mi_b.saturating_mul(disk::MIB);
                 let used = disk::used(&controller.data, &controller.state).await?;
                 if let Err(error) = controller

@@ -91,6 +91,8 @@ pub(super) struct Building {
     spare: Spare,
     required: u64,
     reservation: disk::Preparation,
+    /// Runs the step that shares a lock with foreground starts.
+    foreground: tokio::runtime::Handle,
     _owner: crate::file_lock::Guard,
     _writing: crate::file_lock::Guard,
 }
@@ -327,16 +329,64 @@ pub(super) fn withdraw_excess(
     Ok(withdrawn)
 }
 
-/// Caller holds the storage gate. A running builder keeps its own spare; stop
-/// it first when its space is needed too. The caller measures space again, so a
-/// spare whose files could not be deleted yet does not fail its operation.
-pub(super) async fn discard_unclaimed(state: &Path, keep: Option<&str>) -> Result<bool> {
-    let withdrawn = withdraw_where(state, |spare| keep != Some(spare.key.as_str()))?;
-    let removed = !withdrawn.is_empty();
-    if let Err(error) = delete(state, withdrawn).await {
-        tracing::warn!(status = error.status, message = %error.message, "Prepared native environment deletion will be retried");
+/// Caller holds the storage gate. Withdraw spares in `order` until they free
+/// `needed` bytes. None leaves when all of them and the `other` reclaimable
+/// bytes would not be enough: the operation would stay refused without them.
+pub(super) fn withdraw_covering(
+    state: &Path,
+    needed: u64,
+    other: u64,
+    keep: Option<&str>,
+    order: impl Fn(&Spare) -> u64,
+) -> Result<Vec<Withdrawn>> {
+    let mut candidates = Vec::new();
+    for spare in files(state)? {
+        let claimed = workspace::directory(state, &spare.run)?.join(ADOPTED_BY);
+        if keep != Some(spare.key.as_str()) && !claimed.exists() {
+            candidates.push((own_bytes(state, &spare)?, spare));
+        }
     }
-    Ok(removed)
+    let available = candidates
+        .iter()
+        .fold(other, |total, (bytes, _)| total.saturating_add(*bytes));
+    if available < needed {
+        return Ok(Vec::new());
+    }
+
+    candidates.sort_by_key(|(_, spare)| order(spare));
+    let mut freed = 0u64;
+    let mut withdrawn = Vec::new();
+    for (bytes, spare) in candidates {
+        if freed >= needed {
+            break;
+        }
+        if let Some(entry) = withdraw(state, &spare)? {
+            freed = freed.saturating_add(bytes);
+            withdrawn.push(entry);
+        }
+    }
+    Ok(withdrawn)
+}
+
+/// The caller measures space again, so a spare whose files could not be deleted
+/// yet does not fail its operation. Returns whether any spare left.
+pub(super) async fn discard(state: &Path, withdrawn: Vec<Withdrawn>) -> bool {
+    let mut removed = false;
+    for entry in withdrawn {
+        match retire(state, &entry.spare).await {
+            Ok(()) => removed = true,
+            Err(error) => {
+                tracing::warn!(status = error.status, message = %error.message, "Prepared native environment deletion will be retried");
+            }
+        }
+    }
+    removed
+}
+
+/// Caller holds the storage gate. A running builder keeps its own spare.
+pub(super) async fn discard_unclaimed(state: &Path) -> Result<bool> {
+    let withdrawn = withdraw_where(state, |_| true)?;
+    Ok(discard(state, withdrawn).await)
 }
 
 /// Caller holds the storage gate.
@@ -516,6 +566,7 @@ async fn reserve(bases: &Bases, ready: &Ready, required: u64, pool: &Path) -> Re
             spare,
             required,
             reservation,
+            foreground: tokio::runtime::Handle::current(),
             _owner: owner,
             _writing: writing,
         }),
@@ -539,6 +590,7 @@ pub(super) async fn fill(
         spare,
         required,
         reservation,
+        foreground,
         _owner,
         _writing,
     } = building;
@@ -546,7 +598,14 @@ pub(super) async fn fill(
     let cloned = async {
         let workload = workspace::workload(state, &spare.run)?;
         private_dir(&workload).await?;
-        quota::prepare(state, &workload, spare.disk_mib * disk::MIB).await?;
+        // Identity allocation holds a lock that starts wait for, so it must
+        // not run at the low priority of this copy.
+        let (owner_state, root) = (state.clone(), workload.clone());
+        let limit = spare.disk_mib * disk::MIB;
+        foreground
+            .spawn(async move { quota::prepare(&owner_state, &root, limit).await })
+            .await
+            .map_err(Error::internal)??;
         let data = workload.join("data");
         private_dir(&data).await?;
         let capacity = directory::CopyCapacity::new(state, &workload, required, policy.clone())
@@ -600,6 +659,20 @@ fn shared_bytes(root: &Path) -> Result<u64> {
     Ok(shared)
 }
 
+fn recorded_sharing(state: &Path, spare: &Spare) -> Result<Option<u64>> {
+    let control = workspace::directory(state, &spare.run)?;
+    Ok(std::fs::read_to_string(control.join(SHARED))
+        .ok()
+        .and_then(|bytes| bytes.parse().ok()))
+}
+
+/// The bytes that only this spare owns; its base keeps the shared ones.
+fn own_bytes(state: &Path, spare: &Spare) -> Result<u64> {
+    let workload = workspace::workload(state, &spare.run)?;
+    let charged = quota::usage(&workload).unwrap_or(spare.bytes);
+    Ok(charged.saturating_sub(recorded_sharing(state, spare)?.unwrap_or(0)))
+}
+
 /// The quota projects of ready spares and the bytes each shares with its base.
 /// The caller holds the storage gate, so neither can leave meanwhile.
 pub(super) fn shared_projects(state: &Path) -> Result<HashMap<u32, u64>> {
@@ -609,10 +682,7 @@ pub(super) fn shared_projects(state: &Path) -> Result<HashMap<u32, u64>> {
         if !is_ready(state, &spare)? || !base.join("ready.json").exists() {
             continue;
         }
-        let control = workspace::directory(state, &spare.run)?;
-        let shared = std::fs::read_to_string(control.join(SHARED))
-            .ok()
-            .and_then(|bytes| bytes.parse().ok());
+        let shared = recorded_sharing(state, &spare)?;
         let workload = workspace::workload(state, &spare.run)?;
         let project = std::fs::File::open(&workload)
             .map_err(Error::from)
@@ -945,6 +1015,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_least_used_spares_that_help_leave_for_a_start() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let [used, unused, kept] = ["a", "b", "c"].map(spare);
+        for entry in [&used, &unused, &kept] {
+            record(state, entry, true).await;
+        }
+        let order = |spare: &Spare| u64::from(spare.key == used.key);
+        let leaving = |needed, other| {
+            withdraw_covering(state, needed, other, Some(&kept.key), order)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.spare.run)
+                .collect::<Vec<_>>()
+        };
+
+        // Together they own 2 MiB, so 3 MiB needs help from elsewhere.
+        assert!(leaving(3 * disk::MIB, 0).is_empty());
+        assert_eq!(leaving(disk::MIB, 0), std::slice::from_ref(&unused.run));
+        assert_eq!(
+            leaving(3 * disk::MIB, disk::MIB),
+            [unused.run.clone(), used.run.clone()]
+        );
+
+        // Blocks that the base still holds are not freed.
+        let control = workspace::directory(state, &used.run).unwrap();
+        std::fs::write(control.join(SHARED), disk::MIB.to_string()).unwrap();
+        assert!(leaving(2 * disk::MIB, 0).is_empty());
+    }
+
+    #[tokio::test]
     async fn a_miss_names_what_the_ready_spare_lacks() {
         let root = tempfile::tempdir().unwrap();
         let state = root.path();
@@ -979,12 +1080,12 @@ mod tests {
         let owner = crate::file_lock::exclusive(&control(&building).join(OWNER), "busy").unwrap();
         std::fs::write(control(&claimed).join(ADOPTED_BY), b"claimant").unwrap();
 
-        assert!(!discard_unclaimed(state, None).await.unwrap());
+        assert!(!discard_unclaimed(state).await.unwrap());
         assert_eq!(files(state).unwrap().len(), 2);
 
         // The lock ends with its builder, including after a crash.
         drop(owner);
-        assert!(discard_unclaimed(state, None).await.unwrap());
+        assert!(discard_unclaimed(state).await.unwrap());
         assert!(!control(&building).exists());
         assert!(control(&claimed).exists());
     }
@@ -1012,10 +1113,10 @@ mod tests {
             controls.push(control);
         }
 
-        assert!(discard_unclaimed(state, None).await.unwrap());
+        assert!(discard_unclaimed(state).await.unwrap());
         assert!(files(state).unwrap().is_empty());
         assert!(controls.iter().all(|control| !control.exists()));
-        assert!(!discard_unclaimed(state, None).await.unwrap());
+        assert!(!discard_unclaimed(state).await.unwrap());
     }
 
     #[tokio::test]
@@ -1056,7 +1157,7 @@ mod tests {
         assert!(claimable(&state, &run, &ready.key).unwrap());
         std::fs::rename(&workload, &claimed).unwrap();
 
-        discard_unclaimed(&state, None).await.unwrap();
+        discard_unclaimed(&state).await.unwrap();
         assert!(!target.join("quota-owner.json").exists());
         assert!(claimable(&state, &run, &ready.key).unwrap());
         assert!(super::claim(&state, &run, &ready.key).await.unwrap());

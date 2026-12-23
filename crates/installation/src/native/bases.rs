@@ -608,6 +608,15 @@ impl Bases {
         self.trim(u64::MAX, needed, keep).await
     }
 
+    /// What evicting every unused base except `keep` could free.
+    pub(super) async fn unused_bytes(&self, keep: Option<&str>) -> Result<u64> {
+        let (_, unused) = self.unpinned_entries().await?;
+        Ok(unused
+            .iter()
+            .filter(|entry| keep != Some(entry.name.as_str()))
+            .fold(0, |total, entry| total.saturating_add(entry.reclaimable)))
+    }
+
     /// Least recently used bases that together record `needed` bytes, or none.
     async fn covering(&self, needed: u64, keep: Option<&str>) -> Result<Vec<String>> {
         let mut freed = 0u64;

@@ -705,13 +705,20 @@ impl Controller {
         }))
     }
 
-    /// Caller holds the storage gate. Stops background copies and downloads, then
-    /// removes every spare except the one this start will claim.
-    async fn release_prepared_environments(&self, keep: Option<&str>) -> Result<bool> {
-        let stopped = self.base_warmer.yield_space().await
-            | crate::project_archives::stop_prefetch(&self.state).await?;
-        let discarded = super::super::spares::discard_unclaimed(&self.state, keep).await?;
-        Ok(stopped || discarded)
+    /// Returns whether a background copy or download gave its space back.
+    async fn stop_background_copies(&self) -> Result<bool> {
+        Ok(self.base_warmer.yield_space().await
+            | crate::project_archives::stop_prefetch(&self.state).await?)
+    }
+
+    /// Caller holds the storage gate. Removes the least used spares that free
+    /// `needed` bytes, never the one this start will claim, and none when the
+    /// `other` reclaimable bytes would still leave the start refused.
+    async fn release_spares(&self, needed: u64, other: u64, keep: Option<&str>) -> Result<bool> {
+        let withdrawn = self
+            .base_warmer
+            .withdraw_covering(&self.bases(), needed, other, keep)?;
+        Ok(super::super::spares::discard(&self.state, withdrawn).await)
     }
 
     /// Ceilings are not preallocated reservations. Charge actual retained
@@ -821,7 +828,6 @@ impl Controller {
         };
         let load_usage = || disk::committed_usage_async(&self.data, &self.state, active.clone());
         let mut usage = load_usage().await?;
-        let growth = disk::available(limit, usage.used_with_uncovered_preparations());
         let policy = storage::policy::for_node(&plan["storage"]["policy"])?;
         let physical_need = incoming.saturating_add(disk::METADATA_RESERVE);
         let shortfall = |usage: disk::Usage| {
@@ -850,13 +856,33 @@ impl Controller {
             }
         };
         let mut missing = shortfall(usage).await?;
-        if (incoming > growth || missing > 0)
-            && self
-                .release_prepared_environments(spare_key.as_deref())
-                .await?
-        {
-            usage = load_usage().await?;
-            missing = shortfall(usage).await?;
+        let needed = |usage: disk::Usage, missing: u64| {
+            let growth = disk::available(limit, usage.used_with_uncovered_preparations());
+            missing.max(incoming.saturating_sub(growth))
+        };
+        if needed(usage, missing) > 0 {
+            let mut released = self.stop_background_copies().await?;
+            loop {
+                if released {
+                    usage = load_usage().await?;
+                    missing = shortfall(usage).await?;
+                }
+                let needed = needed(usage, missing);
+                if needed == 0 {
+                    break;
+                }
+                let other = self
+                    .bases()
+                    .unused_bytes(base_key.as_deref())
+                    .await?
+                    .saturating_add(crate::project_archives::reclaimable(&self.data).await?);
+                released = self
+                    .release_spares(needed, other, spare_key.as_deref())
+                    .await?;
+                if !released {
+                    break;
+                }
+            }
         }
         if missing > 0 {
             // Cache allocation can be shared with retained reflink clones.
@@ -896,36 +922,33 @@ impl Controller {
             ));
         }
         if let Some(active) = &active {
-            let admitted = self
+            let mut admitted = self
                 .check_start_allowance(plan, incoming, usage, active.clone())
                 .await;
-            if let Err(mut refusal) = admitted {
-                // Prepared environments and unused bases never outrank a grant.
-                let released = self
-                    .release_prepared_environments(spare_key.as_deref())
-                    .await?;
-                let mut fits = false;
-                if released {
-                    usage = load_usage().await?;
-                    match self
-                        .check_start_allowance(plan, incoming, usage, active.clone())
-                        .await
-                    {
-                        Ok(()) => fits = true,
-                        Err(error) => refusal = error,
-                    }
-                }
-                if !fits {
-                    let needed = refusal.disk_shortfall_bytes.unwrap_or(u64::MAX);
-                    let keep = base_key.as_deref();
-                    if self.bases().trim_covering(needed, keep).await? == 0 {
-                        return Err(refusal);
-                    }
-                    usage = load_usage().await?;
-                    self.check_start_allowance(plan, incoming, usage, active.clone())
+            // Prepared environments and unused bases never outrank a grant.
+            let mut released = admitted.is_err() && self.stop_background_copies().await?;
+            while let Err(refusal) = &admitted {
+                let needed = refusal.disk_shortfall_bytes.unwrap_or(u64::MAX);
+                if !released {
+                    let unused = self.bases().unused_bytes(base_key.as_deref()).await?;
+                    released = self
+                        .release_spares(needed, unused, spare_key.as_deref())
                         .await?;
                 }
+                if !released {
+                    let keep = base_key.as_deref();
+                    released = self.bases().trim_covering(needed, keep).await? > 0;
+                }
+                if !released {
+                    break;
+                }
+                usage = load_usage().await?;
+                admitted = self
+                    .check_start_allowance(plan, incoming, usage, active.clone())
+                    .await;
+                released = false;
             }
+            admitted?;
         }
         Ok(PreparationSpace {
             incoming,

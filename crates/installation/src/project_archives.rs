@@ -291,7 +291,8 @@ async fn reclaim(root: &Path, needed: u64) -> Result<u64> {
     reclaim_except(root, needed, &[]).await
 }
 
-async fn reclaim_except(root: &Path, needed: u64, keep: &[String]) -> Result<u64> {
+/// Cached archives that nothing pins, with their size, oldest first.
+async fn unpinned(root: &Path, keep: &[String]) -> Result<Vec<(PathBuf, u64)>> {
     use std::os::unix::fs::MetadataExt;
     let directory = root.join("project-archives");
     crate::skills::private_dir(&directory).await?;
@@ -317,8 +318,23 @@ async fn reclaim_except(root: &Path, needed: u64, keep: &[String]) -> Result<u64
         }
     }
     files.sort_by_key(|(modified, _, _)| *modified);
+    Ok(files
+        .into_iter()
+        .map(|(_, path, bytes)| (path, bytes))
+        .collect())
+}
+
+/// What `reclaim_for_foreground` could take from the archive cache.
+pub(crate) async fn reclaimable(root: &Path) -> Result<u64> {
+    let archives = unpinned(root, &[]).await?;
+    Ok(archives
+        .iter()
+        .fold(0, |total, (_, bytes)| total.saturating_add(*bytes)))
+}
+
+async fn reclaim_except(root: &Path, needed: u64, keep: &[String]) -> Result<u64> {
     let mut reclaimed = 0u64;
-    for (_, path, bytes) in files {
+    for (path, bytes) in unpinned(root, keep).await? {
         if reclaimed >= needed {
             break;
         }

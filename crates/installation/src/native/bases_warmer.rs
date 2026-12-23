@@ -8,7 +8,7 @@ use super::{
     bases::{Bases, BuildAdmission, CATALOGUE_MIB, Evicted, Eviction, Ready, base_sizes},
     capacity::Capacity,
     disk,
-    spares::{self, Spare, SpareUse},
+    spares::{self, Spare, SpareUse, Withdrawn},
 };
 use crate::{
     error::{Error, Result},
@@ -154,6 +154,12 @@ impl Ranks {
             return Some(OBSOLETE);
         }
         (own < demand).then_some(own.saturating_add(1))
+    }
+
+    /// Least useful first, when space must be found regardless of rank.
+    fn eviction_order(&self, spare: &Spare) -> u64 {
+        self.evictable(&spare.projects, u64::MAX)
+            .unwrap_or(u64::MAX)
     }
 }
 
@@ -361,8 +367,23 @@ impl Warmer {
         self.interrupt().await
     }
 
-    /// Give back every prepared environment in the background. Unused bases go
-    /// at a later refusal, and only when they can cover the `needed` bytes.
+    /// Caller holds the storage gate. Withdraw the least used environments that
+    /// help to free `needed` bytes, next to `other` bytes from elsewhere.
+    pub(super) fn withdraw_covering(
+        &self,
+        bases: &Bases,
+        needed: u64,
+        other: u64,
+        keep: Option<&str>,
+    ) -> Result<Vec<Withdrawn>> {
+        let ranks = self.queue().ranks.clone();
+        spares::withdraw_covering(&bases.state, needed, other, keep, |spare| {
+            ranks.eviction_order(spare)
+        })
+    }
+
+    /// Give back prepared environments in the background when that can free
+    /// the `needed` bytes. Unused bases go at a later refusal.
     pub(super) fn relieve(self: &Arc<Self>, bases: Bases, needed: u64, stop: CancellationToken) {
         {
             let mut queue = self.queue();
@@ -388,7 +409,8 @@ impl Warmer {
         while !stop.is_cancelled() {
             match storage_gate(bases, "") {
                 Ok(owner) => {
-                    let withdrawn = spares::withdraw_where(&bases.state, |_| true)?;
+                    let unused = bases.unused_bytes(None).await?;
+                    let withdrawn = self.withdraw_covering(bases, needed, unused, None)?;
                     let mut evicted = Evicted::default();
                     if withdrawn.is_empty() {
                         evicted = bases.evict_covering(needed).await?;
@@ -840,9 +862,8 @@ impl Warmer {
         } else {
             self.room(bases, gate.limit, &policy).await?
         };
-        let withdrawn = spares::withdraw_excess(&bases.state, room, |spare| {
-            ranks.evictable(&spare.projects, u64::MAX).unwrap_or(0)
-        })?;
+        let withdrawn =
+            spares::withdraw_excess(&bases.state, room, |spare| ranks.eviction_order(spare))?;
         let _deleting = self.deleting();
         drop(gate);
         let state = bases.state.clone();

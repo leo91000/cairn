@@ -135,7 +135,7 @@ active. With five projects, none of 46 observed first starts found a spare.
   and of physical space after the reserve, in-flight copies and, once the manager
   negotiated active allowances, the unused part of every active grant. Spares are charged their full logical size, as XFS
   charges their quota. A new one is admitted only while all of them stay within a
-  quarter of that room, and only with a quarter of the free inodes. Later grants
+  quarter of that room, and only when it needs no more than a quarter of the free inodes itself. Later grants
   can shrink the room: the least used spares go once they hold more than remains.
 - **Ranked by use.** The controller remembers when each set of projects last
   started here and at which size, in `native-base-demand.json`, by a digest of
@@ -153,8 +153,10 @@ active. With five projects, none of 46 observed first starts found a spare.
   It stops as soon as a conversation downloads an archive of its own.
 - **First to leave.** An initial seed or a cold archive that does not fit stops the
   running copy or prefetch and pauses preparation for five minutes. A start or a
-  grant that the controller cannot fit also removes every unclaimed spare, then
-  unused bases when they can cover the shortfall. While conversations run, a new
+  grant that the controller cannot fit also removes spares, least used first,
+  until they free what is missing, then unused bases. Neither goes when all
+  that could be reclaimed would still leave it refused. Only bytes that a spare
+  does not share with its base count as freed. While conversations run, a new
   base may take only a quarter of the room. Budget changes and restarts also
   remove the spares. The manager's growth reply tells the node when a queued start
   waits for its disk space, which also stops the copy or prefetch.

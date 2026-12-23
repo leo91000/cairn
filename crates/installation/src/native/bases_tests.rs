@@ -758,7 +758,7 @@ async fn a_base_makes_way_with_its_spare_only_when_that_is_known_to_help() {
 }
 
 #[tokio::test]
-async fn deferred_growth_removes_every_unclaimed_spare_in_the_background() {
+async fn deferred_growth_removes_spares_in_the_background_when_that_helps() {
     let (_root, bases, archive, policy) = fixture().await;
     let archives = std::slice::from_ref(&archive);
     let stop = CancellationToken::new();
@@ -789,10 +789,17 @@ async fn deferred_growth_removes_every_unclaimed_spare_in_the_background() {
     assert!(!super::spares::any(&bases.state).unwrap());
     super::spares::record_ready(&bases.state, &ready).await;
 
-    // Growth decides under the gate, so removal waits until it is released.
-    let growth = disk::lock(&bases.state).await.unwrap();
+    // A request that nothing here can satisfy leaves the spare in place.
     let warmer = std::sync::Arc::new(super::bases_warmer::Warmer::default());
     warmer.relieve(bases.clone(), u64::MAX, stop.clone());
+    tokio::time::timeout(std::time::Duration::from_secs(20), warmer.wait_idle())
+        .await
+        .unwrap();
+    assert!(super::spares::is_prepared(&bases.state, &ready.key).unwrap());
+
+    // Growth decides under the gate, so removal waits until it is released.
+    let growth = disk::lock(&bases.state).await.unwrap();
+    warmer.relieve(bases.clone(), 1, stop.clone());
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(super::spares::is_prepared(&bases.state, &ready.key).unwrap());
     drop(growth);

@@ -883,9 +883,12 @@ impl Prefetch<'_> {
             Err(error) => return Err(error),
         };
         let room = await_preparation(stop, budget()).await? / crate::native::ROOM_SHARE;
+        // A new node has had no conversation that would have created this.
+        let runs = self.root.join("runs");
+        tokio::fs::create_dir_all(&runs).await?;
         let staging = tempfile::Builder::new()
             .prefix(crate::native::disk::SEED_TEMP_PREFIX)
-            .tempdir_in(self.root.join("runs"))?;
+            .tempdir_in(&runs)?;
         let per_zip = archive_overhead(crate::native::disk::archive_allocation_unit(
             staging.path(),
         )?)?;

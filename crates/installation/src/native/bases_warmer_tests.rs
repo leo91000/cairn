@@ -224,9 +224,7 @@ impl Node {
     async fn finish(self) {
         self.stop.cancel();
         self.settle().await;
-        spares::discard_unclaimed(&self.bases.state, None)
-            .await
-            .unwrap();
+        spares::discard_unclaimed(&self.bases.state).await.unwrap();
         self.bases.trim(0, u64::MAX, None).await.unwrap();
         for name in [
             "native-accounting.json",
@@ -293,9 +291,7 @@ async fn kernel_small_node_repeats_the_size_of_its_last_start() {
     let started = ready(&first);
 
     // The base replaces a lost spare even after its archive left the cache.
-    spares::discard_unclaimed(&node.bases.state, None)
-        .await
-        .unwrap();
+    spares::discard_unclaimed(&node.bases.state).await.unwrap();
     std::fs::remove_file(first.path(&node.bases.data)).unwrap();
     catalogue(&first).await;
     let restored = ready(&first);

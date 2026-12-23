@@ -2992,7 +2992,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         &serde_json::to_vec(&json!({ "data": data }))?,
     )
     .await?;
-    super::spares::discard_unclaimed(&state, None).await?;
+    super::spares::discard_unclaimed(&state).await?;
     let identity = Arc::new(systemd::identity().await?);
     private_dir(&state.join("roots")).await?;
     let mut interrupted = Vec::new();
