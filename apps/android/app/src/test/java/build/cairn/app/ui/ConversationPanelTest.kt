@@ -2,7 +2,6 @@ package build.cairn.app.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -132,7 +131,7 @@ class ConversationPanelTest {
         MaterialTheme {
             ConversationPanel(
                 title = "Notes de version",
-                status = "Nova · Prêt",
+                status = "Prêt · Nova",
                 agent = "Nova",
                 agentKey = "nova",
                 working = false,
@@ -164,7 +163,7 @@ class ConversationPanelTest {
         compose.openPanelTab("Messages 2")
         compose.onNodeWithText("Première demande").assertIsDisplayed()
         compose.onNodeWithText("Les fichiers").assertDoesNotExist()
-        compose.onNodeWithText("Nova · Prêt").assertIsDisplayed()
+        compose.onNodeWithText("Prêt · Nova").assertIsDisplayed()
         compose.openPanelTab("Résumé")
         compose.onNodeWithText("Le résumé").assertIsDisplayed()
     }
@@ -329,7 +328,7 @@ class ConversationPanelTest {
                 CairnTheme {
                     ConversationPanel(
                         "Un titre très long ".repeat(5).trim(),
-                        "Agent principal · Projet au nom long · Attente programmée",
+                        "Échec · Agent principal · Projet au nom long",
                         "Nova",
                         "nova",
                         false,
@@ -475,29 +474,33 @@ class ConversationPanelTest {
     @Test
     @Config(qualifiers = "w360dp-h740dp-port-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun largeTextKeepsTheNamesOfTilesAndTabsWhole() {
-        val names = listOf("Partager", "Forker", "Pause", "Arrêter")
+    fun namesOfTilesAndTabsStayWholeAtEveryTextSize() {
+        val tiles = listOf("Partager", "Forker", "Reprendre", "Arrêter")
+        val tabs = listOf("Résumé", "Fichiers", "Messages")
+        var scale by mutableStateOf(1f)
         compose.setContent {
-            CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
+            CompositionLocalProvider(LocalDensity provides Density(1f, scale)) {
                 CairnTheme {
-                    Column(Modifier.padding(horizontal = 18.dp)) {
-                        SignalTabs(
-                            listOf("Résumé", "Fichiers", "Messages").map { SignalTab(it, it) },
-                            "Résumé",
-                        ) {}
-                        SignalTiles(buildList { names.forEach { addTile(it, CairnIcons.Stop) {} } })
+                    // The drawer's own width on this screen, with its padding.
+                    Column(Modifier.width(295.dp)) {
+                        SignalTabs(tabs.map { SignalTab(it, it) }, "Résumé") {}
+                        SignalTiles(buildList { tiles.forEach { addTile(it, CairnIcons.Stop) {} } })
                     }
                 }
             }
         }
-        (names + listOf("Résumé", "Fichiers", "Messages")).forEach { name ->
-            val layouts = mutableListOf<TextLayoutResult>()
-            compose.onNodeWithText(name, useUnmergedTree = true).performSemanticsAction(
-                SemanticsActions.GetTextLayoutResult
-            ) {
-                it(layouts)
+        listOf(1f, 1.15f, 1.29f, 1.5f, 2f).forEach { size ->
+            compose.runOnIdle { scale = size }
+            compose.waitForIdle()
+            (tiles + tabs).forEach { name ->
+                val layouts = mutableListOf<TextLayoutResult>()
+                compose.onNodeWithText(name, useUnmergedTree = true).performSemanticsAction(
+                    SemanticsActions.GetTextLayoutResult
+                ) {
+                    it(layouts)
+                }
+                assertEquals("$name breaks at $size", 1, layouts.single().lineCount)
             }
-            assertEquals("$name breaks", 1, layouts.single().lineCount)
         }
     }
 }

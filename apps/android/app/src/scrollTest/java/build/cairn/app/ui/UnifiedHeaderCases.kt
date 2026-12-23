@@ -519,9 +519,9 @@ abstract class UnifiedHeaderCases {
                 waitDescription("Panneau de la conversation")
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 waitText("Chargement de la conversation…")
-                compose.onNodeWithText("Agent principal · Cairn · Prêt").assertDoesNotExist()
+                compose.onNodeWithText("Prêt · Agent principal · Cairn").assertDoesNotExist()
                 release.countDown()
-                waitText("Agent principal · Cairn · Prêt")
+                waitText("Prêt · Agent principal · Cairn")
             } finally {
                 release.countDown()
                 runCatching { vm.api.closeStreams() }

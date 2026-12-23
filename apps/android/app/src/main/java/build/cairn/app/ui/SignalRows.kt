@@ -22,9 +22,12 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /*
@@ -32,7 +35,7 @@ import androidx.compose.ui.unit.dp
  * with a segmented control where one page holds several of them.
  */
 
-private const val MAX_TAB_SCALE = 1.3f
+private const val MIN_TAB_TEXT = 0.5f
 
 internal data class SignalTab<T>(val value: T, val label: String, val count: String? = null)
 
@@ -43,12 +46,42 @@ internal fun <T> SignalTabs(
     modifier: Modifier = Modifier,
     select: (T) -> Unit,
 ) {
-    // The tabs share one line: past this size their names would break inside a word.
-    val style = MaterialTheme.typography.labelLarge
-    val shrink = (MAX_TAB_SCALE / LocalDensity.current.fontScale).coerceAtMost(1f)
+    val style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+    BoxWithConstraints(modifier) {
+        // The tabs share one line: their names shrink rather than break inside a word.
+        val room = maxWidth / tabs.size - 11.dp
+        val shrink = (room / widestLine(tabs.map { it.label }, style)).coerceIn(MIN_TAB_TEXT, 1f)
+        SignalTabRow(
+            tabs,
+            selected,
+            style.copy(
+                fontSize = style.fontSize * shrink,
+                lineHeight = style.lineHeight * shrink,
+            ),
+            select,
+        )
+    }
+}
+
+/** The width of the longest of [texts] on one line. */
+@Composable
+private fun widestLine(texts: List<String>, style: TextStyle): Dp {
+    val measurer = rememberTextMeasurer()
+    val widest = texts.maxOf {
+        measurer.measure(it, style, softWrap = false, maxLines = 1).size.width
+    }
+    return with(LocalDensity.current) { widest.toDp() }.coerceAtLeast(1.dp)
+}
+
+@Composable
+private fun <T> SignalTabRow(
+    tabs: List<SignalTab<T>>,
+    selected: T,
+    style: TextStyle,
+    select: (T) -> Unit,
+) {
     Row(
-        modifier
-            .fillMaxWidth()
+        Modifier.fillMaxWidth()
             .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(26.dp))
             .padding(4.dp)
             .height(IntrinsicSize.Min)
@@ -73,12 +106,7 @@ internal fun <T> SignalTabs(
             ) {
                 Text(
                     listOfNotNull(tab.label, tab.count).joinToString(" "),
-                    style =
-                        style.copy(
-                            fontSize = style.fontSize * shrink,
-                            lineHeight = style.lineHeight * shrink,
-                        ),
-                    fontWeight = FontWeight.SemiBold,
+                    style = style,
                     color =
                         if (chosen) MaterialTheme.colorScheme.onSurface
                         else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -191,7 +219,7 @@ internal fun SignalRow(
 
 /** The line between two rows, clear of their marks. */
 @Composable
-internal fun RowDivider(start: androidx.compose.ui.unit.Dp = 52.dp) {
+internal fun RowDivider(start: Dp = 52.dp) {
     HorizontalDivider(
         Modifier.padding(start = start),
         color = MaterialTheme.colorScheme.outlineVariant,
@@ -216,18 +244,22 @@ internal fun MutableList<SignalTile>.addTile(
     add(SignalTile(label, icon, enabled, danger, onClick))
 }
 
-/** Square shortcuts side by side, two by two once large text needs the width. */
+/** Square shortcuts side by side, two by two when their names need the width. */
 @Composable
 internal fun SignalTiles(tiles: List<SignalTile>) {
     if (tiles.isEmpty()) return
-    val columns = if (LocalDensity.current.fontScale >= 1.3f) 2 else tiles.size
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        tiles.chunked(columns).forEach { row ->
-            Row(
-                Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                row.forEach { SignalTileButton(it) }
+    val style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+    BoxWithConstraints {
+        val room = (maxWidth - 8.dp * (tiles.size - 1)) / tiles.size - 5.dp
+        val columns = if (widestLine(tiles.map { it.label }, style) > room) 2 else tiles.size
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            tiles.chunked(columns).forEach { row ->
+                Row(
+                    Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    row.forEach { SignalTileButton(it) }
+                }
             }
         }
     }

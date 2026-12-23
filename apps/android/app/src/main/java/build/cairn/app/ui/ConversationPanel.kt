@@ -61,7 +61,7 @@ internal enum class PanelTab {
 @Composable
 internal fun ConversationPanel(
     title: String,
-    /** Who works on it, where, and what is happening. */
+    /** What is happening, then who works on it and where. */
     status: String,
     agent: String,
     agentKey: String,

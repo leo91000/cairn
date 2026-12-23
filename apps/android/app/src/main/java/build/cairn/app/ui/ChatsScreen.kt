@@ -1571,9 +1571,8 @@ internal fun ChatPage(
                         status =
                             if (opening) "Chargement de la conversation…"
                             else
-                                listOfNotNull(
-                                        agentName,
-                                        headerProject,
+                            // What is happening comes first: the line may be cut short.
+                            listOfNotNull(
                                         when {
                                             wakeup != null ->
                                                 waitStatus(wakeup, rememberNow(wakeup.id))
@@ -1581,6 +1580,8 @@ internal fun ChatPage(
                                             conversation.working -> "Au travail"
                                             else -> "Prêt"
                                         },
+                                        agentName,
+                                        headerProject,
                                     )
                                     .joinToString(" · "),
                         agent = agentName,
