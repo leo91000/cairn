@@ -305,6 +305,27 @@ async function main() {
       return
     }
 
+    // A document viewer of another site, which gets its own process. Its host is used
+    // nowhere else: a page blocked earlier may still hold the process of `localhost`.
+    if (req.url === '/viewer') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><title>Viewer</title><iframe src="http://viewer.localhost:${req.socket.localPort}/generated-pdfs"></iframe>`)
+      return
+    }
+
+    // A site whose service worker answers for its documents.
+    if (req.url === '/worker/sw.js') {
+      res.writeHead(200, { 'content-type': 'text/javascript' })
+      res.end('onactivate = event => event.waitUntil(clients.claim()); onfetch = event => event.respondWith(fetch(event.request))')
+      return
+    }
+
+    if (req.url === '/worker/page') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>Installed app</title><button onclick="document.body.append(Object.assign(document.createElement(\'iframe\'), { src: \'/facture.pdf?in=worker\' }))">View</button><script>navigator.serviceWorker.register("/worker/sw.js"); navigator.serviceWorker.oncontrollerchange = () => { document.title = "Controlled" }</script>')
+      return
+    }
+
     if (req.url === '/embedded-pdfs') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       res.end('<!doctype html><title>Invoices</title><iframe src="/facture.pdf?in=iframe"></iframe><embed src="/facture.pdf?in=embed" type="application/pdf"><object data="/facture.pdf?in=object" type="application/pdf"></object><button id="popup" onclick="window.open(\'/whoami\', \'signin\', \'width=500,height=400\')">Sign in</button>')
@@ -1274,6 +1295,25 @@ async function main() {
       const previewFile = preview.result?.structuredContent?.downloads?.[0]
       assert.equal(previewFile?.state, 'completed', `PDF of a script is saved: ${JSON.stringify(preview)}`)
       assert.equal(await readFile(previewFile.path, 'utf8'), '%PDF-1.4 blob')
+
+      // The same holds in a frame of another site and behind a service worker.
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/viewer` } })
+      await session1.rpc('tools/call', { name: 'browser_wait', arguments: { text: 'Open the app', timeoutMs: 5000 } })
+      const viewer = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
+      const generateRef = viewer.result?.structuredContent?.elements?.find(element => element.label === 'Generate')?.ref
+      const framedInvoice = await session1.rpc('tools/call', { name: 'browser_click', arguments: { ref: generateRef } })
+      assert.deepEqual(framedInvoice.result?.structuredContent?.downloads?.map(item => item.state), ['completed'], `PDF in a frame of another site is saved: ${JSON.stringify(framedInvoice)}`)
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/worker/page` } })
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        const title = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.title' } })
+        if (title.result?.structuredContent?.result === 'Controlled')
+          break
+        await new Promise(resolve => setTimeout(resolve, 100))
+      }
+
+      const worked = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: 'button' } })
+      assert.deepEqual(worked.result?.structuredContent?.downloads?.map(item => item.state), ['completed'], `PDF behind a service worker is saved: ${JSON.stringify(worked)}`)
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/generated-pdfs` } })
 
       // Neither a form nor a server redirect to an application leaves the page or holds it.
       for (const selector of ['#mail', '#app', '#generate']) {

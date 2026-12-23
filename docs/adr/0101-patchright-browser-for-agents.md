@@ -114,8 +114,9 @@ earlier headless Chromium, whose user agent announces `HeadlessChrome`:
     addresses, for the first page of a new tab.
 - Chrome shows only a placeholder for a PDF inside a page. Its response is made a
   download before Chrome reads it (DevTools `Fetch`, documents only), so nothing is
-  requested twice. A PDF the page generated, or one in an `<embed>`, is saved after
-  the action.
+  requested twice. When DevTools does not see that response (a service worker
+  answered, the page generated the file, or it is in an `<embed>`), the file is
+  found after the action, from the placeholder or the element, and read again.
 - Chrome exits with its last tab, which would sign the agent out of sites that use
   session cookies: closing the last tab leaves a blank one.
 - Without Xvfb (possible on a native node), Chrome runs headless and
