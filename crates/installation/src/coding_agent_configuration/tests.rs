@@ -118,7 +118,11 @@ fn managed_settings_are_refused_before_launch_and_errors_do_not_echo_values() {
         ),
         (
             Provider::Opencode,
-            json!({ "compaction": { "auto": true } }),
+            json!({ "compaction": { "auto": "true" } }),
+        ),
+        (
+            Provider::Opencode,
+            json!({ "compaction": { "prune": true } }),
         ),
         (Provider::Opencode, json!({ "plugin": ["untrusted"] })),
         (Provider::Opencode, json!({ "plugins": ["untrusted"] })),
@@ -334,6 +338,20 @@ fn native_configuration_cannot_launch_callbacks_or_replace_managed_claude_enviro
         .to_string();
         assert!(!error.contains("private-test-value"));
         assert!(plan.get("nativeSettings").is_none());
+    }
+}
+
+#[test]
+fn opencode_automatic_compaction_preferences_reach_the_launch_plan() {
+    for auto in [true, false] {
+        let mut plan = json!({ "provider": "opencode" });
+        let document = json!({ "compaction": { "auto": auto, "buffer": "25%" } });
+        apply(
+            &mut plan,
+            &json!({ "provider": "opencode", "document": document.to_string() }),
+        )
+        .unwrap();
+        assert_eq!(plan["opencodeConfig"]["compaction"], document["compaction"]);
     }
 }
 

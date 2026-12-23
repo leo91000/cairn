@@ -211,7 +211,7 @@ fn needs_continuation(messages: &[Value], legacy_v1: bool) -> bool {
     let has_v2_turn_marker = messages
         .iter()
         .take_while(|row| text(row, "type") != "user")
-        .any(|row| matches!(text(row, "type"), "synthetic" | "idle"));
+        .any(|row| matches!(text(row, "type"), "synthetic" | "compaction" | "idle"));
     let pure_legacy_v1 = legacy_v1 && !has_v2_turn_marker;
     let mut seen_failed_or_interrupted = false;
     for row in messages {
@@ -236,7 +236,9 @@ fn needs_continuation(messages: &[Value], legacy_v1: bool) -> bool {
                 return pure_legacy_v1;
             }
             "assistant" if row["finish"] == "length" => return true,
-            "synthetic" => return true,
+            // The server can stop between a compaction checkpoint and the
+            // next step. Resume the existing input without submitting it again.
+            "synthetic" | "compaction" => return true,
             _ => {}
         }
     }
@@ -403,6 +405,17 @@ fn native_error(error: &Value, native: bool) -> Error {
             "OpenCode authentication failed. Check the model provider and replace its API key in Connections.",
         );
     }
+    if category == "output-limit" {
+        return Error::bad_gateway(
+            "OpenCode reached the output limit after continuing the response. Ask for a shorter answer or split the request into smaller steps.",
+        );
+    }
+    if category == "compaction.failed" {
+        return Error::bad_gateway(
+            "OpenCode could not compact this conversation. Start a new conversation with a shorter summary of the task.",
+        );
+    }
+
     let detail = error["message"]
         .as_str()
         .or(error["data"]["message"].as_str());
@@ -413,6 +426,14 @@ fn native_error(error: &Value, native: bool) -> Error {
         return super::disk_error();
     }
     let message = match status {
+        Some(400)
+            if detail.is_some_and(|message| {
+                message.contains("exceeds the model context limit")
+                    || message.contains("maximum context length")
+            }) =>
+        {
+            "The request and reserved response exceed the model's context window. Start a shorter conversation or choose a model with a larger context window."
+        }
         Some(400)
             if detail.is_some_and(|message| {
                 message.contains("This Go model requires Global regions.")
@@ -912,7 +933,7 @@ impl Turn<'_> {
     fn observe_user(&self, info: &Value) -> Result<()> {
         if self.receipt.unexpected_user(info) {
             return Err(Error::bad_gateway(
-                "OpenCode created an unsupported continuation. Automatic compaction is disabled for this integration. Start a new conversation; working files were preserved.",
+                "OpenCode created an unsupported continuation. The new user message could not be matched to a Cairn submission. Working files were preserved. Start a new conversation.",
             ));
         }
         Ok(())
@@ -1459,7 +1480,7 @@ impl Turn<'_> {
             // The transcript is newest first. An earlier execution's
             // answer or idle marker cannot complete a later notification.
             let latest_work = turn
-                .split(|row| row["type"] == "synthetic")
+                .split(|row| matches!(text(row, "type"), "synthetic" | "compaction"))
                 .next()
                 .unwrap_or_default();
             let terminal = latest_work.iter().find(|row| row["type"] == "idle");
@@ -1475,12 +1496,7 @@ impl Turn<'_> {
                 .filter(|error| !error.is_null())
                 .find(|error| !interrupted || error["type"] != "aborted");
             if let Some(error) = error {
-                if error["type"] == "output-limit" && current == Some(wire) {
-                    return Err(Error::bad_gateway(
-                        "OpenCode exhausted its output limit continuations.",
-                    ));
-                }
-                if recovering || current != Some(wire) {
+                if current != Some(wire) || (recovering && error["type"] != "output-limit") {
                     return Ok(false);
                 }
                 return Err(native_error(error, self.plan["backend"] == "native"));
@@ -1716,7 +1732,11 @@ async fn execute(
     if !native["compaction"].is_object() {
         native["compaction"] = json!({});
     }
-    native["compaction"]["auto"] = false.into();
+    // V2 keeps the submitted user row and writes a separate compaction
+    // checkpoint in the same session. Respect an explicit profile opt-out.
+    if native["compaction"]["auto"].is_null() {
+        native["compaction"]["auto"] = true.into();
+    }
     native["compaction"]["background"] = false.into();
     native["compaction"]["prune"] = false.into();
     if native["permission"].is_null() {
