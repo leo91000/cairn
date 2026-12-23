@@ -146,6 +146,9 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
     prefetch().await.unwrap()?;
     assert!(requests.try_recv().is_err());
     assert!(staging_tree(&data).is_none());
+    // Nor does the refusal invalidate what the manager has observed.
+    let generation = disk::independent_storage_generation(&state);
+    assert_eq!(generation.as_deref(), Some(""));
 
     // A conversation's own transfer takes over at once.
     available.store(512 * disk::MIB, Ordering::Relaxed);

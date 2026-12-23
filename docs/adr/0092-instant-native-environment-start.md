@@ -123,9 +123,12 @@ one on every catalogue refresh and prepared nothing while a conversation was
 active. With five projects, none of 46 observed first starts found a spare.
 
 - **One stable spare per project.** Every project in the node's catalogue gets a
-  spare while space allows. A catalogue refresh leaves ready spares alone. A
-  claimed spare is replaced after its start was submitted. When a project's
-  revision moves, the new base and spare are prepared before the old spare goes.
+  spare while space allows, on nodes with at least a 32 GiB disk budget; smaller
+  nodes prepare the size of the last start. A catalogue refresh leaves ready
+  spares alone. A claimed spare is replaced after its start was submitted. When a
+  project's revision moves, the new base and spare are prepared before the old
+  spare goes. Conversations over several projects get a spare after their first
+  start; a moved revision replaces it at their next one.
 - **Bounded by space, not by a count.** Room is what remains of the node's budget
   and of physical space after the reserve, in-flight copies and the unused part
   of every active grant. Spares are charged their full logical size, as XFS
@@ -148,7 +151,9 @@ active. With five projects, none of 46 observed first starts found a spare.
   downloads an archive of its own.
 - **First to leave.** A start or a grant that the controller cannot fit stops the
   running copy, removes every unclaimed spare and pauses preparation for five
-  minutes. Budget changes and restarts also remove them.
+  minutes. Unused bases follow when they can cover the shortfall. While
+  conversations run, a new base may take only a quarter of the room. Budget
+  changes and restarts also remove the spares.
 - **Not charged twice.** The manager admits starts and growth from the pool's quota
   totals, where XFS charges a spare in full. While a spare is ready its base owns
   the same blocks and nothing writes to either. The controller measures the shared

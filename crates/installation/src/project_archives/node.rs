@@ -814,15 +814,13 @@ impl Prefetch<'_> {
     /// archive, so the transfer itself holds no storage lock. Returns false
     /// when foreground work comes first.
     async fn reserved(&self, descriptor: &Archive, stop: &CancellationToken) -> Result<bool> {
+        if cached(self.root, descriptor).await?.is_some() {
+            return Ok(true);
+        }
         let Some((storage, cache)) = background_guards(self.state, &descriptor.project_id)? else {
             return Ok(false);
         };
         clean_interrupted_downloads(self.root).await?;
-        if cached(self.root, descriptor).await?.is_some() {
-            return Ok(true);
-        }
-
-        let _writing = crate::native::disk::begin_independent_storage_write(self.state).await?;
         let available = await_preparation(stop, budget()).await?;
         let staging = tempfile::Builder::new()
             .prefix(crate::native::disk::SEED_TEMP_PREFIX)
@@ -841,6 +839,9 @@ impl Prefetch<'_> {
         if peak > available || !admission.reserve_staging(peak - credit)? {
             return Err(crate::native::ingress::capacity_refusal());
         }
+
+        // Only a transfer that fits invalidates the manager's observation.
+        let _writing = crate::native::disk::begin_independent_storage_write(self.state).await?;
         let mut reservation = Preparation::reserve_staging_with_credit(
             self.state,
             &crate::config::id(),

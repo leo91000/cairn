@@ -5,7 +5,7 @@
 //! operation neither waits for one nor has to cancel it. Work that lacks space
 //! or finds the gate busy backs off instead of polling.
 use super::{
-    bases::{Bases, BuildAdmission, CATALOGUE_MIB, Eviction, Ready, base_sizes},
+    bases::{Bases, BuildAdmission, CATALOGUE_MIB, Evicted, Eviction, Ready, base_sizes},
     capacity::Capacity,
     disk,
     spares::{self, Spare, SpareUse},
@@ -31,8 +31,10 @@ const MAX_REMEMBERED: usize = 128;
 const DEMAND: &str = "native-base-demand.json";
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const LAST_RETRY: Duration = Duration::from_secs(30);
-/// Space rarely returns within one catalogue period.
+/// Space rarely returns within one catalogue period, and each attempt measures
+/// the pool under the storage gate. A start on this node retries at once.
 const NO_ROOM_RETRY: Duration = Duration::from_secs(60);
+const LAST_NO_ROOM_RETRY: Duration = Duration::from_secs(960);
 /// After a foreground operation needed the space held by prepared environments.
 const PRESSURE_PAUSE: Duration = Duration::from_secs(300);
 /// Eviction order of what no current project uses.
@@ -343,8 +345,9 @@ impl Warmer {
         self.interrupt().await
     }
 
-    /// Give back the space of every prepared environment, in the background.
-    pub(super) fn relieve(self: &Arc<Self>, bases: Bases, stop: CancellationToken) {
+    /// Give back every prepared environment in the background. Unused bases go
+    /// at a later refusal, and only when they can cover the `needed` bytes.
+    pub(super) fn relieve(self: &Arc<Self>, bases: Bases, needed: u64, stop: CancellationToken) {
         {
             let mut queue = self.queue();
             queue.paused_until = Some(Instant::now() + PRESSURE_PAUSE);
@@ -355,25 +358,29 @@ impl Warmer {
         }
         let warmer = self.clone();
         tokio::spawn(async move {
-            if let Err(error) = warmer.remove_spares(&bases, &stop).await {
+            if let Err(error) = warmer.release(&bases, needed, &stop).await {
                 tracing::warn!(status = error.status, message = %error.message, "Prepared native environments could not make room");
             }
             warmer.queue().relieving = false;
         });
     }
 
-    async fn remove_spares(&self, bases: &Bases, stop: &CancellationToken) -> Result<()> {
+    async fn release(&self, bases: &Bases, needed: u64, stop: &CancellationToken) -> Result<()> {
         self.interrupt().await;
         let mut delay = FIRST_RETRY;
-        while spares::any(&bases.state)? && !stop.is_cancelled() {
+        while !stop.is_cancelled() {
             match storage_gate(bases, "") {
                 Ok(owner) => {
                     let withdrawn = spares::withdraw_where(&bases.state, |_| true)?;
+                    let mut evicted = Evicted::default();
+                    if withdrawn.is_empty() {
+                        evicted = bases.evict_covering(needed).await?;
+                    }
+                    evicted.spares.extend(withdrawn);
                     let _deleting = self.deleting();
                     drop(owner);
-                    let state = bases.state.clone();
-                    return low_priority(async move { spares::delete(&state, withdrawn).await })
-                        .await;
+                    let worker = bases.clone();
+                    return low_priority(async move { worker.delete_evicted(evicted).await }).await;
                 }
                 Err(error) if error.is_conflict() => {
                     pause(delay, stop, None).await;
@@ -416,7 +423,7 @@ impl Warmer {
                 }
                 Ok(Step::NoRoom) => {
                     tracing::debug!(key, "Native preparation deferred without spare capacity");
-                    self.queue().defer(key, NO_ROOM_RETRY);
+                    self.queue().defer(key);
                 }
                 Ok(Step::Interrupted) => self.retry(job),
                 Err(error) => {
@@ -428,9 +435,7 @@ impl Warmer {
 
             // Keep most of the pool's bandwidth for conversations that run.
             let elapsed = started.elapsed();
-            if elapsed > Duration::from_millis(100)
-                && !self.capacity.lock().await.attempts.is_empty()
-            {
+            if !self.capacity.lock().await.attempts.is_empty() {
                 pause((elapsed * 3).min(LAST_RETRY), &stop, None).await;
             }
         }
@@ -612,7 +617,11 @@ impl Warmer {
             if self.queue().paused() {
                 return Ok(Prepared::Stopped(Step::Interrupted));
             }
-            let room = self.room(bases, gate.limit, &policy).await?;
+            let mut room = self.room(bases, gate.limit, &policy).await?;
+            if !self.capacity.lock().await.attempts.is_empty() {
+                // Leave most of it to the conversations that run now.
+                room /= spares::ROOM_SHARE;
+            }
             let copying = self.copying(stop);
             let admission = bases
                 .admit_build(
@@ -895,8 +904,11 @@ impl Queue {
         })
     }
 
-    fn defer(&mut self, key: &str, delay: Duration) {
-        self.failure(key).retry_at = Instant::now() + delay;
+    fn defer(&mut self, key: &str) {
+        let failure = self.failure(key);
+        let delay = NO_ROOM_RETRY * (1 << failure.attempts.min(4));
+        failure.attempts = failure.attempts.saturating_add(1);
+        failure.retry_at = Instant::now() + delay.min(LAST_NO_ROOM_RETRY);
     }
 
     fn back_off(&mut self, key: &str) -> u64 {
@@ -1075,7 +1087,10 @@ mod tests {
     fn refused_work_waits_and_a_start_retries_it_at_once() {
         let mut queue = Queue::default();
         let archives = [archive("a", "1")];
-        queue.defer("a", NO_ROOM_RETRY);
+        queue.defer("a");
+        queue.defer("a");
+        let retry = queue.failures["a"].retry_at - Instant::now();
+        assert!(retry > NO_ROOM_RETRY && retry <= NO_ROOM_RETRY * 2);
         queue.accept(vec![job("a")], Some(&archives));
         assert!(queue.jobs.is_empty());
         queue.accept(vec![job("a")], None);

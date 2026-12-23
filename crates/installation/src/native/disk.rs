@@ -155,7 +155,7 @@ pub(super) async fn lock_independent_storage_write(
     .map_err(|_| Error::unavailable("Native independent storage observation did not finish."))?
 }
 
-pub(super) fn independent_storage_generation(state: &Path) -> Option<String> {
+pub(crate) fn independent_storage_generation(state: &Path) -> Option<String> {
     let _guard = crate::file_lock::exclusive(
         &state.join(INDEPENDENT_WRITES),
         "Native independent storage is busy.",

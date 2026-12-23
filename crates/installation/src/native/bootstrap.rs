@@ -854,6 +854,34 @@ mod tests {
     }
 
     #[test]
+    fn first_starts_report_how_they_used_prepared_environments() {
+        use super::super::spares::SpareUse;
+        let registry = registry();
+        let outcomes = [
+            Some(SpareUse::Hit),
+            Some(SpareUse::Claimed),
+            Some(SpareUse::Hit),
+            None,
+        ];
+        let ids = outcomes.map(|outcome| {
+            let id = crate::config::id();
+            let scope = registry.begin(&id);
+            if let Some(outcome) = outcome {
+                scope.trace().spare(outcome);
+            }
+            scope.submitted();
+            id
+        });
+        let report = |id: &str| serde_json::to_value(registry.get(id).unwrap()).unwrap();
+        assert_eq!(report(&ids[1])["spare"], "claimed");
+        assert!(report(&ids[3])["spare"].is_null());
+        assert_eq!(
+            registry.health()["firstStartsBySpare"],
+            serde_json::json!({ "hit": 2, "claimed": 1 })
+        );
+    }
+
+    #[test]
     fn usage_scans_count_preparation_and_freeze_at_submission() {
         let registry = registry();
         let id = crate::config::id();

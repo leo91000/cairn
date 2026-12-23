@@ -143,9 +143,10 @@ pub(super) enum BuildAdmission {
 }
 
 /// Nothing can select these any more, so they are deleted without the gate.
+#[derive(Default)]
 pub(super) struct Evicted {
     contents: Vec<PathBuf>,
-    spares: Vec<super::spares::Withdrawn>,
+    pub(super) spares: Vec<super::spares::Withdrawn>,
 }
 
 /// Why a cached base may make way for another one.
@@ -598,6 +599,52 @@ impl Bases {
         Ok(freed)
     }
 
+    /// As `trim`, but only when unused bases can cover all of `needed`. Losing
+    /// them for an operation that stays refused would only slow later starts.
+    pub(super) async fn trim_covering(&self, needed: u64, keep: Option<&str>) -> Result<u64> {
+        if self.covering(needed, keep).await?.is_empty() {
+            return Ok(0);
+        }
+        self.trim(u64::MAX, needed, keep).await
+    }
+
+    /// Least recently used bases that together record `needed` bytes, or none.
+    async fn covering(&self, needed: u64, keep: Option<&str>) -> Result<Vec<String>> {
+        let mut freed = 0u64;
+        let mut names = Vec::new();
+        for entry in self.unpinned_entries().await?.1 {
+            if freed >= needed {
+                break;
+            }
+            if keep != Some(entry.name.as_str()) {
+                freed = freed.saturating_add(entry.reclaimable);
+                names.push(entry.name);
+            }
+        }
+        if freed < needed {
+            names.clear();
+        }
+        Ok(names)
+    }
+
+    /// Caller owns the storage gate and deletes the result without it.
+    pub(super) async fn evict_covering(&self, needed: u64) -> Result<Evicted> {
+        let names = self.covering(needed, None).await?;
+        self.evict(names).await
+    }
+
+    async fn evict(&self, names: Vec<String>) -> Result<Evicted> {
+        let mut evicted = Evicted::default();
+        for name in names {
+            if valid_key(&name) {
+                let spares = super::spares::withdraw_for_base(&self.state, &name)?;
+                evicted.spares.extend(spares);
+            }
+            evicted.contents.extend(self.unpublish(&name).await?);
+        }
+        Ok(evicted)
+    }
+
     pub(super) async fn can_warm(&self, archives: &[Archive], disk_mib: u64) -> Result<bool> {
         if self.stored(archives, disk_mib, None).await?.is_some() {
             return Ok(true);
@@ -691,19 +738,7 @@ impl Bases {
             let Some(evicted) = select_evictions(candidates.collect(), excess, missing) else {
                 return Ok(BuildAdmission::Refused);
             };
-
-            let mut removed = Evicted {
-                contents: Vec::new(),
-                spares: Vec::new(),
-            };
-            for name in evicted {
-                if valid_key(&name) {
-                    let spares = super::spares::withdraw_for_base(&self.state, &name)?;
-                    removed.spares.extend(spares);
-                }
-                removed.contents.extend(self.unpublish(&name).await?);
-            }
-            return Ok(BuildAdmission::Evicted(removed));
+            return self.evict(evicted).await.map(BuildAdmission::Evicted);
         }
 
         // Interrupted, unclaimed control records use the existing environment
@@ -790,19 +825,20 @@ impl Bases {
         Ok(true)
     }
 
-    /// Remove whatever publication did not move. The reservation is released
-    /// only after the tree is gone.
+    /// Remove whatever publication did not move, then release the reservation.
+    /// Startup deletes what cannot be removed now; its blocks count as used.
     pub(super) async fn abandon_build(&self, build: Box<Build>) -> Result<()> {
-        remove_tree(&build.control).await?;
-        remove_tree(&build.contents).await?;
+        let control = remove_tree(&build.control).await;
+        let contents = remove_tree(&build.contents).await;
         drop(build);
-        Ok(())
+        control.and(contents)
     }
 
     pub(super) async fn delete_evicted(&self, evicted: Evicted) -> Result<()> {
-        let deleted = super::spares::delete(&self.state, evicted.spares).await;
+        let mut deleted = super::spares::delete(&self.state, evicted.spares).await;
         for tree in evicted.contents {
-            remove_tree(&tree).await?;
+            let removed = remove_tree(&tree).await;
+            deleted = deleted.and(removed);
         }
         deleted
     }

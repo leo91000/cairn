@@ -284,6 +284,105 @@ async fn a_start_refused_beside_a_background_copy_takes_its_space() {
     assert_eq!(copies(), 0, "the refused start must stop the copy");
 }
 
+/// A cached base of 24 MiB in a node whose other work leaves `room` free.
+async fn cached_base_beside_other_work(
+    room: u64,
+) -> (
+    (tempfile::TempDir, tempfile::TempDir),
+    Controller,
+    impl AsyncFn() -> bool,
+    disk::Preparation,
+) {
+    use rand::{RngCore, SeedableRng};
+    use std::io::Write;
+    let (cache, bases, mut archive, policy) = crate::native::bases_tests::fixture().await;
+    let mut contents = vec![0; 24 * 1024 * 1024];
+    rand::rngs::StdRng::seed_from_u64(1).fill_bytes(&mut contents);
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("file", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(&contents).unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    archive.hash = blake3::hash(&bytes).to_hex().to_string();
+    (archive.bytes, archive.logical_bytes) = (bytes.len() as u64, contents.len() as u64);
+    std::fs::write(archive.path(&bases.data), &bytes).unwrap();
+    bases
+        .warm(
+            std::slice::from_ref(&archive),
+            128,
+            1024 * disk::MIB,
+            &policy,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let (root, mut controller) = fixture().await;
+    (controller.data, controller.state) = (bases.data.clone(), bases.state.clone());
+    controller.apply_growth(&json!({})).await.unwrap();
+    let (sample, available) = controller
+        .reserve_copy(u64::MAX, &controller.state, &policy, None)
+        .await
+        .unwrap();
+    drop(sample);
+    let (other, _) = controller
+        .reserve_copy(available - room, &controller.state, &policy, None)
+        .await
+        .unwrap();
+    let cached = async move || {
+        let ready = bases.lookup(std::slice::from_ref(&archive), 128).await;
+        ready.unwrap().is_some()
+    };
+    assert!(cached().await);
+    ((cache, root), controller, cached, other)
+}
+
+#[tokio::test]
+async fn a_start_takes_the_space_of_unused_bases_only_when_that_is_enough() {
+    let (_roots, controller, cached, _other) = cached_base_beside_other_work(300 * disk::MIB).await;
+    let project = controller.data.join("runs/new/workspace");
+    private_dir(&project).await.unwrap();
+    let start = async |grant: u64| {
+        let plan = json!({
+            "runId": crate::config::id(),
+            "projectRoot": project,
+            "resources": { "diskMiB": grant },
+            "imports": [{ "source": project, "target": project }],
+        });
+        let _storage = disk::lock(&controller.state).await.unwrap();
+        controller.check_preparation_space(&plan, true).await
+    };
+
+    assert_eq!(start(400).await.unwrap_err().status, 507);
+    assert!(cached().await, "no base may go in vain");
+    start(310).await.unwrap();
+    assert!(!cached().await);
+}
+
+#[tokio::test]
+async fn deferred_growth_is_granted_once_unused_bases_have_left() {
+    let (_roots, controller, cached, _other) = cached_base_beside_other_work(300 * disk::MIB).await;
+    let active = crate::config::id();
+    controller
+        .capacity
+        .lock()
+        .await
+        .register(&active, &crate::config::id(), 100 * disk::MIB);
+    let reply = json!({
+        "grants": [{ "attemptId": active, "allowanceMiB": 310, "reason": "granted" }],
+    });
+    let granted = async || controller.capacity.lock().await.attempts[&active].bytes / disk::MIB;
+
+    controller.apply_growth(&reply).await.unwrap();
+    assert_eq!(granted().await, 100);
+    tokio::time::timeout(Duration::from_secs(20), controller.base_warmer.wait_idle())
+        .await
+        .unwrap();
+    assert!(!cached().await);
+    controller.apply_growth(&reply).await.unwrap();
+    assert_eq!(granted().await, 310);
+}
+
 #[test]
 fn interrupted_admission_recovers_without_workspace_attempt_and_preserves_quarantine() {
     let run = crate::config::id();

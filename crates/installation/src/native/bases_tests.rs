@@ -679,6 +679,26 @@ async fn a_background_build_runs_beside_foreground_work_and_yields_its_space_on_
 }
 
 #[tokio::test]
+async fn a_plan_pinned_to_a_smaller_base_keeps_it_beside_the_catalogue_base() {
+    let (_root, bases, archive, policy) = fixture().await;
+    let archives = std::slice::from_ref(&archive);
+    let stop = CancellationToken::new();
+    for size in [8192, CATALOGUE_MIB] {
+        bases
+            .warm(archives, size, 64 * 1024 * disk::MIB, &policy, &stop)
+            .await
+            .unwrap();
+    }
+    let size = async |pinned: Option<&str>| {
+        let ready = bases.lookup_pinned(archives, 8192, pinned).await.unwrap();
+        ready.unwrap().disk_mib()
+    };
+    let exact = bases.key(archives, 8192).unwrap();
+    assert_eq!(size(None).await, CATALOGUE_MIB);
+    assert_eq!(size(Some(&exact)).await, 8192);
+}
+
+#[tokio::test]
 async fn a_base_makes_way_with_its_spare_only_when_that_is_known_to_help() {
     let (_root, bases, archive, policy) = fixture().await;
     let archives = std::slice::from_ref(&archive);
@@ -772,7 +792,7 @@ async fn deferred_growth_removes_every_unclaimed_spare_in_the_background() {
     // Growth decides under the gate, so removal waits until it is released.
     let growth = disk::lock(&bases.state).await.unwrap();
     let warmer = std::sync::Arc::new(super::bases_warmer::Warmer::default());
-    warmer.relieve(bases.clone(), stop.clone());
+    warmer.relieve(bases.clone(), u64::MAX, stop.clone());
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(super::spares::is_prepared(&bases.state, &ready.key).unwrap());
     drop(growth);

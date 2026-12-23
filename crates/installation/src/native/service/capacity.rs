@@ -558,7 +558,9 @@ impl Controller {
             );
             // The manager repeats an ungranted request. Free prepared
             // environments for it without holding the gate during deletion.
-            self.base_warmer.relieve(self.bases(), self.stop.clone());
+            let needed = increase - budget;
+            self.base_warmer
+                .relieve(self.bases(), needed, self.stop.clone());
         }
         self.capacity
             .lock()
@@ -875,17 +877,32 @@ impl Controller {
             let admitted = self
                 .check_start_allowance(plan, incoming, usage, active.clone())
                 .await;
-            if let Err(refusal) = admitted {
-                // Prepared environments never outrank a real grant.
-                if !self
+            if let Err(mut refusal) = admitted {
+                // Prepared environments and unused bases never outrank a grant.
+                let released = self
                     .release_prepared_environments(spare_key.as_deref())
-                    .await?
-                {
-                    return Err(refusal);
-                }
-                usage = load_usage().await?;
-                self.check_start_allowance(plan, incoming, usage, active.clone())
                     .await?;
+                let mut fits = false;
+                if released {
+                    usage = load_usage().await?;
+                    match self
+                        .check_start_allowance(plan, incoming, usage, active.clone())
+                        .await
+                    {
+                        Ok(()) => fits = true,
+                        Err(error) => refusal = error,
+                    }
+                }
+                if !fits {
+                    let needed = refusal.disk_shortfall_bytes.unwrap_or(u64::MAX);
+                    let keep = base_key.as_deref();
+                    if self.bases().trim_covering(needed, keep).await? == 0 {
+                        return Err(refusal);
+                    }
+                    usage = load_usage().await?;
+                    self.check_start_allowance(plan, incoming, usage, active.clone())
+                        .await?;
+                }
             }
         }
         Ok(PreparationSpace {

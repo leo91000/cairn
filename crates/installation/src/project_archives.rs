@@ -54,7 +54,7 @@ impl Archive {
         Ok(())
     }
 
-    fn path(&self, root: &Path) -> PathBuf {
+    pub(crate) fn path(&self, root: &Path) -> PathBuf {
         root.join("project-archives")
             .join(format!("{}.zip", self.hash))
     }

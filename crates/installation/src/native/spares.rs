@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Spares are a convenience: together they may take this share of the room
 /// left beyond every active grant, and they are the first thing to go.
-const ROOM_SHARE: u64 = 4;
+pub(super) const ROOM_SHARE: u64 = 4;
 const OWNER: &str = "spare-owner.lock";
 const READY: &str = "spare-ready";
 const BASE_PIN: &str = "spare-base.pin";
@@ -328,11 +328,14 @@ pub(super) fn withdraw_excess(
 }
 
 /// Caller holds the storage gate. A running builder keeps its own spare; stop
-/// it first when its space is needed too.
+/// it first when its space is needed too. The caller measures space again, so a
+/// spare whose files could not be deleted yet does not fail its operation.
 pub(super) async fn discard_unclaimed(state: &Path, keep: Option<&str>) -> Result<bool> {
     let withdrawn = withdraw_where(state, |spare| keep != Some(spare.key.as_str()))?;
     let removed = !withdrawn.is_empty();
-    delete(state, withdrawn).await?;
+    if let Err(error) = delete(state, withdrawn).await {
+        tracing::warn!(status = error.status, message = %error.message, "Prepared native environment deletion will be retried");
+    }
     Ok(removed)
 }
 
@@ -427,6 +430,13 @@ pub(super) async fn admit(
         return Ok(Admission::Present);
     }
     let pool = workspace::data_root(state);
+    let required = ready.allocated_for_clone(true);
+    // One inode per allocation unit is an upper bound for a clone's metadata.
+    let inodes = required.div_ceil(4096);
+    if inodes > workspace::filesystem(&pool)?.f_favail / ROOM_SHARE {
+        return Ok(Admission::Refused);
+    }
+
     let existing = files(state)?;
     let held = existing
         .iter()
@@ -437,7 +447,6 @@ pub(super) async fn admit(
         .collect();
     evictable.sort_by_key(|(order, _)| *order);
     let sizes: Vec<_> = evictable.iter().map(|(_, spare)| spare.bytes).collect();
-    let required = ready.allocated_for_clone(true);
     let bytes = ready
         .metadata_bytes
         .max(required.saturating_add(disk::METADATA_RESERVE));
@@ -456,11 +465,6 @@ pub(super) async fn admit(
         });
     }
 
-    // One inode per allocation unit is an upper bound for a clone's metadata.
-    let inodes = required.div_ceil(4096);
-    if inodes > workspace::filesystem(&pool)?.f_favail / ROOM_SHARE {
-        return Ok(Admission::Refused);
-    }
     reserve(bases, ready, required, &pool)
         .await
         .map(|building| Admission::Admitted(Box::new(building)))
