@@ -339,7 +339,7 @@ async fn respond(s: &Arc<Service>, request: Request) -> Result<Response> {
             ),
         )
         .await;
-    if matches!(method, "initialize" | "tools/list") {
+    if method == "initialize" || CACHEABLE.contains(&method) {
         let (endpoint, connection_id) = match &endpoint {
             Endpoint::Management => ("management", "unknown"),
             Endpoint::Workspace => ("workspace", "unknown"),
@@ -1012,6 +1012,12 @@ pub(crate) async fn invoke(
     }
 }
 
+/// Once the upstream session is open, a failed request is the request's outcome,
+/// not the connection's, unless the server withdrew access.
+fn connection_failed(connected: bool, error: &Error) -> bool {
+    !connected || error.is_unauthorized() || crate::mcp_client::upstream_access_denied(error)
+}
+
 /// Forwards an allowed request to the granted connection.
 async fn proxy(
     s: &Arc<Service>,
@@ -1023,12 +1029,16 @@ async fn proxy(
     if method == "tools/list" {
         return gateway_catalog::list(s, id, bearer).await;
     }
+    if let Some(listing) = gateway_catalog::listings::first_page(method, &params) {
+        return gateway_catalog::listings::list(s, id, bearer, listing).await;
+    }
     let _guard = s.mcps.lock(id).await;
     let (server, scope, authority) = s.mcps.grant_authorized(s, id, bearer).await?;
     let authorize = crate::authorization::Authorization::live(s, authority.clone());
     if method == "tools/call" && !scope.allows(text(&params, "name")) {
         return Err(Error::forbidden("This tool is unavailable to this agent."));
     }
+    let _change = (method == "tools/call").then(|| gateway_catalog::listings::Change::begin(s, id));
     let mut connected = false;
     let result = async {
         let mut client =
@@ -1062,13 +1072,8 @@ async fn proxy(
             move |db| authorize.authorize(db)
         })
         .await?;
-    // Once the upstream session is open, a failed request is the request's outcome,
-    // not the connection's, unless the server withdrew access.
-    let connection_failed = result.as_ref().err().is_some_and(|error| {
-        !connected || error.is_unauthorized() || crate::mcp_client::upstream_access_denied(error)
-    });
     if let Err(error) = &result
-        && connection_failed
+        && connection_failed(connected, error)
     {
         // Recheck the same gateway grant before publishing a failure after network work.
         s.mcps

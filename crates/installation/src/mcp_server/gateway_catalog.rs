@@ -20,6 +20,9 @@ use std::{
 };
 use tokio::time::{Instant, timeout_at};
 
+mod flight;
+pub(crate) mod listings;
+
 const REFRESH_AFTER: Duration = Duration::from_secs(60);
 const EXPIRES_AFTER: Duration = Duration::from_secs(300);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -47,6 +50,8 @@ pub(crate) struct Catalogs {
     entries: Mutex<HashMap<String, Entry>>,
     refreshing: Arc<Mutex<HashSet<String>>>,
     publications: Mutex<HashMap<(String, Identity), Weak<AtomicBool>>>,
+    listings: listings::Listings,
+    discoveries: flight::Flights<Arc<Vec<Value>>>,
 }
 
 pub(crate) struct CataloguePublication {
@@ -172,6 +177,7 @@ impl Catalogs {
 
     pub(crate) fn invalidate(&self, id: &str) {
         self.entries.lock().unwrap().remove(id);
+        self.listings.invalidate(id);
     }
 
     pub(crate) fn invalidate_matching(
@@ -202,6 +208,8 @@ impl Catalogs {
         {
             entries.remove(id);
         }
+        drop(entries);
+        self.listings.invalidate(id);
     }
 
     /// Update the entry that requested refresh. A newer cold or management
@@ -259,6 +267,7 @@ fn validate(tools: &[Value]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct Access {
     server: McpServer,
     scope: GrantScope,
@@ -323,13 +332,24 @@ impl Access {
 pub(super) async fn list(s: &Arc<Service>, id: &str, bearer: &str) -> Result<Value> {
     let access = Access::for_grant(s, id, bearer).await?;
     let lookup = access.lookup(s).await?;
-    if let Some((tools, refresh)) = lookup.cached {
+    if let Some((_, refresh)) = &lookup.cached {
         tracing::info!(target: "cairn_performance", operation = "mcp_gateway_catalog", connection_id = id, event = "hit", refresh);
-        let result = access.listing(&tools);
-        if refresh {
-            refresh_in_background(s.clone(), access, lookup.identity, tools, REFRESH_TIMEOUT);
-        }
-        return Ok(result);
+    }
+    if let Some(listing) = serve_cached(s, &access, lookup) {
+        return Ok(listing);
+    }
+
+    let catalogs = &s.mcps.gateway_catalogs;
+    let discovery = catalogs.discoveries.join(id, "tools/list");
+    let mut turn = discovery.turn().await;
+    let access = Access::for_grant(s, id, bearer).await?;
+    let lookup = access.lookup(s).await?;
+    let identity = lookup.identity;
+    if let Some(listing) = serve_cached(s, &access, lookup) {
+        return Ok(listing);
+    }
+    if let Some(tools) = turn.landed(identity, catalogs.listings.changes(id)) {
+        return tools.map(|tools| access.listing(&tools));
     }
 
     // Retain serialization for a cold discovery and reuse the result if another
@@ -337,16 +357,32 @@ pub(super) async fn list(s: &Arc<Service>, id: &str, bearer: &str) -> Result<Val
     let _guard = s.mcps.lock(id).await;
     let access = Access::for_grant(s, id, bearer).await?;
     let lookup = access.lookup(s).await?;
-    if let Some((tools, refresh)) = lookup.cached {
-        let result = access.listing(&tools);
-        if refresh {
-            refresh_in_background(s.clone(), access, lookup.identity, tools, REFRESH_TIMEOUT);
-        }
-        return Ok(result);
+    let identity = lookup.identity;
+    if let Some(listing) = serve_cached(s, &access, lookup) {
+        return Ok(listing);
     }
 
-    let tools = discover(s, &access).await?;
-    Ok(access.listing(&tools))
+    let changes = catalogs.listings.changes(id);
+    let tools = discover(s, &access).await;
+    access.authorize.recheck().await?;
+    turn.land(identity, changes, &tools);
+    tools.map(|tools| access.listing(&tools))
+}
+
+/// The cached catalogue, renewed in the background when it is due.
+fn serve_cached(s: &Arc<Service>, access: &Access, lookup: CacheLookup) -> Option<Value> {
+    let (tools, refresh) = lookup.cached?;
+    let listing = access.listing(&tools);
+    if refresh {
+        refresh_in_background(
+            s.clone(),
+            access.clone(),
+            lookup.identity,
+            tools,
+            REFRESH_TIMEOUT,
+        );
+    }
+    Some(listing)
 }
 
 fn refresh_in_background(

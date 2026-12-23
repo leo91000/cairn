@@ -893,6 +893,7 @@ impl Execution<'_> {
         crate::delegation::authorize_async(s, self.run).await?;
         credentials.authorize(s).await?;
         authorization.recheck().await?;
+        self.prepare_mcp_listings(&mcp);
         if !execution::uses_vm(self.run, &s.config) && self.run["environmentExpired"] == true {
             let id = self.id.clone();
             let revision = self.admission_revision.clone();
@@ -1047,6 +1048,18 @@ impl Execution<'_> {
             .prepare_home(self.s, &home, isolated, self.account.as_mut())
             .await?;
         Ok(home)
+    }
+
+    /// Lists the granted MCP servers while the environment is being prepared.
+    /// Only Claude Code waits for prompts and resources before it answers.
+    fn prepare_mcp_listings(&self, mcp: &Value) {
+        if let Some(bearer) = mcp["env"][crate::mcps::RUN_TOKEN_ENV].as_str() {
+            crate::mcp_server::gateway_catalog::listings::prepare(
+                self.s,
+                bearer,
+                self.provider == Provider::Claude,
+            );
+        }
     }
 
     async fn environment(&self, isolated: bool, state_home: &Path) -> Result<Environment> {
@@ -2117,6 +2130,7 @@ impl Execution<'_> {
         workspace.env = self.environment(true, &home).await?;
         workspace.state_home = home;
         workspace.mcp = s.mcps.run_configuration(s, self.run).await?;
+        self.prepare_mcp_listings(&workspace.mcp);
         self.sensitive.extend(
             workspace.mcp["redactions"]
                 .as_array()

@@ -1132,12 +1132,18 @@ impl Controller {
                             &policy,
                         )?
                         .with_reservation(&reservation, true)?;
-                        workspace::copy_admitted(&source, &received, budget, &mut |bytes| {
-                            if stop.is_cancelled() {
-                                return Err(Error::conflict("Native project import stopped."));
-                            }
-                            admission.admit(bytes)
-                        })
+                        workspace::copy_admitted(
+                            &source,
+                            &received,
+                            budget,
+                            workspace::CopyDurability::Synced,
+                            &mut |bytes| {
+                                if stop.is_cancelled() {
+                                    return Err(Error::conflict("Native project import stopped."));
+                                }
+                                admission.admit(bytes)
+                            },
+                        )
                         .await?;
                         if stop.is_cancelled() {
                             return Err(Error::conflict("Native project import stopped."));
