@@ -191,7 +191,7 @@ fun PluginProjectPicker(
                             style = MaterialTheme.typography.bodyMedium,
                         )
                         Text(
-                            "Vérifiez ce ${source.entry.manifest?.noun()?.lowercase() ?: "compte"} dans Réglages → Plugins → ${source.entry.name}.",
+                            "Vérifiez ce ${source.entry.manifest?.noun()?.lowercase() ?: "compte"} dans Espace → Plugins → ${source.entry.name}.",
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             style = MaterialTheme.typography.bodySmall,
                         )

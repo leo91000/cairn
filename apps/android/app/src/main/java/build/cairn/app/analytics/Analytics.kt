@@ -52,7 +52,7 @@ fun normalizeAndroidScreen(route: String?): String {
         clean.startsWith("coding-agents/") ||
             clean.startsWith("coding-agent-configuration/") ||
             clean.startsWith("settings/coding-agents/") -> "coding_agent_config"
-        clean == "projects" -> "projects"
+        clean == "projects" || clean.startsWith("projects/") -> "projects"
         clean == "skills" || clean.startsWith("skills/") -> "skills"
         clean == "connections" -> "connections"
         clean == "nodes" -> "nodes"

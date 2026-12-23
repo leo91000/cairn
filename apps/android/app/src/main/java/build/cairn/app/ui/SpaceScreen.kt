@@ -1,0 +1,530 @@
+package build.cairn.app.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.scrollable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import build.cairn.app.data.*
+import build.cairn.contracts.ListAccountsInput
+import build.cairn.contracts.ListPluginPackagesInput
+import build.cairn.contracts.listCodingAgentAccounts
+import build.cairn.contracts.listPluginPackages
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+
+/** The coding-agent account health shown in Espace. */
+internal data class ConnectionSummary(
+    /** Coding agents that at least one agent runs on. */
+    val used: Set<String>,
+    val view: AccountsView?,
+) {
+    val accounts
+        get() = view?.accounts
+
+    fun ready(provider: String) =
+        accounts.orEmpty().filter { it.provider == provider && it.enabled && it.state == "ready" }
+
+    fun total(provider: String) = accounts.orEmpty().count { it.provider == provider }
+
+    fun remaining(provider: String): Double? =
+        ready(provider).mapNotNull { it.remainingPercent }.maxOrNull()
+
+    /**
+     * Coding agents in use whose runs wait for the user to connect, reconnect or resume an account.
+     */
+    val missing: List<String>
+        get() = view?.required.orEmpty().filter { it in used }
+}
+
+private suspend fun <T> optional(vm: CairnViewModel, load: suspend () -> T): T? =
+    try {
+        load()
+    } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        // A signed-out session must still return to the login screen.
+        if (e is ApiException && e.status == 401) vm.report(e)
+        null
+    }
+
+/** One thing that needs the owner before agents can work as set up. */
+internal data class SpaceAlert(
+    val route: String,
+    val title: String,
+    val detail: String,
+    val action: String,
+    /** The coding agent whose mark the row carries. */
+    val provider: String? = null,
+    /** The plugin whose mark the row carries. */
+    val plugin: PluginEntry? = null,
+    val icon: ImageVector = CairnIcons.Alert,
+)
+
+/** Accounts that hold work back come first, then what each other resource waits for. */
+internal fun spaceAlerts(
+    connections: ConnectionSummary,
+    plugins: PluginCatalog?,
+    mcps: List<Mcp>,
+    nodes: List<ExecutionNode>?,
+): List<SpaceAlert> = buildList {
+    connections.missing.forEach {
+        add(
+            SpaceAlert(
+                "connections",
+                providerLabel(it),
+                "Compte ${providerLabel(it)} requis",
+                "Connecter",
+                provider = it,
+            )
+        )
+    }
+    plugins?.packages.orEmpty().forEach { entry ->
+        val summary = entry.summary(plugins?.connections.orEmpty())
+        if (summary.requests == 0 && summary.badge.tone != PluginTone.ATTENTION) return@forEach
+        add(
+            SpaceAlert(
+                "plugins/${segment(entry.id)}",
+                entry.name,
+                if (summary.requests > 0) "${plural(summary.requests, "demande")} d’accès"
+                else summary.badge.label,
+                "Voir",
+                plugin = entry,
+            )
+        )
+    }
+    mcps.forEach { mcp ->
+        val health = connectionHealth(mcp)
+        if (health in FailingMcp)
+            add(
+                SpaceAlert(
+                    "mcps/${segment(mcp.id)}",
+                    mcp.name,
+                    health.label,
+                    "Voir",
+                    icon = CairnIcons.Hub,
+                )
+            )
+    }
+    val clock = nodes?.let { fleetClock(it) }
+    nodes.orEmpty().forEach { node ->
+        val health = nodeHealth(node, clock = clock)
+        if (health.state == NodeHealthState.ATTENTION)
+            add(SpaceAlert("nodes", node.name, health.detail, "Voir", icon = CairnIcons.Server))
+    }
+}
+
+/** Machines that take work now, and how much more they can take. */
+internal fun nodesSummary(nodes: List<ExecutionNode>): String {
+    val listed = nodes.filter { !it.revoked }
+    if (listed.isEmpty()) return "Aucune machine"
+    val clock = fleetClock(nodes)
+    val states = listed.groupBy { nodeHealth(it, clock = clock).state }
+    fun of(vararg state: NodeHealthState) = state.flatMap { states[it].orEmpty() }
+    val open = of(NodeHealthState.READY, NodeHealthState.BUSY)
+    val ready = open.size + of(NodeHealthState.FULL).size
+    val offline = of(NodeHealthState.OFFLINE).size
+    val free = open.sumOf(::freeSlots).toInt()
+    return listOfNotNull(
+            when (ready) {
+                0 -> "Aucune prête"
+                1 -> "1 prête"
+                else -> "$ready prêtes"
+            },
+            "$offline hors ligne".takeIf { offline > 0 },
+            "$free place${if (free > 1) "s" else ""} libre${if (free > 1) "s" else ""}"
+                .takeIf { ready > 0 },
+        )
+        .joinToString(" · ")
+}
+
+/** The first names, then how many others. */
+internal fun namesSummary(names: List<String>): String =
+    when {
+        names.size <= 3 -> names.joinToString(", ")
+        else -> names.take(2).joinToString(", ") + " et ${names.size - 2} autres"
+    }
+
+internal fun skillsSummary(skills: List<Skill>): String {
+    if (skills.isEmpty()) return "Aucun skill"
+    val global = skills.count { it.scope == "global" }
+    val broken = skills.count { !it.valid }
+    return listOfNotNull(
+            "$global ${if (global > 1) "globaux" else "global"}".takeIf { global > 0 },
+            "${skills.size - global} de projet".takeIf { skills.size > global },
+            "$broken à corriger".takeIf { broken > 0 },
+        )
+        .joinToString(" · ")
+}
+
+/** What the owner's rows read from the server; null until read, or when it cannot be read. */
+private class SpaceResources(
+    val accounts: AccountsView? = null,
+    val plugins: PluginCatalog? = null,
+    val nodes: List<ExecutionNode>? = null,
+    val loaded: Boolean = false,
+)
+
+@Composable
+private fun rememberSpaceResources(vm: CairnViewModel, state: Workspace): SpaceResources {
+    var resources by remember { mutableStateOf(SpaceResources()) }
+    if (state.isOwner)
+        Poll("space", 30_000) {
+            coroutineScope {
+                val accounts = async {
+                    optional(vm) { vm.api.listCodingAgentAccounts(ListAccountsInput()) }
+                }
+                val plugins = async {
+                    optional(vm) { vm.api.listPluginPackages(ListPluginPackagesInput()) }
+                }
+                val nodes = async { optional(vm) { vm.api.get<List<ExecutionNode>>("/nodes") } }
+                awaitAll(accounts, plugins, nodes)
+                resources =
+                    SpaceResources(accounts.await(), plugins.await(), nodes.await(), loaded = true)
+            }
+        }
+    return resources
+}
+
+/** What agents work with: projects, skills, accounts, plugins, tools and machines. */
+@Composable
+internal fun SpaceScreen(
+    vm: CairnViewModel,
+    state: Workspace,
+    search: () -> Unit,
+    openAccount: () -> Unit,
+    openSettings: () -> Unit,
+    navigate: (String) -> Unit,
+) {
+    val resources = rememberSpaceResources(vm, state)
+    val connections =
+        ConnectionSummary(
+            state.agents.map { it.provider.ifBlank { "codex" } }.toSet(),
+            resources.accounts,
+        )
+    val alerts =
+        if (state.isOwner) spaceAlerts(connections, resources.plugins, state.mcps, resources.nodes)
+        else emptyList()
+
+    var connection by rememberSaveable { mutableStateOf(false) }
+    if (connection)
+        ConnectionSheet(
+            vm,
+            state,
+            close = { connection = false },
+            openSettings = openSettings,
+            openAccount = openAccount,
+        )
+
+    val scroll = rememberScrollState()
+    var headerHeight by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    val bottom = LocalChatBottomInset.current
+    Box(Modifier.fillMaxSize()) {
+        Column(
+            Modifier.fillMaxSize()
+                .testTag("space")
+                .headerBackdrop(headerHeight, MaterialTheme.colorScheme.background, scroll)
+                .verticalScroll(scroll)
+                .padding(top = with(density) { headerHeight.toDp() }, bottom = bottom + 24.dp)
+                .widthIn(max = 760.dp)
+                .padding(horizontal = 20.dp)
+        ) {
+            if (alerts.isNotEmpty()) {
+                SignalSection("À voir", alerts.size)
+                alerts.forEachIndexed { index, alert ->
+                    if (index > 0) RowDivider()
+                    AlertRow(alert) { navigate(alert.route) }
+                }
+            }
+            if (state.isOwner && resources.accounts != null) {
+                SignalSection(
+                    "Quotas restants",
+                    action = "Détails",
+                    onAction = { navigate("connections") },
+                )
+                QuotaCard(connections)
+            }
+            SignalSection("Avec quoi vos agents travaillent")
+            SpaceRow(
+                "Projets",
+                if (state.projects.isEmpty()) "Aucun dépôt autorisé"
+                else namesSummary(state.projects.map { it.name }),
+                CairnIcons.Folder,
+                state.projects.size,
+            ) {
+                navigate("projects")
+            }
+            RowDivider()
+            SpaceRow("Skills", skillsSummary(state.skills), CairnIcons.Book, state.skills.size) {
+                navigate("skills")
+            }
+            if (state.isOwner) OwnerRows(state, connections, resources, navigate)
+            SignalSection("Application")
+            SpaceRow("Réglages", "Compte, installation et cet appareil", CairnIcons.Gear) {
+                openSettings()
+            }
+        }
+        SignalTopHeader(
+            state,
+            "Espace",
+            openConnection = { connection = true },
+            search = search,
+            Modifier.onSizeChanged { headerHeight = it.height }
+                .scrollable(scroll, Orientation.Vertical, reverseDirection = true),
+        ) {
+            TitlePill("Espace")
+        }
+    }
+}
+
+@Composable
+private fun OwnerRows(
+    state: Workspace,
+    connections: ConnectionSummary,
+    resources: SpaceResources,
+    navigate: (String) -> Unit,
+) {
+    val pending = if (resources.loaded) "Indisponible" else "…"
+    RowDivider()
+    SpaceRow(
+        "Connexions IA",
+        if (resources.accounts == null) pending else accountsSummary(connections),
+        CairnIcons.Bolt,
+        resources.accounts?.accounts?.size,
+    ) {
+        navigate("connections")
+    }
+    RowDivider()
+    SpaceRow(
+        "Plugins",
+        resources.plugins?.let(::pluginsSummary) ?: pending,
+        CairnIcons.Layers,
+        resources.plugins?.packages?.size,
+    ) {
+        navigate("plugins")
+    }
+    RowDivider()
+    SpaceRow("Serveurs MCP", mcpsSummary(state.mcps), CairnIcons.Hub, state.mcps.size) {
+        navigate("mcps")
+    }
+    RowDivider()
+    SpaceRow(
+        "Nœuds",
+        resources.nodes?.let(::nodesSummary) ?: pending,
+        CairnIcons.Server,
+        resources.nodes?.count { !it.revoked },
+    ) {
+        navigate("nodes")
+    }
+}
+
+internal fun accountsSummary(connections: ConnectionSummary): String {
+    val ready = codingAgents.sumOf { connections.ready(it.provider).size }
+    val providers = codingAgents.count { connections.ready(it.provider).isNotEmpty() }
+    if (ready == 0) return "Aucun compte prêt"
+    return "${plural(ready, "compte")} prêt${if (ready > 1) "s" else ""} sur ${plural(providers, "fournisseur")}"
+}
+
+@Composable
+private fun AlertRow(alert: SpaceAlert, open: () -> Unit) {
+    SignalRow(
+        alert.title,
+        alert.detail,
+        Modifier.testTag("space-alert"),
+        leading = {
+            when {
+                alert.provider != null -> ProviderBrand(alert.provider, 40.dp)
+                alert.plugin != null ->
+                    PluginMark(alert.plugin.id, 40.dp, alert.plugin.manifest?.brand)
+                else -> RowMark(alert.icon, signal.warning, signal.warningSoft)
+            }
+        },
+        subtitleColor = signal.warning,
+        trailing = { SignalButton(alert.action, height = 40.dp, onClick = open) },
+        onClick = open,
+    )
+}
+
+/** A row that leads to a list, with how many it holds. */
+@Composable
+internal fun SpaceRow(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    count: Int? = null,
+    open: () -> Unit,
+) =
+    SignalRow(
+        title,
+        subtitle,
+        leading = { RowMark(icon) },
+        trailing = { RowEnd(count?.toString()) },
+        onClick = open,
+    )
+
+/** The end of a row that opens a page: what it holds, then the way in. */
+@Composable
+internal fun RowEnd(text: String?) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (text != null)
+            Text(
+                text,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        Icon(
+            CairnIcons.Right,
+            null,
+            Modifier.size(18.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** What is left on the coding agents that have an account, or that an agent waits for. */
+@Composable
+private fun QuotaCard(connections: ConnectionSummary) {
+    val shown = codingAgents.filter {
+        connections.total(it.provider) > 0 || it.provider in connections.missing
+    }
+    if (shown.isEmpty()) {
+        Note("Aucun compte connecté.")
+        return
+    }
+    // Large text needs the whole width for a name and its state.
+    val columns = if (LocalDensity.current.fontScale > 1.3f) 1 else 2
+    SignalCard(Modifier.fillMaxWidth().testTag("space-quotas"), padding = PaddingValues(16.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+            shown.chunked(columns).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
+                    row.forEach { QuotaTile(it.provider, connections, Modifier.weight(1f)) }
+                    if (row.size < columns) Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuotaTile(provider: String, connections: ConnectionSummary, modifier: Modifier) {
+    val remaining = connections.remaining(provider)
+    val missing = provider in connections.missing
+    val ready = connections.ready(provider).isNotEmpty()
+    val low = remaining != null && remaining < LowPercent
+    val name = if (provider == "claude") "Claude" else providerLabel(provider)
+    val status =
+        when {
+            missing -> "Requis"
+            !ready -> "Hors ligne"
+            remaining != null -> "${remaining.toInt()} %"
+            else -> "Prêt"
+        }
+    Column(
+        modifier.semantics(mergeDescendants = true) {},
+        verticalArrangement = Arrangement.spacedBy(9.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ProviderBrand(provider, 26.dp)
+            Text(
+                name,
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                status,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = if (missing || low) signal.warning else Color.Unspecified,
+                maxLines = 1,
+            )
+        }
+        QuotaBar(
+            when {
+                missing || !ready -> 0f
+                remaining != null -> (remaining / 100).toFloat().coerceIn(0f, 1f)
+                else -> 1f
+            },
+            if (low) signal.warning else MaterialTheme.colorScheme.primary,
+        )
+    }
+}
+
+@Composable
+private fun QuotaBar(filled: Float, color: Color) {
+    Box(
+        Modifier.fillMaxWidth()
+            .height(5.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+    ) {
+        if (filled > 0f)
+            Box(Modifier.fillMaxWidth(filled).fillMaxHeight().clip(CircleShape).background(color))
+    }
+}
+
+/** The plugin that most needs someone, or every plugin's name when all is well. */
+internal fun pluginsSummary(catalog: PluginCatalog): String {
+    if (catalog.packages.isEmpty()) return "Aucun plugin installé"
+    val summaries = catalog.packages.map { it to it.summary(catalog.connections) }
+    fun first(tone: PluginTone) = summaries.firstOrNull { it.second.badge.tone == tone }
+    val asking = summaries.firstOrNull { it.second.requests > 0 } ?: first(PluginTone.ATTENTION)
+    asking?.let { (entry, summary) ->
+        return listOfNotNull(
+                entry.name,
+                plural(summary.requests, "demande").takeIf { summary.requests > 0 },
+                summary.badge.label,
+            )
+            .joinToString(" · ")
+    }
+    val muted =
+        summaries.firstOrNull {
+            it.second.badge.tone == PluginTone.MUTED && it.second.badge.label != "À configurer"
+        } ?: first(PluginTone.MUTED)
+    val shown = first(PluginTone.WARNING) ?: muted.takeIf { first(PluginTone.OK) == null }
+    return shown?.let { (entry, summary) -> "${entry.name} · ${summary.badge.label}" }
+        ?: namesSummary(catalog.packages.map { it.name })
+}
+
+/** Enabled servers that cannot serve agents until someone acts. */
+private val FailingMcp = setOf(McpHealth.ERROR, McpHealth.SIGN_IN, McpHealth.CREDENTIALS)
+
+internal fun mcpsSummary(mcps: List<Mcp>): String {
+    if (mcps.isEmpty()) return "Aucun serveur configuré"
+    val healths = mcps.map(::connectionHealth)
+    val failing = healths.count { it in FailingMcp }
+    val enabled = mcps.count { it.enabled }
+    return when {
+        failing > 0 -> "${plural(failing, "serveur")} à vérifier"
+        enabled == 0 -> if (mcps.size == 1) "Désactivé" else "Tous désactivés"
+        healths.all { it == McpHealth.CONNECTED } ->
+            if (mcps.size == 1) "Connecté" else "Tous connectés"
+        else -> "$enabled actif${if (enabled > 1) "s" else ""} sur ${mcps.size}"
+    }
+}

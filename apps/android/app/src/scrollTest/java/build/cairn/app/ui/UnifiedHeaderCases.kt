@@ -675,15 +675,12 @@ abstract class UnifiedHeaderCases {
                 waitText("Connexion")
                 compose.onNodeWithText("Propriétaire").assertExists()
                 compose.onNodeWithText("Compte Cairn").assertExists()
-                compose.onNodeWithText("Réglages de l’installation").assertExists()
+                compose.onNodeWithText("Réglages").assertExists()
                 compose.onNodeWithText("Agent · projet").assertDoesNotExist()
                 capture("fil-connection-sheet")
                 compose.onNodeWithContentDescription("Fermer Connexion").performClick()
                 compose.waitUntil(10000) {
-                    compose
-                        .onAllNodesWithText("Réglages de l’installation")
-                        .fetchSemanticsNodes()
-                        .isEmpty()
+                    compose.onAllNodesWithText("Réglages").fetchSemanticsNodes().isEmpty()
                 }
 
                 // Conversation: a single row right under the status bar.
@@ -739,7 +736,7 @@ abstract class UnifiedHeaderCases {
                 compose.openRecentFilSection()
                 waitText(chat.title)
                 compose.onNode(installationHeader("Maison")).performClick()
-                waitText("Réglages de l’installation")
+                waitText("Réglages")
                 val picker =
                     hasContentDescription("Changer d’installation : Maison") and isEnabled()
                 compose.waitUntil(30000) {

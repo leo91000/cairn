@@ -13,9 +13,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
+/** Whether the owner can change the address the installation answers on. */
+internal fun hasWebAddress(state: Workspace) =
+    state.isOwner && state.session.installationSubdomains && state.installation?.slug != null
+
 @Composable
 internal fun InstallationSubdomain(state: Workspace, save: suspend (String, String) -> Unit) {
-    if (!state.isOwner || !state.session.installationSubdomains) return
+    if (!hasWebAddress(state)) return
     val installation = state.installation ?: return
     val current = installation.slug ?: return
     val origin = state.origin.toHttpUrl()

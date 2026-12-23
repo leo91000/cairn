@@ -29,6 +29,7 @@ enum class PerfScreen {
                 "new-chat?agent={agent}&project={project}&draft={draft}" -> CHAT
                 "agents",
                 "projects",
+                "projects/{id}",
                 "skills",
                 "nodes",
                 "connections",
@@ -39,10 +40,14 @@ enum class PerfScreen {
                 "atelier",
                 "settings",
                 "settings/access",
+                "settings/address",
+                "settings/audit",
+                "settings/coding-agents",
+                "settings/server",
+                "settings/storage",
                 "settings/app",
                 "settings/notifications",
                 "settings/account",
-                "settings/appearance",
                 "settings/search" -> SETTINGS
                 else -> OTHER
             }

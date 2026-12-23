@@ -365,8 +365,7 @@ abstract class CairnAccountCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty() && !model.value.state.value.busy
             }
-            compose.onNodeWithContentDescription("Réglages").performClick()
-            compose.onNodeWithText("Agents").performClick()
+            compose.onNodeWithContentDescription("Agents").performClick()
             compose.onNodeWithText("Agent selection-home").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Créer un agent").performScrollTo().assertIsDisplayed()
             val homeFile = runBlocking {
@@ -386,17 +385,18 @@ abstract class CairnAccountCases {
             }
             compose.onNode(installationHeader("Bureau")).performClick()
             compose.onNodeWithText("Membre").assertIsDisplayed()
-            compose.onNodeWithText("Réglages de l’installation").assertDoesNotExist()
+            compose.onNodeWithText("Réglages").assertExists()
             compose.onNodeWithContentDescription("Fermer Connexion").performClick()
             assertFalse(homeFile.exists())
             compose.onNodeWithText("Agent selection-home").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Réglages").performClick()
+            compose.onNodeWithContentDescription("Espace").performClick()
             compose.onNodeWithText("Connexions IA").assertDoesNotExist()
             compose.onNodeWithText("Plugins").assertDoesNotExist()
             compose.onNodeWithText("Nœuds").assertDoesNotExist()
             compose.onNodeWithText("Serveurs MCP").assertDoesNotExist()
-            compose.onNodeWithText("Configuration").assertDoesNotExist()
-            compose.onNodeWithText("Accès et assistants").assertDoesNotExist()
+            compose.openSettingsFromSpace()
+            compose.onNodeWithText("Agents de code").assertDoesNotExist()
+            compose.onNodeWithText("Assistants et jetons").assertDoesNotExist()
             compose.onNodeWithText("Apparence").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Notifications").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Mises à jour et diagnostic").performScrollTo().performClick()
@@ -410,7 +410,8 @@ abstract class CairnAccountCases {
             compose.waitUntil(30000) { compose.onNodeWithText("Notifications push").isDisplayed() }
             compose.onNodeWithContentDescription("Retour").performClick()
             compose.onNodeWithText("Autoriser un assistant").assertDoesNotExist()
-            compose.onNodeWithText("Agents").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Retour").performClick()
+            compose.onNodeWithContentDescription("Agents").performClick()
             compose.onNodeWithText("Agent selection-work").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Créer un agent").assertDoesNotExist()
             compose.onNodeWithContentDescription("Modifier").assertDoesNotExist()
@@ -464,8 +465,9 @@ abstract class CairnAccountCases {
             assertFalse(workFile.exists())
             compose.onNode(installationHeader("Maison", "En ligne")).assertIsDisplayed()
             compose.onNodeWithText("Agent selection-work").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Réglages").performClick()
-            compose.onNodeWithText("Configuration").performScrollTo().assertExists()
+            compose.onNodeWithContentDescription("Espace").performClick()
+            compose.openSettingsFromSpace()
+            compose.onNodeWithText("Agents de code").performScrollTo().assertExists()
 
             accessibleInstallations.set(
                 """[{"id":"selection-home","name":"Maison","role":"member","online":true}]"""
@@ -479,12 +481,13 @@ abstract class CairnAccountCases {
                     model.value.state.value.installation?.role == InstallationRole.Member &&
                     !model.value.state.value.busy
             }
-            compose.onNodeWithContentDescription("Réglages").performClick()
-            compose.onNodeWithText("Mises à jour et diagnostic").performScrollTo().assertExists()
-            compose.onNodeWithText("Configuration").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Espace").performClick()
             compose.onNodeWithText("Connexions IA").assertDoesNotExist()
             compose.onNodeWithText("Plugins").assertDoesNotExist()
             compose.onNodeWithText("Nœuds").assertDoesNotExist()
+            compose.openSettingsFromSpace()
+            compose.onNodeWithText("Mises à jour et diagnostic").performScrollTo().assertExists()
+            compose.onNodeWithText("Agents de code").assertDoesNotExist()
 
             accessibleInstallations.set("[]")
             compose.runOnIdle { model.value.perform { refreshInstallations() } }
@@ -494,7 +497,7 @@ abstract class CairnAccountCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty() && !model.value.state.value.busy
             }
-            compose.onNodeWithContentDescription("Réglages").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Espace").assertDoesNotExist()
             compose.onNodeWithText("Ajouter une installation").assertIsDisplayed()
             assertTrue(model.value.state.value.session.authenticated)
         }
@@ -669,7 +672,7 @@ abstract class CairnAccountCases {
                     .isNotEmpty() &&
                     !vm.state.value.busy &&
                     compose
-                        .onAllNodesWithContentDescription("Réglages")
+                        .onAllNodesWithContentDescription("Espace")
                         .fetchSemanticsNodes()
                         .isNotEmpty()
             }
@@ -679,14 +682,15 @@ abstract class CairnAccountCases {
             assertTrue(downloaded.exists())
             // A single installation has nothing to switch to.
             compose.onNode(installationHeader("Maison")).performClick()
-            compose.onNodeWithText("Réglages de l’installation").assertIsDisplayed()
+            compose.onNodeWithText("Réglages").assertIsDisplayed()
             compose
                 .onNode(hasContentDescription("Changer d’installation", substring = true))
                 .assertDoesNotExist()
             compose.onNodeWithContentDescription("Fermer Connexion").performClick()
             assertTrue(vault.read(server.url("/").toString()).orEmpty().contains("account-fixture"))
             assertTrue(paths.contains("/api/installations/home/api/agents"))
-            compose.onNodeWithContentDescription("Réglages").performClick()
+            compose.onNodeWithContentDescription("Espace").performClick()
+            compose.openSettingsFromSpace()
             compose.onNodeWithText("Se déconnecter").performScrollTo().performClick()
             compose.onNodeWithText("Se déconnecter ?").assertIsDisplayed()
             compose.onNodeWithText("Confirmer").performClick()

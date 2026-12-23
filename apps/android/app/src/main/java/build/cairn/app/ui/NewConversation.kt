@@ -81,7 +81,7 @@ internal fun recentTargets(
         }
         .take(limit)
 
-private fun allows(agent: Agent, project: String) =
+internal fun allows(agent: Agent, project: String) =
     agent.access?.projects.let { it == null || project in it }
 
 /** The project a conversation with [agentId] may start in: [project], else every allowed one. */

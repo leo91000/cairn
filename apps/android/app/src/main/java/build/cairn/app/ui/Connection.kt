@@ -146,8 +146,8 @@ internal data class ConversationConnection(
 
 /**
  * Everything the headers no longer show: installation (with a switcher when there are several),
- * role, route, the conversation's runner and synchronization, its agent and project, and the
- * installation settings for owners.
+ * role, route, the conversation's runner and synchronization, its agent and project, then the
+ * account and the settings.
  */
 @Composable
 internal fun ConnectionSheet(
@@ -285,8 +285,8 @@ internal fun ConnectionSheet(
                         close()
                         openAccount()
                     }
-                if (state.isOwner && openSettings != null)
-                    ConnectionLink("Réglages de l’installation") {
+                if (openSettings != null)
+                    ConnectionLink("Réglages") {
                         close()
                         openSettings()
                     }
