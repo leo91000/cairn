@@ -161,7 +161,7 @@ web latency matrix at 100, 1,000 and 10,000 conversations for opening or renderi
 - Switching shows the selected conversation only. A saved copy opens in the same task as
   the click when it was read in this page; hovering, focusing or pressing a Fil row reads
   it from storage first. A copy the Fil shows as outdated (another turn, work in progress
-  or a later change) shows « Updating… » at once until the stream completes it; a current
+  or a later change) shows "Updating…" at once until the stream completes it; a current
   one shows it only when revalidating takes more than a second. A conversation never saved
   opens on an outline of a conversation, revealed after 200 ms, under the header the Fil
   names. The saved copy resumes the stream from its cursor and still shows offline.
@@ -174,7 +174,7 @@ web latency matrix at 100, 1,000 and 10,000 conversations for opening or renderi
   WebKit and Firefox, and the normal direction keeps scroll offsets, saved reading positions
   and their tests unchanged.
 - Opening fills the view and one screen above it; the three-screen buffer of older pages
-  loads once the browser is idle. « Loading history… » appears only for a reader waiting at
+  loads once the browser is idle. "Loading history…" appears only for a reader waiting at
   the start.
 - Resting the pointer or the focus on a Fil row for 150 ms reads the conversation ahead
   when it has no saved copy: `GET /api/chats/{id}/opening` returns the batches the
@@ -210,7 +210,7 @@ web latency matrix at 100, 1,000 and 10,000 conversations for opening or renderi
 ### Android
 
 The selected conversation shows its saved copy at once, with the same rule as the web: an
-outdated copy says « Actualisation… » at once, a current one only after a second. Pressing a
+outdated copy says "Updating…" at once, a current one only after a second. Pressing a
 conversation row in the Fil or drawer starts a read ahead through `opening` if the
 conversation has no saved copy, as hovering a Fil row does on the web. Opening
 a drawer leaves the current conversation in place. A conversation never saved

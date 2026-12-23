@@ -1,262 +1,272 @@
-# Navigateur Patchright fourni par Cairn et profils persistants chiffrés
+# Cairn-provided Patchright browser and encrypted persistent profiles
 
-Date : 2026-12-22.
+Date: 2026-12-22.
 
-Cette décision complète [ADR-0051](0051-agent-centric-permissions.md),
+This decision complements [ADR-0051](0051-agent-centric-permissions.md),
 [ADR-0059](0059-delegated-tasks.md),
 [ADR-0064](0064-opt-in-installation-tools-for-agents.md),
-[ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md) et
+[ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md), and
 [ADR-0080](0080-plan-turns.md).
 
-## Constat
+## Context
 
-Un agent autorisé qui doit consulter un portail web (comptabilité, impôts, messagerie,
-tableau de bord) ne dispose d’aucun navigateur géré par Cairn. Dans une VM Firecracker
-comme sur une node native, il doit installer lui-même un navigateur ou Playwright, et
-chaque nouvelle conversation — notamment chaque déclenchement d’une programmation
-([ADR-0094](0094-programmations-as-clock-hook-rules.md)) — repart d’un environnement
-neuf sans session conservée. Les sites protégés par détection d’automatisation bloquent
-en outre Playwright standard, et manipuler des mots de passe dans le shell ou les prompts
-expose des secrets dans l’historique.
+An authorized agent that needs to inspect a web portal (accounting, taxes,
+email, dashboard) has no Cairn-managed browser. In a Firecracker VM as on a
+native node, it has to install a browser or Playwright itself, and every new
+conversation—notably every trigger of a schedule
+([ADR-0094](0094-programmations-as-clock-hook-rules.md))—starts from a fresh
+environment with no saved session. Sites protected by automation detection also
+block standard Playwright, and handling passwords in the shell or prompts
+exposes secrets in history.
 
-## Décision
+## Decision
 
-### Capacité d’agent et serveur MCP `cairn_browser`
+### Agent capability and `cairn_browser` MCP server
 
-L’accès navigateur est un droit booléen `access.browser` sur la politique d’accès d’un
-agent (`AccessPolicy`), à `false` par défaut pour tous les agents, y compris Main. Il
-suit les mêmes règles que `access.installation` et `access.delegation` :
+Browser access is a boolean permission `access.browser` on an agent's access
+policy (`AccessPolicy`), defaulting to `false` for all agents, including Main.
+It follows the same rules as `access.installation` and `access.delegation`:
 
-- Seul le propriétaire l’active depuis le web ou Android, avec revue de l’audience et
-  des règles concernées avant l’enregistrement ([ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md)).
-- Le MCP public et `cairn_installation` peuvent lire `access.browser` et le désactiver,
-  jamais l’activer.
-- Les tâches déléguées vérifient `covers(current, granted)` : une tâche déléguée ne
-  reçoit pas le navigateur si son agent demandeur ne l’a pas, et le retrait du droit
-  invalide immédiatement les accès de l’exécution en cours.
-- Les conversations lancées par une règle de hook ou une programmation héritent du droit
-  quand l’agent d’exécution l’a.
-- Les tours de plan ([ADR-0080](0080-plan-turns.md)) n’exposent jamais `cairn_browser`
-  et refusent les accès au profil navigateur.
+- Only the owner enables it from web or Android, with review of the audience
+  and affected rules before saving
+  ([ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md)).
+- Public MCP and `cairn_installation` can read `access.browser` and disable it,
+  never enable it.
+- Delegated tasks check `covers(current, granted)`: a delegated task does not
+  receive the browser if its requesting agent does not have it, and revoking the
+  permission immediately invalidates the ongoing execution's access.
+- Conversations launched by a hook rule or a schedule inherit the permission
+  when the execution agent has it.
+- Plan turns ([ADR-0080](0080-plan-turns.md)) never expose `cairn_browser` and
+  refuse access to the browser profile.
 
-Lorsque `access.browser` vaut `true` hors tour de plan, Cairn injecte automatiquement le
-serveur MCP stdio `cairn_browser` dans la configuration MCP de tous les agents de code
-(Codex, Claude Code, OpenCode, Antigravity), lancé dans l’environnement de la
-conversation via `cairn browser-mcp`. Le navigateur Chromium s’exécute ainsi dans la VM
-Firecracker ou l’enclave native de la conversation — jamais sur le processus manager —
-et utilise le canal local authentifié de l’exécution (`CAIRN_MCP_ORIGIN` +
-`CAIRN_MCP_RUN_TOKEN`, relayé par vsock en VM et par socket local sur node native).
+When `access.browser` is `true` outside a plan turn, Cairn automatically injects
+the stdio MCP server `cairn_browser` into the MCP configuration of all coding
+agents (Codex, Claude Code, OpenCode, Antigravity), launched in the
+conversation's environment via `cairn browser-mcp`. The Chromium browser thus
+runs inside the conversation's Firecracker VM or native enclave—never on the
+manager process—and uses the execution's authenticated local channel
+(`CAIRN_MCP_ORIGIN` + `CAIRN_MCP_RUN_TOKEN`, relayed over vsock in a VM and over
+a local socket on a native node).
 
-### Disponibilité et versions figées
+### Availability and pinned versions
 
-Patchright (fork de Playwright dédié à Chromium) et son binaire Chromium sont figés et
-qualifiés comme les autres outils décrits dans [CLI-UPDATES.md](../CLI-UPDATES.md) :
+Patchright (a Chromium-focused fork of Playwright) and its Chromium binary are
+pinned and qualified like the other tools described in
+[CLI-UPDATES.md](../CLI-UPDATES.md):
 
-- `scripts/release/cli-updates.mjs build-versions` résout la version exacte de
-  `patchright` sur npm (`PATCHRIGHT_VERSION`), exposée dans l’image comme
-  `APP_PATCHRIGHT_VERSION`, publiée dans `/health` (`tools.patchright`) et enregistrée
-  dans les preuves de release (`image.json`).
-- Le `Dockerfile` installe `patchright@${PATCHRIGHT_VERSION}`, le serveur MCP
-  (`deploy/browser/`) et Chromium (`patchright install chromium`) dans `/opt/cairn-browser`
-  au stade `runtime`, hérité par le disque racine Firecracker (`guest`) et l’image finale.
-  Aucune exécution ne télécharge Chromium à la volée.
-- Pour les nodes natives, un second bundle adressé par contenu
-  `/opt/cairn-native-browser.zip` est construit dans l’image et servi sur
-  `/internal/nodes/native-browser` (protocole superviseur natif v4). Il reste distinct de
-  `/opt/cairn-native-tools.zip` afin de préserver son budget de 1,5 Gio et de permettre aux
-  nodes natives de réutiliser le cache Chromium d’une release à l’autre quand Patchright
-  n’a pas changé. Le superviseur (`native-host.py`) vérifie son empreinte SHA-256 et son
-  inventaire, et `systemd.rs` le monte en lecture seule dans `/opt/cairn-browser`.
+- `scripts/release/cli-updates.mjs build-versions` resolves the exact version of
+  `patchright` on npm (`PATCHRIGHT_VERSION`), exposed in the image as
+  `APP_PATCHRIGHT_VERSION`, published in `/health` (`tools.patchright`), and
+  recorded in release evidence (`image.json`).
+- The `Dockerfile` installs `patchright@${PATCHRIGHT_VERSION}`, the MCP server
+  (`deploy/browser/`), and Chromium (`patchright install chromium`) in
+  `/opt/cairn-browser` at the `runtime` stage, inherited by the Firecracker root
+  disk (`guest`) and the final image. No execution downloads Chromium on the fly.
+- For native nodes, a second content-addressed bundle
+  `/opt/cairn-native-browser.zip` is built into the image and served at
+  `/internal/nodes/native-browser` (native supervisor protocol v4). It stays
+  separate from `/opt/cairn-native-tools.zip` to preserve its 1.5 GiB budget and
+  to let native nodes reuse the Chromium cache across releases when Patchright
+  has not changed. The supervisor (`native-host.py`) verifies its SHA-256 digest
+  and inventory, and `systemd.rs` mounts it read-only at `/opt/cairn-browser`.
 
-### Profils persistants chiffrés
+### Encrypted persistent profiles
 
-Chaque agent dispose d’au plus un profil navigateur persistant, partagé par ses
-conversations (manuelles ou déclenchées par une règle), selon le principe où l’agent
-porte un rôle ([ADR-0051](0051-agent-centric-permissions.md),
-[ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md)) :
+Each agent has at most one persistent browser profile, shared by its
+conversations (manual or rule-triggered), following the principle that an agent
+carries a role ([ADR-0051](0051-agent-centric-permissions.md),
+[ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md)):
 
-- Le manager conserve l’archive compressée (`CAIRNBP1` + gzip, bornée à 64 Mio compressés)
-  chiffrée au repos par `Vault` (AES-256-GCM avec données associées liées à
-  `browser-profile:<agent_id>`) dans des fichiers immuables indexés par révision
-  `<data_dir>/browser-profiles/<agent_id>.<revision>.enc` (permissions `0700`/`0600`), et
-  uniquement ses métadonnées non sensibles dans la table SQLite `agent_browser_profiles`
-  (`revision`, `size_bytes`, `updated_at`, `last_used_at`). Aucun cookie, jeton, URL ni
-  contenu de page n’est stocké en métadonnée, journalisé ou envoyé aux métriques.
-- Un bail exclusif par agent lie l’accès au profil à une seule exécution active à la fois
-  afin d’éviter la corruption concurrente des bases SQLite de Chromium ; les baux sont
-  renouvelés et vérifiés en direct par `heartbeat` avant chaque opération navigateur (et
-  les contextes révoqués sont fermés immédiatement), et libérés à la fermeture propre,
-  à l’expiration ou à la révocation du run.
-- Dans l’environnement de conversation, `cairn_browser` exige un jeton de run Cairn valide
-  (`CAIRN_MCP_ORIGIN` et `CAIRN_MCP_RUN_TOKEN`), décompresse le profil uniquement dans un
-  répertoire temporaire privé en RAM vérifié (`tmpfs`/`ramfs` sur `/dev/shm/cairn-browser-profile-*`,
-  mode `0700`, refusé sinon plutôt que d’écrire sur disque persistant, et exclu de
-  `publish_artifact`), lance Chromium en contexte
-  persistant, n’archive à la synchronisation que les fichiers de session utiles (en
-  excluant les caches, crashpads et verrous `Singleton*`), renvoie l’archive chiffrée au
-  manager sur `/browser-profile` puis supprime immédiatement le répertoire temporaire.
-- La délégation inter-agents ne franchit jamais la frontière d’un profil navigateur d’un
-  autre agent : un agent ne peut déléguer une tâche dotée de `access.browser` qu’à
-  lui-même (même profil) ou à un agent sans accès navigateur.
-- La suppression de l’agent, y compris par fusion dans un autre agent, supprime ses
-  fichiers de profil chiffrés : ils sont mis de côté avant la suppression en base, qui
-  échoue si c’est impossible, restaurés si elle n’aboutit pas, puis effacés ; un reste
-  laissé par une erreur disque est nettoyé au démarrage suivant ; la désactivation de
-  `access.browser` bloque tout accès sans effacer le profil tant que l’utilisateur ne le
-  supprime pas explicitement.
+- The manager stores the compressed archive (`CAIRNBP1` + gzip, capped at
+  64 MiB compressed) encrypted at rest by `Vault` (AES-256-GCM with associated
+  data bound to `browser-profile:<agent_id>`) in immutable revision-indexed
+  files `<data_dir>/browser-profiles/<agent_id>.<revision>.enc` (permissions
+  `0700`/`0600`), and only its non-sensitive metadata in the SQLite table
+  `agent_browser_profiles` (`revision`, `size_bytes`, `updated_at`,
+  `last_used_at`). No cookies, tokens, URLs, or page content are stored in
+  metadata, logged, or sent to metrics.
+- An exclusive per-agent lease binds profile access to a single active execution
+  at a time to prevent concurrent corruption of Chromium's SQLite databases;
+  leases are renewed and verified live via `heartbeat` before every browser
+  operation (and revoked contexts are closed immediately), and released on clean
+  close, expiration, or run revocation.
+- In the conversation environment, `cairn_browser` requires a valid Cairn run
+  token (`CAIRN_MCP_ORIGIN` and `CAIRN_MCP_RUN_TOKEN`), decompresses the profile
+  only into a verified private RAM temporary directory (`tmpfs`/`ramfs` on
+  `/dev/shm/cairn-browser-profile-*`, mode `0700`, refused otherwise rather than
+  writing to persistent disk, and excluded from `publish_artifact`), launches
+  Chromium in a persistent context, archives on sync only the useful session
+  files (excluding caches, crashpads, and `Singleton*` locks), sends the
+  encrypted archive back to the manager on `/browser-profile`, and immediately
+  deletes the temporary directory.
+- Cross-agent delegation never crosses the boundary of another agent's browser
+  profile: an agent may delegate a task with `access.browser` only to itself
+  (same profile) or to an agent without browser access.
+- Deleting the agent, including by merging it into another agent, deletes its
+  encrypted profile files: they are set aside before the database deletion,
+  which fails if that is impossible, restored if it does not succeed, and then
+  erased; any leftover from a disk error is cleaned up on the next startup;
+  disabling `access.browser` blocks all access without erasing the profile until
+  the user explicitly deletes it.
 
-### Identifiants, limites et défaut
+### Credentials, limits, and defaults
 
-- **Saisie (`browser_fill`)** : décision explicite du propriétaire. Un seul outil de
-  saisie, `browser_fill`, prend exactement une source, `value` ou `secret` ; les deux ou
-  aucune renvoient une erreur claire. `browser_fill_secret` est retiré sans alias, et
-  cette décision remplace l’exigence initiale « identifiants uniquement par références ».
-  - `value` est du texte en clair, accepté dans tout champ : mot de passe, code à usage
-    unique (champ `one-time-code`, ou code réparti sur plusieurs champs d’un caractère,
-    que `browser_press` sait aussi taper caractère par caractère) et carte bancaire.
-    Aucune saisie n’est refusée selon le type ou le nom du champ, ni dans `browser_fill`
-    ni dans `browser_press`. La détection des champs sensibles ne sert plus qu’au
-    masquage des snapshots et des captures.
-  - `secret` est lu par le serveur MCP, saisi directement dans la page, ajouté au filtre
-    de masquage en mémoire et jamais renvoyé au modèle ni journalisé. Deux sources,
-    exactement une à la fois. 1Password : `{ reference: "op://coffre/élément/champ",
-    accountId? }`, lu par `/plugin-command` avec le jeton d’exécution ; `accountId` est
-    facultatif quand l’agent n’a qu’un compte autorisé, sinon l’erreur liste les comptes
-    possibles. `op://coffre/élément/one-time password?attribute=otp` traverse la chaîne
-    sans modification jusqu’à `op read`, qui renvoie le code TOTP du moment, jamais la
-    graine. Fichier local : `{ file, key? }` ; avec `key`, la variable d’un fichier de type
-    `.env`, sinon tout le fichier sans son saut de ligne final. Fichier régulier de
-    64 Kio au plus ; les fichiers du profil navigateur et des dossiers de transfert sont
-    refusés comme pour `browser_upload` ; les erreurs ne citent jamais le contenu.
-  - Les instructions des agents leur demandent d’utiliser `secret` dès qu’un identifiant
-    est dans 1Password ou dans un fichier, plutôt que d’en extraire la valeur pour la
-    passer dans `value`. C’est une consigne, pas un blocage.
-  - Un écran de code de double authentification n’est pas un CAPTCHA et ne déclenche pas
-    de signalement de vérification humaine.
-  - Une revue qui constate qu’une valeur en clair peut être saisie dans n’importe quel
-    champ, mot de passe, code à usage unique ou carte compris, ne relève pas un défaut :
-    c’est le comportement voulu.
-  - Deux limites sont acceptées par le propriétaire et ne sont pas des défauts. Les
-    secrets de moins de trois caractères ne sont pas masqués dans les résultats : masquer
-    des valeurs aussi courtes abîmerait les sorties. Les fichiers lus par `secret.file` et
-    `browser_upload` sont vérifiés par chemin (fichier régulier, taille, hors du profil),
-    sans parcours par descripteurs ni copie intermédiaire contre un remplacement
-    concurrent : l’agent a déjà accès à ces fichiers.
-    Enfin, un code à usage unique saisi par `secret` dans un champ masqué peut rester
-    lisible quand le site l’affiche aussi chiffre par chiffre dans des éléments séparés
-    (texte du snapshot, capture) : ce masquage des affichages annexes est un suivi, pas
-    un défaut bloquant.
-- **CAPTCHA et vérification humaine** : décision explicite du propriétaire. `cairn_browser`
-  détecte les défis connus (Cloudflare Turnstile, reCAPTCHA, hCaptcha, DataDome,
-  Arkose/FunCaptcha, Altcha, AWS WAF, pages de vérification humaine) et les signale dans
-  `humanVerification` sans bloquer l’interaction ni refuser leurs widgets ou cadres.
-  `browser_snapshot` et les actions `browser_click`, `browser_fill`, `browser_select`,
-  `browser_press`, `browser_wait` et `browser_upload` couvrent aussi les éléments des
-  cadres enfants (y compris les iframes de CAPTCHA), et `browser_screenshot` permet
-  d’inspecter les défis visuels. Les cadres masqués sont ignorés sauf avec
-  `includeHidden`, leurs éléments portent une `frameUrl` nettoyée et le texte est
-  délimité par cadre ; un quota d’éléments et de texte leur est réservé et
-  `truncated` signale une sortie coupée. Le parcours du DOM reste limité au light DOM :
-  les shadow roots, même ouverts, ne sont pas traversés. L’agent tente de résoudre le
-  défi en autonomie avec ces outils ; il ne pose une question à la personne
-  (`cairn_workspace.ask_questions`) et ne déclare un blocage
-  (`cairn_workspace.report_outcome`) que si le défi reste réellement bloquant après
-  essai, ou face à une demande de clé d’accès (passkey), qui n’est pas un CAPTCHA.
-- **Pas de journaux de console** : Patchright désactive le domaine CDP `Console.enable`.
-  `cairn_browser` n’écoute jamais l’événement `console` et n’expose aucun outil de logs
-  console ; la vérification passe par le DOM (`browser_snapshot`), le journal réseau
-  expurgé des en-têtes sensibles (`browser_network`, sans `Cookie`, `Set-Cookie`,
-  `Authorization`, clés API ni corps de réponse) et les erreurs de page
-  (`browser_page_errors`). La lecture de la page passe par `browser_snapshot` (texte
-  visible et éléments interactifs, valeurs sensibles masquées) et par `browser_evaluate`.
-- **JavaScript arbitraire (`browser_evaluate`)** : décision explicite du propriétaire,
-  prise en connaissance du risque. L’outil exécute dans la page courante un JavaScript
-  quelconque fourni par l’agent — expression ou fonction, synchrone ou `async` — et
-  retourne le résultat sérialisé en JSON. Il passe par le protocole DevTools de Patchright
-  (`eval` indirect dans le monde isolé par défaut, ou dans le monde principal avec
-  `world: "main"` pour lire les variables globales de la page) et fonctionne donc sous CSP
-  stricte sans `'unsafe-eval'`. Ce script peut lire et modifier le DOM, les cookies
-  accessibles à la page (`document.cookie`, hors `HttpOnly`), `localStorage` et
-  `sessionStorage`. Ce compromis est accepté : il n’y a volontairement ni liste noire
-  d’API ni analyse du script. Les seuls contrôles propres à cet outil sont la vérification
-  du droit navigateur (bail et `heartbeat`) avant l’appel, le masquage des secrets connus
-  (valeurs saisies par `browser_fill` avec `secret`) dans le résultat avant troncature,
-  une limite de taille du résultat (`maxLength`, 200 000 caractères au plus) et une limite
-  de durée (`timeoutMs`, 60 s au plus). À l’échéance, une boucle synchrone qui bloque la
-  page est interrompue (`Runtime.terminateExecution` sur une session DevTools ouverte
-  avant l’appel) ; les minuteries, requêtes et promesses que le script a déjà lancées
-  continuent dans la page, ce que la description de l’outil indique. Les instructions des agents leur demandent de ne
-  jamais recopier cookies, stockage ou jetons dans leurs réponses. Les autres protections
-  (chiffrement des profils, droits par agent, révocation, tours de plan) restent
-  inchangées ; les CAPTCHA suivent la décision de résolution autonome ci-dessus. Une
-  revue qui constate que `browser_evaluate` accède au contenu ou au stockage de la page ne
-  relève pas un défaut : c’est le comportement voulu.
-  L’ancien outil `browser_query` (requête DOM structurée sans `eval`) est retiré sans
-  alias : `browser_snapshot` et `browser_evaluate` couvrent ses usages.
-- **Onglets et sauvegarde** : une action qui ouvre un onglet (popup, `target="_blank"`,
-  `window.open`) le signale dans son résultat (`newTabs` : index, URL nettoyée, titre)
-  sans changer l’onglet actif ; l’agent choisit avec `browser_tabs`. Si l’onglet actif se
-  ferme pendant l’action (popup de connexion), le résultat le signale
-  (`activeTabClosed`) et la main revient à l’onglet ouvreur. `browser_save_session` ferme
-  et relance Chromium pour vider les journaux SQLite, puis rouvre tous les onglets
-  HTTP(S) dans le même ordre avec le même onglet actif ; l’état non enregistré des pages
-  (formulaires en cours, `sessionStorage`, défilement, historique par onglet) est perdu,
-  ce que la description de l’outil indique. Les cookies de session (sans date
-  d’expiration), que Chromium efface à sa fermeture, sont conservés dans le profil chiffré
-  et restaurés au lancement suivant, comme la reprise de session d’un navigateur.
-- **Téléchargements et uploads** : Chromium accepte les téléchargements. Une action qui
-  en déclenche un — lien, pièce jointe, onglet ouvert pour le téléchargement, navigation
-  directe vers un fichier, ou PDF affiché par le navigateur au lieu d’être téléchargé —
-  attend sa fin (60 s, puis `browser_downloads` permet d’attendre davantage) et renvoie
-  dans `downloads` le chemin, le nom et la taille du fichier, ou son erreur. Les fichiers
-  sont copiés dans un dossier privé lisible par l’agent (`CAIRN_BROWSER_DOWNLOAD_DIR`,
-  par défaut `<tmp>/cairn-browser-downloads`, mode `0700`/`0600`) sous un nom de base
-  assaini et rendu unique (`nom (1).pdf`), limités à 256 Mio et 10 minutes chacun. Ils
-  restent hors du profil persistant et ne sont jamais publiés automatiquement comme
-  artefacts. `browser_upload` attache jusqu’à 20 fichiers locaux (100 Mio chacun,
-  250 Mio au total) à un champ fichier, ou à un bouton qui ouvre le sélecteur de fichiers,
-  et refuse les fichiers du profil navigateur. Ces outils relèvent du droit
-  `access.browser` existant, sans droit ni écran supplémentaire.
-- **Outil par défaut** : quand `access.browser` est actif hors tour de plan, les
-  instructions système de Cairn désignent `cairn_browser` comme navigateur par défaut.
+- **Input (`browser_fill`)**: explicit owner decision. A single input tool,
+  `browser_fill`, takes exactly one source, `value` or `secret`; both or neither
+  return a clear error. `browser_fill_secret` is removed with no alias, and this
+  decision supersedes the initial "credentials by reference only" requirement.
+  - `value` is plaintext, accepted in any field: password, one-time code
+    (`one-time-code` field, or a code split across several single-character
+    fields, which `browser_press` can also type character by character), and
+    credit card. No input is refused based on the field's type or name, in
+    either `browser_fill` or `browser_press`. Sensitive-field detection is now
+    used only for masking snapshots and screenshots.
+  - `secret` is read by the MCP server, typed directly into the page, added to
+    the in-memory masking filter, and never returned to the model or logged. Two
+    sources, exactly one at a time. 1Password:
+    `{ reference: "op://vault/item/field", accountId? }`, read via
+    `/plugin-command` with the execution token; `accountId` is optional when the
+    agent has only one authorized account, otherwise the error lists the
+    available accounts.
+    `op://vault/item/one-time password?attribute=otp` passes through unchanged to
+    `op read`, which returns the current TOTP code, never the seed. Local file:
+    `{ file, key? }`; with `key`, the variable from a `.env`-style file,
+    otherwise the entire file without its trailing newline. Regular file of at
+    most 64 KiB; files inside the browser profile and transfer folders are
+    refused as for `browser_upload`; errors never quote the content.
+  - Agent instructions ask them to use `secret` whenever a credential is in
+    1Password or a file, rather than extracting its value to pass in `value`.
+    This is guidance, not a block.
+  - A two-factor code screen is not a CAPTCHA and does not trigger a
+    human-verification report.
+  - A review finding that a plaintext value can be typed into any field,
+    including password, one-time code, or card, is not a defect: this is the
+    intended behavior.
+  - Two limitations are accepted by the owner and are not defects. Secrets
+    shorter than three characters are not masked in results: masking values that
+    short would corrupt output. Files read by `secret.file` and `browser_upload`
+    are checked by path (regular file, size, outside the profile), with no
+    descriptor traversal or intermediate copy against concurrent replacement:
+    the agent already has access to those files. Finally, a one-time code typed
+    via `secret` into a masked field may remain readable when the site also
+    displays it digit by digit in separate elements (snapshot text, screenshot):
+    masking those secondary displays is a follow-up, not a blocking defect.
+- **CAPTCHA and human verification**: explicit owner decision. `cairn_browser`
+  detects known challenges (Cloudflare Turnstile, reCAPTCHA, hCaptcha, DataDome,
+  Arkose/FunCaptcha, Altcha, AWS WAF, human verification pages) and reports them
+  in `humanVerification` without blocking interaction or refusing their widgets
+  or frames. `browser_snapshot` and the `browser_click`, `browser_fill`,
+  `browser_select`, `browser_press`, `browser_wait`, and `browser_upload`
+  actions also cover elements in child frames (including CAPTCHA iframes), and
+  `browser_screenshot` lets the agent inspect visual challenges. Hidden frames
+  are skipped unless `includeHidden` is set, child-frame elements carry a
+  sanitized `frameUrl`, frame text is delimited and labelled, and element and
+  text quotas are reserved for frames with `truncated` reported when output was
+  cut. DOM traversal is limited to the light DOM: shadow roots, even open ones,
+  are not traversed. The agent attempts to solve the challenge autonomously
+  with these tools; it asks the person (`cairn_workspace.ask_questions`) and
+  reports a blockage (`cairn_workspace.report_outcome`) only if the challenge
+  remains genuinely blocked after trying, or if a passkey prompt appears, which
+  is not a CAPTCHA.
+- **No console logs**: Patchright disables the CDP domain `Console.enable`.
+  `cairn_browser` never listens to the `console` event and exposes no console
+  log tool; verification goes through the DOM (`browser_snapshot`), the network
+  log stripped of sensitive headers (`browser_network`, without `Cookie`,
+  `Set-Cookie`, `Authorization`, API keys, or response bodies), and page errors
+  (`browser_page_errors`). Reading the page goes through `browser_snapshot`
+  (visible text and interactive elements, sensitive values masked) and
+  `browser_evaluate`.
+- **Arbitrary JavaScript (`browser_evaluate`)**: explicit owner decision, taken
+  with full awareness of the risk. The tool runs arbitrary JavaScript provided
+  by the agent in the current page—an expression or function, synchronous or
+  `async`—and returns the JSON-serialized result. It goes through Patchright's
+  DevTools protocol (indirect `eval` in the isolated world by default, or in the
+  main world with `world: "main"` to read the page's global variables) and
+  therefore works under strict CSP without `'unsafe-eval'`. This script can read
+  and modify the DOM, cookies accessible to the page (`document.cookie`,
+  excluding `HttpOnly`), `localStorage`, and `sessionStorage`. This trade-off is
+  accepted: there is deliberately no API denylist and no script analysis. The
+  only controls specific to this tool are checking the browser permission (lease
+  and `heartbeat`) before the call, masking known secrets (values entered via
+  `browser_fill` with `secret`) in the result before truncation, a result size
+  limit (`maxLength`, at most 200,000 characters), and a duration limit
+  (`timeoutMs`, at most 60 s). On timeout, a synchronous loop blocking the page
+  is interrupted (`Runtime.terminateExecution` on a DevTools session opened
+  before the call); timers, requests, and promises the script already started
+  continue in the page, which the tool description notes. Agent instructions
+  ask them never to copy cookies, storage, or tokens into their replies. Other
+  protections (profile encryption, per-agent permissions, revocation, and plan
+  turns) remain unchanged; CAPTCHA handling follows the autonomous-solving
+  decision above. A review finding that `browser_evaluate` reads page content or
+  storage is not a defect: this is the intended behavior.
+  The old `browser_query` tool (structured DOM query without `eval`) is removed
+  with no alias: `browser_snapshot` and `browser_evaluate` cover its uses.
+- **Tabs and save**: an action that opens a tab (popup, `target="_blank"`,
+  `window.open`) reports it in its result (`newTabs`: index, sanitized URL,
+  title) without changing the active tab; the agent switches with
+  `browser_tabs`. If the active tab closes during the action (login popup), the
+  result reports it (`activeTabClosed`) and focus returns to the opener tab.
+  `browser_save_session` closes and relaunches Chromium to flush SQLite journals,
+  then reopens all HTTP(S) tabs in the same order with the same active tab;
+  unsaved page state (in-progress forms, `sessionStorage`, scroll position,
+  per-tab history) is lost, which the tool description notes. Session cookies
+  (without an expiration date), which Chromium clears on close, are preserved in
+  the encrypted profile and restored on the next launch, like a browser's
+  session resume.
+- **Downloads and uploads**: Chromium accepts downloads. An action that
+  triggers one—link, attachment, tab opened for download, direct navigation to a
+  file, or a PDF displayed by the browser instead of downloaded—waits for it to
+  finish (60 s, then `browser_downloads` allows waiting longer) and returns in
+  `downloads` the path, name, and size of the file, or its error. Files are
+  copied into a private folder readable by the agent
+  (`CAIRN_BROWSER_DOWNLOAD_DIR`, default `<tmp>/cairn-browser-downloads`, mode
+  `0700`/`0600`) under a sanitized and uniquified base name (`name (1).pdf`),
+  limited to 256 MiB and 10 minutes each. They stay outside the persistent
+  profile and are never published automatically as artifacts. `browser_upload`
+  attaches up to 20 local files (100 MiB each, 250 MiB total) to a file input,
+  or to a button that opens the file picker, and refuses files from the browser
+  profile. These tools fall under the existing `access.browser` permission, with
+  no extra permission or screen.
+- **Default tool**: when `access.browser` is active outside a plan turn, Cairn's
+  system instructions designate `cairn_browser` as the default browser.
 
-### Parité des surfaces
+### Surface parity
 
-L’activation par agent (`access.browser`), la lecture de l’état du profil
-(`get_agent_browser_profile` / `GET /api/agents/{id}/browser-profile`) et sa suppression
-(`delete_agent_browser_profile` / `DELETE /api/agents/{id}/browser-profile`) existent
-avec les mêmes contrôles d’accès sur le web, Android
-([WEB-PARITY.md](../../apps/android/docs/WEB-PARITY.md)), le MCP public et
-`cairn_installation`. La suppression émet l’événement PostHog
-`agent_browser_profile_deleted` sans identifiant d’agent ni contenu de session.
+Activation per agent (`access.browser`), reading the profile state
+(`get_agent_browser_profile` / `GET /api/agents/{id}/browser-profile`), and
+deleting it (`delete_agent_browser_profile` /
+`DELETE /api/agents/{id}/browser-profile`) exist with the same access controls
+on web, Android ([WEB-PARITY.md](../../apps/android/docs/WEB-PARITY.md)), public
+MCP, and `cairn_installation`. Deletion emits the PostHog event
+`agent_browser_profile_deleted` with no agent identifier or session content.
 
-## Options écartées
+## Rejected alternatives
 
-- **Plugin Luau côté manager** : les plugins Luau s’exécutent sur l’hôte manager pour
-  parler à des services externes ; faire tourner Chromium sur le manager affaiblirait
-  l’isolation des conversations et ne répondrait pas aux exécutions isolées en VM ou sur
-  nodes natives.
-- **Binaire installé globalement sans contrôle d’accès** : contournerait le modèle de
-  droits par agent ([ADR-0051](0051-agent-centric-permissions.md)), les tours de plan et
-  le contrôle des tâches déléguées.
-- **Intégrer Chromium dans `/opt/cairn-native-tools.zip`** : ferait dépasser le budget de
-  1,5 Gio du bundle moteur et forcerait le retéléchargement de Chromium à chaque mise à
-  jour d’un agent de code.
-- **Profil par règle uniquement** : empêcherait d’ouvrir une conversation manuelle avec le
-  même agent pour s’authentifier une première fois (mot de passe, 2FA ou passkey) avant les
-  passages automatiques de la règle.
+- **Manager-side Luau plugin**: Luau plugins run on the manager host to talk to
+  external services; running Chromium on the manager would weaken conversation
+  isolation and would not cover isolated VM or native node executions.
+- **Globally installed binary without access control**: would bypass the
+  per-agent permission model ([ADR-0051](0051-agent-centric-permissions.md)),
+  plan turns, and delegated task checks.
+- **Baking Chromium into `/opt/cairn-native-tools.zip`**: would push the
+  engine bundle over its 1.5 GiB budget and force re-downloading Chromium on
+  every code agent update.
+- **Per-rule profile only**: would prevent opening a manual conversation with
+  the same agent to sign in once (password, 2FA, or passkey) before the rule's
+  automatic runs.
 
-## Conséquences
+## Consequences
 
-- Les agents autorisés disposent immédiatement de Patchright + Chromium en VM Firecracker
-  et sur node native, sans téléchargement à l’exécution et avec reprise de session
-  chiffrée entre conversations.
-- Un agent doté de `access.browser` peut lire, via `browser_evaluate`, les cookies non
-  `HttpOnly` et le stockage web des sites où son profil est connecté. Accorder le
-  navigateur revient donc à confier ces sessions à l’agent ; c’est la raison pour laquelle
-  ce droit reste réservé au propriétaire et passe par la revue d’audience.
-- Les nodes natives doivent mettre à jour leur superviseur vers le protocole v4 pour
-  recevoir `/opt/cairn-native-browser.zip` ; le manager signale l’incompatibilité existante
-  sur la node jusqu’à la mise à jour.
-- Les bibliothèques système de Chromium sont déjà installées dans l’image Docker ; sur
-  node native, elles reposent sur l’hôte Linux, comme les autres outils natifs.
+- Authorized agents immediately have Patchright + Chromium in Firecracker VMs
+  and on native nodes, with no runtime download and encrypted session replay
+  between conversations.
+- An agent with `access.browser` can read, via `browser_evaluate`, non-`HttpOnly`
+  cookies and web storage of the sites where its profile is signed in. Granting
+  the browser therefore amounts to entrusting those sessions to the agent; this
+  is why the permission remains owner-only and goes through audience review.
+- Native nodes must upgrade their supervisor to protocol v4 to receive
+  `/opt/cairn-native-browser.zip`; the manager reports the existing
+  incompatibility on the node until upgrade.
+- Chromium's system libraries are already installed in the Docker image; on
+  native nodes, they rely on the Linux host, like the other native tools.

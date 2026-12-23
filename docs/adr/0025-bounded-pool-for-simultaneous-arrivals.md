@@ -1,167 +1,163 @@
-> Statut : Remplacée pour la création de VM par snapshot par le boot normal ; le pool borné de VM prêtes et sa taille configurable restent applicables. [ADR-0083](0083-local-conversation-disks-without-s3.md) retire la condition de publication : une VM retenue peut être arrêtée sans publication préalable ; son disque reste sur la node.
+> Status: Superseded for VM creation by snapshot with normal boot; the bounded pool of ready VMs and its configurable size remain applicable. [ADR-0083](0083-local-conversation-disks-without-s3.md) removes the publication condition: a retained VM may be stopped without prior publication; its disk stays on the node.
 
-# Pool borné pour les arrivées simultanées
+# Bounded pool for simultaneous arrivals
 
-Date : 2026-10-03. Statut : pool qualifié sur deux rafales en production ;
-l'objectif de trois secondes reste à atteindre.
+Date: 2026-10-03. Status: pool qualified across two production bursts; the
+three-second target remains to be reached.
 
-## Problème et décision
+## Problem and decision
 
-Les snapshots de v0.52.6 partagent la RAM et évitent le boot ordinaire. Une seule
-VM anonyme est pourtant prête : trois conversations d'une rafale de quatre
-copient encore leur journal et renouvellent Codex dans leur chemin critique.
-Les restaurations se chevauchent déjà ; les sérialiser davantage ne résout rien.
+Snapshots in v0.52.6 share RAM and avoid ordinary boot. Yet only one anonymous
+VM is ready: three conversations in a burst of four still copy their journal
+and renew Codex on their critical path. Restores already overlap; serializing
+them further solves nothing.
 
-Le pool accepte une cible explicite de une à quatre VM, par défaut une.
-`LEO_READY_VM_POOL_SIZE` est conservé par le déploiement Compose ; le superviseur
-utilise `readyVmPoolSize`. La préparation reste séquentielle en arrière-plan.
-Chaque VM est anonyme, sans accès, attribuée une seule fois et réutilise les
-garanties de renouvellement d'identité du snapshot.
+The pool accepts an explicit target of one to four VMs, defaulting to one.
+`LEO_READY_VM_POOL_SIZE` is preserved by Compose deployment; the supervisor
+uses `readyVmPoolSize`. Preparation remains sequential in the background. Each
+VM is anonymous, without access, assigned once, and reuses the snapshot's
+identity-renewal guarantees.
 
-Les VM préparées occupent les vrais slots et leur RAM compte dans le cgroup.
-Pour ajouter un spare, leur coût résident mesuré plus 2 Gio de marge doit tenir
-dans un quart du budget mémoire du nœud, borné entre 2 et 8 Gio. Le pool réévalue
-aussi son coût après préparation et retire les plus anciennes VM excédentaires.
-Le premier spare garde la politique existante sur les petits nœuds. Les seuils
-de pression et le plafond mémoire partagé restent applicables à tout le pool.
+Prepared VMs occupy real slots and their RAM counts toward the cgroup. To add a
+spare, their measured resident cost plus 2 GiB of headroom must fit within one
+quarter of the node's memory budget, clamped between 2 and 8 GiB. The pool also
+re-evaluates its cost after preparation and removes the oldest excess VMs. The
+first spare keeps the existing policy on small nodes. Pressure thresholds and
+the shared memory ceiling remain applicable to the entire pool.
 
-Le travail actif évince d'abord les conversations retenues les plus anciennes
-dont la publication est acquittée, puis les spares les plus anciens. Il n'évince
-jamais une conversation non publiée pour agrandir le pool. Une préparation
-annulée libère son slot uniquement après arrêt de son VMM et de son backend.
-Le pool ne promet pas quatre hits quand les ressources ou les slots manquent.
+Active work first evicts the oldest retained conversations whose publication is
+acknowledged, then the oldest spares. It never evicts an unpublished
+conversation to enlarge the pool. A cancelled preparation releases its slot
+only after stopping its VMM and backend. The pool does not promise four hits
+when resources or slots are lacking.
 
-## Diagnostic de production avant changement
+## Production diagnosis before change
 
-Quatre nouvelles conversations, même agent/compte/modèle, après déploiement
-v0.52.6. Le délai se termine au premier appel effectif du modèle, après le
-préchauffage `generate=false`, pas à la première activité affichée.
+Four new conversations, same agent/account/model, after v0.52.6 deployment.
+The delay ends at the first actual model call, after the `generate=false`
+prewarm, not at the first displayed activity.
 
-| Phase | Hors pool, trois conversations | Hit du pool |
+| Phase | Outside pool, three conversations | Pool hit |
 | --- | ---: | ---: |
-| Admission manager | 1,32–4,67 s | 0,17 s |
-| Préparation disque et VM sur le nœud | 3,30–3,56 s | 0,025 s |
-| Copie du journal, incluse dans la ligne précédente | 1,22–1,42 s | aucune |
-| Identité/Codex et montage workspace, inclus dans la préparation | 1,22–1,41 s | déjà fait |
-| Requête guest vers premier appel modèle | 3,90–4,53 s | 2,98 s |
-| Préchauffage WebSocket, inclus dans la ligne précédente | 1,69–1,83 s | 1,55 s |
-| Délai total avant modèle | 10,54–13,29 s | 3,65 s |
+| Manager admission | 1.32–4.67 s | 0.17 s |
+| Disk and VM preparation on the node | 3.30–3.56 s | 0.025 s |
+| Journal copy, included in the previous row | 1.22–1.42 s | none |
+| Identity/Codex and workspace mount, included in preparation | 1.22–1.41 s | already done |
+| Guest request to first model call | 3.90–4.53 s | 2.98 s |
+| WebSocket prewarm, included in the previous row | 1.69–1.83 s | 1.55 s |
+| Total delay before model | 10.54–13.29 s | 3.65 s |
 
-Ces phases incluent des sous-phases : ne pas additionner toutes les lignes.
-La copie est corrélée au début de boot par leurs timestamps adjacents ; les
-identifiants physiques des environnements relient les trois traces de boot aux
-conversations. Ce relevé n'avait pas de capture CPU : il ne prouve ni une
-saturation CPU ni une cause réseau pour le temps restant dans Codex.
+These phases include sub-phases: do not sum every row. The copy is correlated
+with boot start by their adjacent timestamps; physical environment identifiers
+tie the three boot traces to the conversations. This sample had no CPU capture:
+it proves neither CPU saturation nor a network cause for the remaining time in
+Codex.
 
-Une seconde rafale, avec échantillonnage commencé avant les envois, confirme
-4,26 s pour le hit et 11,27–12,78 s pour les trois autres. Sur la fenêtre de
-13,03 s qui couvre les quatre premiers appels, le cgroup utilise en moyenne
-2,28 cœurs sur sept ; aucun des 131 intervalles CPU n'est bridé. Le compteur
-PSI `io.some` augmente de 9,34 s, celui de l'hôte de 8,78 s : au moins une tâche
-attend une I/O pendant une grande partie de la fenêtre. Ce n'est pas un délai
-attribuable à chaque conversation ni une preuve causale isolée. L'admission
-des trois misses reste espacée à 1,35 ; 2,86 et 4,36 s après leurs envois.
+A second burst, with sampling started before sends, confirms 4.26 s for the
+hit and 11.27–12.78 s for the other three. Over the 13.03 s window covering the
+first four calls, the cgroup uses an average of 2.28 cores out of seven; none
+of the 131 CPU intervals is throttled. The PSI `io.some` counter increases by
+9.34 s, the host's by 8.78 s: at least one task waits on I/O for a large
+portion of the window. This is not a delay attributable to each conversation
+nor an isolated causal proof. Admission of the three misses stays spaced at
+1.35, 2.86, and 4.36 s after their sends.
 
-## Premier comparatif natif
+## First native comparison
 
-Même image prototype, Firecracker 1.17, ublk Async, vrai Codex, enveloppe de
-7 CPU/36 Gio et huit slots. Compte et modèle synthétiques ; stockage HTTP local.
-Quatre requêtes simultanées, pool rempli avant chaque essai.
+Same prototype image, Firecracker 1.17, Async ublk, real Codex, 7 CPU / 36 GiB
+envelope, and eight slots. Synthetic account and model; local HTTP storage.
+Four simultaneous requests, pool filled before each trial.
 
-| Cible du pool | Délais avant modèle des quatre arrivées |
+| Pool target | Pre-model delays of the four arrivals |
 | --- | --- |
-| 1 | 3,404 ; 3,691 ; 3,585 ; 3,409 s |
-| 4 | 1,891 ; 1,895 ; 2,009 ; 1,893 s |
+| 1 | 3.404; 3.691; 3.585; 3.409 s |
+| 4 | 1.891; 1.895; 2.009; 1.893 s |
 
-La médiane baisse de 45,8 %. Les huit conversations exécutent leur outil,
-publient leurs blocs vérifiés et reprennent le même thread après SIGKILL du
-contrôleur. Ce banc ne mesure ni l'admission du manager ni S3/WAN. Il ne valide
-donc pas encore l'objectif de moins de trois secondes en production.
+The median drops by 45.8%. All eight conversations execute their tool, publish
+their verified blocks, and resume the same thread after controller SIGKILL.
+This testbed measures neither manager admission nor S3/WAN. It therefore does
+not yet validate the sub-three-second target in production.
 
-Un deuxième essai avec les timings supplémentaires donne 2,173–2,175 s pour
-les quatre arrivées. Il vérifie que leurs identifiants sont ceux des quatre VM
-déjà préparées. Le pool plein, template et caches inclus, occupe 2,93 Gio dans
-le cgroup avant les envois. Les quatre publications et reprises après crash
-passent également, avec 194 blocs vérifiés sur les quatre disques.
+A second trial with additional timings gives 2.173–2.175 s for all four
+arrivals. It verifies that their identifiers match the four already-prepared
+VMs. The full pool, template and caches included, occupies 2.93 GiB in the
+cgroup before the sends. All four publications and crash recoveries also pass,
+with 194 verified blocks across the four disks.
 
-Les mesures distinguent les quatre VMM des conversations des spares reconstitués
-pendant leur exécution. Le cgroup inclut tous les VMM, les backends et le cache.
-Les traces supplémentaires séparent l'attente du verrou de préparation manager,
-la préemption du remplissage du pool, le renouvellement réseau/entropie et le
-redémarrage natif. La trace du clone porte désormais l'identifiant de son
-environnement, pour éviter une attribution ambiguë au template commun.
+Measurements distinguish the four conversation VMMs from spares replenished
+during their execution. The cgroup includes all VMMs, backends, and the cache.
+Additional traces separate manager preparation-lock wait, pool-fill
+preemption, network/entropy renewal, and native restart. The clone trace now
+carries its environment's identifier, to avoid ambiguous attribution to the
+shared template.
 
-## Qualification de l'image et comparaison en production
+## Image qualification and production comparison
 
-L'image de la révision `4c336c740451ea677c617ad648dd193c8ba6da70`, publiée
-après tous ses contrôles CI, passe le test natif de quatre VM préparées :
-2,332–2,334 s avant modèle, quatre publications avec vérification des blocs,
-puis quatre reprises du même thread après SIGKILL et renouvellement des accès.
-La CI de PR passe également après une relance du test de stockage : son premier
-essai avait expiré en attendant les métriques du guest, alors que le même test
-passait sur l'image publiée. Aucun timeout produit n'a été modifié.
+The image from revision `4c336c740451ea677c617ad648dd193c8ba6da70`, published
+after all its CI checks, passes the four-VM prepared test: 2.332–2.334 s before
+the model, four publications with block verification, then four resumes of the
+same thread after SIGKILL and access renewal. PR CI also passes after a retry
+of the storage test: its first run had timed out waiting for guest metrics,
+whereas the same test passed on the published image. No product timeout was
+modified.
 
-Le pilote utilise cette image immuable sur les deux nœuds ; seul le VPS passe
-à quatre spares. Les anciens conteneurs sont remplacés, le pool est rempli et
-aucun tour n'est actif avant les envois. Le même agent dédié, compte et modèle
-sont utilisés pour deux rafales de quatre messages simultanés. L'échantillonnage
-CPU commence avant les messages. Les huit VM revendiquées sont exactement les
-VM déjà présentes avant leurs rafales ; aucune restauration ni relance native
-du snapshot n'a lieu dans leur chemin critique.
+The pilot uses this immutable image on both nodes; only the VPS switches to
+four spares. Old containers are replaced, the pool is filled, and no turn is
+active before sending. The same dedicated agent, account, and model are used
+for two bursts of four simultaneous messages. CPU sampling starts before the
+messages. The eight claimed VMs are exactly the VMs already present before
+their bursts; no restore or native restart of the snapshot takes place on their
+critical path.
 
-| Rafale | Pool à une VM, v0.52.6 | Pool à quatre VM, pilote |
-| --- | --- | --- |
-| Première | 10,537 ; 3,649 ; 13,285 ; 12,405 s | 10,590 ; 11,550 ; 8,793 ; 7,464 s |
-| Seconde | 12,776 ; 4,257 ; 11,863 ; 11,267 s | 8,998 ; 7,918 ; 7,875 ; 4,754 s |
+| Burst | One-VM pool, v0.52.6 | Four-VM pool, pilot |
+| --- | ---: | ---: |
+| First | 10.537; 3.649; 13.285; 12.405 s | 10.590; 11.550; 8.793; 7.464 s |
+| Second | 12.776; 4.257; 11.863; 11.267 s | 8.998; 7.918; 7.875; 4.754 s |
 
-Sur ces huit arrivées par configuration, la médiane passe de 11,565 à
-8,356 s (−27,8 %), la moyenne de 10,005 à 8,493 s (−15,1 %), et le maximum
-de 13,285 à 11,550 s. Ce sont deux petites rafales par configuration, pas
-une estimation du p99 ni un A/B simultané à charge extérieure contrôlée.
-Le meilleur hit du pool à une VM reste plus rapide que le meilleur de ces
-rafales à quatre spares : l'amélioration des misses ne garantit pas un gain
-sur chaque arrivée. Une release ne doit pas annoncer l'objectif des trois
-secondes comme atteint.
+Across these eight arrivals per configuration, the median drops from 11.565 to
+8.356 s (−27.8%), the mean from 10.005 to 8.493 s (−15.1%), and the maximum
+from 13.285 to 11.550 s. These are two small bursts per configuration, not a
+p99 estimate or a simultaneous A/B with controlled external load. The best hit
+of the one-VM pool remains faster than the best of these four-spare bursts:
+improving misses does not guarantee a gain on every arrival. A release must not
+announce the three-second target as reached.
 
-La seconde rafale du pilote se décompose ainsi, par message :
+The second pilot burst breaks down as follows, per message:
 
 | Phase | A | B | C | D |
 | --- | ---: | ---: | ---: | ---: |
-| Envoi UI → début du run manager | 4,377 s | 3,011 s | 0,792 s | 0,172 s |
-| Préparation manager → placement engagé | 0,247 s | 0,293 s | 1,048 s | 0,256 s |
-| Placement → requête au nœud | 0,068 s | 0,060 s | 0,258 s | 0,043 s |
-| Attribution de la VM/disque préparés | 0,039 s | 0,049 s | 0,071 s | 0,023 s |
-| Horloge, accès et imports guest | 0,309 s | 0,413 s | 0,426 s | 0,330 s |
-| Requête guest → premier appel modèle | 3,958 s | 4,092 s | 5,280 s | 3,930 s |
-| Total avant modèle | 8,998 s | 7,918 s | 7,875 s | 4,754 s |
+| UI send → start of manager run | 4.377 s | 3.011 s | 0.792 s | 0.172 s |
+| Manager preparation → placement committed | 0.247 s | 0.293 s | 1.048 s | 0.256 s |
+| Placement → request to node | 0.068 s | 0.060 s | 0.258 s | 0.043 s |
+| Assignment of prepared VM/disk | 0.039 s | 0.049 s | 0.071 s | 0.023 s |
+| Clock, access, and guest imports | 0.309 s | 0.413 s | 0.426 s | 0.330 s |
+| Guest request → first model call | 3.958 s | 4.092 s | 5.280 s | 3.930 s |
+| Total before model | 8.998 s | 7.918 s | 7.875 s | 4.754 s |
 
-Dans la dernière phase, les traces du processus propre à chaque tentative
-mesurent séparément la préparation du toolkit (0,632–1,078 s), l'obtention
-des accès (19–28 ms), le login natif (46–73 ms), `thread/start` (446–703 ms)
-et le préchauffage Codex (1,650–3,413 s). Ces sous-phases se chevauchent
-partiellement ; ne pas les ajouter à la table précédente. Le toolkit refait
-les liens de toolchains et appelle `mise reshim` puis `mise env` à chaque entrée.
-Les seuls logs de console VM ne contiennent pas les RPC du processus de tour :
-la décomposition les lit aussi dans le journal de sa tentative, avec une
-liste stricte de noms d'opérations et de compteurs.
+In the last phase, per-attempt process traces separately measure toolkit
+preparation (0.632–1.078 s), access acquisition (19–28 ms), native login
+(46–73 ms), `thread/start` (446–703 ms), and Codex prewarm (1.650–3.413 s).
+These sub-phases overlap partially; do not add them to the previous table. The
+toolkit redoes toolchain links and calls `mise reshim` then `mise env` on every
+entry. VM console logs alone do not contain turn-process RPCs: the breakdown
+reads them from the attempt's own journal as well, with a strict list of
+operation names and counters.
 
-Les deux fenêtres utilisent en moyenne 1,79 puis 2,21 cœurs sur sept,
-sans période bridée par le quota. Le PSI I/O `some` augmente respectivement
-de 10,89 et 7,88 s : cela signale une attente I/O d'au moins une tâche,
-pas un ralentissement de cette durée pour chaque conversation. La première
-rafale suit de près le déploiement ; la seconde attend la fin des publications
-et le remplissage du pool. La causalité du remplissage anonyme concurrent
-n'est pas isolée par ces mesures.
+Both windows average 1.79 then 2.21 cores out of seven, with no quota-throttled
+period. PSI I/O `some` increases by 10.89 and 7.88 s respectively: this
+signals an I/O wait for at least one task, not a slowdown of that length for
+every conversation. The first burst follows deployment closely; the second
+waits for publications to finish and the pool to refill. Causality of the
+concurrent anonymous refill is not isolated by these measurements.
 
-Les huit tours réussissent, avec les huit révisions de sauvegarde acquittées.
-Seules ces conversations synthétiques sont ensuite mises à la corbeille,
-après vérification de leur propriétaire, du message, de l'absence de travail
-en attente et de l'acquittement. La limite suivante est l'admission manager :
-plusieurs essais reportent le lancement pendant le verrou de préparation,
-mais les délais UI → manager incluent aussi la création durable du run et
-les passes du scheduler. Les instrumenter et raccourcir cette fenêtre dans
-une PR séparée est nécessaire avant d'attribuer tout ce temps au verrou.
-Le toolkit et le préchauffage natif sont les autres postes restant à traiter.
+All eight turns succeed, with all eight backup revisions acknowledged. Only
+these synthetic conversations are then trashed, after verifying owner, message,
+no pending work, and acknowledgment. The next limit is manager admission:
+several trials defer launch during the preparation lock, but UI → manager
+delays also include durable run creation and scheduler passes. Instrumenting
+and shortening this window in a separate PR is necessary before attributing
+all of that time to the lock. The toolkit and native prewarm remain the other
+items to address.
 
-Les résultats bruts et scripts de qualification restent hors de Git et seront
-joints aux assets de release. Aucun dump de benchmark n'est ajouté ici.
+Raw results and qualification scripts remain outside Git and will be attached
+to release assets. No benchmark dump is added here.

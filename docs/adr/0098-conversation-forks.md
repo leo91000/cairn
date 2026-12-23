@@ -1,45 +1,44 @@
-# Forker une conversation à partir de ses messages
+# Forking a conversation from its messages
 
-Décision du 14 décembre 2026.
+Decision of December 14, 2026.
 
-## Contexte
+## Context
 
-On peut vouloir essayer deux suites à une même discussion, y compris pendant
-un tour. Un événement de la chronologie Cairn ne désigne pas un point de
-reprise natif. Une session peut aussi contenir des réponses privées, des outils,
-des instructions et des chemins propres à son environnement. Le fork de
-thread Codex conserve notamment des outils (voir [ADR-0093](0093-engine-side-questions.md)).
-Cairn ne dispose pas d’une opération vérifiée qui transfère une session Codex
-ou Claude Code vers un autre environnement en garantissant la coupure choisie,
-la suppression de ces données et la réévaluation des accès.
+Users may want to try two follow-ups to the same discussion, including during a
+turn. An event in the Cairn timeline does not designate a native resume point. A
+session may also contain private replies, tools, instructions, and paths specific
+to its environment. Codex's thread fork notably retains tools (see
+[ADR-0093](0093-engine-side-questions.md)). Cairn does not have a verified
+operation that transfers a Codex or Claude Code session to another environment
+while guaranteeing the chosen cutoff, removal of that data, and re-evaluation of
+access rights.
 
-## Décision
+## Decision
 
-La transaction de création lit la conversation active sans l’arrêter. Elle
-copie le texte des messages livrés et des réponses terminées, dans l’ordre
-affiché, jusqu’à la source de la carte choisie incluse. Sans sélection elle
-prend le dernier état validé. Elle refuse une sélection périmée, étrangère
-ou sans message copiable. Les identifiants sont neufs.
-Une coupure explicite utilise le nom court de la copie dans le titre pour
-ne pas dévoiler un sujet plus tardif. Sans coupure, le titre reprend celui
-de la source. Une réponse privée
-reste masquée. Les brouillons, activités, propositions de plan, questions,
-attentes, tâches, messages en file et liens de partage restent dans l’original.
+The creation transaction reads the active conversation without stopping it. It
+copies the text of delivered messages and completed replies, in displayed order,
+up to and including the source of the chosen card. Without a selection, it takes
+the latest committed state. It refuses a stale, foreign, or uncopyable
+selection. Identifiers are fresh. An explicit cutoff uses the copy's short name
+in the title so it does not reveal a later topic. Without a cutoff, the title
+reuses the source's title. A private reply remains hidden. Drafts, activity,
+proposed plans, questions, waits, tasks, queued messages, and share links stay
+in the original.
 
-La copie garde l’agent et le projet. Sa création exige le droit d’utiliser
-l’agent lui-même, même pour une tâche déléguée. Les accès sont évalués à nouveau. Les restrictions
-natives liées aux auteurs, aux plugins et à la délégation restent applicables
-au texte importé, même si la source utilisait une machine virtuelle. L’historique importé exclut la provenance personnelle
-exclusive requise par [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md).
-Un reçu associe durablement l’UUID de requête à la source, au point demandé
-et à la copie. Une répétition ne recrée jamais une copie supprimée.
+The copy keeps the agent and the project. Creating it requires the right to use
+the agent itself, even for a delegated task. Access rights are re-evaluated.
+Native restrictions tied to authors, plugins, and delegation remain applicable
+to the imported text, even if the source used a virtual machine. The imported
+history excludes the exclusive personal provenance required by
+[ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md). A receipt durably
+associates the request UUID with the source, the requested point, and the copy.
+A retry never recreates a deleted copy.
 
-La première demande démarre une session neuve sur tous les moteurs avec les
-réglages courants de l’agent ou ceux choisis à l’envoi. Le transfert de contexte
-reprend au plus 200 entrées récentes et 100 000 caractères, avec un extrait de
-la première demande en cas de coupure. L’historique affiché reste complet.
-Ni session, ni point de reprise, ni fichiers locaux, pièces jointes ou artefacts
-ne sont transférés. Le projet est ouvert à nouveau selon sa configuration.
-Les effets externes, dont les dépôts distants et les changements système sur
-une machine native, restent communs. Supprimer une conversation laisse
-l’historique de l’autre intact.
+The first request starts a fresh session on every engine with the agent's
+current settings or those chosen when sending. The context transfer carries at
+most 200 recent entries and 100,000 characters, with an excerpt of the first
+request in the case of a cutoff. The displayed history remains complete. Neither
+session, resume point, local files, attachments, nor artifacts are transferred.
+The project is reopened according to its configuration. External effects,
+including remote repositories and system changes on a native machine, remain
+shared. Deleting one conversation leaves the other's history intact.

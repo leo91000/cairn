@@ -1,79 +1,31 @@
-> Statut : précisée par [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md) : avoir accès à un agent qui a l’accès à l’installation revient à avoir accès à tous les agents ; un tel agent ne peut ni donner ni retirer à un compte l’accès à un agent, et il n’écrit des règles que dans une conversation dont toutes les entrées, depuis sa création, viennent d’une même personne, au nom de cette personne, et selon les autres limites qu’ADR-0075 énumère.
+> Status: clarified by [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md): having access to an agent with installation access is equivalent to having access to all agents; such an agent may neither grant nor revoke an account's access to an agent, and it only writes rules in a conversation whose every input since creation comes from the same person, on that person's behalf, and subject to the other limits listed in ADR-0075.
 
-# Accès explicite d’un agent à l’installation courante
+# Explicit agent access to the current installation
 
-Date : 2026-10-11.
+Date: 2026-10-11.
 
-Mise à jour : 2026-10-14 — l’accès porte sur tout le catalogue MCP de gestion.
+Updated: 2026-10-14 — access covers the entire management MCP catalog.
 
-## Constat
+## Context
 
-Les agents ont un canal MCP privé (ADR-0035), mais consulter les missions et les
-exécutions exigeait de configurer Cairn comme connexion externe, avec un jeton
-personnel ou OAuth. Ce détour ne représentait pas les permissions de l’agent.
+Agents have a private MCP channel (ADR-0035), but inspecting missions and runs required configuring Cairn as an external connection, with a personal token or OAuth. That workaround did not represent the agent's permissions.
 
-## Décision
+## Decision
 
-Le propriétaire peut cocher l’accès à l’installation courante dans l’éditeur
-d’un agent, sur le web et Android. `access.installation` vaut `false` par défaut,
-y compris pour Main. Depuis #403, les profils utilisent un remplacement complet
-avec révision attendue ; aucun chemin de mise à jour partielle ou ancien format
-n’est conservé.
+The owner can enable access to the current installation in an agent's editor, on web and Android. `access.installation` defaults to `false`, including for Main. Since #403, profiles use full replacement with an expected revision; no partial-update path or old format is retained.
 
-L’option ajoute `cairn_installation` aux configurations Codex et Claude Code.
-`/mcp-installation` réutilise le canal privé et le jeton de l’exécution. Le droit
-est enregistré dans le grant : connaître l’URL, ou cocher l’option après émission,
-ne confère aucun accès. Le manager vérifie l’exécution active, le tour courant,
-l’absence d’annulation et les permissions actuelles avant chaque requête.
-Le canal refuse le jeton d’une autre exécution, sur la node locale comme distante.
+The option adds `cairn_installation` to Codex and Claude Code configurations. `/mcp-installation` reuses the private channel and the run's token. The right is recorded in the grant: knowing the URL, or enabling the option after issuance, grants no access. The manager checks the active run, the current turn, absence of cancellation, and current permissions before every request. The channel refuses another run's token, on both local and remote nodes.
 
-Le catalogue reprend tous les contrats publics MCP de gestion : agents, projets,
-skills, connexions MCP, missions et exécutions. La première version limitait cet
-accès aux missions et exécutions de l’agent appelant ; cette limite empêchait le
-propriétaire de lui demander de créer une skill globale dans Cairn.
+The catalog mirrors all public management MCP contracts: agents, projects, skills, MCP connections, missions, and runs. The first version limited this access to the calling agent's missions and runs; that limit prevented the owner from asking it to create a global skill in Cairn.
 
-Cocher cette option délègue désormais la gestion de toute l’installation, même
-si les accès directs de l’agent aux projets, skills, connexions, GitHub ou nodes
-sont restreints. Il peut éditer les profils et leur confier des missions ; ces
-missions utilisent leurs propres identifiants et grants. L’arbitrage du propriétaire
-pour #395/#403 interdit néanmoins à un agent d’élargir les droits d’un profil ou de
-lui attribuer un plugin, une node exclusive ou l’exécution native. Ces actions
-restent réservées au propriétaire ; aucun flux de confirmation ponctuelle côté
-agent n’est construit dans cette tranche. Cette autorité est celle déjà accordée au MCP externe de gestion, plutôt
-qu’un nouveau sous-ensemble divergent de ses outils. Elle n’ajoute pas de fonctions
-d’administration absentes du catalogue MCP public, notamment pour les comptes.
+Enabling this option now delegates management of the entire installation, even if the agent's direct access to projects, skills, connections, GitHub, or nodes is restricted. It may edit profiles and assign missions to them; those missions use their own identities and grants. The owner's decision for #395/#403 nevertheless forbids an agent from widening a profile's permissions or granting it a plugin, an exclusive node, or native execution. Those actions remain owner-only; no agent-side one-off confirmation flow is built in this slice. This authority is the one already granted to the external management MCP, rather than a new divergent subset of its tools. It does not add administrative functions absent from the public MCP catalog, notably for accounts.
 
-Chaque requête revérifie le grant de l’exécution et les permissions actuelles.
-Toutes les écritures de gestion revérifient le grant dans leur transaction,
-après la préparation asynchrone et les attentes de verrou. Les skills préparent
-leur fichier temporaire avant cette vérification, puis publient le fichier final
-sous la même transaction d’autorisation. La découverte MCP revérifie aussi le
-grant avant la requête externe et avant d’enregistrer son résultat. Les écritures
-OAuth de découverte, d’enregistrement du client et de renouvellement des jetons
-revérifient ce même grant dans la transaction de publication.
-La création d’une mission utilise l’agent appelant par défaut, mais un autre agent
-peut être choisi explicitement. Les listes et lectures couvrent l’installation
-entière. Les attentes durables peuvent aussi viser les exécutions d’autres agents.
+Every request rechecks the run's grant and current permissions. All management writes recheck the grant inside their transaction, after asynchronous preparation and lock waits. Skills prepare their temporary file before this check, then publish the final file under the same authorization transaction. MCP discovery also rechecks the grant before the external request and before saving its result. OAuth discovery, client registration, and token renewal writes recheck this same grant inside the publication transaction. Creating a mission uses the calling agent by default, though another agent may be chosen explicitly. Listings and reads cover the entire installation. Durable waits may also target other agents' runs.
 
-Cet accès est une délégation explicite du propriétaire à l’agent. Comme avec le
-MCP de gestion existant, les nouvelles missions planifiées ont le propriétaire
-pour auteur et suivent la réconciliation normale de son accès. Les membres
-peuvent faire travailler les agents autorisés depuis l’app, sans accorder un
-accès MCP externe ni administrer leurs permissions. La règle du glossaire pour
-l’autorisation MCP externe reste inchangée.
+This access is an explicit delegation from the owner to the agent. As with the existing management MCP, newly scheduled missions have the owner as their author and follow normal reconciliation of the owner's access. Members can have authorized agents do work from the app, without granting external MCP access or administering their permissions. The glossary rule for external MCP authorization remains unchanged.
 
-Le MCP externe de Beacon reste limité à une installation et aux scopes accordés
-par son propriétaire. Aucun jeton personnel n’est copié dans l’environnement de
-l’agent, et le pare-feu de la VM ne change pas.
+Beacon's external MCP remains limited to one installation and the scopes granted by its owner. No personal token is copied into the agent's environment, and the VM firewall does not change.
 
 ## Validation
 
-Les tests natifs couvrent l’option désactivée, les deux configurations de moteur,
-la création et modification de missions planifiées, les lectures, l’annulation,
-les écritures invalides atomiques, les anciens
-grants et clients, la révocation et la liaison du canal à une seule exécution.
-Les parcours web et Android vérifient la persistance du choix dans les éditeurs.
-Les tests couvrent aussi la parité avec le catalogue MCP public, la création et
-modification de ressources (dont les skills globales et de projet), et la gestion
-des missions et exécutions d’autres agents, ainsi que la révocation pendant
-une découverte MCP ou un renouvellement OAuth en cours.
+Native tests cover the option being disabled, both engine configurations, creating and updating scheduled missions, reads, cancellation, atomic invalid writes, old grants and clients, revocation, and binding the channel to a single run. Web and Android journeys verify that the choice persists in the editors. Tests also cover parity with the public MCP catalog, creating and updating resources (including global and project skills), managing other agents' missions and runs, and revocation during an in-progress MCP discovery or OAuth renewal.

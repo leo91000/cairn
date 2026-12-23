@@ -241,7 +241,7 @@ and retains only these sanitized reports.
 The deterministic router drops one outgoing IPv4 packet per five-packet block on
 each side, including TCP. It varies the dropped position using the fixed seed;
 aggregate 20% loss does not guarantee delivery of a particular SCTP exchange.
-Use [bounded qualification](NETWORK-QUALIFICATION.md) to separate recoverable DATA
+Bounded qualification separates recoverable DATA
 loss from starvation that must end in safe relay recovery.
 
 Packet-loss setup creates its conversation on the authenticated relay because
@@ -265,7 +265,7 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=4 pnpm test:backend --test direct_dtl
 
 ## Current qualification contract (#308)
 
-Use [bounded qualification](NETWORK-QUALIFICATION.md). The original 20% router,
+The original 20% router,
 seed, topologies, security checks and product deadlines remain unchanged.
 `packet-loss` retains authenticated recovery, accepted batches, exactly one stored
 message and diagnosed failure/deadline checks. Promotion and three Rust routing

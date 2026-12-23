@@ -1,61 +1,58 @@
-# Réserver l'espace des écritures sans sérialiser leur I/O
+# Reserve write space without serializing I/O
 
-Date : 2026-10-01.
+Date: 2026-10-01.
 
-Statut : implémentation en validation ; mesures locales, pas encore déployée.
+Status: implementation under validation; local measurements, not yet deployed.
 
-## Problème
+## Problem
 
-L'admission partageait un verrou entre tous les disques d'une node et les
-remplissages de cache. Elle le conservait jusqu'à la fin de l'append durable.
-Une synchronisation de segment faisait donc attendre les autres conversations.
-Les compteurs internes au journal ne montraient pas cette attente en amont.
+Admission shared a lock across all disks on a node and cache fills. It held
+that lock until the durable append completed. A segment sync therefore made
+other conversations wait. Internal journal counters did not show this upstream
+wait.
 
-Sur la vraie VM, un essai de transport asynchrone expose quatre requêtes à
-l'entrée du volume mais une seule au journal. Retirer simplement le verrou
-ouvrirait une course sur la réserve physique et le quota partagé.
+On the real VM, an asynchronous transport test exposes four requests entering
+the volume but only one reaching the journal. Simply removing the lock would
+open a race on the physical reserve and the shared quota.
 
-## Décision
+## Decision
 
-Conserver l'admission sérialisée pour vérifier l'espace disponible, réserver
-une marge conservatrice et débiter le quota mémoire. Relâcher ensuite ce verrou
-avant l'append. Chaque écriture garde sa réservation jusqu'à la fin de son I/O,
-y compris en cas d'erreur. L'append est toujours synchronisé avant sa réponse.
-Le format du journal, le scellement et les reçus de publication restent identiques.
+Keep admission serialized to check available space, reserve a conservative
+margin, and debit the in-memory quota. Then release that lock before appending.
+Each write holds its reservation until its I/O completes, including on error.
+The append is still synced before its response. The journal format, sealing,
+and publication receipts remain identical.
 
-Le compteur des réservations en cours est borné par les requêtes admises, sans
-file supplémentaire ni thread. Son addition vérifie les débordements ; sa garde
-libère les octets à sa destruction, sans reprendre un verrou de maintenance.
-La marge reprend celle de l'admission précédente : quatre fois la taille de la
-requête, plus 1 Mio pour les métadonnées.
+The in-flight reservation counter is bounded by admitted requests, with no extra
+queue or thread. Its addition checks for overflow; its guard frees the bytes on
+drop, without reacquiring a maintenance lock. The margin keeps the one from
+previous admission: four times the request size, plus 1 MiB for metadata.
 
-Toutes les sondes d'espace utilisent ce compteur, notamment les remplissages de
-cache. Elles le lisent **avant** la consultation du système de fichiers et du
-quota. Si une écriture finit pendant cette consultation, sa réservation reste
-donc comptée conservativement dans cette réponse. Les admissions et remplissages
-gardent leur verrou commun pendant ce calcul ; aucune nouvelle réservation ne
-peut apparaître entre cette lecture et leur décision.
+All space probes use this counter, especially cache fills. They read it
+**before** consulting the filesystem and quota. If a write finishes during that
+query, its reservation therefore remains conservatively counted in that
+response. Admissions and fills keep their shared lock during this calculation;
+no new reservation can appear between that read and their decision.
 
-Le quota mémoire peut déjà compter une écriture en cours. Soustraire également sa
-réservation peut temporairement surévaluer l'espace requis ; ce choix conserve
-la protection quand une réconciliation du quota précède son allocation réelle.
-Les sondes de santé n'admettent pas d'écritures et restent indicatives.
+The in-memory quota may already count an in-flight write. Subtracting its
+reservation as well can temporarily overestimate required space; this choice
+preserves protection when a quota reconciliation precedes actual allocation.
+Health probes do not admit writes and remain indicative.
 
-Le compteur est partagé par le contrôleur. Plusieurs chemins sur des systèmes de
-fichiers distincts seraient traités conservativement ; le déploiement utilise
-un répertoire d'état de stockage par contrôleur.
+The counter is shared per controller. Multiple paths on distinct filesystems
+would be handled conservatively; the deployment uses one storage state directory
+per controller.
 
-## Validation et limites
+## Validation and limits
 
-Les tests couvrent les réservations simultanées, leur libération après échec,
-le débordement et l'impossibilité pour le cache d'utiliser l'espace réservé.
-Ce dernier test utilise un processus isolé pour ne pas modifier les compteurs
-globaux des autres tests. Les tests existants de stockage et de transitions du
-contrôleur passent.
+Tests cover concurrent reservations, release after failure, overflow, and
+preventing the cache from using reserved space. The last test uses an isolated
+process so it does not alter global counters for other tests. Existing
+controller storage and transition tests pass.
 
-Le banc Firecracker prouve la suppression de la sérialisation avant le journal.
-Il ne démontre pas à lui seul une réduction du temps de démarrage : le journal
-continue à synchroniser chaque append. Le comparatif avec plusieurs VM, la charge
-prolongée avec sauvegardes et la validation de l'image livrée restent nécessaires.
-Les options FUSE/Firecracker asynchrones utilisées pour isoler le problème ne font
-pas partie de cette décision.
+The Firecracker testbed proves serialization before the journal is removed. By
+itself, it does not demonstrate reduced startup time: the journal still syncs
+every append. Comparing multiple VMs, prolonged load with backups, and
+validating the delivered image remain necessary. The asynchronous
+FUSE/Firecracker options used to isolate the problem are not part of this
+decision.

@@ -1,4 +1,4 @@
-> Statut : Remplacée par [ADR-0083](0083-local-conversation-disks-without-s3.md) : les disques ne sont plus publiés.
+> Status: Superseded by [ADR-0083](0083-local-conversation-disks-without-s3.md): disks are no longer published.
 
 # One journal reader for a stopped-disk publication transfer
 

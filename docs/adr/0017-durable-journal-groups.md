@@ -1,92 +1,89 @@
-> Statut : Remplacée par l’[ADR-0088](0088-native-directories-and-direct-vm-images.md) : aucun environnement n’utilise plus de journal local. L’[ADR-0083](0083-local-conversation-disks-without-s3.md) avait remplacé la publication et ses reçus par une consolidation locale ; le regroupement des synchronisations du journal a été retiré avec le journal par [#913](https://github.com/leo91000/cairn/pull/913) (`64c824567`).
+> Status: Superseded by [ADR-0088](0088-native-directories-and-direct-vm-images.md): no environment uses a local journal anymore. [ADR-0083](0083-local-conversation-disks-without-s3.md) had replaced publication and its receipts with local consolidation; grouping journal syncs was removed along with the journal by [#913](https://github.com/leo91000/cairn/pull/913) (`64c824567`).
 
-# Partager les synchronisations du journal entre écritures en attente
+# Share journal syncs across pending writes
 
-Date : 2026-10-01.
+Date: 2026-10-01.
 
-Statut : candidat implémenté, non déployé. Le regroupement est effectif avec le
-transport direct décrit dans [ADR 0018](0018-direct-block-queues-and-shared-ram.md).
+Status: candidate implemented, not deployed. Grouping takes effect with the
+direct transport described in [ADR 0018](0018-direct-block-queues-and-shared-ram.md).
 
-## Problème
+## Problem
 
-Le journal synchronise un segment pour chaque petite écriture. Lorsque le
-transport permet plusieurs requêtes simultanées, elles attendent chacune une
-barrière durable indépendante. La réservation de leur espace permet de relâcher
-l'admission commune, mais ne supprime pas ces synchronisations.
+The journal syncs a segment for every small write. When the transport allows
+multiple concurrent requests, each waits on an independent durable barrier.
+Reserving their space allows releasing shared admission, but does not remove
+those syncs.
 
-## Décision
+## Decision
 
-Écrire et indexer une trame complète sous le verrou du journal, puis attendre sa
-durabilité sous un verrou distinct. Un demandeur capture le préfixe en attente,
-synchronise tous ses fichiers hors du verrou du journal et marque uniquement ce
-préfixe durable. Les écritures arrivées entre-temps restent en attente pour le
-groupe suivant. Aucun délai artificiel, thread ni file supplémentaire n'est ajouté.
+Write and index a complete frame under the journal lock, then wait for its
+durability under a separate lock. A caller captures the pending prefix, syncs
+all of its files outside the journal lock, and marks only that prefix durable.
+Writes arriving in the meantime wait for the next group. No artificial delay,
+extra thread, or extra queue is added.
 
-Une réponse positive exige que la séquence de l'écriture appartienne au préfixe
-durable. Une erreur d'append ou de synchronisation invalide les confirmations
-encore en attente et les prochaines écritures jusqu'à réouverture. Des trames
-complètes mais non confirmées peuvent survivre à un crash ; la récupération les
-vérifie et synchronise les segments avant de les intégrer au préfixe durable.
+A positive response requires the write's sequence to belong to the durable
+prefix. An append or sync error invalidates pending acknowledgments and future
+writes until reopen. Complete but unacknowledged frames may survive a crash;
+recovery verifies them and syncs the segments before folding them into the
+durable prefix.
 
-Les écritures conservent une garde de publication jusqu'à leur confirmation :
-aucun fichier capturé par une synchronisation ne peut être supprimé pendant
-celle-ci. Les barrières de synchronisation et de scellement prennent une garde
-exclusive d'écriture, qui attend la fin de toutes les confirmations en cours.
-Les descripteurs SQLite, le format des trames, les sommes de contrôle et les
-reçus de publication restent inchangés.
+Writes hold a publication guard until their acknowledgment: no file captured by
+a sync may be deleted while it is running. Sync and seal barriers take an
+exclusive write guard, which waits for all in-flight acknowledgments to finish.
+SQLite descriptors, frame format, checksums, and publication receipts remain
+unchanged.
 
-Les lectures concurrentes peuvent observer une trame complète avant sa
-confirmation, comme une lecture chevauchant une écriture normale. Une sauvegarde
-ne peut pas publier cette trame avant le scellement durable.
+Concurrent reads may observe a complete frame before its acknowledgment, like a
+read overlapping a normal write. A backup cannot publish that frame before
+durable sealing.
 
-## Ordre des verrous
+## Lock order
 
-Écriture : garde d'écriture partagée, garde de publication partagée, journal
-pour staging et comptabilité, puis verrou de commit sans conserver le journal.
-Commit : verrou de commit, journal pour capture, I/O hors journal, journal pour
-confirmation. Scellement : garde d'écriture exclusive puis journal et SQLite.
-Publication : garde de publication exclusive puis journal et SQLite. Aucun
-appel ne doit attendre le verrou de commit en conservant celui du journal.
+Write: shared write guard, shared publication guard, journal for staging and
+accounting, then commit lock without holding the journal. Commit: commit lock,
+journal for capture, I/O outside journal, journal for acknowledgment. Seal:
+exclusive write guard, then journal and SQLite. Publication: exclusive
+publication guard, then journal and SQLite. No call may wait on the commit lock
+while holding the journal lock.
 
-## Validation et limites
+## Validation and limits
 
-Les tests déterministes couvrent quatre demandeurs pour une seule barrière,
-l'absence de confirmation précoce, les erreurs propagées, les barrières de
-scellement et synchronisation, les ajouts après capture et la rotation des
-segments. Les tests tuent également le processus avant et après la synchronisation
-du groupe, puis après sa confirmation, et vérifient les écritures confirmées
-après réouverture.
+Deterministic tests cover four callers sharing a single barrier, no early
+acknowledgment, propagated errors, seal and sync barriers, appends after
+capture, and segment rotation. Tests also kill the process before and after
+group sync, then after acknowledgment, and verify acknowledged writes after
+reopen.
 
-Le transport synchrone actuel peut n'offrir aucun regroupement dans une VM.
-Les options FUSE et Firecracker asynchrones restent expérimentales : mesurer
-leurs effets et qualifier leur compatibilité est nécessaire avant livraison.
-Le banc réel, les sauvegardes répétées et la validation de l'image exacte restent
-à effectuer. Les compteurs de barrières et de trames permettent de distinguer un
-regroupement effectif d'une simple concurrence des callbacks.
+The current synchronous transport may offer no grouping inside a VM.
+Asynchronous FUSE and Firecracker options remain experimental: measuring their
+effects and qualifying compatibility is necessary before delivery. The real
+testbed, repeated backups, and validating the exact image remain to be done.
+Barrier and frame counters distinguish effective grouping from mere callback
+concurrency.
 
-## Premières mesures
+## Initial measurements
 
-Sur ext4 local, quatre demandeurs écrivant chacun 128 trames de 4 Kio donnent
-1,86–4,53 s avec le protocole antérieur, contre 0,91–1,16 s avec les groupes.
-Les 512 barrières deviennent 138–196. Les données sont vérifiées après
-réouverture. Ce petit banc exclut FUSE, la VM, le modèle et S3 ; il n'est pas une
-mesure du démarrage de l'agent.
+On local ext4, four callers each writing 128 frames of 4 KiB take 1.86–4.53 s
+with the previous protocol, versus 0.91–1.16 s with groups. The 512 barriers
+become 138–196. Data is verified after reopen. This small benchmark excludes
+FUSE, the VM, the model, and S3; it is not a measurement of agent startup.
 
-Sur le poste, le banc Firecracker avec transport asynchrone observe des groupes
-de trois à quatre trames et environ 37 % de barrières en moins. La variation de
-latence entre les références du comparatif empêche d'attribuer un gain global au
-regroupement seul.
+On the workstation, the Firecracker testbed with asynchronous transport observes
+groups of three to four frames and roughly 37% fewer barriers. Latency variance
+between comparison baselines prevents attributing an overall gain to grouping
+alone.
 
-Sur le serveur Linux 6.8, le même prototype reçoit une seule écriture à la fois :
-le journal ne regroupe rien. La configuration capturée indique bien Async ; le
-descripteur du disque n'a pas O_DIRECT. Dans le code Linux 6.8, le chemin FUSE
-asynchrone dépend également de IOCB_DIRECT, et les écritures io_uring déportées
-sont sérialisées par inode en l'absence de O_DIRECT. Le code Linux récent permet
-le chemin FUSE asynchrone sans cette condition. Les sources pertinentes sont
-[fuse/file.c en 6.8](https://github.com/torvalds/linux/blob/v6.8/fs/fuse/file.c),
-[io_uring.c en 6.8](https://github.com/torvalds/linux/blob/v6.8/io_uring/io_uring.c)
-et [fuse/file.c récent](https://github.com/torvalds/linux/blob/master/fs/fuse/file.c).
+On the Linux 6.8 server, the same prototype receives one write at a time: the
+journal groups nothing. The captured configuration does show Async; the disk
+file descriptor does not have O_DIRECT. In Linux 6.8 code, the asynchronous
+FUSE path also depends on IOCB_DIRECT, and offloaded io_uring writes are
+serialized per inode without O_DIRECT. Recent Linux code allows the
+asynchronous FUSE path without this condition. The relevant sources are
+[fuse/file.c in 6.8](https://github.com/torvalds/linux/blob/v6.8/fs/fuse/file.c),
+[io_uring.c in 6.8](https://github.com/torvalds/linux/blob/v6.8/io_uring/io_uring.c),
+and [recent fuse/file.c](https://github.com/torvalds/linux/blob/master/fs/fuse/file.c).
 
-Les observations correspondent à cette différence de transport. Un changement
-qui élimine réellement la sérialisation sur le serveur doit encore être testé
-avant d'attribuer un gain causal et de retenir cette architecture en production.
+The observations match this transport difference. A change that genuinely
+eliminates serialization on the server still needs to be tested before
+attributing a causal gain and adopting this architecture in production.

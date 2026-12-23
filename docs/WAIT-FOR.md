@@ -1,102 +1,99 @@
-# Explorer `wait_for`
+# Exploring `wait_for`
 
-`wait_for` est l’outil unique d’attente durable : durée, date, fin d’une CI,
-résultat d’une tâche ou réponse d’un service. Cairn peut effectuer les
-vérifications pendant que la conversation libère son exécution, puis reprendre le
-travail autorisé avec un résultat précis.
+`wait_for` is the single durable wait tool: duration, date, CI completion, task
+result, or service response. Cairn can perform the checks while the conversation
+releases its execution, then resume the authorized work with a precise result.
 
-## Conditions disponibles
+## Available conditions
 
-Cairn fournit les conditions temporelles `delay` et `at`, `job_finished` et
-`task_finished` ;
-les plugins accordés à l’agent ajoutent les leurs,
-de type `<plugin>_<nom>` (voir les [conditions de plugins](PLUGINS.md#conditions)).
-Le plugin GitHub livré en ajoute deux :
+Cairn provides the time conditions `delay` and `at`, plus `job_finished` and
+`task_finished`;
+plugins granted to the agent add their own,
+of type `<plugin>_<name>` (see [plugin conditions](PLUGINS.md#conditions)).
+The bundled GitHub plugin adds two:
 
-- `delay` : reprendre après 1 à 86 400 secondes.
-- `at` : reprendre à une date RFC 3339 avec fuseau explicite (`Z` ou décalage), au
-  plus 24 heures dans le futur. Une date passée renvoie un résultat immédiatement.
-  Les fractions de seconde sont arrondies à la milliseconde supérieure pour ne
-  jamais programmer une reprise avant la date demandée.
-- `job_finished` reprend la conversation quand une commande lancée avec
-  `start_job` et ses descendants sont arrêtés. Utilisez le `jobId` renvoyé
-  au démarrage. Un code de sortie non nul reste un résultat à vérifier.
-- `task_finished` : une conversation Cairn autorisée (une tâche déléguée par cette
-  conversation avec `delegate_task`, ou une conversation d'un autre agent autorisé
-  lorsque l'agent dispose de l'accès à l'installation) ne travaille plus : son tour
-  est fini sans réveil ni message à traiter, son premier message a été retiré avant
-  de démarrer, ou elle est en pause, arrêtée ou supprimée. Une conversation non mise
-  en pause dont le tour a échoué ou été arrêté et qui a des messages à traiter reste
-  en attente (ADR-0091). Le résultat indique aussi sa pause et son erreur éventuelle,
-  y compris un échec de préparation avant son premier tour ; une conversation supprimée
-  masque l’erreur. `outcomeStatus` reprend le résultat déclaré (`blocked`, ou
-  `completed` pour lever un blocage) ; un tour réussi sans résultat mais avec une
-  question en attente donne `needs_input`, et sans question la tâche est terminée
-  ([ADR-0099](adr/0099-implicit-completion.md)). Le rapport d'une tâche déléguée
-  se lit ensuite avec `task_status` (voir les [tâches déléguées](adr/0059-delegated-tasks.md)).
-- `github_workflow` : un workflow GitHub Actions identifié par un projet autorisé,
-  un identifiant d’exécution et le SHA complet du commit termine. Le résultat
-  inclut sa conclusion et son numéro de tentative. Le compte GitHub accordé à
-  l’agent est utilisé ; son jeton reste dans l’installation.
-- `github_pr_checks` : les checks requis d’une PR sont observés sur son head
-  exact. Les protections classiques et les règles actives de branche fournissent
-  les exigences, y compris les checks qui n’ont pas encore publié de résultat.
-  Un échec ou une annulation réveille immédiatement ; la réussite exige que tous
-  les checks requis soient satisfaits. Les checks facultatifs restent hors de
-  cette condition.
+- `delay`: resume after 1 to 86,400 seconds.
+- `at`: resume at an RFC 3339 date with an explicit timezone (`Z` or offset), at
+  most 24 hours in the future. A past date returns a result immediately.
+  Fractional seconds are rounded up to the next millisecond so a resume is never
+  scheduled before the requested time.
+- `job_finished`: resumes the conversation when a command launched with
+  `start_job` and its descendants have stopped. Use the `jobId` returned at
+  start. A non-zero exit code is still a result to inspect.
+- `task_finished`: an authorized Cairn conversation (a task delegated by this
+  conversation with `delegate_task`, or another authorized agent's conversation
+  when the agent has installation access) is no longer working: its turn ended
+  with no wakeup or queued messages to process, its first message was withdrawn
+  before starting, or it is paused, stopped, or deleted. An unpaused conversation
+  whose turn failed or was stopped and that still has messages to process remains
+  waiting (ADR-0091). The result also reports its pause state and any error,
+  including a preparation failure before its first turn; a deleted conversation
+  hides the error. `outcomeStatus` carries the declared outcome (`blocked`, or
+  `completed` to clear a block); a successful turn with no outcome but a pending
+  question yields `needs_input`, and with no question the task is complete
+  ([ADR-0099](adr/0099-implicit-completion.md)). A delegated task's report is
+  then read with `task_status` (see [delegated tasks](adr/0059-delegated-tasks.md)).
+- `github_workflow`: a GitHub Actions workflow identified by an authorized
+  project, a run ID, and the full commit SHA finishes. The result includes its
+  conclusion and attempt number. The GitHub account granted to the agent is used;
+  its token stays inside the installation.
+- `github_pr_checks`: a PR's required checks are observed on its exact head.
+  Classic branch protections and active branch rulesets provide the requirements,
+  including checks that have not yet posted a result. A failure or cancellation
+  wakes immediately; success requires all required checks to be satisfied.
+  Optional checks remain outside this condition.
 
-## Garder une commande active entre deux tours
+## Keeping a command running between two turns
 
-Une commande lancée dans le shell du tour s'arrête avec ce tour, même si elle
-utilise `sudo`, `setsid` ou `&`. Pour poursuivre une compilation pendant
-l'attente, lancez-la avec `start_job` puis enregistrez `wait_for` avec
-`job_finished`. Si la compilation dépend de PostgreSQL, démarrez le serveur
-dans ce même job et prévoyez son arrêt à la fin de la compilation.
+A command launched in the turn's shell stops with that turn, even if it uses
+`sudo`, `setsid`, or `&`. To keep a build running while waiting, launch it with
+`start_job` and then register `wait_for` with `job_finished`. If the build
+depends on PostgreSQL, start the server inside that same job and arrange to stop
+it at the end of the build.
 
-La fin du tour préserve les autres jobs et leur attente. Si Cairn ne peut
-pas confirmer l'arrêt d'un processus, il ferme l'environnement par sécurité.
-Les résultats encore incertains passent à `unknown`. Le diagnostic indique
-l'UID du processus ou, si le système masque son identité, celui du compte
-qui a lancé la commande. Repérez le service concerné et ajoutez son arrêt
-explicite avant la fin de la commande. Vérifiez les fichiers produits avant de relancer le travail.
+The end of the turn preserves other jobs and their waits. If Cairn cannot confirm
+that a process has stopped, it closes the environment for safety. Outcomes that
+are still uncertain move to `unknown`. The diagnostic reports the process UID or,
+if the system hides its identity, the UID of the account that launched the
+command. Identify the service involved and explicitly stop it before the command
+ends. Verify any files produced before restarting the work.
 
-## Attendre une durée ou une date
+## Waiting for a duration or date
 
 ```json
 {
   "conditions": [{ "type": "delay", "seconds": 300 }],
-  "reason": "Revérifier le déploiement après cinq minutes"
+  "reason": "Recheck the deployment after five minutes"
 }
 ```
 
 ```json
 {
   "conditions": [{ "type": "at", "date": "2026-10-23T09:00:00+02:00" }],
-  "reason": "Reprendre à neuf heures"
+  "reason": "Resume at nine o'clock"
 }
 ```
 
-L’entrée `conditions` remplace l’ancien champ `condition` : une liste d’une
-condition, ou de plusieurs conditions externes groupées (voir
-[Attendre plusieurs résultats](#attendre-plusieurs-résultats)).
+The `conditions` input replaces the old `condition` field: a list of one
+condition, or several grouped external conditions (see
+[Waiting for multiple results](#waiting-for-multiple-results)).
 
-Les conditions temporelles ne prennent pas de `timeoutSeconds`. Atteindre l’heure
-produit `{ "state": "completed", "type": "time", "wakeAt": … }`, tandis qu’un
-état externe non résolu dans son délai produit `state: timed_out`. Les conditions
-externes gardent un `timeoutSeconds` obligatoire de 1 à 86 400 secondes.
+Time conditions do not take `timeoutSeconds`. Reaching the time produces
+`{ "state": "completed", "type": "time", "wakeAt": … }`, whereas an unresolved
+external state at its deadline produces `state: timed_out`. External conditions
+keep a mandatory `timeoutSeconds` from 1 to 86,400 seconds.
 
-`sleep` disparaît de la liste des outils et de leur dispatcher. Les attentes
-qu’il a déjà enregistrées continuent à fonctionner après redémarrage. Les nouvelles
-attentes temporelles gardent les champs historiques du minuteur, sans `condition` ;
-un champ optionnel `timeCondition` conserve la demande canonique pour distinguer
-les répétitions des remplacements entre durée et date. Les anciens binaires
-ignorent ce champ et reprennent au même `wakeAt` ; les nouveaux lisent aussi les
-anciens minuteurs. L’epoch de compatibilité des données reste donc inchangée.
-Les événements historiques `chat.sleep` restent lisibles sur le web et Android.
+`sleep` is removed from the tool list and dispatcher. Waits it already
+registered continue to work after restart. New time waits keep the historical
+timer fields, without `condition`; an optional `timeCondition` field keeps the
+canonical request to distinguish repeats from replacements between duration and
+date. Older binaries ignore this field and resume at the same `wakeAt`; newer
+ones also read older timers. The data compatibility epoch therefore remains
+unchanged. Historical `chat.sleep` events remain readable on web and Android.
 
-## Attendre un résultat externe
+## Waiting for an external result
 
-Exemple pour une dépendance Cairn :
+Example for a Cairn dependency:
 
 ```json
 {
@@ -105,11 +102,11 @@ Exemple pour une dépendance Cairn :
     "chatId": "11111111-1111-4111-8111-111111111111"
   }],
   "timeoutSeconds": 1800,
-  "reason": "Reprendre après la vérification déléguée"
+  "reason": "Resume after the delegated verification"
 }
 ```
 
-Exemple pour un workflow GitHub ; les identifiants sont illustratifs :
+Example for a GitHub workflow; IDs are illustrative:
 
 ```json
 {
@@ -120,17 +117,17 @@ Exemple pour un workflow GitHub ; les identifiants sont illustratifs :
     "headSha": "1111111111111111111111111111111111111111"
   }],
   "timeoutSeconds": 1800,
-  "reason": "Vérifier le résultat de la CI du commit poussé"
+  "reason": "Check CI result for the pushed commit"
 }
 ```
 
-Si le résultat est déjà disponible, l’outil renvoie `deferred: false` et
-`observation`. L’agent l’inspecte et continue son tour. Sinon, il reçoit
-`deferred: true` et un réveil confirmé, puis termine son tour. Cairn reprend la
-même conversation, session et environnement après observation du résultat ou
-expiration du délai, une fois l’exécution précédente libérée et selon la capacité.
+If the result is already available, the tool returns `deferred: false` and
+`observation`. The agent inspects it and continues its turn. Otherwise it receives
+`deferred: true` and a confirmed wakeup, then ends its turn. Cairn resumes the
+same conversation, session, and environment after observing the result or when the
+deadline expires, once the previous execution is released and as capacity allows.
 
-Exemple pour les checks requis d’une PR :
+Example for a PR's required checks:
 
 ```json
 {
@@ -141,65 +138,63 @@ Exemple pour les checks requis d’une PR :
     "headSha": "1111111111111111111111111111111111111111"
   }],
   "timeoutSeconds": 1800,
-  "reason": "Reprendre après les checks requis du commit à relire"
+  "reason": "Resume after required checks for the commit under review"
 }
 ```
 
-Un nouveau head produit `state: superseded`, avec le SHA actuel. Une PR fermée
-ou mergée produit `state: closed`, avec son état GitHub. Ces observations
-interrompent l’attente de l’ancien commit. L’absence de checks requis produit
-`conclusion: no_required_checks` ; elle ne prouve pas que la CI a réussi. Une PR
-peut avoir de nombreux jobs facultatifs, comme Cairn sans checks imposés par des
-protections de branche. Leur vérification reste nécessaire avant un merge demandé.
+A new head produces `state: superseded`, with the current SHA. A closed or merged
+PR produces `state: closed`, with its GitHub state. These observations stop the
+wait on the old commit. Having no required checks produces
+`conclusion: no_required_checks`; it does not prove that CI passed. A PR may have
+many optional jobs, such as Cairn without checks enforced by branch protections.
+Checking them remains necessary before a requested merge.
 
-Les résultats listent au plus 100 checks requis, présents et manquants confondus,
-et indiquent une troncature ; les comptes et la décision utilisent l’ensemble
-observé. Les échecs sont prioritaires dans les détails. Les conclusions GitHub
-`SUCCESS`, `NEUTRAL` et `SKIPPED` satisfont un check requis. Les checks manquants,
-`EXPECTED` et en cours gardent l’attente. Les règles de workflows obligatoires
-qui ne sont pas des status checks ne sont pas prises en charge : elles donnent
-une observation d’indisponibilité plutôt qu’une réussite supposée.
-Un legacy status ne fournit pas son identité d’application. Si son nom correspond
-à plusieurs exigences d’applications, son attribution est ambiguë : la condition
-signale aussi une indisponibilité et demande une vérification directe de la PR.
+Results list at most 100 required checks, both present and missing combined, and
+indicate truncation; counts and decisions use the full observed set. Failures
+take priority in the details. GitHub conclusions `SUCCESS`, `NEUTRAL`, and
+`SKIPPED` satisfy a required check. Missing, `EXPECTED`, and in-progress checks
+keep the wait active. Mandatory workflow rules that are not status checks are not
+supported: they yield an unavailability observation rather than an assumed pass.
+A legacy status does not supply its application identity. If its name matches
+multiple app requirements, its attribution is ambiguous: the condition also
+reports unavailability and asks for direct verification of the PR.
 
-Une conclusion `failure`, `cancelled` ou `timed_out` est aussi un résultat utile :
-elle réveille l’agent pour qu’il puisse diagnostiquer le problème. Attendre
-uniquement un succès masquerait les échecs jusqu’à l’expiration du délai.
+A `failure`, `cancelled`, or `timed_out` conclusion is also a useful result: it
+wakes the agent so it can diagnose the problem. Waiting only for success would
+hide failures until the timeout expires.
 
-## Attendre plusieurs résultats
+## Waiting for multiple results
 
-Il n’y a pas de plafond fonctionnel sur le nombre de conditions. Les groupes restent
-plats et chaque condition doit être distincte après normalisation. La taille des
-requêtes, la mémoire et le temps de traitement restent des contraintes physiques ;
-les résultats ne sont pas tronqués pour l’agent.
+There is no functional cap on the number of conditions. Groups remain flat and
+each condition must be distinct after normalization. Request size, memory, and
+processing time remain physical constraints; results are not truncated for the
+agent.
 
-L’enregistrement vérifie au plus quatre conditions de plugin en parallèle, puis
-rend la main. Les autres sont enregistrées immédiatement comme en attente et
-vérifiées par l’observateur durable : au plus 16 cibles distinctes par passage,
-quatre en parallèle, avec déduplication et nouvelle vérification des autorisations.
-Un grand groupe peut donc rendre `deferred: true` même si des résultats distants
-sont déjà disponibles mais pas encore observés. Le délai du groupe reste global.
-Sur le web et Android, le résumé indique le nombre de résultats reçus et
-l’heure limite. Dépliez la carte pour voir dix conditions par page. En pause
-et dans l’historique, la jauge regroupe les résultats par état au-delà de dix conditions.
+Registration checks at most four plugin conditions in parallel, then returns.
+The rest are registered immediately as pending and checked by the durable
+observer: at most 16 distinct targets per pass, four in parallel, with
+deduplication and re-verification of authorizations. A large group can therefore
+return `deferred: true` even if remote results are already available but not yet
+observed. The group timeout remains global. On web and Android, the summary shows
+the number of results received and the deadline. Expand the card to view ten
+conditions per page. When paused and in history, the gauge groups results by state
+beyond ten conditions.
 
-Avec plusieurs conditions différentes, `mode` choisit quand reprendre :
+With several different conditions, `mode` selects when to resume:
 
-- `all` : quand chaque condition a un résultat ;
-- `any` : dès qu’un premier résultat est observé.
+- `all`: when every condition has a result;
+- `any`: as soon as the first result is observed.
 
-Les groupes acceptent `task_finished`, `job_finished` et les
-conditions des plugins accordés. Le mode `any` accepte aussi les conditions
-temporelles. Chaque membre conserve ses contrôles d’accès : les tâches
-déléguées restent réservées à leur conversation demandeuse, sans exiger
-l’accès installation. Les résultats déjà enregistrés sont revérifiés au réveil
-si les permissions ou l’origine du projet ont changé.
-Lorsque la conversation cible devient prête avant l’échéance, Cairn enregistre
-le résultat dans chaque attente concernée. Le résultat reste disponible si
-la cible reprend du travail avant la reprise de la conversation qui attend.
-Le dernier tour peut être fini alors qu’un réveil ou un message reste en
-attente. Une tâche déléguée en pause garde l’état observé à sa mise en pause.
+Groups accept `task_finished`, `job_finished`, and granted plugin conditions.
+Mode `any` also accepts time conditions. Each member retains its own access
+checks: delegated tasks remain restricted to their requesting conversation,
+without requiring installation access. Already-recorded results are re-checked on
+wakeup if permissions or the project's origin changed.
+When the target conversation becomes ready before the deadline, Cairn records the
+result in every matching wait. The result remains available if the target resumes
+work before the waiting conversation resumes. The last turn may be finished while
+a wakeup or message remains pending. A paused delegated task keeps the state
+observed when it was paused.
 
 ```json
 {
@@ -215,19 +210,19 @@ attente. Une tâche déléguée en pause garde l’état observé à sa mise en 
   ],
   "mode": "all",
   "timeoutSeconds": 3600,
-  "reason": "Fusionner une fois la doc, la migration et la CI terminées"
+  "reason": "Merge once docs, migration, and CI are finished"
 }
 ```
 
-Un résultat n’est pas une réussite : un échec, une annulation ou une
-indisponibilité comptent comme résultat. `all` attend donc toutes les conditions,
-même après un échec, et l’agent examine ensuite chaque résultat. `timeoutSeconds`
-est l’échéance du groupe, pas celle des tâches attendues : à l’expiration, l’agent
-reprend avec les résultats déjà arrivés et les tâches continuent.
+A result is not a success: a failure, cancellation, or unavailability counts as a
+result. `all` therefore waits for all conditions, even after a failure, and the
+agent then inspects each result. `timeoutSeconds` is the group's deadline, not the
+deadline of the waited tasks: on expiration, the agent resumes with the results
+already received and the tasks continue.
 
-L’observation du groupe garde les résultats disponibles au moment où Cairn
-enregistre sa résolution. Les autres membres ont un résultat `null`.
-Exemple abrégé d’un groupe `any` repris au premier résultat :
+The group observation keeps the results available when Cairn records its
+resolution. The other members have a `null` result. Abbreviated example of an
+`any` group resumed on the first result:
 
 ```json
 {
@@ -247,221 +242,205 @@ Exemple abrégé d’un groupe `any` repris au premier résultat :
 }
 ```
 
-Chaque condition de plugin du groupe est observée, dédupliquée et planifiée
-séparément. Les résultats sont enregistrés sur le réveil au fur et à mesure
-(`members`). La carte active indique la tâche restante ou un problème. Le détail
-donne le mode de reprise, le motif et les résultats. Un travail de fond affiche
-son nom si disponible. Les liens GitHub ouvrent la PR ou l’exécution Actions
-suivie. Une fois la conversation reprise, la liste se replie derrière la jauge
-segmentée décrite dans l’ADR-0060. Le groupe reçoit son
-résultat et un événement `wait_ready` dès qu’il peut reprendre. La détection des
-cycles parcourt toutes les exécutions accessibles, sans plafond sur leur nombre.
+Each plugin condition in the group is observed, deduplicated, and scheduled
+separately. Results are recorded on the wakeup incrementally (`members`). The
+active card shows the remaining task or an issue. Details give the resume mode,
+reason, and results. A background job shows its name if available. GitHub links
+open the tracked PR or Actions run. Once the conversation resumes, the list
+collapses behind the segmented gauge described in ADR-0060. The group receives its
+result and a `wait_ready` event as soon as it can resume. Cycle detection walks
+all accessible executions with no cap on their count.
 
-Une condition seule garde exactement l’enregistrement précédent. Un groupe est
-stocké comme `condition: { type: "group", mode, conditions }` avec un tableau
-additionnel `members`. La version précédente le lit comme une condition non prise
-en charge et reprend l’agent avec une observation `unavailable`, sans perdre ni
-mal interpréter l’attente : l’epoch de compatibilité des données reste inchangée.
-Voir [la décision](adr/0060-grouped-wait-conditions.md).
+A single condition keeps the exact previous record format. A group is stored as
+`condition: { type: "group", mode, conditions }` with an additional `members`
+array. The previous version reads it as an unsupported condition and resumes the
+agent with an `unavailable` observation, without losing or misinterpreting the
+wait: the data compatibility epoch remains unchanged.
+See [the decision](adr/0060-grouped-wait-conditions.md).
 
-## Gain par rapport à une boucle de vérification
+## Gain compared to a polling loop
 
-Pour une attente illustrative de 20 minutes :
+For an illustrative 20-minute wait:
 
-| Approche | Travail du LLM pendant l’attente | Vérifications de la source | Ressources de la conversation |
+| Approach | LLM work during the wait | Source checks | Conversation resources |
 | --- | --- | --- | --- |
-| Commande de statut toutes les 60 secondes | Environ 20 reprises d’inférence pour décider d’attendre encore | Environ 20 appels | L’exécution reste active si le processus attend dans la VM |
-| `wait_for` avec `delay: 60`, puis vérification | Environ 20 continuations et vérifications | Environ 20 appels | Libérées entre les continuations |
-| `wait_for` avec condition externe | Une inscription, puis une continuation avec le résultat | Effectuées par Cairn ; environ 40 vérifications avec une cadence de 30 secondes | Libérées pendant l’attente |
+| Status command every 60 seconds | About 20 inference resumes to decide to keep waiting | About 20 calls | Execution stays active if the process waits inside the VM |
+| `wait_for` with `delay: 60`, then check | About 20 continuations and checks | About 20 calls | Released between continuations |
+| `wait_for` with external condition | One registration, then one continuation with the result | Performed by Cairn; about 40 checks on a 30-second cadence | Released during the wait |
 
-Ces comptes illustrent le mécanisme ; ils ne mesurent ni des tokens ni un prix.
-Le gain principal est de retirer l’inférence et la VM de la boucle d’attente.
-Les requêtes nécessaires pour observer le service existent toujours.
+These counts illustrate the mechanism; they do not measure tokens or cost. The
+main gain is removing inference and the VM from the wait loop. The requests
+needed to observe the service still exist.
 
-Une dépendance Cairn est vérifiée par le scheduler existant, normalement chaque
-seconde. Les conditions de plugins sont vérifiées par un observateur séparé,
-normalement toutes les 30 secondes. Le temps réel de reprise dépend aussi de la libération de
-l’exécution précédente, des comptes et de la capacité de la node.
+A Cairn dependency is checked by the existing scheduler, normally every second.
+Plugin conditions are checked by a separate observer, normally every 30 seconds.
+Actual resume time also depends on releasing the previous execution, accounts, and
+node capacity.
 
-Le test du worker avec un seul créneau vérifie que la conversation se termine,
-laisse sa dépendance s’exécuter, puis reprend la même session avant son minuteur
-de secours. Il utilise le transport natif de fixture ; la rétention et l’éviction
-des VM suivent la politique existante des réveils durables.
+The single-slot worker test verifies that the conversation finishes, lets its
+dependency run, and then resumes the same session before its fallback timer. It
+uses the native fixture transport; VM retention and eviction follow the existing
+policy for durable wakeups.
 
-## Possibilités et préconditions
+## Possibilities and preconditions
 
-| Cas | Ce que cela permettrait | État et travail nécessaire |
+| Case | What it would enable | Status and work needed |
 | --- | --- | --- |
-| Exécution Cairn terminée | Enchaîner une tâche après une dépendance et libérer un créneau pour elle | Disponible, avec accès à l’installation, y compris pour les exécutions d’autres agents |
-| Workflow GitHub terminé | Reprendre pour analyser la réussite, les logs d’un échec ou une annulation | Disponible, avec projet, run ID et commit précis |
-| Checks requis d’une PR | Reprendre quand les contrôles requis du commit sont satisfaits ou sur un premier échec | Disponible ; exigences des protections classiques et règles actives, checks manquants inclus |
-| Nouveau commit sur une PR | Abandonner une attente devenue obsolète et vérifier le nouveau commit | Disponible pour `github_pr_checks`, avec résultat `superseded` explicite |
-| Review GitHub humaine | Reprendre après une décision de review sur le commit attendu | Définir les reviewers requis et traiter les approbations périmées ou révoquées |
-| Review d’un agent indépendant | Reprendre après la fin de la review et lire les findings | Ajouter une source durable de fin de sous-agent et sa délégation d’accès ; les outils natifs de collaboration ne sont pas des runs Cairn |
-| Plusieurs dépendances | Attendre tout un groupe ou la première réponse utile | Disponible avec `mode: all` / `any`, plusieurs conditions externes ; les échecs comptent comme résultats |
-| Chaîne de tâches | Construire, vérifier puis publier dans des exécutions distinctes | Les dépendances simples sont disponibles ; les cycles sont rejetés, sans plafond de longueur |
-| Réponse utilisateur | Suspendre la conversation jusqu’à une réponse, sans garder sa VM active | Prolonger les questions durables existantes et conserver leur état à la fin du tour |
-| Approbation explicite | Reprendre lorsqu’une action préparée est autorisée | Lier la réponse à l’action exacte et à sa version ; le réveil doit transporter la décision vérifiée |
-| Build ou commande longue | Attendre un job qui continue indépendamment du tour | Créer d’abord des jobs gérés avec identifiants, résultat et annulation ; ils gardent leurs propres ressources |
-| Déploiement terminé | Vérifier l’environnement et la version attendus puis continuer | Ajouter une source de statut de déploiement, liée au commit et à l’environnement |
-| Service prêt | Reprendre après disponibilité d’un service ou d’une version | Ajouter un adaptateur à endpoint fixe, avec auth et critères de disponibilité définis |
-| Import/export terminé | Enchaîner après un travail exécuté par un service externe | Ajouter un adaptateur de job avec identité et résultat durables |
-| Artifact disponible | Reprendre après publication ou traitement d’un fichier | Observer un artifact géré ou le job qui le produit, avec ses permissions |
-| Message d’un plugin ou connecteur | Inspecter un événement reçu, par exemple dans une intégration de discussion | Nécessite une source installée et autorisée, un événement identifié et une politique sur les données reçues |
-| Credential reconnecté | Continuer après intervention du propriétaire | La file des comptes gère déjà une partie de ce cas ; une attente dédiée ne doit pas accorder de nouveaux droits |
-| Capacité ou node disponible | Reprendre quand un travail peut être admis | L’admission et le placement le gèrent déjà ; une observation ne remplace pas une réservation |
-| Date ou retry après délai | Continuer après une heure donnée ou un délai de service | `wait_for` propose `delay` et `at`. Les programmations Horloge servent aux travaux récurrents |
-| Processus local ou fichier produit dans la VM courante | Attendre une commande locale sans interrompre son travail | Utiliser l’attente native ; une attente qui libère la VM exige un job ayant sa propre exécution |
+| Cairn execution finished | Chain a task after a dependency and free a slot for it | Available, with installation access, including for other agents' executions |
+| GitHub workflow finished | Resume to analyze a pass, failure logs, or cancellation | Available, with project, run ID, and exact commit |
+| Required checks of a PR | Resume when the commit's required checks pass or on a first failure | Available; requirements from classic protections and active rulesets, missing checks included |
+| New commit on a PR | Abandon a stale wait and check the new commit | Available for `github_pr_checks`, with an explicit `superseded` result |
+| Human GitHub review | Resume after a review decision on the expected commit | Define required reviewers and handle stale or dismissed approvals |
+| Independent agent review | Resume after the review ends and read findings | Add a durable subagent completion source and its access delegation; native collaboration tools are not Cairn runs |
+| Multiple dependencies | Wait for an entire group or the first useful response | Available with `mode: all` / `any`, multiple external conditions; failures count as results |
+| Task chain | Build, verify, then publish in separate executions | Simple dependencies are available; cycles are rejected, with no length cap |
+| User response | Suspend the conversation until a reply, without keeping its VM active | Extend existing durable questions and preserve their state at end of turn |
+| Explicit approval | Resume when a prepared action is authorized | Link the answer to the exact action and version; the wakeup must carry the verified decision |
+| Build or long command | Wait for a job that continues independently of the turn | First create managed jobs with IDs, result, and cancellation; they keep their own resources |
+| Deployment finished | Check the expected environment and version then continue | Add a deployment status source, linked to the commit and environment |
+| Service ready | Resume after a service or version is available | Add a fixed-endpoint adapter, with auth and defined availability criteria |
+| Import/export finished | Chain after work run by an external service | Add a job adapter with durable identity and result |
+| Artifact available | Resume after publishing or processing a file | Observe a managed artifact or the job producing it, with its permissions |
+| Plugin or connector message | Inspect a received event, for example in a chat integration | Requires an installed and authorized source, an identified event, and a policy on received data |
+| Credential reconnected | Continue after owner intervention | The account queue already covers part of this case; a dedicated wait must not grant new rights |
+| Capacity or node available | Resume when work can be admitted | Admission and placement already handle this; an observation does not replace a reservation |
+| Date or retry after delay | Continue after a given time or service delay | `wait_for` offers `delay` and `at`. Clock schedules serve recurring work |
+| Local process or file produced in the current VM | Wait for a local command without interrupting its work | Use native waiting; a wait that frees the VM requires a job with its own execution |
 
-Cette matrice sépare les capacités livrées des extensions à concevoir. Une
-condition sert à observer un état. Les actions qui suivent restent dans le
-périmètre de la demande initiale et des permissions courantes.
+This matrix separates delivered capabilities from extensions to design. A
+condition observes a state. Subsequent actions stay within the scope of the
+initial request and current permissions.
 
-## Contrat de reprise
+## Resume contract
 
-- Un seul réveil par conversation. Une répétition identique conserve l’échéance.
-  Une autre demande remplace la précédente, y compris entre durée, date et résultat.
-- Le timeout est obligatoire pour une condition externe ou un groupe, entre
-  1 seconde et 24 heures, et interdit pour les conditions temporelles. Dans une attente
-  conditionnelle, `wakeAt` représente l’échéance de secours, pas l’heure minimale
-  de reprise. Un résultat disponible peut provoquer une reprise plus tôt.
-- Les résultats indiquent `completed`, `timed_out`, `unavailable`, `superseded`
-  ou `closed`. Une reprise
-  apporte une observation et demande de vérifier l’état actuel avant d’agir.
-- Un nouveau message (ou un message en file passé en pilotage du tour), un arrêt,
-  une annulation, une suppression, un échec terminal ou une reprise manuelle d’un
-  run invalide son ancien réveil. Un message mis en file par une personne pendant
-  le tour (écrit ou modifié en dernier par elle) le remplace aussi à la fin du tour ;
-  les messages des règles et des agents attendent sinon la reprise. La file part
-  alors dans l’ordre, et la première entrée lancée (éventuellement un message plus
-  ancien d’une règle) signale à l’agent l’attente annulée pour qu’il la reprogramme ;
-  une relance après un lancement annulé avant admission ne porte plus cette note
-  ([ADR-0065](adr/0065-durable-conversation-wakeups.md)). La pause de file
-  conserve la demande et son échéance.
-- L’inscription capture ses contrôles initiaux et la révision des messages dans
-  une transaction courte, sans requête réseau. Elle revalide le grant après une
-  lecture GitHub et vérifie aussi les messages déjà délivrés pendant cette
-  lecture. Le callback ne peut pas restaurer
-  une attente annulée ou remplacée.
-- Le lancement revalide le réveil, les permissions et l’observation dans sa
-  transaction. Le résultat ne devient jamais un faux message utilisateur.
-- Les attentes redémarrent depuis les données persistées. L’expiration reste
-  utilisable si la source externe est momentanément inaccessible.
+- One wakeup per conversation. An identical repeat keeps the deadline. Another
+  request replaces the previous one, including between duration, date, and result.
+- The timeout is mandatory for an external condition or group, between 1 second
+  and 24 hours, and forbidden for time conditions. In a conditional wait,
+  `wakeAt` represents the fallback deadline, not the minimum resume time. An
+  available result may trigger an earlier resume.
+- Results report `completed`, `timed_out`, `unavailable`, `superseded`, or
+  `closed`. A resume delivers an observation and asks the agent to verify the
+  current state before acting.
+- A new message (or a queued message promoted to steer the turn), a stop, a
+  cancellation, a deletion, a terminal failure, or a manual run retry invalidates
+  its old wakeup. A message queued by a person during the turn (last written or
+  edited by them) also replaces it at the end of the turn; rule and agent messages
+  otherwise wait for resume. The queue then starts in order, and the first entry
+  launched (possibly an older rule message) informs the agent of the canceled wait
+  so it can reschedule it; a retry after a launch canceled before admission no
+  longer carries that note
+  ([ADR-0065](adr/0065-durable-conversation-wakeups.md)). Pausing the queue keeps
+  the request and its deadline.
+- Registration captures its initial checks and the message revision in a short
+  transaction with no network requests. It revalidates the grant after a GitHub
+  read and also checks messages already delivered during that read. The callback
+  cannot restore a canceled or replaced wait.
+- Launch revalidates the wakeup, permissions, and observation inside its
+  transaction. The result never becomes a fake user message.
+- Waits restart from persisted data. Expiration remains usable if the external
+  source is temporarily unreachable.
 
-### Tour qui ne se termine pas
+### Turn that does not end
 
-Cairn ne reprend automatiquement qu’après la fin prouvée du tour qui a programmé
-l’attente (run `succeeded`). Si ce tour reste `running` alors que le résultat ou
-l’échéance est arrivé, `waitResume` de la conversation l’indique. Les résultats
-disponibles pendant le tour incluent les reçus de jobs gérés. Après
-l’inscription d’une condition de plugin, Cairn attend la fin du tour pour
-la vérifier de nouveau. Son échéance peut donc rendre l’attente prête
-avant son résultat.
+Cairn resumes automatically only after the proven end of the turn that scheduled
+the wait (`succeeded` run). If that turn remains `running` after the result or
+deadline arrives, the conversation's `waitResume` reports it. Results available
+during the turn include managed job receipts. After registering a plugin
+condition, Cairn waits for the turn to end before checking it again. Its deadline
+can therefore make the wait ready before its result.
 
-L’état reste `waiting_for_turn` tant que le tour a progressé depuis moins de 10 minutes (60
-minutes après que le moteur a annoncé attendre ses propres tâches de fond), qu’un
-outil reste ouvert ou que ses arguments arrivent encore, qu’un job géré du run
-tourne encore ou que le tour détient une
-entrée réclamée (seul Stop s’applique alors), puis `blocked`. Arrêter le
-tour arrêterait aussi ce job : la reprise n’est donc pas proposée tant qu’il tourne.
-Une pause de la conversation retient la reprise demandée (`stopping`) jusqu’à sa levée.
-Un tour que Cairn suspend lui-même (réservation exclusive, nœud en mise à jour ou
-attendu, gel des processus par la protection du stockage) n’est jamais déclaré
-`blocked`. Le délai de silence redémarre quand Cairn lève la suspension.
-Un outil ou un sous-agent encore ouvert et la finalisation du tour par Cairn n’ont pas
-de limite : seul Stop les interrompt, et il annule l’attente. Cairn enregistre la
-fin du tour arrêté avec le statut `cancelled`, y compris si l’arrêt se termine
-après un redémarrage. Les hooks observent cette fin. Le relais d’un plugin qui
-a transmis le message attend la réponse du tour de reprise.
-Une nouvelle sortie de l’adaptateur, même un message qui semble final,
-rafraîchit le délai de silence sans prouver la fin du tour. Les rejeux
-identifiés, les heartbeats et les journaux de statut ne rafraîchissent pas le délai.
-Cairn tient aussi compte des marqueurs de tour, des nouvelles tentatives, des
-limites signalées par le moteur et de l’horloge de progrès du worker.
-Si le suivi du worker est incomplet, Cairn conserve
-le dernier état de chaque élément du tour avec l’attente. La lecture de la
-conversation consulte cet état actualisé à chaque événement. Une pensée
-tronquée ne compte comme progrès que si sa taille augmente. Chaque passage à
-`blocked`, une fois par période sans progrès, est annoncé par un événement de
-statut et une trace qui ne contiennent que les identifiants et les durées.
-Cairn garde l’attente si le masquage d’un secret l’empêche de vérifier la fin
-d’un outil du tour. Une nouvelle tentative après un changement de compte
-repart avec sa propre horloge d’activité.
+The state stays `waiting_for_turn` as long as the turn progressed within the last
+10 minutes (60 minutes after the engine announced it is waiting on its own
+background tasks), a tool remains open or its arguments are still arriving, a
+managed job from the run is still running, or the turn holds a claimed input (only
+Stop applies then), and then moves to `blocked`. Stopping the turn would also
+stop that job, so resume is not offered while it is running. Pausing the
+conversation holds a requested resume (`stopping`) until unpaused. A turn that
+Cairn itself suspends (exclusive reservation, node updating or awaited, process
+freeze by storage protection) is never declared `blocked`. The silence timer
+restarts when Cairn lifts the suspension. An open tool or subagent and Cairn's
+turn finalization have no limit: only Stop interrupts them, and it cancels the
+wait. Cairn records the stopped turn's end with status `cancelled`, including if
+the stop completes after a restart. Hooks observe this end. A plugin relay that
+forwarded the message waits for the resume turn's reply. New adapter output, even
+a message that looks final, refreshes the silence timer without proving the turn
+ended. Identified replays, heartbeats, and status logs do not refresh the timer.
+Cairn also accounts for turn markers, retries, engine-reported limits, and the
+worker progress clock. If worker tracking is incomplete, Cairn stores the last
+state of each turn item with the wait. Reading the conversation consults this
+state updated on every event. A truncated thought counts as progress only if its
+size grows. Each transition to `blocked`, once per quiet period, is announced by
+a status event and a trace containing only IDs and durations. Cairn keeps the
+wait if secret redaction prevents it from verifying the end of a turn tool. A
+retry after an account change starts with its own activity clock.
 
-La reprise reste explicite : `resume_chat_wait` (web, Android, MCP public et
-`cairn_installation`, scope `run`) arrête ce tour avec le Stop ordinaire et son
-fencing, sans mettre la conversation en pause ni annuler l’attente. Une fois
-l’arrêt confirmé, la conversation reprend avec le résultat conservé, la même
-session et le même espace de travail ; le texte de reprise demande à l’agent de
-vérifier les effets de ses dernières actions plutôt que de les rejouer. Les
-messages en file attendent la reprise. Si un nouveau message remplace l’attente
-pendant l’arrêt, les messages déjà en file gardent leur place. La demande est
-refusée pour un réveil changé ou un tour encore actif ; sa répétition pendant l’arrêt ne refait rien, et
-après la reprise l’ancien réveil est refusé. Si le tour arrêté détenait une entrée
-déjà réclamée, l’arrêt suit la règle ordinaire de Stop. Stop, un nouveau
-message ou une reprise manuelle du run gardent leur sens et annulent l’attente.
-Si Cairn retire l’environnement avant la fin confirmée du tour ou avant le
-lancement de la reprise demandée, `environment_lost` signale la perte de la session et de
-l’espace de travail. L’attente et les résultats enregistrés sont conservés.
-Après la révocation d’un nœud inaccessible, Cairn attend la fin de son bail
-et conserve le résultat si le démarrage de la reprise reste incertain.
-La carte affiche l’issue du job et le reçu complet reste associé au run.
-Un reçu enregistré après l’échéance reste consultable tandis que l’observation
-de l’attente conserve son état à l’échéance.
-Un nouveau message démarre un nouvel environnement.
-À la lecture de l’attente et de son historique, Cairn vérifie les accès actuels
-à chaque résultat enregistré. Pour un plugin, la vérification porte sur les
-instances autorisées à produire ce résultat et sur l’origine observée du projet.
-Si ces accès changent, le flux renouvelle l’historique affiché par le web et
-Android, y compris après une reconnexion au même curseur.
-Cairn charge l’observation autorisée pour l’agent au lancement. Les métadonnées
-du run gardent le motif de reprise. Un changement d’accès pendant la préparation
-bloque le plan avant son envoi.
+Resume remains explicit: `resume_chat_wait` (web, Android, public MCP, and
+`cairn_installation`, scope `run`) stops this turn with ordinary Stop and its
+fencing, without pausing the conversation or canceling the wait. Once the stop is
+confirmed, the conversation resumes with the stored result, the same session, and
+the same workspace; the resume text asks the agent to check the effects of its
+last actions rather than replay them. Queued messages wait for resume. If a new
+message replaces the wait during the stop, already-queued messages keep their
+place. The request is refused for a changed wakeup or a still-active turn;
+repeating it while stopping does nothing, and after resume the old wakeup is
+refused. If the stopped turn held an already-claimed input, stopping follows the
+ordinary Stop rule. Stop, a new message, or a manual run retry keep their meaning
+and cancel the wait. If Cairn removes the environment before the turn's confirmed
+end or before the requested resume starts, `environment_lost` reports the loss of
+the session and workspace. The wait and recorded results are preserved. After
+revoking an unreachable node, Cairn waits for its lease to end and keeps the
+result if starting the resume remains uncertain. The card displays the job outcome
+and the full receipt remains associated with the run. A receipt recorded after the
+deadline remains viewable while the wait observation keeps its state as of the
+deadline. A new message starts a new environment. When reading the wait and its
+history, Cairn checks current access to each recorded result. For a plugin, the
+check covers the instances authorized to produce that result and the observed
+project origin. If these permissions change, the stream refreshes the history shown
+by web and Android, including after reconnecting at the same cursor. Cairn loads
+the observation authorized for the agent at launch. Run metadata keeps the resume
+reason. An access change during preparation blocks the plan before it is sent.
 
-Les erreurs temporaires d’un plugin maintiennent l’attente jusqu’à la prochaine
-vérification ou au délai de secours. Un changement d’origine du projet, une
-identité de workflow incompatible ou le retrait de l’instance accordée à l’agent
-produit une observation d’indisponibilité. Une réduction des permissions de
-l’agent bloque la préparation de sa reprise.
+Temporary plugin errors keep the wait active until the next check or fallback
+deadline. A project origin change, mismatched workflow identity, or removal of the
+instance granted to the agent produces an unavailability observation. Reducing the
+agent's permissions blocks preparation of its resume.
 
-## Observer GitHub et préparer les prochaines sources
+## Observing GitHub and preparing future sources
 
-Le plugin GitHub utilise le compte accordé à l’agent. Les observateurs identiques
-partagent une vérification par agent, permissions et origine de projet. Chaque lot
-contient au plus 16 cibles et quatre observations simultanées, chacune dans un worker
-Luau. Le scheduler vérifie les attentes toutes les 30 secondes, sauf délai plus long
-demandé par le plugin. Un workflow requiert un appel. Une PR en requiert normalement
-quatre, au plus dix avec la pagination. Une observation est bornée à 40 secondes.
+The GitHub plugin uses the account granted to the agent. Identical observers share
+one check per agent, permissions, and project origin. Each batch contains at most
+16 targets and four concurrent observations, each in a Luau worker. The scheduler
+checks waits every 30 seconds, unless the plugin requests a longer delay. A
+workflow requires one call. A PR normally requires four, at most ten with
+pagination. One observation is bounded to 40 seconds.
 
-Un [webhook GitHub](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
-configuré dans les règles du dépôt peut avancer la prochaine observation du workflow
-ou des checks correspondants. Cairn vérifie toujours le projet, le grant, le SHA et
-l’état de GitHub par la lecture autorisée habituelle avant de résoudre l’attente.
+A [GitHub webhook](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
+configured in repository rules may advance the next observation of the matching
+workflow or checks. Cairn always verifies the project, grant, SHA, and GitHub
+state with the usual authorized read before resolving the wait.
 
-Les [Tasks MCP](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks)
-de la spécification 2025-11-25, encore expérimentales, décrivent des identifiants
-durables, des résultats différés et l’annulation. Elles pourraient servir aux
-jobs gérés et à leur interopérabilité. Le réveil de la conversation reste une
-responsabilité du scheduler Cairn. Les conditions livrées utilisent le
-protocole ordinaire des outils MCP.
+The [MCP Tasks](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks)
+specification 2025-11-25, still experimental, describes durable IDs, deferred
+results, and cancellation. They could serve managed jobs and their
+interoperability. The conversation wakeup remains a responsibility of the Cairn
+scheduler. The delivered conditions use the ordinary MCP tool protocol.
 
-Les groupes de dépendances sont disponibles. Les autres sources peuvent suivre
-les usages observés, avec un identifiant stable, une lecture autorisée, un
-résultat explicite et un timeout. Le Fil distingue désormais une conversation
-différée dans sa section « Waiting » (« Reprise prévue » sur Android), avec une
-carte unique par attente dans la conversation. L’attente ne commence qu’à la fin
-du tour : sa carte suit donc ce que l’agent a fait après l’appel, et sa raison est
-limitée à trois lignes, dépliables. Les notifications doivent encore la distinguer
-d’un travail achevé.
+Dependency groups are available. Other sources may follow observed uses, with a
+stable ID, authorized read, explicit result, and timeout. The Feed now
+distinguishes a deferred conversation in its "Waiting" section ("Scheduled resume"
+on Android), with a single card per wait in the conversation. The wait only
+begins at the end of the turn: its card therefore follows what the agent did after
+the call, and its reason is capped at three lines, expandable. Notifications must
+still distinguish it from completed work.
 
+## Schedules
 
-## Programmations
+A Clock schedule opens an ordinary conversation. The agent can use `wait_for` and
+ask a question just as in other conversations. The overlap condition offered at
+creation keeps the next slot free as long as a conversation from that rule is
+working or waiting for a wakeup.
 
-Une programmation Horloge ouvre une conversation ordinaire. L’agent peut y
-utiliser `wait_for` et poser une question comme dans les autres conversations.
-La condition de chevauchement proposée à la création garde le créneau suivant
-libre tant qu’une conversation de cette règle travaille ou attend un réveil.
-
-Désactiver la règle empêche ses futurs lancements. Le réveil reste attaché à sa
-conversation. La pause de la conversation retient sa reprise et l’arrêt
-annule son attente.
+Disabling the rule prevents its future launches. The wakeup remains attached to
+its conversation. Pausing the conversation holds its resume, and stopping cancels
+its wait.

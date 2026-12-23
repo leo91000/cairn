@@ -365,7 +365,7 @@ They retain the wait's deadline outcome alongside any receipt recorded later.
 When a new message replaces a retired wait, the conversation history records a
 `Saved receipts for a retired wait` event. Use its event ID with
 `read_chat_content` to read the receipts under current permissions.
-[Scheduled waits](WAIT-FOR.md#tour-qui-ne-se-termine-pas)
+[Scheduled waits](WAIT-FOR.md#turn-that-does-not-end)
 
 Chat summaries report
 `contextUsage` (latest request tokens, window, cache share, estimate flag; `null` when

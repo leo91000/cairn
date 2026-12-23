@@ -1,4 +1,4 @@
-> Statut : l’étape `people` (la délégation externe) est retirée par [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md), et une instance ne compte comme accordée à un agent de gestion, pour réutiliser une étape partagée, que s’il en a l’accès complet. Le MCP public peut accorder des droits, `agentIds` compris à la dernière étape, qui donne l’accès complet ; `cairn_installation` ne le peut pas.
+> Status: the `people` step (external delegation) is removed by [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md), and an instance counts as granted to a management agent, for reusing a shared step, only if that agent has full access to it. Public MCP may grant permissions, including `agentIds` on the final step, which grants full access; `cairn_installation` may not.
 
 # Guided plugin setup and shared provider apps
 
