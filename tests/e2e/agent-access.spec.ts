@@ -764,6 +764,24 @@ isolatedWorkspaceTest('recovering an administrator cannot restore browser access
   await submit()
   await expect(bar.getByRole('alert')).toContainText('Agent administration changed elsewhere')
   expect((await workspace.api(path)).access).toMatchObject({ agentAdministration: true, browser: false })
+
+  const memberId = 'a0e2e55c-d22b-4fc2-b6dc-ed917663ac16'
+  await page.route('**/api/installations/*/sharing', route => route.fulfill({
+    json: { members: [{ id: memberId, email: 'member@example.test', accessId: 'member-1' }], invitations: [] },
+  }))
+  await page.route(`**/api/agents/${createdId}/accounts`, route => route.fulfill({
+    json: { agentId: createdId, accounts: [{ accountId: memberId, accessId: 'member-1', grantedAt: 1 }] },
+  }))
+  await page.route(`**/api/agents/${createdId}/preview`, route => route.fulfill({
+    json: { runs: { queued: 0, running: 0 }, delegations: [], hookRules: ['Weekly'] },
+  }))
+  await bar.getByRole('button', { name: 'Reload', exact: true }).click()
+  const browser = page.getByRole('switch', { name: 'Browser (Patchright)', exact: true })
+  await expect(browser).not.toBeChecked()
+  await browser.check()
+  await bar.getByRole('button', { name: 'Create agent', exact: true }).click()
+  await expect(review).toContainText('member@example.test')
+  await expect(review).toContainText('Weekly')
 })
 
 isolatedWorkspaceTest('a failed creation cannot replay a superseded administration grant', async ({ page }) => {

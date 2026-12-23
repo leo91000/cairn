@@ -189,12 +189,14 @@ private fun AgentPage(
     val creation = rememberResourceSave("")
     val scope = rememberCoroutineScope()
     val agentId = baseline.id
+    // A recovered identity already has an audience, even on the creation screen.
+    val unpublished = creating && creation.id.isBlank()
     val main = agentId == MAIN_AGENT_ID
     // Account access applies at once and never joins the profile draft.
     val people = remember(agentId) { AgentPeople() }
     var peopleAttempt by remember { mutableIntStateOf(0) }
-    LaunchedEffect(agentId, peopleAttempt, creating) {
-        if (!creating) people.load(vm, agentId)
+    LaunchedEffect(agentId, peopleAttempt, unpublished) {
+        if (!unpublished) people.load(vm, agentId)
     }
     LaunchedEffect(agentId, browserProfileAttempt, creating) {
         if (creating) return@LaunchedEffect
@@ -553,7 +555,9 @@ private fun AgentPage(
         if (error is CancellationException) throw error
         conflict = error is ApiException && error.status == 409
         saveError =
-            if (conflict)
+            if (conflict && creating && grantChanges && baseline.access.agentAdministration == true)
+                "Agent retrouvé. Rechargez-le pour vérifier les accès aux plugins en attente."
+            else if (conflict)
                 "Cet agent a été modifié ailleurs. Rechargez-le pour reprendre vos modifications sur sa dernière version."
             else if (creating && creation.pendingCreation)
                 "Sauvegarde de l’agent non confirmée. Réessayez pour retrouver le même agent. ${error.message.orEmpty()}"
@@ -575,11 +579,14 @@ private fun AgentPage(
                     return@launch
                 }
                 val preview =
-                    if (creating) null
+                    if (unpublished) null
                     else
                         vm.api.previewAgent(
                             wireJson.decodeFromJsonElement<ReplaceAgentInput>(
-                                agentSaveBody(edited, mcpIds = mcpIds)
+                                agentSaveBody(
+                                    edited.copy(id = agentId, revision = baseline.revision),
+                                    mcpIds = mcpIds,
+                                )
                             )
                         )
                 var lines =
@@ -597,7 +604,7 @@ private fun AgentPage(
                             else resolveGrantReviewPaths(vm.api, catalog, grants),
                         )
                 if (lines.any { it.kind == ReviewKind.Power || it.kind == ReviewKind.Access }) {
-                    if (!creating) {
+                    if (!unpublished) {
                         people.load(vm, agentId)
                         if (people.error != null || !people.loaded)
                             error(
@@ -755,7 +762,7 @@ private fun AgentPage(
                         tab,
                         displayDraft,
                         resources,
-                        creating,
+                        unpublished,
                         errors.keys + listOfNotNull(errorSection),
                         changes.toSet(),
                         state.modelCatalog("codex").models,
@@ -905,7 +912,7 @@ private fun AgentPage(
                             people,
                             agentId,
                             baseline.name,
-                            creating,
+                            unpublished,
                             // Access applies at once to the saved agent: warn for either state.
                             baseline.access.installation || draft.agent.access.installation,
                             powerColors(),

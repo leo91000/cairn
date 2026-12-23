@@ -2732,6 +2732,21 @@ abstract class AgentPageCases {
             val recovered = fixture.agents.get().single { it.id == id }
             assertTrue(recovered.access.agentAdministration == true)
             assertFalse(recovered.access.browser)
+
+            fixture.allowed.set(listOf("member-ada"))
+            compose.onNodeWithText("Recharger").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithText("Recharger").fetchSemanticsNodes().isEmpty()
+            }
+            open(AgentSection.Powers)
+            compose
+                .onNodeWithText("Navigateur (Patchright)")
+                .performScrollTo()
+                .assertIsOff()
+                .performClick()
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText("ada@example.test", substring = true)
         }
     }
 

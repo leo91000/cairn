@@ -183,10 +183,12 @@ const browserProfileError = ref('')
 const deletingBrowserProfile = ref(false)
 const confirmDeleteBrowserProfile = ref(false)
 // Account access applies immediately and never joins the unsaved profile draft.
-const people = useAgentPeople(computed(() => isNew.value || notFound.value ? null : id.value))
+// Creation recovery can bind a persisted profile while the route is still /new.
+const persistedId = computed(() => notFound.value ? null : isNew.value ? creation.savedId.value : id.value)
+const people = useAgentPeople(persistedId)
 // Until access loads, the overview neither claims the agent is private nor shared.
-const peopleLoading = computed(() => !isNew.value && !people.error.value && !people.loaded.value)
-const peopleSummary = computed(() => isNew.value
+const peopleLoading = computed(() => !!persistedId.value && !people.error.value && !people.loaded.value)
+const peopleSummary = computed(() => !persistedId.value
   ? { short: 'Only you', long: 'Only you' }
   : people.error.value
     ? { short: 'Unavailable', long: 'Not loaded' }
@@ -817,7 +819,7 @@ async function requestSave() {
   let lines = [...reviewLines(saved.value, draft.value, context.value), ...grantReviewLines()]
   let effects: DelegationEffect[] = []
   let current: Preview | null = null
-  if (!isNew.value && changed.value.length) {
+  if (persistedId.value && changed.value.length) {
     busy.value = true
     try {
       // The server says which queued or running work and which delegations the change affects.
@@ -838,7 +840,7 @@ async function requestSave() {
   if (lines.some(line => line.kind === 'power' || line.kind === 'secret')) {
     busy.value = true
     try {
-      if (!isNew.value) {
+      if (persistedId.value) {
         if (!current)
           current = await previewAgent(api, body())
         await people.load()
@@ -991,7 +993,11 @@ async function commit(reapprove: string[]) {
             draft.value.exclusiveNodes = recovered.exclusiveNodes
             draft.value.nodePriorities = recovered.nodePriorities
             draft.value.plugins = recovered.plugins
-            throw new ApiError('Agent administration changed elsewhere. Reload the agent to review its current permissions.', 409)
+            void people.load()
+            const message = grantsChanged.value
+              ? 'Agent recovered. Reload the agent to review outstanding plugin grants.'
+              : 'Agent administration changed elsewhere. Reload the agent to review its current permissions.'
+            throw new ApiError(message, 409)
           }
         },
       })
@@ -1117,6 +1123,7 @@ async function reloadAgent() {
 
     agent.value = found
     saved.value = draftOf(found)
+    void people.load()
     if (keepGrantEdits) {
       const mergedGrants = mergeGrantDrafts(
         baseGrants,
@@ -1436,7 +1443,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             <template v-else-if="section === 'people'">
               <AgentPeopleSection
                 :agent-name="saved.name"
-                :is-new="isNew"
+                :is-new="!persistedId"
                 :installation="saved.access.installation || access.installation"
                 :rows="people.rows.value"
                 :invited="people.invited.value"
