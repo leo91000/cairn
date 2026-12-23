@@ -510,7 +510,7 @@ internal fun RowEnd(text: String?) {
 
 /** What is left on the coding agents that have an account, or that an agent waits for. */
 @Composable
-private fun QuotaCard(connections: ConnectionSummary) {
+internal fun QuotaCard(connections: ConnectionSummary) {
     val shown = codingAgents.filter {
         connections.total(it.provider) > 0 || it.provider in connections.missing
     }
@@ -518,19 +518,30 @@ private fun QuotaCard(connections: ConnectionSummary) {
         Note("Aucun compte connecté.")
         return
     }
-    // Large text needs the whole width for a name and its state.
-    val columns = if (LocalDensity.current.fontScale > 1.3f) 1 else 2
     SignalCard(Modifier.fillMaxWidth().testTag("space-quotas"), padding = PaddingValues(16.dp)) {
-        Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
-            shown.chunked(columns).forEach { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-                    row.forEach { QuotaTile(it.provider, connections, Modifier.weight(1f)) }
-                    if (row.size < columns) Spacer(Modifier.weight(1f))
+        BoxWithConstraints {
+            // A narrow screen or large text needs the whole width for the longest name.
+            val name = QuotaNameWidth * LocalDensity.current.fontScale
+            val tile = (maxWidth - QuotaTileGap) / 2
+            val columns = if (tile >= QuotaMark + QuotaMarkGap + name) 2 else 1
+            Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                shown.chunked(columns).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(QuotaTileGap)) {
+                        row.forEach { QuotaTile(it.provider, connections, Modifier.weight(1f)) }
+                        if (row.size < columns) Spacer(Modifier.weight(1f))
+                    }
                 }
             }
         }
     }
 }
+
+private val QuotaTileGap = 22.dp
+private val QuotaMark = 26.dp
+private val QuotaMarkGap = 10.dp
+
+/** "Antigravity", the longest provider name, at the default text size. */
+private val QuotaNameWidth = 80.dp
 
 @Composable
 private fun QuotaTile(provider: String, connections: ConnectionSummary, modifier: Modifier) {
@@ -554,28 +565,30 @@ private fun QuotaTile(provider: String, connections: ConnectionSummary, modifier
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(QuotaMarkGap),
         ) {
-            ProviderBrand(provider, 26.dp)
-            Text(
-                name,
-                Modifier.weight(1f),
-                style = MaterialTheme.typography.titleSmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                status,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                color =
-                    when {
-                        missing || low -> signal.warning
-                        remaining?.stale == true -> MaterialTheme.colorScheme.onSurfaceVariant
-                        else -> Color.Unspecified
-                    },
-                maxLines = 1,
-            )
+            ProviderBrand(provider, QuotaMark)
+            // The state goes under the name: beside it, "Hors ligne" leaves no room to read it.
+            Column(Modifier.weight(1f)) {
+                Text(
+                    name,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    status,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color =
+                        when {
+                            missing || low -> signal.warning
+                            remaining?.stale == true -> MaterialTheme.colorScheme.onSurfaceVariant
+                            else -> Color.Unspecified
+                        },
+                    maxLines = 1,
+                )
+            }
         }
         // Without a figure, a bar would be read as one.
         if (ready && remaining == null) Spacer(Modifier.height(5.dp))
