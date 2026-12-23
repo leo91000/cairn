@@ -173,8 +173,9 @@ fun ConnectionsScreen(
         try {
             loadAccounts()
         } catch (e: Exception) {
-            accountsFailed = true
+            // A read stopped with the page is no failure: reporting rethrows it first.
             report(e, ConnectionKind.Accounts)
+            accountsFailed = true
         }
     }
 
@@ -186,8 +187,8 @@ fun ConnectionsScreen(
             catalog = vm.api.listPluginPackages(ListPluginPackagesInput())
             catalogFailed = false
         } catch (e: Exception) {
-            catalogFailed = true
             report(e, ConnectionKind.Services)
+            catalogFailed = true
         }
     }
     val context = LocalContext.current
@@ -209,6 +210,8 @@ fun ConnectionsScreen(
     var choosing by rememberSaveable { mutableStateOf(false) }
     fun addAccount(provider: String?) {
         vm.clearMessage()
+        // The sign-in goes on where its account will show, and reopens there after a rotation.
+        if (!kind.shows(ConnectionKind.Accounts)) kind = ConnectionKind.Accounts
         if (provider == null) addingAccount = true else adding = provider
     }
     fun add() =
@@ -226,18 +229,21 @@ fun ConnectionsScreen(
     val scroll = rememberScrollState()
     if (account != null) {
         BackHandler { opened = null }
-        AccountPage(
-            vm,
-            state,
-            account,
-            accounts.filter { it.provider == account.provider && it.id != account.id },
-            openChat,
-            openAccount = { opened = it },
-            reconnect = { reconnect(account) },
-            checkUsage = ::checkUsage,
-            changed = { loadAccounts() },
-            back = { opened = null },
-        )
+        // Another account is another page, read from its top.
+        key(account.id) {
+            AccountPage(
+                vm,
+                state,
+                account,
+                accounts.filter { it.provider == account.provider && it.id != account.id },
+                openChat,
+                openAccount = { opened = it },
+                reconnect = { reconnect(account) },
+                checkUsage = ::checkUsage,
+                changed = { loadAccounts() },
+                back = { opened = null },
+            )
+        }
     } else
         SignalPage(
             "Connexions",
@@ -431,9 +437,12 @@ fun ConnectionsScreen(
             close = { choosing = false },
         )
     servers.Sheet(state)
-    // A sign-in that is still pending or failed reopens its sheet, including after a restart.
+    // A sign-in that is still pending or failed reopens its sheet, including after a restart. One
+    // started elsewhere waits until accounts show and no other form is open: closing it cancels it.
     val flow = view?.signIn?.takeIf { it.state == "pending" || it.state == "failed" }
-    if (addingAccount || adding != null || flow != null)
+    val resumes =
+        flow != null && kind.shows(ConnectionKind.Accounts) && !choosing && !servers.sheetOpen
+    if (addingAccount || adding != null || resumes)
         AccountSignInSheet(
             vm,
             state,
@@ -629,13 +638,17 @@ private fun WaitingRow(
     )
 }
 
+/** Where a plugin stands: requests to answer, else its status and what it takes or holds. */
+internal fun pluginSummary(summary: PluginSummary): String =
+    if (summary.requests > 0) "${plural(summary.requests, "demande")} d’accès"
+    else "${summary.badge.label} · ${effortLabel(summary.effort) ?: summary.meta}"
+
 @Composable
 private fun PluginRow(entry: PluginEntry, summary: PluginSummary, navigate: (String) -> Unit) {
     val waits = summary.needsOwner()
     SignalRow(
         entry.name,
-        if (summary.requests > 0) "${plural(summary.requests, "demande")} d’accès"
-        else listOfNotNull(summary.badge.label, summary.effort ?: summary.meta).joinToString(" · "),
+        pluginSummary(summary),
         Modifier.testTag("plugin-${entry.id}"),
         leading = { PluginMark(entry.id, 40.dp, entry.manifest?.brand) },
         subtitleColor = if (waits) signal.warning else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -655,11 +668,13 @@ internal fun AccountRow(
     trailing: @Composable () -> Unit = { RowEnd(null) },
 ) {
     val low = account.status == "low" || account.needsOwner()
+    val summary = accountSummary(account)
     SignalRow(
         account.name,
-        accountSummary(account),
+        summary,
         Modifier.testTag("account-${account.id}").semantics {
-            contentDescription = "${account.name}, ${providerLabel(account.provider)}"
+            // Replaces the texts of the row: the mark alone names the coding agent on screen.
+            contentDescription = "${account.name}, ${providerLabel(account.provider)}, $summary"
         },
         leading = { ProviderBrand(account.provider, 40.dp) },
         subtitleColor = if (low) signal.warning else MaterialTheme.colorScheme.onSurfaceVariant,

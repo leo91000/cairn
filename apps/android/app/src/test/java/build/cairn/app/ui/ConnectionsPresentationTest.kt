@@ -82,6 +82,18 @@ class ConnectionsPresentationTest {
     }
 
     @Test
+    fun `a plugin row says what connecting takes in words, never in codes`() {
+        val badge = PluginBadge("À configurer", PluginTone.MUTED)
+        fun line(effort: String?, requests: Int = 0) =
+            pluginSummary(PluginSummary(badge, "Version 1.2.0", requests, effort))
+        assertEquals("À configurer · Coller un jeton", line("token"))
+        assertEquals("À configurer · Votre propre app", line("app"))
+        assertEquals("À configurer · Se connecter", line("signin"))
+        assertEquals("À configurer · Version 1.2.0", line(null))
+        assertEquals("2 demandes d’accès", line("token", requests = 2))
+    }
+
+    @Test
     fun `the space counts connections only once every kind was read`() {
         val none = PluginCatalog(emptyList(), emptyList(), emptyList())
         assertNull(connectionsSummary(null, none, emptyList()))

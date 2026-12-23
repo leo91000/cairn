@@ -546,6 +546,9 @@ internal class McpList(
     val loaded: Boolean,
     val failed: Boolean,
 ) {
+    val sheetOpen
+        get() = adding.value
+
     fun add() {
         vm.clearMessage()
         retained.forget(SHEET_STATE)
@@ -654,8 +657,8 @@ internal fun rememberMcpList(
             failed = false
         },
         onError = {
-            failed = true
             report(it)
+            failed = true
         },
     ) {
         notice.value = it

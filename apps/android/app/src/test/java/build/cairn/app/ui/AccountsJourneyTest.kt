@@ -13,6 +13,7 @@ import build.cairn.app.data.*
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
@@ -22,6 +23,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowLooper
 
 private const val WORK_ACCOUNT_ID = "00000000-0000-4000-8000-000000000001"
 private const val WORK_REVISION = "00000000-0000-4000-8000-000000000002"
@@ -271,7 +273,11 @@ class AccountsJourneyTest {
         ) {
             waitText("Work")
             compose.onNodeWithText("82 % restants · 1 en cours", substring = true).assertExists()
-            compose.onNodeWithTag("account-$WORK_ACCOUNT_ID").performClick()
+            // A screen reader hears what the row shows.
+            compose
+                .onNodeWithTag("account-$WORK_ACCOUNT_ID")
+                .assertContentDescriptionContains("82 % restants · 1 en cours", substring = true)
+                .performClick()
             compose.onNodeWithTag("account-page").assertExists()
             compose
                 .onNodeWithText("3 réinitialisations en réserve", substring = true)
@@ -385,6 +391,56 @@ class AccountsJourneyTest {
                     .fetchSemanticsNodes()
                     .isEmpty()
             }
+        }
+    }
+
+    @Test
+    fun `a sign-in started elsewhere stays out of the MCP servers and their form`() {
+        val server =
+            Accounts().apply {
+                accounts += work
+                signIn =
+                    """{"accountId":"$WORK_ACCOUNT_ID","provider":"codex","state":"pending","phase":"authorizing","code":"ABCD-12345","url":"https://auth.openai.com/codex/device"}"""
+            }
+        journey(server, { _, _ -> null }, start = ConnectionKind.Mcp) {
+            fun reads() = server.requests.count { it.first.startsWith("GET ") }
+            /** Another read asked for: the answer to the one before has been shown. */
+            fun waitAnother() {
+                val before = reads()
+                compose.waitUntil(15000) {
+                    // Polling waits on the main looper, whose clock only moves on demand.
+                    ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+                    reads() > before
+                }
+            }
+            waitAnother()
+            waitAnother()
+            compose.waitForIdle()
+            compose.onNodeWithTag("account-sign-in").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
+            waitAnother()
+            waitAnother()
+            compose.waitForIdle()
+            compose.onNodeWithTag("account-sign-in").assertDoesNotExist()
+            assertTrue(server.requests.none { it.first.startsWith("DELETE") })
+        }
+    }
+
+    @Test
+    fun `accounts take up a sign-in started elsewhere`() {
+        val server =
+            Accounts().apply {
+                accounts += work
+                signIn =
+                    """{"accountId":"$WORK_ACCOUNT_ID","provider":"codex","state":"pending","phase":"authorizing","code":"ABCD-12345","url":"https://auth.openai.com/codex/device"}"""
+            }
+        journey(server, { _, _ -> null }, start = ConnectionKind.Mcp) {
+            compose.waitUntil(15000) { server.requests.isNotEmpty() }
+            compose.onNodeWithText("Comptes IA").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithTag("account-sign-in").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("ABCD-12345", substring = true).assertExists()
         }
     }
 

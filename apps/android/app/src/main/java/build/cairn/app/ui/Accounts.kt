@@ -199,7 +199,8 @@ internal fun accountSummary(account: Account): String {
                     if (quota?.error != null) " (échec du relevé)"
                     else if (stale) " (relevé périmé)" else ""
             account.remainingPercent != null ->
-                "${account.remainingPercent.toInt()} % restants" + if (stale) " (périmé)" else ""
+                "${account.remainingPercent.roundToInt()} % restants" +
+                    if (stale) " (périmé)" else ""
             account.usage?.error != null || quota?.error != null -> "Usage indisponible"
             quota?.windows?.isNotEmpty() == true -> "Quotas dans le détail"
             account.modelProvider != null && account.modelProvider != "opencode-go" ->
