@@ -262,6 +262,7 @@ DROP TABLE agent_permissions_v47;"
                 )?;
             }
 
+            tx.execute_batch(crate::agent_administration::SCHEMA)?;
             tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
             tx.execute_batch(include_str!("wait_history_authority.sql"))?;
             tx.commit()?;

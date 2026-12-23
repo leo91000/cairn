@@ -777,3 +777,91 @@ async fn an_ordinary_worker_cannot_edit_profiles_for_an_administrator() {
         stronger
     );
 }
+
+#[tokio::test]
+async fn administrator_direction_survives_a_mixed_vm_and_a_clock_rule() {
+    for rule in [false, true] {
+        let f = Fixture::new().await;
+        let manager =
+            f.s.agent_fixture(
+                json!({
+                    "name": "Manager",
+                    "access": { "installation": true, "agentAdministration": true },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let worker =
+            f.s.agent_fixture(
+                json!({
+                    "name": "Worker",
+                    "access": { "installation": true },
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let worker_id = text(&worker, "id");
+        let bearer = conversation(&f, OWNER, text(&manager, "id")).await;
+        let chat = if rule {
+            let rule = call(
+                &f,
+                &bearer,
+                "create_hook_rule",
+                json!({
+                    "definition": {
+                        "name": "Weekly report",
+                        "trigger": { "type": "clock", "cron": "0 9 * * 1", "timezone": "UTC" },
+                        "executionAgentId": worker_id,
+                        "limits": cairn_contracts::HookRuleLimits::default(),
+                        "steps": [{
+                            "type": "action",
+                            "id": "start",
+                            "action": {
+                                "type": "startAgent",
+                                "agentId": worker_id,
+                                "prompt": { "type": "literal", "value": "Prepare the report." },
+                            },
+                        }],
+                    },
+                }),
+            )
+            .await;
+            call(&f, &bearer, "run_hook_rule", json!({"ruleId": rule["id"]})).await;
+            cairn_installation::rules::engine::tick(&f.s).await.unwrap();
+            let (_, chats) = f.get(OWNER, "/api/chats").await;
+            let created = chats
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|chat| chat["originRule"]["ruleId"] == rule["id"])
+                .unwrap();
+            text(created, "id").to_owned()
+        } else {
+            // The ordinary first director is retained for VM placement.
+            let created = call(&f, &f.bearer, "create_chat", json!({"agentId": worker_id})).await;
+            let chat = text(&created, "id");
+            call(
+                &f,
+                &bearer,
+                "send_chat_message",
+                json!({
+                    "chatId": chat,
+                    "message": { "id": id(), "text": "Prepare the report." },
+                }),
+            )
+            .await;
+            chat.to_owned()
+        };
+        let worker_bearer = fixture::running_conversation(&f.s, &chat).await;
+        let target =
+            f.s.agent_fixture(json!({"name":"Unrelated"}), None)
+                .await
+                .unwrap();
+        let command = json!({"agentId": target["id"]});
+        denied(&f, &worker_bearer, "delete_agent", command.clone()).await;
+        // An independent ordinary installation call retains its existing behavior.
+        call(&f, &f.bearer, "delete_agent", command).await;
+    }
+}

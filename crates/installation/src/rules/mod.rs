@@ -350,7 +350,14 @@ fn save_version(
     writer: &Writer,
     instances: &Instances,
 ) -> Result<()> {
-    let native_grant = crate::native::policy::provenance(db, &writer.origin)?;
+    let mut native_grant = crate::native::policy::provenance(db, &writer.origin)?;
+    // Save the restriction with this version, independently of whether
+    // the authoring conversation or its agent still exists when it fires.
+    if let Some(chat) = &writer.conversation
+        && crate::agent_administration::from_administrator(db, chat)?
+    {
+        native_grant["administratorDirected"] = true.into();
+    }
     let checked = validation::check(
         db,
         &validation::Request {

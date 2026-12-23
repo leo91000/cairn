@@ -11,6 +11,64 @@ use crate::{
 use cairn_contracts::{Agent, AgentPluginGrants, AgentSettings};
 use serde_json::Value;
 
+// This restriction follows every directing input, including mixed-origin VMs
+// that retain only one native parent. New chats record it before their first save.
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS administrator_directed_chats(
+ chat_id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
+) WITHOUT ROWID;
+";
+
+fn directed(db: &Db<'_>, chat: &str) -> Result<bool> {
+    Ok(db
+        .0
+        .prepare_cached("SELECT 1 FROM administrator_directed_chats WHERE chat_id=?")?
+        .exists([chat])?)
+}
+
+pub(crate) fn from_administrator(db: &Db<'_>, chat: &str) -> Result<bool> {
+    if directed(db, chat)? {
+        return Ok(true);
+    }
+    Ok(db.0.prepare_cached(
+        "SELECT 1 FROM conversation_snapshots WHERE chat_id=? AND json_extract(snapshot,'$.agent.access.agentAdministration')=1",
+    )?.exists([chat])?)
+}
+
+pub(crate) fn record_direction(
+    db: &Db<'_>,
+    chat: &str,
+    source: &crate::native::policy::Origin,
+) -> Result<()> {
+    use crate::native::policy::Origin;
+    let restricted = match source {
+        Origin::Run(parent) | Origin::DelegatedTask(parent) if parent != chat => {
+            from_administrator(db, parent)?
+        }
+        Origin::Stored(grant) => grant["administratorDirected"] == true,
+        _ => false,
+    };
+    if restricted {
+        mark_directed(db, chat)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn inherit_history(db: &Db<'_>, source: &str, target: &str) -> Result<()> {
+    if directed(db, source)? {
+        mark_directed(db, target)?;
+    }
+    Ok(())
+}
+
+fn mark_directed(db: &Db<'_>, chat: &str) -> Result<()> {
+    db.0.execute(
+        "INSERT OR IGNORE INTO administrator_directed_chats VALUES(?)",
+        [chat],
+    )?;
+    Ok(())
+}
+
 pub(crate) async fn requested(s: &Service, bearer: Option<&str>) -> Result<bool> {
     let Some(bearer) = bearer else {
         return Ok(false);
@@ -33,7 +91,7 @@ pub(crate) fn check_parents(db: &Db<'_>, bearer: &str) -> Result<()> {
     let mut chat = text(&run, "chatId").to_owned();
     let mut seen = std::collections::HashSet::new();
     loop {
-        if !seen.insert(chat.clone()) {
+        if !seen.insert(chat.clone()) || directed(db, &chat)? {
             return Err(denied());
         }
         let directing = db.native_parent_run(&chat)?.map(|edge| edge.chat_id);
