@@ -1034,7 +1034,7 @@ describe('patchright browser MCP helpers', () => {
   })
 
   it('reports truncated when the visibility of a child frame cannot be checked', async () => {
-    const mainFrame = {}
+    const mainFrame = { url: () => 'https://portal.example.test/' }
     const childFrame = failure => ({
       url: () => 'https://challenge.example.test/',
       evaluate: async () => ({ elements: [], text: '' }),

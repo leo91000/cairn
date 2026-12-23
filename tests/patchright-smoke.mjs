@@ -917,7 +917,12 @@ async function main() {
       await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/busy-page` } })
       const busySnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
       const busyRef = busySnap.result?.structuredContent?.elements?.find(element => element.label === 'Busy action')?.ref
-      const blockFor = ms => session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: `() => { setTimeout(() => { const end = Date.now() + ${ms}; while (Date.now() < end); }, 0); return true }` } })
+      // The page blocks after a delay so browser_evaluate itself has already returned.
+      const blockFor = async (ms) => {
+        await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: `() => { setTimeout(() => { const end = Date.now() + ${ms}; while (Date.now() < end); }, 700); return true }` } })
+        await new Promise(resolve => setTimeout(resolve, 800))
+      }
+
       await blockFor(2500)
       const busyTimeout = await session1.rpc('tools/call', { name: 'browser_click', arguments: { ref: busyRef, timeoutMs: 500 } })
       assert.match(JSON.stringify(busyTimeout), /stayed busy/, 'a busy page is not reported as a stale ref')
