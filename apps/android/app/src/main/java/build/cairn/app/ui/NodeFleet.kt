@@ -171,6 +171,7 @@ internal fun MachinePage(
     node: ExecutionNode,
     health: NodeHealth,
     live: Boolean,
+    clock: Long?,
     diagnostics: List<String>,
     actions: MachineActions,
     back: () -> Unit,
@@ -218,7 +219,7 @@ internal fun MachinePage(
                 }
         },
     ) {
-        MachineState(node, health, live, diagnostics)
+        MachineState(node, health, live, clock, diagnostics)
         node.exclusiveReservation?.let {
             Spacer(Modifier.height(12.dp))
             ReservationCard(it, state.busy, actions)
@@ -279,24 +280,28 @@ internal fun MachinePage(
     }
 }
 
+/** When a machine in contact last reported, on the server's [clock] rather than this phone's. */
+internal fun lastContact(node: ExecutionNode, live: Boolean, clock: Long?): String? =
+    node.lastSeen
+        ?.takeIf { live && !node.local }
+        ?.let { "Dernier contact ${relativeAge(it, clock ?: System.currentTimeMillis())}" }
+
 @Composable
 private fun MachineState(
     node: ExecutionNode,
     health: NodeHealth,
     live: Boolean,
+    clock: Long?,
     diagnostics: List<String>,
 ) {
     Panel {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val contact = node.lastSeen?.takeIf { live && !node.local }
-            FlowRow(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                NodeHealthPill(health)
-                contact?.let { Note("Dernier contact ${relativeAge(it)}") }
-            }
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            NodeHealthPill(health)
+            lastContact(node, live, clock)?.let { Note(it) }
         }
         HealthDetail(node, health, live)
         node.maintenance?.let {

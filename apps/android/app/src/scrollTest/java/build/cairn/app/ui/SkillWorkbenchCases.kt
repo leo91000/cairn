@@ -245,7 +245,26 @@ abstract class SkillWorkbenchCases {
         val updates = CopyOnWriteArrayList<JsonObject>()
         @Volatile var conflict = false
         @Volatile var bundleLoads = 0
+        /** What the server lists as agents; null refuses. */
+        @Volatile var agents: List<Agent>? = emptyList()
     }
+
+    private val reviewer =
+        Agent(
+            id = "0b9f3a52-6c1e-4a7d-9f58-2d1c7e4b8a90",
+            name = "Relecteur",
+            createdAt = 0,
+            revision = "r",
+            exclusiveNodes = emptyList(),
+            plugins = emptyList(),
+            access =
+                build.cairn.contracts.AccessPolicy(
+                    mcpTools = build.cairn.contracts.McpTools(emptyMap()),
+                    mcps = null,
+                    skills = null,
+                    projects = null,
+                ),
+        )
 
     private fun skillDispatcher(fixture: Fixture, role: String) =
         object : Dispatcher() {
@@ -385,6 +404,12 @@ abstract class SkillWorkbenchCases {
                                 """{"imported":${wireJson.encodeToString(pdfBundle)},"candidates":[]}"""
                             )
                     }
+                    path == "$api/agents" ->
+                        fixture.agents?.let {
+                            json(
+                                wireJson.encodeToString(build.cairn.contracts.ListAgentsOutput(it))
+                            )
+                        } ?: MockResponse().setResponseCode(503).setBody("{}")
                     path == "$api/plugins" -> json(wireJson.encodeToString(catalog))
                     path == "$api/overview" -> json(installationOverviewFixture())
                     path == "$api/usable-agents" -> json("""{"agentIds":[]}""")
@@ -461,12 +486,15 @@ abstract class SkillWorkbenchCases {
                 ),
         )
 
+    private val openedAgents = CopyOnWriteArrayList<String>()
+
     private var keyboard: androidx.compose.ui.platform.SoftwareKeyboardController? = null
 
     private fun launch(
         fixture: Fixture,
         role: String = "owner",
         dark: Boolean = false,
+        shownState: (Workspace) -> Workspace = { it },
     ): MockWebServer {
         val server = MockWebServer()
         server.dispatcher = skillDispatcher(fixture, role)
@@ -499,7 +527,7 @@ abstract class SkillWorkbenchCases {
                     color = MaterialTheme.colorScheme.background,
                 ) {
                     if (state.session.authenticated && state.skills.isNotEmpty())
-                        SkillsScreen(vm, state)
+                        SkillsScreen(vm, shownState(state), openAgent = { openedAgents += it })
                 }
             }
         }
@@ -1037,6 +1065,45 @@ abstract class SkillWorkbenchCases {
             }
             compose.waitForIdle()
             compose.onNodeWithText("modifié").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun openingAnAgentAsksBeforeDroppingEdits() {
+        launch(Fixture().apply { agents = listOf(reviewer) }).use {
+            openSkill("global-review")
+            openFile("scripts/check.sh")
+            shown(hasText(checkScript.trimEnd(), substring = true))
+            compose.onNodeWithTag("skill-code-editor").performTextReplacement("#!/bin/sh\n")
+            hideKeyboard()
+            backToFiles()
+            showTab("Accès")
+            shown(hasText("Relecteur"))
+            compose.onNodeWithText("Relecteur").performClick()
+            shown(hasText("Abandonner les modifications ?"))
+            assertTrue(openedAgents.isEmpty())
+            compose.onNodeWithText("Continuer l’édition").performClick()
+            gone(hasText("Abandonner les modifications ?"))
+            compose.onNodeWithTag("skill-save").assertExists()
+
+            compose.onNodeWithText("Relecteur").performClick()
+            shown(hasText("Abandonner"))
+            compose.onNodeWithText("Abandonner").performClick()
+            shown(hasTestTag("skill-card-global-review"))
+            assertEquals(listOf(reviewer.id), openedAgents.toList())
+        }
+    }
+
+    @Test
+    fun agentsThatCannotBeReadAreNotPresentedAsNone() {
+        val fixture = Fixture()
+        // As when Espace read the skills but never the agents.
+        launch(fixture, shownState = { it.copy(agents = emptyList(), agentsLoaded = false) }).use {
+            fixture.agents = null
+            openSkill("global-review")
+            showTab("Accès")
+            shown(hasText("Agents indisponibles.", substring = true))
+            compose.onNodeWithText("Aucun agent n’a accès à ce skill.").assertDoesNotExist()
         }
     }
 

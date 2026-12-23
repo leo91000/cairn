@@ -1350,7 +1350,8 @@ diagnostics list keeps its reasons, gains the stale-runner one and dates offline
 machines with the same server-time reference when one exists (an online machine,
 or a runner contact that changed while watched), and with the device clock
 otherwise. Free slots and slot totals follow the runtime pool, as placement does.
-Both lists show the runtime, agent identities and the reported RAM and disk
+Both lists show the runtime, the agents (identities on web, their number on Android)
+and the reported RAM and disk
 usage as percentages with meters, including on phones. Offline machines and
 silent runners show their last measurements only in the details, marked as
 historical. Web rows reflow below the table heading breakpoint and open a side

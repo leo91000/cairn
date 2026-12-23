@@ -196,6 +196,7 @@ fun NodesScreen(
             opened,
             health(opened),
             live(opened),
+            clock,
             nodeDiagnostics(opened, clock = clock, runner = runner),
             MachineActions(
                 configure = { editing = opened },

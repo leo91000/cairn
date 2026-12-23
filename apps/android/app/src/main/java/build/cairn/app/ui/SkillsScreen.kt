@@ -197,7 +197,8 @@ private fun SkillRow(skill: Skill, scopeName: String, open: () -> Unit) {
         },
         subtitleColor =
             if (skill.valid) MaterialTheme.colorScheme.onSurfaceVariant else signal.warning,
-        trailing = { SkillPill(scopeName) },
+        // A long project name never takes the place of the skill's own.
+        trailing = { SkillPill(scopeName, modifier = Modifier.widthIn(max = 112.dp)) },
         onClick = open,
     )
 }

@@ -1,5 +1,9 @@
 package build.cairn.app.data
 
+import build.cairn.app.ui.accepting
+import build.cairn.app.ui.lastContact
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
@@ -9,6 +13,35 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NodesTest {
+    @Test
+    fun theLastContactFollowsTheServerClock() {
+        val seen = 1_700_000_000_000L
+        val remote = node.copy(lastSeen = seen)
+        // Whatever this device's clock says, the machine reported a moment ago.
+        assertEquals(
+            "Dernier contact il y a moins d’une minute",
+            lastContact(remote, live = true, clock = seen + 5_000),
+        )
+        assertEquals(
+            "Dernier contact il y a 2 min",
+            lastContact(remote, live = true, clock = seen + 120_000),
+        )
+        assertNull(lastContact(remote, live = false, clock = seen))
+        assertNull(lastContact(remote.copy(local = true), live = true, clock = seen))
+    }
+
+    @Test
+    fun switchingNewWorkLeavesPeopleSlotsAndNativeExecutionAlone() {
+        val sent = wireJson.encodeToJsonElement(node.accepting(false)).jsonObject
+        assertEquals(JsonPrimitive(false), sent["accepting"])
+        assertEquals(JsonPrimitive(node.name), sent["name"])
+        // The server keeps what is absent or null.
+        for (kept in listOf("slots", "nativeAccounts", "nativeEnabled")) assertTrue(
+            kept,
+            sent[kept].let { it == null || it == JsonNull },
+        )
+    }
+
     @Test
     fun legacyDiskCleanupAlreadyFinished() {
         var summary: LegacyCleanup? = null

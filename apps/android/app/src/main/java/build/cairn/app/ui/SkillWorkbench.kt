@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import build.cairn.app.data.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -91,9 +92,11 @@ internal fun SkillPill(
     color: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     container: Color = MaterialTheme.colorScheme.surfaceVariant,
     icon: ImageVector? = null,
+    modifier: Modifier = Modifier,
 ) {
     Row(
-        Modifier.clip(CircleShape)
+        modifier
+            .clip(CircleShape)
             .background(container)
             .padding(horizontal = 9.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -106,6 +109,7 @@ internal fun SkillPill(
             fontWeight = FontWeight.SemiBold,
             color = color,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -181,6 +185,8 @@ internal fun SkillWorkbench(
         onDispose { focusMode(false) }
     }
     var discarding by rememberSaveable { mutableStateOf(false) }
+    // The agent to open once the edits are dropped; none returns to the list.
+    var leavingFor by rememberSaveable { mutableStateOf<String?>(null) }
     var deletingSkill by rememberSaveable { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var actionsFor by rememberSaveable { mutableStateOf<String?>(null) }
@@ -217,7 +223,15 @@ internal fun SkillWorkbench(
         }
 
     fun leave() {
+        leavingFor = null
         if (dirty && owner) discarding = true else close()
+    }
+    /** The draft lives with this page, which the agent's own links may leave for good. */
+    fun leaveFor(agent: String) {
+        if (dirty) {
+            leavingFor = agent
+            discarding = true
+        } else openAgent(agent)
     }
 
     // A surface also sets the content colour, so text stays legible in both themes.
@@ -413,10 +427,11 @@ internal fun SkillWorkbench(
                                 )
                             SkillTab.Access ->
                                 SkillAccess(
-                                    state.agents,
+                                    vm,
+                                    state,
                                     target,
                                     Modifier.weight(1f),
-                                    openAgent,
+                                    ::leaveFor,
                                 )
                         }
                     }
@@ -582,6 +597,7 @@ internal fun SkillWorkbench(
                     onClick = {
                         discarding = false
                         close()
+                        leavingFor?.let(openAgent)
                     }
                 ) {
                     Text("Abandonner", color = MaterialTheme.colorScheme.error)
@@ -697,12 +713,26 @@ internal fun agentsWithSkill(agents: List<Agent>, scope: String, name: String): 
 /** Who receives the skill, read-only: it is granted on each agent's page. */
 @Composable
 private fun SkillAccess(
-    agents: List<Agent>,
+    vm: CairnViewModel,
+    state: Workspace,
     target: SkillTarget,
     modifier: Modifier,
     open: (String) -> Unit,
 ) {
-    val allowed = agentsWithSkill(agents, target.scope, target.name)
+    var failed by remember { mutableStateOf(false) }
+    Poll("skill-agents", 30_000) {
+        failed =
+            try {
+                vm.refreshAgentList()
+                false
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                // The page says when it knows no agent; only an ended session is told apart.
+                if (e is ApiException && e.status == 401) vm.report(e)
+                true
+            }
+    }
+    val allowed = agentsWithSkill(state.agents, target.scope, target.name)
     Column(
         modifier
             .fillMaxWidth()
@@ -711,8 +741,9 @@ private fun SkillAccess(
             .padding(bottom = 32.dp)
             .testTag("skill-access")
     ) {
-        SignalSection("Agents avec accès", allowed.size)
-        if (allowed.isEmpty()) Note("Aucun agent n’a accès à ce skill.")
+        SignalSection("Agents avec accès", allowed.size.takeIf { state.agentsLoaded })
+        if (!state.agentsLoaded) Unlisted("Agents indisponibles.", failed)
+        else if (allowed.isEmpty()) Note("Aucun agent n’a accès à ce skill.")
         allowed.forEachIndexed { index, agent ->
             if (index > 0) RowDivider()
             SignalRow(
