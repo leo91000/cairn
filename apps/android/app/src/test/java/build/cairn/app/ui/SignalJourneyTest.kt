@@ -4,6 +4,9 @@ import android.app.Application
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -45,6 +48,8 @@ class SignalJourneyTest {
 
     @get:Rule val compose = createComposeRule()
     private var pressBack: () -> Unit = {}
+    /** The target of a notification just opened. */
+    private var notification by mutableStateOf("")
 
     private val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
     private val now = System.currentTimeMillis()
@@ -328,7 +333,16 @@ class SignalJourneyTest {
                 pressBack =
                     checkNotNull(LocalOnBackPressedDispatcherOwner.current)
                         .onBackPressedDispatcher::onBackPressed
-                CairnTheme("light") { CairnApp(vm = vm) }
+                CairnTheme("light") {
+                    CairnApp(
+                        vm = vm,
+                        targetChat = notification,
+                        targetCacheScope =
+                            if (notification.isEmpty()) ""
+                            else server.url("/").toString() + "fixture",
+                        consumedTarget = { notification = "" },
+                    )
+                }
             }
             if (restoration != null) restoration.setContent(content)
             else compose.setContent(content)
@@ -934,6 +948,22 @@ class SignalJourneyTest {
             }
             check(posts("/api/chats").size, ids())
         }
+    }
+
+    @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `a notification that shows the fil leaves the tabs as they are`() = journey {
+        fun rail(name: String) = compose.onNode(hasText(name) and isSelectable())
+        waitText("Choisir la pagination")
+        rail("Agents").performClick()
+        waitDescription("Discuter avec cet agent")
+        compose.runOnIdle { notification = INSTALLATION_NOTIFICATION_TARGET }
+        waitText("Choisir la pagination")
+        compose.onNodeWithText("Choisir la pagination").performClick()
+        waitTag("chat-page:${chats.first().id}")
+        rail("Fil").assertIsSelected()
+        rail("Agents").performClick()
+        waitDescription("Discuter avec cet agent")
     }
 
     @Test

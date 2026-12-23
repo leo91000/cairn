@@ -475,18 +475,6 @@ private fun WorkspaceApp(
     LifecycleStartEffect(Unit) {
         onStopOrDispose { Analytics.flushAsync() }
     }
-    LaunchedEffect(targetChat, vm.api.cacheScope) {
-        if (targetChat.isNotBlank() && targetCacheScope == vm.api.cacheScope) {
-            nav.navigate(notificationRoute(targetChat)) {
-                val current = nav.currentDestination?.route
-                if (current == "chat/{id}") {
-                    popUpTo(current) { inclusive = true }
-                }
-                launchSingleTop = true
-            }
-            consumedTarget()
-        }
-    }
     // Shared by the Fil and by the conversations started from it.
     var filProject by rememberSaveable { mutableStateOf<String?>(null) }
     val backdrop = rememberPageBackdrop()
@@ -530,6 +518,22 @@ private fun WorkspaceApp(
             popUpTo("fil") { saveState = true }
             launchSingleTop = true
             restoreState = true
+        }
+    }
+
+    LaunchedEffect(targetChat, vm.api.cacheScope) {
+        if (targetChat.isNotBlank() && targetCacheScope == vm.api.cacheScope) {
+            val target = notificationRoute(targetChat)
+            if (target == "fil") navigate(target)
+            else
+                nav.navigate(target) {
+                    val current = nav.currentDestination?.route
+                    if (current == "chat/{id}") {
+                        popUpTo(current) { inclusive = true }
+                    }
+                    launchSingleTop = true
+                }
+            consumedTarget()
         }
     }
 

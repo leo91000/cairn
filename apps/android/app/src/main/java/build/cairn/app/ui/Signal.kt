@@ -341,7 +341,7 @@ internal fun SignalChip(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
-            Modifier.height(36.dp)
+            Modifier.heightIn(min = 36.dp)
                 .clip(CircleShape)
                 .background(if (selected) ink else Color.Transparent)
                 .border(
