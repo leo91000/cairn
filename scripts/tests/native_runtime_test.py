@@ -991,7 +991,24 @@ time.sleep(60)
                 # A preceding short execution can retain its readiness file.
                 return (managed(run) / 'ready').read_text() == attempt
 
-            eventually(execution_ready, timeout=600 if docker_script else 60)
+            def print_workload_log():
+                for record in (state / (attempt + '.log')).read_text().splitlines():
+                    event = json.loads(record)
+                    if event.get('data'):
+                        # Only the synthetic workload's errors; plans/grants never logged.
+                        text = base64.b64decode(event['data']).decode(errors='replace')
+                        print(redact_fixture_diagnostics(text, token, contexts[run]), file=sys.stderr)
+
+            try:
+                eventually(execution_ready, timeout=600 if docker_script else 60)
+            except AssertionError:
+                # A failed turn leaves its environment running, so only this log
+                # names the command that failed. Cleanup removes it.
+                try:
+                    print_workload_log()
+                except (OSError, ValueError) as error:
+                    print('Workload log unavailable: ' + type(error).__name__, file=sys.stderr)
+                raise
             startup_ms = (time.perf_counter() - startup) * 1000
             if connector_sample is not None:
                 shutil.rmtree(source)
@@ -1006,12 +1023,7 @@ time.sleep(60)
             # Close. The provider has already published its own success receipt.
             expected_codes = (0, 143) if attempt in completed_short_turns else (0,)
             if exit_file.exists() and read_controller_result(exit_file)['StatusCode'] not in expected_codes:
-                for record in (state / (attempt + '.log')).read_text().splitlines():
-                    event = json.loads(record)
-                    if event.get('data'):
-                        # Only the synthetic workload's errors; plans/grants never logged.
-                        text = base64.b64decode(event['data']).decode(errors='replace')
-                        print(redact_fixture_diagnostics(text, token, contexts[run]), file=sys.stderr)
+                print_workload_log()
                 diagnostics = ['Synthetic workload exit code: ' + (state / (attempt + '.exit')).read_text().strip()]
                 for unit in (supervisor, 'cairn-native-' + attempt + '.service'):
                     for args in [('systemctl', 'show', unit, '--property=Result,ExecMainStatus,ExecMainCode,ActiveState'),

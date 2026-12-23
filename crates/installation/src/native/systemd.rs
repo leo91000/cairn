@@ -644,6 +644,39 @@ pub struct Launch<'a> {
     pub startup_pool: &'a Path,
 }
 
+/// Host paths a protected workload sees read-only, when the host has them.
+/// Links are not followed: each one needs its target listed here as well.
+const SYSTEM_PATHS: [&str; 21] = [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/etc/ssl",
+    // Arch links the certificate bundles in /etc/ssl to files kept here.
+    "/etc/ca-certificates",
+    "/etc/alternatives",
+    "/etc/fonts",
+    "/etc/os-release",
+    "/etc/ld.so.cache",
+    "/etc/nsswitch.conf",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/subuid",
+    "/etc/subgid",
+    "/etc/hosts",
+    "/etc/resolv.conf",
+    "/etc/vulkan",
+    "/etc/OpenCL",
+    "/etc/nvidia",
+];
+
+fn system_paths(host: &Path) -> impl Iterator<Item = &'static str> {
+    SYSTEM_PATHS
+        .into_iter()
+        .filter(move |path| host.join(path.trim_start_matches('/')).exists())
+}
+
 pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
     let resources = &launch.plan["resources"];
     let cpu = resources["cpu"]
@@ -769,29 +802,8 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
             path_property(Path::new(text(launch.plan, "cwd")))?
         }
     ));
-    for source in [
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/lib",
-        "/lib64",
-        "/etc/ssl",
-        "/etc/alternatives",
-        "/etc/fonts",
-        "/etc/os-release",
-        "/etc/ld.so.cache",
-        "/etc/nsswitch.conf",
-        "/etc/passwd",
-        "/etc/group",
-        "/etc/subuid",
-        "/etc/subgid",
-        "/etc/hosts",
-        "/etc/resolv.conf",
-        "/etc/vulkan",
-        "/etc/OpenCL",
-        "/etc/nvidia",
-    ] {
-        if !administrator && Path::new(source).exists() {
+    if !administrator {
+        for source in system_paths(Path::new("/")) {
             property(format!("BindReadOnlyPaths={source}"));
         }
     }
@@ -1194,6 +1206,41 @@ pub async fn set_paused(attempt: &str, paused: bool) -> Result<()> {
         || request_freezer_state(&unit, true),
     )
     .await
+}
+
+#[cfg(test)]
+mod system_path_tests {
+    use super::*;
+
+    #[test]
+    fn protected_workloads_can_read_the_arch_certificate_bundle() {
+        let host = tempfile::tempdir().unwrap();
+        let bundle = host
+            .path()
+            .join("etc/ca-certificates/extracted/tls-ca-bundle.pem");
+        let link = host.path().join("etc/ssl/certs/ca-certificates.crt");
+        for file in [&bundle, &link] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&bundle, "certificates").unwrap();
+        std::os::unix::fs::symlink("../../ca-certificates/extracted/tls-ca-bundle.pem", &link)
+            .unwrap();
+
+        let host_root = host.path().canonicalize().unwrap();
+        let target = link.canonicalize().unwrap();
+        let target = Path::new("/").join(target.strip_prefix(&host_root).unwrap());
+
+        let visible: Vec<_> = system_paths(&host_root).collect();
+        assert!(
+            visible.iter().any(|path| target.starts_with(path)),
+            "{} is not visible through {visible:?}",
+            target.display()
+        );
+        assert!(
+            !visible.contains(&"/etc/fonts"),
+            "Missing paths stay unbound."
+        );
+    }
 }
 
 #[cfg(test)]
