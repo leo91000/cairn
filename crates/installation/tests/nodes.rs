@@ -1351,6 +1351,166 @@ async fn native_project_archive_handshake_skips_the_tree_and_rechecks_cache_gran
 }
 
 #[tokio::test]
+async fn a_node_refusing_archives_receives_the_pinned_project_expanded_on_demand() {
+    let owner = Owner::new().await;
+    common::managed_codex_home(&owner.service.config.home);
+    let (node, token, run, attempt) = (id(), auth::token(), id(), id());
+    owner.register_node(&node, &token).await;
+    owner
+        .put_node_fixture(json!({
+            "id": node, "revoked": false, "accepting": true,
+            "capabilities": { "backend": "native" }, "nativeEnabled": true,
+            "nativeModeObserved": { "mode": "protected", "generation": null, "status": "applied" },
+            "nativeAccounts": ["person"],
+        }))
+        .await;
+    let authority = json!({ "observedAt": now(), "accounts": { "person": {} } });
+    owner
+        .service
+        .store
+        .set("native-authority", authority, None)
+        .await
+        .unwrap();
+
+    let source = owner.service.config.workspace_roots[0].join("pinned-source");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("file"), "project seed").unwrap();
+    let origin = source.to_str().unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        &["commit", "-qm", "seed"],
+        &["remote", "add", "origin", origin],
+    ] {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let project = id();
+    let snapshot = json!({
+        "agent": {
+            "id": MAIN_AGENT_ID,
+            "provider": "codex",
+            "access": { "backend": "native", "nodes": [node] },
+        },
+        "projects": [{ "id": project, "path": source, "baseBranch": "main" }],
+        "task": { "projectId": project },
+        "skills": [],
+    });
+    // The first start publishes the archive that the second one pins.
+    let mut prepared = Value::Null;
+    for chat in [id(), run.clone()] {
+        prepared = cairn_installation::execution::prepare(
+            &json!({ "chatId": chat, "snapshot": snapshot }),
+            &owner.service.config,
+            &RunCredentials::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let tree = std::path::Path::new(text(&prepared, "cwd"));
+    assert!(!tree.exists(), "a warm native start keeps only the archive");
+
+    owner
+        .put(
+            "agents",
+            json!({ "id": MAIN_AGENT_ID, "access": snapshot["agent"]["access"] }),
+        )
+        .await;
+    let mut record = run_record(&run, RunStatus::Running);
+    record["snapshot"] = snapshot;
+    record["workspaces"] = prepared["workspaces"].clone();
+    record["nativePrincipals"] = json!(["person"]);
+    record["nativeAuthorityNodes"] = json!([node]);
+    record["nativeProvenanceUnknown"] = false.into();
+    owner.add_run_fixture(&record).await;
+    owner
+        .put_attempt_fixture(
+            json!({ "id": attempt, "runId": run, "nodeId": node, "released": false }),
+        )
+        .await;
+    owner
+        .set_checkpoint(&run, json!({ "nodeId": node, "runnerId": attempt }))
+        .await;
+    let data = &owner.service.config.data_dir;
+    std::fs::create_dir_all(data.join("runner-plans")).unwrap();
+    std::fs::write(
+        data.join("runner-plans").join(format!("{attempt}.json")),
+        json!({
+            "id": attempt, "runId": run, "backend": "native",
+            "projectRoot": prepared["projectRoot"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Eviction between preparation and staging must not matter.
+    std::fs::remove_dir_all(data.join("project-archives")).unwrap();
+
+    let send = async |operation: &str, body: Value| {
+        let request = owner
+            .request(
+                "POST",
+                &format!("/internal/node-workspace/{attempt}/{operation}"),
+            )
+            .header("authorization", bearer(&token))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = common::send(&owner.app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), 1_000_000).await.unwrap()
+    };
+    let receive = async |bytes: axum::body::Bytes| {
+        let destination = TempDir::new().unwrap();
+        files::receive(&mut bytes.as_ref(), destination.path(), 1_000_000)
+            .await
+            .unwrap();
+        destination
+    };
+
+    let plan: Value = serde_json::from_slice(&send("plan", json!({})).await).unwrap();
+    let hash = &plan["projectArchives"][0]["hash"];
+    let partial = json!({ "kind": "initial", "workspace": false, "projectArchives": true });
+    let staged = receive(send("seed", partial).await).await;
+    assert!(!staged.path().join("workspace").exists());
+    let archive = send("archive", json!({ "projectId": project, "hash": hash })).await;
+    assert_eq!(json!(blake3::hash(&archive).to_hex().as_str()), *hash);
+    assert!(
+        !tree.exists(),
+        "archive staging must not expand the project"
+    );
+
+    let full = json!({ "kind": "initial", "workspace": true });
+    let staged = receive(send("seed", full).await).await;
+    let received = staged.path().join("workspace").join(&project);
+    assert_eq!(
+        std::fs::read(received.join("file")).unwrap(),
+        b"project seed"
+    );
+    assert!(!staged.path().join("workspace/.cairn-seeds").exists());
+    assert!(tree.join("file").exists());
+
+    let selection = json!({ "kind": "project", "projectId": project });
+    let staged = receive(send("seed", selection).await).await;
+    assert_eq!(
+        std::fs::read(staged.path().join("file")).unwrap(),
+        b"project seed"
+    );
+}
+
+#[tokio::test]
 async fn native_project_archive_handshake_uses_the_current_workspace_generation() {
     assert_native_project_archive_handshake("workspace-fdeab5b6").await;
 }

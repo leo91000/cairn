@@ -371,6 +371,164 @@ async fn a_seed_prepared_before_placement_can_reopen_on_the_selected_native_back
     assert_eq!(std::fs::read(seed).unwrap(), b"retained seed");
 }
 
+#[tokio::test]
+async fn an_unplaced_archive_seed_is_expanded_unless_a_remote_native_node_takes_it() {
+    use crate::{agent_fixture::StoreAgentFixture, run_fixture::DbRunFixture};
+
+    let root = tempfile::tempdir().unwrap();
+    let origin = root.path().join("origin");
+    std::fs::create_dir(&origin).unwrap();
+    std::fs::write(origin.join("file"), "seed").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        &["commit", "-qm", "seed"],
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    ] {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&origin)
+            .args(["-c", "user.name=Fixture"])
+            .args(["-c", "user.email=fixture@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let project = json!({
+        "id": crate::config::id(), "name": "Pinned", "path": origin,
+        "sourceMode": "remote", "baseBranch": "main", "description": "",
+        "origin": "", "source": null, "revision": "1", "createdAt": 1,
+    });
+
+    let (service, fixture) = preparation_fixture(root.path()).await;
+    let codex_home = service.config.home.join(".codex");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(codex_home.join("cairn-managed-auth"), b"1").unwrap();
+    let mut snapshot = fixture["snapshot"].clone();
+    snapshot["projects"] = json!([project]);
+    snapshot["task"]["projectId"] = project["id"].clone();
+    snapshot["agent"]["access"]["backend"] = "auto".into();
+    service
+        .store
+        .put_agent_fixture(snapshot["agent"].clone())
+        .await
+        .unwrap();
+
+    let remote = crate::config::id();
+    for (backend, node, pinned, expanded) in [
+        // The first run finds no archive; its published one serves the others.
+        ("native", remote.as_str(), false, true),
+        ("firecracker", remote.as_str(), true, true),
+        ("native", nodes::LOCAL_NODE_ID, true, true),
+        ("native", remote.as_str(), true, false),
+    ] {
+        let id = crate::config::id();
+        let record = json!({ "chatId": id, "status": "running", "snapshot": snapshot });
+        let mut run = service
+            .store
+            .transaction(move |db| db.add_run_fixture(&record))
+            .await
+            .unwrap();
+        let checkpoint = Checkpoint::new(
+            service.store.clone(),
+            id.clone(),
+            RunCheckpoint::fresh(None),
+        );
+        let cancel = CancellationToken::new();
+        let sensitive = History::default();
+        let mut execution = Execution {
+            s: &service,
+            id: id.clone(),
+            admission_revision: run["environmentAdmissionRevision"].clone(),
+            run: &mut run,
+            account: &mut None,
+            preparation: None,
+            cancel: &cancel,
+            checkpoint: &checkpoint,
+            sensitive: &sensitive,
+            observation: None,
+            provider: Provider::Codex,
+            directory: service.config.data_dir.join("runs").join(&id),
+            attempt_id: String::new(),
+            reservation: None,
+            retained: false,
+            turn: String::new(),
+            output_probe: None,
+        };
+        let staged = execution.stage_workspace(false, true).await.unwrap();
+        let tree = PathBuf::from(text(&staged.prepared, "cwd"));
+        assert_eq!(tree.exists(), !pinned);
+
+        // Placement selects the backend, and a restart resumes from here.
+        let mut placed = snapshot.clone();
+        placed["agent"]["access"]["backend"] = backend.into();
+        let placed = serde_json::from_value(placed).unwrap();
+        service
+            .store
+            .change_run(&id, crate::runs::RunChanges::snapshot(placed))
+            .await
+            .unwrap();
+        *execution.run = service.store.run(&id).await.unwrap();
+        let staged = execution.stage_workspace(true, false).await.unwrap();
+        assert_eq!(staged.prepared["backend"], backend);
+        assert_eq!(tree.exists(), !pinned);
+
+        let workspace = Workspace {
+            prepared: staged.prepared,
+            state_home: staged.state_home,
+            env: Environment::new(),
+            mcp: Value::Null,
+            authorization: staged.authorization,
+        };
+        // No admitted attempt exists, so a native plan is refused afterwards.
+        let _ = execution
+            .write_runner_plan(
+                &workspace,
+                &crate::config::id(),
+                &json!({ "nodeId": node }),
+                None,
+                json!({}),
+                &Launch {
+                    delivery: None,
+                    native: None,
+                    binary: String::new(),
+                    args: vec![],
+                    prompt: String::new(),
+                    wait_input: None,
+                },
+            )
+            .await;
+        assert_eq!(tree.join("file").exists(), expanded, "{backend} on {node}");
+
+        // The relay itself must start without the project directory. Stopping
+        // is only reported once its process exists.
+        cancel.cancel();
+        let launch = Launch {
+            delivery: None,
+            native: Some(NativeTurn::register(&service, &crate::config::id()).await),
+            binary: "true".into(),
+            args: vec![],
+            prompt: String::new(),
+            wait_input: None,
+        };
+        let error = execution
+            .supervise(
+                &workspace,
+                launch,
+                &mut 0,
+                &mut LaunchPhase::Preparing,
+                RelayOptions::default(),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.message, "Execution stopped before launch.");
+        assert_eq!(tree.exists(), expanded);
+    }
+    service.shutdown.cancel();
+}
+
 #[test]
 fn first_negotiated_turn_cannot_fall_back_to_automatic_account_replacement() {
     let saved = RunCheckpoint::fresh(None);
@@ -2898,9 +3056,12 @@ enum Lookup {
 async fn check_remote_lookup(case: Lookup) {
     use crate::agent_fixture::AgentFixture;
     use axum::{Router, routing::get};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let root = tempfile::tempdir().unwrap();
     let (service, mut run) = preparation_fixture(root.path()).await;
+    let codex_home = service.config.home.join(".codex");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(codex_home.join("cairn-managed-auth"), b"1").unwrap();
     let authority = crate::capabilities::plugin_packages::Authority::for_run(&service, &run)
         .await
         .unwrap();
@@ -2909,6 +3070,14 @@ async fn check_remote_lookup(case: Lookup) {
         authority,
         &RunCredentials::default(),
     );
+    let home = service
+        .config
+        .data_dir
+        .join("runs")
+        .join(text(&run, "chatId"))
+        .join("home");
+    let overlapped = Arc::new(AtomicBool::new(false));
+    let home_seen = overlapped.clone();
     let requests = Arc::new(AtomicUsize::new(0));
     let count = requests.clone();
     let revoked = service.clone();
@@ -2920,8 +3089,15 @@ async fn check_remote_lookup(case: Lookup) {
             "/repo/info/refs",
             get(move || {
                 let (s, id, count) = (revoked.clone(), run_id.clone(), count.clone());
+                let (home, home_seen) = (home.clone(), home_seen.clone());
                 async move {
                     count.fetch_add(1, Ordering::SeqCst);
+                    // The private home does not wait for this answer.
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                    while !home.exists() && tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    home_seen.store(home.exists(), Ordering::SeqCst);
                     if !matches!(case, Lookup::Cancel) {
                         if matches!(case, Lookup::Save) {
                             s.agent_fixture(json!({}), Some(crate::config::MAIN_AGENT_ID))
@@ -2996,6 +3172,7 @@ async fn check_remote_lookup(case: Lookup) {
         1,
         "no clone may contact the remote after ls-remote revokes the run"
     );
+    assert!(overlapped.load(Ordering::SeqCst));
     assert!(
         !service
             .config
