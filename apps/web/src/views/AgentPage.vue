@@ -796,7 +796,7 @@ function body(reapprove: string[] = [], nativeNodes: string[] = []): ReplaceAgen
 }
 
 async function requestSave() {
-  if (busy.value)
+  if (busy.value || conflict.value)
     return
   attempted.value = true
   serverError.value = ''
@@ -985,7 +985,11 @@ async function commit(reapprove: string[]) {
           agent.value = created
           saved.value = draftOf(created)
           const trusted = created.access.agentAdministration || draft.value.access.agentAdministration
-          if (replaying && trusted && (changes(saved.value, draft.value).length || grantsChanged.value)) {
+          const differences = changes(saved.value, draft.value)
+          // Both editors may have turned administration off since the first POST.
+          // Every recovered permissions mismatch needs a reload, even in that case.
+          const permissionsChanged = differences.some(section => !['identity', 'model', 'advanced'].includes(section))
+          if (replaying && (permissionsChanged || grantsChanged.value || (trusted && differences.length))) {
             // The recovered revision may include a subsequent owner edit. Never
             // replay older rights over it, even when administration stayed on.
             const recovered = draftOf(created)

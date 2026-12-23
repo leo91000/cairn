@@ -169,7 +169,7 @@ private fun AgentPage(
     var saving by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf<String?>(null) }
     var errorSection by remember { mutableStateOf<AgentSection?>(null) }
-    var conflict by remember { mutableStateOf(false) }
+    var conflict by rememberSaveable { mutableStateOf(false) }
     var review by remember { mutableStateOf<PendingReview?>(null) }
     var reapprove by remember { mutableStateOf(emptySet<String>()) }
     var discarding by remember { mutableStateOf(false) }
@@ -302,8 +302,7 @@ private fun AgentPage(
 
     fun update(change: (Agent) -> Agent) {
         draft = draft.copy(agent = change(draft.agent))
-        saveError = null
-        conflict = false
+        if (!conflict) saveError = null
     }
     // Tool choices of connections no longer granted stay in the draft, so granting the connection
     // again restores them; only granted ones are saved.
@@ -424,12 +423,20 @@ private fun AgentPage(
                                     val trusted =
                                         baseline.access.agentAdministration == true ||
                                             edited.access.agentAdministration == true
+                                    val differences = agentChanges(baseline, AgentDraft(edited))
+                                    val permissionsChanged = differences.any {
+                                        it != AgentSection.Identity &&
+                                            it != AgentSection.Engine &&
+                                            it != AgentSection.Advanced
+                                    }
                                     if (
                                         replaying &&
-                                            trusted &&
-                                            (agentChanges(baseline, AgentDraft(edited))
-                                                .isNotEmpty() || grantChanges)
+                                            (permissionsChanged ||
+                                                grantChanges ||
+                                                (trusted && differences.isNotEmpty()))
                                     ) {
+                                        // Only a reload can bind the matching plugin revision.
+                                        conflict = true
                                         // Another owner edit may have narrowed other rights
                                         // without touching the administration switch.
                                         draft =
@@ -798,8 +805,7 @@ private fun AgentPage(
                                 state.projects,
                                 chooseAll = { all ->
                                     draft = draft.withAllProjects(all)
-                                    saveError = null
-                                    conflict = false
+                                    if (!conflict) saveError = null
                                 },
                             ) { change ->
                                 access(change)
@@ -903,7 +909,7 @@ private fun AgentPage(
                     AgentSection.Advanced ->
                         AdvancedSection(draft.timeout) {
                             draft = draft.copy(timeout = it)
-                            saveError = null
+                            if (!conflict) saveError = null
                         }
                     AgentSection.People ->
                         PeopleSection(
@@ -929,7 +935,8 @@ private fun AgentPage(
                 creating,
                 saving,
                 errors,
-                saveError.takeIf { errorSection == null || errorSection != current },
+                if (conflict) saveError ?: "Rechargez cet agent pour vérifier ses droits."
+                else saveError.takeIf { errorSection == null || errorSection != current },
                 errorSection,
                 conflict,
                 retryable = reloadFailed,
