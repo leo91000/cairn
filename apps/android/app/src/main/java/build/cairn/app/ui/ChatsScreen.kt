@@ -851,7 +851,10 @@ internal fun ChatPage(
                                 .id
                                 .also {
                                     createdId = it
-                                    vm.draftCreated(draftKey, it)
+                                    if (id == null)
+                                        vm.draftProgress(draftKey, open.get()) { held ->
+                                            held.copy(created = it)
+                                        }
                                     Analytics.track(
                                         "conversation_created",
                                         mapOf(
@@ -915,6 +918,10 @@ internal fun ChatPage(
                         submissionKey = key
                         submissionId = UUID.randomUUID().toString()
                     }
+                    if (id == null)
+                        vm.draftProgress(draftKey, open.get()) {
+                            it.copy(submissionKey = submissionKey, submissionId = submissionId)
+                        }
                     if (editing == null)
                         outgoing =
                             ChatMessage(

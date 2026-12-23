@@ -133,7 +133,7 @@ internal fun rememberNewDraft(
     }
     var saved by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
     val page =
-        remember(key, vm.sentDrafts) {
+        remember(key, vm.draftRevision) {
             val held = vm.chatDrafts[key]
             val page =
                 if (held?.page == null || held.page == saved) saved

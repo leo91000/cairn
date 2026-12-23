@@ -607,6 +607,7 @@ fun FilScreen(
                                 .find { it.id == defaultAgent(state.usableAgents, state.agents) }
                                 ?.takeIf { canUseAgent(state.usableAgents, it.id) }
                                 ?.name,
+                            oneProject = selectedProject != null,
                         )
                     if (sections.size > 1)
                         FilFilters(sections, filter) {
@@ -1135,11 +1136,12 @@ internal fun FeedRow(
 private fun FeedDetail(item: FeedItem, nested: Boolean, now: Long) {
     val (reason, place) = item.detail()
     val accent = item.kind.accent()
-    Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (!nested && item.preview.isNullOrBlank())
+    // The mark stays beside the first line of a longer text.
+    Row(Modifier.padding(top = 2.dp)) {
+        if (!nested)
             item.harness?.let {
                 Box(
-                    Modifier.padding(end = 5.dp).testTag("harness-$it").semantics {
+                    Modifier.padding(top = 2.dp, end = 5.dp).testTag("harness-$it").semantics {
                         contentDescription = "Dernier harness : ${providerLabel(it)}"
                     }
                 ) {

@@ -206,8 +206,8 @@ internal constructor(
     var sendingDrafts by mutableStateOf(emptySet<String>())
         private set
 
-    /** Changes when a message was sent after its page closed, so a reopened page drops it. */
-    var sentDrafts by mutableIntStateOf(0)
+    /** Changes when a send moved on after its page closed: a reopened page follows its draft. */
+    var draftRevision by mutableIntStateOf(0)
         private set
 
     suspend fun sendingDraft(key: String, send: suspend () -> Unit) {
@@ -219,9 +219,14 @@ internal constructor(
         }
     }
 
-    /** Sending again, even from another page, continues in the conversation already created. */
-    fun draftCreated(key: String, chatId: String) {
-        chatDrafts[key]?.let { chatDrafts[key] = it.copy(created = chatId) }
+    /**
+     * What a first message already reached, so sending it again, even from another page, neither
+     * creates another conversation nor repeats the message.
+     */
+    fun draftProgress(key: String, open: Boolean, change: (ChatDraft) -> ChatDraft) {
+        val held = chatDrafts[key] ?: return
+        chatDrafts[key] = change(held).copy(page = held.page.takeIf { open }.orEmpty())
+        if (!open) draftRevision++
     }
 
     /** Forgets the message just sent, whether or not its page is still open. */
@@ -238,7 +243,7 @@ internal constructor(
                 page = held.page.takeIf { open }.orEmpty(),
                 created = null,
             )
-        if (!open) sentDrafts++
+        if (!open) draftRevision++
     }
 
     private fun clearDrafts(scope: String? = null) {

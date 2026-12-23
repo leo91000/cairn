@@ -141,6 +141,8 @@ class SignalJourneyTest {
         usableAgents: List<String>? = null,
         /** Holds the answer to a sent message until it opens. */
         accept: java.util.concurrent.CountDownLatch? = null,
+        /** Holds the creation of a conversation until it opens. */
+        create: java.util.concurrent.CountDownLatch? = null,
         /** How many messages the server refuses first. */
         refused: java.util.concurrent.atomic.AtomicInteger =
             java.util.concurrent.atomic.AtomicInteger(),
@@ -196,7 +198,8 @@ class SignalJourneyTest {
                             path == "/api/installations/fixture/api/chats/stream" ->
                                 stream(LiveState(chats = feedChats))
                             path == "/api/installations/fixture/api/chats" &&
-                                request.method == "POST" ->
+                                request.method == "POST" -> {
+                                create?.await(30, TimeUnit.SECONDS)
                                 json(
                                     wireJson.encodeToString(
                                         Chat(
@@ -205,6 +208,7 @@ class SignalJourneyTest {
                                         )
                                     )
                                 )
+                            }
                             path.startsWith("/api/installations/fixture/api/chats/") &&
                                 path.endsWith("/stream") -> {
                                 val id =
@@ -861,6 +865,43 @@ class SignalJourneyTest {
                 }
             assertEquals(ids[0], ids[1])
         }
+
+    @Test
+    @Config(qualifiers = "w900dp-h700dp-mdpi")
+    fun `a page closed while its conversation is created sends again in it`() {
+        val accept = java.util.concurrent.CountDownLatch(1)
+        journey(create = accept, refused = java.util.concurrent.atomic.AtomicInteger(1)) { vm ->
+            fun posts(end: String) =
+                calls.filter { it.first == "POST" && it.second.endsWith(end) }.map { it.third }
+            fun rail(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
+            waitText("Choisir la pagination")
+            rail("Agents")
+            waitDescription("Discuter avec cet agent")
+            compose.onAllNodesWithContentDescription("Discuter avec cet agent")[0].performClick()
+            waitTag("composer-target")
+            compose.onNode(hasSetTextAction()).performTextInput("À renvoyer")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats")
+            rail("Fil")
+            waitText("Choisir la pagination")
+            accept.countDown()
+            compose.waitUntil(15000) { compose.runOnIdle { !vm.state.value.busy } }
+
+            rail("Agents")
+            waitField("À renvoyer")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                posts("/messages").size == 2
+            }
+            assertEquals(1, posts("/api/chats").size)
+            val ids =
+                posts("/messages").map {
+                    wireJson.parseToJsonElement(it).jsonObject["id"]?.jsonPrimitive?.content
+                }
+            assertEquals(ids[0], ids[1])
+        }
+    }
 
     @Test
     fun `tapping the fil on the fil leaves it as it is`() = journey {

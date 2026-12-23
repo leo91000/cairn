@@ -179,7 +179,7 @@ internal fun FilFilters(
 
 /** Nothing asks for the reader and no agent is working. */
 @Composable
-internal fun FilCalm(empty: Boolean, agent: String?) {
+internal fun FilCalm(empty: Boolean, agent: String?, oneProject: Boolean = false) {
     Row(
         Modifier.widthIn(max = 760.dp)
             .fillMaxWidth()
@@ -199,6 +199,7 @@ internal fun FilCalm(empty: Boolean, agent: String?) {
             Text(
                 when {
                     !empty -> "Rien ne vous attend."
+                    oneProject -> "Aucune conversation dans ce projet."
                     agent != null -> "Confiez une première tâche à $agent."
                     else -> "Aucune conversation pour l’instant."
                 },
