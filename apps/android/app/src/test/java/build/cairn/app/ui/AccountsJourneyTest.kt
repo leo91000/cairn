@@ -394,53 +394,87 @@ class AccountsJourneyTest {
         }
     }
 
-    @Test
-    fun `a sign-in started elsewhere stays out of the MCP servers and their form`() {
-        val server =
-            Accounts().apply {
-                accounts += work
-                signIn =
-                    """{"accountId":"$WORK_ACCOUNT_ID","provider":"codex","state":"pending","phase":"authorizing","code":"ABCD-12345","url":"https://auth.openai.com/codex/device"}"""
-            }
-        journey(server, { _, _ -> null }, start = ConnectionKind.Mcp) {
+    private val elsewhere =
+        """{"accountId":"$WORK_ACCOUNT_ID","provider":"codex","state":"pending","phase":"authorizing","code":"ABCD-12345","url":"https://auth.openai.com/codex/device"}"""
+
+    /** Two more reads asked for: the answer to the first of them has been shown. */
+    private fun waitForAnotherRead(server: Accounts) =
+        repeat(2) {
             fun reads() = server.requests.count { it.first.startsWith("GET ") }
-            /** Another read asked for: the answer to the one before has been shown. */
-            fun waitAnother() {
-                val before = reads()
-                compose.waitUntil(15000) {
-                    // Polling waits on the main looper, whose clock only moves on demand.
-                    ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
-                    reads() > before
-                }
+            val before = reads()
+            compose.waitUntil(15000) {
+                // Polling waits on the main looper, whose clock only moves on demand.
+                ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+                reads() > before
             }
-            waitAnother()
-            waitAnother()
             compose.waitForIdle()
+        }
+
+    private fun waitTag(tag: String) =
+        compose.waitUntil(15000) {
+            compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
+        }
+
+    @Test
+    fun `a sign-in started elsewhere waits for the open form to close`() {
+        val server = Accounts().apply { accounts += work }
+        journey(server, { _, _ -> null }, start = ConnectionKind.All) {
+            waitText("Work")
+            val add = hasContentDescription("Ajouter une connexion") and isEnabled()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(add).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(add).performClick()
+            waitTag("add-connection")
+            server.signIn = elsewhere
+            waitForAnotherRead(server)
+            compose.onNodeWithTag("add-connection").assertExists()
             compose.onNodeWithTag("account-sign-in").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitAnother()
-            waitAnother()
-            compose.waitForIdle()
+
+            compose.onNodeWithText("Serveur MCP").performClick()
+            waitTag("mcp-add-sheet")
+            waitForAnotherRead(server)
+            compose.onNodeWithTag("mcp-add-sheet").assertExists()
             compose.onNodeWithTag("account-sign-in").assertDoesNotExist()
             assertTrue(server.requests.none { it.first.startsWith("DELETE") })
         }
     }
 
     @Test
-    fun `accounts take up a sign-in started elsewhere`() {
+    fun `a sign-in started elsewhere shows with the accounts, not on the MCP servers`() {
         val server =
             Accounts().apply {
                 accounts += work
-                signIn =
-                    """{"accountId":"$WORK_ACCOUNT_ID","provider":"codex","state":"pending","phase":"authorizing","code":"ABCD-12345","url":"https://auth.openai.com/codex/device"}"""
+                signIn = elsewhere
             }
         journey(server, { _, _ -> null }, start = ConnectionKind.Mcp) {
-            compose.waitUntil(15000) { server.requests.isNotEmpty() }
+            waitForAnotherRead(server)
+            compose.onNodeWithTag("account-sign-in").assertDoesNotExist()
             compose.onNodeWithText("Comptes IA").performClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("account-sign-in").fetchSemanticsNodes().isNotEmpty()
-            }
+            waitTag("account-sign-in")
             compose.onNodeWithText("ABCD-12345", substring = true).assertExists()
+        }
+    }
+
+    @Test
+    fun `a search finds nothing only once every kind was read`() {
+        val server = Accounts().apply { accounts += work }
+        journey(
+            server,
+            { request, _ ->
+                "not json".takeIf { request.path!!.endsWith("/api/plugins") }
+            },
+            start = ConnectionKind.All,
+        ) {
+            waitText("Work")
+            waitText("Indisponible pour l’instant.")
+            compose.onNodeWithContentDescription("Rechercher").performClick()
+            compose.onNode(hasSetTextAction()).performTextInput("github")
+            compose.waitForIdle()
+            compose.onNodeWithText("Work").assertDoesNotExist()
+            compose.onNodeWithText("Aucune connexion ne correspond").assertDoesNotExist()
+            compose.onNodeWithText("MCP").performClick()
+            waitText("Aucune connexion ne correspond")
         }
     }
 

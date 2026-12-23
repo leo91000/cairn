@@ -411,7 +411,12 @@ fun ConnectionsScreen(
             }
             val found =
                 attention + listedAccounts.second.size + services.second.size + mcps.second.size
-            if (text.isNotEmpty() && found == 0)
+            // What was not read may match: its section says so instead.
+            val read =
+                (view != null || !kind.shows(ConnectionKind.Accounts)) &&
+                    (catalog != null || !kind.shows(ConnectionKind.Services)) &&
+                    (servers.loaded || !kind.shows(ConnectionKind.Mcp))
+            if (text.isNotEmpty() && found == 0 && read)
                 Empty("Aucune connexion ne correspond", "Modifiez la recherche.")
         }
 

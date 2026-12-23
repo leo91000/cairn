@@ -108,6 +108,13 @@ class AccountsDeviceTest {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
+            // The button waits for the installation to finish loading.
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasContentDescription("Ajouter un compte") and isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
             compose.onNodeWithContentDescription("Ajouter un compte").performClick()
             compose.onNodeWithText("Compte Claude", substring = true).performClick()
             compose.onNodeWithText("Continuer vers la connexion").performClick()

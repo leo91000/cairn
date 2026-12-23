@@ -628,7 +628,8 @@ internal fun usageNotes(account: Account, none: Boolean): List<String> = buildLi
             )
         }
     if (account.resetError.isNotBlank()) add(account.resetError)
-    else if (!none && quotaNotice.isEmpty() && account.stale)
+    // Google figures have their own age, told above: the account itself always reads stale there.
+    else if (!none && account.antigravityQuota?.windows.isNullOrEmpty() && account.stale)
         add(
             account.usage?.error
                 ?: "Ces valeurs datent. L’usage est vérifié à nouveau automatiquement."
