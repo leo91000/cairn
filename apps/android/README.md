@@ -187,7 +187,7 @@ same server checks as the web. No live task is launched as part of validation.
 
 Self-hosted domains cannot be automatically verified as Android App Links by a
 generic APK. OAuth requests can be shared from the browser to Cairn, or pasted in
-**Plus → Autoriser un assistant**. Domain-specific verified links can be added
+**Réglages → Assistants et jetons**. Domain-specific verified links can be added
 when the deployment domain and signing certificate are fixed.
 
 ## Verification and distribution

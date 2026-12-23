@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -112,11 +113,13 @@ internal fun AuthorizeScreen(
     }
     var confirmationRequired by remember { mutableStateOf(false) }
     var confirming by remember { mutableStateOf(false) }
+    var proofExpired by remember { mutableStateOf(false) }
     var editingUrl by remember { mutableStateOf(false) }
-    val completed =
+    fun decided() =
         consentState.completed?.takeIf {
             it.url == url && it.accountId == state.session.account?.id
         }
+    val completed = decided()
 
     fun loadPreview(targetUrl: String) {
         vm.perform {
@@ -139,7 +142,8 @@ internal fun AuthorizeScreen(
     LaunchedEffect(sharedUrl) {
         if (sharedUrl.isNotBlank() && completed == null) {
             vm.state.first { !it.busy }
-            loadPreview(url)
+            // A decision still being recorded when the screen rotated keeps its return link.
+            if (decided() == null) loadPreview(url)
         }
     }
 
@@ -152,8 +156,9 @@ internal fun AuthorizeScreen(
             try {
                 recordMcpConsent(reviewed.parameters, approved, installationId)
             } catch (error: ApiException) {
-                if (!identityProofMissing(error)) throw error
+                if (!approved || !identityProofMissing(error)) throw error
                 // The proof aged out since the preview: ask for it instead of failing.
+                proofExpired = true
                 confirmationRequired = true
                 confirming = true
                 return
@@ -173,6 +178,7 @@ internal fun AuthorizeScreen(
         val reviewed = review ?: return
         if (approved && confirmationRequired) {
             vm.clearMessage()
+            proofExpired = false
             confirming = true
         } else vm.perform { record(reviewed, approved, installationId) }
     }
@@ -192,26 +198,40 @@ internal fun AuthorizeScreen(
         },
         dock = {
             if (deciding)
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Column(
+                    Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    SideAction(
-                        "Refuser",
-                        Modifier.weight(1f).heightIn(min = 52.dp),
-                        enabled = !state.busy,
-                    ) {
-                        decide(false, chosen?.id.orEmpty())
-                    }
-                    Box(Modifier.weight(1f)) {
-                        MainAction(
-                            "Autoriser",
-                            CairnIcons.Key.takeIf { confirmationRequired },
-                            enabled = !state.busy && chosen != null,
-                        ) {
-                            decide(true, chosen?.id.orEmpty())
+                    // Whatever is scrolled away, nobody approves without seeing where it leads.
+                    SmallPrint("Réponse envoyée à ${recipient(details.client.redirect_uri)}")
+                    val refuse =
+                        @Composable { modifier: Modifier ->
+                            SideAction(
+                                "Refuser",
+                                modifier.heightIn(min = 52.dp),
+                                enabled = !state.busy,
+                            ) {
+                                decide(false, chosen?.id.orEmpty())
+                            }
                         }
-                    }
+                    val approve =
+                        @Composable {
+                            MainAction(
+                                "Autoriser",
+                                CairnIcons.Key.takeIf { confirmationRequired },
+                                enabled = !state.busy && chosen != null,
+                            ) {
+                                decide(true, chosen?.id.orEmpty())
+                            }
+                        }
+                    if (LocalDensity.current.fontScale > 1.5f) {
+                        approve()
+                        refuse(Modifier.fillMaxWidth())
+                    } else
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            refuse(Modifier.weight(1f))
+                            Box(Modifier.weight(1f)) { approve() }
+                        }
                 }
         },
         bottom = {
@@ -285,11 +305,15 @@ internal fun AuthorizeScreen(
             state,
             passkey = Build.VERSION.SDK_INT >= 28,
             credentials,
-            text = "Cet accès est sensible. Confirmez votre identité pour l’accorder.",
+            text =
+                (if (proofExpired) "Votre confirmation a expiré. " else "") +
+                    "Confirmez votre identité pour laisser « ${reviewed.preview.client.client_name} » accéder à ${chosen.name}. Réponse envoyée à ${recipient(reviewed.preview.client.redirect_uri)}.",
             close = { confirming = false },
         ) {
-            confirming = false
+            // The proof stands, but closing the sheet meanwhile gave the approval up.
             confirmationRequired = false
+            if (!confirming) return@ConfirmIdentitySheet
+            confirming = false
             record(reviewed, approved = true, chosen.id)
         }
 }
@@ -393,6 +417,23 @@ private fun Request(
         "Nom déclaré par l’assistant, non vérifié par Cairn.",
     )
 
+    Surface(
+        Modifier.fillMaxWidth().padding(top = 18.dp),
+        shape = RoundedCornerShape(22.dp),
+        color = signal.warningSoft,
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                "Continuez seulement si vous reconnaissez cette destination.",
+                style = MaterialTheme.typography.titleSmall,
+                color = signal.warning,
+            )
+            client.client_domain?.let { Origin("Domaine de l’assistant", it) }
+            if (client.redirect_uri.isNotBlank())
+                Origin(destination(client.redirect_uri), client.redirect_uri)
+        }
+    }
+
     SignalSection("Il pourra")
     details.scopes.forEachIndexed { index, scope ->
         val info = presentScope(scope)
@@ -425,23 +466,6 @@ private fun Request(
     }
 
     InstallationChoice(details.installations, chosen, busy, choose)
-
-    Surface(
-        Modifier.fillMaxWidth().padding(top = 12.dp),
-        shape = RoundedCornerShape(22.dp),
-        color = signal.warningSoft,
-    ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(
-                "Continuez seulement si vous reconnaissez cette destination.",
-                style = MaterialTheme.typography.titleSmall,
-                color = signal.warning,
-            )
-            client.client_domain?.let { Origin("Domaine de l’assistant", it) }
-            if (client.redirect_uri.isNotBlank())
-                Origin(destination(client.redirect_uri), client.redirect_uri)
-        }
-    }
 }
 
 @Composable
@@ -545,6 +569,12 @@ private fun presence(installation: Installation) =
 
 private fun destination(uri: String) =
     "Destination · ${if (isLocalMcpRedirect(uri)) "application locale" else "HTTPS"}"
+
+/** Who gets the answer: never shortened, since a familiar start can hide another site. */
+private fun recipient(uri: String): String {
+    val host = uri.toHttpUrlOrNull()?.host ?: uri
+    return if (isLocalMcpRedirect(uri)) "une application locale ($host)" else host
+}
 
 /** An address in full: judging it is what protects the account. */
 @Composable

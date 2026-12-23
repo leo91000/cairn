@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -288,7 +289,7 @@ class AuthorizeScreenTest {
                 // Approving asks who is there first; nothing is recorded until then.
                 compose.onNodeWithText("Autoriser").performClick()
                 compose.onNodeWithText("C’est bien vous ?").assertIsDisplayed()
-                assertTrue(consents.isEmpty())
+                assertEquals(0, refusals.get())
                 compose.onNodeWithText("Recevoir un code de confirmation").performClick()
                 // The code field appears once Beacon answers the code request.
                 compose.waitUntil(10_000) {
@@ -326,6 +327,9 @@ class AuthorizeScreenTest {
                     refusals.get() == 1 && !vm.state.value.busy
                 }
                 compose.onNodeWithText("C’est bien vous ?").assertIsDisplayed()
+                compose
+                    .onNodeWithText("Votre confirmation a expiré.", substring = true)
+                    .assertExists()
                 assertTrue(consents.isEmpty())
 
                 // The approval follows the proof without another tap.
@@ -499,4 +503,166 @@ class AuthorizeScreenTest {
             }
         }
     }
+
+    /** A long self-declared name pushes everything else down a small screen. */
+    private val longName = "Claude " + "assistant officiel ".repeat(4).trim()
+
+    private class SlowProof(private val clientName: String) : Dispatcher() {
+        val consents = CopyOnWriteArrayList<String>()
+        val previews = AtomicInteger()
+        val proofs = AtomicInteger()
+        val proof = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+
+        override fun dispatch(request: RecordedRequest): MockResponse =
+            when (request.path.orEmpty().substringBefore('?')) {
+                "/api/account/session" ->
+                    MockResponse()
+                        .setBody(
+                            """{"authenticated":true,"csrf":"csrf","account":{"id":"owner","email":"owner@example.test"},"installations":[]}"""
+                        )
+                "/api/installations" -> MockResponse().setBody("[]")
+                "/api/mcp/oauth/preview" -> {
+                    previews.incrementAndGet()
+                    MockResponse()
+                        .setBody(
+                            """{"client":{"client_id":"client-1","client_name":"$clientName","redirect_uri":"https://claude.ai.example.test/cb"},"scopes":["read","manage","run"],"installations":[{"id":"inst-1","name":"Atelier","role":"owner","online":true}],"confirmationRequired":true}"""
+                        )
+                }
+                "/api/account/passkeys/reauth/start" ->
+                    MockResponse()
+                        .setBody(
+                            """{"challenge":"reauth-ch","options":{"publicKey":{"rpId":"localhost","challenge":"Y2hhbGxlbmdl"}}}"""
+                        )
+                "/api/account/passkeys/reauth/finish" -> {
+                    proofs.incrementAndGet()
+                    proof.await(10, TimeUnit.SECONDS)
+                    MockResponse().setResponseCode(204)
+                }
+                "/api/mcp/oauth/consent" -> {
+                    consents += request.body.readUtf8()
+                    answer.await(10, TimeUnit.SECONDS)
+                    MockResponse()
+                        .setBody("""{"redirect":"https://claude.ai.example.test/cb?code=ok"}""")
+                }
+                else -> MockResponse().setResponseCode(404).setBody("{}")
+            }
+    }
+
+    private fun slowProof(block: (SlowProof, CairnViewModel, StateRestorationTester) -> Unit) =
+        MockWebServer().use { server ->
+            val beacon = SlowProof(longName)
+            server.dispatcher = beacon
+            server.start()
+            val origin = server.url("/").toString()
+            val vault =
+                MemoryVault().apply {
+                    write(origin, "cairn_session=auth-cookie; Path=/; HttpOnly")
+                }
+            val credentials =
+                object : CairnCredentials {
+                    override suspend fun google(clientId: String, nonce: String) = error("unused")
+
+                    override suspend fun authenticatePasskey(options: String) =
+                        """{"id":"key","type":"public-key"}"""
+
+                    override suspend fun createPasskey(options: String) = error("unused")
+
+                    override fun openGitHub(url: String) = Unit
+                }
+            val vm =
+                CairnViewModel(
+                    ApplicationProvider.getApplicationContext<Application>(),
+                    vault,
+                    beaconOrigin = origin,
+                )
+            val models = ViewModelStore().apply { put("authorize-proof", vm) }
+            var mounted by mutableStateOf(true)
+            var incomingUrl by
+                mutableStateOf(
+                    "${origin.trimEnd('/')}/authorize?client_id=client-1&redirect_uri=https%3A%2F%2Fclaude.ai.example.test%2Fcb&response_type=code&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256&scope=read+manage+run"
+                )
+            try {
+                val restoration = StateRestorationTester(compose)
+                restoration.setContent {
+                    if (mounted)
+                        CairnTheme {
+                            CairnApp(
+                                sharedUrl = incomingUrl,
+                                consumedShare = { incomingUrl = "" },
+                                vm = vm,
+                                credentials = credentials,
+                            )
+                        }
+                }
+                shown("Laisser « $longName »")
+                block(beacon, vm, restoration)
+            } finally {
+                beacon.proof.countDown()
+                beacon.answer.countDown()
+                try {
+                    compose.runOnIdle { mounted = false }
+                    compose.waitForIdle()
+                } finally {
+                    models.clear()
+                }
+            }
+        }
+
+    private fun until(condition: () -> Boolean) =
+        compose.waitUntil(10_000) {
+            compose.waitForIdle()
+            condition()
+        }
+
+    private fun shown(text: String) = until {
+        compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-mdpi", fontScale = 1.3f)
+    fun `closing the confirmation gives the approval up and the destination stays in sight`() =
+        slowProof { beacon, vm, _ ->
+            // Whole, before any scrolling: its familiar start belongs to another site.
+            compose.onNodeWithText("Réponse envoyée à claude.ai.example.test").assertIsDisplayed()
+            compose.onNodeWithText("Autoriser").performClick()
+            compose
+                .onNodeWithText("accéder à Atelier. Réponse envoyée à", substring = true)
+                .assertExists()
+            compose.onNodeWithText("Confirmer avec une passkey").performClick()
+            until { beacon.proofs.get() == 1 }
+            compose
+                .onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
+                .performSemanticsAction(SemanticsActions.Dismiss)
+            until {
+                compose.onAllNodesWithText("C’est bien vous ?").fetchSemanticsNodes().isEmpty()
+            }
+            assertTrue(vm.state.value.busy)
+            beacon.proof.countDown()
+            until { !vm.state.value.busy }
+            assertTrue(beacon.consents.isEmpty())
+            compose.onNodeWithText("Accès autorisé").assertDoesNotExist()
+
+            beacon.answer.countDown()
+            compose.onNodeWithText("Refuser").performClick()
+            until { beacon.consents.size == 1 }
+            assertTrue(beacon.consents.single().contains(""""approved":false"""))
+            shown("Accès refusé")
+        }
+
+    @Test
+    fun `an approval recorded across a rotation keeps its return link`() =
+        slowProof { beacon, vm, restoration ->
+            compose.onNodeWithText("Autoriser").performClick()
+            compose.onNodeWithText("Confirmer avec une passkey").performClick()
+            until { beacon.proofs.get() == 1 }
+            beacon.proof.countDown()
+            until { beacon.consents.size == 1 }
+            restoration.emulateSavedInstanceStateRestore()
+            beacon.answer.countDown()
+            shown("Accès autorisé")
+            until { !vm.state.value.busy }
+            compose.onNodeWithText("Retourner à l’assistant").assertExists()
+            assertEquals(1, beacon.previews.get())
+        }
 }

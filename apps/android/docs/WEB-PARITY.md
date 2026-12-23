@@ -858,7 +858,7 @@ snaps every change when it is 0. Public MCP and `cairn_installation` are unchang
 ## Signal Pur login and MCP OAuth consent (2026-11-26)
 
 For clients using CIMD, both consent screens show the client document's domain
-alongside the redirect destination. Android labels it « Domaine du client » and
+alongside the redirect destination. Android labels it « Domaine de l’assistant » and
 web labels it “Client domain”. External MCP connections select CIMD automatically
 on both platforms through the shared installation OAuth service. The public MCP
 and `cairn_installation` already use the same connection settings operations;
