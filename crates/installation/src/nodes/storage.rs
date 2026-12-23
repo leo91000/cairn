@@ -117,10 +117,27 @@ pub(super) async fn refresh_with_status(
 ) -> Result<()> {
     let id = text(run, "chatId");
     let _refresh = s.node_storage_operation.storage_refresh(id).await;
-    let status: DiskStatus = serde_json::from_value(status.await?)
+    let response = status.await?;
+    let (id, node) = (id.to_owned(), super::owner_node(run).to_owned());
+    if let Some(bytes) = response["pendingVmBytes"].as_u64() {
+        // Keep the placement measurement separate from public image availability.
+        return s
+            .store
+            .transaction(move |db| {
+                if let Some(current) = db.run(&id)?
+                    && super::owner_node(&current) == node
+                    && current["storage"]["mode"] == StorageMode::VmImage.as_str()
+                    && current["environmentExpired"] != true
+                {
+                    record_volume(db, &id, &node, StorageMode::VmImage, bytes)?;
+                }
+                Ok(())
+            })
+            .await;
+    }
+    let status: DiskStatus = serde_json::from_value(response)
         .map_err(|_| Error::unavailable("Node reported an unsupported storage status."))?;
     let observed_at = crate::config::now();
-    let (id, node) = (id.to_owned(), super::owner_node(run).to_owned());
     s.store
         .transaction(move |db| match &status.availability {
             Availability::Available { local_bytes, .. } => {

@@ -344,7 +344,10 @@ Placement estimates how much each VM image can still grow, including concurrent
 attempts. It credits blocks already allocated to that conversation on the chosen
 node and keeps the physical reserve outside the shared disk budget. A fresh
 health report also credits allocated blocks of anonymous spares once per node,
-since foreground launches can claim or retire those images. The controller
+since foreground launches can claim or retire those images. During interrupted
+initialization, the controller reports allocated blocks for a matching owner
+even before publication. Placement can reuse that measurement without declaring
+the image available for boot. The controller
 checks the actual image under its reservation lock. If the disk fills between
 placement and image preparation, a confirmed pre-dispatch refusal puts the request back in
 the capacity queue. The disk wait identifies the selected node so a new

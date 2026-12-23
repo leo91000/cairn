@@ -191,6 +191,9 @@ async fn disk_storage(broker: &Broker, request: Request, run: &str) -> Result<Re
         }
         return Ok(Json(status).into_response());
     }
+    if let Some(bytes) = crate::storage::image::pending_bytes(&directory, run).await? {
+        return json_response(json!({ "pendingVmBytes": bytes }));
+    }
     Err(Error::conflict("Conversation has no local image."))
 }
 

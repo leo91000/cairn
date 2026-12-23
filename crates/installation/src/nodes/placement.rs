@@ -3175,7 +3175,19 @@ mod tests {
             missing - IMAGE_HEADROOM_MIB * MIB
         );
         image["materialized"] = false.into();
-        assert_eq!(deficit(&node, &[image], &[]).physical, missing);
+        assert_eq!(
+            deficit(&node, std::slice::from_ref(&image), &[]).physical,
+            missing
+        );
+
+        // Only the four MiB from an interrupted initialization make the
+        // retry fit. A placeholder alone cannot confer that credit.
+        node["limits"]["diskMiB"] = 428083.into();
+        node["capabilities"]["diskMiB"] = (44905 + 32768 + VM_METADATA_MIB - 4).into();
+        assert_eq!(deficit(&node, &[], &[]).physical, 4 * MIB);
+        image["materialized"] = true.into();
+        image["measuredDiskMiB"] = 4.into();
+        assert_eq!(deficit(&node, &[image], &[]).bytes(), 0);
     }
 
     #[tokio::test]

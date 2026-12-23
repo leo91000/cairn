@@ -111,6 +111,68 @@ async fn storage_freeze_and_thaw_protect_a_turn_with_a_ready_wait() {
 }
 
 #[tokio::test]
+async fn pending_vm_measurements_credit_only_the_owner_without_publishing_a_disk() {
+    use crate::{run_fixture::DbRunFixture, storage::image};
+
+    let root = tempfile::tempdir().unwrap();
+    let s = service(root.path()).await;
+    let node = crate::nodes::LOCAL_NODE_ID;
+    let run = id();
+    let disk = root.path().join("initializing");
+    std::fs::create_dir(&disk).unwrap();
+    let intent = json!({
+        "format": image::FORMAT, "size": 128 * 1024 * 1024, "context": { "owner": run }
+    });
+    std::fs::write(disk.join("image.pending.json"), intent.to_string()).unwrap();
+    std::fs::write(disk.join("image.partial"), vec![1; 4 * 1024 * 1024]).unwrap();
+    assert!(image::pending_bytes(&disk, &id()).await.is_err());
+    let allocated = image::pending_bytes(&disk, &run).await.unwrap().unwrap();
+    assert!(allocated > 0);
+    std::fs::rename(disk.join("image.partial"), disk.join("data.ext4")).unwrap();
+    assert_eq!(
+        image::pending_bytes(&disk, &run).await.unwrap(),
+        Some(allocated)
+    );
+
+    let stored = run.clone();
+    let key = format!("{run}:{node}");
+    let volume = json!({
+        "id": key, "runId": stored, "nodeId": node,
+        "materialized": true, "storageMode": "vm-image", "diskMiB": 128,
+    });
+    s.store
+        .transaction(move |db| {
+            db.add_run_fixture(&json!({
+                "chatId": stored, "status": "queued", "createdAt": 0, "nodeId": node,
+                "storage": { "mode": "vm-image" },
+            }))?;
+            db.put("node-volumes", &volume)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let before = s.store.run(&run).await.unwrap();
+    refresh_with_status(&s, &before, async {
+        Ok(json!({"pendingVmBytes": allocated}))
+    })
+    .await
+    .unwrap();
+    let credit = s
+        .store
+        .read(move |db| db.get("node-volumes", &key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(credit["measuredDiskMiB"], allocated.div_ceil(1_048_576));
+    assert_eq!(
+        s.store.run(&run).await.unwrap()["storage"],
+        before["storage"]
+    );
+    assert!(!image::exists(&disk));
+    s.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recovery() {
     use crate::{node_fixture::StoreNodeFixture, run_fixture::DbRunFixture};
 
