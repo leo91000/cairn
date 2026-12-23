@@ -129,6 +129,170 @@ async function main() {
           continue
         }
 
+        const presented = /fixture:acp-presented=([\w-]+)/.exec(text)?.[1]
+        if (presented) {
+          // agy 1.6.3 shows a message for the user and logs the provider error.
+          const say = text => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+          const message = 'You have exhausted your quota on this model.'
+          const quota = warning.replace('reason:MODEL_CAPACITY_EXHAUSTED', 'metadata:map[quotaResetTimeStamp:2030-11-28T08:35:49Z] reason:QUOTA_EXHAUSTED')
+          const log = error => process.stderr.write(record.replace(warning, error))
+          const usage = { inputTokens: 3, outputTokens: 4 }
+          const launch = (status, name = 'invoke_subagent') => update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'launch-1',
+            // Real releases name native tools only in the title.
+            title: `Run ${name}`,
+            kind: 'other',
+            status,
+            rawInput: { Role: 'Reviewer', Prompt: 'Review the diff.' },
+          })
+          const noise = () => {
+            for (let i = 0; i < 200; i++)
+              process.stderr.write(`E1201 12:00:00.000001   321 noise.go:1] ${'x'.repeat(1000)}\n`)
+          }
+
+          const cases = {
+            'quota': () => {
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+            },
+            'detailed': () => {
+              log(warning)
+              say(`\n⚠ Our servers are experiencing high traffic right now. (agent executor error: ${warning})\n`)
+            },
+            'after-literal': () => {
+              say(`\n⚠ ${message}\n`)
+              say('That was an example.')
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+            },
+            'capped': () => {
+              const header = record.slice(0, record.indexOf(warning))
+              process.stderr.write(`${header}${quota.padEnd(15_000 - header.length - 1, 'x')}\n`)
+              say(`\n⚠ ${message}\n`)
+            },
+            'unrecorded': () => say(`\n⚠ ${message}\n`),
+            'unknown-format': () => {
+              log(quota)
+              say(message)
+            },
+            'silent': () => log(quota),
+            'literal': () => say(`\n⚠ ${message}\n`),
+            'literal-then-tool': () => {
+              say(`\n⚠ ${message}\n`)
+              update({
+                sessionUpdate: 'tool_call',
+                toolCallId: 'cmd-1',
+                name: 'run_command',
+                kind: 'execute',
+                status: 'completed',
+                rawInput: { CommandLine: 'true' },
+              })
+              say('All done.')
+            },
+            'late-silent': () => {},
+            'noisy-log': () => {
+              noise()
+              say(`\n⚠ ${message}\n`)
+              noise()
+            },
+            'failed-launch': () => {
+              launch('failed')
+              log(quota)
+              say(message)
+            },
+            'subagent-silent': () => {
+              launch('completed')
+              log(quota)
+            },
+            'subagent-woke-main': () => {
+              launch('completed')
+              log(quota.replace('map[quota', 'map[quotaResetDelay:2h1.5s quota'))
+              say(`\n⚠ ${message}\n`)
+              log(quota.replace('map[quota', 'map[quotaResetDelay:2h1.1s quota'))
+              say(`\n⚠ ${message}\n`)
+            },
+            'subagent-then-answer': () => {
+              launch('completed')
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+              say('The reviewer finished.')
+            },
+            'subagent-noisy-log': async () => {
+              launch('completed')
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+              await delay(200)
+              noise()
+              say('The reviewer finished.')
+            },
+            'subagent-other-error': () => {
+              launch('completed')
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+              log(warning)
+              say('The reviewer failed.')
+            },
+            'subagent-between-refusals': () => {
+              launch('completed')
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+              log(warning)
+              log(quota)
+              say(`\n⚠ ${message}\n`)
+            },
+            'subagent-ambiguous': () => {
+              launch('completed')
+              log(quota)
+              log(warning)
+              say('\n⚠ The request failed.\n')
+            },
+            'subagent-late-log': () => {
+              launch('completed')
+              say(`\n⚠ ${message}\n`)
+              say('The reviewer finished.')
+            },
+            'subagent-unmatched': () => {
+              launch('completed')
+              log(quota)
+              say(`\n⚠ agent executor error: ${warning}\n`)
+            },
+            'subagent-resumed': () => {
+              launch('completed', 'send_message')
+              log(quota)
+              say('The reviewer failed.')
+            },
+            // The delay lets the test queue a second prompt.
+            'start-swarm': async () => {
+              launch('completed', 'swarm')
+              await delay(1500)
+              say('Started.')
+            },
+            'start-subagent': async () => {
+              launch('completed')
+              await delay(1500)
+              say('Started.')
+            },
+            'earlier-subagent': () => {
+              log(quota)
+              say('Second answer.')
+            },
+            'subagent': () => {
+              launch('completed')
+              log(quota)
+              say('The reviewer failed.')
+            },
+          }
+          await cases[presented]()
+          respond({ stopReason: 'end_turn', ...(['unrecorded', 'late-silent'].includes(presented) ? {} : { usage }) })
+          if (['late-silent', 'subagent-late-log'].includes(presented)) {
+            await delay(200)
+            log(quota)
+          }
+
+          continue
+        }
+
         if (text.includes('fixture:hold-main-for-side')) {
           // Ending the main turn expires any side question still in progress.
           const deadline = Date.now() + 20_000
@@ -1062,6 +1226,9 @@ async function main() {
     // The worker can flush its last diagnostic when the ACP client finishes writing.
     if (interruptedPrompt?.compact && existsSync('compact-late-quota'))
       reportCompactQuota()
+    // A slow exit must still fit in the stop budget.
+    if (interruptedPrompt?.compact && existsSync('compact-completed'))
+      await delay(500)
   }
 }
 

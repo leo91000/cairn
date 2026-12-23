@@ -3256,6 +3256,164 @@ async fn a_literal_acp_warning_does_not_hide_the_later_provider_refusal() {
 }
 
 #[tokio::test]
+async fn presented_acp_warnings_report_the_logged_provider_error() {
+    for (case, code) in [
+        ("quota", "usage_limit_reached"),
+        ("after-literal", "usage_limit_reached"),
+        ("subagent-woke-main", "usage_limit_reached"),
+        ("subagent-then-answer", "usage_limit_reached"),
+        ("subagent-late-log", "usage_limit_reached"),
+        ("subagent-noisy-log", "usage_limit_reached"),
+        ("subagent-other-error", "usage_limit_reached"),
+        ("subagent-between-refusals", "usage_limit_reached"),
+        ("detailed", "antigravity_model_capacity"),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        let prompt = format!("fixture:acp-presented={case}");
+
+        let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", &prompt)).await;
+
+        assert_eq!(result.unwrap_err().code.as_deref(), Some(code), "{case}");
+        assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
+        let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+        assert_ne!(failure["error"]["requiresFreshInput"], true, "{case}");
+        let quota = code == "usage_limit_reached";
+        assert_eq!(cairn_installation::run_output::exhausted(failure), quota);
+        assert_eq!(failure["error"]["automaticRecovery"], !quota, "{case}");
+        if quota {
+            let reset = chrono::DateTime::parse_from_rfc3339("2030-11-28T08:35:49Z").unwrap();
+            assert_eq!(failure["error"]["providerReason"], "QUOTA_EXHAUSTED");
+            assert_eq!(failure["error"]["resetsAt"], reset.timestamp_millis());
+        }
+        // Only the literal warning is part of the answer.
+        let answers = completed(&events, "agent_message");
+        let shown: usize = answers
+            .iter()
+            .map(|item| text(item, "text").matches("You have exhausted").count())
+            .sum();
+        assert_eq!(shown, usize::from(case == "after-literal"), "{events:?}");
+    }
+}
+
+#[tokio::test]
+async fn unproven_acp_provider_errors_fail_closed() {
+    for case in [
+        "capped",
+        "unrecorded",
+        "unknown-format",
+        "silent",
+        "late-silent",
+        "failed-launch",
+        "subagent-silent",
+        "subagent-unmatched",
+        "subagent-ambiguous",
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        let prompt = format!("fixture:acp-presented={case}");
+
+        let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", &prompt)).await;
+
+        assert_eq!(
+            result.unwrap_err().code.as_deref(),
+            Some("antigravity_error"),
+            "{case}"
+        );
+        assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
+        let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+        assert_eq!(failure["error"]["requiresFreshInput"], true, "{case}");
+        assert_eq!(failure["error"]["automaticRecovery"], false, "{case}");
+        assert!(!cairn_installation::run_output::exhausted(failure));
+    }
+}
+
+#[tokio::test]
+async fn acp_answers_that_resemble_provider_warnings_complete() {
+    for (case, expected) in [
+        ("literal", "⚠ You have exhausted your quota on this model."),
+        (
+            "noisy-log",
+            "⚠ You have exhausted your quota on this model.",
+        ),
+        ("literal-then-tool", "All done."),
+        ("subagent", "The reviewer failed."),
+        ("subagent-resumed", "The reviewer failed."),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        let prompt = format!("fixture:acp-presented={case}");
+
+        let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", &prompt)).await;
+
+        assert!(result.is_ok(), "{case}: {result:?}");
+        assert!(!events.iter().any(|e| e["type"] == "turn.failed"));
+        let items: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "item.completed")
+            .map(|e| &e["item"])
+            .collect();
+        assert_eq!(text(items.last().unwrap(), "text").trim(), expected);
+        if case == "literal-then-tool" {
+            assert!(text(items[0], "text").contains("You have exhausted"));
+            assert_eq!(items[1]["type"], "command_execution");
+        }
+    }
+}
+
+#[tokio::test]
+async fn acp_subagents_that_outlive_a_prompt_explain_later_provider_errors() {
+    for (version, start, outlives) in [
+        ("1.6.2", "start-swarm", true),
+        ("1.5.21", "start-subagent", true),
+        ("1.6.2", "start-subagent", false),
+    ] {
+        let root = TempDir::new().unwrap();
+        let wrapper = root.path().join("agy-version.sh");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nCAIRN_AGY_FIXTURE_VERSION={version} exec '{}' \"$@\"\n",
+                common::fixture("antigravity-acp.mjs")
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let s = service_with(&root, &wrapper.to_string_lossy()).await;
+        connect(&s, "gemini", KEY).await;
+        let prompt = format!("fixture:acp-presented={start}");
+
+        let mut steered = false;
+        let (result, events) = run_with(&s, plan(&root, "gemini-4-neon-high", &prompt), |event| {
+            if event["type"] == "item.started" && !steered {
+                steered = true;
+                write_inbox(
+                    &root,
+                    &json!([{ "id": "steer", "text": "fixture:acp-presented=earlier-subagent" }]),
+                );
+            }
+        })
+        .await;
+
+        assert!(delivered(&events, "steer"), "{version} {start}: {events:?}");
+        if outlives {
+            result.unwrap();
+            let answers = completed(&events, "agent_message");
+            assert_eq!(text(answers.last().unwrap(), "text"), "Second answer.");
+        } else {
+            assert_eq!(
+                result.unwrap_err().code.as_deref(),
+                Some("antigravity_error"),
+                "{version} {start}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_oversized_acp_prompt_keeps_the_receipt_prepared() {
     let root = TempDir::new().unwrap();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
@@ -4259,7 +4417,9 @@ async fn gemini_server(
                 let quota = contents.contains("NATIVE-QUOTA")
                     && !contents.contains("Continue the interrupted request.")
                     && !contents.contains("Continue from the saved Antigravity conversation.");
-                let quota_after_tool = contents.contains("NATIVE-QUOTA-AFTER-TOOL");
+                let quota_after_subagent = contents.contains("NATIVE-QUOTA-AFTER-SUBAGENT");
+                let quota_after_tool =
+                    quota_after_subagent || contents.contains("NATIVE-QUOTA-AFTER-TOOL");
                 if quota && (!quota_after_tool || responses > 0) {
                     let message = if contents.contains("NATIVE-QUOTA-OVERSIZED") {
                         "é".repeat(75_000)
@@ -4309,7 +4469,12 @@ async fn gemini_server(
                 } else {
                     &[]
                 };
-                let part = if quota && quota_after_tool {
+                let part = if quota && quota_after_subagent {
+                    json!({ "functionCall": { "name": "invoke_subagent", "args": {
+                        "TypeName": "self", "Role": "Reviewer",
+                        "Prompt": "NATIVE-QUOTA Reply with the word reviewed.",
+                    } } })
+                } else if quota && quota_after_tool {
                     json!({ "functionCall": { "name": "run_command", "args": {
                         "CommandLine": "printf quota-fixture",
                         "WaitMsBeforeAsync": 3000,
@@ -5064,6 +5229,38 @@ async fn native_acp_reports_quota_after_a_tool_and_allows_explicit_resume() {
             && contents.contains("quota-fixture")
             && contents.matches("NATIVE-QUOTA-AFTER-TOOL").count() == 1
     }));
+}
+
+/// The failed child wakes the main agent, which then fails again.
+#[tokio::test]
+#[ignore = "requires an ACP-capable native Antigravity binary"]
+async fn native_acp_reports_quota_shared_with_a_subagent() {
+    let root = TempDir::new().unwrap();
+    let (url, requests, server) = gemini_server(root.path()).await;
+    let s = native_service(&root, Some(&url)).await;
+    connect(&s, "gemini", KEY).await;
+    let (model, slug) = native_model(&s).await;
+    let mut input = plan(&root, &slug, "NATIVE-QUOTA-AFTER-SUBAGENT Ask a reviewer.");
+    input["model"] = model.into();
+
+    let (result, events) = run(&s, input).await;
+
+    server.abort();
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("usage_limit_reached"),
+        "{events:?}"
+    );
+    let child = |request: &Value| {
+        let contents = request["contents"].to_string();
+        contents.contains("the word reviewed") && !contents.contains("AFTER-SUBAGENT")
+    };
+    assert!(requests.lock().unwrap().iter().any(child));
+    assert!(!events.iter().any(|e| e["type"] == "turn.completed"));
+    let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
+    let reset = chrono::DateTime::parse_from_rfc3339("2030-11-28T08:35:49Z").unwrap();
+    assert_eq!(failure["error"]["resetsAt"], reset.timestamp_millis());
+    assert_eq!(failure["error"]["automaticRecovery"], false);
 }
 
 #[tokio::test]

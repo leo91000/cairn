@@ -584,6 +584,12 @@ pub(super) fn normalize(
     error
 }
 
+pub(super) fn reports_quota(report: &str) -> bool {
+    let native = json!({ "short_error": report });
+    well_formed_acp_diagnostic(&native)
+        && diagnostic(&native, "", now())["code"] == "usage_limit_reached"
+}
+
 pub(super) fn well_formed_acp_diagnostic(value: &Value) -> bool {
     let report = text(value, "short_error");
     if report.len() > DIAGNOSTIC_TEXT_LIMIT {
