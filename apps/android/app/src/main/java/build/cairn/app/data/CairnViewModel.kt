@@ -219,6 +219,11 @@ internal constructor(
         }
     }
 
+    /** Sending again, even from another page, continues in the conversation already created. */
+    fun draftCreated(key: String, chatId: String) {
+        chatDrafts[key]?.let { chatDrafts[key] = it.copy(created = chatId) }
+    }
+
     /** Forgets the message just sent, whether or not its page is still open. */
     fun draftSent(key: String, text: String, open: Boolean) {
         val held = chatDrafts[key]?.takeIf { it.text.trim() == text } ?: return
@@ -231,6 +236,7 @@ internal constructor(
                 submissionId = "",
                 submissionKey = "",
                 page = held.page.takeIf { open }.orEmpty(),
+                created = null,
             )
         if (!open) sentDrafts++
     }
@@ -1360,6 +1366,8 @@ data class ChatDraft(
     val target: ConversationTarget? = null,
     /** The new conversation page that writes this draft; another one still open no longer does. */
     val page: String? = null,
+    /** The conversation already created for this first message, which has yet to reach it. */
+    val created: String? = null,
 ) {
     val kept
         get() = text.isNotBlank() || attachments.isNotEmpty()

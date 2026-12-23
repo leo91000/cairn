@@ -513,6 +513,7 @@ private fun WorkspaceApp(
         dockScroll.show()
         // The Fil is always below: opening it again would restore the page just left.
         if (target == "fil") {
+            if (nav.currentDestination?.route == "fil") return
             if (!nav.popBackStack("fil", inclusive = false, saveState = true)) nav.navigate("fil")
             return
         }

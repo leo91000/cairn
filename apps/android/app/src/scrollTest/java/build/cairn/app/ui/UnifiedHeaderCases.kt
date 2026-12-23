@@ -306,7 +306,7 @@ abstract class UnifiedHeaderCases {
                     choose = {},
                     diskWait = build.cairn.contracts.DiskWait(false, "Titan", "2.15"),
                 ) {
-                    RoundAction("Panneau de la conversation", CairnIcons.PanelRight) {}
+                    PanelAction("Designer", "designer", working = true) {}
                 }
             }
         }
@@ -394,7 +394,7 @@ abstract class UnifiedHeaderCases {
                     requester = ChatRequester("parent", "Bilan de la semaine"),
                     openRequester = { opened = it },
                 ) {
-                    RoundAction("Panneau de la conversation", CairnIcons.PanelRight) {}
+                    PanelAction("Designer", "designer", working = false) {}
                 }
             }
         }

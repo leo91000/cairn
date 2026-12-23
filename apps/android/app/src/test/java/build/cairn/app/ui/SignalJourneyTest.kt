@@ -141,6 +141,9 @@ class SignalJourneyTest {
         usableAgents: List<String>? = null,
         /** Holds the answer to a sent message until it opens. */
         accept: java.util.concurrent.CountDownLatch? = null,
+        /** How many messages the server refuses first. */
+        refused: java.util.concurrent.atomic.AtomicInteger =
+            java.util.concurrent.atomic.AtomicInteger(),
         body: (CairnViewModel) -> Unit,
     ) {
         // Only a member has a limited list of agents.
@@ -225,11 +228,14 @@ class SignalJourneyTest {
                             path.startsWith("/api/installations/fixture/api/chats/") &&
                                 path.endsWith("/messages") -> {
                                 accept?.await(30, TimeUnit.SECONDS)
-                                json(
-                                    wireJson.encodeToString(
-                                        ChatMessage(id = "00000000-0000-4000-8000-000000000089")
+                                if (refused.getAndDecrement() > 0)
+                                    json("""{"error":"Refusé"}""").setResponseCode(400)
+                                else
+                                    json(
+                                        wireJson.encodeToString(
+                                            ChatMessage(id = "00000000-0000-4000-8000-000000000089")
+                                        )
                                     )
-                                )
                             }
                             path == "/api/installations/fixture/api/accounts" ->
                                 json(
@@ -824,6 +830,50 @@ class SignalJourneyTest {
             waitTag("composer-target")
             compose.onNodeWithText("Déjà envoyé").assertDoesNotExist()
         }
+    }
+
+    @Test
+    fun `sending a kept message again stays in the conversation already created`() =
+        journey(refused = java.util.concurrent.atomic.AtomicInteger(1)) { vm ->
+            fun posts(end: String) =
+                calls.filter { it.first == "POST" && it.second.endsWith(end) }.map { it.third }
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            compose.onNode(hasSetTextAction()).performTextInput("À renvoyer")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            waitCall("POST", "/api/installations/fixture/api/chats/")
+            compose.waitUntil(15000) { compose.runOnIdle { !vm.state.value.busy } }
+            compose.onNodeWithContentDescription("Fermer").performClick()
+            waitTag("fil")
+
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitField("À renvoyer")
+            compose.onNodeWithContentDescription("Envoyer").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                posts("/messages").size == 2
+            }
+            assertEquals(1, posts("/api/chats").size)
+            val ids =
+                posts("/messages").map {
+                    wireJson.parseToJsonElement(it).jsonObject["id"]?.jsonPrimitive?.content
+                }
+            assertEquals(ids[0], ids[1])
+        }
+
+    @Test
+    fun `tapping the fil on the fil leaves it as it is`() = journey {
+        waitText("Choisir la pagination")
+        compose
+            .onNodeWithTag("fil-filters")
+            .onChildren()
+            .filterToOne(hasText("Récentes"))
+            .performClick()
+        waitText("Relecture de la PR")
+        repeat(2) { compose.onNodeWithContentDescription("Fil").performClick() }
+        compose.onNodeWithText("Relecture de la PR").assertExists()
+        compose.onNodeWithTag("fil-section-needs_you").assertDoesNotExist()
     }
 
     private fun kept(vm: CairnViewModel) = vm.chatDrafts.values.filter { it.kept }.map { it.text }

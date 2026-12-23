@@ -203,9 +203,10 @@ internal fun ChatPage(
             ?.let { it.readAt ?: it.execution?.finishedAt }
             ?.let { "chat:${chat.id}" to it },
     )
-    var createdId by rememberSaveable(id) { mutableStateOf<String?>(null) }
     val savedDraft = remember(draftKey) { vm.chatDrafts[draftKey] ?: ChatDraft() }
     val savedTarget = savedDraft.target?.takeIf { id == null && savedDraft.kept }
+    var createdId by
+        rememberSaveable(id) { mutableStateOf(savedDraft.created.takeIf { savedTarget != null }) }
     var agent by rememberSaveable(id) { mutableStateOf(savedTarget?.agent ?: initialAgent) }
     // The member's agents may load after the new conversation opened, and a kept message may be
     // meant for an agent deleted since.
@@ -338,6 +339,7 @@ internal fun ChatPage(
                     speed,
                     ConversationTarget(agent, project).takeIf { id == null },
                     page.takeIf { id == null },
+                    createdId.takeIf { id == null },
                 )
             // The last draft written comes last, so its place picks it up again.
             if (previous?.text != next.text || previous.target != next.target)
@@ -822,179 +824,188 @@ internal fun ChatPage(
     fun send(mode: String, plan: Boolean = planRequested, planApproval: PlanApproval? = null) {
         if (readOnly || noAgent) return
         vm.perform {
-            sendingDraft(draftKey) {
-                require(!plan || (planAllowed && planAvailable)) {
-                    "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Désactivez Plan pour une demande ordinaire."
-                }
-                val responding = active || delivery.sending.isNotEmpty()
-                val direct =
-                    editing == null &&
-                        !held &&
-                        (mode == "steer" || (!responding && pending.isEmpty()))
-                val chatId =
-                    id
-                        ?: createdId
-                        ?: api.createChat(
-                                CreateChatInput(
-                                    agentId = agent,
-                                    // A project deleted since is shown, and sent, as every project.
-                                    projectId =
-                                        project.takeIf { chosen ->
-                                            state.projects.any { it.id == chosen }
-                                        },
-                                )
-                            )
-                            .id
-                            .also {
-                                createdId = it
-                                Analytics.track(
-                                    "conversation_created",
-                                    mapOf(
-                                        "coding_agent" to chosenProvider,
-                                        "has_model" to model.isNotEmpty(),
-                                        "has_reasoning" to reasoning.isNotEmpty(),
-                                        "has_speed" to speed.isNotEmpty(),
-                                        "plan_mode" to plan,
-                                        "attachment_count" to attachments.size,
-                                        "project_count" to if (project.isNotEmpty()) 1 else 0,
-                                        "source" to "composer",
-                                    ),
-                                )
-                            }
-                for (entry in attachments.toList()) if (
-                    entry.localPath != null && entry.attachment.chatId != chatId
-                ) {
-                    val key = entry.attachment.id
-                    uploadErrors.remove(key)
-                    uploadProgress[key] = 0f
-                    val uploaded =
-                        try {
-                            api.upload(
-                                "/chats/${segment(chatId)}/attachments/${segment(key)}?name=${segment(entry.attachment.name)}",
-                                File(entry.localPath),
-                            ) {
-                                uploadProgress[key] = it
-                            }
-                        } catch (e: Exception) {
-                            if (e !is kotlinx.coroutines.CancellationException)
-                                uploadErrors[key] = e.message ?: "Réseau indisponible"
-                            throw e
-                        } finally {
-                            uploadProgress.remove(key)
-                        }
-                    attachments = attachments.map {
-                        if (it.attachment.id == uploaded.id) it.copy(attachment = uploaded) else it
+            try {
+                sendingDraft(draftKey) {
+                    require(!plan || (planAllowed && planAvailable)) {
+                        "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Désactivez Plan pour une demande ordinaire."
                     }
-                }
-                // Keep inheritance live; only explicit choices override the next turn.
-                val selectedModel = model
-                val selectedReasoning = reasoning
-                val selectedSpeed = speed
-                val content =
-                    EditChatMessage(
-                        text =
-                            if (planApproval != null) "Implémente le plan que tu as proposé."
-                            else draft.trim(),
-                        mode = mode,
-                        provider = chosenProvider,
-                        model = selectedModel,
-                        reasoning = selectedReasoning,
-                        plan = plan,
-                        speed = selectedSpeed,
-                        attachmentIds = attachments.map { it.attachment.id },
-                    )
-                val key =
-                    "$chatId/${editing.orEmpty()}/${wireJson.encodeToJsonElement(content)}/$planApproval"
-                if (key != submissionKey) {
-                    submissionKey = key
-                    submissionId = UUID.randomUUID().toString()
-                }
-                if (editing == null)
-                    outgoing =
-                        ChatMessage(
-                            id = submissionId,
-                            chatId = chatId,
-                            text = content.text,
+                    val responding = active || delivery.sending.isNotEmpty()
+                    val direct =
+                        editing == null &&
+                            !held &&
+                            (mode == "steer" || (!responding && pending.isEmpty()))
+                    val chatId =
+                        id
+                            ?: createdId
+                            ?: api.createChat(
+                                    CreateChatInput(
+                                        agentId = agent,
+                                        // A project deleted since is shown, and sent, as every
+                                        // project.
+                                        projectId =
+                                            project.takeIf { chosen ->
+                                                state.projects.any { it.id == chosen }
+                                            },
+                                    )
+                                )
+                                .id
+                                .also {
+                                    createdId = it
+                                    vm.draftCreated(draftKey, it)
+                                    Analytics.track(
+                                        "conversation_created",
+                                        mapOf(
+                                            "coding_agent" to chosenProvider,
+                                            "has_model" to model.isNotEmpty(),
+                                            "has_reasoning" to reasoning.isNotEmpty(),
+                                            "has_speed" to speed.isNotEmpty(),
+                                            "plan_mode" to plan,
+                                            "attachment_count" to attachments.size,
+                                            "project_count" to if (project.isNotEmpty()) 1 else 0,
+                                            "source" to "composer",
+                                        ),
+                                    )
+                                }
+                    for (entry in attachments.toList()) if (
+                        entry.localPath != null && entry.attachment.chatId != chatId
+                    ) {
+                        val key = entry.attachment.id
+                        uploadErrors.remove(key)
+                        uploadProgress[key] = 0f
+                        val uploaded =
+                            try {
+                                api.upload(
+                                    "/chats/${segment(chatId)}/attachments/${segment(key)}?name=${segment(entry.attachment.name)}",
+                                    File(entry.localPath),
+                                ) {
+                                    uploadProgress[key] = it
+                                }
+                            } catch (e: Exception) {
+                                if (e !is kotlinx.coroutines.CancellationException)
+                                    uploadErrors[key] = e.message ?: "Réseau indisponible"
+                                throw e
+                            } finally {
+                                uploadProgress.remove(key)
+                            }
+                        attachments = attachments.map {
+                            if (it.attachment.id == uploaded.id) it.copy(attachment = uploaded)
+                            else it
+                        }
+                    }
+                    // Keep inheritance live; only explicit choices override the next turn.
+                    val selectedModel = model
+                    val selectedReasoning = reasoning
+                    val selectedSpeed = speed
+                    val content =
+                        EditChatMessage(
+                            text =
+                                if (planApproval != null) "Implémente le plan que tu as proposé."
+                                else draft.trim(),
+                            mode = mode,
+                            provider = chosenProvider,
                             model = selectedModel,
                             reasoning = selectedReasoning,
-                            mode = mode,
-                            status = "sending",
-                            createdAt = System.currentTimeMillis(),
-                            attachments = attachments.map { it.attachment },
-                            provider = chosenProvider,
                             plan = plan,
                             speed = selectedSpeed,
+                            attachmentIds = attachments.map { it.attachment.id },
                         )
-                if (direct && id != null && isLive()) sendFlights.launch(submissionId)
-                val resumes = editing == null && resumesOnSend
-                try {
-                    val edited = editing
-                    if (edited == null) {
-                        val messageId = submissionId
-                        api.sendChatMessage(
-                            SendChatMessageInput(
-                                chatId = chatId,
-                                message =
-                                    ChatMessageInput(
-                                        id = messageId,
-                                        text = content.text,
-                                        mode = content.mode,
-                                        provider = content.provider,
-                                        model = content.model,
-                                        reasoning = content.reasoning,
-                                        plan = content.plan == true,
-                                        planApproval = planApproval,
-                                        speed = content.speed.orEmpty(),
-                                        attachmentIds = content.attachmentIds,
-                                    ),
-                            )
-                        )
-                        Analytics.client.turnSent(chatId, messageId)
-                        acceptedMessage = messageId
-                        Analytics.track(
-                            "conversation_message_sent",
-                            mapOf(
-                                "coding_agent" to chosenProvider,
-                                "mode" to if (direct && mode != "steer") "send" else mode,
-                                "plan_mode" to plan,
-                                "attachment_count" to attachments.size,
-                                "plan_approval" to (planApproval != null),
-                            ),
-                        )
-                    } else
-                        api.editChatMessage(
-                            EditChatMessageInput(
-                                chatId = chatId,
-                                messageId = edited,
-                                message = content,
-                            )
-                        )
-                    if (resumes)
-                        api.setChatPaused(SetChatPausedInput(chatId = chatId, paused = false))
-                } catch (e: Exception) {
-                    outgoing = null
-                    if (planApproval != null && e is ApiException && e.status == 409) {
-                        submissionKey = ""
-                        submissionId = ""
-                        live.reconnect()
+                    val key =
+                        "$chatId/${editing.orEmpty()}/${wireJson.encodeToJsonElement(content)}/$planApproval"
+                    if (key != submissionKey) {
+                        submissionKey = key
+                        submissionId = UUID.randomUUID().toString()
                     }
-                    throw e
-                }
-                if (planApproval == null) vm.draftSent(draftKey, content.text, open.get())
-                clearDraft()
-                if (id == null) {
-                    // Plan mode follows the first message into the conversation it created.
-                    if (plan) vm.chatDrafts[chatId] = ChatDraft(plan = true)
-                    outgoing?.let {
-                        val now = System.currentTimeMillis()
-                        vm.firstMessages.values.removeAll {
-                            now - it.openedAt > FIRST_MESSAGE_HANDOFF_MS
+                    if (editing == null)
+                        outgoing =
+                            ChatMessage(
+                                id = submissionId,
+                                chatId = chatId,
+                                text = content.text,
+                                model = selectedModel,
+                                reasoning = selectedReasoning,
+                                mode = mode,
+                                status = "sending",
+                                createdAt = System.currentTimeMillis(),
+                                attachments = attachments.map { it.attachment },
+                                provider = chosenProvider,
+                                plan = plan,
+                                speed = selectedSpeed,
+                            )
+                    if (direct && id != null && isLive()) sendFlights.launch(submissionId)
+                    val resumes = editing == null && resumesOnSend
+                    try {
+                        val edited = editing
+                        if (edited == null) {
+                            val messageId = submissionId
+                            api.sendChatMessage(
+                                SendChatMessageInput(
+                                    chatId = chatId,
+                                    message =
+                                        ChatMessageInput(
+                                            id = messageId,
+                                            text = content.text,
+                                            mode = content.mode,
+                                            provider = content.provider,
+                                            model = content.model,
+                                            reasoning = content.reasoning,
+                                            plan = content.plan == true,
+                                            planApproval = planApproval,
+                                            speed = content.speed.orEmpty(),
+                                            attachmentIds = content.attachmentIds,
+                                        ),
+                                )
+                            )
+                            Analytics.client.turnSent(chatId, messageId)
+                            acceptedMessage = messageId
+                            Analytics.track(
+                                "conversation_message_sent",
+                                mapOf(
+                                    "coding_agent" to chosenProvider,
+                                    "mode" to if (direct && mode != "steer") "send" else mode,
+                                    "plan_mode" to plan,
+                                    "attachment_count" to attachments.size,
+                                    "plan_approval" to (planApproval != null),
+                                ),
+                            )
+                        } else
+                            api.editChatMessage(
+                                EditChatMessageInput(
+                                    chatId = chatId,
+                                    messageId = edited,
+                                    message = content,
+                                )
+                            )
+                        if (resumes)
+                            api.setChatPaused(SetChatPausedInput(chatId = chatId, paused = false))
+                    } catch (e: Exception) {
+                        outgoing = null
+                        if (planApproval != null && e is ApiException && e.status == 409) {
+                            submissionKey = ""
+                            submissionId = ""
+                            live.reconnect()
                         }
-                        vm.firstMessages[chatId] = FirstMessage(it, now)
+                        throw e
                     }
-                    // Closed meanwhile: the reader stays where they went.
-                    if (open.get()) openChat(chatId)
+                    if (planApproval == null) vm.draftSent(draftKey, content.text, open.get())
+                    clearDraft()
+                    if (id == null) {
+                        // Plan mode follows the first message into the conversation it created.
+                        if (plan) vm.chatDrafts[chatId] = ChatDraft(plan = true)
+                        outgoing?.let {
+                            val now = System.currentTimeMillis()
+                            vm.firstMessages.values.removeAll {
+                                now - it.openedAt > FIRST_MESSAGE_HANDOFF_MS
+                            }
+                            vm.firstMessages[chatId] = FirstMessage(it, now)
+                        }
+                        // Closed meanwhile: the reader stays where they went.
+                        if (open.get()) openChat(chatId)
+                    }
                 }
+            } catch (e: ApiException) {
+                // The conversation created for it was deleted since: sending again makes another.
+                if (id == null && e.status == 404) createdId = null
+                throw e
             }
         }
     }
