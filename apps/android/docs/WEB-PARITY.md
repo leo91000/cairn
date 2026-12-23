@@ -879,7 +879,7 @@ passkey, or resume a change by itself:
   refused one takes a tap, since each try counts. « Coller le code » reads the clipboard only
   when tapped.
 - The address and the method of the last sign-in stay on the device after signing out, to
-  offer the same way back in. « Autre compte » forgets them. No credential is kept.
+  offer the same way back in. A passkey stays offered beside it. « Autre compte » forgets them. No credential is kept.
 - While GitHub is open in the browser, a page waits for it. Its link works once, so
   « Rouvrir GitHub » starts the sign-in over.
 - After a sign-in with a code, a passkey is proposed when the server supports them and

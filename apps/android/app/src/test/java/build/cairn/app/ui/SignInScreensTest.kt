@@ -104,9 +104,17 @@ class SignInScreensTest {
                         signedIn = true
                         json(session).addHeader("Set-Cookie", "cairn_session=a; Path=/; HttpOnly")
                     } else json("""{"pending":true}""")
+                "/account/passkeys/login/start" ->
+                    json("""{"challenge":"c","options":{"publicKey":{}}}""")
+                "/account/passkeys/login/finish" -> {
+                    signedIn = true
+                    json(session).addHeader("Set-Cookie", "cairn_session=a; Path=/; HttpOnly")
+                }
+                "/account/passkeys/register/finish" -> json("{}")
                 "/account/passkeys/register/start" ->
                     if (!reachable)
                         MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+                    else if (proven) json("""{"challenge":"c","options":{"publicKey":{}}}""")
                     else refused(403, "Confirm your identity before continuing")
                 "/installations" -> json(installations)
                 else -> MockResponse().setResponseCode(404).setBody("{}")
@@ -119,9 +127,9 @@ class SignInScreensTest {
 
         override suspend fun google(clientId: String, nonce: String) = error("unused")
 
-        override suspend fun authenticatePasskey(options: String) = error("unused")
+        override suspend fun authenticatePasskey(options: String) = """{"id":"key"}"""
 
-        override suspend fun createPasskey(options: String) = error("unused")
+        override suspend fun createPasskey(options: String) = """{"id":"key"}"""
 
         override fun openGitHub(url: String) {
             opened += url
@@ -291,6 +299,26 @@ class SignInScreensTest {
         }
 
     @Test
+    fun aPasskeyJustCreatedSignsInTheNextTime() =
+        journey(Beacon().apply { passkeys = true }) { beacon, vm ->
+            shown(hasContentDescription("Continuer avec une passkey"))
+            askForACode()
+            codeField.performTextInput("12345678")
+            shown(hasText("Créer ma passkey") and isEnabled())
+            compose.onNodeWithText("Créer ma passkey").performClick()
+            shown(hasText("Où vont travailler vos agents ?"))
+            assertEquals(1, beacon.sent("/account/passkeys/register/finish").size)
+
+            beacon.signedIn = false
+            until { !vm.state.value.busy }
+            compose.runOnIdle { vm.perform { logout() } }
+            shown(hasText("Utiliser une passkey") and isEnabled())
+            compose.onNodeWithText("Utiliser une passkey").performScrollTo().performClick()
+            shown(hasText("Où vont travailler vos agents ?"))
+            assertEquals(1, beacon.sent("/account/passkeys/login/finish").size)
+        }
+
+    @Test
     fun aPasskeyThatCannotBeCreatedSaysWhy() =
         journey(
             Beacon().apply {
@@ -311,6 +339,7 @@ class SignInScreensTest {
 
             // Later on, the code no longer vouches for the account.
             beacon.reachable = true
+            beacon.proven = false
             until { !vm.state.value.busy }
             compose.onNodeWithText("Créer ma passkey").performClick()
             until { vm.passkeyOffer.value == null }

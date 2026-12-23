@@ -908,6 +908,8 @@ internal constructor(
     suspend fun declinePasskey() {
         val account = passkeyOffer.value ?: return
         preferences.declinePasskey(state.value.origin, account)
+        // A failed attempt was told on that page.
+        clearNotice()
         closePasskeyOffer()
     }
 

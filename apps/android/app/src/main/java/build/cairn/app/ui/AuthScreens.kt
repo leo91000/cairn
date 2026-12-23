@@ -346,6 +346,7 @@ internal fun LoginScreen(vm: CairnViewModel, state: Workspace) {
                 state,
                 last.value,
                 last.value.provider?.takeIf(options::offers),
+                passkey = options.offers(AccountProvider.Passkey),
                 signIn = { vm.perform { signIn(it, credentials) } },
                 cancel = vm::cancelSignIn,
                 requestCode = { requestCode(last.value.email) },
@@ -603,6 +604,8 @@ private fun ReturningStep(
     last: LastSignIn,
     /** Null for a code by e-mail, or when this server no longer offers the provider. */
     provider: AccountProvider?,
+    /** Offered whatever came last: one may have been created since. */
+    passkey: Boolean,
     signIn: (AccountProvider) -> Unit,
     cancel: () -> Unit,
     requestCode: () -> Unit,
@@ -652,6 +655,15 @@ private fun ReturningStep(
                     !state.busy,
                 ) {
                     signIn(provider)
+                }
+            if (passkey && provider != AccountProvider.Passkey)
+                SideAction(
+                    "Utiliser une passkey",
+                    Modifier.fillMaxWidth(),
+                    CairnIcons.Key,
+                    !state.busy,
+                ) {
+                    signIn(AccountProvider.Passkey)
                 }
             if (provider != null)
                 SideAction(
