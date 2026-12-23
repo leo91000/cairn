@@ -121,7 +121,6 @@ fun ArtifactsPanel(
     var checked by remember(chatId) { mutableStateOf(emptySet<String>()) }
     // The live list can become empty before the disk cleanup response arrives.
     var pending by remember { mutableStateOf(emptyList<Deliverable>()) }
-    val selected = latest.filter { it.id in checked }
     val kinds = remember(latest) { latest.groupingBy(::artifactKind).eachCount() }
     val shownKind = kind?.takeIf { it in kinds }
     val groups =
@@ -131,6 +130,8 @@ fun ArtifactsPanel(
                 "${it.title} ${it.name} ${it.group}".contains(term, true)
             }
             .groupBy { it.group }
+    // Deleting is final: it never takes a file the search or the filter hides.
+    val selected = groups.values.flatten().filter { it.id in checked }
 
     Column(
         Modifier.fillMaxSize().padding(horizontal = 18.dp),
@@ -221,12 +222,15 @@ fun ArtifactsPanel(
                     item(key = "sent", span = { GridItemSpan(maxLineSpan) }) {
                         Column {
                             SignalSection("Pièces jointes envoyées", sent.size)
+                            // Images already fold into their own mosaic.
+                            val (images, others) =
+                                sent.partition { it.family == AttachmentFamily.IMAGE }
                             MessageAttachments(
                                 vm,
-                                if (allSent) sent else sent.take(SENT_SHOWN),
+                                images + if (allSent) others else others.take(SENT_SHOWN),
                                 alignment = Alignment.Start,
                             )
-                            if (!allSent && sent.size > SENT_SHOWN)
+                            if (!allSent && others.size > SENT_SHOWN)
                                 TextButton({ allSent = true }) {
                                     Text("Tout afficher (${sent.size})")
                                 }

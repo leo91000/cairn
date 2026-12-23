@@ -77,6 +77,7 @@ internal fun ConversationList(
             open,
             openConnections,
             keepsFolding = false,
+            searching = term.isNotEmpty(),
         )
     val list = rememberLazyListState()
     var choosingProject by rememberSaveable { mutableStateOf(false) }
@@ -121,7 +122,7 @@ internal fun ConversationList(
             ) {
                 item(key = "header") {
                     Column {
-                        if (browser.sections.size > 1)
+                        if (browser.sections.size > 1 && term.isEmpty())
                             CompositionLocalProvider(LocalBringIntoViewSpec provides original) {
                                 FilFilters(browser.sections, browser.filter, browser.choose)
                             }

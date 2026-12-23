@@ -412,6 +412,52 @@ abstract class UnifiedHeaderCases {
     }
 
     @Test
+    fun aSearchLooksPastTheChosenSectionThenGivesItBack() {
+        MockWebServer().use { server ->
+            val vm = fixture(server)
+            val running =
+                chat.copy(
+                    id = "running",
+                    title = "Vérification de la release",
+                    status = "running",
+                    execution =
+                        ConversationExecution(
+                            chatId = "running",
+                            status = "running",
+                            startedAt = now - 60_000,
+                        ),
+                )
+            compose.setContent {
+                CairnTheme {
+                    ConversationList(
+                        vm,
+                        Workspace(),
+                        listOf(chat, running),
+                        null,
+                        null,
+                        open = {},
+                        create = {},
+                        navigate = {},
+                    )
+                }
+            }
+            val recent =
+                compose.onNode(
+                    hasText("Récentes", substring = true) and
+                        hasAnyAncestor(hasTestTag("fil-filters"))
+                )
+            recent.performClick().assertIsSelected()
+            compose.onNodeWithText(running.title).assertDoesNotExist()
+            compose.onNodeWithContentDescription("Rechercher une conversation").performClick()
+            compose.onNode(hasSetTextAction()).performTextInput("vérification")
+            compose.onNodeWithText(running.title).assertExists()
+            compose.onNodeWithContentDescription("Fermer la recherche").performClick()
+            recent.assertIsSelected()
+            compose.onNodeWithText(running.title).assertDoesNotExist()
+        }
+    }
+
+    @Test
     fun drawerHeaderKeepsPressesFromTheRowsBehindIt() {
         MockWebServer().use { server ->
             val vm = fixture(server)

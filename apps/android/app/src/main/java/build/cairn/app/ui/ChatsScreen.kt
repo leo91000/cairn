@@ -1596,6 +1596,7 @@ internal fun ChatPage(
                         loadFailed = live.olderError != null,
                         oldest = live.oldest,
                         load = loadOlder,
+                        ready = positionReady,
                         close = { panelOpen = false },
                         latest = { follow = true },
                         jump = { key ->
@@ -1647,8 +1648,7 @@ internal fun ChatPage(
                                         }
                                     }
                                 // Resuming needs access; reading and stopping do not. After a Stop
-                                // or
-                                // failure with nothing waiting, the next message resumes the
+                                // or failure with nothing waiting, the next message resumes the
                                 // conversation, as on the web.
                                 if (chat != null && !(readOnly && chat.paused) && !resumesOnSend)
                                     addTile(

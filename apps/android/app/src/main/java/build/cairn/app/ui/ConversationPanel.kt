@@ -74,6 +74,8 @@ internal fun ConversationPanel(
     /** The oldest loaded position, which changes with each page even when it holds no message. */
     oldest: Long,
     load: () -> Unit,
+    /** False until the reader's place is restored: a page added before would shift it. */
+    ready: Boolean = true,
     close: () -> Unit,
     jump: (String) -> Unit,
     rename: (() -> Unit)? = null,
@@ -197,6 +199,7 @@ internal fun ConversationPanel(
                                 loading,
                                 loadFailed,
                                 oldest,
+                                ready,
                                 load,
                                 jump = { key -> dismiss { currentJump(key) } },
                                 latest = { dismiss { currentLatest() } },
@@ -226,6 +229,7 @@ private fun PanelMessages(
     loading: Boolean,
     failed: Boolean,
     oldest: Long,
+    ready: Boolean,
     load: () -> Unit,
     jump: (String) -> Unit,
     latest: () -> Unit,
@@ -251,7 +255,7 @@ private fun PanelMessages(
     // A fast page can arrive before its loading state shows, so the boundary restarts this too.
     // Each page also downloads the replies: after a few without any message, wait to be asked.
     var barren by remember(prompts.size) { mutableIntStateOf(0) }
-    val automatic = !failed && !searching && barren < BARREN_PAGES
+    val automatic = ready && !failed && !searching && barren < BARREN_PAGES
     LaunchedEffect(list, more, loading, automatic, oldest) {
         if (!more || loading || !automatic) return@LaunchedEffect
         snapshotFlow {
@@ -306,7 +310,7 @@ private fun PanelMessages(
                 if (more)
                     item(key = "more") {
                         when {
-                            loading || automatic ->
+                            loading || automatic || !ready ->
                                 Box(
                                     Modifier.fillMaxWidth().padding(16.dp),
                                     contentAlignment = Alignment.Center,

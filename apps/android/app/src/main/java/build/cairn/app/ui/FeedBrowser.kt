@@ -43,6 +43,8 @@ internal fun rememberFeedBrowser(
     openConnections: () -> Unit,
     /** The Fil keeps its folded sections; a drawer opens with all of them unfolded. */
     keepsFolding: Boolean = true,
+    /** A search looks into every section: the chosen one comes back with the whole list. */
+    searching: Boolean = false,
 ): FeedBrowser {
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -68,10 +70,10 @@ internal fun rememberFeedBrowser(
     val sections = remember(feed) { feed.sections }
     val depths = remember(feed) { threadFeed(feed.all).associate { it.item.key to it.depth } }
     // A chip leaves with its last conversation: the whole list comes back.
-    val filter = sections.find { it.kind.name == filterName }?.kind
+    val filter = sections.find { it.kind.name == filterName }?.kind?.takeUnless { searching }
     // It would otherwise narrow the list again, unasked, when such a conversation returns.
-    LaunchedEffect(chats != null, filter) {
-        if (chats != null && filter == null) filterName = null
+    LaunchedEffect(chats != null, searching, filter) {
+        if (chats != null && !searching && filter == null) filterName = null
     }
     val context = LocalContext.current
     val preferences =

@@ -416,6 +416,39 @@ class ConversationPanelTest {
     }
 
     @Test
+    fun nothingLoadsBeforeTheReadersPlaceIsRestored() {
+        var ready by mutableStateOf(false)
+        var loads = 0
+        compose.setContent {
+            MaterialTheme {
+                ConversationPanel(
+                    "Titre",
+                    "Prêt",
+                    "Nova",
+                    "nova",
+                    false,
+                    false,
+                    timeline = listOf(prompt(1, "Demande 1", 1000L)),
+                    more = loads == 0,
+                    loading = false,
+                    loadFailed = false,
+                    oldest = 1,
+                    load = { loads++ },
+                    ready = ready,
+                    close = {},
+                    jump = {},
+                )
+            }
+        }
+        compose.openPanelTab("Messages 1+")
+        compose.waitForIdle()
+        assertEquals(0, loads)
+        compose.runOnIdle { ready = true }
+        compose.waitForIdle()
+        assertTrue("Nothing loads once ready", loads > 0)
+    }
+
+    @Test
     fun aFailedLoadWaitsForARetry() {
         var loads = 0
         show(more = true, failed = true, load = { loads++ })

@@ -328,6 +328,15 @@ class ArtifactSwipeTest {
             compose.onNodeWithText(files[0].name).assertDoesNotExist()
             compose.onNodeWithText("Tous").performClick()
             compose.onNodeWithText("Pièces jointes envoyées").assertExists()
+
+            // Deleting never takes a chosen file that a filter hides.
+            compose.onNodeWithText("Sélectionner").performClick()
+            compose.onNodeWithText(files[0].name).performClick()
+            compose.onNodeWithText("Supprimer (1)").assertExists()
+            compose.onNodeWithText("Documents").performClick()
+            compose.onNodeWithText("Supprimer (0)").assertIsNotEnabled()
+            compose.onNodeWithText("Tous").performClick()
+            compose.onNodeWithText("Supprimer (1)").assertExists()
         }
 
     @Test

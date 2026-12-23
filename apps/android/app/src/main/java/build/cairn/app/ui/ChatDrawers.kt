@@ -27,6 +27,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.dismiss as dismissAction
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
@@ -190,6 +191,7 @@ internal fun ChatDrawer(
                     ) {
                         dismiss {}
                     }
+                    .semantics { contentDescription = "Revenir à la conversation" }
             )
             Surface(
                 modifier =
