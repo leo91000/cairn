@@ -8,6 +8,7 @@ use crate::{
     error::{Error, Result},
     plugins::run_credentials::RunCredentials,
     process::{Environment, bounded_output, command},
+    project_archives::Checkout,
     service::isolated,
     skills::{private_dir, workspace},
     validation::text,
@@ -16,7 +17,7 @@ use serde_json::Value;
 use std::{path::Path, time::Duration};
 
 /// Provider state a repository must never contribute to a seed.
-pub(super) const PRIVATE_STATE: [&str; 2] = [".codex", ".agents/skills"];
+pub(crate) const PRIVATE_STATE: [&str; 2] = [".codex", ".agents/skills"];
 
 pub(super) async fn git(args: Vec<String>, timeout: u64) -> Result<String> {
     let mut env = std::env::vars().collect::<Environment>();
@@ -145,6 +146,9 @@ pub(super) struct ProjectContext<'a> {
     pub(super) config: &'a Config,
     pub(super) seed: Option<&'a super::UnpublishedSeed>,
     pub(super) authorization: Option<&'a crate::plugins::run_credentials::Authorization>,
+    /// Keep a cached project as its archive. The caller must expand it for any
+    /// reader of the files.
+    pub(super) pin_archive: bool,
 }
 
 impl ProjectContext<'_> {
@@ -198,23 +202,30 @@ pub(super) async fn prepare_project(
         WorkspaceKind::Copy
     } else if is_isolated || project["sourceMode"] != "local" {
         let access = credentials.fetch_for(project);
-        let cached = if !is_isolated {
-            false
-        } else if let Some(authorization) = context.authorization {
-            crate::project_archives::checkout_authorized(
+        let checkout = if is_isolated {
+            crate::project_archives::checkout(
                 &source,
                 &target,
                 project,
                 config,
                 access,
-                Some(authorization),
+                context.authorization,
+                context.pin_archive,
             )
             .await?
         } else {
-            crate::project_archives::checkout(&source, &target, project, config, access).await?
+            Checkout::Unavailable
         };
         context.recheck().await?;
-        if !cached {
+        if let Checkout::Pinned { revision } = checkout {
+            return Ok(Workspace {
+                project_id,
+                path: target,
+                kind: WorkspaceKind::Clone,
+                revision: Some(revision),
+            });
+        }
+        if checkout == Checkout::Unavailable {
             crate::project_git::clone_authorized(&source, &target, project, config, access, || {
                 context.recheck()
             })
@@ -289,6 +300,7 @@ pub(super) async fn seed(
             config,
             seed: None,
             authorization: None,
+            pin_archive: false,
         },
         root,
         credentials,
@@ -311,6 +323,7 @@ pub(super) async fn seed_authorized(
             config,
             seed: None,
             authorization: Some(authorization),
+            pin_archive: false,
         },
         root,
         credentials,

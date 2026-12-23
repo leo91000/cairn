@@ -5,7 +5,7 @@ use crate::{config::Config, plugins::run_credentials::GitAccess, service::Servic
 use axum::{body::Body, response::Response};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-async fn latest(config: &Config, project: &Value) -> Result<Option<Archive>> {
+async fn recorded(config: &Config, project: &Value) -> Result<Option<seed::Recorded>> {
     let path = config
         .data_dir
         .join("project-archives")
@@ -16,16 +16,23 @@ async fn latest(config: &Config, project: &Value) -> Result<Option<Archive>> {
         Err(error) => return Err(error.into()),
     };
     // A damaged disposable index is a cache miss, not a lease/preparation failure.
-    let Ok(descriptor) = serde_json::from_slice::<Archive>(&bytes) else {
+    let Ok(recorded) = serde_json::from_slice::<seed::Recorded>(&bytes) else {
         return Ok(None);
     };
+    let descriptor = &recorded.archive;
     if descriptor.validate().is_err()
         || descriptor.key != key(project)
         || descriptor.project_id != text(project, "id")
     {
         return Ok(None);
     }
-    Ok(Some(descriptor))
+    Ok(Some(recorded))
+}
+
+async fn latest(config: &Config, project: &Value) -> Result<Option<Archive>> {
+    Ok(recorded(config, project)
+        .await?
+        .map(|recorded| recorded.archive))
 }
 
 /// The index and content-addressed ZIP are published by atomic rename. If
@@ -36,13 +43,13 @@ async fn open_published(
     project: &Value,
     revision: &str,
     origin_hash: Option<&str>,
-) -> Result<Option<(Archive, std::fs::File)>> {
-    if let Some(descriptor) = latest(config, project).await?
-        && descriptor.revision == revision
-        && descriptor.origin_hash.as_deref() == origin_hash
-        && let Some(file) = cached(&config.data_dir, &descriptor).await?
+) -> Result<Option<(seed::Recorded, std::fs::File)>> {
+    if let Some(recorded) = recorded(config, project).await?
+        && recorded.archive.revision == revision
+        && recorded.archive.origin_hash.as_deref() == origin_hash
+        && let Some(file) = cached(&config.data_dir, &recorded.archive).await?
     {
-        return Ok(Some((descriptor, file)));
+        return Ok(Some((recorded, file)));
     }
     Ok(None)
 }
@@ -75,16 +82,16 @@ async fn build_authorized(
         .map(|origin| blake3::hash(origin.as_bytes()).to_hex().to_string());
     let lookup = || open_published(config, project, revision, origin_hash.as_deref());
     recheck().await?;
-    if let Some(hit) = lookup().await? {
+    if let Some((recorded, file)) = lookup().await? {
         recheck().await?;
-        return Ok(hit);
+        return Ok((recorded.archive, file));
     }
 
     let _guard = lock().lock().await;
     recheck().await?;
-    if let Some(hit) = lookup().await? {
+    if let Some((recorded, file)) = lookup().await? {
         recheck().await?;
-        return Ok(hit);
+        return Ok((recorded.archive, file));
     }
 
     recheck().await?;
@@ -100,6 +107,7 @@ async fn build_authorized(
         .await
         .map_err(Error::internal)??;
     let (hash, bytes) = fingerprint(temp.reopen()?).await?;
+    let contents = seed::contents(temp.reopen()?).await?;
     let descriptor = Archive {
         project_id: text(project, "id").into(),
         revision: revision.into(),
@@ -117,7 +125,10 @@ async fn build_authorized(
     recheck().await?;
     crate::native::atomic_write(
         &root.join(format!("{}.json", descriptor.key)),
-        &serde_json::to_vec(&descriptor)?,
+        &serde_json::to_vec(&seed::Recorded {
+            archive: descriptor.clone(),
+            contents: Some(contents),
+        })?,
     )
     .await?;
     recheck().await?;
@@ -127,26 +138,31 @@ async fn build_authorized(
     Ok((descriptor, file))
 }
 
+/// How the shared cache provided a new checkout.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Checkout {
+    /// The project has no remote to resolve; the caller copies its source.
+    Unavailable,
+    /// The project files are in the target directory.
+    Tree,
+    /// Only the archive of this revision is held for the run.
+    Pinned { revision: String },
+}
+
 /// Authoritatively resolve the remote on every new checkout. A cache hit never
 /// replaces current Git authorization or silently falls back to a stale branch.
+///
+/// With `pin_archive`, a hit links the archive into the run and leaves the
+/// target absent. A miss always produces the tree it cloned.
 pub(crate) async fn checkout(
     source: &Path,
     target: &Path,
     project: &Value,
     config: &Config,
     credentials: &[GitAccess],
-) -> Result<bool> {
-    checkout_authorized(source, target, project, config, credentials, None).await
-}
-
-pub(crate) async fn checkout_authorized(
-    source: &Path,
-    target: &Path,
-    project: &Value,
-    config: &Config,
-    credentials: &[GitAccess],
     authorization: Option<&crate::plugins::run_credentials::Authorization>,
-) -> Result<bool> {
+    pin_archive: bool,
+) -> Result<Checkout> {
     let recheck = || async {
         if let Some(authorization) = authorization {
             authorization.recheck().await?;
@@ -155,7 +171,7 @@ pub(crate) async fn checkout_authorized(
     };
     recheck().await?;
     if project["sourceMode"] == "local" {
-        return Ok(false);
+        return Ok(Checkout::Unavailable);
     }
     let Some((revision, origin)) = crate::project_git::remote_revision_authorized(
         source,
@@ -166,7 +182,7 @@ pub(crate) async fn checkout_authorized(
     )
     .await?
     else {
-        return Ok(false);
+        return Ok(Checkout::Unavailable);
     };
     let origin_hash = blake3::hash(origin.as_bytes()).to_hex().to_string();
     let hit = async {
@@ -181,12 +197,22 @@ pub(crate) async fn checkout_authorized(
         lookup().await
     }
     .await;
-    if let Ok(Some((descriptor, file))) = hit {
+    if let Ok(Some((recorded, file))) = hit {
         recheck().await?;
-        match extract_verified(file, &descriptor, target, LOGICAL_BYTES).await {
-            Ok(_) => {
+        let descriptor = recorded.archive.clone();
+        let provided = async {
+            if pin_archive && seed::pin(&config.data_dir, recorded, target).await? {
+                return Ok(Checkout::Pinned {
+                    revision: descriptor.revision.clone(),
+                });
+            }
+            extract_verified(file, &descriptor, target, LOGICAL_BYTES).await?;
+            Ok::<_, Error>(Checkout::Tree)
+        };
+        match provided.await {
+            Ok(checkout) => {
                 recheck().await?;
-                return Ok(true);
+                return Ok(checkout);
             }
             Err(error) => {
                 tracing::warn!(
@@ -219,7 +245,7 @@ pub(crate) async fn checkout_authorized(
         );
     }
     recheck().await?;
-    Ok(true)
+    Ok(Checkout::Tree)
 }
 
 fn archive_project<'a>(projects: &'a [Value], workspace: &Value) -> Option<&'a Value> {
@@ -266,6 +292,17 @@ pub(crate) async fn run_archives(
             return Ok(None);
         };
         let revision = text(entry, "revision");
+        let id = text(project, "id");
+        let pinned = crate::execution::project_seed_path(root, plan, id)
+            .and_then(|_| seed::pinned(Path::new(text(plan, "projectRoot")), id));
+        if let Ok(Some(archive)) = pinned
+            && archive.revision == revision
+        {
+            // Resuming nodes never fetch it, and the pin serves those that do.
+            // Neither case needs the shared cache or an expanded tree.
+            archives.push(archive);
+            continue;
+        }
         let archive = async {
             let source =
                 crate::execution::project_seed_source(root, plan, text(project, "id")).await?;
@@ -413,8 +450,16 @@ pub(crate) async fn serve_run(
         .ok_or_else(|| Error::forbidden("Project archive outside run scope."))?;
     // Keep the opened file through the response, even if a concurrent
     // cache refresh unlinks it.
-    let source = crate::execution::project_seed_source(root, plan, text(project, "id")).await?;
-    let (descriptor, file) = build(&s.config, project, &source, revision).await?;
+    let id = text(project, "id");
+    crate::execution::project_seed_path(root, plan, id)?;
+    let pinned = seed::open(Path::new(text(plan, "projectRoot")), id).await?;
+    let (descriptor, file) = match pinned {
+        Some(pinned) => pinned,
+        None => {
+            let source = crate::execution::project_seed_source(root, plan, id).await?;
+            build(&s.config, project, &source, revision).await?
+        }
+    };
     if descriptor.hash != body["hash"] {
         return Err(Error::conflict("Project archive identity changed."));
     }
@@ -617,6 +662,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         return Ok(());
     };
     let (hash, bytes) = fingerprint(temp.reopen()?).await?;
+    let contents = seed::contents(temp.reopen()?).await?;
     let descriptor = Archive {
         project_id: text(project, "id").into(),
         revision,
@@ -651,7 +697,11 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
 
     // A deferred build leaves exactly the same state as eviction. Both the
     // catalog and checkout require a resident ZIP in addition to this hint.
-    crate::native::atomic_write(&index, &serde_json::to_vec(&descriptor)?).await
+    let recorded = seed::Recorded {
+        archive: descriptor,
+        contents: Some(contents),
+    };
+    crate::native::atomic_write(&index, &serde_json::to_vec(&recorded)?).await
 }
 
 pub(crate) async fn maintain(s: Arc<Service>) {
@@ -726,6 +776,17 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+    }
+
+    async fn checkout_tree(
+        source: &Path,
+        target: &Path,
+        project: &Value,
+        config: &Config,
+    ) -> Result<bool> {
+        checkout(source, target, project, config, &[], None, false)
+            .await
+            .map(|checkout| checkout == Checkout::Tree)
     }
 
     async fn repository(s: &Service, path: &Path, seed: u64) -> Value {
@@ -893,7 +954,7 @@ mod tests {
         git(&path, &["branch", "-m", "other"]);
         let target = root.path().join("demand");
         assert!(
-            checkout(&path, &target, &projects[0], &s.config, &[])
+            checkout_tree(&path, &target, &projects[0], &s.config)
                 .await
                 .is_err()
         );
@@ -958,7 +1019,7 @@ mod tests {
             git(&path, &["commit", "--allow-empty", "-m", "move"]);
             let target = root.path().join("demand");
             assert!(
-                checkout(&path, &target, &project, &s.config, &[])
+                checkout_tree(&path, &target, &project, &s.config)
                     .await
                     .unwrap()
             );
@@ -1046,7 +1107,7 @@ mod tests {
         state.free = Some(residents(&s, capacity).await.unwrap().1);
         let target = root.path().join("demand");
         assert!(
-            checkout(&third, &target, &projects[2], &s.config, &[])
+            checkout_tree(&third, &target, &projects[2], &s.config)
                 .await
                 .unwrap()
         );
@@ -1192,7 +1253,7 @@ mod tests {
             "baseBranch": "main",
         });
         assert!(
-            checkout(&source, &root.path().join("first"), &project, config, &[])
+            checkout_tree(&source, &root.path().join("first"), &project, config)
                 .await
                 .unwrap()
         );
@@ -1209,7 +1270,7 @@ mod tests {
         let publication = lock().lock().await;
         let response = tokio::time::timeout(Duration::from_secs(5), async {
             assert!(
-                checkout(&source, &target, &project, config, &[])
+                checkout_tree(&source, &target, &project, config)
                     .await
                     .unwrap()
             );

@@ -176,7 +176,13 @@ async fn verify_saved_paths(run: &Value, prepared: &Value, config: &Config) -> R
     );
     paths.sort();
     paths.dedup();
-    for source in paths {
+    for path in paths {
+        // A pinned project has no directory yet. Its generation still must be
+        // in place; the pin itself is only ever opened below it.
+        let source = match path.parent() {
+            Some(root) if crate::project_archives::is_pinned_path(&path)? => root.to_owned(),
+            _ => path,
+        };
         if workspace(&source, &allowed).await? != source {
             return Err(Error::conflict(
                 "A saved workspace changed location. Working files were preserved.",

@@ -912,6 +912,143 @@ async fn todo_writes_show_as_the_agent_plan() {
     assert!(!events.iter().any(|e| e["item"]["tool"] == "TodoWrite"));
 }
 
+fn wait_plan(root: &TempDir, mode: &str) -> Value {
+    let prompt = format!("fixture:wait-result:{mode}");
+    if matches!(mode, "before" | "during" | "separate") {
+        deliver(
+            root,
+            &json!([{ "id": "steer", "text": prompt, "attachments": [] }]),
+        );
+        plan(root, "fixture:wait-steering")
+    } else {
+        plan(root, &prompt)
+    }
+}
+
+#[tokio::test]
+async fn deferred_workspace_wait_completes_before_claude_continues() {
+    for mode in [
+        "deferred",
+        "blocks",
+        "parallel",
+        "stopped",
+        "server",
+        "before",
+        "separate",
+        "notification",
+        "replay",
+    ] {
+        let root = TempDir::new().unwrap();
+        let c = setup(&root);
+        let mut p = wait_plan(&root, mode);
+        // A resumed CLI receives a fresh UUID, while the wait names the durable request.
+        p["sessionId"] = json!(uuid::Uuid::new_v4());
+        let (result, events) =
+            tokio::time::timeout(Duration::from_secs(15), run_to_end(&c, p.clone()))
+                .await
+                .expect("deferred wait did not end the turn");
+        result.unwrap();
+        assert!(completes(&events), "{events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "item.completed" && e["item"]["id"] == "wait")
+        );
+        if mode == "parallel" {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["type"] == "item.completed" && e["item"]["id"] == "parallel")
+            );
+        }
+        if mode == "notification" {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["type"] == "chat.background_tasks" && e["active"] == false)
+            );
+        }
+        if mode == "server" {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["type"] == "chat.unprojected_tools" && e["active"] == false)
+            );
+        }
+        let output = root.path().join("result.md");
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "", "{mode}");
+        let mut offline = c;
+        offline.claude_bin = "/nonexistent-claude".into();
+        let (replay, events) = run_to_end(&offline, p).await;
+        replay.unwrap();
+        assert!(completes(&events));
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "chat.delivered" && e["messageId"] == "original")
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_the_current_top_level_deferred_workspace_wait_ends_a_turn() {
+    for mode in [
+        "ready",
+        "error",
+        "other",
+        "stale",
+        "child",
+        "child-ready",
+        "overlap",
+        "unacknowledged",
+        "during",
+    ] {
+        let root = TempDir::new().unwrap();
+        let c = setup(&root);
+        let p = wait_plan(&root, mode);
+        let (result, events) = run_to_end(&c, p).await;
+        result.unwrap();
+        assert!(completes(&events));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+            "Continued after the call",
+            "{mode}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn steering_submitted_after_wait_started_needs_its_own_reply() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let p = plan(&root, "fixture:wait-result:in-flight");
+    let (tx, mut rx) = mpsc::channel(64);
+    let task =
+        tokio::spawn(async move { claude_process::run(&c, p, tx, CancellationToken::new()).await });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(event) = rx.recv().await {
+            if event["type"] == "item.started" && event["item"]["id"] == "wait" {
+                deliver(
+                    &root,
+                    &json!([{
+                        "id": "steer",
+                        "text": "fixture:wait-result:steered",
+                        "attachments": [],
+                    }]),
+                );
+            }
+        }
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        "Continued after the call"
+    );
+}
+
 #[tokio::test]
 async fn streaming_tools_receipts_resume_and_no_replay_after_completion() {
     let root = TempDir::new().unwrap();
