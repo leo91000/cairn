@@ -126,7 +126,10 @@ createApp({
       composer.value = !taken
     },
     onRelease: () => message.value?.focus(),
-  }), inline.value && h('textarea', { 'ref': message, 'aria-label': 'Message', 'hidden': !composer.value }), h(ActivityFeed, {
+  }), inline.value && h('div', { class: 'chat-composer', hidden: !composer.value }, [
+    h('textarea', { 'ref': message, 'aria-label': 'Message' }),
+    h('button', { type: 'button' }, 'Attach'),
+  ]), h(ActivityFeed, {
     events: [],
     timeline: history.value,
     active: false,

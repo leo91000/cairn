@@ -351,6 +351,50 @@ for (const refused of [false, true]) {
   })
 }
 
+for (const refused of [false, true]) {
+  test(`${refused ? 'a refused' : 'an accepted'} answer leaves the next question of the same conversation to the person`, async ({ page }) => {
+    const release = Promise.withResolvers<void>()
+    await page.route('**/api/chats/chat/questions/question/answer', async (route) => {
+      await release.promise
+      await route.fulfill(refused ? { status: 503, json: { error: 'The installation is busy' } } : { json: { status: 'answering' } })
+    })
+    await page.goto(`${address}scripts/fixtures/questionnaire.html`)
+    await page.waitForFunction(() => window.questionnaire)
+    await page.evaluate(() => {
+      window.questionnaireInline()
+      window.questionnaireKeep()
+      window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
+      window.questionnaireAdd('color', 'Which color?')
+    })
+    const card = page.getByRole('form', { name: 'Designer asks' })
+    const answer = card.getByRole('textbox', { name: 'Your answer', exact: true })
+    await answer.fill('The short one')
+    const settled = page.waitForResponse('**/questions/question/answer')
+    await card.getByRole('button', { name: 'Send answer', exact: true }).click()
+    await card.getByRole('button', { name: 'Next question', exact: true }).click()
+    await answer.fill('Green')
+
+    release.resolve()
+    await (await settled).finished()
+    await page.keyboard.type(' or blue')
+    await expect(card).toContainText('Which color?')
+    await expect(answer).toHaveValue('Green or blue')
+    await expect(answer).toBeFocused()
+  })
+}
+
+test('a question that arrives while a composer button has the focus waits in its banner', async ({ page }) => {
+  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
+  await page.waitForFunction(() => window.questionnaire)
+  await page.evaluate(() => window.questionnaireInline())
+  const attach = page.getByRole('button', { name: 'Attach', exact: true })
+  await attach.focus()
+  await page.evaluate(() => window.questionnaire([{ id: 'plan', title: 'Which plan?' }]))
+  await expect(page.getByRole('button', { name: 'Answer pending questions', exact: true })).toBeVisible()
+  await expect(page.getByRole('form', { name: 'Designer asks' })).toHaveCount(0)
+  await expect(attach).toBeFocused()
+})
+
 test('a new question opens itself, not the one set aside, and never replaces the one being answered', async ({ page }) => {
   await page.goto(`${address}scripts/fixtures/questionnaire.html`)
   await page.waitForFunction(() => window.questionnaire)

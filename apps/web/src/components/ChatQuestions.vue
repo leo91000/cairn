@@ -137,14 +137,17 @@ watch([() => props.highlighted, () => pending.value.some(question => question.id
   }
 }, { immediate: true })
 // A question opens by itself with its conversation, or when it arrives while nobody is in the
-// message field. It takes the focus only from the field it hides.
+// message field or its menus. It takes the focus only from the field it hides.
 watch([() => pending.value.map(item => item.id).join(), () => props.inline], (_, [previous]) => {
   const opening = previous === undefined
-  const inField = document.activeElement instanceof HTMLTextAreaElement && !card.value?.contains(document.activeElement)
+  const active = document.activeElement
+  const inField = !card.value?.contains(active) && (active instanceof HTMLTextAreaElement || !!active?.closest('.chat-composer'))
+  // A menu or a dialog opened from the message field returns there.
+  const engaged = inField || !!document.querySelector('dialog:modal, :popover-open')
   const arrived = pending.value.filter(item => !announced.has(item.id))
   for (const item of pending.value)
     announced.add(item.id)
-  if (!arrived.length || !props.inline || props.readOnly || props.writing || (inField && !opening))
+  if (!arrived.length || !props.inline || props.readOnly || props.writing || (engaged && !opening))
     return
   // A question the person is on stays: the count tells about the new one.
   if (open.value && pending.value.some(item => item.id === selected.value))
@@ -331,8 +334,8 @@ async function withdraw() {
 
 async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
   const focused = focusedInCard()
-  // Another conversation may be on screen by the time the server replies: its question stays as it is.
-  const shown = () => !question.value || question.value.chatId === current.chatId
+  // The person may be on another question, here or elsewhere, by the time the server replies: it stays as it is.
+  const shown = () => selected.value === current.id && (!question.value || question.value.chatId === current.chatId)
   sending.value[current.id] = true
   delete errors.value[current.id]
   try {
