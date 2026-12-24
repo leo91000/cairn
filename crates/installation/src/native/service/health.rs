@@ -351,12 +351,46 @@ impl Controller {
         Ok((value, offer_focused_proof))
     }
 
+    /// Archives are disposable and the environments that the manager expires for lack
+    /// of space are not. Returns whether the sample is out of date.
+    pub(super) async fn trim_archives(&self, sample: &Value) -> Result<bool> {
+        let observation: crate::nodes::disk_capacity::Observation =
+            serde_json::from_value(sample["diskGrowth"].clone())?;
+        let limit = sample["budget"]["limits"]["diskMiB"].as_u64().unwrap_or(0);
+        let owned = observation
+            .owned_bytes
+            .values()
+            .fold(0, |total: u64, bytes| total.saturating_add(*bytes));
+        let promised = self.capacity.lock().await.promised_bytes();
+        let unspent = promised.saturating_sub(owned);
+        let logical = limit
+            .saturating_mul(disk::MIB)
+            .saturating_sub(observation.used_bytes)
+            .saturating_sub(unspent);
+        let physical = match observation.staging {
+            Some(staging) if staging.shares_pool => staging.headroom_bytes.saturating_sub(unspent),
+            Some(staging) => staging.headroom_bytes,
+            None => crate::storage::policy::physical_space(&self.data)?.1,
+        };
+        crate::project_archives::trim(&self.data, &self.state, logical.min(physical)).await
+    }
+
     pub(super) async fn sample_health(self) {
         let telemetry_wakeup = self.capacity.lock().await.telemetry_wakeup();
         loop {
             let started = Instant::now();
             match self.sample_health_once().await {
-                Ok((value, has_proof)) => self.telemetry.0.lock().await.publish(value, has_proof),
+                Ok((value, has_proof)) => {
+                    match self.trim_archives(&value).await {
+                        Ok(false) => {}
+                        Ok(true) => continue,
+                        Err(error) => tracing::warn!(
+                            status = error.status,
+                            "Project archives did not follow the lost disk space"
+                        ),
+                    }
+                    self.telemetry.0.lock().await.publish(value, has_proof);
+                }
                 Err(error) => tracing::warn!(
                     target: "cairn_performance",
                     status = error.status,

@@ -26,6 +26,11 @@ const REBUILD: Duration = Duration::from_secs(60 * 60);
 /// How long background downloads keep to the floor after a start lacked space.
 const PRESSURE_PAUSE: Duration = Duration::from_secs(10 * 60);
 const PRESSURE: &str = "archive-pressure";
+/// Free space that the cache never uses beyond its floor: room for two standard
+/// native starts, or the free-space target when it is larger. Below that target the
+/// manager expires idle environments, and a cache must not be what causes it.
+const KEEP_FREE: u64 = 64 * 1024 * 1024 * 1024;
+const FREE_SPACE_TARGET: &str = "free-space-target";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Budget(u64);
@@ -34,8 +39,9 @@ impl Budget {
     /// `room` is the free space the cache could use plus what it already holds,
     /// so evicting an archive does not change the budget by itself. Below the
     /// reserve it does: idle archives then go until the disk has recovered.
-    pub(super) fn for_room(room: u64) -> Self {
-        Self((room / 4).max(FLOOR.min(room / 2)).min(CEILING))
+    fn for_room(room: u64, keep_free: u64) -> Self {
+        let spare = room.saturating_sub(keep_free);
+        Self((spare / 4).max(FLOOR.min(room / 2)).min(CEILING))
     }
 
     pub(super) fn floor() -> Self {
@@ -136,6 +142,8 @@ pub(super) struct Inventory {
     entries: Vec<Entry>,
     /// The archive to admit takes the place of a cached one of its project.
     replacement: bool,
+    /// Free space that only the floor may use.
+    keep_free: u64,
 }
 
 impl Inventory {
@@ -238,7 +246,8 @@ impl Inventory {
     /// changes what the cache holds, so it has until the next trim: a project in use
     /// must not lose its place to idle ones when free space drops a little.
     pub(super) fn budget(&self, usable: u64) -> Budget {
-        let budget = Budget::for_room(usable.saturating_add(self.evictable_bytes()));
+        let room = usable.saturating_add(self.evictable_bytes());
+        let budget = Budget::for_room(room, self.keep_free);
         if self.replacement {
             budget.with_margin()
         } else {
@@ -348,14 +357,25 @@ impl Inventory {
         remove(self.replaced(grace), "superseded").await
     }
 
-    /// Return to the budget once free space has shrunk well below it. Archives
-    /// of active projects may still use the floor: cloning one again would
-    /// write more than its archive holds.
-    pub(super) async fn trim(&self, budget: Budget) -> Result<u64> {
-        let load = self.evictable();
-        if budget.with_margin().admits(load) {
+    /// Whether `trim` would act.
+    pub(super) fn needs_trim(&self, usable: u64) -> bool {
+        let budget = self.budget(usable);
+        let limit = if usable < self.keep_free {
+            budget.at_least(Budget::floor())
+        } else {
+            budget.with_margin()
+        };
+        !limit.admits(self.evictable())
+    }
+
+    /// Return to the budget once free space has shrunk well below it, or below what
+    /// the cache must keep free. Archives of active projects may still use the floor:
+    /// cloning one again would write more than its archive holds.
+    pub(super) async fn trim(&self, usable: u64) -> Result<u64> {
+        if !self.needs_trim(usable) {
             return Ok(0);
         }
+        let (load, budget) = (self.evictable(), self.budget(usable));
         let now = SystemTime::now();
         let inactive = |entry: &Entry| idle(entry, now).is_some_and(|age| age >= ACTIVE);
         let (mut victims, enough) = self.select(load, None, budget, inactive);
@@ -552,7 +572,25 @@ fn read(directory: &Path, manager: bool) -> Result<Inventory> {
     Ok(Inventory {
         entries,
         replacement: false,
+        keep_free: free_space_target(directory),
     })
+}
+
+fn free_space_target(directory: &Path) -> u64 {
+    std::fs::read_to_string(directory.join(FREE_SPACE_TARGET))
+        .ok()
+        .and_then(|recorded| recorded.parse().ok())
+        .unwrap_or(KEEP_FREE)
+}
+
+/// Record the configured free-space target for every process that uses this cache.
+pub(super) async fn follow_free_space_target(directory: &Path, configured: u64) -> Result<()> {
+    let target = configured.max(KEEP_FREE);
+    if free_space_target(directory) == target {
+        return Ok(());
+    }
+    let path = directory.join(FREE_SPACE_TARGET);
+    crate::skills::atomic_write(&path, target.to_string().as_bytes()).await
 }
 
 fn marker(directory: &Path, key: &str) -> PathBuf {

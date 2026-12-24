@@ -273,9 +273,7 @@ async fn current_archives_child() -> Result<()> {
     obsolete.archive.project_id = tiny.archive.project_id.clone();
     present(&cached, 3 * SUPERSEDED_GRACE);
     present(&obsolete, 90 * SUPERSEDED_GRACE);
-    let follow = async |offers: &[Offer], grace| {
-        follow_catalog(&data, offers, grace, false, &CancellationToken::new()).await
-    };
+    let follow = async |offers: &[Offer], grace| follow_catalog(&data, offers, grace).await;
     follow(&[obsolete.clone(), cached.clone()], Duration::ZERO).await?;
 
     // The manager offers nothing for a project while it rebuilds the archive, and
@@ -295,7 +293,7 @@ async fn current_archives_child() -> Result<()> {
             master.clone(),
             "fixture".into(),
             vec![missing.clone(), cached.clone(), tiny.clone()],
-            true,
+            None,
             CancellationToken::new(),
         )
         .await?;
@@ -352,7 +350,7 @@ async fn current_archives_child() -> Result<()> {
         master,
         "fixture".into(),
         vec![new, pushed, idle],
-        false,
+        Some(0),
         CancellationToken::new(),
     )
     .await?;

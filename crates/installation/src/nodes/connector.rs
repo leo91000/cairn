@@ -664,10 +664,6 @@ async fn apply_configuration(
     Ok(())
 }
 
-/// Measuring the pool takes its storage lock: every five minutes is enough beside
-/// the space that starts reclaim on demand.
-const ARCHIVE_PRESSURE_ROUNDS: u64 = 10;
-
 async fn warm_archives(
     client: reqwest::Client,
     origin: url::Url,
@@ -675,9 +671,9 @@ async fn warm_archives(
     catalog_changed: std::sync::Arc<tokio::sync::Notify>,
     stop: CancellationToken,
 ) {
-    for round in 0u64.. {
+    loop {
         let warm = async {
-            let catalog = client
+            let (catalog, free_space_target) = client
                 .post(
                     origin
                         .join("internal/nodes/project-catalog")
@@ -690,9 +686,10 @@ async fn warm_archives(
                 .map_err(|_| Error::unavailable("Controller configuration transport failed."))?
                 .error_for_status()
                 .map_err(|_| Error::unavailable("Controller configuration was rejected."))?
-                .json::<Vec<crate::project_archives::Offer>>()
+                .json::<crate::project_archives::Catalogue>()
                 .await
-                .map_err(|_| Error::bad("Invalid project archive catalogue."))?;
+                .map_err(|_| Error::bad("Invalid project archive catalogue."))?
+                .into_parts();
             let warming = catalog
                 .iter()
                 .map(|offer| offer.archive.clone())
@@ -702,7 +699,7 @@ async fn warm_archives(
                 origin.clone(),
                 token.clone(),
                 catalog,
-                round.is_multiple_of(ARCHIVE_PRESSURE_ROUNDS),
+                free_space_target,
                 stop.clone(),
             )
             .await?;

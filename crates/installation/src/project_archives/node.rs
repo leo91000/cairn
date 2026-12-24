@@ -727,33 +727,30 @@ pub(crate) async fn abandon_stage(root: &Path, seed: Option<u64>, attempt: &str)
 const SUPERSEDED_GRACE: Duration = Duration::from_secs(60 * 60);
 
 /// Follow the manager's catalogue: learn which projects are in use, drop
-/// obsolete archives, then preload missing ones. With `check_pressure`, also
-/// return space the disk no longer affords, which needs a full measurement.
+/// obsolete archives, then preload missing ones.
 pub(crate) async fn prefetch(
     client: reqwest::Client,
     master: url::Url,
     token: String,
     mut offers: Vec<Offer>,
-    check_pressure: bool,
+    free_space_target: Option<u64>,
     stop: CancellationToken,
 ) -> Result<()> {
     // Their hashes name files from here on.
     offers.retain(|offer| offer.archive.validate().is_ok());
     let root = crate::nodes::node_data_dir();
-    let followed = follow_catalog(&root, &offers, SUPERSEDED_GRACE, check_pressure, &stop);
-    if let Err(error) = followed.await {
+    if let Some(target) = free_space_target {
+        let directory = root.join("project-archives");
+        crate::skills::private_dir(&directory).await?;
+        retention::follow_free_space_target(&directory, target).await?;
+    }
+    if let Err(error) = follow_catalog(&root, &offers, SUPERSEDED_GRACE).await {
         tracing::debug!(status = error.status, "Project archive cleanup deferred");
     }
     prefetch_into(root, client, master, token, offers, stop).await
 }
 
-async fn follow_catalog(
-    root: &Path,
-    offers: &[Offer],
-    grace: Duration,
-    check_pressure: bool,
-    stop: &CancellationToken,
-) -> Result<()> {
+async fn follow_catalog(root: &Path, offers: &[Offer], grace: Duration) -> Result<()> {
     for offer in offers {
         let path = offer.archive.path(root);
         let known = tokio::fs::metadata(&path)
@@ -768,9 +765,7 @@ async fn follow_catalog(
 
     let idle = Inventory::read(root).await?.idle();
     Catalog::follow(&root.join("project-archives"), offers, &idle).await?;
-    let inventory = Inventory::read(root).await?;
-    let measure = check_pressure && inventory.holds_more_than_floor();
-    if !measure && !inventory.holds_replaced(grace) {
+    if !Inventory::read(root).await?.holds_replaced(grace) {
         return Ok(());
     }
 
@@ -786,11 +781,6 @@ async fn follow_catalog(
         (None, Some(cache))
     };
     Inventory::read(root).await?.remove_replaced(grace).await?;
-    if measure {
-        let available = await_preparation(stop, budget()).await?;
-        let inventory = Inventory::read(root).await?;
-        inventory.trim(inventory.budget(available)).await?;
-    }
     Ok(())
 }
 
@@ -961,7 +951,7 @@ type MutationGuards = (
 );
 
 /// Best-effort work never queues behind active filesystem mutation.
-fn background_guards(state: &Path, project: &str) -> Result<Option<MutationGuards>> {
+pub(super) fn background_guards(state: &Path, project: &str) -> Result<Option<MutationGuards>> {
     let storage = match crate::native::disk::try_storage_lock(
         state,
         "native_storage_archive_prefetch",

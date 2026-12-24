@@ -13,7 +13,7 @@ mod tests;
 
 pub(crate) use archive::MAX_ENTRIES as MAX_ARCHIVE_ENTRIES;
 pub(crate) use manager::{
-    Checkout, archiveable_workspaces, catalog, checkout, maintain, run_archives, serve_cached,
+    Checkout, archiveable_workspaces, catalogue, checkout, maintain, run_archives, serve_cached,
     serve_run,
 };
 #[cfg(test)]
@@ -264,9 +264,35 @@ async fn clean_interrupted_downloads(root: &Path) -> Result<u64> {
 /// Sent with a catalogue request by nodes that size their cache themselves.
 pub(crate) const ADAPTIVE_CACHE: &str = "adaptiveCache";
 
+/// The manager's answer to a catalogue request.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Catalogue {
+    #[serde(rename_all = "camelCase")]
+    Adaptive {
+        offers: Vec<Offer>,
+        free_space_target_bytes: u64,
+    },
+    /// For earlier nodes, and from earlier managers.
+    Fixed(Vec<Offer>),
+}
+
+impl Catalogue {
+    /// The offers, and the free-space target if the manager names it.
+    pub(crate) fn into_parts(self) -> (Vec<Offer>, Option<u64>) {
+        match self {
+            Self::Adaptive {
+                offers,
+                free_space_target_bytes,
+            } => (offers, Some(free_space_target_bytes)),
+            Self::Fixed(offers) => (offers, None),
+        }
+    }
+}
+
 /// Earlier nodes keep 2 GiB and evict the oldest archive for each preload, current
 /// or not. Offered more, they would download it all again on every request.
-pub(crate) fn limit_to_fixed_cache(offers: &mut Vec<Offer>) {
+fn limit_to_fixed_cache(offers: &mut Vec<Offer>) {
     let mut room = MAX_ARCHIVE_BYTES;
     offers.retain(|offer| {
         let fits = offer.archive.bytes <= room;
@@ -315,6 +341,19 @@ pub(crate) async fn reclaim_covering(
         retention::record_pressure(state);
     }
     Ok(freed.saturating_add(removed))
+}
+
+/// Bring the cache back within what a disk with `usable` free bytes allows, before
+/// the manager learns of the lost space. Returns whether that freed any.
+pub(crate) async fn trim(root: &Path, state: &Path, usable: u64) -> Result<bool> {
+    let inventory = Inventory::read(root).await?;
+    if !inventory.holds_more_than_floor() || !inventory.needs_trim(usable) {
+        return Ok(false);
+    }
+    let Some(_guards) = node::background_guards(state, "")? else {
+        return Ok(false);
+    };
+    Ok(Inventory::read(root).await?.trim(usable).await? > 0)
 }
 
 /// Whether `shrink` could remove anything.

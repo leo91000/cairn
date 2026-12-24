@@ -1211,11 +1211,7 @@ pub async fn internal(State(app): State<App>, request: Request) -> Result<Json<V
         "/internal/nodes/enroll" => enroll(s, input.body).await?,
         "/internal/nodes/project-catalog" => {
             let node = transport::authenticate(s, &input.headers).await?;
-            let mut offers = crate::project_archives::catalog(s, &node).await?;
-            if input.body[crate::project_archives::ADAPTIVE_CACHE] != true {
-                crate::project_archives::limit_to_fixed_cache(&mut offers);
-            }
-            serde_json::to_value(offers)?
+            serde_json::to_value(crate::project_archives::catalogue(s, &node, &input.body).await?)?
         }
         _ => return Err(Error::not_found("Not found")),
     };

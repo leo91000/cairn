@@ -7,8 +7,9 @@ projects first, and a GitHub push
 [prepares its project sooner](#preparing-a-pushed-revision). Background builds
 can replace obsolete versions but never evict a current project ZIP to warm a
 different project. When a complete archive cannot fit, the manager retains its
-descriptor as a size estimate. It retries when space opens up or the revision,
-origin or project key changes. If encoding hits a hard limit, the worker
+descriptor as a size estimate. It retries when space opens up. A new revision is
+expected to be as large as the previous one, so a project that has shrunk is only
+prepared again after a start has built its archive. If encoding hits a hard limit, the worker
 remembers that version until the remote changes or the worker restarts.
 Only resident ZIPs enter the catalog. Foreground
 requests can still evict other projects to meet demand, within
@@ -160,8 +161,15 @@ The manager and each node size their cache from the space that is really free
 free space plus what evicting cached archives could give back:
 
 ```text
-budget = min(18 GiB, max(room / 4, min(2.25 GiB, room / 2)))
+budget = min(18 GiB, max((room - target) / 4, min(2.25 GiB, room / 2)))
 ```
+
+- **Free-space target.** The manager expires idle environments when a native node has less
+  than its configured target free, 64 GiB by default
+  ([retention](CONVERSATION-RETENTION.md)). `target` is that value, but at least 64 GiB,
+  room for two standard starts. Only 2.25 GiB of archives may use space below it. The
+  manager sends it with the project catalogue, and each side records it in
+  `free-space-target` beside its archives. A node that has no record uses 64 GiB.
 
 - **Usable space.** The manager first leaves the default storage reserve, 10 GiB or 5%
   of a larger disk, to running work, but at most 10% of the disk. A node uses what its
@@ -186,9 +194,11 @@ budget = min(18 GiB, max(room / 4, min(2.25 GiB, room / 2)))
   use its place after a small loss of free space, while idle projects keep theirs. A
   build and its archive are judged by the space free before the build, because its
   checkout goes away when it ends.
-- **Disk pressure.** Once archives exceed the budget by half, maintenance trims them
-  back to it, projects idle for 24 hours first. Archives of projects used since then may
-  keep 2.25 GiB. On a node, a start waiting for space takes archives back to that floor
+- **Disk pressure.** Once archives exceed the budget by half, or exceed 2.25 GiB with less
+  than the target free, they are trimmed back to it, projects idle for 24 hours first.
+  Archives of projects used since then may keep 2.25 GiB. The manager checks once a minute.
+  A node checks each measurement of its disk, every three seconds, and measures again
+  after a trim before it reports to the manager. On a node, a start waiting for space takes archives back to that floor
   at once, and preloads stay below it for ten minutes. Work that still lacks space can
   take the remaining archives, unless they could not cover what is missing. Archives
   always count towards the node's disk budget, but usually lie on another filesystem

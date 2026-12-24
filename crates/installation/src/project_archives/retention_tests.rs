@@ -14,7 +14,10 @@ struct Cache {
 impl Cache {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("project-archives")).unwrap();
+        let directory = root.path().join("project-archives");
+        std::fs::create_dir(&directory).unwrap();
+        // Tests of the budget itself count from the first free byte.
+        std::fs::write(directory.join(FREE_SPACE_TARGET), "0").unwrap();
         Self { root }
     }
 
@@ -109,7 +112,39 @@ fn the_budget_follows_free_space_within_its_bounds() {
         (4096 * GIB, CEILING),
         (u64::MAX, CEILING),
     ] {
-        assert_eq!(Budget::for_room(room), Budget(budget), "{room}");
+        assert_eq!(Budget::for_room(room, 0), Budget(budget), "{room}");
+        // Beyond the floor, only space beyond what must stay free counts.
+        let kept = Budget::for_room(room.saturating_add(KEEP_FREE), KEEP_FREE);
+        assert_eq!(kept, Budget(budget.max(FLOOR)), "{room}");
+    }
+}
+
+#[tokio::test]
+async fn the_cache_never_costs_an_idle_environment_the_free_space_target() {
+    for configured in [0, 200 * GIB] {
+        let target = configured.max(KEEP_FREE);
+        let cache = Cache::new();
+        let directory = cache.data().join("project-archives");
+        follow_free_space_target(&directory, configured)
+            .await
+            .unwrap();
+        for (name, bytes) in [("a", LARGE), ("b", SMALL)] {
+            cache.start(name, bytes, target - 1).await.unwrap();
+        }
+        assert_eq!(cache.names(), ["a", "b"]);
+        // Two active projects share the floor. A third would exceed it.
+        let inventory = cache.inventory().await;
+        assert_eq!(inventory.trim(0).await.unwrap(), 0);
+        assert!(!inventory.background_fits(GIB, inventory.budget(target + GIB)));
+        assert!(inventory.background_fits(GIB, inventory.budget(target + 16 * GIB)));
+
+        // Added while there was room, it goes before the target is reached.
+        cache.add("c", GIB, hours(1));
+        let inventory = cache.inventory().await;
+        assert!(!inventory.needs_trim(target + 16 * GIB));
+        assert!(inventory.needs_trim(target - 1));
+        assert_eq!(inventory.trim(target - 1).await.unwrap(), GIB);
+        assert_eq!(cache.names(), ["a", "b"]);
     }
 }
 
@@ -318,7 +353,7 @@ async fn trimming_waits_for_a_real_shortage_and_does_not_undo_itself() {
     }
     let trim = async |usable| {
         let inventory = cache.inventory().await;
-        inventory.trim(inventory.budget(usable)).await.unwrap()
+        inventory.trim(usable).await.unwrap()
     };
     // 8 GiB cached fill the budget of a disk with 32 GiB of room.
     assert_eq!(trim(24 * GIB).await, 0);
@@ -370,7 +405,7 @@ async fn a_push_does_not_cost_a_project_its_place_while_idle_ones_keep_theirs() 
     settle(&index);
     manager().await.remove_superseded().await.unwrap();
     let inventory = manager().await;
-    let trimmed = inventory.trim(inventory.budget(usable)).await;
+    let trimmed = inventory.trim(usable).await;
     assert_eq!(trimmed.unwrap(), 0);
     assert_eq!(cache.names(), ["a-new", "b", "c", "d", "e"]);
 
@@ -421,15 +456,15 @@ async fn active_projects_keep_the_floor_on_a_full_disk() {
     cache.add("active", LARGE, hours(1));
     cache.add("inactive", GIB, hours(48));
     let inventory = cache.inventory().await;
-    assert_eq!(inventory.trim(inventory.budget(0)).await.unwrap(), GIB);
+    assert_eq!(inventory.trim(0).await.unwrap(), GIB);
     let inventory = cache.inventory().await;
-    assert_eq!(inventory.trim(inventory.budget(0)).await.unwrap(), 0);
+    assert_eq!(inventory.trim(0).await.unwrap(), 0);
     assert_eq!(cache.names(), ["active"]);
 
     // Beyond the floor even active projects give way, least recent first.
     cache.add("recent", GIB, Duration::ZERO);
     let inventory = cache.inventory().await;
-    inventory.trim(inventory.budget(0)).await.unwrap();
+    inventory.trim(0).await.unwrap();
     assert_eq!(cache.names(), ["recent"]);
 }
 
@@ -562,6 +597,25 @@ fn earlier_nodes_are_only_offered_what_their_fixed_cache_holds() {
     assert_eq!(names(offers.to_vec()), ["c", "b"]);
 }
 
+#[test]
+fn a_node_reads_the_catalogue_of_any_manager() {
+    use crate::project_archives::Catalogue;
+    let read = |sent: serde_json::Value| {
+        let (offers, target) = serde_json::from_value::<Catalogue>(sent)
+            .unwrap()
+            .into_parts();
+        assert_eq!(offers[0].archive, offer("a", "a").archive);
+        target
+    };
+    let offers = vec![offer("a", "a")];
+    assert_eq!(read(serde_json::to_value(&offers).unwrap()), None);
+    let adaptive = Catalogue::Adaptive {
+        offers,
+        free_space_target_bytes: 7,
+    };
+    assert_eq!(read(serde_json::to_value(adaptive).unwrap()), Some(7));
+}
+
 #[tokio::test]
 async fn a_project_keeps_its_place_while_its_new_revision_is_built() {
     let cache = Cache::new();
@@ -584,7 +638,7 @@ async fn a_project_keeps_its_place_while_its_new_revision_is_built() {
     cache.add("a-old", LARGE, hours(48));
     touch_project(cache.data(), "a");
     let inventory = Inventory::of_manager(cache.data()).await.unwrap();
-    assert_eq!(inventory.trim(inventory.budget(0)).await.unwrap(), 0);
+    assert_eq!(inventory.trim(0).await.unwrap(), 0);
 
     // Its own build takes that place.
     let inventory = inventory.replacing("a", &cache.path("a-new"));

@@ -527,6 +527,57 @@ async fn a_waiting_start_takes_archives_back_to_their_floor() {
 }
 
 #[tokio::test]
+async fn archives_go_before_the_manager_sees_less_than_the_free_space_target() {
+    use crate::nodes::disk_capacity::{Observation, StagingCapacity, WorkQuotaGeometry};
+    let (_root, controller) = fixture().await;
+    let archives = controller.data.join("project-archives");
+    private_dir(&archives).await.unwrap();
+    for name in ["old", "new"] {
+        let archive = std::fs::File::create(archives.join(format!("{name}.zip"))).unwrap();
+        archive.set_len(2 * 1024 * disk::MIB).unwrap();
+    }
+    let cached = || std::fs::read_dir(&archives).unwrap().count();
+    let gib = 1024 * disk::MIB;
+    let sample = |free: u64, headroom_bytes: u64, shares_pool: bool| {
+        let observation = Observation {
+            used_bytes: 500 * gib - free,
+            staging: Some(StagingCapacity {
+                storage_policy_generation: None,
+                headroom_bytes,
+                headroom_deficit_bytes: None,
+                operating_reserve_bytes: None,
+                allocation_unit: 4096,
+                free_inodes: 1,
+                work_pool_free_inodes: 1,
+                work_quota: WorkQuotaGeometry {
+                    total_bytes: 1,
+                    workload_inodes: 1,
+                    allocation_unit: 4096,
+                },
+                shares_pool,
+            }),
+            ..Observation::default()
+        };
+        json!({ "budget": { "limits": { "diskMiB": 500 * 1024 } }, "diskGrowth": observation })
+    };
+    let trim = async |sample| controller.trim_archives(&sample).await.unwrap();
+
+    assert!(!trim(sample(100 * gib, 100 * gib, false)).await);
+    assert_eq!(cached(), 2);
+    // Nothing is lost while other work holds the storage gate.
+    let storage = disk::lock(&controller.state).await.unwrap();
+    assert!(!trim(sample(66 * gib, 100 * gib, false)).await);
+    assert_eq!(cached(), 2);
+    drop(storage);
+    // The target of 64 GiB is still free. The sample is then taken again.
+    assert!(trim(sample(66 * gib, 100 * gib, false)).await);
+    assert_eq!(cached(), 1);
+    // The floor stays.
+    assert!(!trim(sample(0, 0, true)).await);
+    assert_eq!(cached(), 1);
+}
+
+#[tokio::test]
 async fn a_waiting_start_takes_archives_on_another_disk_only_where_they_help() {
     // Installed nodes separate them; a shared memory filesystem does here.
     let memory = tempfile::tempdir_in("/dev/shm").unwrap();
