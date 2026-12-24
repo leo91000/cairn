@@ -136,7 +136,10 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     let mut file = tempfile::NamedTempFile::new_in("/pool").unwrap();
     file.write_all(&vec![1; 32 * MIB as usize]).unwrap();
     file.as_file().sync_all().unwrap();
-    let governor = start(&mount, slice.to_owned(), ratio).unwrap();
+    let settings = tempfile::NamedTempFile::new().unwrap();
+    fs::write(settings.path(), "{}").unwrap();
+    let governor =
+        start_with_settings(&mount, slice.to_owned(), ratio, settings.path().into()).unwrap();
     let load = |group: &Path| {
         Command::new("/bin/bash")
             .args([
@@ -253,6 +256,15 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
             group_loan() && written() >= start + MIB
         });
         eprintln!("Mixed traffic, per-service bytes/s {:?}", limits(&reader));
+        fs::write(settings.path(), r#"{"groupMaxMibS":256}"#).unwrap();
+        thread::sleep(Duration::from_secs(3));
+        for _ in 0..5 {
+            assert!(defaults() && readers.iter().all(|path| limits(path) == [ATTEMPT; 2]));
+            thread::sleep(SAMPLE);
+        }
+        fs::write(settings.path(), "{}").unwrap();
+        wait_for(Duration::from_secs(10), group_loan);
+        eprintln!("Group loans resumed after settings reload");
     }
     drop(governor);
     assert_eq!(limits(&peer), [ATTEMPT; 2]);

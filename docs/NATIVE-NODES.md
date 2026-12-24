@@ -745,5 +745,7 @@ per-reader split on the 768 MiB/s profile. On the fast profile (3,584 MiB/s),
 add `cairnfast=1` to the guest kernel command line to also require a symmetric
 increase above 256 MiB/s per reader and verify the corresponding collective
 ceiling. That profile also requires four readers to receive equal loans,
-yield on a budget reset and regain capacity. The separate systemd qualification also verifies recovery after
+yield on a budget reset, regain capacity and keep borrowing while a writer
+is active. It disables and restores group loans through a settings file
+while the readers run. The separate systemd qualification verifies recovery after
 supervisor loss and preservation of queue settings.

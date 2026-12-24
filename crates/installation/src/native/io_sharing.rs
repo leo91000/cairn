@@ -718,6 +718,15 @@ impl Drop for Monitor {
 }
 
 pub(super) fn start(mount: &fs::File, slice: PathBuf, ratio: u64) -> Result<Monitor> {
+    start_with_settings(mount, slice, ratio, tuning::FILE.into())
+}
+
+fn start_with_settings(
+    mount: &fs::File,
+    slice: PathBuf,
+    ratio: u64,
+    settings: PathBuf,
+) -> Result<Monitor> {
     let mut governor = Governor {
         guards: Loans::new(),
         pool: Pool::open(mount, ratio)?,
@@ -735,7 +744,9 @@ pub(super) fn start(mount: &fs::File, slice: PathBuf, ratio: u64) -> Result<Moni
             while let Err(mpsc::RecvTimeoutError::Timeout) =
                 receiver.recv_timeout(watch.wait(&governor))
             {
-                let result = if reload.poll(&mut policy) && governor.loans.len() >= 4 {
+                let result = if reload.update(&mut policy, &settings, Instant::now())
+                    && governor.loans.len() >= 4
+                {
                     watch = mixed::Watch::default();
                     governor.restore()
                 } else {

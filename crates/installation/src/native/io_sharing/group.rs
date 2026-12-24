@@ -24,7 +24,7 @@ impl Group {
         // Each peer borrows in one direction. Keep the opposite limit,
         // even for a copy. Measure actual IO, never pending writeback.
         let mut directions = HashMap::new();
-        let mut peers = [0; 2];
+        let mut peers = [0_u32; 2];
         for attempt in busy {
             let direction = usize::from(attempt.delta[1] > attempt.delta[0]);
             directions.insert(attempt.path.clone(), direction);
@@ -50,18 +50,27 @@ impl Group {
         // Require usage from each borrower and matching completed bytes
         // on both devices in each direction. Don't count unrelated writes
         // towards the read threshold or vice versa.
-        let expected = rate as f64 * elapsed.as_secs_f64();
+        // The baseline slice has independent read and write budgets.
+        // Only borrowers in the same direction compete for that budget.
+        let expected = peers.map(|n| {
+            let share = if current.is_some() {
+                rate
+            } else {
+                ATTEMPT.min(SLICE / u64::from(n.max(1)))
+            };
+            share as f64 * elapsed.as_secs_f64()
+        });
         let mut charges = [0_u64; 2];
         for attempt in busy {
             let i = directions[&attempt.path];
-            if (attempt.delta[i] as f64) < expected * 0.6 {
+            if (attempt.delta[i] as f64) < expected[i] * 0.6 {
                 return None;
             }
             charges[i] = charges[i].saturating_add(attempt.delta[i]);
         }
         let used = |fraction: f64| {
             (0..2).all(|i| {
-                progress[i].min(charges[i]) as f64 >= expected * f64::from(peers[i]) * fraction
+                progress[i].min(charges[i]) as f64 >= expected[i] * f64::from(peers[i]) * fraction
             })
         };
         if !used(if current.is_some() { 0.65 } else { 0.8 }) {
@@ -162,6 +171,25 @@ mod tests {
                         .is_none()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn split_groups_must_use_the_available_baseline_in_each_direction() {
+        for count in 5..=8 {
+            let mut group = Group::default();
+            let mut sample = |mib| {
+                let mut busy = transfers(count, 0, mib);
+                for writer in &mut busy[4..] {
+                    writer.delta.swap(0, 1);
+                }
+                let progress = [4 * mib * MIB, (count as u64 - 4) * mib * MIB];
+                group.share(&busy, None, progress, 1024 * MIB, Duration::from_secs(1))
+            };
+            assert!(sample(26).is_none());
+            assert!(sample(26).is_none());
+            assert!(sample(60).is_none());
+            assert!(sample(60).is_some());
         }
     }
 

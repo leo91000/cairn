@@ -3,7 +3,7 @@ use super::*;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 
-const FILE: &str = "/etc/cairn/native-io.json";
+pub(super) const FILE: &str = "/etc/cairn/native-io.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -42,6 +42,10 @@ impl Tuning {
         }
         let mut bytes = Vec::new();
         file.take(4097).read_to_end(&mut bytes)?;
+        // Serde also accepts positional arrays for structs with defaults.
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(Error::other("expected a native IO settings object"));
+        }
         let settings: Self = serde_json::from_slice(&bytes)?;
         if bytes.len() > 4096
             || !(256..=4096).contains(&settings.group_max_mib_s)
@@ -69,11 +73,7 @@ pub(super) struct Reload {
 }
 
 impl Reload {
-    pub(super) fn poll(&mut self, policy: &mut Policy) -> bool {
-        self.update(policy, Path::new(FILE), Instant::now())
-    }
-
-    fn update(&mut self, policy: &mut Policy, path: &Path, now: Instant) -> bool {
+    pub(super) fn update(&mut self, policy: &mut Policy, path: &Path, now: Instant) -> bool {
         if self.next.is_some_and(|next| now < next) {
             return false;
         }
@@ -111,7 +111,7 @@ mod tests {
         assert!(!reload.update(&mut policy, &path, now));
         fs::write(
             &path,
-            r#"{"groupMaxMibS":2048,"latencyUs":1500,"backingSlackMibS":64}"#,
+            r#"  {"groupMaxMibS":2048,"latencyUs":1500,"backingSlackMibS":64}"#,
         )
         .unwrap();
         assert!(!reload.update(&mut policy, &path, now + SAMPLE));
@@ -126,7 +126,10 @@ mod tests {
             r#"{"latencyUs":2001}"#,
             r#"{"backingSlackMibS":513}"#,
             r#"{"unknown":1}"#,
+            r#"{"latencyUs":100,"latencyUs":200}"#,
             "{",
+            "[4096,2000,512]",
+            "[]",
         ] {
             fs::write(&path, bad).unwrap();
             assert!(Tuning::read(&path).is_err());
