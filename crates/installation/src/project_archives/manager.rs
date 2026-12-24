@@ -1857,7 +1857,7 @@ mod tests {
             git(&path, &["commit", "--allow-empty", "-m", "next"]);
 
             let barrier = Arc::new(tokio::sync::Barrier::new(2));
-            let mut state = Maintenance::new();
+            let mut state = Maintenance::fixed(MAX_ARCHIVE_BYTES);
             state.packing = Some(barrier.clone());
 
             let id = text(&project, "id").to_owned();
@@ -1964,7 +1964,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut state = Maintenance::new();
+        let mut state = Maintenance::fixed(MAX_ARCHIVE_BYTES);
         let refreshed = refresh(&s, &project, &mut state).await.unwrap();
         assert_eq!(refreshed, Refreshed::Moved);
         assert_eq!(latest(&s.config, &project).await.unwrap(), None);
@@ -1977,7 +1977,7 @@ mod tests {
         let s = service(&root).await;
         let path = root.path().join("repo");
         let project = repository(&s, &path, 1).await;
-        let mut state = Maintenance::new();
+        let mut state = Maintenance::fixed(MAX_ARCHIVE_BYTES);
         refresh(&s, &project, &mut state).await.unwrap();
         let first = latest(&s.config, &project).await.unwrap().unwrap();
 
@@ -2018,7 +2018,7 @@ mod tests {
 
         // With room, the request publishes and tells the nodes. A pass that comes
         // before the rest ends answers it in the same way.
-        let mut state = Maintenance::new();
+        let mut state = Maintenance::fixed(MAX_ARCHIVE_BYTES);
         s.archive_requests.add([id.to_owned()]);
         look_at(&s, id, None, &mut state).await;
         assert_ne!(s.archive_requests.generation(), generation);

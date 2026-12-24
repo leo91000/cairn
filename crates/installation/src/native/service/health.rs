@@ -1,5 +1,5 @@
 //! Expensive diagnostics never own the controller liveness path.
-use super::super::capacity::NATIVE_CAPACITY_SAMPLE_PERIOD;
+use super::super::capacity::{NATIVE_CAPACITY_SAMPLE_PERIOD, archives_share_pool};
 use super::*;
 use crate::nodes::disk_capacity::{STAGING_PRESSURE, StagingCapacity};
 use crate::project_archives::Trim;
@@ -370,6 +370,14 @@ impl Controller {
     }
 
     async fn trim_archives(&self, sample: &Value) -> Result<Trim> {
+        let usable = self.space_for_archives(sample).await?;
+        crate::project_archives::trim(&self.data, &self.state, usable).await
+    }
+
+    pub(super) async fn space_for_archives(
+        &self,
+        sample: &Value,
+    ) -> Result<crate::project_archives::Usable> {
         let observation: crate::nodes::disk_capacity::Observation =
             serde_json::from_value(sample["diskGrowth"].clone())?;
         let limit = sample["budget"]["limits"]["diskMiB"].as_u64().unwrap_or(0);
@@ -390,22 +398,25 @@ impl Controller {
             .saturating_mul(disk::MIB)
             .saturating_sub(observation.used_bytes)
             .saturating_sub(unspent);
-        let (disk, budget) = match observation.staging {
-            // Low space on a separate disk does not expire environments.
-            Some(staging) if !staging.shares_pool => (staging.headroom_bytes, logical),
-            staging => {
-                let physical = match staging {
-                    Some(staging) => staging.headroom_bytes.saturating_sub(unspent),
-                    None => crate::storage::policy::physical_space(&self.data)?.1,
-                };
-                (physical, logical.min(physical))
+        // On a disk that they share, the archives take the same space as the pool. Low
+        // space on a separate disk does not expire environments.
+        let (disk, shared) = match observation.staging {
+            Some(staging) => {
+                let headroom = staging.headroom_bytes;
+                let shared = staging.shares_pool;
+                (headroom, shared.then(|| headroom.saturating_sub(unspent)))
+            }
+            // A new runtime only measures staging once the manager has answered it.
+            None => {
+                let (_, free) = crate::storage::policy::physical_space(&self.data)?;
+                let shared = archives_share_pool(&self.data, &self.state);
+                (free, shared.then_some(free))
             }
         };
-        let usable = crate::project_archives::Usable {
-            disk,
-            budget: Some(budget),
-        };
-        crate::project_archives::trim(&self.data, &self.state, usable).await
+        Ok(crate::project_archives::Usable {
+            disk: shared.unwrap_or(disk),
+            budget: Some(shared.map_or(logical, |physical| logical.min(physical))),
+        })
     }
 
     pub(super) async fn sample_health(self) {

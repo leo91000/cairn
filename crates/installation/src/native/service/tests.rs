@@ -644,6 +644,29 @@ async fn archives_go_before_the_manager_sees_less_than_the_free_space_target() {
 }
 
 #[tokio::test]
+async fn a_new_runtime_does_not_mistake_the_disk_of_the_archives_for_the_pool() {
+    use crate::nodes::disk_capacity::Observation;
+    // Until the manager answers it, its samples do not say whether both share a disk.
+    let sample = json!({
+        "budget": { "limits": { "diskMiB": u64::MAX / disk::MIB } },
+        "diskGrowth": Observation::default(),
+    });
+    let logical = Some(u64::MAX / disk::MIB * disk::MIB);
+    let (_root, mut controller) = fixture().await;
+    private_dir(&workspace::data_root(&controller.state))
+        .await
+        .unwrap();
+    let shared = controller.space_for_archives(&sample).await.unwrap();
+    assert_eq!(shared.budget, Some(shared.disk));
+
+    let memory = tempfile::tempdir_in("/dev/shm").unwrap();
+    controller.data = memory.path().to_owned();
+    let separate = controller.space_for_archives(&sample).await.unwrap();
+    assert_eq!(separate.budget, logical);
+    assert!(Some(separate.disk) < separate.budget);
+}
+
+#[tokio::test]
 async fn a_waiting_start_takes_archives_on_another_disk_only_where_they_help() {
     // Installed nodes separate them; a shared memory filesystem does here.
     let memory = tempfile::tempdir_in("/dev/shm").unwrap();
