@@ -148,6 +148,9 @@ jobs:
           cores: 4
           ram-size: 4096M
           disable-animations: false
+          # SwiftShader crashed the emulator's RenderThread late in the Compose suite.
+          # Keep the action's headless defaults and use Mesa's software renderer.
+          emulator-options: -no-window -gpu lavapipe -no-snapshot -noaudio -no-boot-anim
           script: |
             node scripts/android/android-device-tests.mjs fetch cairn-android-debug --output apks
             node scripts/android/android-device-tests.mjs run --apk apks/debug/app-debug.apk --test-apk apks/androidTest/debug/app-debug-androidTest.apk --output device-results/shard-${{ matrix.shard }} --shard ${{ matrix.shard }}/${{ strategy.job-total }} --timings apps/android/device-test-timings.json --not-class build.cairn.app.data.DirectTransportDeviceTest ${SKIP_ON_PULL_REQUEST:+--not-annotation "$SKIP_ON_PULL_REQUEST"}

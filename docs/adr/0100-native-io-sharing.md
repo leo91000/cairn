@@ -17,7 +17,19 @@ sharing, the slice stays at its protection cap. For two or three executions, the
 controller splits that cap equally if each sustainably uses at least 60% of its
 protection rate over two consecutive intervals. The share depends on the number
 of services, regardless of the number of processes and subgroups. Starting at
-four executions, that share no longer exceeds individual protection.
+four executions, the baseline share no longer exceeds individual protection.
+
+### Sustained groups
+
+Four simultaneous compilers can saturate the 256 MiB/s slice even when the
+backing queue stays responsive. A group of four through eight executions may
+probe for spare throughput after two calm, well-utilized intervals with
+unchanged membership. Use the actual collective share as the starting point
+because the parent can throttle a service below 64 MiB/s. Increase only one
+direction and cap all loans together at 1 GiB/s. Buffered demand alone,
+interactive peers, competing disk users, low uptake and missing samples
+prevent a loan. The existing short pressure watch and restore path still
+apply. Larger groups retain the conservative limits pending measurement.
 
 ### Two executions on a fast disk
 
