@@ -2896,6 +2896,69 @@ fn kind(event: &Value) -> &str {
 }
 
 #[tokio::test]
+async fn a_start_claude_code_refuses_reports_its_own_cause() {
+    const GENERIC: &str =
+        "Claude Code could not complete this turn. Check sign-in, model access, or usage limits.";
+    let cause = "Your organization requires its settings before a session starts, and they could not be loaded.";
+    let refused = |errors: Value| {
+        json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "num_turns": 0,
+            "session_id": RESUMED_SESSION,
+            "errors": errors,
+            "startup_failure_reason": "org_config_required_unavailable",
+        })
+    };
+
+    for (errors, expected) in [
+        (
+            json!(["  ", cause, "Another diagnostic"]),
+            format!("Claude Code could not start this turn: {cause}"),
+        ),
+        // An account switch only follows a limit reported while the turn runs.
+        (
+            json!(["Claude AI usage limit reached"]),
+            "Claude Code could not start this turn: Claude AI usage limit reached".to_owned(),
+        ),
+        (json!([]), GENERIC.to_owned()),
+        (Value::Null, GENERIC.to_owned()),
+    ] {
+        let root = TempDir::new().unwrap();
+        let c = setup(&root);
+        std::fs::write(
+            c.home.join(".claude/fixture-startup-failure.json"),
+            refused(errors).to_string(),
+        )
+        .unwrap();
+        let mut p = plan(&root, "Continue the task");
+        p["sessionId"] = RESUMED_SESSION.into();
+
+        let (result, events) = run_to_end(&c, p).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.message, expected);
+        assert!(!cairn_installation::run_output::exhausted(
+            &json!({ "type": "turn.failed", "error": { "message": error.message } })
+        ));
+        assert!(
+            events
+                .iter()
+                .all(|event| !["thread.started", "chat.delivered"].contains(&kind(event))),
+            "{events:?}"
+        );
+        assert!(!root.path().join("result.claude-receipt.json").exists());
+    }
+
+    // Once the session is open, `errors` lists internal diagnostics instead.
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let (result, events) = run_to_end(&c, plan(&root, "fixture:failure-after-init")).await;
+    assert_eq!(result.unwrap_err().message, GENERIC);
+    assert!(events.iter().any(|event| kind(event) == "thread.started"));
+}
+
+#[tokio::test]
 async fn a_usage_limit_that_stops_requests_fails_the_turn_with_its_reset() {
     let root = TempDir::new().unwrap();
     let c = setup(&root);

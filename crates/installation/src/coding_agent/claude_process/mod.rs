@@ -96,6 +96,8 @@ struct Turn<'a> {
     called: HashMap<String, String>,
     /// Whether a response streamed since the usage limit was reported: requests went through.
     answered: bool,
+    /// Claude Code opened the session. Until then, a failed result refuses the start.
+    session_opened: bool,
     /// The error Claude Code gave the agent's latest message: `rate_limit` when the usage limit
     /// refused its request.
     api_error: String,
@@ -534,6 +536,7 @@ impl Turn<'_> {
             "system" if value["subtype"] == "init" => {
                 let session = text(value, "session_id");
                 crate::validation::uuid(session)?;
+                self.session_opened = true;
                 self.emit(json!({ "type": "thread.started", "thread_id": session }))
                     .await?;
                 let release = text(value, "claude_code_version");
@@ -1655,10 +1658,16 @@ impl Turn<'_> {
                     "Claude Code reported a local disk error (ENOSPC or EDQUOT).",
                 ));
             }
-            let message = if result.is_empty() {
-                "Claude Code could not complete this turn. Check sign-in, model access, or usage limits."
-            } else {
-                result
+            // A refused start has no result text: its cause comes first in `errors`. Once the
+            // session is open, that list holds internal diagnostics instead.
+            let startup_error = strings(&value["errors"])
+                .map(str::trim)
+                .find(|error| !error.is_empty())
+                .filter(|_| !self.session_opened);
+            let message = match startup_error {
+                _ if !result.is_empty() => result.to_owned(),
+                Some(error) => format!("Claude Code could not start this turn: {error}"),
+                None => "Claude Code could not complete this turn. Check sign-in, model access, or usage limits.".to_owned(),
             };
             // Claude Code said the usage limit stops requests, and refused the agent's request
             // for it: report it as such rather than leaving its wording to be recognized. A limit
@@ -2085,6 +2094,7 @@ pub async fn run(
         resumed_by: HashMap::new(),
         called: HashMap::new(),
         answered: false,
+        session_opened: false,
         api_error: String::new(),
         tool_notices: HashSet::new(),
         streams: HashMap::new(),

@@ -86,6 +86,14 @@ else {
     process.exit(1)
   }
 
+  // Like Claude Code 2.1.358: a start it refuses ends with a result that carries its
+  // cause in `errors`, without a `result` text or an init event.
+  const startupFailure = path.join(home, 'fixture-startup-failure.json')
+  if (existsSync(startupFailure)) {
+    out(JSON.parse(readFileSync(startupFailure, 'utf8')))
+    process.exit(1)
+  }
+
   const session = '70f5e7a1-8d65-4f5f-a545-af6ee8c0e1ab'
   const log = path.join(home, 'invocations.jsonl')
   const seenFile = path.join(home, 'seen-message-ids.json')
@@ -1567,6 +1575,17 @@ else {
       })
       out({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', rateLimitType: 'five_hour', resetsAt: 1893517200 } })
       complete('Answered after the retries', false, correlation)
+      return
+    }
+
+    if (prompt === 'fixture:failure-after-init') {
+      out(value)
+      out({
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        errors: ['Internal diagnostic of a running turn'],
+      })
       return
     }
 
