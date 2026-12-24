@@ -78,6 +78,10 @@ work holds fewer than `max(1, slots / 4)` slots of that node. It also passes ahe
 people there, unless a background turn was the last to start on that node. The two
 take turns, so that neither keeps a single slot from the other.
 
+Agents that run as processes of the host, as in development, have no reserve and no
+record of who started last. There, overdue background work passes ahead of people only
+with more than one place, under the same share.
+
 ### Preparation
 
 One background run and one person's turn can prepare at the same time. When both
@@ -91,6 +95,8 @@ and tries again after 30 seconds.
 - While people occupy no more than the reserve, a message starts without waiting for
   a background turn to end. Beyond it, people wait for the next slot that any turn
   frees, first come first served. A long turn started by a person counts as such.
+- A turn that gives up its slot to change accounts asks for one again like any other,
+  since its place in the queue but with a wait that starts at the change.
 - A node with fewer than four slots has no reserve. People pass its backlog, except
   for one overdue turn between two of theirs, but wait for a running turn to end. The
   owner bounds that wait by offering four slots.

@@ -7033,7 +7033,7 @@ async fn background_too(service: &Arc<Service>, run: &str) {
 #[tokio::test]
 async fn background_work_leaves_a_slot_to_each_person_who_prepares_next() {
     let root = tempfile::tempdir().unwrap();
-    // Four slots, one of which background work never takes.
+    // Five slots, one of which background work never takes.
     let (service, [task, first, second, third]) = background_and_people(root.path(), 5).await;
     let slot = occupy(&service, 1).await;
     let lane = prepare(&service, &first, true).await;

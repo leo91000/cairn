@@ -1715,13 +1715,13 @@ impl Snapshot {
                     && !node["pressure"].is_string()
                     && !self.retiring.contains(&id)
                     && self.available_slots(node) > 0
-                    // The reserve of a ready node is no reason to wait for this one.
                     && ready.is_some_and(|ready| {
-                        (ready.preferred, Reverse(ready.priority))
-                            < (
-                                node["id"] == request.run["preferredNodeId"],
-                                Reverse(self.priority(node)),
-                            )
+                        let preferred = node["id"] == request.run["preferredNodeId"];
+                        // The reserve of a ready node is no reason to wait for this one,
+                        // but this one loses to it if only its own reserve is left.
+                        (preferred || self.spare(node) || !ready.spare)
+                            && (ready.preferred, Reverse(ready.priority))
+                                < (preferred, Reverse(self.priority(node)))
                     })
             });
             if ready.is_none() || still_preferred {
@@ -4551,16 +4551,21 @@ mod tests {
                 ));
                 // Background work cannot use the last of four slots, so it expires no
                 // environment to make room there. A person can.
+                let only_reserve_left = |attempts: &[Attempt]| {
+                    let mut attempts = attempts.to_vec();
+                    for _ in 0..3 {
+                        let mut active = attempts[0].clone();
+                        (active.id, active.run_id) = (id(), id());
+                        (active.node_id, active.released) = (primary.clone(), false);
+                        active.resources.cpu = 0;
+                        active.resources.memory_mi_b = 0;
+                        active.resources.disk_mi_b = 0;
+                        attempts.push(active);
+                    }
+                    attempts
+                };
                 let idle = snapshot.attempts.clone();
-                for _ in 0..3 {
-                    let mut active = idle[0].clone();
-                    (active.id, active.run_id) = (id(), id());
-                    (active.node_id, active.released) = (primary.clone(), false);
-                    active.resources.cpu = 0;
-                    active.resources.memory_mi_b = 0;
-                    active.resources.disk_mi_b = 0;
-                    snapshot.attempts.push(active);
-                }
+                snapshot.attempts = only_reserve_left(&idle);
                 assert!(matches!(
                     snapshot.pressure(db, &request, true, None, &HashSet::new())?,
                     Some(Pressure::Reclaim { .. }),
@@ -5677,6 +5682,23 @@ mod tests {
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
                     Some(Pressure::Waiting(primary.clone().into()))
                 );
+                // A person does not wait for a node whose reserve alone is left: the
+                // ready one would be chosen anyway, unless the conversation names a node.
+                let idle = snapshot.attempts.clone();
+                snapshot.attempts = only_reserve_left(&idle);
+                assert!(ready.spare);
+                assert_eq!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
+                    None
+                );
+                let mut named = run.clone();
+                named["preferredNodeId"] = primary.clone().into();
+                let named = Request::new(&named, &snapshot.access, &snapshot.checkpoint);
+                assert_eq!(
+                    snapshot.pressure(db, &named, true, Some(&ready), &HashSet::new())?,
+                    Some(Pressure::Waiting(primary.clone().into()))
+                );
+                snapshot.attempts = idle;
                 let mut unresolved = run.clone();
                 unresolved["resources"] = json!({"diskMiB": 32 * 1024});
                 let mut unresolved = Request::new(&unresolved, &snapshot.access, &snapshot.checkpoint);

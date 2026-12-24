@@ -2291,6 +2291,8 @@ impl Execution<'_> {
             )),
             account_id: Some(None),
             account_name: Some(None),
+            // It gave up its slot: the time it ran is no wait.
+            boundary: Some(json!({ "requeuedAt": now() })),
             ..Default::default()
         };
         let id = self.id.clone();
