@@ -159,8 +159,8 @@ const page = ref<HTMLElement>()
 const settingsPanel = ref<HTMLElement>()
 
 // The portrait hint can move the focused field without resizing the viewport or save bar.
-// The buttons that float at the top of the page cover this much of it.
-const saveBar = useStickySaveBar(() => settingsPanel.value, 50)
+const topRow = ref<HTMLElement>()
+const saveBar = useStickySaveBar(() => settingsPanel.value, () => topRow.value)
 
 const loaded = ref(false)
 const loadError = ref('')
@@ -756,7 +756,14 @@ async function showError(target: SectionId) {
   // The section takes the focus when it opens; the field takes it from there.
   await nextTick()
   await nextTick()
-  focusAndReveal(page.value?.querySelector<HTMLElement>(`[data-agent-field="${target}"][aria-invalid="true"]`) ?? page.value?.querySelector<HTMLElement>(`#agent-section-${target}`))
+  focusAndReveal(page.value?.querySelector<HTMLElement>(`[data-agent-field="${target}"][aria-invalid="true"]`) ?? null) || showSection(target)
+}
+
+/** A section opens on its title, at the top of the page so that what follows it shows too. */
+function showSection(target: SectionId) {
+  const title = page.value?.querySelector<HTMLElement>(`#agent-section-${target}`)
+  title?.scrollIntoView({ block: 'start' })
+  title?.focus({ preventScroll: true })
 }
 
 const errorTitle = (target: SectionId) => target === 'identity' ? 'Name' : target === 'advanced' ? 'Time limit' : titles[target]
@@ -1156,7 +1163,7 @@ function open(target?: SectionId) {
   void router.push({ query: target ? { section: target } : {} })
 }
 
-// A section opens on its title. Closing a list returns to the button that opened it.
+// Closing a list returns to the button that opened it. A tab chosen from a section keeps its focus.
 watch(section, async (id, previous) => {
   const active = document.activeElement
   await nextTick()
@@ -1164,8 +1171,8 @@ watch(section, async (id, previous) => {
     return
 
   if (id)
-    focusAndReveal(page.value.querySelector<HTMLElement>(`#agent-section-${id}`))
-  else if (previous && (focusIsUnclaimed(document) || document.activeElement === active))
+    showSection(id)
+  else if (previous && !inlineSections.includes(previous) && (focusIsUnclaimed(document) || document.activeElement === active))
     focusAndReveal(page.value.querySelector<HTMLElement>(`[data-agent-open="${previous}"]`)) || focusAndReveal(page.value.querySelector<HTMLElement>('h1'))
 })
 
@@ -1202,7 +1209,7 @@ onMounted(async () => {
   await nextTick()
   // A link straight to a section written further down a tab shows it.
   if (section.value && section.value !== 'identity')
-    page.value?.querySelector(`#agent-section-${section.value}`)?.scrollIntoView({ block: 'nearest' })
+    page.value?.querySelector(`#agent-section-${section.value}`)?.scrollIntoView({ block: 'start' })
 })
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', beforeUnload)
@@ -1228,7 +1235,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
 <template>
   <div ref="page" class="agent-page relative flex min-h-full w-full min-w-0 flex-col">
     <div aria-hidden="true" class="agent-halo pointer-events-none absolute -inset-x-9 -top-8 h-72 tablet:-inset-x-6 phone:-inset-x-3 phone:h-56" :style="{ '--agent-color': color }" />
-    <div class="pointer-events-none sticky top-3.5 z-20 -mt-4.5 flex h-9 shrink-0 items-center gap-2 phone:top-1 phone:-mt-1.5 phone:h-11">
+    <div ref="topRow" class="pointer-events-none sticky top-3.5 z-20 -mt-4.5 flex h-9 shrink-0 items-center gap-2 phone:top-1 phone:-mt-1.5 phone:h-11">
       <RouterLink
         to="/agents"
         class="hidden! w-11 phone:inline-flex!"

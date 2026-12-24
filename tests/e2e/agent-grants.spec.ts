@@ -546,7 +546,8 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
     grants: [],
     runCredentialInstances: [],
   })
-  await page.getByRole('button', { name: `Delete ${summaryRefreshTrigger.name}` }).click()
+  await page.getByRole('button', { name: `More for ${summaryRefreshTrigger.name}` }).click()
+  await page.getByRole('menuitem', { name: `Delete ${summaryRefreshTrigger.name}` }).click()
   await page.getByRole('dialog', { name: 'Remove this item?' }).getByRole('button', { name: 'Remove' }).click()
   await expect(agentCard).not.toContainText('Selected plugin access')
 })

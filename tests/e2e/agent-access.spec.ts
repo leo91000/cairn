@@ -290,7 +290,7 @@ isolatedWorkspaceTest('long instructions keep the caret in view and a refused sa
 })
 
 isolatedWorkspaceTest('the Agent save bar keeps focus visible when the portrait hint arrives late', async ({ page, workspace }) => {
-  const agent = workspace.service.agent({ name: 'Late portrait configuration' })
+  const agent = workspace.service.agent({ name: 'Late portrait configuration', timeoutMinutes: 45 })
   await page.setViewportSize({ width: 720, height: 320 })
   await useRelayForHttpMocks(page)
   const configuration = Promise.withResolvers<void>()
@@ -304,15 +304,41 @@ isolatedWorkspaceTest('the Agent save bar keeps focus visible when the portrait 
     await authenticateWorkspace(page)
     await page.getByLabel('Name', { exact: true }).fill('Edited agent')
     await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeVisible()
-    await page.keyboard.press('Tab')
-    await expectFieldAboveSaveBar(page, 'Description')
+    // In one column the limits follow the portrait, which a late hint makes taller.
+    await page.getByLabel('Time limit (minutes)').focus()
+    await expectFieldAboveSaveBar(page, 'Time limit (minutes)')
   }
   finally {
     configuration.resolve()
   }
 
   await expect(page.getByText('Connect and enable a Codex account in Connections')).toBeVisible()
-  await expectFieldAboveSaveBar(page, 'Description')
+  await expectFieldAboveSaveBar(page, 'Time limit (minutes)')
+})
+
+isolatedWorkspaceTest('nothing an Agent page opens or focuses stays behind its floating controls', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Uncovered agent' })
+  for (const { width, height } of [{ width: 1000, height: 700 }, { width: 390, height: 700 }]) {
+    await page.setViewportSize({ width, height })
+    await page.goto(workspacePath(`/agents/${agent.id}?section=model`))
+    await authenticateWorkspace(page)
+    await expect(page.getByRole('heading', { name: 'Model', level: 2 })).toBeInViewport({ ratio: 1 })
+    await expectUncovered(page.getByRole('button', { name: /^Agent, model, reasoning and speed/ }))
+
+    await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))
+    const last = page.getByRole('button', { name: 'Set per node', exact: true })
+    await last.focus()
+    for (const name of ['Execution mode', 'Who can use it', 'Nodes', 'Secrets & plugins', 'MCP & tools', 'Skills', 'Projects']) {
+      const change = page.getByRole('button', { name: `Change ${name}`, exact: true })
+      await change.focus()
+      await expectUncovered(change)
+    }
+
+    // The section's own way back is not under the page's.
+    await last.click()
+    await expect(page.getByRole('heading', { name: 'Nodes', level: 2 })).toBeFocused()
+    await expectUncovered(page.getByRole('link', { name: 'Back to access', exact: true }))
+  }
 })
 
 isolatedWorkspaceTest('Agent tabs and access cards keep keyboard focus when resizing', async ({ page, workspace }) => {

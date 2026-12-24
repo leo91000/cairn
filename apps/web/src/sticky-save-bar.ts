@@ -15,8 +15,8 @@ export function editorFocusScroll(top: number, bottom: number, visibleTop: numbe
   return Math.max(0, bottom - visibleBottom)
 }
 
-/** `covered` is the height of the controls that stay at the top of the page. */
-export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined, covered = 0) {
+/** `floating` is the row of controls that stays over the top of the page. */
+export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined, floating?: () => HTMLElement | undefined) {
   const saveBar = ref<HTMLElement>()
 
   watchPostEffect((onCleanup) => {
@@ -26,20 +26,23 @@ export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined
       return
 
     const pressedPointers = new Set<number>()
+    const row = floating?.()
+    // Where the row ends once the page scrolls under it, measured from the top of the pane.
+    const covered = () => row ? Math.max(0, row.getBoundingClientRect().bottom - scroller.getBoundingClientRect().top) : 0
 
     const revealFocus = () => {
       if (pressedPointers.size)
         return
 
       const field = document.activeElement
-      if (!(field instanceof HTMLElement) || field === scroller || !field.getClientRects().length || !scroller.contains(field) || bar.contains(field))
+      if (!(field instanceof HTMLElement) || field === scroller || !field.getClientRects().length || !scroller.contains(field) || bar.contains(field) || row?.contains(field))
         return
 
       const pane = scroller.getBoundingClientRect()
       const footer = bar.getBoundingClientRect()
       const bounds = field.getBoundingClientRect()
       const bottom = Math.min(pane.bottom, footer.top) - clearance
-      const top = pane.top + covered + clearance
+      const top = pane.top + covered() + clearance
       if (bottom > top)
         scroller.scrollTop += editorFocusScroll(bounds.top, bounds.bottom, top, bottom)
     }
@@ -65,10 +68,10 @@ export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined
 
     const observer = new ResizeObserver(() => {
       scroller.style.setProperty(scrollInset, `${bar.offsetHeight + clearance}px`)
+      if (row)
+        scroller.style.setProperty(topInset, `${covered() + clearance}px`)
       afterFocusScroll()
     })
-    if (covered)
-      scroller.style.setProperty(topInset, `${covered + clearance}px`)
     observer.observe(bar)
     observer.observe(scroller)
 
@@ -92,7 +95,7 @@ export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined
       window.removeEventListener('blur', clearPointers)
       window.removeEventListener('resize', afterFocusScroll)
       scroller.style.removeProperty(scrollInset)
-      if (covered)
+      if (row)
         scroller.style.removeProperty(topInset)
     })
   })

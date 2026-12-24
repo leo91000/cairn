@@ -29,6 +29,7 @@ import {
   CirclePause,
   Clock,
 } from '../icons'
+import { rulePreview } from '../page-previews'
 import { recurrence } from '../rule-agenda'
 import { agentActivity, shortAge } from '../signal'
 import { workspaceFilKey } from '../workspace-actions'
@@ -146,6 +147,7 @@ async function toggle(rule: HookRuleSummary) {
   try {
     await setHookRuleEnabled(api, { ruleId: rule.id, enabled })
     analytics.track('rule_toggled', { enabled })
+    rulePreview.clear()
     await loadRules()
     notify(enabled ? 'Rule enabled' : 'Rule disabled')
   }
