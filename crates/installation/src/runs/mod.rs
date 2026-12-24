@@ -322,7 +322,7 @@ impl Db<'_> {
             if let Some(record) = &mut record {
                 record.wakeup = db.wakeup(chat_id)?;
                 record.native_cleanup_pending =
-                    crate::worker::control::native_cleanup_pending_in(db, &record.state)?;
+                    crate::worker::control::stoppable_native_cleanup_in(db, &record.state)?;
             }
             Ok(record)
         })
@@ -361,7 +361,7 @@ impl Db<'_> {
                 && view["recoveryPending"] == true
                 && let Some(state) = self.run_state(chat_id)?
             {
-                crate::worker::control::native_cleanup_pending_in(self, &state)?
+                crate::worker::control::stoppable_native_cleanup_in(self, &state)?
             } else {
                 false
             };
@@ -406,7 +406,7 @@ impl Db<'_> {
                 && view["recoveryPending"] == true
                 && let Some(state) = self.run_state(&chat_id)?
             {
-                crate::worker::control::native_cleanup_pending_in(self, &state)?
+                crate::worker::control::stoppable_native_cleanup_in(self, &state)?
             } else {
                 false
             };

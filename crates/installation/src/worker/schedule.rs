@@ -216,6 +216,8 @@ impl Worker {
         // Preparation can leave the durable status queued until the launch completes.
         // Its existing reservation must keep owning the execution and its stop token.
         if self.active.lock().await.contains_key(&run_id) {
+            // A held environment can take this turn now instead of at its next poll.
+            self.wake_held(&run_id).await;
             return Ok(());
         }
 
@@ -357,11 +359,14 @@ impl Worker {
                 && error.is_unavailable()
             {
                 // A full, offline or maintained node keeps its environment: it waits.
+                // One kept only for a possible next message on it gives way.
+                let nodes = error.capacity_nodes.map(Vec::from).unwrap_or_default();
+                self.release_idle_nodes(&nodes).await;
                 return report_capacity_wait(
                     s,
                     &s.store.run_state(&run_id).await?,
                     &error.message,
-                    error.capacity_nodes.map(Vec::from).unwrap_or_default(),
+                    nodes,
                 )
                 .await;
             }
@@ -1761,7 +1766,7 @@ fn finish_recovery_in(
             },
         )?;
     }
-    let expiring_native = record.native_cleanup_pending
+    let expiring_native = super::control::native_cleanup_pending_in(db, current)?
         && (detaching || crate::environment_expiration::pending(db, id)?);
     let has_native_fence = checkpoint.is_some_and(|saved| saved.pending_native_cleanup().is_some());
     let observed_control_failure = if let Some(saved) = checkpoint {

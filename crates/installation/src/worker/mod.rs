@@ -9,6 +9,7 @@ pub(crate) use disk_wait::{disk_wait, disk_wait_detail};
 
 mod execution;
 pub(crate) mod held;
+pub(crate) mod idle;
 pub(crate) mod jobs;
 mod launch;
 mod output;
@@ -47,7 +48,8 @@ pub(crate) struct ResumeSelectionContext {
 pub struct Worker {
     pub active: Arc<Mutex<HashMap<String, CancellationToken>>>,
     codex_receipts: Mutex<HashMap<String, crate::chat_process::Receipts>>,
-    held: Mutex<std::collections::HashSet<String>>,
+    held: Mutex<HashMap<String, Arc<idle::Hold>>>,
+    idle_window: std::sync::OnceLock<Duration>,
     // A held owner can reserve a new provider slot before it hands off the checkpoint.
     resuming: Mutex<std::collections::HashSet<String>>,
     native_turns: Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>,
@@ -349,6 +351,7 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 .filter(|_| current.cancel_requested_at.is_none() && saved.settled().is_none());
             let received_completion = received.is_some();
             let expired = !closing && now() >= held.expires_at;
+            let resting = idle::resting(db, &id, &saved)?;
             let queued_turn =
                 current.status == RunStatus::Queued && saved.turn_pending == Some(true);
             let held_between_turns =
@@ -409,6 +412,9 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 saved.store_in(db, &id)?;
                 continue;
             }
+            if resting && current.status == RunStatus::Succeeded && saved.settled().is_none() {
+                saved.settled = Some(Some(checkpoint::Settled::from_state(&current)));
+            }
             saved.store_in(db, &id)?;
             let status = if saved
                 .settled()
@@ -420,8 +426,10 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             } else {
                 RunStatus::Waiting
             };
-            db.event(&id, &EventKind::Status,
-                "Background work was interrupted by a manager restart; the old environment will be stopped before resuming.", None)?;
+            if !resting {
+                db.event(&id, &EventKind::Status,
+                    "Background work was interrupted by a manager restart; the old environment will be stopped before resuming.", None)?;
+            }
             db.change_run(
                 &id,
                 crate::runs::RunChanges {

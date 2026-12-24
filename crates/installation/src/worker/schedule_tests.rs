@@ -677,13 +677,136 @@ async fn retained_and_fresh_turns_share_a_tree_slot_even_across_a_parked_parent(
             .lock()
             .await
             .insert(id.clone(), CancellationToken::new());
-        worker.held.lock().await.insert(id.clone());
+        worker.held.lock().await.insert(id.clone(), Arc::default());
     }
     let (a, b) = tokio::join!(
         worker.reserve_resume(&service, &child),
         worker.reserve_resume(&service, &leaf)
     );
     assert_ne!(a.unwrap(), b.unwrap());
+}
+
+#[tokio::test]
+async fn a_queued_message_wakes_the_owner_of_its_environment() {
+    let (_root, service, queued, _, _) = fixture().await;
+    let worker = &service.worker;
+    let hold = Arc::<super::super::idle::Hold>::default();
+    worker
+        .active
+        .lock()
+        .await
+        .insert(queued.clone(), CancellationToken::new());
+    worker
+        .held
+        .lock()
+        .await
+        .insert(queued.clone(), hold.clone());
+    let run = service.store.run(&queued).await.unwrap();
+    let state = service.store.run_state(&queued).await.unwrap();
+    worker
+        .try_launch(&service, run, state, &mut HashSet::new())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), hold.wake.notified())
+        .await
+        .expect("the owner kept waiting for its next poll");
+}
+
+#[tokio::test]
+async fn work_refused_for_capacity_closes_idle_environments_on_that_node_only() {
+    use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
+
+    let (_root, service, queued, _, _) = fixture().await;
+    let worker = &service.worker;
+    let (full, other) = (crate::config::id(), crate::config::id());
+    let hold_on = async |node: &str| {
+        let hold = Arc::<super::super::idle::Hold>::default();
+        hold.set_idle(Some(node.to_owned()));
+        worker
+            .held
+            .lock()
+            .await
+            .insert(crate::config::id(), hold.clone());
+        hold
+    };
+    let refused = hold_on(&full).await;
+    let kept = hold_on(&other).await;
+    let (id, node) = (queued.clone(), full.clone());
+    service
+        .store
+        .transaction(move |db| {
+            db.put_node_fixture(&json!({
+                "id": node, "accepting": true, "executionReady": true, "slots": 1,
+                "runtimeId": crate::nodes::component_runtime(), "lastSeen": now(),
+                "capabilities": { "backend": "firecracker", "kvm": true },
+            }))?;
+            db.put_attempt_fixture(&json!({ "nodeId": node }))?;
+            let mut agent = db.agent(crate::config::MAIN_AGENT_ID)?.unwrap();
+            agent.settings.access.backend = serde_json::from_value(json!("firecracker"))?;
+            agent.settings.access.nodes = Some(vec![node]);
+            db.save_agent(&agent)?;
+            let mut run = db.run(&id)?.unwrap();
+            run["snapshot"]["agent"] = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
+            db.change_run(
+                &id,
+                crate::runs::RunChanges::snapshot(serde_json::from_value(run["snapshot"].clone())?),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let launch = async || {
+        let run = service.store.run(&queued).await.unwrap();
+        let state = service.store.run_state(&queued).await.unwrap();
+        worker
+            .try_launch(&service, run, state, &mut HashSet::new())
+            .await
+            .unwrap();
+    };
+    launch().await;
+    let waiting = service.store.run_state(&queued).await.unwrap();
+    let reason = waiting.account_wait_reason.unwrap();
+    assert!(reason.contains("0 free slots"), "{reason}");
+    assert!(refused.release.is_cancelled());
+    assert!(!kept.release.is_cancelled());
+
+    // An offline node is no candidate, so closing environments cannot help.
+    let node = full.clone();
+    service
+        .store
+        .transaction(move |db| {
+            let mut current = db.node_boundary(&node)?.unwrap();
+            current["lastSeen"] = 1.into();
+            db.save_node_boundary(&current)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let elsewhere = hold_on(&full).await;
+    launch().await;
+    assert!(!elsewhere.release.is_cancelled());
+    assert!(!kept.release.is_cancelled());
+
+    // A refused preparation without a list still names the node it selected.
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.node_id = Some(Some(full.clone()));
+    let (id, stored) = (queued.clone(), saved.clone());
+    service
+        .store
+        .transaction(move |db| stored.store_in(db, &id))
+        .await
+        .unwrap();
+    super::super::execution::record_failure_fixture(
+        &service,
+        &super::super::checkpoint::Checkpoint::new(service.store.clone(), queued.clone(), saved),
+        &CancellationToken::new(),
+        &Error::unavailable(format!("{}.", crate::nodes::placement::NO_CAPACITY)),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(elsewhere.release.is_cancelled());
+    assert!(!kept.release.is_cancelled());
 }
 
 #[tokio::test]

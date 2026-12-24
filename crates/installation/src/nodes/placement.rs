@@ -2134,6 +2134,28 @@ fn check_in(
     Ok((selection.map(|candidate| candidate.rejected), pressure))
 }
 
+/// Whether `node` takes work from any conversation, with nothing asking for
+/// its resources. An environment without a turn may only stay on such a node.
+pub(crate) fn unrestricted(db: &Db<'_>, node: &Value) -> Result<bool> {
+    Ok(node["revoked"] != true
+        && node["accepting"] == true
+        && !node["maintenance"].is_string()
+        && !node["pressure"].is_string()
+        && db
+            .pending_exclusive_reservations_on(text(node, "id"))?
+            .is_empty())
+}
+
+/// Whether the environments on `node`, idle ones included, leave a slot free.
+pub(crate) fn has_spare_slot(db: &Db<'_>, node: &Value) -> Result<bool> {
+    let attempts = db.attempts()?;
+    let fleet = Fleet {
+        attempts: &attempts,
+        volumes: &[],
+    };
+    Ok(fleet.free_slots(node) > 0)
+}
+
 /// Checks placement before acquiring a coding account. Prefer reclaiming a
 /// better-ranked node when its idle environments can cover the shortfall.
 pub async fn check(s: &Service, run: &Value) -> Result<()> {

@@ -763,7 +763,12 @@ async fn a_live_native_handoff_settles_while_credential_release_is_blocked() {
             .lock()
             .await
             .insert(id.clone(), CancellationToken::new());
-        service.worker.held.lock().await.insert(id.clone());
+        service
+            .worker
+            .held
+            .lock()
+            .await
+            .insert(id.clone(), Arc::default());
         let credentials = service.accounts.lock(&account).await;
         let lease = Lease {
             account_id: account,

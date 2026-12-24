@@ -1,7 +1,7 @@
 use super::*;
 use crate::{capabilities::plugin_packages::Authority, plugins::run_credentials::RunCredentials};
 
-async fn preparation_fixture(root: &Path) -> (Arc<Service>, Value) {
+pub(super) async fn preparation_fixture(root: &Path) -> (Arc<Service>, Value) {
     use crate::run_fixture::DbRunFixture;
     let config = serde_json::from_value(json!({
         "dataDir": root.join("data"),

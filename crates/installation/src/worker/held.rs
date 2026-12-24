@@ -166,6 +166,10 @@ fn control_failure_key(run: &str) -> String {
     format!("environment-control-failure:{run}")
 }
 
+pub(super) fn control_failure_reported(db: &Db<'_>, run: &str) -> Result<bool> {
+    Ok(db.kv(&control_failure_key(run))?.is_some())
+}
+
 pub(super) fn take_observed_control_failure(
     db: &Db<'_>,
     run: &str,
@@ -280,7 +284,12 @@ pub(super) fn settle_retirement(
         false
     };
     let settled = if run.cancel_requested_at.is_some() {
-        Settled::failure(RunStatus::Cancelled, "Background work was stopped.")
+        let message = if super::idle::resting(db, id, saved)? {
+            "Run stopped. You can resume this conversation."
+        } else {
+            "Background work was stopped."
+        };
+        Settled::failure(RunStatus::Cancelled, message)
     } else if let Some(message) = interruption {
         // A wait or an accepted continuation is still unfinished even when
         // the last provider turn succeeded. The cutoff for new input also
@@ -1003,7 +1012,7 @@ impl Worker {
         let held = self.held.lock().await;
         active
             .iter()
-            .filter(|id| !held.contains(*id))
+            .filter(|id| !held.contains_key(*id))
             .cloned()
             .collect()
     }
@@ -1879,7 +1888,11 @@ mod tests {
     async fn a_held_environment_still_owns_cancellation_but_not_a_provider_slot() {
         let worker = Worker::default();
         let active = HashSet::from(["held".into(), "running".into()]);
-        worker.held.lock().await.insert("held".into());
+        worker
+            .held
+            .lock()
+            .await
+            .insert("held".into(), std::sync::Arc::default());
         assert_eq!(
             worker.provider_active(&active).await,
             HashSet::from(["running".into()])

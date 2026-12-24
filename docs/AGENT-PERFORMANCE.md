@@ -362,6 +362,12 @@ existing bounded diagnostic recording path. Logs never include prompts, tool
 commands, arguments, outputs, paths, URLs, credentials, arbitrary item types or
 error text.
 
+`environment_idle` measures how long a native environment waited for its next
+message. Its `outcome` is `reused`, `expired`, `pressure`, `yielded` or
+`incompatible`. `pressure` means that a refused start asked for the place.
+`yielded` means that the conversation or node stopped allowing the hold. Compare
+`reused` with the other outcomes before changing the window.
+
 ## Engine startup
 
 `engine_startup` splits the time between the adapter's start inside the environment

@@ -134,6 +134,8 @@ impl Memberships {
             return Err(Error::bad("Confirm the merge."));
         }
 
+        // Idle environments hold no work of the source agent. Close them first.
+        s.worker.release_all_idle().await;
         // An active worker can still be settling a terminal run. Keep the same
         // worker/admission ordering as the profile merge while commitments are held.
         let active = s.worker.active.lock().await;

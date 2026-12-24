@@ -111,6 +111,7 @@ for current behavior.
 | 0100 | [Automatically share native pool throughput](0100-native-io-sharing.md) |
 | 0101 | [Cairn-provided Patchright browser and encrypted persistent profiles](0101-patchright-browser-for-agents.md) |
 | 0102 | [Owner-authorized agent administration](0102-bounded-agent-administration.md) |
+| 0103 | [Idle native environments between two messages](0103-idle-native-environments.md) |
 
 ## Renumbered collisions
 

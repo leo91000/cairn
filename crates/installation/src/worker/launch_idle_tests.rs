@@ -1,0 +1,1120 @@
+//! A finished turn keeps its environment only while nothing else needs it.
+use super::tests::preparation_fixture;
+use super::*;
+use crate::{
+    accounts::{Account, AccountState},
+    attempt_fixture::DbAttemptFixture,
+    authorization::Authorization,
+    background_jobs::protocol::{DiskActivity, Event, Request},
+    environment_expiration::Expiration,
+    node_fixture::DbNodeFixture,
+    plugins::run_credentials::RunCredentials,
+};
+use axum::{Json, Router, http::StatusCode, routing::post};
+use cairn_contracts::EnvironmentExpirationCause as Cause;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+const WINDOW: Duration = Duration::from_secs(60);
+
+/// What the fake controller received and how it answers.
+#[derive(Default)]
+struct Controller {
+    closed: AtomicBool,
+    unreachable: AtomicBool,
+    jobs: AtomicBool,
+    frozen: AtomicBool,
+    close_fails: AtomicBool,
+    /// Finish the turn as the ordinary outer fence does after the hold.
+    fences: AtomicBool,
+    activity: Mutex<usize>,
+    /// Holds activity replies back while a test owns it.
+    replies: tokio::sync::Mutex<()>,
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    service: Arc<Service>,
+    provider: Provider,
+    run: Value,
+    node: String,
+    attempt: String,
+    checkpoint: Checkpoint,
+    controller: Arc<Controller>,
+    cancel: CancellationToken,
+    server: AbortOnDropHandle<()>,
+}
+
+async fn fixture(provider: Provider, window: Duration) -> Fixture {
+    let root = tempfile::tempdir().unwrap();
+    let (original, mut run) = preparation_fixture(root.path()).await;
+    let home = original.config.home.join(".codex");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("cairn-managed-auth"), b"1").unwrap();
+
+    let (node, attempt) = (crate::config::id(), crate::config::id());
+    let person = crate::config::id();
+    let controller = Arc::new(Controller::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut service = (*original).clone();
+    service.config.public_url = format!("http://{}", listener.local_addr().unwrap());
+    let service = Arc::new(service);
+    service.worker.set_idle_window(window);
+    let state = controller.clone();
+    let router = Router::new().route(
+        &format!("/internal/execution/{node}/runs/{attempt}/environment"),
+        post(move |Json(request): Json<Request>| {
+            let state = state.clone();
+            async move {
+                match request {
+                    Request::Close { request_id } => {
+                        state.closed.store(true, Ordering::SeqCst);
+                        if state.close_fails.load(Ordering::SeqCst) {
+                            let request_id = crate::config::id();
+                            return Ok(Json(Event::Accepted { request_id }));
+                        }
+                        Ok(Json(Event::Accepted { request_id }))
+                    }
+                    Request::Activity { .. } if state.unreachable.load(Ordering::SeqCst) => {
+                        Err(StatusCode::NOT_FOUND)
+                    }
+                    Request::Activity { request_id } => {
+                        *state.activity.lock().unwrap() += 1;
+                        let _reply = state.replies.lock().await;
+                        Ok(Json(Event::Activity {
+                            request_id,
+                            jobs: state.jobs.load(Ordering::SeqCst),
+                            containers: false,
+                            disk: state.frozen.load(Ordering::SeqCst).then(|| DiskActivity {
+                                pending: true,
+                                results: Vec::new(),
+                            }),
+                        }))
+                    }
+                    _ => panic!("an idle environment only answers activity and closure"),
+                }
+            }
+        }),
+    );
+    let server = AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    }));
+
+    let id = text(&run, "chatId").to_owned();
+    run["snapshot"]["agent"]["provider"] = json!(provider);
+    run["snapshot"]["agent"]["access"]["backend"] = "native".into();
+    run["snapshot"]["agent"]["access"]["nodes"] = json!([node]);
+    let snapshot = serde_json::from_value(run["snapshot"].clone()).unwrap();
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+    saved.completed = Some(true);
+    saved.launched = Some(true);
+    saved.runner_id = Some(Some(attempt.clone()));
+    saved.node_id = Some(Some(node.clone()));
+    saved.held_environment = Some(HeldEnvironment {
+        attempt: attempt.clone(),
+        generation: "generation".into(),
+        expires_at: now() + crate::microvm::plan::MAX_ENVIRONMENT_MS,
+    });
+    let (chat, node_id, attempt_id) = (id.clone(), node.clone(), attempt.clone());
+    let stored = saved.clone();
+    let run = service
+        .store
+        .transaction(move |db| {
+            let mut agent = db.agent(crate::config::MAIN_AGENT_ID)?.unwrap();
+            agent.settings.provider = serde_json::from_value(json!(provider))?;
+            agent.settings.access.backend = serde_json::from_value(json!("native"))?;
+            agent.settings.access.nodes = Some(vec![node_id.clone()]);
+            db.save_agent(&agent)?;
+            if provider == Provider::Claude {
+                db.save_coding_account(&Account::new(provider, "Claude", AccountState::Ready))?;
+            }
+            db.set(
+                "native-authority",
+                &json!({ "observedAt": now(), "accounts": {
+                    (person.as_str()): { "accessId": format!("owner:installation:{person}") },
+                } }),
+                None,
+            )?;
+            db.put_node_fixture(&json!({
+                "id": node_id, "nativeEnabled": true, "nativeAccounts": [person],
+                "accepting": true, "executionReady": true, "slots": 2,
+                "runtimeId": nodes::component_runtime(), "lastSeen": now(),
+                "capabilities": { "backend": "native", "kvm": false },
+                "nativeModeObserved": {
+                    "mode": "protected", "generation": null, "status": "applied",
+                },
+            }))?;
+            db.put_attempt_fixture(&json!({
+                "id": attempt_id, "runId": chat, "nodeId": node_id, "released": false,
+                "runtimeId": nodes::component_runtime(),
+                "nativeMode": { "mode": "protected", "generation": null },
+            }))?;
+            db.change_run(
+                &chat,
+                crate::runs::RunChanges {
+                    snapshot: Some(snapshot),
+                    status: Some(RunStatus::Succeeded),
+                    session_id: Some(Some("saved-session".into())),
+                    boundary: Some(json!({
+                        "nativePrincipals": [person],
+                        "nativeAuthorityNodes": [node_id],
+                        "nativeProvenanceUnknown": false,
+                        "chatExecution": { "messageId": "first", "text": "Hello" },
+                    })),
+                    ..Default::default()
+                },
+            )?;
+            let mut record = db.conversation_boundary(&chat)?.unwrap();
+            record["nativePrincipals"] = json!([person]);
+            record["nativeAuthorityNodes"] = json!([node_id]);
+            record["nativeProvenanceUnknown"] = false.into();
+            db.save_conversation_boundary(&record)?;
+            stored.store_in(db, &chat)?;
+            Ok(db.run(&chat)?.unwrap())
+        })
+        .await
+        .unwrap();
+    Fixture {
+        checkpoint: Checkpoint::new(service.store.clone(), id, saved),
+        root,
+        service,
+        provider,
+        run,
+        node,
+        attempt,
+        controller,
+        cancel: CancellationToken::new(),
+        server,
+    }
+}
+
+impl Fixture {
+    fn id(&self) -> String {
+        text(&self.run, "chatId").to_owned()
+    }
+
+    /// Run the owner of the environment while `script` acts on the conversation.
+    async fn hold(&self, script: impl Future<Output = ()>) -> bool {
+        let _server = &self.server;
+        let mut run = self.run.clone();
+        let mut account = None;
+        let sensitive = History::default();
+        let directory = self.service.config.data_dir.join("runs").join(self.id());
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let mut execution = Execution {
+            s: &self.service,
+            id: self.id(),
+            admission_revision: run["environmentAdmissionRevision"].clone(),
+            run: &mut run,
+            account: &mut account,
+            preparation: None,
+            cancel: &self.cancel,
+            checkpoint: &self.checkpoint,
+            sensitive: &sensitive,
+            observation: None,
+            provider: self.provider,
+            directory,
+            attempt_id: self.attempt.clone(),
+            reservation: None,
+            retained: false,
+            turn: String::new(),
+            output_probe: None,
+        };
+        let mut workspace = Workspace {
+            prepared: json!({ "backend": "native", "isolated": true }),
+            state_home: self.root.path().into(),
+            env: Environment::new(),
+            mcp: json!({}),
+            authorization: crate::plugins::run_credentials::Authorization::new(
+                &self.service,
+                crate::capabilities::plugin_packages::Authority::default(),
+                &RunCredentials::default(),
+            ),
+        };
+        self.service
+            .worker
+            .active
+            .lock()
+            .await
+            .insert(self.id(), self.cancel.clone());
+        let mut slot = None;
+        let owner = async {
+            let resumed = execution
+                .wait_for_next_turn(&mut workspace, &mut slot)
+                .await
+                .unwrap();
+            if self.controller.fences.load(Ordering::SeqCst) {
+                self.fence().await;
+            }
+            self.service.worker.active.lock().await.remove(&self.id());
+            resumed
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(owner, script).0
+        })
+        .await
+        .expect("the owner did not decide")
+    }
+
+    async fn fence(&self) {
+        let (id, attempt) = (self.id(), self.attempt.clone());
+        self.service
+            .store
+            .transaction(move |db| {
+                let mut saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                saved.native_flushed_attempt = Some(attempt);
+                saved.store_in(db, &id)?;
+                crate::worker::schedule::finish_recovery(db, &id, Some(&saved))
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn idle(&self) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !self.marked().await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the environment did not become idle");
+        assert!(!self.controller.closed.load(Ordering::SeqCst));
+    }
+
+    async fn marked(&self) -> bool {
+        let id = self.id();
+        self.service
+            .store
+            .read(move |db| {
+                let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                idle::resting(db, &id, &saved)
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Queue the next message as the conversation does, then wake its owner.
+    async fn follow_up(&self, change: impl FnOnce(&mut Value) + Send + 'static) {
+        self.queue_follow_up(change).await;
+        self.service.worker.wake_held(&self.id()).await;
+    }
+
+    async fn queue_follow_up(&self, change: impl FnOnce(&mut Value) + Send + 'static) {
+        let id = self.id();
+        self.service
+            .store
+            .transaction(move |db| {
+                let mut run = db.run(&id)?.unwrap();
+                change(&mut run["snapshot"]);
+                let mut saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                saved.completed = Some(false);
+                saved.turn_pending = Some(true);
+                saved.native_resume =
+                    saved
+                        .held_environment
+                        .as_ref()
+                        .map(|held| NativeResume::Preparing {
+                            deadline: held.expires_at,
+                        });
+                saved.store_in(db, &id)?;
+                db.change_run(
+                    &id,
+                    crate::runs::RunChanges {
+                        snapshot: Some(serde_json::from_value(run["snapshot"].clone())?),
+                        status: Some(RunStatus::Queued),
+                        boundary: Some(json!({
+                            "chatExecution": { "messageId": "second", "text": "Next" },
+                        })),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn status(&self) -> RunStatus {
+        self.service
+            .store
+            .run_state(&self.id())
+            .await
+            .unwrap()
+            .status
+    }
+
+    /// The accepted message waits for an ordinary start and nothing failed.
+    async fn assert_returned_to_queue(&self) {
+        assert!(self.controller.closed.load(Ordering::SeqCst));
+        let saved = self.checkpoint.snapshot().await;
+        assert!(saved.held_environment.is_none());
+        assert!(saved.native_resume.is_none());
+        assert!(saved.settled().is_none());
+        assert_eq!(saved.turn_pending, Some(true));
+        assert_eq!(self.status().await, RunStatus::Queued);
+        self.assert_no_error().await;
+    }
+
+    async fn assert_closed_quietly(&self) {
+        assert!(self.controller.closed.load(Ordering::SeqCst));
+        let saved = self.checkpoint.snapshot().await;
+        assert!(saved.held_environment.is_none());
+        assert_eq!(saved.settled().unwrap().status, RunStatus::Succeeded);
+        assert_eq!(self.status().await, RunStatus::Succeeded);
+        self.assert_no_error().await;
+    }
+
+    async fn assert_no_error(&self) {
+        let id = self.id();
+        let errors: i64 = self
+            .service
+            .store
+            .read(move |db| {
+                Ok(db.0.query_row(
+                    "SELECT count(*) FROM events WHERE chat_id=? AND type='error'",
+                    [id],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(errors, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_disabled_window_closes_the_environment_with_its_turn() {
+    let fixture = fixture(Provider::Codex, Duration::ZERO).await;
+    assert!(!fixture.hold(async {}).await);
+    assert!(!fixture.marked().await);
+    fixture.assert_closed_quietly().await;
+}
+
+#[tokio::test]
+async fn a_close_follow_up_reuses_the_environment_for_both_engines() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let fixture = fixture(provider, WINDOW).await;
+        let resumed = fixture
+            .hold(async {
+                fixture.idle().await;
+                // These belong to one turn: its new engine starts with them.
+                fixture
+                    .follow_up(|snapshot| {
+                        snapshot["agent"]["model"] = "another-model".into();
+                        snapshot["agent"]["reasoning"] = "low".into();
+                        snapshot["agent"]["revision"] = crate::config::id().into();
+                        snapshot["task"]["prompt"] = "Next".into();
+                    })
+                    .await;
+            })
+            .await;
+        assert!(resumed, "{provider:?}");
+        assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+        assert!(!fixture.marked().await);
+        assert_eq!(fixture.status().await, RunStatus::Running);
+        let saved = fixture.checkpoint.snapshot().await;
+        assert_eq!(saved.held_environment.unwrap().attempt, fixture.attempt);
+        assert!(
+            fixture.service.worker.held.lock().await.is_empty(),
+            "a running turn counts as provider work again"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unused_environment_closes_at_the_end_of_its_window() {
+    let fixture = fixture(Provider::Claude, Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    assert!(!fixture.hold(fixture.idle()).await);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    fixture.assert_closed_quietly().await;
+}
+
+#[tokio::test]
+async fn a_changed_construction_or_right_starts_a_new_environment() {
+    for field in ["instructions", "plugins", "access", "skills", "projects"] {
+        let fixture = fixture(Provider::Codex, WINDOW).await;
+        let resumed = fixture
+            .hold(async {
+                fixture.idle().await;
+                fixture
+                    .follow_up(move |snapshot| match field {
+                        "instructions" => snapshot["agent"][field] = "Different".into(),
+                        "plugins" => snapshot["agent"][field] = json!([crate::config::id()]),
+                        "access" => snapshot["agent"][field]["sandbox"] = "read-only".into(),
+                        "skills" => {
+                            snapshot[field] =
+                                json!([{ "name": "new", "path": "new", "content": "New" }]);
+                        }
+                        _ => {
+                            snapshot[field] = json!([{
+                                "id": crate::config::id(), "name": "New", "path": "/new",
+                                "description": "", "sourceMode": "local", "baseBranch": "main",
+                                "origin": "", "source": null, "revision": "one", "createdAt": 1,
+                            }]);
+                        }
+                    })
+                    .await;
+            })
+            .await;
+        assert!(!resumed, "{field}");
+        fixture.assert_returned_to_queue().await;
+    }
+}
+
+#[tokio::test]
+async fn a_lost_environment_leaves_the_message_for_an_ordinary_start() {
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    let resumed = fixture
+        .hold(async {
+            fixture.idle().await;
+            fixture.controller.unreachable.store(true, Ordering::SeqCst);
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(!resumed);
+    fixture.assert_returned_to_queue().await;
+}
+
+#[tokio::test]
+async fn revoked_access_ends_the_hold_without_failing_the_finished_turn() {
+    let fixture = fixture(Provider::Claude, WINDOW).await;
+    let resumed = fixture
+        .hold(async {
+            fixture.idle().await;
+            fixture
+                .service
+                .store
+                .transaction(|db| db.set("native-authority", &json!({}), None))
+                .await
+                .unwrap();
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(!resumed);
+    fixture.assert_returned_to_queue().await;
+}
+
+#[tokio::test]
+async fn work_waiting_for_a_node_takes_the_place_of_its_idle_environment() {
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    let worker = &fixture.service.worker;
+    let resumed = fixture
+        .hold(async {
+            fixture.idle().await;
+            worker.release_idle_nodes(&[crate::config::id()]).await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+            let node = vec![fixture.node.clone()];
+            worker.release_idle_nodes(&node).await;
+        })
+        .await;
+    assert!(!resumed);
+    fixture.assert_closed_quietly().await;
+}
+
+#[tokio::test]
+async fn an_idle_environment_never_uses_the_last_slot_or_a_restricted_node() {
+    for restriction in [
+        "slot",
+        "drain",
+        "maintenance",
+        "pressure",
+        "revoked",
+        "exclusive",
+        "runtime",
+        "mode",
+        "deployment",
+    ] {
+        let fixture = fixture(Provider::Codex, WINDOW).await;
+        let node = fixture.node.clone();
+        let resumed = fixture
+            .hold(async {
+                fixture.idle().await;
+                fixture
+                    .service
+                    .store
+                    .transaction(move |db| {
+                        let mut current = db.node_boundary(&node)?.unwrap();
+                        match restriction {
+                            "slot" => {
+                                db.put_attempt_fixture(&json!({ "nodeId": node }))?;
+                            }
+                            "drain" => current["accepting"] = false.into(),
+                            "maintenance" => current["maintenance"] = "update".into(),
+                            "pressure" => current["pressure"] = "disk".into(),
+                            "revoked" => current["revoked"] = true.into(),
+                            "exclusive" => {
+                                let reservation = serde_json::from_value(json!({
+                                    "id": crate::config::id(), "nodeId": node,
+                                    "ownerChatId": crate::config::id(),
+                                    "ownerAttemptId": crate::config::id(),
+                                    "memberAttemptIds": [], "reason": "Benchmark",
+                                    "input": {
+                                        "reason": "Benchmark", "durationSeconds": 60,
+                                        "waitSeconds": 60,
+                                    },
+                                    "createdAt": now(), "order": 1,
+                                    "waitUntil": now() + 60_000, "state": "queued",
+                                }))?;
+                                db.save_exclusive_reservation(&reservation)?;
+                            }
+                            "runtime" => current["runtimeId"] = "newer".into(),
+                            "mode" => {
+                                let generation = crate::config::id();
+                                current["nativeModeRequest"] =
+                                    json!({ "mode": "protected", "generation": generation });
+                                current["nativeModeObserved"] = json!({
+                                    "mode": "protected", "generation": generation,
+                                    "status": "applied",
+                                });
+                            }
+                            _ => db.set("deployment-lease", &"owner".into(), None)?,
+                        }
+                        db.save_node_boundary(&current)?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            })
+            .await;
+        assert!(!resumed, "{restriction}");
+        fixture.assert_closed_quietly().await;
+    }
+}
+
+#[tokio::test]
+async fn a_conversation_that_cannot_continue_directly_keeps_no_environment() {
+    for reason in [
+        "nothing",
+        "timeout",
+        "lifetime",
+        "microvm",
+        "opencode",
+        "antigravity",
+        "expiring",
+        "paused",
+        "wakeup",
+        "delegated",
+    ] {
+        let fixture = fixture(Provider::Codex, WINDOW).await;
+        let id = fixture.id();
+        fixture
+            .service
+            .store
+            .transaction(move |db| {
+                let mut chat = db.conversation(&id)?.unwrap();
+                match reason {
+                    "nothing" => {}
+                    "timeout" | "opencode" | "antigravity" => {
+                        let mut run = db.run(&id)?.unwrap();
+                        if reason == "timeout" {
+                            run["snapshot"]["agent"]["timeoutMinutes"] = 30.into();
+                        } else {
+                            run["snapshot"]["agent"]["provider"] = reason.into();
+                        }
+                        db.change_run(
+                            &id,
+                            crate::runs::RunChanges::snapshot(serde_json::from_value(
+                                run["snapshot"].clone(),
+                            )?),
+                        )?;
+                    }
+                    "lifetime" => {
+                        let mut saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                        saved.held_environment.as_mut().unwrap().expires_at =
+                            now() + 11 * 60 * 60_000;
+                        saved.store_in(db, &id)?;
+                    }
+                    "microvm" => {
+                        let mut saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                        saved.prepared = Some(Some(json!({ "backend": "firecracker" })));
+                        saved.store_in(db, &id)?;
+                    }
+                    "expiring" => {
+                        crate::environment_expiration::request_in(
+                            db,
+                            &id,
+                            &Expiration::new(Cause::NodeChange),
+                            true,
+                        )?;
+                        chat = db.conversation(&id)?.unwrap();
+                    }
+                    "paused" => chat.paused = true,
+                    "wakeup" => {
+                        chat.wakeup = Some(serde_json::from_value(json!({
+                            "id": "wake", "messageId": "first", "reason": "Wait",
+                            "seconds": 60, "createdAt": now(), "wakeAt": now() + 60_000,
+                        }))?);
+                    }
+                    _ => {
+                        let parent = crate::config::id();
+                        db.save_conversation_boundary(
+                            &json!({ "id": parent, "agentId": crate::config::MAIN_AGENT_ID }),
+                        )?;
+                        chat.requested_by = Some(cairn_contracts::ConversationRequester {
+                            chat_id: parent,
+                            request_id: None,
+                        });
+                    }
+                }
+                db.save_conversation(&chat)?;
+                let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                let held = saved.held_environment.unwrap();
+                assert_eq!(
+                    idle::begin(db, &id, &held)?.is_some(),
+                    reason == "nothing",
+                    "{reason}"
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn background_work_keeps_the_ordinary_hold() {
+    let fixture = fixture(Provider::Claude, WINDOW).await;
+    fixture.controller.jobs.store(true, Ordering::SeqCst);
+    let node = vec![fixture.node.clone()];
+    let resumed = fixture
+        .hold(async {
+            while *fixture.controller.activity.lock().unwrap() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(!fixture.marked().await);
+            fixture.service.worker.release_idle_nodes(&node).await;
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(resumed);
+}
+
+#[tokio::test]
+async fn work_started_after_the_turn_turns_the_rest_into_an_ordinary_hold() {
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    let id = fixture.id();
+    let node = vec![fixture.node.clone()];
+    let resumed = fixture
+        .hold(async {
+            fixture.idle().await;
+            fixture.controller.jobs.store(true, Ordering::SeqCst);
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while fixture.marked().await {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the owner did not observe the new work");
+            let stoppable = fixture
+                .service
+                .store
+                .read(move |db| crate::worker::control::executing_background_work(db, &id, true))
+                .await
+                .unwrap();
+            assert!(stoppable);
+            fixture.service.worker.release_idle_nodes(&node).await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(resumed);
+    assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn work_found_when_the_message_arrives_is_never_closed_for_it() {
+    let fixture = fixture(Provider::Claude, WINDOW).await;
+    let resumed = fixture
+        .hold(async {
+            fixture.idle().await;
+            fixture.controller.jobs.store(true, Ordering::SeqCst);
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(resumed);
+    assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+    assert!(!fixture.marked().await);
+}
+
+#[tokio::test]
+async fn an_environment_frozen_for_its_disk_does_not_take_the_message() {
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    let resumed = fixture
+        .hold(async {
+            fixture.idle().await;
+            fixture.controller.frozen.store(true, Ordering::SeqCst);
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(!resumed);
+    fixture.assert_returned_to_queue().await;
+}
+
+#[tokio::test]
+async fn a_message_without_an_available_account_returns_to_the_queue() {
+    let fixture = fixture(Provider::Claude, WINDOW).await;
+    let started = std::time::Instant::now();
+    let resumed = fixture
+        .hold(async {
+            fixture.idle().await;
+            fixture
+                .service
+                .store
+                .transaction(|db| {
+                    for mut account in db.coding_accounts()? {
+                        account.state = AccountState::Error;
+                        db.save_coding_account(&account)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(!resumed);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    fixture.assert_returned_to_queue().await;
+}
+
+#[tokio::test]
+async fn a_time_limit_added_while_idle_covers_the_returned_message() {
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    let resumed = fixture
+        .hold(async {
+            fixture.idle().await;
+            fixture
+                .follow_up(|snapshot| snapshot["agent"]["timeoutMinutes"] = 2.into())
+                .await;
+        })
+        .await;
+    assert!(!resumed);
+    fixture.assert_returned_to_queue().await;
+    let id = fixture.id();
+    let saved = RunCheckpoint::load(&fixture.service.store, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.remaining_ms, Some(Some(120_000)));
+}
+
+#[tokio::test]
+async fn an_unconfirmed_close_does_not_fail_the_finished_turn() {
+    let fixture = fixture(Provider::Codex, Duration::from_millis(300)).await;
+    fixture.controller.close_fails.store(true, Ordering::SeqCst);
+    assert!(!fixture.hold(fixture.idle()).await);
+    fixture.assert_closed_quietly().await;
+}
+
+#[tokio::test]
+async fn moving_the_conversation_or_revoking_the_node_keeps_the_finished_turn() {
+    for cause in [Cause::NodeChange, Cause::NodeRevocation] {
+        let fixture = fixture(Provider::Codex, WINDOW).await;
+        fixture.controller.fences.store(true, Ordering::SeqCst);
+        let id = fixture.id();
+        let resumed = fixture
+            .hold(async {
+                fixture.idle().await;
+                fixture
+                    .service
+                    .expire_environment(&id, Expiration::new(cause), |_| Ok(()))
+                    .await
+                    .unwrap();
+            })
+            .await;
+        assert!(!resumed, "{cause:?}");
+        fixture.assert_closed_quietly().await;
+        fixture.service.detach_stopped_environments().await.unwrap();
+        let run = fixture.service.store.run(&id).await.unwrap();
+        assert_eq!(run["status"], "succeeded", "{cause:?}");
+        assert!(run["cancelRequestedAt"].is_null(), "{cause:?}");
+        assert!(!fixture.cancel.is_cancelled(), "{cause:?}");
+        let pending = crate::environment_expiration::pending_runs(&fixture.service)
+            .await
+            .unwrap();
+        assert!(pending.is_empty(), "{cause:?}");
+    }
+}
+
+#[tokio::test]
+async fn stop_keeps_a_finished_turn_and_cancels_a_message_not_yet_started() {
+    for queued in [false, true] {
+        let fixture = fixture(Provider::Codex, WINDOW).await;
+        let id = fixture.id();
+        let worker = &fixture.service.worker;
+        let resumed = fixture
+            .hold(async {
+                fixture.idle().await;
+                let reply = fixture.controller.replies.lock().await;
+                if queued {
+                    let before = *fixture.controller.activity.lock().unwrap();
+                    fixture.follow_up(|_| {}).await;
+                    while *fixture.controller.activity.lock().unwrap() == before {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                worker
+                    .stop_chat_live(&fixture.service, &id, Authorization::default())
+                    .await
+                    .unwrap();
+                drop(reply);
+            })
+            .await;
+        assert!(!resumed);
+        assert!(fixture.controller.closed.load(Ordering::SeqCst));
+        fixture.assert_no_error().await;
+        let run = fixture.service.store.run(&id).await.unwrap();
+        assert_eq!(run["cancelRequestedAt"].is_number(), queued);
+        if queued {
+            assert_ne!(run["status"], "succeeded");
+            assert_ne!(run["status"], "running");
+        } else {
+            assert_eq!(run["status"], "succeeded");
+        }
+    }
+}
+
+#[tokio::test]
+async fn compaction_first_closes_the_idle_environment() {
+    let compacted = fixture(Provider::Codex, WINDOW).await;
+    compacted.controller.fences.store(true, Ordering::SeqCst);
+    let id = compacted.id();
+    let resumed = compacted
+        .hold(async {
+            compacted.idle().await;
+            let person = compacted.run["nativePrincipals"][0]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            crate::native::policy::CALLER
+                .scope(
+                    Some(person),
+                    compacted
+                        .service
+                        .chat_compact_live(&id, Authorization::default()),
+                )
+                .await
+                .unwrap();
+        })
+        .await;
+    assert!(!resumed);
+    assert!(compacted.controller.closed.load(Ordering::SeqCst));
+    let run = compacted.service.store.run(&id).await.unwrap();
+    assert_eq!(run["status"], "queued");
+    assert_eq!(run["chatExecution"]["operation"], "compact");
+}
+
+#[tokio::test]
+async fn an_agent_merge_first_closes_idle_environments() {
+    let merged = fixture(Provider::Codex, WINDOW).await;
+    let target = crate::config::id();
+    let copy = target.clone();
+    merged
+        .service
+        .store
+        .transaction(move |db| {
+            let mut agent = db.agent(crate::config::MAIN_AGENT_ID)?.unwrap();
+            agent.id = serde_json::from_value(json!(copy))?;
+            db.save_agent(&agent)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let resumed = merged
+        .hold(async {
+            merged.idle().await;
+            // The main agent is refused as a source, once idle environments closed.
+            let input = serde_json::from_value(json!({
+                "sourceId": crate::config::MAIN_AGENT_ID, "targetId": target,
+                "confirm": true,
+            }))
+            .unwrap();
+            let error = merged
+                .service
+                .merge_agents_live(input, Authorization::default(), None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.message,
+                "The main agent must be the merge destination."
+            );
+        })
+        .await;
+    assert!(!resumed);
+    merged.assert_closed_quietly().await;
+}
+
+#[tokio::test]
+async fn an_idle_environment_is_not_work_to_stop_and_closes_on_request() {
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    let id = fixture.id();
+    let worker = &fixture.service.worker;
+    let resumed = fixture
+        .hold(async {
+            fixture.idle().await;
+            let run = id.clone();
+            let stoppable = fixture
+                .service
+                .store
+                .read(move |db| crate::worker::control::executing_background_work(db, &run, true))
+                .await
+                .unwrap();
+            assert!(!stoppable);
+            worker.release_idle(&id).await;
+            assert!(!worker.active.lock().await.contains_key(&id));
+        })
+        .await;
+    assert!(!resumed);
+    fixture.assert_closed_quietly().await;
+    let run = fixture.service.store.run(&id).await.unwrap();
+    assert_eq!(run["recoveryPending"], true);
+    assert_eq!(run["nativeCleanupPending"], false);
+}
+
+#[tokio::test]
+async fn a_manager_restart_settles_an_idle_environment_as_a_finished_turn() {
+    let fixture = fixture(Provider::Claude, WINDOW).await;
+    let id = fixture.id();
+    fixture
+        .service
+        .store
+        .transaction(move |db| {
+            let held = RunCheckpoint::load_in(db, &id)?.unwrap().held_environment;
+            assert!(idle::begin(db, &id, &held.unwrap())?.is_some());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    fixture
+        .service
+        .worker
+        .initialize(&fixture.service)
+        .await
+        .unwrap();
+    let id = fixture.id();
+    let run = fixture.service.store.run(&id).await.unwrap();
+    assert_eq!(run["status"], "succeeded");
+    assert_eq!(run["recoveryPending"], true);
+    let events: i64 = fixture
+        .service
+        .store
+        .read(move |db| {
+            let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+            assert!(saved.held_environment.is_none());
+            assert_eq!(saved.settled().unwrap().status, RunStatus::Succeeded);
+            Ok(db.0.query_row(
+                "SELECT count(*) FROM events WHERE chat_id=? AND text LIKE 'Background work%'",
+                [id],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(events, 0);
+}
+
+/// The real conversation flow must not vary the identity by itself, or no
+/// message would ever reuse an environment.
+#[tokio::test]
+async fn consecutive_messages_of_one_person_keep_the_same_identity() {
+    use crate::native::policy::CALLER;
+
+    let root = tempfile::tempdir().unwrap();
+    crate::common::managed_codex_home(&root.path().join("home"));
+    let service = Service::new(crate::common::config(root.path()))
+        .await
+        .unwrap();
+    let (person, other, node) = (
+        crate::config::id(),
+        crate::config::id(),
+        crate::config::id(),
+    );
+    let (first, second, node_id) = (person.clone(), other.clone(), node.clone());
+    service
+        .store
+        .transaction(move |db| {
+            db.set(
+                "native-authority",
+                &json!({ "observedAt": now(), "accounts": {
+                    (first.as_str()): { "accessId": format!("owner:installation:{first}") },
+                    (second.as_str()): { "accessId": format!("owner:installation:{second}") },
+                } }),
+                None,
+            )?;
+            db.put_node_fixture(&json!({
+                "id": node_id, "nativeEnabled": true, "nativeAccounts": [first, second],
+                "accepting": true, "executionReady": true, "slots": 2,
+                "capabilities": { "backend": "native", "kvm": false },
+                "nativeModeObserved": {
+                    "mode": "protected", "generation": null, "status": "applied",
+                },
+            }))?;
+            let mut agent = db.agent(crate::config::MAIN_AGENT_ID)?.unwrap();
+            agent.settings.access.backend = serde_json::from_value(json!("native"))?;
+            agent.settings.access.nodes = Some(vec![node_id.clone()]);
+            db.save_agent(&agent)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let chat = CALLER
+        .scope(
+            Some(person.clone()),
+            service.chat_create(json!({ "agentId": crate::config::MAIN_AGENT_ID })),
+        )
+        .await
+        .unwrap();
+    let id = text(&chat, "id").to_owned();
+    let turn = async |caller: &str, message: Value| {
+        CALLER
+            .scope(Some(caller.to_owned()), service.chat_send(&id, message))
+            .await
+            .unwrap();
+        service
+            .chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        let run = service.store.run(&id).await.unwrap();
+        assert_eq!(run["status"], "queued");
+        let current = id.clone();
+        service
+            .store
+            .transaction(move |db| {
+                for mut message in db.conversation_messages(&current)? {
+                    message.status = cairn_contracts::MessageStatus::Delivered;
+                    db.save_message(&message)?;
+                }
+                let mut saved = RunCheckpoint::load_in(db, &current)?.unwrap_or_default();
+                saved.completed = Some(true);
+                saved.turn_pending = None;
+                saved.store_in(db, &current)?;
+                db.change_run(
+                    &current,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Succeeded),
+                        session_id: Some(Some("session".into())),
+                        recovery_pending: Some(false),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        run
+    };
+    let send = |text: &str| json!({ "id": crate::config::id(), "text": text });
+    let initial = turn(&person, send("First")).await;
+    assert_eq!(initial["nativePrincipals"], json!([person]));
+    let next = turn(&person, send("Second")).await;
+    assert_ne!(initial["chatExecution"], next["chatExecution"]);
+    assert_eq!(idle::identity(&initial), idle::identity(&next));
+    let shared = turn(&other, send("Third")).await;
+    assert_ne!(idle::identity(&next), idle::identity(&shared));
+}

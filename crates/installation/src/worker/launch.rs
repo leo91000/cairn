@@ -1,13 +1,14 @@
 use super::{
     Admission,
     checkpoint::{
-        Checkpoint, NativeResume, PREPARED_BEFORE_PLACEMENT, RetainedCompletion, RunCheckpoint,
-        antigravity_execution_id,
+        Checkpoint, HeldEnvironment, NativeResume, PREPARED_BEFORE_PLACEMENT, RetainedCompletion,
+        RunCheckpoint, antigravity_execution_id,
     },
     held::{
         HELD_DEADLINE_CODE, OBSERVATION_HANDED_OFF, OBSERVATION_STOPPED, ObservationRequest,
         ObservationRetry,
     },
+    idle::{self, Answer, Hold, Idle, Rest},
     output,
 };
 use crate::{
@@ -1686,7 +1687,12 @@ impl Execution<'_> {
         let held = saved
             .held_environment
             .ok_or_else(|| Error::conflict("Missing retained environment identity."))?;
-        s.worker.held.lock().await.insert(self.id.clone());
+        let hold = Arc::new(Hold::default());
+        s.worker
+            .held
+            .lock()
+            .await
+            .insert(self.id.clone(), hold.clone());
         s.worker.resuming.lock().await.remove(&self.id);
         let checkpoint = self.checkpoint;
         let cancel = self.cancel.clone();
@@ -1705,6 +1711,7 @@ impl Execution<'_> {
                     && (expired() || cancel.is_cancelled() || s.shutdown.is_cancelled()))
         };
         let mut disk_results_seen = Vec::new();
+        let mut resting: Option<Idle> = None;
         let result = async {
             if let Some(account) = self.account.take() {
                 s.accounts.release(s, &account).await?;
@@ -1719,7 +1726,28 @@ impl Execution<'_> {
                     () = super::held::wait_for_pause(
                         s, slot.as_mut().map(|turn| &mut turn.maintenance),
                     ) => return Ok(if expired() { HeldTurn::Expired } else { HeldTurn::Close }),
+                    () = hold.release.cancelled(), if resting.is_some() => {}
+                    () = hold.wake.notified() => {}
                     _ = timer.tick() => {}
+                }
+                if let Some(idle) = &mut resting {
+                    let rest = if hold.release.is_cancelled() {
+                        Rest::Release("pressure")
+                    } else {
+                        idle.check(s, &self.id, &held).await?
+                    };
+                    match rest {
+                        Rest::Wait => continue,
+                        Rest::Look => {}
+                        Rest::Release(outcome) => {
+                            idle.record(&self.id, outcome);
+                            // A message queued meanwhile starts in its ordinary turn.
+                            return Ok(self
+                                .close_idle_environment()
+                                .await?
+                                .unwrap_or(HeldTurn::Close));
+                        }
+                    }
                 }
                 if expired() {
                     return Ok(HeldTurn::Expired);
@@ -1797,7 +1825,23 @@ impl Execution<'_> {
                     }) {
                         return Err(Error::conflict("Continuation environment changed."));
                     }
+                    if let Some(idle) = &resting {
+                        match self.idle_answer(idle, &held, &retry).await? {
+                            Answer::Ready => {}
+                            Answer::Working => {
+                                self.stop_resting(&hold).await?;
+                                resting = None;
+                            }
+                            Answer::Refused => {
+                                idle.record(&self.id, "incompatible");
+                                return Ok(HeldTurn::Close);
+                            }
+                        }
+                    }
                     if !s.worker.reserve_resume(s, &self.id).await? {
+                        if resting.is_some() {
+                            return Ok(HeldTurn::Close);
+                        }
                         continue;
                     }
                     self.checkpoint.adopt_continuation().await?;
@@ -1823,7 +1867,13 @@ impl Execution<'_> {
                             })
                             .await?;
                     }
-                    match self.wait_for_account(&model, slot.as_ref()).await {
+                    let account = if resting.is_some() {
+                        // An unavailable account is awaited without keeping this place.
+                        self.lease_account(&model).await
+                    } else {
+                        self.wait_for_account(&model, slot.as_ref()).await
+                    };
+                    match account {
                         Err(error) if error.code.as_deref() == Some(HELD_DEADLINE_CODE) => {
                             return Ok(HeldTurn::Expired);
                         }
@@ -1850,6 +1900,10 @@ impl Execution<'_> {
                     }
                     if expired() {
                         return Ok(HeldTurn::Expired);
+                    }
+                    if let Some(idle) = resting.take() {
+                        self.stop_resting(&hold).await?;
+                        idle.record(&self.id, "reused");
                     }
                     self.retained = true;
                     return Ok(HeldTurn::Resume);
@@ -1906,7 +1960,16 @@ impl Execution<'_> {
                                 continue;
                             }
                         }
-                        if !pending && !jobs && !containers {
+                        if pending || jobs || containers {
+                            if resting.take().is_some() {
+                                // Something in the environment started work after the turn.
+                                self.stop_resting(&hold).await?;
+                            }
+                        } else if resting.is_none() {
+                            resting = self.rest_environment(&held, &hold).await?;
+                            if resting.is_some() {
+                                continue;
+                            }
                             if let Some(retirement) = self.close_idle_environment().await? {
                                 return Ok(retirement);
                             }
@@ -1947,6 +2010,17 @@ impl Execution<'_> {
             }
         }
         .await;
+        let resting = resting.is_some();
+        let result = match result {
+            // The previous turn succeeded and nothing else ran here. A failed or
+            // late reuse closes the environment; the message starts in a new one.
+            Err(error) if resting => {
+                tracing::warn!(run_id = self.id, message = %error.message, "Could not keep an idle environment");
+                Ok(HeldTurn::Close)
+            }
+            Ok(HeldTurn::Expired) if resting => Ok(HeldTurn::Close),
+            result => result,
+        };
         if matches!(result, Ok(HeldTurn::Resume)) {
             s.worker.held.lock().await.remove(&self.id);
             return Ok(true);
@@ -1982,7 +2056,13 @@ impl Execution<'_> {
                     Ok(())
                 })
                 .await?;
-            super::held::close_control_failure(close_environment().await, &close_request)
+            let failure =
+                super::held::close_control_failure(close_environment().await, &close_request);
+            if resting && let Some(error) = &failure {
+                // The outer fence still stops the environment and proves it.
+                tracing::warn!(run_id = self.id, message = %error.message, "Idle environment did not confirm its close");
+            }
+            failure.filter(|_| !resting)
         };
         // Cleanup time cannot change the cause selected by the owner.
         let reached_deadline = matches!(result, Ok(HeldTurn::Expired));
@@ -2036,6 +2116,9 @@ impl Execution<'_> {
                     return Ok(());
                 };
                 state.closing_held_generation = None;
+                if resting {
+                    idle::return_to_queue(db, &id, state)?;
+                }
                 let reason = match interruption.as_deref() {
                     Some(message) => super::held::Retirement::Interrupted(message),
                     None if reached_deadline => super::held::Retirement::Deadline,
@@ -2065,6 +2148,73 @@ impl Execution<'_> {
                 .await?;
         }
         Ok(false)
+    }
+
+    /// Keep the environment of a finished turn when its conversation allows it.
+    async fn rest_environment(&self, held: &HeldEnvironment, hold: &Hold) -> Result<Option<Idle>> {
+        let window = self.s.worker.idle_window();
+        if window.is_zero() || hold.release.is_cancelled() {
+            return Ok(None);
+        }
+        let (id, held) = (self.id.clone(), held.clone());
+        let begun = self
+            .s
+            .store
+            .transaction(move |db| idle::begin(db, &id, &held))
+            .await?;
+        let Some((node, identity)) = begun else {
+            return Ok(None);
+        };
+        hold.set_idle(Some(node));
+        Ok(Some(Idle::new(identity, window)))
+    }
+
+    async fn stop_resting(&self, hold: &Hold) -> Result<()> {
+        let id = self.id.clone();
+        self.s
+            .store
+            .transaction(move |db| idle::end(db, &id))
+            .await?;
+        hold.set_idle(None);
+        Ok(())
+    }
+
+    /// Check the queued turn against the idle environment, then that the
+    /// environment still answers. A refusal precedes any dispatch.
+    async fn idle_answer(
+        &self,
+        idle: &Idle,
+        held: &HeldEnvironment,
+        retry: &ObservationRetry<'_>,
+    ) -> Result<Answer> {
+        if !idle.accepts(self.s, &self.id, held).await? {
+            return Ok(Answer::Refused);
+        }
+        let activity = super::held::observe(
+            self.s,
+            self.run,
+            &held.attempt,
+            ObservationRequest::Activity,
+            Some(retry),
+        )
+        .await?;
+        Ok(match activity {
+            crate::background_jobs::protocol::Event::Activity {
+                jobs,
+                containers,
+                disk,
+                ..
+            } => {
+                if disk.is_some_and(|disk| disk.pending) {
+                    Answer::Refused
+                } else if jobs || containers {
+                    Answer::Working
+                } else {
+                    Answer::Ready
+                }
+            }
+            _ => Answer::Refused,
+        })
     }
 
     async fn held_observation_handed_off(
@@ -2158,3 +2308,7 @@ use runner::*;
 #[cfg(test)]
 #[path = "launch_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "launch_idle_tests.rs"]
+mod idle_tests;

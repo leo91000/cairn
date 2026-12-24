@@ -175,7 +175,7 @@ async fn heartbeat(s: Arc<Service>, checkpoint: Arc<Checkpoint>, stop: Cancellat
             _ = timer.tick() => {
                 let _ = checkpoint.refresh_pause(&s).await;
                 if checkpoint.read(|state| state.held_environment.is_some() && state.completed()).await
-                    || s.worker.held.lock().await.contains(&checkpoint.id) {
+                    || s.worker.held.lock().await.contains_key(&checkpoint.id) {
                     // A queued continuation updates this same durable row. The
                     // live owner adopts it before its next provider turn.
                     continue;
@@ -554,6 +554,13 @@ async fn record_failure_for_revision(
     let paused_before_dispatch = error.code.as_deref() == Some(super::held::PAUSE_DURING_ADMISSION);
     let capacity_detail = error.message.clone();
     let capacity_nodes = error.capacity_nodes.clone();
+    if capacity {
+        let refused = match capacity_nodes.as_deref() {
+            Some(nodes) => nodes.to_vec(),
+            None => saved.node_id.clone().flatten().into_iter().collect(),
+        };
+        s.worker.release_idle_nodes(&refused).await;
+    }
     // A recovered attempt can fail during staging while the checkpoint
     // still records a previous launch. Its selected node is already known.
     let staging_refused = error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL);

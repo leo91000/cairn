@@ -1,0 +1,447 @@
+//! A finished native turn can leave its environment ready for the next message
+//! of the same conversation (ADR-0103). The environment keeps its original
+//! owner, slot and deadline. It runs no engine and holds no account or MCP
+//! token, and gives way as soon as anything else needs its place.
+use super::{
+    Worker,
+    checkpoint::{HeldEnvironment, NativeResume, RunCheckpoint},
+};
+use crate::{
+    config::now,
+    error::{Error, Result},
+    provider::Provider,
+    run_status::RunStatus,
+    service::Service,
+    store::Db,
+    validation::text,
+};
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{sync::Notify, time::Instant};
+use tokio_util::sync::CancellationToken;
+
+const WINDOW_VARIABLE: &str = "CAIRN_ENVIRONMENT_IDLE_SECONDS";
+const DEFAULT_WINDOW_SECONDS: u64 = 120;
+const MAX_WINDOW_SECONDS: u64 = 300;
+/// A reused environment keeps its first deadline. Below this remainder the next
+/// turn starts a new environment, so reuse never costs a turn over an hour of it.
+const MINIMUM_LIFETIME_MS: i64 = crate::microvm::plan::MAX_ENVIRONMENT_MS - 60 * 60_000;
+/// The owner reads the local store every second. It asks the node less often.
+const OBSERVE_INTERVAL: Duration = Duration::from_secs(5);
+/// Covers the environment close and the ordinary fence that follows it.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Each turn starts a new engine with these values, so they can change freely.
+const PER_TURN_AGENT_FIELDS: [&str; 8] = [
+    "model",
+    "reasoning",
+    "speed",
+    "name",
+    "description",
+    "avatar",
+    "revision",
+    "codingAgentDefaults",
+];
+
+/// Rights and placement chosen for the conversation outside its agent snapshot.
+const EXECUTION_FIELDS: [&str; 11] = [
+    "nativePrincipals",
+    "nativeAuthorityNodes",
+    "nativePluginGrants",
+    "nativeProvenanceUnknown",
+    "nativeModeInterruption",
+    "pinnedNodeId",
+    "preferredNodeId",
+    "targetNodeId",
+    "requiredTags",
+    "environmentAdmissionRevision",
+    "environmentExpired",
+];
+
+pub(super) fn window(value: std::result::Result<String, std::env::VarError>) -> Result<Duration> {
+    let seconds = match value {
+        Ok(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|seconds| *seconds <= MAX_WINDOW_SECONDS)
+            .ok_or_else(|| {
+                Error::bad(format!(
+                    "{WINDOW_VARIABLE} must be between 0 and {MAX_WINDOW_SECONDS}."
+                ))
+            })?,
+        Err(std::env::VarError::NotPresent) => DEFAULT_WINDOW_SECONDS,
+        Err(_) => return Err(Error::bad("Invalid environment idle configuration.")),
+    };
+    Ok(Duration::from_secs(seconds))
+}
+
+/// What other tasks can tell the owner of a held environment.
+#[derive(Default)]
+pub(super) struct Hold {
+    pub(super) wake: Notify,
+    pub(super) release: CancellationToken,
+    /// Set only while the environment is idle.
+    idle_node: Mutex<Option<String>>,
+}
+
+impl Hold {
+    pub(super) fn set_idle(&self, node: Option<String>) {
+        *self.idle_node.lock().unwrap() = node;
+    }
+
+    fn is_idle(&self) -> bool {
+        self.idle_node.lock().unwrap().is_some()
+    }
+
+    fn is_idle_on(&self, nodes: &[String]) -> bool {
+        self.idle_node
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|node| nodes.contains(node))
+    }
+}
+
+/// One idle period of a held environment.
+pub(super) struct Idle {
+    identity: Value,
+    started: Instant,
+    until: Instant,
+    observe_at: Instant,
+}
+
+/// How an idle environment answers a queued turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Answer {
+    Ready,
+    /// Something started in it after the turn. It is an ordinary hold again.
+    Working,
+    Refused,
+}
+
+/// What the owner of an idle environment does next.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Rest {
+    Wait,
+    /// Run the ordinary checks: the conversation changed or the node is due a read.
+    Look,
+    Release(&'static str),
+}
+
+impl Idle {
+    pub(super) fn new(identity: Value, window: Duration) -> Self {
+        let started = Instant::now();
+        Self {
+            identity,
+            started,
+            until: started + window,
+            observe_at: started + OBSERVE_INTERVAL,
+        }
+    }
+
+    /// Decide after a wake or a timer. A queued message takes precedence over
+    /// the end of the window.
+    pub(super) async fn check(
+        &mut self,
+        s: &Service,
+        id: &str,
+        held: &HeldEnvironment,
+    ) -> Result<Rest> {
+        let run_id = id.to_owned();
+        let expected = held.clone();
+        let (queued, eligible) = s
+            .store
+            .read(move |db| {
+                let queued = db
+                    .run_state(&run_id)?
+                    .is_none_or(|run| run.status != RunStatus::Succeeded);
+                Ok((
+                    queued,
+                    !queued && eligible(db, &run_id, &expected)?.is_some(),
+                ))
+            })
+            .await?;
+        if queued {
+            return Ok(Rest::Look);
+        }
+        if !eligible {
+            return Ok(Rest::Release("yielded"));
+        }
+        let at = Instant::now();
+        if at >= self.until {
+            return Ok(Rest::Release("expired"));
+        }
+        if at >= self.observe_at {
+            self.observe_at = at + OBSERVE_INTERVAL;
+            return Ok(Rest::Look);
+        }
+        Ok(Rest::Wait)
+    }
+
+    pub(super) fn record(&self, id: &str, outcome: &'static str) {
+        tracing::info!(
+            target: "cairn_performance",
+            operation = "environment_idle",
+            id = crate::performance::identity(id),
+            phase = "idle",
+            event = "completed",
+            outcome,
+            total_ms = self.started.elapsed().as_millis() as u64
+        );
+    }
+
+    /// Whether the queued turn could run in this environment as it was built.
+    pub(super) async fn accepts(
+        &self,
+        s: &Service,
+        id: &str,
+        held: &HeldEnvironment,
+    ) -> Result<bool> {
+        let (id, attempt) = (id.to_owned(), held.attempt.clone());
+        let expected = self.identity.clone();
+        s.store
+            .read(move |db| {
+                let Some(run) = db.run(&id)? else {
+                    return Ok(false);
+                };
+                Ok(identity(&run) == expected
+                    && !retiring(db, &id)?
+                    && unchanged_node(db, &attempt)?.is_some())
+            })
+            .await
+    }
+}
+
+/// Everything the environment was built with, apart from the task and the
+/// fields each turn sets again. An unknown new snapshot field therefore ends
+/// reuse. A new right stored outside the snapshot belongs in `EXECUTION_FIELDS`.
+pub(super) fn identity(run: &Value) -> Value {
+    let mut snapshot = run["snapshot"].clone();
+    if let Some(fields) = snapshot.as_object_mut() {
+        fields.remove("task");
+    }
+    if let Some(agent) = snapshot["agent"].as_object_mut() {
+        for field in PER_TURN_AGENT_FIELDS {
+            agent.remove(field);
+        }
+    }
+    let execution = EXECUTION_FIELDS
+        .iter()
+        .map(|field| ((*field).to_owned(), run[*field].clone()))
+        .collect::<serde_json::Map<_, _>>();
+    json!({ "snapshot": snapshot, "execution": execution })
+}
+
+/// The node of `held` when its finished turn may keep it, checked again while
+/// it rests. Everything here is local state, so one read decides consistently.
+pub(super) fn eligible(db: &Db<'_>, id: &str, held: &HeldEnvironment) -> Result<Option<String>> {
+    let (Some(run), Some(saved), Some(chat)) = (
+        db.run(id)?,
+        RunCheckpoint::load_in(db, id)?,
+        db.conversation(id)?,
+    ) else {
+        return Ok(None);
+    };
+    let finished = RunStatus::of(&run) == Some(RunStatus::Succeeded)
+        && run["cancelRequestedAt"].is_null()
+        && run["sessionId"].is_string()
+        && matches!(Provider::of_run(&run)?, Provider::Claude | Provider::Codex)
+        && saved.completed()
+        && saved.native_execution(&run);
+    // A time limit covers one turn. It cannot be renewed in the same environment.
+    let renewable = crate::run_limits::budget_ms(&run["snapshot"]["agent"]).is_none()
+        && held.expires_at.saturating_sub(now()) >= MINIMUM_LIFETIME_MS;
+    // A pause, a wait or a parent task decides itself when work continues.
+    let conversational = chat.lifecycle == cairn_contracts::ConversationLifecycle::Active
+        && !chat.paused
+        && chat.wakeup.is_none()
+        && chat.requested_by.is_none()
+        && !chat.environment_expired;
+    if !finished
+        || !renewable
+        || !conversational
+        || !owns(&saved, held)
+        || super::held::control_failure_reported(db, id)?
+        || retiring(db, id)?
+    {
+        return Ok(None);
+    }
+    let Some(node) = unchanged_node(db, &held.attempt)? else {
+        return Ok(None);
+    };
+    if !crate::nodes::placement::has_spare_slot(db, &node)? {
+        return Ok(None);
+    }
+    Ok(Some(text(&node, "id").to_owned()))
+}
+
+/// Another operation already waits for this environment to be gone.
+fn retiring(db: &Db<'_>, id: &str) -> Result<bool> {
+    Ok(crate::environment_expiration::pending(db, id)? || db.kv("deployment-lease")?.is_some())
+}
+
+fn owns(saved: &RunCheckpoint, held: &HeldEnvironment) -> bool {
+    saved.runner_id() == Some(held.attempt.as_str())
+        && saved.closing_held_generation.is_none()
+        && saved.held_environment.as_ref().is_some_and(|current| {
+            current.attempt == held.attempt && current.generation == held.generation
+        })
+}
+
+/// The node, while it offers what this environment was admitted with.
+fn unchanged_node(db: &Db<'_>, attempt: &str) -> Result<Option<Value>> {
+    let Some(attempt) = db.attempt(attempt)?.filter(|attempt| !attempt.released) else {
+        return Ok(None);
+    };
+    let Some(node) = db.node_boundary(&attempt.node_id)? else {
+        return Ok(None);
+    };
+    let unchanged = node["runtimeId"] == attempt.runtime_id.as_str()
+        && crate::nodes::native_mode::applied(&node)
+        && crate::nodes::native_mode::requested(&node)
+            == serde_json::to_value(&attempt.native_mode)?;
+    Ok((unchanged && crate::nodes::placement::unrestricted(db, &node)?).then_some(node))
+}
+
+fn marker(run: &str) -> String {
+    format!("idle-environment:{run}")
+}
+
+/// Record that nothing but the environment itself remains of this turn.
+pub(super) fn begin(
+    db: &Db<'_>,
+    id: &str,
+    held: &HeldEnvironment,
+) -> Result<Option<(String, Value)>> {
+    let (Some(node), Some(run)) = (eligible(db, id, held)?, db.run(id)?) else {
+        return Ok(None);
+    };
+    db.set(
+        &marker(id),
+        &json!({ "attempt": held.attempt }),
+        Some(held.expires_at),
+    )?;
+    Ok(Some((node, identity(&run))))
+}
+
+pub(super) fn end(db: &Db<'_>, id: &str) -> Result<()> {
+    db.delete(&marker(id))
+}
+
+/// The turn is over and only its idle environment remains to be closed. There
+/// is nothing to stop, and losing that environment loses no work.
+pub(crate) fn resting(db: &Db<'_>, id: &str, saved: &RunCheckpoint) -> Result<bool> {
+    let Some(attempt) = saved.runner_id() else {
+        return Ok(false);
+    };
+    Ok(db
+        .kv(&marker(id))?
+        .is_some_and(|marker| marker["attempt"] == attempt))
+}
+
+/// Leave an accepted message queued for an ordinary start. Its idle environment
+/// closes first, and the engine never received the message.
+pub(super) fn return_to_queue(db: &Db<'_>, id: &str, saved: &mut RunCheckpoint) -> Result<()> {
+    let run = crate::error::required(db.run(id)?, "Run not found")?;
+    if !matches!(
+        RunStatus::of(&run),
+        Some(RunStatus::Queued | RunStatus::Running)
+    ) || saved.turn_pending != Some(true)
+        || matches!(saved.native_resume, Some(NativeResume::Dispatched { .. }))
+    {
+        return Ok(());
+    }
+    saved.native_resume = None;
+    saved.native_resume_quota_required = None;
+    // The message starts in a new environment, with the time limit it was sent under.
+    saved.remaining_ms = Some(crate::run_limits::budget_ms(&run["snapshot"]["agent"]));
+    db.change_run(
+        id,
+        crate::runs::RunChanges {
+            status: Some(RunStatus::Queued),
+            finished_at: Some(None),
+            ..Default::default()
+        },
+    )?;
+    Ok(())
+}
+
+impl Worker {
+    /// Read once at startup, so an invalid value stops the manager early.
+    pub fn keep_environments_ready(&self) -> Result<()> {
+        self.set_idle_window(window(std::env::var(WINDOW_VARIABLE))?);
+        Ok(())
+    }
+
+    pub(super) fn set_idle_window(&self, window: Duration) {
+        let _ = self.idle_window.set(window);
+    }
+
+    /// Environments close with their turn until the manager enables this.
+    pub(super) fn idle_window(&self) -> Duration {
+        self.idle_window.get().copied().unwrap_or_default()
+    }
+
+    /// Tell the owner of a held environment that its conversation changed.
+    pub(crate) async fn wake_held(&self, run: &str) {
+        if let Some(hold) = self.held.lock().await.get(run) {
+            hold.wake.notify_one();
+        }
+    }
+
+    /// Give back the places idle environments use on `nodes`, which refused a
+    /// start. Closing them elsewhere would not help that start.
+    pub(super) async fn release_idle_nodes(&self, nodes: &[String]) {
+        for hold in self.held.lock().await.values() {
+            if hold.is_idle_on(nodes) {
+                hold.release.cancel();
+            }
+        }
+    }
+
+    /// Close the idle environment of `run` before an operation that needs its
+    /// worker gone. A live turn or background work is left alone.
+    pub(crate) async fn release_idle(&self, run: &str) {
+        let hold = self.held.lock().await.get(run).cloned();
+        self.release_holds(
+            hold.map(|hold| (run.to_owned(), hold))
+                .into_iter()
+                .collect(),
+        )
+        .await;
+    }
+
+    pub(crate) async fn release_all_idle(&self) {
+        let holds = self
+            .held
+            .lock()
+            .await
+            .iter()
+            .map(|(run, hold)| (run.clone(), hold.clone()))
+            .collect();
+        self.release_holds(holds).await;
+    }
+
+    async fn release_holds(&self, mut holds: Vec<(String, Arc<Hold>)>) {
+        holds.retain(|(_, hold)| hold.is_idle());
+        for (_, hold) in &holds {
+            hold.release.cancel();
+        }
+        let closed = async {
+            for (run, hold) in &holds {
+                // A message can resume the environment first. Its turn is live work.
+                while hold.is_idle() && self.active.lock().await.contains_key(run) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(RELEASE_TIMEOUT, closed).await;
+    }
+}
+
+#[cfg(test)]
+#[path = "idle_tests.rs"]
+mod tests;

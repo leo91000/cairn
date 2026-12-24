@@ -2317,6 +2317,17 @@ impl Execution<'_> {
             .await
     }
 
+    /// Take an account that is free now. Never wait in an environment's place.
+    pub(super) async fn lease_account(&mut self, model: &str) -> Result<()> {
+        let speed = text(&self.run["snapshot"]["agent"], "speed");
+        *self.account = self
+            .s
+            .accounts
+            .acquire_for(self.s, &self.id, self.provider, model, speed)
+            .await?;
+        Ok(())
+    }
+
     pub(super) async fn wait_for_account(
         &mut self,
         model: &str,
