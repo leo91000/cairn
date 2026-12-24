@@ -545,7 +545,7 @@ async fn allowed(s: &Service, node_id: &str, project: &Value) -> Result<bool> {
 }
 
 /// Archives this node may hold, most recently used projects first.
-async fn catalog(s: &Service, node: &str) -> Result<Vec<CatalogueEntry>> {
+pub(crate) async fn catalog(s: &Service, node: &str) -> Result<Vec<CatalogueEntry>> {
     let mut result = Vec::new();
     for project in s.store.projects().await? {
         let project = serde_json::to_value(project)?;
@@ -566,26 +566,6 @@ async fn catalog(s: &Service, node: &str) -> Result<Vec<CatalogueEntry>> {
     }
     result.sort_by_key(|offer| std::cmp::Reverse(offer.last_used_at));
     Ok(result)
-}
-
-/// What the node that sent `request` should cache.
-pub(crate) async fn catalogue(s: &Service, node: &str, request: &Value) -> Result<Catalogue> {
-    let mut offers = catalog(s, node).await?;
-    if request[ADAPTIVE_CACHE] != true {
-        limit_to_fixed_cache(&mut offers);
-        return Ok(Catalogue::Fixed(offers));
-    }
-    Ok(Catalogue::Adaptive {
-        offers,
-        free_space_target_bytes: free_space_target(s).await?,
-    })
-}
-
-/// Below this, idle environments expire. Zero when nothing keeps it free.
-async fn free_space_target(s: &Service) -> Result<u64> {
-    let policy = s.store.read(|db| db.conversation_retention()).await?;
-    let target = policy.native_reserve_gi_b.unwrap_or_default();
-    Ok(u64::from(target) * 1024 * 1024 * 1024)
 }
 
 async fn response(file: std::fs::File) -> Result<Response> {
@@ -1045,10 +1025,8 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
 async fn tidy(s: &Service, registered: &HashSet<String>) -> Result<()> {
     let data = &s.config.data_dir;
     let _guard = lock().lock().await;
-    let directory = data.join("project-archives");
-    crate::skills::private_dir(&directory).await?;
     // A native node on the same disk expires environments below that target.
-    retention::follow_free_space_target(&directory, free_space_target(s).await?).await?;
+    follow_free_space_target(data, s.store.read(|db| free_space_target(db)).await?).await?;
     retention::forget_projects(data, registered).await?;
     // Without an index, nothing on the manager can look these up.
     let inventory = Inventory::of_manager(data).await?;
@@ -1396,23 +1374,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_nodes_that_size_their_cache_learn_the_free_space_target() {
+    async fn the_manager_keeps_the_configured_free_space_target_too() {
         let root = tempfile::tempdir().unwrap();
         let s = service(&root).await;
         let policy = json!({ "inactivityDays": 7, "nativeReserveGiB": 100 });
         s.save_conversation_retention(policy).await.unwrap();
-        let node = crate::config::id();
-        let ask = async |request| {
-            let answer = catalogue(&s, &node, &request).await.unwrap();
-            serde_json::to_value(answer).unwrap()
-        };
-        assert_eq!(ask(json!({})).await, json!([]));
-        assert_eq!(
-            ask(json!({ ADAPTIVE_CACHE: true })).await,
-            json!({ "offers": [], "freeSpaceTargetBytes": 100u64 << 30 })
-        );
-
-        // The manager's own cache keeps it too.
         tidy(&s, &HashSet::new()).await.unwrap();
         let recorded = s.config.data_dir.join("project-archives/free-space-target");
         let recorded = std::fs::read_to_string(recorded).unwrap();

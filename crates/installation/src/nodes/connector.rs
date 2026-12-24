@@ -673,7 +673,7 @@ async fn warm_archives(
 ) {
     loop {
         let warm = async {
-            let (catalog, free_space_target) = client
+            let catalog = client
                 .post(
                     origin
                         .join("internal/nodes/project-catalog")
@@ -686,10 +686,9 @@ async fn warm_archives(
                 .map_err(|_| Error::unavailable("Controller configuration transport failed."))?
                 .error_for_status()
                 .map_err(|_| Error::unavailable("Controller configuration was rejected."))?
-                .json::<crate::project_archives::Catalogue>()
+                .json::<Vec<crate::project_archives::CatalogueEntry>>()
                 .await
-                .map_err(|_| Error::bad("Invalid project archive catalogue."))?
-                .into_parts();
+                .map_err(|_| Error::bad("Invalid project archive catalogue."))?;
             let warming = catalog
                 .iter()
                 .map(|offer| offer.archive.clone())
@@ -699,7 +698,6 @@ async fn warm_archives(
                 origin.clone(),
                 token.clone(),
                 catalog,
-                free_space_target,
                 stop.clone(),
             )
             .await?;

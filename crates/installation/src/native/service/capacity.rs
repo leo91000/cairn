@@ -491,6 +491,12 @@ impl Controller {
 
     pub(super) async fn apply_growth(&self, reply: &Value) -> Result<()> {
         let limit = self.disk_limit().await?;
+        if let Some(target) = reply[crate::nodes::FREE_SPACE_TARGET].as_u64()
+            && let Err(error) =
+                crate::project_archives::follow_free_space_target(&self.data, target).await
+        {
+            tracing::warn!(status = error.status, "Free-space target not recorded");
+        }
         if reply["startWaiting"] == true {
             // Background reservations count against it, and a running copy
             // withholds the generation that expiring environments requires.

@@ -2,6 +2,7 @@
 use super::super::capacity::NATIVE_CAPACITY_SAMPLE_PERIOD;
 use super::*;
 use crate::nodes::disk_capacity::{STAGING_PRESSURE, StagingCapacity};
+use crate::project_archives::Trim;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     os::unix::fs::MetadataExt,
@@ -352,8 +353,23 @@ impl Controller {
     }
 
     /// Archives are disposable and the environments that the manager expires for lack
-    /// of space are not. Returns whether the sample is out of date.
-    pub(super) async fn trim_archives(&self, sample: &Value) -> Result<bool> {
+    /// of space are not. None when archives went, so the sample is out of date.
+    pub(super) async fn with_trimmed_archives(&self, mut sample: Value) -> Option<Value> {
+        match self.trim_archives(&sample).await {
+            Ok(Trim::Freed) => return None,
+            Ok(Trim::Settled) => return Some(sample),
+            Ok(Trim::Blocked) => {}
+            Err(error) => tracing::warn!(
+                status = error.status,
+                "Project archives did not follow the lost disk space"
+            ),
+        }
+        // Without it, the manager cannot expire an environment on this sample.
+        sample["diskGrowth"]["independentStorageGeneration"] = Value::Null;
+        Some(sample)
+    }
+
+    async fn trim_archives(&self, sample: &Value) -> Result<Trim> {
         let observation: crate::nodes::disk_capacity::Observation =
             serde_json::from_value(sample["diskGrowth"].clone())?;
         let limit = sample["budget"]["limits"]["diskMiB"].as_u64().unwrap_or(0);
@@ -381,14 +397,11 @@ impl Controller {
             let started = Instant::now();
             match self.sample_health_once().await {
                 Ok((value, has_proof)) => {
-                    match self.trim_archives(&value).await {
-                        Ok(false) => {}
-                        Ok(true) => continue,
-                        Err(error) => tracing::warn!(
-                            status = error.status,
-                            "Project archives did not follow the lost disk space"
-                        ),
-                    }
+                    let Some(value) = self.with_trimmed_archives(value).await else {
+                        continue;
+                    };
+                    let has_proof =
+                        has_proof && !value["diskGrowth"]["independentStorageGeneration"].is_null();
                     self.telemetry.0.lock().await.publish(value, has_proof);
                 }
                 Err(error) => tracing::warn!(

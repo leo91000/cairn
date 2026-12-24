@@ -360,7 +360,8 @@ impl Inventory {
     /// Whether `trim` would act.
     pub(super) fn needs_trim(&self, usable: u64) -> bool {
         let budget = self.budget(usable);
-        let limit = if usable < self.keep_free {
+        // The manager also counts the files of the smallest start.
+        let limit = if usable < self.keep_free.saturating_add(SMALL_BYTES) {
             budget.at_least(Budget::floor())
         } else {
             budget.with_margin()
@@ -377,7 +378,10 @@ impl Inventory {
         }
         let (load, budget) = (self.evictable(), self.budget(usable));
         let now = SystemTime::now();
-        let inactive = |entry: &Entry| idle(entry, now).is_some_and(|age| age >= ACTIVE);
+        // A node keeps a replaced archive for a while. It goes before a current one.
+        let inactive = |entry: &Entry| {
+            entry.superseded && !entry.held || idle(entry, now).is_some_and(|age| age >= ACTIVE)
+        };
         let (mut victims, enough) = self.select(load, None, budget, inactive);
         if !enough {
             let left = victims
@@ -661,6 +665,8 @@ pub(super) async fn forget_projects(root: &Path, registered: &HashSet<String>) -
     let registered = registered.clone();
     tokio::task::spawn_blocking(move || {
         let now = SystemTime::now();
+        // Without its marker, an index would look as recent as its last build.
+        let mut unused = Vec::new();
         for item in std::fs::read_dir(&directory)? {
             let path = item?.path();
             let record = path.extension().is_some_and(|extension| {
@@ -682,8 +688,11 @@ pub(super) async fn forget_projects(root: &Path, registered: &HashSet<String>) -
             let used = last_use(&directory, key).or_else(written);
             let age = used.and_then(|used| now.duration_since(used).ok());
             if age.is_some_and(|age| age >= ACTIVE) && path.is_file() {
-                std::fs::remove_file(&path)?;
+                unused.push(path);
             }
+        }
+        for path in unused {
+            std::fs::remove_file(path)?;
         }
         Ok(())
     })

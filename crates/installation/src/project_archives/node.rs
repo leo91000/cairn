@@ -733,17 +733,11 @@ pub(crate) async fn prefetch(
     master: url::Url,
     token: String,
     mut offers: Vec<CatalogueEntry>,
-    free_space_target: Option<u64>,
     stop: CancellationToken,
 ) -> Result<()> {
     // Their hashes name files from here on.
     offers.retain(|offer| offer.archive.validate().is_ok());
     let root = crate::nodes::node_data_dir();
-    if let Some(target) = free_space_target {
-        let directory = root.join("project-archives");
-        crate::skills::private_dir(&directory).await?;
-        retention::follow_free_space_target(&directory, target).await?;
-    }
     if let Err(error) = follow_catalog(&root, &offers, SUPERSEDED_GRACE).await {
         tracing::debug!(status = error.status, "Project archive cleanup deferred");
     }

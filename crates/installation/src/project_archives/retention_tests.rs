@@ -461,6 +461,25 @@ async fn active_projects_keep_the_floor_on_a_full_disk() {
     assert_eq!(inventory.trim(0).await.unwrap(), 0);
     assert_eq!(cache.names(), ["active"]);
 
+    // A push has just replaced an archive in use. It goes before a current one,
+    // which a preload would otherwise fetch again.
+    for name in ["x", "y", "y2"] {
+        let cache = Cache::new();
+        let directory = cache.data().join("project-archives");
+        cache.add("x", GIB, hours(30));
+        cache.add("y", GIB * 9 / 10, hours(1));
+        cache.add("y2", GIB * 9 / 10, Duration::ZERO);
+        let idle = cache.inventory().await.idle();
+        for y in ["y", "y2"] {
+            let offers = [offer("x", "x"), offer("y", y)];
+            Catalog::follow(&directory, &offers, &idle).await.unwrap();
+        }
+        follow_free_space_target(&directory, 0).await.unwrap();
+        let inventory = cache.inventory().await;
+        assert_eq!(inventory.trim(37 * GIB).await.unwrap(), GIB * 9 / 10);
+        assert_eq!(cache.path(name).exists(), name != "y");
+    }
+
     // Beyond the floor even active projects give way, least recent first.
     cache.add("recent", GIB, Duration::ZERO);
     let inventory = cache.inventory().await;
@@ -595,25 +614,6 @@ fn earlier_nodes_are_only_offered_what_their_fixed_cache_holds() {
     assert_eq!(names(offers.to_vec()), ["a", "c"]);
     offers.reverse();
     assert_eq!(names(offers.to_vec()), ["c", "b"]);
-}
-
-#[test]
-fn a_node_reads_the_catalogue_of_any_manager() {
-    use crate::project_archives::Catalogue;
-    let read = |sent: serde_json::Value| {
-        let (offers, target) = serde_json::from_value::<Catalogue>(sent)
-            .unwrap()
-            .into_parts();
-        assert_eq!(offers[0].archive, offer("a", "a").archive);
-        target
-    };
-    let offers = vec![offer("a", "a")];
-    assert_eq!(read(serde_json::to_value(&offers).unwrap()), None);
-    let adaptive = Catalogue::Adaptive {
-        offers,
-        free_space_target_bytes: 7,
-    };
-    assert_eq!(read(serde_json::to_value(adaptive).unwrap()), Some(7));
 }
 
 #[tokio::test]

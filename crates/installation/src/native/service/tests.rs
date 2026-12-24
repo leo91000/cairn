@@ -536,11 +536,16 @@ async fn archives_go_before_the_manager_sees_less_than_the_free_space_target() {
         let archive = std::fs::File::create(archives.join(format!("{name}.zip"))).unwrap();
         archive.set_len(2 * 1024 * disk::MIB).unwrap();
     }
-    let cached = || std::fs::read_dir(&archives).unwrap().count();
+    let cached = || {
+        let files = std::fs::read_dir(&archives).unwrap();
+        let names = files.map(|file| file.unwrap().path());
+        names.filter(|path| path.extension().is_some()).count()
+    };
     let gib = 1024 * disk::MIB;
     let sample = |free: u64, headroom_bytes: u64, shares_pool: bool| {
         let observation = Observation {
             used_bytes: 500 * gib - free,
+            independent_storage_generation: Some(String::new()),
             staging: Some(StagingCapacity {
                 storage_policy_generation: None,
                 headroom_bytes,
@@ -560,20 +565,41 @@ async fn archives_go_before_the_manager_sees_less_than_the_free_space_target() {
         };
         json!({ "budget": { "limits": { "diskMiB": 500 * 1024 } }, "diskGrowth": observation })
     };
-    let trim = async |sample| controller.trim_archives(&sample).await.unwrap();
+    let expirable = |sample: &Value| {
+        serde_json::from_value::<Observation>(sample["diskGrowth"].clone())
+            .unwrap()
+            .independent_storage_generation
+            .is_some()
+    };
+    let settle = async |sample| controller.with_trimmed_archives(sample).await;
 
-    assert!(!trim(sample(100 * gib, 100 * gib, false)).await);
-    assert_eq!(cached(), 2);
-    // Nothing is lost while other work holds the storage gate.
+    let settled = settle(sample(100 * gib, 100 * gib, false)).await.unwrap();
+    assert!(expirable(&settled));
+    // While other work holds the storage gate, the archives stay. No environment may
+    // expire in their place.
     let storage = disk::lock(&controller.state).await.unwrap();
-    assert!(!trim(sample(66 * gib, 100 * gib, false)).await);
+    let blocked = settle(sample(66 * gib, 100 * gib, false)).await.unwrap();
+    assert!(!expirable(&blocked));
     assert_eq!(cached(), 2);
     drop(storage);
     // The target of 64 GiB is still free. The sample is then taken again.
-    assert!(trim(sample(66 * gib, 100 * gib, false)).await);
+    assert!(settle(sample(66 * gib, 100 * gib, false)).await.is_none());
     assert_eq!(cached(), 1);
     // The floor stays.
-    assert!(!trim(sample(0, 0, true)).await);
+    let settled = settle(sample(0, 0, true)).await.unwrap();
+    assert!(expirable(&settled));
+    assert_eq!(cached(), 1);
+
+    // The manager's setting applies from its next reply.
+    let archive = std::fs::File::create(archives.join("old.zip")).unwrap();
+    archive.set_len(2 * 1024 * disk::MIB).unwrap();
+    let roomy = || sample(190 * gib, 190 * gib, false);
+    assert!(settle(roomy()).await.is_some());
+    controller
+        .apply_growth(&json!({ crate::nodes::FREE_SPACE_TARGET: 200 * gib }))
+        .await
+        .unwrap();
+    assert!(settle(roomy()).await.is_none());
     assert_eq!(cached(), 1);
 }
 

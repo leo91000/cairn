@@ -83,8 +83,8 @@ Only measured free space affects admission. Quotas still charge each copy.
 Expiration still removes local changes. Sharing blocks does not back them up.
 
 Cached project archives count as used space. Beyond 2.25 GiB they only occupy space
-above the disk reserve, and a node removes them before it reports less than that
-reserve ([project archives](PROJECT-ARCHIVES.md#cache-budget-and-retention)).
+above the disk reserve. A node removes them before a measurement below that reserve can
+expire an environment ([project archives](PROJECT-ARCHIVES.md#cache-budget-and-retention)).
 
 The cleanup pass alternates which policy gets first priority every 15 seconds.
 Each pass processes at most one conversation. The reserve uses the same

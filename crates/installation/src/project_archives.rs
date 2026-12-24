@@ -13,7 +13,7 @@ mod tests;
 
 pub(crate) use archive::MAX_ENTRIES as MAX_ARCHIVE_ENTRIES;
 pub(crate) use manager::{
-    Checkout, Offer, archiveable_workspaces, catalogue, checkout, maintain, offer, run_archives,
+    Checkout, Offer, archiveable_workspaces, catalog, checkout, maintain, offer, run_archives,
     serve_cached, serve_run,
 };
 #[cfg(test)]
@@ -264,35 +264,9 @@ async fn clean_interrupted_downloads(root: &Path) -> Result<u64> {
 /// Sent with a catalogue request by nodes that size their cache themselves.
 pub(crate) const ADAPTIVE_CACHE: &str = "adaptiveCache";
 
-/// The manager's answer to a catalogue request.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum Catalogue {
-    #[serde(rename_all = "camelCase")]
-    Adaptive {
-        offers: Vec<CatalogueEntry>,
-        free_space_target_bytes: u64,
-    },
-    /// For earlier nodes, and from earlier managers.
-    Fixed(Vec<CatalogueEntry>),
-}
-
-impl Catalogue {
-    /// The offers, and the free-space target if the manager names it.
-    pub(crate) fn into_parts(self) -> (Vec<CatalogueEntry>, Option<u64>) {
-        match self {
-            Self::Adaptive {
-                offers,
-                free_space_target_bytes,
-            } => (offers, Some(free_space_target_bytes)),
-            Self::Fixed(offers) => (offers, None),
-        }
-    }
-}
-
 /// Earlier nodes keep 2 GiB and evict the oldest archive for each preload, current
 /// or not. Offered more, they would download it all again on every request.
-fn limit_to_fixed_cache(offers: &mut Vec<CatalogueEntry>) {
+pub(crate) fn limit_to_fixed_cache(offers: &mut Vec<CatalogueEntry>) {
     let mut room = MAX_ARCHIVE_BYTES;
     offers.retain(|offer| {
         let fits = offer.archive.bytes <= room;
@@ -343,17 +317,42 @@ pub(crate) async fn reclaim_covering(
     Ok(freed.saturating_add(removed))
 }
 
-/// Bring the cache back within what a disk with `usable` free bytes allows, before
-/// the manager learns of the lost space. Returns whether that freed any.
-pub(crate) async fn trim(root: &Path, state: &Path, usable: u64) -> Result<bool> {
+/// Below this much free space on a native node, idle environments expire. Zero when
+/// nothing keeps it free.
+pub(crate) fn free_space_target(db: &crate::store::Db<'_>) -> Result<u64> {
+    let target = db.conversation_retention()?.native_reserve_gi_b;
+    Ok(u64::from(target.unwrap_or_default()) * 1024 * 1024 * 1024)
+}
+
+/// Record that target for every process that uses the cache under `root`.
+pub(crate) async fn follow_free_space_target(root: &Path, target: u64) -> Result<()> {
+    let directory = root.join("project-archives");
+    crate::skills::private_dir(&directory).await?;
+    retention::follow_free_space_target(&directory, target).await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Trim {
+    /// The cache fits the disk.
+    Settled,
+    Freed,
+    /// It does not, and other work holds the storage gate.
+    Blocked,
+}
+
+/// Bring the cache back within what a disk with `usable` free bytes allows.
+pub(crate) async fn trim(root: &Path, state: &Path, usable: u64) -> Result<Trim> {
     let inventory = Inventory::read(root).await?;
     if !inventory.holds_more_than_floor() || !inventory.needs_trim(usable) {
-        return Ok(false);
+        return Ok(Trim::Settled);
     }
     let Some(_guards) = node::background_guards(state, "")? else {
-        return Ok(false);
+        return Ok(Trim::Blocked);
     };
-    Ok(Inventory::read(root).await?.trim(usable).await? > 0)
+    Ok(match Inventory::read(root).await?.trim(usable).await? {
+        0 => Trim::Settled,
+        _ => Trim::Freed,
+    })
 }
 
 /// Whether `shrink` could remove anything.

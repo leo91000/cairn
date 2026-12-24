@@ -1215,7 +1215,11 @@ pub async fn internal(State(app): State<App>, request: Request) -> Result<Json<V
         "/internal/nodes/enroll" => enroll(s, input.body).await?,
         "/internal/nodes/project-catalog" => {
             let node = transport::authenticate(s, &input.headers).await?;
-            serde_json::to_value(crate::project_archives::catalogue(s, &node, &input.body).await?)?
+            let mut offers = crate::project_archives::catalog(s, &node).await?;
+            if input.body[crate::project_archives::ADAPTIVE_CACHE] != true {
+                crate::project_archives::limit_to_fixed_cache(&mut offers);
+            }
+            serde_json::to_value(offers)?
         }
         _ => return Err(Error::not_found("Not found")),
     };
@@ -1460,11 +1464,8 @@ fn record_heartbeat(
     }
     node.execution_ready = execution_ready(&serde_json::to_value(&node)?, body, expected);
     let mut disk_boundary = serde_json::to_value(&node)?;
-    let mut disk_growth = disk_capacity::report(db, &mut disk_boundary, &body["diskGrowth"])?;
-    // The node cannot see a start that was refused before it was sent there.
-    if disk_growth.is_object() && db.start_waits_for_disk(&node_id)? {
-        disk_growth["startWaiting"] = true.into();
-    }
+    let disk_growth = disk_capacity::report(db, &mut disk_boundary, &body["diskGrowth"])?;
+    let disk_growth = with_disk_needs(db, &node_id, disk_growth)?;
     node.disk_capacity = decode(disk_boundary["diskCapacity"].clone())?;
     db.save_node(&node)?;
     let leases = renew_leases(db, &node_id, expected.lease_ms, authority)?;
@@ -1490,6 +1491,21 @@ fn record_heartbeat(
         disconnect_timeout_ms: HEARTBEAT_TIMEOUT_MS,
     }))
 }
+
+/// What a node needs to know to give up disposable data before it costs more.
+fn with_disk_needs(db: &Db<'_>, node: &str, mut reply: Value) -> Result<Value> {
+    if reply.is_object() {
+        reply[FREE_SPACE_TARGET] = crate::project_archives::free_space_target(db)?.into();
+        // The node cannot see a start that was refused before it was sent there.
+        if db.start_waits_for_disk(node)? {
+            reply["startWaiting"] = true.into();
+        }
+    }
+    Ok(reply)
+}
+
+/// Earlier managers omit it, and earlier controllers ignore it.
+pub(crate) const FREE_SPACE_TARGET: &str = "freeSpaceTargetBytes";
 
 fn execution_ready(node: &Value, body: &Value, expected: &Expectations) -> bool {
     // Only the image approved by this manager may execute.

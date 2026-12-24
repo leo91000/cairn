@@ -27,9 +27,10 @@ beyond 64 GiB, or beyond the configured free-space target if that is larger, up 
 
 The target matters because the manager expires idle environments, with their unpushed
 changes, when a node has less than that free. A disposable cache must never cause it.
-The manager therefore sends the target with the catalogue, and a node's controller
-checks the cache before it publishes each measurement of its disk. If the archives no
-longer fit, it removes them and measures again.
+The manager therefore sends the target with each heartbeat reply, and a node's
+controller checks the cache before it publishes each measurement of its disk. If the
+archives no longer fit, it removes them and measures again. While other work prevents
+that, the measurement does not authorize any expiration.
 
 Eviction follows use. Superseded archives go first, then the least recently used
 projects. One ninth of the budget is reserved for archives of at most 128 MiB.

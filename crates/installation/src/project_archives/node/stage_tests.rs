@@ -294,7 +294,6 @@ async fn current_archives_child() -> Result<()> {
             master.clone(),
             "fixture".into(),
             vec![missing.clone(), cached.clone(), tiny.clone()],
-            None,
             CancellationToken::new(),
         )
         .await?;
@@ -351,7 +350,6 @@ async fn current_archives_child() -> Result<()> {
         master,
         "fixture".into(),
         vec![new, pushed, idle],
-        Some(0),
         CancellationToken::new(),
     )
     .await?;

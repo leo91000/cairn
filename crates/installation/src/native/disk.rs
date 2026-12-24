@@ -1320,9 +1320,6 @@ pub(crate) async fn observed_lock(
     })?
 }
 
-/// Called with the storage lock held, before receiving a temporary seed. A
-/// missing or incompatible controller cannot authorize unbounded staging. When
-/// `needed` bytes do not fit, background preparation gives its space back first.
 #[derive(Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StagingSample {
@@ -1344,6 +1341,9 @@ impl StagingSample {
     }
 }
 
+/// Called with the storage lock held, before receiving a temporary seed. A
+/// missing or incompatible controller cannot authorize unbounded staging. When
+/// `needed` bytes do not fit, background preparation gives its space back first.
 pub(crate) async fn staging_sample(needed: u64) -> Result<StagingSample> {
     staging_sample_from(&crate::nodes::local_client()?, "http://localhost", needed).await
 }

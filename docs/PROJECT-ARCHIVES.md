@@ -168,7 +168,7 @@ budget = min(18 GiB, max((room - target) / 4, min(2.25 GiB, room / 2)))
   than its configured target free, 64 GiB by default
   ([retention](CONVERSATION-RETENTION.md)). `target` is that value, but at least 64 GiB,
   room for two standard starts. Only 2.25 GiB of archives may use space below it. The
-  manager sends it with the project catalogue, and each side records it in
+  manager sends it with each heartbeat reply, and each side records it in
   `free-space-target` beside its archives. A node that has no record uses 64 GiB.
 
 - **Usable space.** The manager first leaves the default storage reserve, 10 GiB or 5%
@@ -195,10 +195,12 @@ budget = min(18 GiB, max((room - target) / 4, min(2.25 GiB, room / 2)))
   build and its archive are judged by the space free before the build, because its
   checkout goes away when it ends.
 - **Disk pressure.** Once archives exceed the budget by half, or exceed 2.25 GiB with less
-  than the target free, they are trimmed back to it, projects idle for 24 hours first.
-  Archives of projects used since then may keep 2.25 GiB. The manager checks once a minute.
-  A node checks each measurement of its disk, every three seconds, and measures again
-  after a trim before it reports to the manager. On a node, a start waiting for space takes archives back to that floor
+  than the target free, they are trimmed back to it, superseded archives and projects idle for 24
+  hours first. Archives of projects used since then may keep 2.25 GiB. The manager checks
+  before each full pass. A node checks each measurement of its disk, every three seconds,
+  and measures again after a trim before it reports to the manager. While other work holds
+  its storage lock, it reports the measurement without the proof that expiring an
+  environment requires. On a node, a start waiting for space takes archives back to that floor
   at once, and preloads stay below it for ten minutes. Work that still lacks space can
   take the remaining archives, unless they could not cover what is missing. Archives
   always count towards the node's disk budget, but usually lie on another filesystem
