@@ -315,6 +315,18 @@ function shortcut(event: KeyboardEvent) {
   event.preventDefault()
 }
 
+// Bars above the workspace, such as a new installation's command, push it down: the file follows.
+const workspaceTop = ref(0)
+watch(beside, (value, _, cleanup) => {
+  const workspace = document.querySelector('.shell')
+  if (!value || !workspace)
+    return
+
+  const observer = new ResizeObserver(() => workspaceTop.value = workspace.getBoundingClientRect().top)
+  observer.observe(workspace)
+  cleanup(() => observer.disconnect())
+}, { immediate: true })
+
 // The same element serves both places: a file keeps its position when it takes the whole window.
 function present() {
   const element = dialog.value
@@ -365,8 +377,9 @@ onBeforeUnmount(() => {
       ref="dialog"
       class="artifact-viewer fixed m-0 bg-canvas p-0 text-ink backdrop:bg-black/60"
       :class="beside
-        ? 'inset-auto top-5.5 right-5.5 bottom-5.5 z-20 h-auto max-h-none w-(--file-width) max-w-none overflow-hidden rounded-[20px] border border-line bg-surface shadow-pop'
+        ? 'inset-auto right-5.5 bottom-5.5 z-20 h-auto max-h-none w-(--file-width) max-w-none overflow-hidden rounded-[20px] border border-line bg-surface shadow-pop'
         : ['inset-0 h-dvh max-h-dvh w-screen max-w-full border-0', { 'scheme-dark': media }]"
+      :style="beside ? { top: `calc(${workspaceTop}px + var(--spacing) * 5.5)` } : undefined"
       aria-label="Deliverables viewer"
       @cancel.prevent="dismiss"
       @keydown="shortcut"

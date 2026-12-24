@@ -413,7 +413,7 @@ test('changing agents while projects load clears a project outside the new agent
     await page.goto(workspacePath(`/chats?project=${project.id}`))
     await authenticateWorkspace(page)
     await chooseTarget(page, 'Agent', agent.name)
-    await expectTarget(page, 'Project', 'All authorized projects')
+    await expectTarget(page, 'Project', 'All projects')
   }
   finally {
     release.resolve()

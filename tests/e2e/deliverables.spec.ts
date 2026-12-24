@@ -1091,6 +1091,14 @@ test('a file beside the conversation leaves its shortcuts, its files and its pan
   const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
   await expect(viewer.getByRole('heading', { name: 'First', exact: true })).toBeVisible()
 
+  // A bar that comes above the workspace, like the command of a new installation, stays readable.
+  const top = async () => (await viewer.boundingBox())!.y
+  const before = await top()
+  await page.evaluate(() => document.querySelector('.shell')!.insertAdjacentHTML('beforebegin', '<div id="bar" style="height: 180px; flex-shrink: 0"></div>'))
+  await expect.poll(top).toBe(before + 180)
+  await page.evaluate(() => document.querySelector('#bar')!.remove())
+  await expect.poll(top).toBe(before)
+
   // Another file chosen in the viewer does not keep the first from opening again.
   await viewer.getByRole('button', { name: 'All deliverables', exact: true }).click()
   await viewer.getByRole('button', { name: 'Open Second notes', exact: true }).click()
