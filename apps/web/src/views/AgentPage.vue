@@ -61,6 +61,7 @@ import {
   nodeState,
   rebaseDraft,
   reviewLines,
+  runProblem,
   sandboxOptionsFor,
   savedDraft,
   selectionSummary,
@@ -338,6 +339,9 @@ function machineState(id: string) {
     return id === LOCAL_NODE_ID ? undefined : { online: false, label: 'Not found' }
   if (node.status === 'revoked')
     return { online: false, label: 'Revoked' }
+  // A machine of the other execution backend cannot run it, however ready it is.
+  if (runProblem(id, access.value, nodes.value) === 'backend')
+    return { online: false, label: 'Unavailable' }
 
   const { state, label } = nodeState(node)
   return { online: state === 'online', label }
