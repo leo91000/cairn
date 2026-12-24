@@ -2156,17 +2156,17 @@ pub async fn run(
         side_available: false,
     };
     let mut buffer = Vec::new();
-    let mut operation = turn
+    let operation = turn
         .execute(&mut stdout, &mut buffer, auth.as_mut(), &cancel)
         .await;
     let stderr_cutoff = crate::run_output::disk_error_window(Instant::now());
-    if operation.is_err() && turn.stdin.closed && !turn.session_opened {
+    let refusal = if operation.is_err() && turn.stdin.closed && !turn.session_opened {
         let refusal = turn.refused_start(&mut stdout, &mut buffer);
         let refusal = tokio::time::timeout(Duration::from_secs(1), refusal);
-        if let Some(Ok(Some(error))) = cancel.run_until_cancelled(refusal).await {
-            operation = Err(error);
-        }
-    }
+        cancel.run_until_cancelled(refusal).await
+    } else {
+        None
+    };
     // A disconnect or stop can leave a tail, including in the native drain.
     let operation = operation.and(turn.flush_preview().await);
     let closed = turn.close_side_admission().await;
@@ -2207,7 +2207,10 @@ pub async fn run(
             "Claude Code reported a local disk error (ENOSPC or EDQUOT).",
         ));
     }
-    operation
+    match refusal {
+        Some(Ok(Some(refusal))) => operation.map_err(|_| refusal),
+        _ => operation,
+    }
 }
 
 /// Stops Claude Code's process group, forcefully after three seconds.

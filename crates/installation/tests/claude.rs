@@ -2968,6 +2968,24 @@ async fn a_start_claude_code_refuses_reports_its_own_cause() {
         assert!(!root.path().join("result.claude-receipt.json").exists());
     }
 
+    // A disk error Claude Code printed explains the failed write better than its refusal.
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let mut failure = refused(json!([cause]));
+    failure["fixtureStderr"] = "EDQUOT: disk quota exceeded\n".into();
+    std::fs::write(
+        c.home.join(".claude/fixture-startup-failure.json"),
+        failure.to_string(),
+    )
+    .unwrap();
+    let mut p = plan(&root, large);
+    p["backend"] = "native".into();
+    let (result, _) = run_to_end(&c, p).await;
+    assert_eq!(
+        result.unwrap_err().message,
+        "Claude Code reported a local disk error (ENOSPC or EDQUOT)."
+    );
+
     // Once the session is open, `errors` lists internal diagnostics instead.
     let root = TempDir::new().unwrap();
     let c = setup(&root);

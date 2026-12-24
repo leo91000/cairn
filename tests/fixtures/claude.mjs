@@ -92,7 +92,9 @@ else {
   const startupFailure = path.join(home, 'fixture-startup-failure.json')
   if (existsSync(startupFailure)) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200)
-    out(JSON.parse(readFileSync(startupFailure, 'utf8')))
+    const { fixtureStderr = '', ...result } = JSON.parse(readFileSync(startupFailure, 'utf8'))
+    writeSync(2, fixtureStderr)
+    out(result)
     process.exit(1)
   }
 
