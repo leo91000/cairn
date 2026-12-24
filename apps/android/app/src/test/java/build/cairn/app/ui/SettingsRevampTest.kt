@@ -213,7 +213,7 @@ class SettingsRevampTest {
                 compose.onNodeWithText("Compte Cairn").performScrollTo().performClick()
                 compose.waitUntil(10000) {
                     compose
-                        .onAllNodesWithText("Recevoir un code de confirmation")
+                        .onAllNodesWithText("Confirmer mon identité")
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }

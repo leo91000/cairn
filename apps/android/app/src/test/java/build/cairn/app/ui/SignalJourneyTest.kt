@@ -2657,7 +2657,7 @@ class SignalJourneyTest {
             compose.onNodeWithContentDescription("Retour").performClick()
             waitTag("settings-home")
             compose.onNodeWithText("Compte Cairn").performScrollTo().performClick()
-            waitText("Recevoir un code de confirmation")
+            waitText("Confirmer mon identité")
             compose.onNodeWithContentDescription("Retour").performClick()
             waitTag("settings-home")
             compose.onNodeWithText("Clair").performScrollTo().performClick()

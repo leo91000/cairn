@@ -1,6 +1,7 @@
 package build.cairn.app.data
 
 import android.app.Application
+import android.os.Build
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -37,6 +38,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -85,7 +87,8 @@ data class Workspace(
     val emailForCode: String? = null,
     val busy: Boolean = false,
     val signingOut: Boolean = false,
-    val signingIn: Boolean = false,
+    /** The provider a sign-in, or an account link, is waiting for. */
+    val signInProvider: AccountProvider? = null,
     val restoringSession: Boolean = false,
     val mcps: List<Mcp> = emptyList(),
     val modelCatalogs: Map<String, ModelCatalog> = emptyMap(),
@@ -491,6 +494,7 @@ internal constructor(
         if (error is CancellationException) throw error
         if (error is ApiException && error.status == 401 && state.value.session.authenticated) {
             val expiredConnection = connection
+            closePasskeyOffer()
             mutable.update {
                 Workspace(
                     ready = true,
@@ -817,11 +821,13 @@ internal constructor(
     }
 
     private var signInJob: kotlinx.coroutines.Job? = null
+    private var passkeysAvailable = false
 
     suspend fun accountOptions(): AccountOptions {
         val account = checkNotNull(accountConnection)
         val options = account.get<AccountOptions>("/account/options")
         configureAnalytics(account.origin, options.posthog, account.http)
+        passkeysAvailable = options.passkeys && Build.VERSION.SDK_INT >= 28
         return options
     }
 
@@ -831,7 +837,8 @@ internal constructor(
     suspend fun signIn(provider: AccountProvider, credentials: CairnCredentials) {
         val job = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
         signInJob = job
-        mutable.update { it.copy(signingIn = true) }
+        val wasAuthenticated = state.value.session.authenticated
+        mutable.update { it.copy(signInProvider = provider) }
         val method =
             when (provider) {
                 AccountProvider.Google -> "google"
@@ -847,15 +854,82 @@ internal constructor(
                     AccountProvider.GitHub -> signIn.github()
                     AccountProvider.Passkey -> signIn.passkey()
                 }
+            // The session is open from here on: leaving the wait no longer undoes it.
+            if (signInJob === job) signInJob = null
+            // Linking a provider from the account page is not how the person signed in.
+            if (!wasAuthenticated) rememberSignIn(session, provider)
             openAccount(session)
         } finally {
             if (signInJob === job) signInJob = null
-            mutable.update { it.copy(signingIn = false) }
+            mutable.update { it.copy(signInProvider = null) }
         }
     }
 
-    fun cancelSignIn() {
-        signInJob?.cancel()
+    fun cancelSignIn() = leaveSignIn {}
+
+    /** Starts over a sign-in left in the browser: its page opens only once. */
+    fun restartSignIn(provider: AccountProvider, credentials: CairnCredentials) = leaveSignIn {
+        perform { signIn(provider, credentials) }
+    }
+
+    private fun leaveSignIn(next: () -> Unit) {
+        val waiting = signInJob ?: return
+        val provider = state.value.signInProvider
+        viewModelScope.launch {
+            waiting.cancelAndJoin()
+            // The answer may have been accepted while the person was leaving: use that session,
+            // since the server would take another attempt for linking a second provider.
+            val accepted =
+                !state.value.session.authenticated && accountConnection?.hasSession == true
+            if (accepted)
+                perform {
+                    retrySession()
+                    rememberSignIn(state.value.session, provider)
+                }
+            else next()
+        }
+    }
+
+    /** Who signed in last on this device, to offer the same way back in. */
+    suspend fun lastSignIn(): LastSignIn? = preferences.lastSignIn(state.value.origin)
+
+    suspend fun forgetLastSignIn() = preferences.setLastSignIn(state.value.origin, null)
+
+    private suspend fun rememberSignIn(session: Session, provider: AccountProvider?) {
+        val email = session.account?.email ?: return
+        preferences.setLastSignIn(state.value.origin, LastSignIn(email, provider))
+    }
+
+    private val mutablePasskeyOffer = MutableStateFlow<String?>(null)
+
+    /** The account that just signed in with a code and could use a passkey next time. */
+    val passkeyOffer = mutablePasskeyOffer.asStateFlow()
+
+    suspend fun declinePasskey() {
+        val account = passkeyOffer.value ?: return
+        preferences.declinePasskey(state.value.origin, account)
+        // A failed attempt was told on that page.
+        clearNotice()
+        closePasskeyOffer()
+    }
+
+    fun closePasskeyOffer() {
+        mutablePasskeyOffer.value = null
+    }
+
+    /** A convenience: whatever goes wrong here leaves the sign-in as it is. */
+    private suspend fun offerPasskey(account: String) {
+        mutablePasskeyOffer.value = null
+        if (!passkeysAvailable || preferences.passkeyDeclined(state.value.origin, account)) return
+        val methods =
+            try {
+                accountMethods()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                return
+            }
+        if (methods.none { it.kind == "passkey" }) mutablePasskeyOffer.value = account
     }
 
     suspend fun createAccountPasskey(label: String, credentials: CairnCredentials) =
@@ -985,6 +1059,8 @@ internal constructor(
                 "/account/verify",
                 body("challenge" to challenge, "code" to code.trim()),
             )
+        rememberSignIn(session, null)
+        session.account?.let { offerPasskey(it.id) }
         openAccount(session)
     }
 
