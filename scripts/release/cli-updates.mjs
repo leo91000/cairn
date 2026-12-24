@@ -2,6 +2,7 @@ import { appendFile } from 'node:fs/promises'
 import process from 'node:process'
 
 const stable = /^\d+\.\d+\.\d+$/
+const chromeVersion = /^\d+\.\d+\.\d+\.\d+$/
 const registry = 'https://registry.npmjs.org'
 
 // Coding engines installed from their official npm packages. Builds resolve an
@@ -44,7 +45,15 @@ export const browserTool = {
   minimum: '1.66.1',
 }
 
-async function json(url, options = {}) {
+// The browser Patchright drives. Google's APT index names the current
+// stable package with its SHA-256; older packages leave the index.
+export const chrome = {
+  name: 'Google Chrome',
+  index: 'https://dl.google.com/linux/chrome/deb/dists/stable/main/binary-amd64/Packages',
+  root: 'https://dl.google.com/linux/chrome/deb/',
+}
+
+async function download(url, options, read) {
   try {
     const response = await fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(15000) })
     if (!response.ok) {
@@ -52,12 +61,15 @@ async function json(url, options = {}) {
       throw new Error(`HTTP ${response.status}`)
     }
 
-    return await response.json()
+    return await read(response)
   }
   catch (error) {
     throw new Error(`Request to ${url} failed: ${error.message}`)
   }
 }
+
+const json = (url, options = {}) => download(url, options, response => response.json())
+const text = url => download(url, {}, response => response.text())
 
 function parts(version) {
   return version.split('.').map(Number)
@@ -103,14 +115,32 @@ async function antigravityRelease(engine, { request }) {
   return { version, url, sha512 }
 }
 
-export async function buildVersions({ request = json, githubToken } = {}) {
+async function chromeRelease({ requestText }) {
+  const index = await requestText(chrome.index)
+  const stanza = String(index).split(/\n\s*\n/).find(entry => /^Package: google-chrome-stable$/m.test(entry)) ?? ''
+  const field = name => new RegExp(`^${name}: (.+)$`, 'm').exec(stanza)?.[1].trim() ?? ''
+  const packageVersion = field('Version')
+  const version = packageVersion.replace(/-\d+$/, '')
+  if (!chromeVersion.test(version))
+    throw new Error(`${chrome.name} index does not name a stable release.`)
+  const file = field('Filename')
+  if (file !== `pool/main/g/google-chrome-stable/google-chrome-stable_${packageVersion}_amd64.deb`)
+    throw new Error(`${chrome.name} ${version} index does not name its official amd64 package.`)
+  const sha256 = field('SHA256')
+  if (!/^[0-9a-f]{64}$/.test(sha256))
+    throw new Error(`${chrome.name} ${version} index does not carry a SHA-256 digest.`)
+  return { version, url: `${chrome.root}${file}`, sha256 }
+}
+
+export async function buildVersions({ request = json, requestText = text, githubToken } = {}) {
   const githubRelease = request('https://api.github.com/repos/cli/cli/releases/latest', { headers: { Accept: 'application/vnd.github+json', ...(githubToken ? { authorization: `Bearer ${githubToken}` } : {}) } })
-  const [codex, claude, opencode, antigravity, patchright, github] = await Promise.all([
+  const [codex, claude, opencode, antigravity, patchright, chromeStable, github] = await Promise.all([
     engineVersion(engines.codex, { request }),
     engineVersion(engines.claude, { request }),
     engineVersion(engines.opencode, { request }),
     antigravityRelease(engines.antigravity, { request }),
     engineVersion(browserTool, { request }),
+    chromeRelease({ requestText }),
     githubRelease,
   ])
   if (github.draft || github.prerelease)
@@ -129,8 +159,15 @@ export async function buildVersions({ request = json, githubToken } = {}) {
       throw new Error('CLI versions must be stable semantic versions.')
   }
 
-  // Antigravity's archive is not derivable from its version, so the build receives it too.
-  return { ...versions, 'antigravity-url': antigravity.url, 'antigravity-sha512': antigravity.sha512 }
+  // These archives are verified against their published digest, so the build receives both.
+  return {
+    ...versions,
+    'chrome': chromeStable.version,
+    'antigravity-url': antigravity.url,
+    'antigravity-sha512': antigravity.sha512,
+    'chrome-url': chromeStable.url,
+    'chrome-sha256': chromeStable.sha256,
+  }
 }
 
 if (import.meta.main) {

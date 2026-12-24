@@ -44,7 +44,11 @@
   marks and set-aside outcomes belong to the calling Cairn account: a public grant
   acts for the account that authorized it, and an execution without an account
   delegation is refused rather than acting as the owner. Through `cairn_installation`,
-  agents may read and reduce agent grants but never widen them; they may turn a plugin
+  agents may read and reduce grants. Only an agent with the separate, owner-only
+  administration grant in an eligible direct owner conversation may widen a
+  private agent's grants within its own effective access
+  ([ADR-0102](docs/adr/0102-bounded-agent-administration.md)). Neither MCP may
+  change this power. Agents may turn a plugin
   setting declared `ownerOnly` off, never on, and never change an instance's credential
   while one is on; they write hook rules only for one person, in a conversation that
   meets every provenance condition of ADR-0075, never in tasks or missions; they never touch another account's rule, never

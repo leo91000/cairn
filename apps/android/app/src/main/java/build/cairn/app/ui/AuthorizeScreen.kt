@@ -3,23 +3,22 @@ package build.cairn.app.ui
 import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -29,6 +28,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
 import build.cairn.app.data.*
 import kotlinx.coroutines.flow.first
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 private data class ScopePresentation(
@@ -42,31 +42,31 @@ private fun presentScope(scope: String): ScopePresentation =
     when (scope) {
         "read" ->
             ScopePresentation(
-                title = "Lecture",
-                description = "Lire les tâches, les profils, les skills et les résultats.",
-                icon = AuthIcons.Eye,
+                title = "Lire",
+                description = "Tâches, profils, skills et résultats",
+                icon = CairnIcons.Book,
                 elevated = false,
             )
         "run" ->
             ScopePresentation(
-                title = "Exécution complète",
-                description = "Lancer et arrêter des tâches avec les accès complets du worker.",
-                icon = AuthIcons.Terminal,
+                title = "Lancer et arrêter des tâches",
+                description = "Avec tous les accès de la machine",
+                icon = CairnIcons.Play,
                 elevated = true,
             )
         "manage" ->
             ScopePresentation(
-                title = "Gestion",
+                title = "Gérer l’installation",
                 description =
-                    "Créer, modifier et supprimer des données de l’installation, et configurer les accès des agents et les intégrations.",
-                icon = AuthIcons.Pencil,
-                elevated = false,
+                    "Créer, modifier et supprimer ses données, configurer les accès des agents et les intégrations",
+                icon = CairnIcons.Tune,
+                elevated = true,
             )
         else ->
             ScopePresentation(
                 title = scope,
-                description = "Permission personnalisée demandée par ce client.",
-                icon = AuthIcons.ShieldCheck,
+                description = "Permission propre à cet assistant",
+                icon = CairnIcons.Shield,
                 elevated = false,
             )
     }
@@ -113,13 +113,14 @@ internal fun AuthorizeScreen(
         mutableStateOf(state.installation?.id.orEmpty())
     }
     var confirmationRequired by remember { mutableStateOf(false) }
-    var confirmationChallenge by remember { mutableStateOf<String?>(null) }
-    var confirmationCode by remember { mutableStateOf("") }
+    var confirming by remember { mutableStateOf(false) }
+    var proofExpired by remember { mutableStateOf(false) }
     var editingUrl by remember { mutableStateOf(false) }
-    val completed =
+    fun decided() =
         consentState.completed?.takeIf {
             it.url == url && it.accountId == state.session.account?.id
         }
+    val completed = decided()
 
     fun loadPreview(targetUrl: String) {
         vm.perform {
@@ -129,8 +130,7 @@ internal fun AuthorizeScreen(
             editingUrl = false
             consentState.completed = null
             confirmationRequired = loaded.confirmationRequired
-            confirmationChallenge = null
-            confirmationCode = ""
+            confirming = false
             val choices = loaded.installations
             if (choices.none { it.id == selectedInstallationId }) {
                 selectedInstallationId =
@@ -143,834 +143,557 @@ internal fun AuthorizeScreen(
     LaunchedEffect(sharedUrl) {
         if (sharedUrl.isNotBlank() && completed == null) {
             vm.state.first { !it.busy }
-            loadPreview(url)
+            // A decision still being recorded when the screen rotated keeps its return link.
+            if (decided() == null) loadPreview(url)
         }
+    }
+
+    suspend fun CairnViewModel.record(
+        reviewed: ReviewedMcpConsent,
+        approved: Boolean,
+        installationId: String,
+    ) {
+        val result =
+            try {
+                recordMcpConsent(reviewed.parameters, approved, installationId)
+            } catch (error: ApiException) {
+                if (!approved || !identityProofMissing(error)) throw error
+                // The proof aged out since the preview: ask for it instead of failing.
+                proofExpired = true
+                confirmationRequired = true
+                confirming = true
+                return
+            }
+        consentState.completed =
+            CompletedMcpConsent(
+                reviewed.url,
+                state.session.account?.id,
+                reviewed.preview,
+                installationId,
+                approved,
+                result.redirect,
+            )
     }
 
     fun decide(approved: Boolean, installationId: String) {
         val reviewed = review ?: return
-        vm.perform {
-            val result = recordMcpConsent(reviewed.parameters, approved, installationId)
-            consentState.completed =
-                CompletedMcpConsent(
-                    reviewed.url,
-                    state.session.account?.id,
-                    reviewed.preview,
-                    installationId,
-                    approved,
-                    result.redirect,
+        if (approved && confirmationRequired) {
+            vm.clearMessage()
+            proofExpired = false
+            confirming = true
+        } else vm.perform { record(reviewed, approved, installationId) }
+    }
+
+    val details = completed?.preview ?: review?.preview
+    val installations = details?.installations.orEmpty()
+    val chosen =
+        installations.firstOrNull { it.id == (completed?.installationId ?: selectedInstallationId) }
+            ?: installations.firstOrNull().takeIf { completed == null }
+    val deciding = details != null && completed == null && !editingUrl
+    val feedback =
+        @Composable {
+            if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            // The sheet shows its own failures.
+            if (!confirming) state.error?.let { ErrorNotice(it, vm::clearMessage) }
+        }
+    AuthPage(
+        header = {
+            if (close != null)
+                RoundAction("Fermer", CairnIcons.Close, enabled = !state.busy, onClick = close)
+            Spacer(Modifier.weight(1f))
+            state.session.account?.email?.let { AccountChip(it) }
+        },
+        bottom = {
+            when {
+                completed != null -> {
+                    MainAction("Retourner à l’assistant", CairnIcons.External) {
+                        runCatching { browse(context, completed.redirect) }
+                            .onFailure {
+                                vm.notify(
+                                    "Impossible d’ouvrir le navigateur. Vérifiez qu’un navigateur est activé, puis réessayez."
+                                )
+                            }
+                    }
+                    if (pendingShare)
+                        SideAction("Examiner la nouvelle demande", Modifier.fillMaxWidth()) {
+                            // Hide the decided request until the new one loads.
+                            review = null
+                            consentState.completed = null
+                        }
+                    if (completed.approved) SmallPrint("Révocable à tout moment dans Réglages.")
+                }
+                deciding -> {
+                    feedback()
+                    // After what they decide on, never docked over it: reaching them goes past
+                    // the destination and every permission, however long a client makes them.
+                    val refuse =
+                        @Composable { modifier: Modifier ->
+                            SideAction(
+                                "Refuser",
+                                modifier.heightIn(min = 52.dp),
+                                enabled = !state.busy,
+                            ) {
+                                decide(false, chosen?.id.orEmpty())
+                            }
+                        }
+                    val approve =
+                        @Composable {
+                            MainAction(
+                                "Autoriser",
+                                CairnIcons.Key.takeIf { confirmationRequired },
+                                enabled = !state.busy && chosen != null,
+                            ) {
+                                decide(true, chosen?.id.orEmpty())
+                            }
+                        }
+                    if (LocalDensity.current.fontScale > 1.3f) {
+                        approve()
+                        refuse(Modifier.fillMaxWidth())
+                    } else
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            refuse(Modifier.weight(1f))
+                            Box(Modifier.weight(1f)) { approve() }
+                        }
+                    TextButton(
+                        onClick = { editingUrl = true },
+                        enabled = !state.busy,
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                    ) {
+                        Text("Changer de lien")
+                    }
+                    SmallPrint("Révocable à tout moment dans Réglages.")
+                }
+            }
+        },
+    ) {
+        if (!deciding)
+            Column(
+                Modifier.padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                feedback()
+            }
+        when {
+            details == null || editingUrl ->
+                LinkStep(
+                    url,
+                    { url = it },
+                    state.busy,
+                    review = { loadPreview(url) },
+                    cancel =
+                        if (details == null) null
+                        else {
+                            {
+                                url = checkNotNull(review).url
+                                editingUrl = false
+                            }
+                        },
+                )
+            completed != null -> Decision(completed, chosen?.name)
+            else ->
+                Request(
+                    details,
+                    chosen,
+                    state.busy,
+                    choose = { selectedInstallationId = it },
                 )
         }
     }
-
-    LaunchedEffect(state.error) {
-        val message = state.error.orEmpty()
-        if (
-            message.contains("Confirm your identity", ignoreCase = true) ||
-                message.contains("Confirmez votre identité", ignoreCase = true)
+    val reviewed = review
+    if (confirming && deciding && reviewed != null && chosen != null)
+        ConfirmIdentitySheet(
+            vm,
+            state,
+            passkey = Build.VERSION.SDK_INT >= 28,
+            credentials,
+            text =
+                (if (proofExpired) "Votre confirmation a expiré. " else "") +
+                    "Confirmez votre identité pour accorder cet accès.",
+            details = {
+                // Apart from each other: a client names itself, and could write a sentence.
+                Fact("Assistant", assistantName(reviewed.preview.client))
+                Fact("Installation", chosen.name)
+                Fact("Il pourra", permissions(reviewed.preview.scopes))
+                Fact(
+                    "Réponse envoyée à",
+                    recipient(reviewed.preview.client.redirect_uri),
+                )
+            },
+            close = { confirming = false },
         ) {
-            confirmationRequired = true
+            // The proof stands, but closing the sheet meanwhile gave the approval up.
+            confirmationRequired = false
+            if (!confirming) return@ConfirmIdentitySheet
+            confirming = false
+            record(reviewed, approved = true, chosen.id)
+        }
+}
+
+@Composable
+private fun AccountChip(email: String) {
+    Surface(
+        Modifier.heightIn(min = 48.dp).semantics(mergeDescendants = true) {},
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Row(
+            Modifier.padding(start = 10.dp, end = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+            AccountInitial(email, 28.dp)
+            Text(
+                email,
+                Modifier.weight(1f, fill = false).widthIn(max = 240.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SmallPrint(text: String) {
+    Text(
+        text,
+        Modifier.fillMaxWidth(),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
+    )
+}
+
+/** Where a request comes from when no page was shared to the app. */
+@Composable
+private fun LinkStep(
+    url: String,
+    change: (String) -> Unit,
+    busy: Boolean,
+    review: () -> Unit,
+    cancel: (() -> Unit)?,
+) {
+    AuthTitle(
+        "Autoriser un assistant",
+        "Partagez une page d’autorisation Cairn vers cette application depuis votre navigateur, ou collez son lien ici.",
+        Modifier.padding(top = 24.dp, bottom = 20.dp),
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Field(
+            "Lien d’autorisation",
+            url,
+            change,
+            enabled = !busy,
+            keyboardOptions = InputKeyboards.Uri,
+        )
+        MainAction("Examiner la demande", enabled = url.isNotBlank() && !busy, onClick = review)
+        if (cancel != null)
+            SideAction("Annuler", Modifier.fillMaxWidth(), enabled = !busy, onClick = cancel)
+    }
+}
+
+/** What the assistant asks for, where the answer goes, and on which installation. */
+@Composable
+private fun Request(
+    details: ConsentPreview,
+    chosen: Installation?,
+    busy: Boolean,
+    choose: (String) -> Unit,
+) {
+    val client = details.client
+    Row(
+        Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 18.dp).clearAndSetSemantics {},
+        horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // Client names are self-declared: an initial, never a brand mark.
+        Mark(MaterialTheme.colorScheme.surfaceContainerHigh, outlined = false) {
+            Text(
+                initial(assistantName(client)),
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+        Icon(
+            CairnIcons.Right,
+            null,
+            Modifier.size(22.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Mark(MaterialTheme.colorScheme.surface, outlined = true) { CairnStones(3, 42.dp) }
+    }
+    AuthTitle(
+        "Laisser « ${assistantName(client)} » accéder à ${chosen?.name ?: "Cairn"} ?",
+        "Nom déclaré par l’assistant, non vérifié par Cairn.",
+    )
+
+    Surface(
+        Modifier.fillMaxWidth().padding(top = 18.dp),
+        shape = RoundedCornerShape(22.dp),
+        color = signal.warningSoft,
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                "Continuez seulement si vous reconnaissez cette destination.",
+                style = MaterialTheme.typography.titleSmall,
+                color = signal.warning,
+            )
+            client.client_domain?.let { Origin("Domaine de l’assistant", it) }
+            if (client.redirect_uri.isNotBlank())
+                Origin(destination(client.redirect_uri), client.redirect_uri)
         }
     }
 
-    AuthBackdrop {
-        Column(
-            Modifier.fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+    SignalSection("Il pourra")
+    details.scopes.forEachIndexed { index, scope ->
+        val info = presentScope(scope)
+        if (index > 0) RowDivider()
+        Row(
+            Modifier.fillMaxWidth()
+                .semantics(mergeDescendants = true) {}
+                .heightIn(min = 60.dp)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(
-                Modifier.widthIn(max = 520.dp).fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                if (close != null) {
-                    TextButton(
-                        onClick = close,
-                        enabled = !state.busy,
-                        modifier = Modifier.align(Alignment.End),
-                    ) {
-                        Text("Fermer")
-                    }
-                }
-                state.session.account?.email?.let {
-                    Text(
-                        "Compte Cairn · $it",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                state.error?.let { ErrorNotice(it, vm::clearMessage) }
+            RowMark(info.icon)
+            // Never cut short, whatever the text size: this is what is being granted.
+            Column(Modifier.weight(1f)) {
+                Text(
+                    info.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    info.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (info.elevated) ElevatedPill()
+            else Icon(CairnIcons.Check, null, Modifier.size(19.dp), tint = signal.success)
+        }
+    }
 
-                val details = completed?.preview ?: review?.preview
-                if (details == null || editingUrl) {
-                    AuthCard {
-                        Heading(
-                            "Autoriser un assistant",
-                            "Vérifiez ce que le client pourra faire dans votre espace.",
-                        )
-                        Text(
-                            "Partagez une page d’autorisation Cairn vers cette application depuis votre navigateur, ou collez son lien ici.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Field(
-                            "Lien d’autorisation",
-                            url,
-                            { url = it },
-                            enabled = !state.busy,
-                            keyboardOptions = InputKeyboards.Uri,
-                        )
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            if (details != null) {
-                                OutlinedButton(
-                                    onClick = {
-                                        url = checkNotNull(review).url
-                                        editingUrl = false
-                                    },
-                                    enabled = !state.busy,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                                ) {
-                                    Text("Annuler")
-                                }
-                            }
-                            Button(
-                                onClick = { loadPreview(url) },
-                                enabled = url.isNotBlank() && !state.busy,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.weight(1.4f).heightIn(min = 48.dp),
-                            ) {
-                                Text("Examiner la demande")
-                            }
-                        }
-                    }
-                } else if (completed != null) {
-                    val approvedDecision = completed.approved
-                    val installations = details.installations
-                    val chosen = installations.firstOrNull { it.id == completed.installationId }
+    InstallationChoice(details.installations, chosen, busy, choose)
+}
 
-                    AuthCard(padding = PaddingValues(24.dp)) {
-                        Column(
-                            Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Box(
-                                Modifier.size(56.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(
-                                        if (approvedDecision) signal.success.copy(alpha = 0.14f)
-                                        else MaterialTheme.colorScheme.surfaceVariant
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    if (approvedDecision) CairnIcons.Check else CairnIcons.Close,
-                                    null,
-                                    Modifier.size(26.dp),
-                                    tint =
-                                        if (approvedDecision) signal.success
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            Text(
-                                if (approvedDecision) "Accès autorisé" else "Accès refusé",
-                                style = MaterialTheme.typography.headlineSmall,
-                                textAlign = TextAlign.Center,
-                            )
-                            Text(
-                                "La décision est enregistrée. Retournez au client pour terminer la connexion.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
-                            Surface(
-                                Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainer,
-                                border =
-                                    BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            ) {
-                                Column(
-                                    Modifier.padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    SummaryRow("Client", details.client.client_name)
-                                    if (chosen != null) SummaryRow("Installation", chosen.name)
-                                    SummaryRow(
-                                        "Permissions",
-                                        details.scopes.joinToString(" · ") {
-                                            presentScope(it).title
-                                        },
-                                    )
-                                }
-                            }
-                            if (details.client.redirect_uri.isNotBlank()) {
-                                RedirectDestination(
-                                    details.client.redirect_uri,
-                                    isLocalMcpRedirect(details.client.redirect_uri),
-                                )
-                            }
-                            Button(
-                                onClick = {
-                                    runCatching { browse(context, completed.redirect) }
-                                        .onFailure {
-                                            vm.notify(
-                                                "Impossible d’ouvrir le navigateur. Vérifiez qu’un navigateur est activé, puis réessayez."
-                                            )
-                                        }
+@Composable
+private fun Mark(color: Color, outlined: Boolean, content: @Composable () -> Unit) {
+    Surface(
+        Modifier.size(62.dp),
+        shape = RoundedCornerShape(19.dp),
+        color = color,
+        border =
+            if (outlined) BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant) else null,
+    ) {
+        Box(contentAlignment = Alignment.Center) { content() }
+    }
+}
+
+@Composable
+private fun ElevatedPill() {
+    Text(
+        "Élevé",
+        Modifier.background(signal.warningSoft, CircleShape)
+            .padding(horizontal = 9.dp, vertical = 4.dp)
+            .semantics { contentDescription = "Accès élevé" },
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = signal.warning,
+    )
+}
+
+@Composable
+private fun InstallationChoice(
+    installations: List<Installation>,
+    chosen: Installation?,
+    busy: Boolean,
+    choose: (String) -> Unit,
+) {
+    if (chosen == null) {
+        Text(
+            "Ajoutez une installation dont vous êtes propriétaire pour accorder un accès.",
+            Modifier.padding(top = 14.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        return
+    }
+    var menu by remember { mutableStateOf(false) }
+    Surface(
+        Modifier.fillMaxWidth().padding(top = 14.dp),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Box(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+            SignalRow(
+                chosen.name,
+                "${presence(chosen).replaceFirstChar(Char::uppercase)} · installation concernée",
+                leading = { RowMark(CairnIcons.Home) },
+                trailing = {
+                    if (installations.size > 1)
+                        Box {
+                            SignalButton(
+                                "Changer",
+                                Modifier.semantics {
+                                    contentDescription = "Changer d’installation"
                                 },
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                container = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                content = MaterialTheme.colorScheme.onSurface,
+                                enabled = !busy,
                             ) {
-                                Text("Retourner au client")
+                                menu = true
                             }
-                            if (pendingShare) {
-                                OutlinedButton(
-                                    onClick = {
-                                        // Hide the decided request until the new one loads.
-                                        review = null
-                                        consentState.completed = null
-                                    },
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                ) {
-                                    Text("Examiner la nouvelle demande")
-                                }
-                            }
-                            Text(
-                                "Vous pouvez révoquer cet accès à tout moment dans Paramètres.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-                    }
-                } else {
-                    val installations = details.installations
-                    val chosen =
-                        installations.firstOrNull { it.id == selectedInstallationId }
-                            ?: installations.firstOrNull()
-                    val isLocalRedirect = isLocalMcpRedirect(details.client.redirect_uri)
-
-                    AuthCard {
-                        // Connection bridge: [Client monogram] <-> [Cairn mark]
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(
-                                Modifier.size(48.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    // Client names are self-declared: no brand colour.
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                    .border(
-                                        1.dp,
-                                        MaterialTheme.colorScheme.outlineVariant,
-                                        RoundedCornerShape(14.dp),
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    initial(details.client.client_name),
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Box(
-                                Modifier.size(28.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.surfaceContainer)
-                                    .border(
-                                        1.dp,
-                                        MaterialTheme.colorScheme.outlineVariant,
-                                        CircleShape,
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    AuthIcons.Link,
-                                    null,
-                                    Modifier.size(14.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Box(
-                                Modifier.size(48.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceContainer)
-                                    .border(
-                                        1.dp,
-                                        MaterialTheme.colorScheme.outlineVariant,
-                                        RoundedCornerShape(14.dp),
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                CairnLogo()
-                            }
-                        }
-
-                        Column(
-                            Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                "Autoriser « ${details.client.client_name} » ?",
-                                style = MaterialTheme.typography.titleLarge,
-                                textAlign = TextAlign.Center,
-                            )
-                            Text(
-                                "Cet assistant demande l’accès MCP à votre espace Cairn.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-
-                        // Amber Trust & Redirect card
-                        Surface(
-                            Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp),
-                            color = signal.warningSoft,
-                            border = BorderStroke(1.dp, signal.warning.copy(alpha = 0.35f)),
-                        ) {
-                            Column(
-                                Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Icon(
-                                        AuthIcons.Warning,
-                                        null,
-                                        Modifier.size(15.dp),
-                                        tint = signal.warning,
-                                    )
-                                    Text(
-                                        "Client non vérifié",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.Bold,
-                                        color = signal.warning,
-                                    )
-                                }
-                                details.client.client_domain?.let { ClientDomain(it) }
-                                if (details.client.redirect_uri.isNotBlank()) {
-                                    RedirectDestination(
-                                        details.client.redirect_uri,
-                                        isLocalRedirect,
-                                    )
-                                }
-                                Text(
-                                    "Ce nom est déclaré par le client et n’est pas vérifié par Cairn. Continuez uniquement si vous faites confiance à cette destination.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = signal.warning,
-                                )
-                            }
-                        }
-
-                        // Installation selector
-                        if (chosen != null) {
-                            var menuOpen by remember { mutableStateOf(false) }
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    "Installation cible",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Box {
-                                    Surface(
-                                        onClick = {
-                                            if (installations.size > 1 && !state.busy)
-                                                menuOpen = true
-                                        },
-                                        enabled = installations.size > 1 && !state.busy,
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainer,
-                                        border =
-                                            BorderStroke(
-                                                1.dp,
-                                                MaterialTheme.colorScheme.outlineVariant,
-                                            ),
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Row(
-                                            Modifier.fillMaxWidth()
-                                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Box(
-                                                Modifier.size(8.dp)
-                                                    .clip(CircleShape)
-                                                    .background(
-                                                        if (chosen.online) signal.success
-                                                        else
-                                                            MaterialTheme.colorScheme
-                                                                .onSurfaceVariant
-                                                    )
-                                            )
-                                            Spacer(Modifier.width(10.dp))
-                                            Column(Modifier.weight(1f)) {
+                            DropdownMenu(menu, { menu = false }) {
+                                installations.forEach { item ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(item.name)
                                                 Text(
-                                                    chosen.name,
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                                Text(
-                                                    if (chosen.online) "En ligne" else "Hors ligne",
+                                                    presence(item),
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color =
                                                         MaterialTheme.colorScheme.onSurfaceVariant,
                                                 )
                                             }
-                                            if (installations.size > 1) {
-                                                Icon(
-                                                    CairnIcons.Down,
-                                                    "Choisir une installation",
-                                                    Modifier.size(18.dp),
-                                                    tint =
-                                                        MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
-                                        }
-                                    }
-                                    DropdownMenu(menuOpen, { menuOpen = false }) {
-                                        installations.forEach { item ->
-                                            DropdownMenuItem(
-                                                text = {
-                                                    Column {
-                                                        Text(item.name)
-                                                        Text(
-                                                            if (item.online) "En ligne"
-                                                            else "Hors ligne",
-                                                            style =
-                                                                MaterialTheme.typography.labelSmall,
-                                                            color =
-                                                                MaterialTheme.colorScheme
-                                                                    .onSurfaceVariant,
-                                                        )
-                                                    }
-                                                },
-                                                trailingIcon = {
-                                                    if (item.id == chosen.id)
-                                                        Icon(CairnIcons.Check, "Sélectionnée")
-                                                },
-                                                onClick = {
-                                                    selectedInstallationId = item.id
-                                                    menuOpen = false
-                                                },
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            Text(
-                                "Ajoutez une installation dont vous êtes propriétaire pour accorder un accès.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-
-                        // Tiered scope cards
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                "Permissions demandées",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Surface(
-                                Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainer,
-                                border =
-                                    BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            ) {
-                                Column {
-                                    details.scopes.forEachIndexed { index, scope ->
-                                        val info = presentScope(scope)
-                                        if (index > 0) {
-                                            HorizontalDivider(
-                                                color = MaterialTheme.colorScheme.outlineVariant
-                                            )
-                                        }
-                                        val rowBackground =
-                                            if (info.elevated)
-                                                Brush.horizontalGradient(
-                                                    listOf(
-                                                        signal.attentionSoft.copy(alpha = 0.75f),
-                                                        Color.Transparent,
-                                                    )
-                                                )
-                                            else null
-                                        Row(
-                                            Modifier.fillMaxWidth()
-                                                .then(
-                                                    if (rowBackground != null)
-                                                        Modifier.background(rowBackground)
-                                                    else Modifier
-                                                )
-                                                .padding(horizontal = 12.dp, vertical = 11.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            verticalAlignment = Alignment.Top,
-                                        ) {
-                                            Box(
-                                                Modifier.size(30.dp)
-                                                    .clip(RoundedCornerShape(9.dp))
-                                                    .background(
-                                                        if (info.elevated) signal.attentionSoft
-                                                        else MaterialTheme.colorScheme.surface
-                                                    )
-                                                    .border(
-                                                        1.dp,
-                                                        if (info.elevated)
-                                                            signal.attention.copy(alpha = 0.35f)
-                                                        else
-                                                            MaterialTheme.colorScheme
-                                                                .outlineVariant,
-                                                        RoundedCornerShape(9.dp),
-                                                    ),
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                Icon(
-                                                    info.icon,
-                                                    null,
-                                                    Modifier.size(15.dp),
-                                                    tint =
-                                                        if (info.elevated) signal.attention
-                                                        else MaterialTheme.colorScheme.primary,
-                                                )
-                                            }
-                                            Column(Modifier.weight(1f)) {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement =
-                                                        Arrangement.spacedBy(8.dp),
-                                                ) {
-                                                    Text(
-                                                        info.title,
-                                                        style = MaterialTheme.typography.titleSmall,
-                                                    )
-                                                    if (info.elevated) {
-                                                        Surface(
-                                                            shape = CircleShape,
-                                                            color = signal.attentionSoft,
-                                                            border =
-                                                                BorderStroke(
-                                                                    1.dp,
-                                                                    signal.attention.copy(
-                                                                        alpha = 0.35f
-                                                                    ),
-                                                                ),
-                                                        ) {
-                                                            Text(
-                                                                "Accès élevé",
-                                                                Modifier.padding(
-                                                                    horizontal = 7.dp,
-                                                                    vertical = 2.dp,
-                                                                ),
-                                                                style =
-                                                                    MaterialTheme.typography
-                                                                        .labelSmall,
-                                                                fontWeight = FontWeight.Bold,
-                                                                color = signal.attention,
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                                Text(
-                                                    info.description,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color =
-                                                        MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Inline identity confirmation
-                        if (confirmationRequired) {
-                            Surface(
-                                Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainer,
-                                border =
-                                    BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            ) {
-                                Column(
-                                    Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Icon(
-                                            AuthIcons.ShieldCheck,
-                                            null,
-                                            Modifier.size(16.dp),
-                                            tint = MaterialTheme.colorScheme.primary,
-                                        )
-                                        Text(
-                                            "Confirmation d’identité requise",
-                                            style = MaterialTheme.typography.titleSmall,
-                                        )
-                                    }
-                                    Text(
-                                        "Confirmez votre session par passkey ou code e-mail avant d’accorder cet accès.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    if (Build.VERSION.SDK_INT >= 28) {
-                                        FilledTonalButton(
-                                            onClick = {
-                                                vm.perform {
-                                                    confirmAccountPasskey(credentials)
-                                                    confirmationRequired = false
-                                                    confirmationChallenge = null
-                                                    confirmationCode = ""
-                                                    notify("Identité confirmée.")
-                                                }
-                                            },
-                                            enabled = !state.busy,
-                                            shape = RoundedCornerShape(10.dp),
-                                            modifier = Modifier.fillMaxWidth(),
-                                        ) {
-                                            SocialProviderIcon(AccountProvider.Passkey)
-                                            Spacer(Modifier.width(8.dp))
-                                            Text("Confirmer avec une passkey")
-                                        }
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            vm.perform {
-                                                confirmationChallenge =
-                                                    accountConfirmationCode().challenge
-                                            }
                                         },
-                                        enabled = !state.busy,
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Text(
-                                            if (confirmationChallenge == null)
-                                                "Recevoir un code par e-mail"
-                                            else "Demander un code par e-mail"
-                                        )
-                                    }
-                                    if (confirmationChallenge != null) {
-                                        Text(
-                                            "Utilisez le code du dernier e-mail. Cairn en envoie un nouveau après l’expiration du précédent.",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                        OtpCodeField(
-                                            label = "Code de confirmation",
-                                            value = confirmationCode,
-                                            onValueChange = { confirmationCode = it },
-                                            enabled = !state.busy,
-                                        )
-                                        Button(
-                                            onClick = {
-                                                vm.perform {
-                                                    confirmAccountEmail(
-                                                        checkNotNull(confirmationChallenge),
-                                                        confirmationCode,
-                                                    )
-                                                    confirmationRequired = false
-                                                    confirmationChallenge = null
-                                                    confirmationCode = ""
-                                                    notify("Identité confirmée.")
-                                                }
-                                            },
-                                            enabled =
-                                                !state.busy &&
-                                                    confirmationCode.length == EMAIL_CODE_LENGTH,
-                                            shape = RoundedCornerShape(10.dp),
-                                            modifier = Modifier.fillMaxWidth(),
-                                        ) {
-                                            Text("Valider la confirmation")
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            Surface(
-                                Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(11.dp),
-                                color = signal.success.copy(alpha = 0.12f),
-                                border = BorderStroke(1.dp, signal.success.copy(alpha = 0.28f)),
-                            ) {
-                                Row(
-                                    Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Icon(
-                                        AuthIcons.ShieldCheck,
-                                        null,
-                                        Modifier.size(16.dp),
-                                        tint = signal.success,
-                                    )
-                                    Text(
-                                        "Identité confirmée",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = signal.success,
+                                        trailingIcon = {
+                                            if (item.id == chosen.id)
+                                                Icon(CairnIcons.Check, "Sélectionnée")
+                                        },
+                                        onClick = {
+                                            choose(item.id)
+                                            menu = false
+                                        },
                                     )
                                 }
                             }
                         }
+                },
+            )
+        }
+    }
+}
 
-                        // Primary / Secondary actions
-                        val targetInstallationId = chosen?.id.orEmpty()
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = { decide(false, targetInstallationId) },
-                                enabled = !state.busy,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                            ) {
-                                Text("Refuser")
-                            }
-                            Button(
-                                onClick = { decide(true, targetInstallationId) },
-                                enabled =
-                                    !state.busy &&
-                                        !confirmationRequired &&
-                                        targetInstallationId.isNotBlank(),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.weight(1.35f).heightIn(min = 48.dp),
-                            ) {
-                                Text("Autoriser")
-                            }
-                        }
+private fun presence(installation: Installation) =
+    if (installation.online) "en ligne" else "hors ligne"
 
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                "Révocable dans Paramètres.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            TextButton(onClick = { editingUrl = true }, enabled = !state.busy) {
-                                Text("Changer de lien")
-                            }
-                        }
-                    }
-                }
+private fun destination(uri: String) =
+    "Destination · ${if (isLocalMcpRedirect(uri)) "application locale" else "HTTPS"}"
+
+private fun permissions(scopes: List<String>) =
+    scopes.joinToString("\n") {
+        val scope = presentScope(it)
+        if (scope.elevated) "${scope.title} (accès élevé)" else scope.title
+    }
+
+/**
+ * The name a client gave itself, unable to close our quotes or to reorder the text around it.
+ * Bidirectional controls go; a name written from right to left is isolated.
+ */
+internal fun assistantName(client: OAuthClient): String {
+    val name =
+        client.client_name
+            .filterNot {
+                it == '\u061C' ||
+                    it in '\u200E'..'\u200F' ||
+                    it in '\u202A'..'\u202E' ||
+                    it in '\u2066'..'\u2069'
             }
+            .replace(Regex("[«»]"), "\"")
+    val rightToLeft = name.any {
+        Character.getDirectionality(it) in
+            listOf(
+                Character.DIRECTIONALITY_RIGHT_TO_LEFT,
+                Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC,
+            )
+    }
+    return if (rightToLeft) "\u2068$name\u2069" else name
+}
+
+/** Who gets the answer: never shortened, since a familiar start can hide another site. */
+private fun recipient(uri: String): String {
+    val address = uri.toHttpUrlOrNull()
+    val host =
+        when {
+            address == null -> uri
+            address.port == HttpUrl.defaultPort(address.scheme) -> address.host
+            else -> "${address.host}:${address.port}"
+        }
+    return if (isLocalMcpRedirect(uri)) "une application locale ($host)" else host
+}
+
+/** An address in full: judging it is what protects the account. */
+@Composable
+private fun Origin(label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, style = MaterialTheme.typography.labelMedium)
+        SelectionContainer {
+            Text(
+                value,
+                style = MaterialTheme.typography.bodyMedium,
+                fontFamily = FontFamily.Monospace,
+            )
         }
     }
 }
 
 @Composable
-private fun ClientDomain(domain: String) {
-    Surface(
-        Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+private fun Decision(completed: CompletedMcpConsent, installation: String?) {
+    val client = completed.preview.client
+    val approved = completed.approved
+    Column(
+        Modifier.fillMaxWidth().padding(top = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Column(
-            Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+        Box(
+            Modifier.size(72.dp)
+                .background(
+                    if (approved) signal.success.copy(alpha = 0.14f)
+                    else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    RoundedCornerShape(24.dp),
+                ),
+            contentAlignment = Alignment.Center,
         ) {
-            Text("Domaine du client", style = MaterialTheme.typography.labelMedium)
-            SelectionContainer {
-                Text(
-                    domain,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
+            Icon(
+                if (approved) CairnIcons.Check else CairnIcons.Close,
+                null,
+                Modifier.size(34.dp),
+                tint = if (approved) signal.success else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
+        AuthTitle(
+            if (approved) "Accès autorisé" else "Accès refusé",
+            "La décision est enregistrée. Retournez à l’assistant pour terminer la connexion.",
+        )
+    }
+    Column(Modifier.padding(top = 20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Fact("Assistant", assistantName(client))
+        installation?.let { Fact("Installation", it) }
+        Fact(
+            if (approved) "Il peut" else "Il demandait",
+            completed.preview.scopes.joinToString("\n") { presentScope(it).title },
+        )
+        if (client.redirect_uri.isNotBlank())
+            Origin(destination(client.redirect_uri), client.redirect_uri)
     }
 }
 
 @Composable
-private fun RedirectDestination(uri: String, isLocal: Boolean) {
-    Surface(
-        Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-    ) {
-        Column(
-            Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    if (isLocal) AuthIcons.Laptop else AuthIcons.Lock,
-                    null,
-                    Modifier.size(14.dp),
-                    tint = if (isLocal) MaterialTheme.colorScheme.primary else signal.success,
-                )
-                Text("Destination", style = MaterialTheme.typography.labelMedium)
-                Text(
-                    if (isLocal) "App locale" else "HTTPS",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            SelectionContainer {
-                Text(
-                    uri,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SummaryRow(label: String, value: String) {
-    Row(
-        Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
+private fun Fact(label: String, value: String) {
+    Column(
+        Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Text(
             label,
-            style = MaterialTheme.typography.bodySmall,
+            style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Spacer(Modifier.width(12.dp))
-        Text(
-            value,
-            style = MaterialTheme.typography.bodySmall,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Text(value, style = MaterialTheme.typography.bodyLarge)
     }
 }

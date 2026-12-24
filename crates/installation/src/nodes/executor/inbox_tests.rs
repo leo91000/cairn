@@ -169,8 +169,14 @@ impl Inbox {
     }
 
     async fn waiting(&self) {
+        self.waiting_after(0).await;
+    }
+
+    async fn waiting_after(&self, polls: usize) {
         timeout(Duration::from_secs(2), async {
-            while !crate::chat_inbox::Observer::waiting(&self.source) {
+            while self.polls.load(Ordering::SeqCst) <= polls
+                || !crate::chat_inbox::Observer::waiting(&self.source)
+            {
                 sleep(Duration::from_millis(5)).await;
             }
         })
@@ -221,11 +227,17 @@ async fn loopback_inbox_wakes_for_publication_and_reconciles_unannounced_changes
     let polls = inbox.polls.load(Ordering::SeqCst);
     // Worker ticks can republish the same steering on unrelated activity.
     for _ in 0..5 {
+        // Exclude slow fsyncs from the polling window. Keep the loopback
+        // server and client on real time between publications.
+        tokio::time::pause();
         inbox.publish(message).await;
+        tokio::time::resume();
         sleep(Duration::from_millis(30)).await;
     }
     sleep(Duration::from_millis(950)).await;
-    assert!(inbox.polls.load(Ordering::SeqCst) <= polls + 1);
+    // Let the periodic recheck observe the unchanged file before replacing it.
+    inbox.waiting_after(polls).await;
+    assert_eq!(inbox.polls.load(Ordering::SeqCst), polls + 1);
     assert_eq!(inbox.seeds.load(Ordering::SeqCst), 3);
     std::fs::write(inbox.source.join("messages.json"), b"[]").unwrap();
     inbox.received(b"[]").await;

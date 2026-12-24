@@ -156,6 +156,24 @@ async fn record_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Res
     };
     if let Some((name, body)) = agent_command {
         let context = crate::capabilities::ResumeContext::http(input)?;
+        if matches!(context, crate::capabilities::ResumeContext::Human(_))
+            && input
+                .identity
+                .as_ref()
+                .is_some_and(|identity| identity.role != crate::auth::InstallationRole::Owner)
+            && matches!(
+                name,
+                "save_agent"
+                    | "replace_agent"
+                    | "replace_agent_plugin_grants"
+                    | "merge_agents"
+                    | "delete_agent"
+            )
+        {
+            return Err(Error::forbidden(
+                "Only the installation owner can manage agents in the apps.",
+            ));
+        }
         return Ok(Some(
             crate::capabilities::agent_operation(name)
                 .expect("agent operation")
@@ -663,6 +681,8 @@ async fn settings_routes(
         ("GET", ["settings"]) => ("get_installation_settings", json!({})),
         ("GET", ["settings", "chat-plan"]) => ("get_chat_plan_settings", json!({})),
         ("PUT", ["settings", "chat-plan"]) => ("save_chat_plan_settings", input.body.clone()),
+        ("GET", ["settings", "build-cache"]) => ("get_build_cache_settings", json!({})),
+        ("PUT", ["settings", "build-cache"]) => ("save_build_cache_settings", input.body.clone()),
         ("GET", ["settings", "task-storage"]) => ("get_task_storage_limits", json!({})),
         ("PUT", ["settings", "task-storage"]) => ("save_task_storage_limits", input.body.clone()),
         ("GET", ["overview"]) => ("get_installation_overview", json!({})),

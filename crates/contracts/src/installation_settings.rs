@@ -27,6 +27,42 @@ impl Default for ChatPlanSettings {
 #[serde(deny_unknown_fields)]
 pub struct GetChatPlanSettingsInput {}
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct GetBuildCacheSettingsInput {}
+
+/// An empty bucket selects local-only mode. Credentials are host provisioned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BuildCacheSettings {
+    pub enabled: bool,
+    #[schemars(range(min = 1, max = 4096))]
+    pub local_gi_b: u16,
+    #[schemars(length(max = 63))]
+    pub bucket: String,
+    #[schemars(length(max = 512))]
+    pub endpoint: String,
+    #[schemars(length(max = 64))]
+    pub region: String,
+    pub publish: bool,
+    #[schemars(length(min = 1, max = 200))]
+    pub revision: String,
+}
+
+impl Default for BuildCacheSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            local_gi_b: 100,
+            bucket: String::new(),
+            endpoint: String::new(),
+            region: String::new(),
+            publish: false,
+            revision: "default".into(),
+        }
+    }
+}
+
 pub const DEFAULT_TASK_DISK_GIB: u16 = 150;
 pub const MIN_TASK_DISK_GIB: u16 = 32;
 pub const MAX_TASK_DISK_GIB: u16 = 1024;

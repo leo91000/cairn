@@ -406,6 +406,9 @@ async fn serve_with_activity<F: Future<Output = Result<bool>>>(
                                         };
                                         let helper = spawn_turn((command, credentials), (&executable, allow_sudo), (deadline, start_before_boot_ms, startup_project, startup_space), turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?;
                                         turn = Some((turn_id.clone(), helper));
+                                        if initial["backend"] == "native" && initial["nativeMode"]["mode"] == "administrator" {
+                                            jobs.lock().await.configure_build_cache(&plan);
+                                        }
                                         job_admission = plan["chat"]["planning"] != true && plan["chat"]["sandbox"] != "read-only";
                                         turns.insert(turn_id, plan);
                                         Event::Accepted { request_id }

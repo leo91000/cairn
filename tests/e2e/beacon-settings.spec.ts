@@ -837,7 +837,36 @@ test('conversation retention confirms and persists the inactivity delay and nati
   await expect(reserve).toHaveValue('97')
 })
 
-test('task storage limit is installation-wide, revision-guarded and preserves invalid drafts', async ({ page, workspace }) => {
+// Each policy journey saves and reloads the full installation page repeatedly.
+// Give each its own settings, revision and request budget.
+isolatedWorkspaceTest('Cargo build cache supports local defaults, R2 and removal', async ({ page }) => {
+  await page.goto(workspacePath('/'))
+  await signIn(page)
+  await page.goto(workspacePath('/settings/installation'))
+  const enabled = page.getByLabel('Share compiled Rust code')
+  await expect(enabled).not.toBeChecked()
+  await expect(page.getByLabel('Local target per machine (GiB)')).toHaveValue('100')
+  await enabled.check()
+  const bucket = page.getByLabel('S3 bucket (optional)')
+  await bucket.fill('cairn-test')
+  await page.getByLabel('S3 endpoint', { exact: true }).fill('https://example.r2.cloudflarestorage.com')
+  await expect(page.getByLabel('S3 region')).toHaveValue('auto')
+  const save = page.getByRole('button', { name: 'Save build cache settings' })
+  await save.click()
+  await expect(page.getByText('Build cache settings saved', { exact: true })).toBeVisible()
+  await page.reload()
+  await expect(bucket).toHaveValue('cairn-test')
+  await expect(enabled).toBeChecked()
+  await page.getByRole('button', { name: 'Remove remote cache' }).click()
+  await enabled.uncheck()
+  await save.click()
+  await expect(page.getByText('Build cache settings saved', { exact: true })).toBeVisible()
+  await page.reload()
+  await expect(bucket).toHaveValue('')
+  await expect(enabled).not.toBeChecked()
+})
+
+isolatedWorkspaceTest('task storage limit is installation-wide, revision-guarded and preserves invalid drafts', async ({ page, workspace }) => {
   const obsoleteRequests: string[] = []
   page.on('request', (request) => {
     if (/\/settings\/storage(?:\/check)?(?:\?|$)/.test(request.url()))

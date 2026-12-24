@@ -111,10 +111,10 @@ pub(crate) fn review_agent(
     db: &Db<'_>,
     agent: &Value,
     previous: Option<&Value>,
-    owner_review: bool,
+    may_confirm_nodes: bool,
     native_reviews: &[String],
 ) -> Result<()> {
-    if !owner_review && !native_reviews.is_empty() {
+    if !may_confirm_nodes && !native_reviews.is_empty() {
         return Err(Error::forbidden(
             "Only the owner can confirm administrative host access.",
         ));
@@ -143,7 +143,7 @@ pub(crate) fn review_agent(
         });
         let confirmed = native_reviews.iter().any(|node| node == &id);
         if allowed && !reviewed.iter().any(|id| id == text(agent, "id")) {
-            if confirmed && owner_review {
+            if confirmed && may_confirm_nodes {
                 reviewed.push(text(agent, "id").to_owned());
             } else if explicit && !was_explicit {
                 return Err(Error::forbidden(

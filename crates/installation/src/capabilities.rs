@@ -207,7 +207,7 @@ crate::capabilities::operations! {
     "get_agent_plugin_grants", "read", AgentInput => AgentPluginGrants,
         "Read full and selected per-instance plugin contributions, resource restrictions and explicit run credential suppliers.";
     "replace_agent_plugin_grants", "manage", ReplaceAgentPluginGrantsInput => AgentPluginGrants,
-        "Replace plugin grants at the agent revision. Public MCP with manage may change grants and credential suppliers. Installation agents can only reduce existing grants and cannot reduce grants protected by another account's rule (all accounts outside an eligible conversation).";
+        "Replace plugin grants at the agent revision. Public MCP with manage may change grants and credential suppliers. Installation agents can reduce grants subject to rule protections. In an eligible owner conversation, agent administrators may also grant their own contributions, resource scopes and selected run credential suppliers to private agents within their access.";
     "set_agent_avatar", "manage", SetAgentAvatarInput => Agent,
         "Upload a PNG, JPEG or WebP portrait as base64 (at most 5 MiB); normalization and status match the apps.";
     "list_agents", "read", ListAgentsInput => ListAgentsOutput,
@@ -215,9 +215,9 @@ crate::capabilities::operations! {
     "get_agent", "read", AgentInput => Agent,
         "Read an agent profile and its portrait status.";
     "save_agent", "manage", CreateAgentInput => Agent,
-        "Create an agent with a stable optional creationId. access.backend=auto chooses an available authorized VM or native node; nodePriorities lists preferred authorized nodes in order. Existing conversations keep their environment. Expanding permissions requires the owner.";
+        "Create an agent with a stable optional creationId. access.backend=auto chooses an available authorized VM or native node; nodePriorities lists preferred authorized nodes in order. Existing conversations keep their environment. Only the owner in the apps can set access.agentAdministration. In a direct owner conversation, an authorized administrator can grant its own rights, including explicitly reviewed nativeNodeReviews. Choose run credentials with replace_agent_plugin_grants.";
     "replace_agent", "manage", ReplaceAgentInput => Agent,
-        "Replace all settings at the expected revision, including access.backend (auto, firecracker or native) and ordered nodePriorities. Owner-granted exclusiveNodes may target matching VM or native nodes whose runtime supports reservations. Priorities confer no access. Agents cannot expand permissions or approve sensitive rights.";
+        "Replace all settings at the expected revision, including access.backend (auto, firecracker or native) and ordered nodePriorities. Owner-granted exclusiveNodes may target matching VM or native nodes whose runtime supports reservations. Priorities confer no access. Agent administrators can expand access within their own rights on unshared agents, including review.nativeNodeReviews. Only the owner can change agent administration or reapprove bot delegations.";
     "delete_agent", "manage", AgentInput => DeleteAgentOutput,
         "Delete an unused agent.";
     "preview_agent", "manage", ReplaceAgentInput => AgentPreview,
@@ -265,7 +265,7 @@ impl AgentOperation {
             self.name,
             "get_agent_plugin_grants" | "replace_agent_plugin_grants"
         ) {
-            let reduce_only = matches!(&context, ResumeContext::Installation(_));
+            let installation = matches!(&context, ResumeContext::Installation(_));
             let writer = crate::conversation_writers::EntryWriter::of_context(&context);
             let authority =
                 crate::capabilities::plugin_packages::Authority::for_grants(s, context, self.scope)
@@ -276,7 +276,7 @@ impl AgentOperation {
                         s,
                         decode(input)?,
                         authority,
-                        reduce_only,
+                        installation,
                         writer,
                     )
                     .await?,
@@ -355,10 +355,24 @@ impl AgentOperation {
             "preview_agent" => Ok(serde_json::to_value(
                 s.agent_preview_live(decode(input)?, authorization).await?,
             )?),
-            "merge_agents" => Ok(serde_json::to_value(
-                s.merge_agents_live(decode(input)?, authorization, merge_authority)
-                    .await?,
-            )?),
+            "merge_agents" => {
+                let input: MergeAgentsInput = decode(input)?;
+                let authorization = if editor == crate::service::AgentEditor::Installation {
+                    crate::agent_administration::guard_edit(
+                        s,
+                        authorization,
+                        bearer,
+                        vec![input.source_id, input.target_id],
+                    )
+                    .await?
+                } else {
+                    authorization
+                };
+                Ok(serde_json::to_value(
+                    s.merge_agents_live(input, authorization, merge_authority)
+                        .await?,
+                )?)
+            }
             "generate_agent_avatar" => {
                 let input: AgentInput = decode(input)?;
                 Ok(serde_json::to_value(
@@ -370,10 +384,22 @@ impl AgentOperation {
             "delete_agent" => {
                 let input: AgentInput = decode(input)?;
                 let id = input.agent_id.to_string();
+                let authorization = if editor == crate::service::AgentEditor::Installation {
+                    crate::agent_administration::guard_edit(
+                        s,
+                        authorization,
+                        bearer,
+                        vec![input.agent_id],
+                    )
+                    .await?
+                } else {
+                    authorization
+                };
                 crate::browser_profiles::BrowserProfiles::remove_with_agent(
                     s,
                     id.clone(),
                     move |service| async move {
+                        authorization.recheck().await?;
                         service
                             .store
                             .transaction(move |db| {
@@ -480,7 +506,7 @@ impl ManagePlugin {
     pub(crate) fn descriptor(&self) -> Value {
         serde_json::json!({
             "name": "manage_plugin",
-            "description": "Configure a plugin instance with a typed command. Setup and sign-in keep credentials on the host. Agents cannot grant plugin access, turn on owner-only switches or approve native delegations; the owner does so in the apps.",
+            "description": "Configure a plugin instance with a typed command. Setup and sign-in keep credentials on the host. Agents cannot grant plugin access through setup or turn on owner-only switches. Agent administrators cannot approve bot delegations and agents cannot approve native delegations; the owner does so in the apps.",
             "inputSchema": cairn_contracts::schema_for::<cairn_contracts::ManagePluginInput>(cairn_contracts::Contract::Deserialize),
             "outputSchema": cairn_contracts::schema_for::<cairn_contracts::ManagePluginOutput>(cairn_contracts::Contract::Serialize),
             "_meta": { "securitySchemes": [{ "type": "oauth2", "scopes": ["manage"] }] },

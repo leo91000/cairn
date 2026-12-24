@@ -1,7 +1,7 @@
 export const BROWSER_TOOL_DEFINITIONS = [
   {
     name: 'browser_navigate',
-    description: 'Open an HTTP(S) URL in the managed Patchright Chromium browser. Uses the agent\'s encrypted persistent profile automatically. Reports a CAPTCHA or human-verification challenge in humanVerification without blocking interaction, so you can solve it with the browser tools. A URL that serves a file (or a PDF) is saved and reported in downloads.',
+    description: 'Open an HTTP(S) URL in the managed Patchright browser (Google Chrome). Uses the agent\'s encrypted persistent profile automatically. Reports a CAPTCHA or human-verification challenge in humanVerification without blocking interaction, so you can solve it with the browser tools. A URL that serves a file (or a PDF) is saved and reported in downloads.',
     inputSchema: {
       type: 'object',
       required: ['url'],
@@ -222,7 +222,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_save_session',
-    description: 'Flush and persist the encrypted browser profile to Cairn private storage immediately. This closes and relaunches Chromium, then reopens every HTTP(S) tab in the same order with the same active tab. Unsaved page state is lost: form input in progress, sessionStorage, scroll position, per-tab back/forward history, and non-HTTP(S) tabs. Save after signing in, not in the middle of filling a form. While a download is still in progress (after waiting up to 30 s) the save is refused and nothing is closed: wait with browser_downloads, then retry.',
+    description: 'Flush and persist the encrypted browser profile to Cairn private storage immediately. This closes and relaunches Chrome, then reopens every HTTP(S) tab in the same order with the same active tab. Unsaved page state is lost: form input in progress, sessionStorage, scroll position, per-tab back/forward history, and non-HTTP(S) tabs. Save after signing in, not in the middle of filling a form. While a download is still in progress (after waiting up to 30 s) the save is refused and nothing is closed: wait with browser_downloads, then retry.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

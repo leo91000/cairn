@@ -139,19 +139,24 @@ class WorkspaceJourneyTest {
             compose.waitUntil(10000) { vm.state.value.ready }
             compose.runOnIdle { vm.perform { connect(server.url("/").toString()) } }
             compose.waitUntil(10000) {
-                compose.onAllNodesWithText("Adresse e-mail").fetchSemanticsNodes().isNotEmpty() &&
-                    !vm.state.value.busy
+                compose
+                    .onAllNodesWithContentDescription("Adresse e-mail")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty() && !vm.state.value.busy
             }
-            compose.onNodeWithText("Adresse e-mail").performTextInput("owner@example.test")
-            compose.onNodeWithText("Recevoir un code").performClick()
+            compose
+                .onNodeWithContentDescription("Adresse e-mail")
+                .performTextInput("owner@example.test")
+            compose.onNodeWithContentDescription("Recevoir un code").performClick()
             compose.waitUntil(10000) {
                 compose
-                    .onAllNodesWithText("Code reçu par e-mail")
+                    .onAllNodesWithContentDescription("Code reçu par e-mail")
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithText("Code reçu par e-mail").performTextInput("12345678")
-            compose.onNodeWithText("Se connecter").performClick()
+            compose
+                .onNodeWithContentDescription("Code reçu par e-mail")
+                .performTextInput("12345678")
             compose.waitUntil(10000) {
                 compose
                     .onAllNodesWithContentDescription("Espace")

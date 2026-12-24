@@ -1,5 +1,21 @@
 # Android 0.6.0 / web parity
 
+## Cargo build cache (2026-12-24)
+
+Web Installation and Android Storage and cleanup expose the same administrator
+build cache policy, per-machine target, S3 destination, automatic R2 region
+and separate publish switch. Both use revision checks and record only the
+settings section in analytics. Machine credentials stay outside the apps.
+
+## Private agent administration (2026-12-23)
+
+Both apps expose the owner-only administration switch beside installation
+management. Android uses the agent's Access tab and the native elevated rights
+review. Web uses Elevated rights in the agent editor. Both require installation
+management, warn about credentials and host sudo, preserve concurrent decisions
+on reload and record a boolean on the existing agent save events. The server
+enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
+
 ## Mobile rework, first step: shared base and Fil (2026-12-23)
 
 Android changes its presentation without any new data or operation: both MCP
@@ -858,7 +874,7 @@ snaps every change when it is 0. Public MCP and `cairn_installation` are unchang
 ## Signal Pur login and MCP OAuth consent (2026-11-26)
 
 For clients using CIMD, both consent screens show the client document's domain
-alongside the redirect destination. Android labels it « Domaine du client » and
+alongside the redirect destination. Android labels it « Domaine de l’assistant » and
 web labels it “Client domain”. External MCP connections select CIMD automatically
 on both platforms through the shared installation OAuth service. The public MCP
 and `cairn_installation` already use the same connection settings operations;
@@ -870,15 +886,37 @@ Google and GitHub with brand marks, then email code), an 8-digit segmented code
 input with inline resend cooldown, and styled Beacon HTML pages for native GitHub
 handover confirmation and completion.
 
-MCP OAuth consent (`Authorize.vue` on web and `AuthorizeScreen.kt` on Android)
-reaches parity: both display the client-to-Cairn bridge, the amber unverified-client
-trust card with redirect destination (`HTTPS` vs local app), an installation selector
-across owned installations (web defaults to the account's last-used installation and
-opens consent on Beacon's `/authorize` page even from a workspace link; Android defaults
-to its current installation), tiered scope cards highlighting elevated `run` access,
-and inline identity confirmation status driven by `/mcp/oauth/preview`'s
-`confirmationRequired` field. Android auto-previews shared authorization links and
-renders a dedicated post-decision summary card; web also wraps `McpCallback` and
+Android's pages outside the workspace (`AuthScreens.kt`) reach the same sign-in methods as the web's.
+What follows is specific to the phone. The web does not remember the last sign-in, propose a
+passkey, or resume a change by itself:
+
+- The welcome page keeps the e-mail field at the bottom, with the providers above it. The
+  code is asked for as a conversation. A complete code is sent once on its own; correcting a
+  refused one takes a tap, since each try counts. « Coller le code » reads the clipboard only
+  when tapped.
+- The address and the method of the last sign-in stay on the device after signing out, to
+  offer the same way back in. A passkey stays offered beside it. « Autre compte » forgets them. No credential is kept.
+- While GitHub is open in the browser, a page waits for it. Its link works once, so
+  « Rouvrir GitHub » starts the sign-in over.
+- After a sign-in with a code, a passkey is proposed when the server supports them and
+  the account has none. « Plus tard » is remembered for that account on the device.
+- An account without an installation gets three ways in, which open Beacon in the browser:
+  install Cairn, link an installation, or accept an invitation. Sign-in methods,
+  notifications and diagnostics are behind the account at the top.
+- **Compte et connexion** asks for a proof of identity when a change needs one, then goes on
+  with that change. The web asks for the proof beforehand.
+
+MCP OAuth consent (`Authorize.vue` on web and `AuthorizeScreen.kt` on Android) offers the same
+decision on both: the client-to-Cairn bridge, a name marked as unverified, the client's domain and
+its full redirect destination (`HTTPS` vs local app), an installation selector across owned
+installations (web defaults to the account's last-used installation and opens consent on Beacon's
+`/authorize` page even from a workspace link; Android defaults to its current installation), and the
+requested scopes. Android marks both `run` and `manage` as elevated; web marks `run` only. When
+`/mcp/oauth/preview` reports `confirmationRequired`, web confirms the identity on the page before
+Allow is available; Android asks for it once « Autoriser » is tapped, then records the approval, and
+asks again if the proof expired since the preview. That confirmation covers the page, so it
+repeats the assistant, the installation, the permissions and the host that gets the answer. Refusing never needs a proof. Android auto-previews
+shared authorization links and renders a dedicated post-decision page; web also wraps `McpCallback` and
 `PluginOAuthCallback` in a shared Signal transition card while Android surfaces
 outbound MCP OAuth progress in a dedicated status card. Account sign-in and MCP
 authorization remain Beacon-managed UI actions. As on web, Android now opens a shared
@@ -1490,7 +1528,7 @@ The public MCP and built-in installation tool return the same inventory fields.
 | Adding a machine without an address | Both clients create the enrollment without an address by default; the returned command (`…/install/node.sh` with the installation ID, backend and manager certificate pin) installs the node gateway, which Beacon introduces to the manager: no address, certificate or open port. Both explain that the machine connects directly when the networks allow it and that otherwise its traffic, conversation disks included, transits Cairn's servers encrypted end to end, and offer an optional direct manager address (web « Connect directly instead » disclosure, Android « Se connecter directement plutôt » button) sent as `managerUrl` only when filled. Uninstall commands also remove the gateway once no other Cairn runtime remains on the machine. Both native uninstall commands refuse removal while migrated XFS pool units remain installed and direct the operator to the native-node removal procedure. The public MCP and `cairn_installation` `create_node_enrollment` behave the same (`route: beacon` without `managerUrl`). | Beacon `node_channel` tests (real Beacon, installation and gateway); `nodes` enrollment tests; Chromium beacon installation journey; Android device validation pending |
 | Projects | Remote branch or committed local snapshot, path and base branch, starting revision in run details | Contract decoding; form/API comparison |
 | Skills and MCPs | Skill content/files, scopes and validation (Android opens a skill on its rendered instructions, with its files and, for owners, the agents that receive it in two other tabs; source, file count and size are on that page rather than in the list), MCP configuration/authentication/discovery/tool restrictions | Existing API and MCP/Compose cases; form/API comparison |
-| Account/installation scope cleanup | Android centralizes streams, read markers, drafts, notification scope and session cleanup in a private ViewModel transition. Same account/installation/role/CSRF preserves cached history and files; changing any clears them. Beacon outages retain a restorable session. When the last access is removed, the « Aucune installation » page now hosts the snackbar, so the access-change and account notices appear there (web reports an inaccessible installation inline); web behavior is unchanged. | `ScopeTransitionTest`; shared `CairnAccountCases` HTTP 403 journey in JVM/device wrappers; `OlderPagesScopeTest` API/page cancellation; web `api-connection.test.ts` |
+| Account/installation scope cleanup | Android centralizes streams, read markers, drafts, notification scope and session cleanup in a private ViewModel transition. Same account/installation/role/CSRF preserves cached history and files; changing any clears them. Beacon outages retain a restorable session. When the last access is removed, the page of an account without an installation now hosts the snackbar, so the access-change and account notices appear there (web reports an inaccessible installation inline); web behavior is unchanged. | `ScopeTransitionTest`; shared `CairnAccountCases` HTTP 403 journey in JVM/device wrappers; `OlderPagesScopeTest` API/page cancellation; web `api-connection.test.ts` |
 | Connections and access | OAuth, Codex and Claude Code accounts/usage, token grants, authorization, logout and encrypted sessions | Existing network/authorization/cache suite |
 | Plugins | Instance and panel forms share defaults on opening, typed numbers, omitted blank text/numbers, explicit false/empty choices, exact choice identifiers (including admitted whitespace), hidden declared values and no secret prefilling. Text trimming and secret blankness on both clients follow existing Kotlin `Char.isWhitespace` (Java WhiteSpace/SpaceChar union): U+001C–U+001F are blank; U+0085 and U+FEFF remain meaningful. Instance secrets are trimmed; nonblank action secrets retain raw bytes. Shared boundary corpus checks the actual Kotlin/JDK runtime and both production helpers; server instance control rejection remains independent. Required selects use null/empty missingness, including whitespace-only option IDs, while required text still uses blankness. Unchanged returned forms retain drafts; changed form definitions reset their controls on both clients. Web centralizes these rules in `plugin-form-values.ts`; Android retains native controls and the existing `formValue`/`pluginSettings` contract, with a shared JSON scenario corpus (`PluginFormValuesTest`). Shared server admission rejects inconsistent manifest constraints/defaults (text cap 10,000; secret cap 16,384); package upload uses the web file selector and the Android native folder picker; both review the same validated manifest. A package with no usable version shows its stored version errors in review, and its page offers that review on both clients. Catalogue, instances, manifest-driven settings and secrets, read-only agent grants (set on agent pages), version/file review and approval, declarative panels/actions/tests, native Discord setup and delegation/access/activity, 1Password instances (a Permissions step with the owner-only « Create items and edit fields » switch; the agent page's 1Password note says writing needs that switch and nothing is deleted); JSON/TOML manifest review and package-owned program check/install/restore (native folder uploads on Android) | `PluginsJourneyTest`, shared `PluginsCases` / `PluginsDeviceTest`; browser plugin journeys |
 | Typed plugin instances (A12) | Web and Android use generated instance/configuration, form and sign-in models and the same generated typed management command. Existing native presentation, OAuth account binding, shared setup, initial additive owner grants, people approval/removal, test/panel/action, pause/delete/disconnect and visible errors remain equivalent. Replacements carry the instance revision; agents keep the explicit grant/native-authority refusal. Public views omit credentials and internal authority. | Shared plugin Rust/TS/Kotlin corpus; plugin browser journeys; `PluginsCases` / `PluginsDeviceTest`; backend plugins, plugin_agents, Discord, Gmail, program installers and live-revocation scenarios |

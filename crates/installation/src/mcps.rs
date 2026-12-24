@@ -1357,6 +1357,7 @@ impl Mcps {
         let access = policy(agent);
         let token = token();
         let mut configuration = RunConfiguration::new(token.clone());
+        let mut administrator_stdio = Vec::new();
         let planning = crate::chats::planning(run);
         configuration.native.planning = planning;
         let origin = agent_origin(s, run);
@@ -1386,6 +1387,11 @@ impl Mcps {
                 servers.insert(server.id.clone(), scope);
                 configuration.add_http(origin, &server, tools);
             } else {
+                // Keep stdio revisions separate from HTTP gateway grants.
+                if access["agentAdministration"] == true {
+                    let revision = i64::try_from(server.revision).map_err(Error::internal)?;
+                    administrator_stdio.push((server.id.clone(), revision));
+                }
                 configuration.add_stdio(&server, tools, env);
             }
         }
@@ -1409,7 +1415,17 @@ impl Mcps {
         };
         let expires = crate::run_limits::budget_ms(agent).map(|budget| now() + budget);
         s.store
-            .transaction(move |db| db.save_mcp_run_grant(&grant_key(&token), &grant, expires))
+            .transaction(move |db| {
+                let digest = grant_key(&token);
+                db.save_mcp_run_grant(&digest, &grant, expires)?;
+                for (id, revision) in administrator_stdio {
+                    db.0.execute(
+                        "INSERT INTO administrator_stdio_revisions VALUES(?,?,?)",
+                        rusqlite::params![digest, id, revision],
+                    )?;
+                }
+                Ok(())
+            })
             .await?;
         configuration.redactions.retain(|r| r.len() > 3);
         let mut rendered = provider

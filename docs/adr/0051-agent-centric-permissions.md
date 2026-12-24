@@ -1,3 +1,5 @@
+> [ADR-0102](0102-bounded-agent-administration.md) adds an owner-authorized exception for granting access to private agents within an execution’s own permissions.
+
 > Status: Partially superseded by [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md): a grant on a plugin instance becomes full access, alongside per-contribution grants, whose tools, commands, and hooks can be scoped to resources; the public MCP exposes these grants, and `cairn_installation` can read and reduce them within the limits of ADR-0075 without ever widening them; external delegations, their suspension, and their re-approval disappear.
 
 # All of an agent's permissions are configured on its page

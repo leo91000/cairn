@@ -1,5 +1,6 @@
 pub mod accounts;
 pub(crate) mod agent_access;
+mod agent_administration;
 pub mod agent_avatars;
 pub mod agent_grants;
 mod agent_merge;
@@ -12,6 +13,7 @@ pub(crate) mod authorization;
 pub(crate) mod backend_migration;
 pub mod background_jobs;
 pub mod browser_profiles;
+pub mod build_cache;
 pub(crate) mod capabilities;
 mod chat_inbox;
 pub(crate) mod chat_plan_settings;

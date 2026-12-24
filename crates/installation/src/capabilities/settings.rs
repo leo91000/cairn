@@ -18,6 +18,10 @@ crate::capabilities::operations! {
         "Read whether new chat plan requests are enabled for this installation and the current revision. Disabled by default, including existing installations.";
     "save_chat_plan_settings", "manage", ChatPlanSettings => ChatPlanSettings,
         "Enable or disable new chat plan requests for this installation at the expected revision. Already accepted plan requests and questionnaire answers keep their read-only boundary.";
+    "get_build_cache_settings", "read", GetBuildCacheSettingsInput => BuildCacheSettings,
+        "Read the installation's trusted native Cargo cache settings. No credentials.";
+    "save_build_cache_settings", "manage", BuildCacheSettings => BuildCacheSettings,
+        "Configure build caching for unrestricted native administrator turns on machines provisioned for shared builds. Only use with trusted projects. Credentials are provisioned on each host.";
     "get_task_storage_limits", "read", GetTaskStorageLimitsInput => TaskStorageLimits,
         "Read the installation's per-task disk growth limit and revision. Workspace and managed temporary files share the limit; existing larger allowances are preserved.";
     "save_task_storage_limits", "manage", TaskStorageLimits => TaskStorageLimits,
@@ -97,6 +101,28 @@ impl SettingsOperation {
         }
         if matches!(
             self.name,
+            "get_build_cache_settings" | "save_build_cache_settings"
+        ) {
+            let save = self.name == "save_build_cache_settings";
+            let authority =
+                super::plugin_packages::Authority::for_grants(s, context, self.scope).await?;
+            let authorize = crate::authorization::Authorization::live(s, authority);
+            return s
+                .store
+                .transaction(move |db| {
+                    authorize.authorize(db)?;
+                    let settings = if save {
+                        crate::build_cache::save(db, decode(input)?)?
+                    } else {
+                        let _: GetBuildCacheSettingsInput = decode(input)?;
+                        crate::build_cache::view(db)?
+                    };
+                    Ok(serde_json::to_value(settings)?)
+                })
+                .await;
+        }
+        if matches!(
+            self.name,
             "get_task_storage_limits" | "save_task_storage_limits"
         ) {
             let may_increase = !matches!(&context, ResumeContext::Installation(_));
@@ -125,9 +151,29 @@ impl SettingsOperation {
                 | "save_coding_agent_configuration"
         ) {
             let writer = crate::conversation_writers::EntryWriter::of_context(&context);
+            let guard = self.name == "save_coding_agent_configuration"
+                && !matches!(&context, ResumeContext::Human(_));
             let authority =
                 super::plugin_packages::Authority::for_grants(s, context, self.scope).await?;
-            let authorize = crate::authorization::Authorization::live(s, authority);
+            let bearer = authority.bearer.clone();
+            let mut authorize = crate::authorization::Authorization::live(s, authority);
+            let writer =
+                if guard && crate::agent_administration::requested(s, bearer.as_deref()).await? {
+                    crate::conversation_writers::EntryWriter::AdministeringAgent
+                } else {
+                    writer
+                };
+            if guard {
+                let command: EditCodingAgentConfigurationInput = decode(input.clone())?;
+                authorize = crate::agent_administration::guard_edit(
+                    s,
+                    authorize,
+                    bearer,
+                    command.agent_id.into_iter().collect(),
+                )
+                .await?;
+                authorize.recheck().await?;
+            }
             let name = self.name;
             return s
                 .store
