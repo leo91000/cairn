@@ -352,6 +352,11 @@ async fn a_merge_during_preparation_keeps_queued_work_unpaused() {
             assert_eq!(db.conversation_boundary("chat")?.unwrap(), transferred);
             assert!(db.kv("chat-error:chat")?.is_none());
             assert_eq!(db.messages("chat")?, vec![queued]);
+            assert!(db.keys("turn-notice:")?.is_empty());
+            db.0.execute(
+                "INSERT INTO conversation_entry_writers VALUES('message','chat',?,'person','writer',NULL)",
+                ["0".repeat(64)],
+            )?;
             // A real error on the current profile still pauses and reports normally.
             preparation_failed(db, &transferred, Error::bad("Current preparation failed"))?;
             assert_eq!(db.conversation_boundary("chat")?.unwrap()["paused"], true);
@@ -359,6 +364,8 @@ async fn a_merge_during_preparation_keeps_queued_work_unpaused() {
                 db.kv("chat-error:chat")?.unwrap()["message"],
                 "Current preparation failed"
             );
+            // The person who asked learns that their turn never started.
+            assert_eq!(db.kv("turn-notice:chat")?.unwrap()["accountId"], "writer");
             Ok(())
         })
         .await

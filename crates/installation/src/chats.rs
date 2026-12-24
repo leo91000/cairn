@@ -142,7 +142,7 @@ fn find_message(db: &Db<'_>, chat: &str, id: &str) -> Result<Option<Message>> {
     db.conversation_message(chat, id)
 }
 
-fn run_is_active(run: &Value) -> bool {
+pub(crate) fn run_is_active(run: &Value) -> bool {
     RunStatus::of(run).is_some_and(RunStatus::is_active)
 }
 
@@ -339,6 +339,7 @@ fn conversation_view_with_run(
     }
     let mut view = Chat {
         next_selection: None,
+        answers_held: None,
         turn_returned: run
             .map(|run| turn_returned(db, text(run, "chatId")))
             .transpose()?
@@ -642,6 +643,12 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
         result["resolvedDeliveryIds"] = serde_json::to_value(resolved)?;
     }
     result["messages"] = messages.into();
+    if result["paused"] == true
+        && !held_answers(db, id, true)?.is_empty()
+        && !paused_answer_runnable(db, id)?
+    {
+        result["answersHeld"] = true.into();
+    }
     result["execution"] = run.unwrap_or(Value::Null);
     Ok(result)
 }
@@ -1610,7 +1617,8 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
 /// conversation since it was read; that stale attempt must simply retry next tick.
 fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Result<()> {
     let id = &prepared.id;
-    if conversation(db, id)?.agent_id != prepared.agent_id {
+    let chat = conversation(db, id)?;
+    if chat.agent_id != prepared.agent_id {
         return Ok(());
     }
     let shown = if error.status < 500 {
@@ -1618,6 +1626,15 @@ fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Res
     } else {
         "Unable to prepare this conversation.".into()
     };
+    // A pause does not hold answers: every tick tries them again. The same failure keeps its
+    // time, and its notice, until someone writes again.
+    if chat.paused
+        && let Some(failure) = preparation_failure(db, &chat)?
+        && failure.message == shown
+        && db.last_pending_message_at(id)? <= Some(failure.at)
+    {
+        return Ok(());
+    }
     db.set(
         &format!("chat-error:{id}"),
         &serde_json::to_value(PreparationFailure {
@@ -1627,7 +1644,7 @@ fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Res
         None,
     )?;
     pause_in(db, id, true)?;
-    Ok(())
+    crate::notifications::turn_ended(db, id)
 }
 
 #[cfg(test)]

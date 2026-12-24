@@ -435,6 +435,24 @@ fn payload(installation: &str, event: &cairn_protocol::NotificationEvent) -> Opt
     } else if uuid::Uuid::parse_str(&event.chat_id).is_err() {
         return None;
     }
+    // A turn's end is one person's: without exactly one recipient it goes to nobody.
+    let turn = match &event.kind {
+        NotificationKind::Alert {
+            turn,
+            turn_ended_at,
+            ..
+        } => turn.map(|turn| (turn, *turn_ended_at)),
+        NotificationKind::Question { .. } => None,
+    };
+    if turn.is_some()
+        && (rule.is_some()
+            || !event
+                .members
+                .as_ref()
+                .is_some_and(|members| members.len() == 1))
+    {
+        return None;
+    }
     let mut payload = match &event.kind {
         NotificationKind::Question { question_id, .. } => {
             if event.id != *question_id
@@ -455,7 +473,7 @@ fn payload(installation: &str, event: &cairn_protocol::NotificationEvent) -> Opt
             alert_id,
             title,
             body,
-            rule_id: _,
+            ..
         } => {
             if event.id != *alert_id
                 || uuid::Uuid::parse_str(alert_id).is_err()
@@ -472,6 +490,11 @@ fn payload(installation: &str, event: &cairn_protocol::NotificationEvent) -> Opt
         }
     };
     payload["installationId"] = installation.into();
+    if let Some((turn, ended_at)) = turn {
+        payload["turn"] = json!(turn);
+        // FCM data only carries text.
+        payload["turnEndedAt"] = ended_at?.to_string().into();
+    }
     if let Some(rule) = rule {
         payload["ruleId"] = rule.clone().into();
     } else {
@@ -544,7 +567,7 @@ pub(super) async fn deliver(
             cairn_protocol::NotificationKind::Alert {
                 rule_id: Some(_),
                 ..
-            }
+            } | cairn_protocol::NotificationKind::Alert { turn: Some(_), .. }
         ) && !event
             .members
             .as_ref()
@@ -778,6 +801,8 @@ mod rule_alert_tests {
                 title: "Rule limit".into(),
                 body: "Resume when ready".into(),
                 rule_id: Some(rule.clone()),
+                turn: None,
+                turn_ended_at: None,
             },
             members: Some(vec![uuid::Uuid::new_v4().to_string()]),
         };
@@ -789,5 +814,34 @@ mod rule_alert_tests {
         let mut unrestricted = event.clone();
         unrestricted.members = None;
         assert!(payload(&installation, &unrestricted).is_none());
+    }
+
+    #[test]
+    fn a_turn_ends_for_exactly_one_person() {
+        let alert = uuid::Uuid::new_v4().to_string();
+        let event = NotificationEvent {
+            id: alert.clone(),
+            chat_id: uuid::Uuid::new_v4().to_string(),
+            kind: NotificationKind::Alert {
+                alert_id: alert,
+                title: "Your agent has finished".into(),
+                body: "Open the conversation to read its reply.".into(),
+                rule_id: None,
+                turn: Some(cairn_protocol::TurnOutcome::Finished),
+                turn_ended_at: Some(1_700_000_000_000),
+            },
+            members: Some(vec![uuid::Uuid::new_v4().to_string()]),
+        };
+        let installation = uuid::Uuid::new_v4().to_string();
+        let value = payload(&installation, &event).unwrap();
+        assert_eq!(value["turn"], "finished");
+        assert_eq!(value["turnEndedAt"], "1700000000000");
+        assert_eq!(value["chatId"], event.chat_id);
+
+        for members in [None, Some(vec![]), Some(vec!["one".into(), "two".into()])] {
+            let mut unclear = event.clone();
+            unclear.members = members;
+            assert!(payload(&installation, &unclear).is_none());
+        }
     }
 }

@@ -125,6 +125,7 @@ async function send() {
     analytics.track('conversation_question_answered', {
       question_count: fields.value.length,
       has_comment: Object.values(values).some(value => Boolean(value.comment)),
+      source: 'conversation',
     })
     navigator.serviceWorker?.controller?.postMessage({ type: 'question-answered', installationId: state.installationId, questionId: current.id })
     delete answers.value[current.id]

@@ -20,6 +20,11 @@ import type { TurnTiming } from './TurnTiming'
 export interface ConversationExecution {
   diskWait?: DiskWait
   turnTiming?: TurnTiming
+  /**
+   * When the last turn started, where `startedAt` is the start of the first one. Absent for
+   * that first turn.
+   */
+  turnStartedAt?: number | null
   snapshot: ConversationSnapshot | null
   isolated: boolean
   /**

@@ -363,11 +363,23 @@ async fn rule_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
 }
 
 /// Queued messages only, with answers to secret questions redacted.
-async fn chat_detail(s: &Service, id: &str) -> Result<Value> {
+/// `unread` is the caller's, as for the end-of-turn notification: unlike the list, it covers
+/// conversations where the Fil asks for no attention.
+async fn chat_detail(s: &Service, input: &Input, id: &str) -> Result<Value> {
     let chat_id = id.to_owned();
+    let reader = input
+        .identity
+        .as_ref()
+        .map(|identity| identity.account_id.clone());
     let mut detail = s
         .store
-        .read(move |db| crate::chats::public_detail(db, &chat_id))
+        .read(move |db| {
+            let mut detail = crate::chats::public_detail(db, &chat_id)?;
+            detail["unread"] = crate::reads::Reads::load_for(db, reader.as_deref())?
+                .turn_unread(db, &mut detail)?
+                .into();
+            Ok(detail)
+        })
         .await?;
     if let Some(messages) = detail["messages"].as_array_mut() {
         messages.retain(|m| m["status"] != crate::chats::MessageStatus::Delivered);
@@ -484,7 +496,7 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             args["chatId"] = (*id).into();
             chat_command(s, input, "rename_chat", args).await?
         }
-        ("GET", ["chats", id]) => chat_detail(s, id).await?,
+        ("GET", ["chats", id]) => chat_detail(s, input, id).await?,
         ("GET", ["chats", id, "coding-agent"]) => {
             chat_command(
                 s,

@@ -120,6 +120,26 @@ internal fun proposedAgent(state: Workspace, shown: String?): String =
         agentFor(state.agents, state.usableAgents, shown.orEmpty())
     else defaultAgent(state.usableAgents, state.agents)
 
+/** The agents the app icon proposes: those last asked something, else the default one. */
+internal fun shortcutAgents(chats: List<Chat>, state: Workspace, limit: Int = 3): List<Agent> {
+    val recent =
+        recentTargets(
+                chats,
+                state.agents,
+                state.projects,
+                state.usableAgents,
+                ConversationTarget("", ""),
+                limit = Int.MAX_VALUE,
+            )
+            .map { it.agent }
+            .distinct()
+    val usual = defaultAgent(state.usableAgents, state.agents)
+    return recent
+        .ifEmpty { listOf(usual) }
+        .mapNotNull { id -> state.agents.find { it.id == id } }
+        .take(limit)
+}
+
 private const val NEW_DRAFT = "new:"
 
 /** An unsent first message keeps one key, whatever agent or project is then chosen for it. */

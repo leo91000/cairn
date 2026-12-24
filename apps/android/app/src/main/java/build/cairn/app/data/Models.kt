@@ -58,6 +58,10 @@ typealias RunRetry = build.cairn.contracts.Retry
 
 typealias ConversationExecution = build.cairn.contracts.ConversationExecution
 
+/** Whether it summarizes the agent's context, which is not a turn. */
+val ConversationExecution.compacts
+    get() = chatExecution?.operation == "compact"
+
 val ConversationExecution.active
     get() = status in listOf("running", "queued", "waiting")
 

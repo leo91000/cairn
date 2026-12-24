@@ -85,6 +85,9 @@ class CairnMessagingService : FirebaseMessagingService() {
                         "questionId",
                         "alertId",
                         "ruleId",
+                        "turn",
+                        "turnId",
+                        "turnEndedAt",
                     )
             }
         val request =
