@@ -245,6 +245,9 @@ impl Execution<'_> {
         } else {
             plan["chat"] = chat;
         }
+        let node = saved.node_id.as_ref().and_then(Option::as_deref);
+        let backend = plan["backend"].clone();
+        crate::mcps::offer_graphics_card(self.s, &mut plan["chat"], &backend, node).await?;
         plan["buildCache"] =
             crate::build_cache::for_turn(self.s, self.run, &plan["backend"], &plan["nativeMode"])
                 .await?
@@ -1099,6 +1102,8 @@ impl Execution<'_> {
             prompt
         };
         let storage_node = text(placement, "nodeId");
+        crate::mcps::offer_graphics_card(s, &mut chat, &prepared["backend"], Some(storage_node))
+            .await?;
         let node_storage = if prepared["backend"] == "native" {
             let (run, attempt, placement) = (self.id.clone(), runner.to_owned(), placement.clone());
             s.store
