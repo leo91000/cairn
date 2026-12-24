@@ -4,6 +4,10 @@
       "additionalProperties": false,
       "description": "Relational permission view: null is the explicit wildcard, distinct from an\nempty selection. These generated wire models confer no actor authority.",
       "properties": {
+        "agentAdministration": {
+          "description": "Only the owner can change this in the apps. Omission preserves an existing grant.",
+          "type": "boolean"
+        },
         "backend": {
           "default": "firecracker",
           "pattern": "^(auto|firecracker|native)$",
@@ -12588,6 +12592,10 @@
       "additionalProperties": false,
       "description": "Relational permission view: null is the explicit wildcard, distinct from an\nempty selection. These generated wire models confer no actor authority.",
       "properties": {
+        "agentAdministration": {
+          "description": "Only the owner can change this in the apps. Omission preserves an existing grant.",
+          "type": "boolean"
+        },
         "backend": {
           "default": "firecracker",
           "pattern": "^(auto|firecracker|native)$",

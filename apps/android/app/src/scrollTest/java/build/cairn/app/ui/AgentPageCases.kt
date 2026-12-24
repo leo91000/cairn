@@ -544,6 +544,14 @@ abstract class AgentPageCases {
                             )
                         )
                     }
+                    if (request.method == "GET" && Regex("^/agents/[^/]+$").matches(path)) {
+                        val profile =
+                            agents.get().find { it.id == path.removePrefix("/agents/") }
+                                ?: return response
+                                    .setResponseCode(404)
+                                    .setBody("""{"error":"Agent not found"}""")
+                        return response.setBody(wireJson.encodeToString(profile))
+                    }
                     if (request.method == "POST" && path == "/agents") {
                         val body = wireJson.parseToJsonElement(text).jsonObject
                         saved += path to body
@@ -2649,6 +2657,348 @@ abstract class AgentPageCases {
             assertTrue(profileSettings["plugins"]!!.jsonArray.isEmpty())
             assertTrue(savedGrants["runCredentialInstances"]!!.jsonArray.isEmpty())
             assertEquals(1, savedGrants["grants"]!!.jsonArray.size)
+        }
+    }
+
+    @Test
+    fun administrationCannotChangeDuringAConfirmedSave() {
+        journey("") { fixture ->
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Gestionnaire")
+            back()
+            open(AgentSection.Powers)
+            compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
+            val label = "Créer et administrer des agents"
+            compose.onNodeWithText(label).performScrollTo().performClick()
+            val previous = fixture.server.dispatcher
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            fixture.server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (request.path?.contains("/model-availability") == true) {
+                            started.countDown()
+                            check(release.await(20, TimeUnit.SECONDS))
+                        }
+                        return previous.dispatch(request)
+                    }
+                }
+            try {
+                compose.onNodeWithText("Créer l’agent").performClick()
+                confirmReview()
+                compose.waitUntil(15000) { started.count == 0L }
+                compose.onNodeWithText(label).assertIsOn().assertIsNotEnabled()
+                compose.onNodeWithText("Gérer l’installation Cairn").assertIsNotEnabled()
+            } finally {
+                release.countDown()
+            }
+            compose.waitUntil(15000) { left.get() }
+            assertTrue(
+                fixture.agents
+                    .get()
+                    .single { it.name == "Gestionnaire" }
+                    .access
+                    .agentAdministration == true
+            )
+        }
+    }
+
+    @Test
+    fun aNameEditCannotBypassRecoveryOfConcurrentPluginGrants() {
+        journey("") { fixture ->
+            fixture.loseCreation.set(true)
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Gestionnaire")
+            back()
+            open(AgentSection.Plugins)
+            waitForDescription("Accès à Production")
+            compose
+                .onNodeWithContentDescription("Accès à Production")
+                .performScrollTo()
+                .performClick()
+            back()
+            open(AgentSection.Powers)
+            compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
+            compose
+                .onNodeWithText("Créer et administrer des agents")
+                .performScrollTo()
+                .performClick()
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            confirmReview()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+
+            val id = fixture.saved.single().second["creationId"]!!.jsonPrimitive.content
+            val supplier = "44444444-4444-4444-8444-444444444444"
+            fixture.agents.set(
+                fixture.agents.get().map {
+                    if (it.name == "Gestionnaire")
+                        it.copy(id = id, revision = "c2", plugins = listOf(supplier))
+                    else it
+                }
+            )
+            fixture.grantState[id] =
+                build.cairn.contracts.AgentPluginGrants(
+                    id,
+                    listOf(
+                        build.cairn.contracts.PluginInstanceGrant(
+                            build.cairn.contracts.PluginGrantAccess.A(),
+                            supplier,
+                        )
+                    ),
+                    "c2",
+                    listOf(supplier),
+                )
+            waitForEnabled("Créer l’agent")
+            compose.onNodeWithText("Créer l’agent").performClick()
+            confirmReview()
+            waitForText("Agent retrouvé", substring = true)
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Gestionnaire 2")
+            back()
+            compose.onNodeWithText("Créer l’agent").assertIsNotEnabled()
+            assertTrue(fixture.grantSaves.isEmpty())
+
+            compose.onNodeWithText("Recharger").performClick()
+            waitForEnabled("Créer l’agent")
+            compose.onNodeWithText("Créer l’agent").performClick()
+            confirmReview()
+            compose.waitUntil(15000) { fixture.grantSaves.isNotEmpty() }
+            val saved = fixture.grantSaves.single()
+            assertEquals(2, saved["grants"]!!.jsonArray.size)
+            assertEquals(
+                supplier,
+                saved["runCredentialInstances"]!!.jsonArray.single().jsonPrimitive.content,
+            )
+        }
+    }
+
+    @Test
+    fun lostCreationCannotUndoAdministrationGrantedElsewhere() {
+        journey("") { fixture ->
+            fixture.loseCreation.set(true)
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Gestionnaire")
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+            fixture.agents.set(
+                fixture.agents.get().map {
+                    if (it.name == "Gestionnaire")
+                        it.copy(
+                            revision = "c2",
+                            access =
+                                it.access.copy(installation = true, agentAdministration = true),
+                        )
+                    else it
+                }
+            )
+            waitForEnabled("Créer l’agent")
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText("Cet agent a été modifié ailleurs", substring = true)
+            assertEquals(listOf("/agents", "/agents"), fixture.saved.map { it.first })
+            assertTrue(
+                fixture.agents
+                    .get()
+                    .single { it.name == "Gestionnaire" }
+                    .access
+                    .agentAdministration == true
+            )
+        }
+    }
+
+    @Test
+    fun recoveringAnAdministratorCannotRestoreBrowserAccessRevokedElsewhere() =
+        recoverBrowser(false)
+
+    @Test
+    fun recoveringWhenBothEditorsDisableAdministrationPreservesRevocations() = recoverBrowser(true)
+
+    private fun recoverBrowser(disableAdministration: Boolean) {
+        journey("") { fixture ->
+            fixture.loseCreation.set(true)
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Gestionnaire")
+            back()
+            open(AgentSection.Powers)
+            for (label in
+                listOf(
+                    "Gérer l’installation Cairn",
+                    "Créer et administrer des agents",
+                    "Navigateur (Patchright)",
+                )) {
+                compose.onNodeWithText(label).performScrollTo().performClick()
+            }
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            confirmReview()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+            val id = fixture.saved.single().second["creationId"]!!.jsonPrimitive.content
+            val createdAgent = fixture.agents.get().single { it.name == "Gestionnaire" }
+            assertTrue(createdAgent.access.browser)
+            if (disableAdministration) {
+                open(AgentSection.Powers)
+                compose
+                    .onNodeWithText("Créer et administrer des agents")
+                    .performScrollTo()
+                    .performClick()
+                back()
+            }
+            fixture.agents.set(
+                fixture.agents.get().map {
+                    if (it.id == createdAgent.id)
+                        it.copy(
+                            id = id,
+                            revision = "c2",
+                            access =
+                                it.access.copy(
+                                    browser = false,
+                                    agentAdministration = !disableAdministration,
+                                ),
+                        )
+                    else it
+                }
+            )
+            waitForEnabled("Créer l’agent")
+            compose.onNodeWithText("Créer l’agent").performClick()
+            confirmReview()
+            waitForText("Cet agent a été modifié ailleurs", substring = true)
+            assertEquals(1, fixture.saved.size)
+            val recovered = fixture.agents.get().single { it.id == id }
+            assertEquals(!disableAdministration, recovered.access.agentAdministration == true)
+            assertFalse(recovered.access.browser)
+
+            fixture.allowed.set(listOf("member-ada"))
+            fixture.browserProfiles[id] =
+                build.cairn.contracts.AgentBrowserProfile(
+                    agentId = id,
+                    enabled = false,
+                    hasProfile = true,
+                    inUse = false,
+                    sizeBytes = 4096,
+                    revision = "rev-1",
+                    updatedAt = 1_700_000_000_000,
+                    lastUsedAt = 1_700_000_000_000,
+                )
+            compose.onNodeWithText("Recharger").performClick()
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithText("Recharger").fetchSemanticsNodes().isEmpty()
+            }
+            open(AgentSection.Powers)
+            compose.onNodeWithText("Profil navigateur persistant").assertDoesNotExist()
+            compose
+                .onNodeWithText("Navigateur (Patchright)")
+                .performScrollTo()
+                .assertIsOff()
+                .performClick()
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText("ada@example.test", substring = true)
+        }
+    }
+
+    @Test
+    fun aLostCreationReplyPreservesTheOwnersSubsequentRevocation() {
+        journey("") { fixture ->
+            fixture.loseCreation.set(true)
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Gestionnaire")
+            back()
+            // The first attempt never arrives. The reviewed retry commits but loses its reply.
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+            fixture.agents.set(fixture.agents.get().filterNot { it.name == "Gestionnaire" })
+            fixture.loseCreation.set(true)
+            open(AgentSection.Powers)
+            compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
+            compose
+                .onNodeWithText("Créer et administrer des agents")
+                .performScrollTo()
+                .performClick()
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            confirmReview()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+            assertEquals(2, fixture.saved.size)
+            val id = fixture.saved.last().second["creationId"]!!.jsonPrimitive.content
+            assertEquals(id, fixture.saved.first().second["creationId"]!!.jsonPrimitive.content)
+            assertTrue(
+                fixture.agents
+                    .get()
+                    .single { it.name == "Gestionnaire" }
+                    .access
+                    .agentAdministration == true
+            )
+            fixture.agents.set(
+                fixture.agents.get().map {
+                    if (it.name == "Gestionnaire") it.copy(id = id) else it
+                }
+            )
+            open(AgentSection.Powers)
+            compose
+                .onNodeWithText("Créer et administrer des agents")
+                .performScrollTo()
+                .performClick()
+            compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
+            back()
+            waitForEnabled("Créer l’agent")
+            compose.onNodeWithText("Créer l’agent").performClick()
+            waitForText("Recharger")
+            compose.onNodeWithText("Recharger").performClick()
+            waitForEnabled("Créer l’agent")
+            open(AgentSection.Powers)
+            compose
+                .onNodeWithText("Créer et administrer des agents")
+                .performScrollTo()
+                .assertIsOff()
+            compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().assertIsOff()
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            compose.waitUntil(15000) { left.get() }
+            val saved = fixture.agents.get().single { it.id == id }
+            assertFalse(saved.access.installation)
+            assertFalse(saved.access.agentAdministration == true)
+        }
+    }
+
+    @Test
+    fun aRetryNeverPostsAnAdministrationGrantThatWasTurnedOff() {
+        journey("") { fixture ->
+            fixture.loseCreation.set(true)
+            open(AgentSection.Identity)
+            compose.onNodeWithText("Nom").performTextReplacement("Gestionnaire")
+            back()
+            open(AgentSection.Powers)
+            compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
+            compose
+                .onNodeWithText("Créer et administrer des agents")
+                .performScrollTo()
+                .performClick()
+            back()
+            compose.onNodeWithText("Créer l’agent").performClick()
+            confirmReview()
+            waitForText("Sauvegarde de l’agent non confirmée", substring = true)
+            // Model a lost request that never reached the durable store.
+            fixture.agents.set(fixture.agents.get().filterNot { it.name == "Gestionnaire" })
+            open(AgentSection.Powers)
+            compose
+                .onNodeWithText("Créer et administrer des agents")
+                .performScrollTo()
+                .performClick()
+            compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
+            back()
+            waitForEnabled("Créer l’agent")
+            compose.onNodeWithText("Créer l’agent").performClick()
+            compose.waitUntil(15000) { left.get() }
+            val grants =
+                fixture.saved
+                    .filter { it.first == "/agents" }
+                    .map {
+                        it.second["settings"]!!
+                            .jsonObject["access"]!!
+                            .jsonObject["agentAdministration"] == JsonPrimitive(true)
+                    }
+            assertEquals(listOf(true, false), grants)
         }
     }
 

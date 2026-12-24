@@ -204,6 +204,27 @@ impl Service {
         };
         agent.settings.validate().map_err(Error::bad)?;
         review.validate().map_err(Error::bad)?;
+        // Bind human changes of the administrator role to the current
+        // ownership generation before asynchronous profile preparation.
+        let owner_decision = if editor == AgentEditor::Owner
+            && (agent.settings.access.agent_administration == Some(true)
+                || expected.is_some()
+                    && self
+                        .store
+                        .agent(&agent.id.to_string())
+                        .await?
+                        .is_some_and(|profile| {
+                            profile.settings.access.agent_administration == Some(true)
+                        })) {
+            let crate::conversation_writers::EntryWriter::Person(account) = &writer else {
+                return Err(Error::forbidden(
+                    "A verified owner is required to change an agent administrator.",
+                ));
+            };
+            Some(crate::capabilities::plugin_packages::Authority::human(self, account).await?)
+        } else {
+            None
+        };
         if creation_id.is_some_and(|id| id.0.get_version() != Some(uuid::Version::Random)) {
             return Err(Error::bad("creationId must be a random UUID"));
         }
@@ -217,8 +238,17 @@ impl Service {
         validate_profile(&agent)?;
         // File-backed skills are prepared before the publication transaction.
         self.require_access_targets(&agent.settings.access).await?;
+        let bearer = authorize.installation_bearer().map(str::to_owned);
+        let administrating =
+            crate::agent_administration::requested(self, bearer.as_deref()).await?;
+        let writer = if administrating {
+            crate::conversation_writers::EntryWriter::AdministeringAgent
+        } else {
+            writer
+        };
         if editor == AgentEditor::Installation
-            && (!review.reapprove_delegations.is_empty() || !review.native_node_reviews.is_empty())
+            && (!review.reapprove_delegations.is_empty()
+                || !administrating && !review.native_node_reviews.is_empty())
         {
             return Err(Error::forbidden(
                 "Only the installation owner can approve native nodes or plugin delegations.",
@@ -228,13 +258,17 @@ impl Service {
             let connection = crate::plugins::connections::load(self, connection).await?;
             crate::plugins::connections::ensure_owner(self, &connection).await?;
         }
-        let accepts_agents = self.instances_accepting_agents(&snapshot).await?;
+        let prepared = self.instances_accepting_agents(&snapshot).await?;
+        let accepts_agents = prepared
+            .iter()
+            .map(|(instance, _)| instance.id.clone())
+            .collect::<Vec<_>>();
         let creating = expected.is_none();
         let owner_review =
             editor == AgentEditor::Owner && crate::nodes::native_mode::owner().is_some();
         let reapproved = !review.reapprove_delegations.is_empty();
         let origin = crate::native::policy::origin();
-        if reapproved {
+        if reapproved || administrating {
             crate::native::policy::refresh_for(self, &snapshot).await?;
         }
         authorize.recheck().await?;
@@ -243,8 +277,45 @@ impl Service {
         } else {
             None
         };
+        let authors = if administrating {
+            Some(self.memberships.authors.lock().await)
+        } else {
+            None
+        };
+        let eligibility = if administrating {
+            Some(crate::conversation_writers::Eligibility::observe(self).await?)
+        } else {
+            None
+        };
+        let publication = if administrating && !prepared.is_empty() {
+            let publication = self.plugins.package_publication.lock().await;
+            for (instance, digest) in &prepared {
+                if crate::plugins::registry::active(self, &instance.plugin_id)
+                    .await?
+                    .digest
+                    != *digest
+                {
+                    return Err(Error::conflict(
+                        "Plugin package changed. Reload the agent and retry.",
+                    ));
+                }
+            }
+            Some(publication)
+        } else {
+            None
+        };
+        authorize.recheck().await?;
+        if let Some(observed) = &eligibility {
+            observed.recheck_owner(self).await?;
+        }
+        if let Some(owner) = &owner_decision {
+            owner.recheck(self).await?;
+        }
         let (agent, created) = self.store.transaction(move |db| {
             authorize.authorize(db)?;
+            if let Some(bearer) = &bearer {
+                crate::agent_administration::check_parents(db, bearer)?;
+            }
             let current = db.agent(&agent.id.to_string())?;
             if creating {
                 if let Some(current) = &current {
@@ -262,7 +333,39 @@ impl Service {
                 agent.created_at = current.created_at;
                 agent.avatar = current.avatar.clone();
             }
-            if editor == AgentEditor::Installation {
+            let previous = current.as_ref().and_then(|profile| profile.settings.access.agent_administration);
+            let requested = agent.settings.access.agent_administration.or(previous).filter(|enabled| *enabled);
+            if editor != AgentEditor::Owner && (requested.is_some() || previous.is_some()) {
+                return Err(Error::forbidden("Only the owner can grant, revoke or edit an agent administrator."));
+            }
+            if requested.is_some() && !agent.settings.access.installation {
+                return Err(Error::bad("Agent administration requires installation management. Turn off agent administration explicitly to remove both permissions."));
+            }
+            if previous == Some(true) && requested.is_none() {
+                // A later re-grant must not resurrect the old execution's authority.
+                db.0.execute(
+                    "UPDATE mcp_chat_grants SET installation=0 WHERE chat_id IN (SELECT id FROM conversations WHERE agent_id=?)",
+                    [agent.id.to_string()],
+                )?;
+            }
+            agent.settings.access.agent_administration = requested;
+
+            if let (Some(bearer), Some(eligibility)) = (&bearer, &eligibility) {
+                let caller = crate::agent_administration::Administrator::load(db, bearer, eligibility)?;
+                for (instance, _) in &prepared {
+                    crate::plugins::connections::check_revision(db, instance)?;
+                }
+                if let Some(current) = &current {
+                    caller.check_target(db, current)?;
+                    if current.settings.plugins.iter().any(|id| !agent.settings.plugins.contains(id)) {
+                        return Err(Error::forbidden("Use replace_agent_plugin_grants to remove plugin access."));
+                    }
+                } else {
+                    // A deleted UUID can still be referenced by a conversation or rule.
+                    caller.check_identity(db, &agent.id.to_string())?;
+                }
+                caller.check_settings(db, &agent.settings, &review.native_node_reviews)?;
+            } else if editor == AgentEditor::Installation {
                 let mut before_access = current.as_ref().map_or_else(|| cairn_contracts::AccessPolicy {
                     projects: Some(Vec::new()),
                     skills: Some(Vec::new()),
@@ -299,7 +402,7 @@ impl Service {
                 .transpose()?;
             let plugin_instruction_digests =
                 crate::conversation_writers::plugin_instruction_digests(db)?;
-            let agent = crate::agent_grants::save_profile(db, agent, owner_review, &review.native_node_reviews, &writer)?;
+            let agent = crate::agent_grants::save_profile(db, agent, owner_review || administrating, &review.native_node_reviews, &writer)?;
             let agent_id = agent.id.to_string();
             crate::conversation_writers::record_instructions(db, &agent_id, &before, &agent.settings.instructions, &writer)?;
             // An engine change can move conversations from the profile to a native
@@ -321,6 +424,8 @@ impl Service {
             }
             Ok((agent, creating))
         }).await?;
+        drop(publication);
+        drop(authors);
         if reapproved {
             self.plugins.changed.notify_one();
         }
@@ -336,7 +441,10 @@ impl Service {
 
     /// Plugin instances whose package gives agents access. A package that renders
     /// credentials into runs gives each agent one instance: its runs use that one.
-    async fn instances_accepting_agents(&self, agent: &Value) -> Result<Vec<String>> {
+    async fn instances_accepting_agents(
+        &self,
+        agent: &Value,
+    ) -> Result<Vec<(crate::plugins::connections::Connection, String)>> {
         let requested = crate::agent_grants::plugins(agent);
         let mut accepting = Vec::new();
         for instance in self.store.plugin_instances().await? {
@@ -351,7 +459,7 @@ impl Service {
             if package.manifest.agent_access.is_none() {
                 continue;
             }
-            accepting.push(id.to_owned());
+            accepting.push((instance, package.digest));
         }
         Ok(accepting)
     }
@@ -376,6 +484,12 @@ impl Service {
             ));
         }
         let mut agent = current;
+        input.settings.access.agent_administration = input
+            .settings
+            .access
+            .agent_administration
+            .or(agent.settings.access.agent_administration)
+            .filter(|enabled| *enabled);
         agent.settings = input.settings;
         validate_profile(&agent)?;
         self.require_access_targets(&agent.settings.access).await?;

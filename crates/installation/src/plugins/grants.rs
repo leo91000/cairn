@@ -341,7 +341,7 @@ pub(crate) async fn replace(
     s: &crate::service::Service,
     input: cairn_contracts::ReplaceAgentPluginGrantsInput,
     authority: crate::capabilities::plugin_packages::Authority,
-    reduce_only: bool,
+    installation: bool,
     writer: crate::conversation_writers::EntryWriter,
 ) -> Result<AgentPluginGrants> {
     use std::collections::BTreeSet;
@@ -471,6 +471,9 @@ pub(crate) async fn replace(
             ));
         }
     }
+    let administrating = installation
+        && crate::agent_administration::requested(s, authority.bearer.as_deref()).await?;
+    let reduce_only = installation && !administrating;
     let mut reduction_snapshots = Vec::new();
     let mut resource_reductions = Vec::new();
     if reduce_only {
@@ -548,7 +551,7 @@ pub(crate) async fn replace(
     // The person of an eligible conversation, observed before publication is held.
     let bearer = authority.bearer.clone();
     let authors = match &bearer {
-        Some(_) if reduce_only => Some(s.memberships.authors.lock().await),
+        Some(_) if installation => Some(s.memberships.authors.lock().await),
         _ => None,
     };
     let eligibility = match &authors {
@@ -571,6 +574,9 @@ pub(crate) async fn replace(
         }
     }
     authority.recheck(s).await?;
+    if administrating && let Some(observed) = &eligibility {
+        observed.recheck_owner(s).await?;
+    }
     // External ancestry may change while publication waits without changing a
     // local revision. A reduction must still fit under the previous roots now.
     for reduction in &resource_reductions {
@@ -591,11 +597,28 @@ pub(crate) async fn replace(
                 return Err(Error::conflict("This agent changed. Reload it before saving."));
             }
 
-            for (instance, _) in packages.values() {
+            for (instance, package) in packages.values() {
                 super::connections::check_revision(db, instance)?;
+                if administrating && (!instance.enabled || package.is_none()) {
+                    return Err(Error::forbidden("Only active plugin instances can be granted by an agent administrator."));
+                }
             }
 
-            if reduce_only {
+            let mut agent = required(db.agent(&id)?, "Agent not found")?;
+            if let Some(bearer) = &bearer {
+                crate::agent_administration::check_parents(db, bearer)?;
+            }
+            let administrator = if administrating {
+                let caller = crate::agent_administration::Administrator::load(
+                    db, bearer.as_deref().ok_or_else(|| Error::forbidden("Missing execution."))?,
+                    eligibility.as_ref().ok_or_else(|| Error::forbidden("Missing conversation."))?,
+                )?;
+                caller.check_target(db, &agent)?;
+                Some(caller)
+            } else {
+                None
+            };
+            if installation {
                 for snapshot in &reduction_snapshots {
                     snapshot.authorize(db)?;
                 }
@@ -607,7 +630,6 @@ pub(crate) async fn replace(
                 protect_rule_uses(db, &id, person.as_deref(), &input)?;
             }
 
-            let mut agent = required(db.agent(&id)?, "Agent not found")?;
             agent.settings.plugins = input.grants.iter()
                 .filter(|grant| matches!(grant.access, Access::Full))
                 .map(|grant| grant.instance_id.to_string()).collect();
@@ -658,6 +680,9 @@ pub(crate) async fn replace(
                 )?;
             }
 
+            if let Some(caller) = administrator {
+                caller.check_target(db, &agent)?;
+            }
             db.audit("agent.plugin_grants.changed", &serde_json::json!({ "agentId": id }))?;
             db.agent_plugin_grants(&id)
         })

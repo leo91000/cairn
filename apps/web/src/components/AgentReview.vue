@@ -10,6 +10,7 @@ import UiButton from './UiButton.vue'
 const props = defineProps<{
   lines: ReviewLine[]
   delegations: DelegationEffect[]
+  administration: boolean
   busy: boolean
   error: string
 }>()
@@ -31,7 +32,10 @@ const changes = computed(() => props.lines.filter(line => line.kind !== 'audienc
 <template>
   <Modal title="Review before saving" @close="!busy && emit('close')">
     <div class="grid gap-4 px-6.5 py-6 phone:p-5">
-      <p class="text-sm leading-relaxed text-muted">
+      <p v-if="administration" class="text-sm leading-relaxed text-muted">
+        Check the rights other people can exercise through this agent. Only the owner can ask it to administer agents.
+      </p>
+      <p v-else class="text-sm leading-relaxed text-muted">
         Anyone who can use this agent can exercise its permissions through it. Check these changes for everyone who can use it.
       </p>
       <section

@@ -1042,6 +1042,10 @@ where
                 let agent = db
                     .agent(&connection.agent_id)?
                     .ok_or_else(|| Error::bad("Agent not found."))?;
+                // Even an unchanged bot destination would approve its current policy.
+                if let Some(authority) = &management {
+                    authority.check_bot_approval(db, &agent)?;
+                }
                 let access = agent.settings.access.clone();
                 delegation_rules(db, &connection, &access)?;
                 connection.granted_access = Some(access);

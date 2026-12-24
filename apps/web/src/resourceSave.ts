@@ -20,6 +20,14 @@ export function useResourceSave(initialId: string | null = null) {
     pendingCreation.value = false
   }
 
+  // An editor that confirmed the identity is absent can submit a corrected
+  // creation. A second lost reply must recover from that exact submission.
+  function replacePendingCreation(body: { creationId?: string | null }) {
+    if (!pending || body.creationId !== creationId)
+      throw new Error('No matching creation is pending.')
+    pending.body = JSON.stringify(body)
+  }
+
   async function save<T extends { id: string }>(path: string, options: {
     body: () => object
     createPath?: string
@@ -84,6 +92,7 @@ export function useResourceSave(initialId: string | null = null) {
   return {
     savedId,
     pendingCreation,
+    replacePendingCreation,
     reset,
     save,
   }

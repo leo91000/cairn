@@ -156,6 +156,24 @@ async fn record_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Res
     };
     if let Some((name, body)) = agent_command {
         let context = crate::capabilities::ResumeContext::http(input)?;
+        if matches!(context, crate::capabilities::ResumeContext::Human(_))
+            && input
+                .identity
+                .as_ref()
+                .is_some_and(|identity| identity.role != crate::auth::InstallationRole::Owner)
+            && matches!(
+                name,
+                "save_agent"
+                    | "replace_agent"
+                    | "replace_agent_plugin_grants"
+                    | "merge_agents"
+                    | "delete_agent"
+            )
+        {
+            return Err(Error::forbidden(
+                "Only the installation owner can manage agents in the apps.",
+            ));
+        }
         return Ok(Some(
             crate::capabilities::agent_operation(name)
                 .expect("agent operation")
