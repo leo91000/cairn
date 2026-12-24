@@ -37,6 +37,7 @@ sudo install -d -m 0700 -o cairn-workload -g cairn-workload "$root/cache"
 sudo install -m 0755 "$work/mbx" "$root/bin/mbx"
 sudo install -m 0755 "$(node -p 'process.execPath')" "$root/node"
 sudo install -m 0755 scripts/ops/cairn-cargo.mjs "$root/bin/cargo"
+sudo install -m 0755 scripts/ops/cairn-rustc "$root/bin/cairn-rustc"
 ```
 
 Cairn prepends this directory only for eligible provider launches. Plain
@@ -51,6 +52,44 @@ Automatic GC uses logical bytes and may exceed the target for live files.
 Each workspace keeps its own target directory. The store is outside task
 disk grants and node-managed storage. Disabling sharing affects subsequent
 turns, leaves running jobs alone and does not erase the cache.
+
+## Native administrator scheduling and diagnostics
+
+Upgrade the Cargo launcher before installing the optional compiler guard on
+each administrator node. The two files are part of host provisioning.
+Start a new turn after upgrading. Existing jobs keep their original settings.
+
+On an eligible turn the manager passes the node CPU budget and 70% of its
+memory budget to the mbx scheduler. This leaves 20 percentage points before
+the normal Linux reclaim threshold for agents, other tools and file cache.
+All administrator conversations in one installation on a machine share
+the same scheduler through its cache directory. Cargo may use spare cores
+when its job count is still the Cairn default. Use an explicit `-j` to
+limit a single build. The common scheduler uses compiler memory estimates,
+available memory, pressure and admission order. Small work can take spare
+capacity while older large requests wait. These are estimates, not hard
+memory limits. The workload cgroup remains the final resource boundary.
+
+Keep the installed launcher first on PATH. With the guard installed Cairn
+sets `CARGO_BUILD_RUSTC_WRAPPER` unless another compiler wrapper is in use.
+If a shell changes PATH or removes `CAIRN_BUILD_CACHE`, a plain Cargo
+compilation warns and uses `mbx reserve` for one core and up to 4 GiB
+instead of looking up or publishing artifacts. For one intentional
+diagnostic run use `CAIRN_CARGO_UNCACHED=1 cargo build --locked`.
+Probes pass through. The guard cannot intercept a direct rustc call,
+a replacement wrapper or a command that clears the environment. It
+requires the same writable cache and working mbx binary as normal builds.
+
+Run `cargo cairn-stats` in the conversation to inspect its latest 64
+records from mbx 2.5.1. The lookup percentage excludes unconsulted work.
+Downloads include prefetches. Estimated compiler work avoided overlaps
+across parallel workers and differs from wall-clock savings. A warning
+identifies a bypass or diagnostic since the conversation home was created.
+These local records live under `$HOME/.cache/cairn-builds/<conversation>`.
+They disappear with that home. They are advisory and can be changed by
+the workload. An explicit `MBX_STATS_REPORT` destination takes precedence.
+Protected and VM clients retain private scheduler state and never join the
+administrator pool.
 
 ## Optional S3 or Cloudflare R2
 

@@ -442,6 +442,15 @@ Two or three executions that each transfer at least 60% of the protection rate
 in at least one direction for two consecutive intervals can split the slice's
 256 MiB/s equally. Only sustained directions are raised.
 
+Four through eight sustained readers or writers can borrow spare capacity
+in one direction. Two consecutive calm samples must have the same peers,
+average latency at most 0.75 ms on both layers, and at least 80% of the
+current aggregate rate completed on both. Each peer must use 60% of its
+equal share. The controller doubles the fair share up to 1 GiB/s in total
+with an initial floor of 80 MiB/s per execution. The opposite direction
+keeps its existing limits. A low-volume peer, mixed bulk traffic, a missed
+sample or pressure returns the group to the protective rates.
+
 When one service reads and the other writes, each can reach 256 MiB/s in its
 own direction. The controller uses solo rates observed within the last ten
 seconds, after two calm measurements at equal shares. It reserves 20% of the

@@ -1,0 +1,41 @@
+#!/bin/bash
+# Keep Cargo's jobserver descriptors open across exec. Only the fallback
+# path uses this guard. Normal builds give rustc directly to mbx.
+set -eu
+uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+if [[ ! ${CAIRN_BUILD_GUARD:-} =~ $uuid || ! ${CAIRN_BUILD_CPUS:-} =~ ^[1-9][0-9]*$ || ! ${CAIRN_BUILD_MEMORY_MIB:-} =~ ^[1-9][0-9]*$ ]]; then
+    exec "$@"
+fi
+case " $* " in
+    *" --print="*|*" --print "*) exec "$@" ;;
+    *" --crate-name "*) ;;
+    *) exec "$@" ;;
+esac
+
+if [[ ${CAIRN_CARGO_UNCACHED:-} = 1 ]]; then
+    echo 'Cairn: uncached diagnostic compile.' >&2
+else
+    echo 'Cairn: compiler bypassed the build cache. Keep the Cairn cargo launcher first on PATH and preserve CAIRN_BUILD_CACHE.' >&2
+fi
+# Bound metadata even if every compiler bypasses the normal launcher.
+if [[ ${CAIRN_BUILD_CONVERSATION:-} =~ $uuid && -n ${HOME:-} ]]; then
+    marker=bypassed
+    if [[ ${CAIRN_CARGO_UNCACHED:-} = 1 ]]; then
+        marker=diagnostic
+    fi
+    (umask 077; mkdir -p "$HOME/.cache/cairn-builds/$CAIRN_BUILD_CONVERSATION/$marker") ||
+        echo 'Cairn: unable to record uncached compilation.' >&2
+fi
+
+bin=${0%/*}
+export MBX_CACHE_DIR="$bin/../cache/$CAIRN_BUILD_GUARD"
+if [[ ! -x $bin/mbx ]] || ! mkdir -p -m 700 "$MBX_CACHE_DIR" || [[ ! -w $MBX_CACHE_DIR ]]; then
+    echo 'Cairn: shared compiler scheduler unavailable.' >&2
+    exec "$@"
+fi
+
+export MBX_SCHEDULER=true MBX_SCHEDULER_PRESSURE=true
+export MBX_SCHEDULER_CPUS="$CAIRN_BUILD_CPUS" MBX_SCHEDULER_MEMORY="${CAIRN_BUILD_MEMORY_MIB}MiB"
+# A plain compiler has no mbx prediction. Reserve a conservative fixed share.
+memory=$(( CAIRN_BUILD_MEMORY_MIB < 4096 ? CAIRN_BUILD_MEMORY_MIB : 4096 ))
+exec "$bin/mbx" reserve --cpus 1 --memory "${memory}MiB" -- "$@"

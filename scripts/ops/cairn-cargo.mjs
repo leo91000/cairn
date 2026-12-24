@@ -1,12 +1,15 @@
 #!/opt/cairn-mbx/node
 // Install alongside mbx, off the system PATH. See docs/BUILD-CACHE.md
 // for the separate administrator and isolated workload paths.
+import { randomUUID } from 'node:crypto'
 import {
   accessSync,
   constants,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
+  rmSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
@@ -60,9 +63,105 @@ function configureBucket(remote) {
     env.AWS_SESSION_TOKEN = keys.sessionToken
 }
 
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
+const guard = join(bin, 'cairn-rustc')
+const reportLimit = 64
+
+function scheduler(pool) {
+  env.MBX_SCHEDULER = 'true'
+  env.MBX_SCHEDULER_PRESSURE = 'true'
+  if (!Number.isSafeInteger(pool?.cpus) || pool.cpus < 1
+    || !Number.isSafeInteger(pool?.memoryMiB) || pool.memoryMiB < 1) {
+    return false
+  }
+
+  env.MBX_SCHEDULER_CPUS = `${pool.cpus}`
+  env.MBX_SCHEDULER_MEMORY = `${pool.memoryMiB}MiB`
+  return true
+}
+
+// Unlike the installation-wide mbx stats, each report belongs to one
+// invocation in this conversation. mbx publishes versioned reports atomically.
+function reports(conversation) {
+  if (!uuid.test(conversation) || !env.HOME)
+    return null
+
+  try {
+    const dir = join(env.HOME, '.cache', 'cairn-builds', conversation)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const info = lstatSync(dir)
+    if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077))
+      return null
+
+    const entries = readdirSync(dir)
+    const files = entries.filter(name => /^\d{13}-[0-9a-f-]{36}\.json$/.test(name)).sort().reverse()
+    for (const name of files.slice(reportLimit))
+      rmSync(join(dir, name), { force: true })
+
+    return {
+      bypassed: entries.includes('bypassed'),
+      diagnostic: entries.includes('diagnostic'),
+      recent: files.slice(0, reportLimit).map(name => join(dir, name)),
+      next: join(dir, `${Date.now()}-${randomUUID()}.json`),
+    }
+  }
+  catch {
+    return null
+  }
+}
+
+function showStats(files) {
+  let builds = 0
+  const totals = {
+    hits: 0,
+    misses: 0,
+    unconsulted: 0,
+    downloaded_bytes: 0,
+    remote_failures: 0,
+    estimated_compiler_duration_avoided_ns: 0,
+  }
+  for (const path of files?.recent ?? []) {
+    try {
+      const file = lstatSync(path)
+      if (!file.isFile() || file.size > 256 * 1024)
+        continue
+      const report = JSON.parse(readFileSync(path, 'utf8'))
+      const keys = Object.keys(totals)
+      if (report.version !== 7 || keys.some(k => !Number.isSafeInteger(report[k]) || report[k] < 0))
+        continue
+      for (const key of keys)
+        totals[key] += report[key]
+      builds++
+    }
+    catch {
+      // A concurrent cleanup or incomplete report must not affect builds.
+    }
+  }
+
+  const lookups = totals.hits + totals.misses
+  const rate = lookups ? `${(100 * totals.hits / lookups).toFixed(1)}%` : 'n/a'
+  if (files?.bypassed)
+    console.error('Cairn: cache bypass detected in this conversation.')
+  if (files?.diagnostic)
+    console.error('Cairn: uncached diagnostic used in this conversation.')
+  if (!files)
+    console.error('Cairn: conversation statistics unavailable.')
+  console.log(`Cairn • last ${builds} build reports • ${totals.hits}/${lookups} cache hits (${rate}), ${totals.unconsulted} not looked up • ${(totals.downloaded_bytes / 1048576).toFixed(1)} MiB downloaded, ${totals.remote_failures} remote failures • ${(totals.estimated_compiler_duration_avoided_ns / 1e9).toFixed(1)}s estimated compiler work avoided`)
+}
+
 const policy = JSON.parse(env.CAIRN_BUILD_CACHE || 'null')
-if (!policy || !/^[a-f0-9-]{36}$/.test(policy.namespace))
+if (!policy || !uuid.test(policy.namespace))
   plainCargo()
+
+if (process.argv[2] === 'cairn-stats') {
+  showStats(reports(policy.conversation))
+  process.exit(0)
+}
+
+if (env.CAIRN_CARGO_UNCACHED === '1') {
+  console.error('Cairn: explicit uncached Cargo diagnostic.')
+  plainCargo()
+}
 
 const isolated = bin === '/usr/local/lib/cairn-mbx/bin' || ['protected', 'firecracker'].includes(policy.client)
 const scratch = join('/tmp', `cairn-mbx-${process.getuid()}-${policy.namespace}`)
@@ -121,5 +220,19 @@ Object.assign(env, {
   MBX_TARGET_VIEWS: 'false',
   MBX_RESTORE_HARDLINK: 'false',
 })
+
+if (env.CARGO_BUILD_RUSTC_WRAPPER === guard && env.CAIRN_BUILD_GUARD)
+  delete env.CARGO_BUILD_RUSTC_WRAPPER
+
+if (!isolated && scheduler(policy.pool)) {
+  // Let the common CPU and memory queue lend idle slots within the node.
+  // An explicit -j still restricts Cargo, not the shared scheduler.
+  if (env.CAIRN_DEFAULT_BUILD_JOBS && env.CARGO_BUILD_JOBS === env.CAIRN_DEFAULT_BUILD_JOBS)
+    env.CARGO_BUILD_JOBS = env.MBX_SCHEDULER_CPUS
+}
+
+const files = reports(policy.conversation)
+if (files && !env.MBX_STATS_REPORT)
+  env.MBX_STATS_REPORT = files.next
 
 process.execve(mbx, [mbx, ...process.argv.slice(2)], env)

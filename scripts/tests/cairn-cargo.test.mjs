@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
   copyFileSync,
@@ -113,6 +113,75 @@ echo "$MBX_CACHE_DIR $MBX_GC_MAX_TOTAL_SIZE"
   }
   finally {
     rmSync(scratch, { recursive: true, force: true })
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+it('shares the node budget, records conversation counters and keeps diagnostics explicit', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cargo-pool-'))
+  try {
+    const bin = join(root, 'bin')
+    mkdirSync(bin)
+    const shim = join(bin, 'cargo')
+    const guard = join(bin, 'cairn-rustc')
+    copyFileSync('scripts/ops/cairn-cargo.mjs', shim)
+    copyFileSync('scripts/ops/cairn-rustc', guard)
+    const namespace = randomUUID()
+    const conversation = randomUUID()
+    const pool = { cpus: 24, memoryMiB: 45875 }
+    const env = {
+      PATH: `${bin}:${root}:/usr/bin:/bin`,
+      HOME: root,
+      CARGO_BUILD_JOBS: '3',
+      CARGO_BUILD_RUSTC_WRAPPER: guard,
+      CAIRN_DEFAULT_BUILD_JOBS: '3',
+      CAIRN_BUILD_CACHE: JSON.stringify({
+        namespace,
+        localGiB: 100,
+        conversation,
+        pool,
+      }),
+      CAIRN_BUILD_GUARD: namespace,
+      CAIRN_BUILD_CONVERSATION: conversation,
+      CAIRN_BUILD_CPUS: '24',
+      CAIRN_BUILD_MEMORY_MIB: '45875',
+      MBX_SCHEDULER_PRESSURE: 'false',
+    }
+    writeFileSync(join(root, 'cargo'), '#!/bin/sh\necho plain\n', { mode: 0o700 })
+    writeFileSync(join(bin, 'mbx'), `#!/bin/sh
+echo "$MBX_CACHE_DIR $MBX_SCHEDULER_CPUS $MBX_SCHEDULER_MEMORY $MBX_SCHEDULER_PRESSURE"
+if [ "$1" = reserve ]; then
+  echo "$*"
+  exit 0
+fi
+echo "jobs=$CARGO_BUILD_JOBS wrapper=$CARGO_BUILD_RUSTC_WRAPPER"
+echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"downloaded_bytes":1048576,"estimated_compiler_duration_avoided_ns":2500000000,"remote_failures":0}' > "$MBX_STATS_REPORT"
+`, { mode: 0o700 })
+    const options = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+    const cargo = (command, extra = {}) => execFileSync(process.execPath, [shim, command], { ...options, env: { ...env, ...extra } }).trim()
+    const stats = () => cargo('cairn-stats')
+    const header = `${root}/cache/${namespace} 24 45875MiB true`
+    expect(cargo('build')).toBe(`${header}\njobs=24 wrapper=`)
+    expect(cargo('check', { CARGO_BUILD_JOBS: '1' })).toContain('jobs=1')
+    expect(cargo('build', { CAIRN_CARGO_UNCACHED: '1' })).toBe('plain')
+    expect(stats()).toContain('6/8 cache hits (75.0%), 4 not looked up')
+    expect(stats()).toContain('2.0 MiB downloaded, 0 remote failures')
+    expect(stats()).toContain('5.0s estimated compiler work avoided')
+    expect(cargo('cairn-stats', { CAIRN_BUILD_CACHE: JSON.stringify({ namespace, conversation: randomUUID() }) })).toContain('0/0 cache hits (n/a)')
+
+    // A shell may bypass both the shim and its policy. Use the same
+    // scheduler namespace even when the ordinary cache grant is gone.
+    delete env.CAIRN_BUILD_CACHE
+    const bypass = args => execFileSync('bash', [guard, ...args], { ...options, env }).trim()
+    expect(bypass(['/bin/echo', '--crate-name', 'x', '--print=cfg'])).toBe('--crate-name x --print=cfg')
+    expect(bypass(['rustc', '--crate-name', 'x'])).toContain('reserve --cpus 1 --memory 4096MiB -- rustc --crate-name x')
+    env.CAIRN_BUILD_CACHE = JSON.stringify({ namespace, conversation })
+    const result = spawnSync(process.execPath, [shim, 'cairn-stats'], { env, encoding: 'utf8' })
+    expect(result.status).toBe(0)
+    expect(result.stderr).toContain('cache bypass detected')
+    expect(result.stdout).toContain('6/8 cache hits')
+  }
+  finally {
     rmSync(root, { recursive: true, force: true })
   }
 })
