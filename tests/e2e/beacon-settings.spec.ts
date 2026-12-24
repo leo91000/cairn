@@ -837,7 +837,9 @@ test('conversation retention confirms and persists the inactivity delay and nati
   await expect(reserve).toHaveValue('97')
 })
 
-test('Cargo build cache supports local defaults, R2 and removal', async ({ page }) => {
+// Each policy journey saves and reloads the full installation page repeatedly.
+// Give each its own settings, revision and request budget.
+isolatedWorkspaceTest('Cargo build cache supports local defaults, R2 and removal', async ({ page }) => {
   await page.goto(workspacePath('/'))
   await signIn(page)
   await page.goto(workspacePath('/settings/installation'))
@@ -864,7 +866,7 @@ test('Cargo build cache supports local defaults, R2 and removal', async ({ page 
   await expect(enabled).not.toBeChecked()
 })
 
-test('task storage limit is installation-wide, revision-guarded and preserves invalid drafts', async ({ page, workspace }) => {
+isolatedWorkspaceTest('task storage limit is installation-wide, revision-guarded and preserves invalid drafts', async ({ page, workspace }) => {
   const obsoleteRequests: string[] = []
   page.on('request', (request) => {
     if (/\/settings\/storage(?:\/check)?(?:\?|$)/.test(request.url()))
