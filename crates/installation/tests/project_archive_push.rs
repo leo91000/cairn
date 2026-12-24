@@ -285,43 +285,82 @@ impl Fixture {
     }
 }
 
-/// Longer than the shortest rest between two answers for one project.
-const QUIET: Duration = Duration::from_secs(7);
-
 /// Shorter than the minute between two full passes, which would hide a lost push.
 const SOON: Duration = Duration::from_secs(40);
 
+/// The worker does not run here, so the requests stay where they can be read.
+#[tokio::test]
+async fn only_a_new_push_to_a_configured_branch_asks_for_its_projects() {
+    let f = Fixture::new(1).await;
+    let mut created = Vec::new();
+    for (name, origin, branch, mode) in [
+        ("same", "git@github.com:Fixture/Repo.git", "main", "remote"),
+        (
+            "branch",
+            "https://github.com/fixture/repo",
+            "next",
+            "remote",
+        ),
+        (
+            "other",
+            "https://github.com/fixture/other",
+            "main",
+            "remote",
+        ),
+        (
+            "host",
+            "https://example.test/fixture/repo",
+            "main",
+            "remote",
+        ),
+        ("local", "https://github.com/fixture/repo", "main", "local"),
+    ] {
+        let path = f.root.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        git(&path, &["init", "-q", "-b", "main"]);
+        git(&path, &["remote", "add", "origin", origin]);
+        let input = serde_json::from_value(json!({
+            "settings": {
+                "name": name, "path": path, "baseBranch": branch, "sourceMode": mode,
+            },
+        }))
+        .unwrap();
+        let project = f.s.create_project(input, None, |_| Ok(())).await.unwrap();
+        created.push(project.id.to_string());
+    }
+
+    for (delivery, reference) in [("branch", "other"), ("tag", "refs/tags/main")] {
+        let status = f.deliver(delivery, reference, ZERO, ZERO).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    // A delivery ID is accepted once, and only from the current configuration.
+    f.deliver("branch", "main", ZERO, ZERO).await;
+    f.deliver_as(&"0".repeat(64), "stale", "main", ZERO, ZERO)
+        .await;
+    assert!(f.s.waiting_archive_requests().is_empty());
+
+    for delivery in ["push", "burst"] {
+        let status = f.deliver(delivery, "main", ZERO, ZERO).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut asked = f.s.waiting_archive_requests();
+        let mut expected = vec![f.project.clone(), created[0].clone()];
+        asked.sort();
+        expected.sort();
+        assert_eq!(asked, expected);
+    }
+    f.s.shutdown.cancel();
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_push_to_the_configured_branch_prepares_its_revision_once() {
+async fn a_push_prepares_its_revision_and_a_late_one_changes_nothing() {
     let f = Fixture::new(4).await;
     f.start().await;
     let seed = f.head();
     let (before, after) = f.commit("push");
-
-    // None of these may make Cairn look at the remote, which has moved.
-    let lookups = f.ran("ls-remote");
-    for (delivery, reference) in [("branch", "other"), ("tag", "refs/tags/main")] {
-        let status = f.deliver(delivery, reference, &before, &after).await;
-        assert_eq!(status, StatusCode::OK);
-    }
-    f.deliver_as(&"0".repeat(64), "stale-source", "main", &before, &after)
-        .await;
-    tokio::time::sleep(QUIET).await;
-    assert_eq!(f.ran("ls-remote"), lookups);
-    assert_eq!(f.prepared(), [seed.as_str()]);
-
-    let status = f.deliver("push", "main", &before, &after).await;
-    assert_eq!(status, StatusCode::OK);
+    f.deliver("push", "main", &before, &after).await;
     f.ready(&after, SOON).await.expect("the push prepares it");
-    tokio::time::sleep(QUIET).await;
 
     let (lookups, clones) = (f.ran("ls-remote"), f.ran("clone"));
-    let status = f.deliver("push", "main", &before, &after).await;
-    assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(QUIET).await;
-    assert_eq!(f.ran("ls-remote"), lookups, "a redelivery is not repeated");
-
-    // An older push that arrives late asks again and finds the newer revision.
     f.deliver("late", "main", &seed, &before).await;
     let asked = Instant::now();
     while f.ran("ls-remote") == lookups {
@@ -338,7 +377,7 @@ async fn a_push_to_the_configured_branch_prepares_its_revision_once() {
 async fn a_burst_prepares_the_last_revision_and_a_deleted_branch_retires_it() {
     let f = Fixture::new(4).await;
     f.start().await;
-    let clones = f.ran("clone");
+    let (clones, begun) = (f.ran("clone"), Instant::now());
     for push in 0..12 {
         let (before, after) = f.commit(&format!("push {push}"));
         f.deliver(&format!("burst-{push}"), "main", &before, &after)
@@ -347,7 +386,9 @@ async fn a_burst_prepares_the_last_revision_and_a_deleted_branch_retires_it() {
     let last = f.head();
     f.ready(&last, SOON).await.expect("the last push is ready");
     assert_eq!(f.prepared(), [last.as_str()]);
-    assert!(f.ran("clone") - clones <= 4, "{:?}", f.commands());
+    // The project rests at least five seconds between two builds.
+    let builds = 2 + begun.elapsed().as_secs() as usize / 5;
+    assert!(f.ran("clone") - clones <= builds, "{:?}", f.commands());
 
     git(
         &f.root.path().join("remote.git"),

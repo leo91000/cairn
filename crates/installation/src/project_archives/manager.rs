@@ -540,8 +540,8 @@ enum Refreshed {
     Published,
     /// The build produced nothing to offer: too large, or no spare room.
     Unfit,
-    /// The remote, project or its access changed during the build, which was
-    /// discarded. The project needs another look.
+    /// The remote, the project, its access or its offer changed meanwhile, so
+    /// nothing was published. The project needs another look.
     Moved,
 }
 
@@ -651,7 +651,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
             // foreground publication made during lookup.
             let _guard = lock().lock().await;
             if latest(&s.config, project).await? != previous {
-                return Ok(Refreshed::Settled);
+                return Ok(Refreshed::Moved);
             }
             tokio::fs::remove_file(&index).await?;
             previous = None;
@@ -742,8 +742,18 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
     }
 
     let _guard = lock().lock().await;
-    if latest(&s.config, project).await? != previous {
-        return Ok(Refreshed::Settled);
+    let offered = latest(&s.config, project).await?;
+    if offered != previous {
+        // A conversation published meanwhile, perhaps the revision it resolved
+        // before the one built here.
+        let same = offered.is_some_and(|offered| {
+            offered.revision == descriptor.revision && offered.origin_hash == descriptor.origin_hash
+        });
+        return Ok(if same {
+            Refreshed::Settled
+        } else {
+            Refreshed::Moved
+        });
     }
     // The wait for the lock can outlast an edit or a deletion.
     if !registered(s, project).await? {
@@ -840,6 +850,11 @@ async fn look_at(s: &Service, id: &str, requested: Option<Instant>, state: &mut 
                 waited_ms = requested.map_or(0, |at| (started - at).as_millis() as u64),
                 elapsed_ms = started.elapsed().as_millis() as u64,
             );
+            // A conversation that resolved the branch before the push may still
+            // publish its older revision over this one. Look once more after the rest.
+            if requested.is_some() {
+                s.archive_requests.add([id.to_owned()]);
+            }
         }
         Ok(Refreshed::Moved) => s.archive_requests.add([id.to_owned()]),
         Err(error) => tracing::warn!(
@@ -847,6 +862,23 @@ async fn look_at(s: &Service, id: &str, requested: Option<Instant>, state: &mut 
             "Project archive refresh deferred; foreground fetch remains authoritative"
         ),
     }
+}
+
+/// Requests go first, but a running pass keeps every other turn.
+fn next_turn(
+    requests: &Requests,
+    pass: &mut VecDeque<String>,
+    served_request: &mut bool,
+) -> Option<(String, Option<Instant>)> {
+    let request = if *served_request && !pass.is_empty() {
+        None
+    } else {
+        requests.take_due()
+    };
+    *served_request = request.is_some();
+    request
+        .map(|(id, at)| (id, Some(at)))
+        .or_else(|| pass.pop_front().map(|id| (id, None)))
 }
 
 pub(crate) async fn maintain(s: Arc<Service>) {
@@ -880,17 +912,7 @@ pub(crate) async fn maintain(s: Arc<Service>) {
             next_pass = Instant::now() + PASS_PERIOD;
         }
 
-        // Requests go first, but a running pass keeps every other turn.
-        let request = if served_request && !pass.is_empty() {
-            None
-        } else {
-            s.archive_requests.take_due()
-        };
-        served_request = request.is_some();
-        let next = request
-            .map(|(id, at)| (id, Some(at)))
-            .or_else(|| pass.pop_front().map(|id| (id, None)));
-
+        let next = next_turn(&s.archive_requests, &mut pass, &mut served_request);
         let Some((id, requested)) = next else {
             tokio::select! {
                 () = s.shutdown.cancelled() => return,
@@ -1190,11 +1212,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_change_during_the_build_discards_it() {
-        for change in ["push", "branch", "deletion", "rights"] {
+        for change in ["push", "older", "origin", "branch", "deletion", "rights"] {
             let root = tempfile::tempdir().unwrap();
             let s = service(&root).await;
             let path = root.path().join("repo");
             let project = repository(&s, &path, 1).await;
+            let mirror = root.path().join("mirror");
+            git(&path, &["clone", "--bare", ".", mirror.to_str().unwrap()]);
+            let older = root.path().join("older");
+            git(&path, &["clone", ".", older.to_str().unwrap()]);
+            let old = crate::project_git::revision(&older, &s.config)
+                .await
+                .unwrap();
+            git(&path, &["commit", "--allow-empty", "-m", "next"]);
+
             let barrier = Arc::new(tokio::sync::Barrier::new(2));
             let mut state = Maintenance::new(CACHE_BYTES);
             state.packing = Some(barrier.clone());
@@ -1204,6 +1235,12 @@ mod tests {
                 barrier.wait().await;
                 if change == "push" {
                     git(&path, &["commit", "--allow-empty", "-m", "move"]);
+                } else if change == "older" {
+                    // A conversation resolved the branch before the push.
+                    build(&s.config, &project, &older, &old).await.unwrap();
+                } else if change == "origin" {
+                    let mirror = mirror.to_str().unwrap();
+                    git(&path, &["remote", "set-url", "origin", mirror]);
                 } else {
                     s.store
                         .transaction(move |db| {
@@ -1232,11 +1269,17 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(result.unwrap(), Refreshed::Moved, "{change}");
-            assert_eq!(latest(&s.config, &project).await.unwrap(), None, "{change}");
+            let offered = latest(&s.config, &project).await.unwrap();
+            let expected = (change == "older").then_some(&old);
+            assert_eq!(
+                offered.as_ref().map(|offered| &offered.revision),
+                expected,
+                "{change}"
+            );
 
             // The next look prepares what the remote has now.
             state.packing = None;
-            if change == "push" {
+            if ["push", "older"].contains(&change) {
                 let next = refresh(&s, &project, &mut state).await.unwrap();
                 assert_eq!(next, Refreshed::Published);
                 assert_eq!(
@@ -1269,8 +1312,38 @@ mod tests {
         look_at(&s, id, Some(Instant::now()), &mut state).await;
         assert_ne!(s.archive_requests.generation(), generation);
         let offer = latest(&s.config, &project).await.unwrap().unwrap();
-        assert!(available(&s.config.data_dir, &[offer]).await.unwrap());
+        assert!(
+            available(&s.config.data_dir, std::slice::from_ref(&offer))
+                .await
+                .unwrap()
+        );
+
+        // A conversation that started before the push publishes after it. The
+        // follow-up restores the pushed revision, then finds nothing to do.
+        assert_eq!(s.archive_requests.waiting(), [id]);
+        let older = "0".repeat(40);
+        build(&s.config, &project, &path, &older).await.unwrap();
+        for waiting in [vec![id.to_owned()], vec![]] {
+            look_at(&s, id, Some(Instant::now()), &mut state).await;
+            let offered = latest(&s.config, &project).await.unwrap().unwrap();
+            assert_eq!(offered.revision, offer.revision);
+            assert_eq!(s.archive_requests.waiting(), waiting);
+        }
         s.shutdown.cancel();
+    }
+
+    #[test]
+    fn a_running_pass_keeps_every_other_turn() {
+        let requests = Requests::default();
+        let mut pass = VecDeque::from(["a".to_owned(), "b".to_owned()]);
+        let mut served_request = false;
+        requests.add(["x", "y", "z"].map(str::to_owned));
+        let turns: Vec<_> = std::iter::from_fn(|| {
+            next_turn(&requests, &mut pass, &mut served_request)
+                .map(|(_, requested)| requested.is_some())
+        })
+        .collect();
+        assert_eq!(turns, [true, false, true, false, true]);
     }
 
     #[tokio::test]

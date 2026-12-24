@@ -100,6 +100,17 @@ impl Requests {
             .map_or(Duration::ZERO, |rest| rest - Instant::now())
     }
 
+    /// Projects whose request was not served yet.
+    pub(crate) fn waiting(&self) -> Vec<String> {
+        self.projects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, project)| project.waiting.is_some())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Forgets projects that no longer exist.
     pub(super) fn retain(&self, known: &std::collections::HashSet<String>) {
         self.projects
@@ -139,6 +150,13 @@ impl Requests {
     /// still asks for the catalogue it may read.
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
+    }
+}
+
+impl crate::service::Service {
+    /// Projects the archive worker will look at before its next full pass.
+    pub fn waiting_archive_requests(&self) -> Vec<String> {
+        self.archive_requests.waiting()
     }
 }
 

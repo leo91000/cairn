@@ -70,7 +70,9 @@ at that time, so a late or reordered delivery cannot bring back an older commit.
 This also applies to the archive built: before publishing, the manager asks the
 remote again and reads the project, its agents and their credentials again. If the
 branch, origin, configuration or access changed during the build, the build is
-discarded and the project is looked at once more. Capacity, eviction and node
+discarded and the project is looked at again. A conversation that resolved the
+branch before the push can publish its older revision later, so the manager also
+looks again after it prepares a request. Capacity, eviction and node
 authorization are those of every background build.
 
 One worker serves these requests and the minute's pass, one project at a time.
