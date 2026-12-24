@@ -1242,6 +1242,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
 <template>
   <div ref="page" class="agent-page relative flex min-h-full w-full min-w-0 flex-col">
     <div aria-hidden="true" class="agent-halo pointer-events-none absolute -inset-x-9 -top-8 h-72 tablet:-inset-x-6 phone:-inset-x-3 phone:h-56" :style="{ '--agent-color': color }" />
+    <!-- Sticky counts from inside the pane's padding, which already clears a phone's notch. -->
     <div ref="topRow" class="pointer-events-none sticky top-3.5 z-20 -mt-4.5 flex h-9 shrink-0 items-center gap-2 phone:top-1 phone:-mt-1.5 phone:h-11">
       <RouterLink
         to="/agents"
@@ -1738,7 +1739,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
         aria-label="Unsaved changes"
       >
         <!-- A long message takes its own line on a phone, above the buttons. -->
-        <div class="min-w-0 flex-1 text-[13px] leading-snug" :class="{ 'phone:basis-52': conflict || serverError || errorCount }">
+        <div class="min-w-0 flex-1 basis-32 text-[13px] leading-snug" :class="{ 'phone:basis-52': conflict || serverError || errorCount }">
           <p v-if="conflict || serverError" class="flex items-start gap-2 font-medium wrap-anywhere" role="alert">
             <Icon :name="TriangleAlert" :size="15" class="mt-px shrink-0" />{{ serverError || 'This agent was changed elsewhere. Reload it before saving.' }}
           </p>
@@ -1755,7 +1756,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
           <p v-else-if="isNew">
             The agent is created with these settings.
           </p>
-          <p v-else class="whitespace-nowrap">
+          <p v-else>
             {{ changed.length }} {{ changed.length === 1 ? 'change' : 'changes' }} not saved
           </p>
         </div>

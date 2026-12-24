@@ -319,6 +319,35 @@ isolatedWorkspaceTest('the Agent save bar keeps focus visible when the portrait 
   await expectFieldAboveSaveBar(page, 'Time limit (minutes)')
 })
 
+isolatedWorkspaceTest('the save bar never runs its count under its buttons, and the page row clears a phone notch', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Narrow bar' })
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=settings`))
+  await authenticateWorkspace(page)
+  await page.getByLabel('Description', { exact: true }).fill('Changed')
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  const count = bar.getByText('1 change not saved', { exact: true })
+  const discard = bar.getByRole('button', { name: 'Discard', exact: true })
+  for (const width of [320, 390, 641, 670, 760]) {
+    await page.setViewportSize({ width, height: 800 })
+    const text = await count.evaluate((element) => {
+      const range = document.createRange()
+      range.selectNodeContents(element)
+      return range.getBoundingClientRect().toJSON()
+    })
+    const button = (await discard.boundingBox())!
+    expect(text.right <= button.x || text.bottom <= button.y, `count and buttons at ${width}px`).toBe(true)
+  }
+
+  // The pane's padding stands for the notch: the row stays below it, at rest and scrolled.
+  await page.setViewportSize({ width: 390, height: 700 })
+  await page.locator('.page').evaluate((pane: HTMLElement) => pane.style.setProperty('padding-top', '47px', 'important'))
+  const back = page.getByRole('link', { name: 'Back to agents', exact: true })
+  for (const scroll of [0, 200]) {
+    await page.locator('.page').evaluate((pane, top) => pane.scrollTop = top, scroll)
+    await expect.poll(async () => (await back.boundingBox())!.y).toBeGreaterThanOrEqual(47)
+  }
+})
+
 isolatedWorkspaceTest('nothing an Agent page opens or focuses stays behind its floating controls', async ({ page, workspace }) => {
   const agent = workspace.service.agent({ name: 'Uncovered agent' })
   for (const { width, height } of [{ width: 1000, height: 700 }, { width: 390, height: 700 }]) {
