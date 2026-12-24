@@ -1039,7 +1039,12 @@ async fn begin_pass(s: &Service, state: &mut Maintenance) -> Result<VecDeque<Str
         .into_iter()
         .map(serde_json::to_value)
         .collect::<serde_json::Result<Vec<_>>>()?;
-    let keys: HashSet<_> = projects.iter().map(key).collect();
+    // A project in local mode does not use an archive that it had before.
+    let keys: HashSet<_> = projects
+        .iter()
+        .filter(|project| project["sourceMode"] != "local")
+        .map(key)
+        .collect();
     state.oversized.retain(|key, _| keys.contains(key));
     if let Err(error) = tidy(s, &keys).await {
         tracing::warn!(status = error.status, "Project archive cleanup deferred");
@@ -1362,6 +1367,41 @@ mod tests {
         let other = repository(&s, &root.path().join("other"), 2).await;
         refresh(&s, &other, &mut full).await.unwrap();
         assert!(latest(&s.config, &other).await.unwrap().is_none());
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_project_switched_to_local_mode_gives_up_its_archive_after_a_day() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let mut projects = Vec::new();
+        for (seed, name) in ["remote", "local"].into_iter().enumerate() {
+            projects.push(repository(&s, &root.path().join(name), seed as u64).await);
+        }
+        let archives = sweep(&s, &projects, 1024 * 1024).await;
+        let data = &s.config.data_dir;
+        let id = text(&projects[1], "id").to_owned();
+        let switch = s.store.transaction(move |db| {
+            let mut project = db.project(&id)?.unwrap();
+            let revision = std::mem::replace(&mut project.revision, crate::config::id());
+            project.settings.source_mode = "local".into();
+            db.save_project(&project, Some(&revision))
+        });
+        switch.await.unwrap();
+        let mut state = Maintenance::new();
+        begin_pass(&s, &mut state).await.unwrap();
+        assert!(available(data, &archives).await.unwrap());
+
+        for archive in &archives {
+            retention::touch_project(data, &archive.key);
+            let marker = format!("project-archives/{}.used", archive.key);
+            let marker = std::fs::File::open(data.join(marker)).unwrap();
+            let day_ago = std::time::SystemTime::now() - retention::ACTIVE;
+            marker.set_modified(day_ago).unwrap();
+        }
+        begin_pass(&s, &mut state).await.unwrap();
+        assert!(archives[0].path(data).exists());
+        assert!(!archives[1].path(data).exists());
         s.shutdown.cancel();
     }
 

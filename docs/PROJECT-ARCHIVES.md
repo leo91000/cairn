@@ -226,10 +226,10 @@ an archive is superseded once the catalogue offers another one for the same proj
 when it is not current and nothing has used it for a day. Being absent from the
 catalogue proves nothing: a project is absent while its archive is rebuilt, and all of
 them are while the node is paused. A node removes a replaced archive after an hour in
-which no run used it.
+which no run used it. Other superseded archives stay until their space is needed.
 
-Markers and indexes of projects that no longer exist go after a day without use. Losing
-a marker or `node-catalog` changes only the order of eviction, and which archives give
+Markers and indexes of projects that no longer exist, or now use local mode, go after a
+day without use. Losing a marker or `node-catalog` changes only the order of eviction, and which archives give
 way to a preload. Without its index, an archive on the manager is deleted, and the
 project is cloned again.
 
