@@ -30,20 +30,22 @@ seeds and exact archive hits keep the history they already have. A local
 project or an originless repository keeps its previous copy or worktree policy.
 
 Check the remote and branch before using the following commands in an authorized
-writable private checkout. Replace BASE with the actual comparison branch.
+writable private checkout. Replace BASE with the comparison branch and SOURCE
+with the remote branch containing the shallow boundary on the work side. For
+a local-only branch use the remote branch it started from. Omit duplicate refs.
 
 ```sh
 git rev-parse --is-shallow-repository
 git fetch origin refs/heads/BASE:refs/remotes/origin/BASE
 git merge-base HEAD origin/BASE
-git fetch --deepen=64 origin BASE
+git fetch --deepen=64 origin SOURCE BASE
 git merge-base HEAD origin/BASE
 ```
 
 A missing merge base can be a shallow boundary. For reviews, fetch both sides
 and verify the common ancestor before using a three-dot diff. Fetch more history
 when a boundary can affect the comparison. Before claiming a complete search,
-use `git fetch --unshallow origin` if shallow, check again, fetch any other
+use `git fetch --unshallow origin SOURCE BASE` if shallow, check again, fetch any other
 required branches explicitly and use `git fetch origin --tags` for tag history.
 A single-branch refspec stays single-branch after deepening. If another task
 pushes first, fetch the upstream branch, verify the base, rebase local work and

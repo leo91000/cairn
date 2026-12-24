@@ -2055,6 +2055,13 @@ async fn two_shallow_tasks_integrate_non_default_branch_without_force_and_fetch_
     git(&source, &["add", "."]);
     git(&source, &["commit", "-m", "tip"]);
     let tip = git(&source, &["rev-parse", "HEAD"]);
+    git(&source, &["switch", "trunk"]);
+    let common = git(&source, &["rev-parse", "HEAD"]);
+    git(
+        &source,
+        &["commit", "--allow-empty", "-m", "divergent base"],
+    );
+    git(&source, &["switch", "release/next"]);
     let remote = root.join("remote");
     git(root, &["clone", "--bare", "source", "remote"]);
     git(&remote, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
@@ -2117,6 +2124,30 @@ async fn two_shallow_tasks_integrate_non_default_branch_without_force_and_fetch_
     assert_eq!(git(&second, &["show", "v1:old"]), "historical");
     assert_eq!(git(&second, &["rev-list", "--count", "HEAD"]), "5");
     assert_eq!(git(&first, &["rev-list", "--count", "HEAD"]), "2");
+    // A review on a local branch must deepen its remote source too, even
+    // when the comparison branch was fetched with all of its own history.
+    git(&first, &["switch", "-c", "local-review"]);
+    git(
+        &first,
+        &[
+            "fetch",
+            "origin",
+            "refs/heads/trunk:refs/remotes/origin/trunk",
+        ],
+    );
+    assert!(
+        !std::process::Command::new("git")
+            .current_dir(&first)
+            .args(["merge-base", "HEAD", "origin/trunk"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    git(
+        &first,
+        &["fetch", "--deepen=64", "origin", "release/next", "trunk"],
+    );
+    assert_eq!(git(&first, &["merge-base", "HEAD", "origin/trunk"]), common);
     assert_eq!(git(&source, &["rev-parse", "HEAD"]), tip);
     assert_eq!(
         git(&source, &["rev-parse", "--is-shallow-repository"]),
