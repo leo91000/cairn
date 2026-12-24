@@ -46,7 +46,8 @@ grants no access.
 
 People go first, then background work, each by the time its turn was first queued. A
 turn that loses its slot before it starts, or that a restart or a failure interrupts,
-keeps its place: the backlog does not overtake work under way.
+keeps its place: the backlog does not overtake work under way. Messages that wait
+together enter the queue in the order in which they were written.
 
 When less than five minutes remain before a deadline that ends a queued turn, that turn
 goes first. The deadline is the one of its automatic retries, of the environment it
