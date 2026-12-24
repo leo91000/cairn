@@ -48,6 +48,7 @@ test('shows disk accounting and keeps the storage draft revision through invento
     systemTags: [],
     runtimeSlots: null,
     nativeEnabled: false,
+    browserGpuDisabled: false,
     nativeAccounts: [],
     nativeReviewedAgents: [],
     nativeModeRequest: null,
@@ -885,12 +886,19 @@ test('native enrollment requires explicit people and native agent grants', async
   expect(callers.length).toBeGreaterThan(0)
   await dialog.getByLabel(callers[0].email, { exact: true }).check()
   await dialog.getByLabel('Enable native execution').check()
+  // Agent browsers use the graphics card unless someone turns it off for this machine.
+  await expect(dialog.getByLabel('Use the graphics card for agent browsers')).toBeChecked()
   const saving = page.waitForResponse(response => response.request().method() === 'PUT' && new URL(response.url()).pathname.endsWith(`/nodes/${desktop}`))
   await dialog.getByRole('button', { name: 'Save', exact: true }).click()
   expect((await saving).ok()).toBe(true)
   await expect(dialog).toHaveCount(0)
   const configured = (await workspace.api('/api/nodes')).find((value: { id: string }) => value.id === desktop)
-  expect(configured).toMatchObject({ nativeEnabled: true, nativeAccounts: [callers[0].id], slots: 6 })
+  expect(configured).toMatchObject({
+    nativeEnabled: true,
+    nativeAccounts: [callers[0].id],
+    slots: 6,
+    browserGpuDisabled: false,
+  })
 
   const grant = page.getByRole('dialog', { name: 'Who can use “Native desktop”?' })
   await expect(grant).toBeVisible()
@@ -929,11 +937,13 @@ test('native enrollment requires explicit people and native agent grants', async
   await expect(dialog.getByLabel('Execution slots')).toHaveValue('6')
   await expect(dialog.getByLabel(callers[0].email, { exact: true })).toBeChecked()
   await dialog.getByLabel('Enable native execution').uncheck()
+  await dialog.getByLabel('Use the graphics card for agent browsers').uncheck()
   await dialog.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(dialog).toHaveCount(0)
   // Configuring it again does not ask who may use it.
   await expect(grant).toHaveCount(0)
   expect((await workspace.api('/api/nodes')).find((value: { id: string }) => value.id === desktop).nativeEnabled).toBe(false)
+  expect((await workspace.api('/api/nodes')).find((value: { id: string }) => value.id === desktop).browserGpuDisabled).toBe(true)
   expect((await workspace.api('/api/nodes')).find((value: { id: string }) => value.id === desktop).slots).toBe(6)
 })
 

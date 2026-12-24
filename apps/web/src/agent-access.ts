@@ -299,6 +299,7 @@ function currentRunner(): ExecutionNode {
     systemTags: [],
     runtimeSlots: null,
     nativeEnabled: false,
+    browserGpuDisabled: false,
     nativeAccounts: [],
     nativeReviewedAgents: [],
     nativeModeRequest: null,

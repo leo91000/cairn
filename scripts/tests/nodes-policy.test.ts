@@ -26,6 +26,7 @@ it('formats node sizes, recovery ages and blocking reasons for people', () => {
     systemTags: [],
     runtimeSlots: null,
     nativeEnabled: false,
+    browserGpuDisabled: false,
     nativeAccounts: [],
     nativeReviewedAgents: [],
     nativeModeRequest: null,
