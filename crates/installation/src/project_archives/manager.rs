@@ -185,6 +185,13 @@ pub(crate) async fn checkout(
         return Ok(Checkout::Unavailable);
     };
     let origin_hash = blake3::hash(origin.as_bytes()).to_hex().to_string();
+    let remote = incremental::Remote {
+        config,
+        credentials,
+        project,
+        origin: &origin,
+        revision: &revision,
+    };
     let hit = async {
         let lookup = || open_published(config, project, &revision, Some(&origin_hash));
         if let Some(hit) = lookup().await? {
@@ -211,6 +218,7 @@ pub(crate) async fn checkout(
         };
         match provided.await {
             Ok(checkout) => {
+                remote.check_origin().await?;
                 recheck().await?;
                 return Ok(checkout);
             }
@@ -234,13 +242,6 @@ pub(crate) async fn checkout(
         }
     }
     let previous = latest(config, project).await.unwrap_or_default();
-    let remote = incremental::Remote {
-        config,
-        credentials,
-        project,
-        origin: &origin,
-        revision: &revision,
-    };
     Box::pin(remote.checkout(target, previous.as_ref(), recheck)).await?;
     recheck().await?;
     let actual = crate::project_git::revision(target, config).await?;
@@ -1015,6 +1016,7 @@ mod tests {
             .await
             .unwrap();
         let base = latest(&s.config, &project).await.unwrap().unwrap();
+        git(&path, &["tag", "previous"]);
         let deleted = crate::project_git::git(
             &s.config,
             &[],
@@ -1025,6 +1027,8 @@ mod tests {
         std::fs::write(first.join("large"), b"private").unwrap();
         git(&path, &["rm", "binary"]);
         git(&path, &["commit", "-m", "small change"]);
+        git(&path, &["commit", "--allow-empty", "-m", "another change"]);
+        git(&path, &["tag", "current"]);
         let next = crate::project_git::revision(&path, &s.config)
             .await
             .unwrap();
@@ -1090,6 +1094,30 @@ mod tests {
             Transfer::Cloned
         );
 
+        // Fresh and reused seeds must expose the same refs and follow tags
+        // normally on the agent's next fetch.
+        let mut refs = Vec::new();
+        for checkout in [&other, &target] {
+            refs.push(
+                crate::project_git::git(
+                    &s.config,
+                    &[],
+                    &[
+                        "-C",
+                        checkout.to_str().unwrap(),
+                        "for-each-ref",
+                        "--format=%(refname)",
+                    ],
+                )
+                .await
+                .unwrap(),
+            );
+            git(checkout, &["fetch", "origin"]);
+            git(checkout, &["show-ref", "--verify", "refs/tags/current"]);
+        }
+        assert_eq!(refs[0], refs[1]);
+        assert!(!refs[0].contains("refs/tags/"));
+
         let zip = base.path(&s.config.data_dir);
         let mut damaged = std::fs::read(&zip).unwrap();
         damaged[0] ^= 1;
@@ -1111,6 +1139,41 @@ mod tests {
         assert_eq!(std::fs::read(first.join("large")).unwrap(), b"private");
         git(&target, &["fetch", "--unshallow", "origin"]);
         git(&target, &["cat-file", "-e", &deleted]);
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn checkout_rejects_an_origin_replaced_after_resolution_at_the_same_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let project = repository(&s, &path, 10).await;
+        let (revision, origin) =
+            crate::project_git::remote_revision_authorized(&path, &project, &s.config, &[], || {
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let remote = incremental::Remote {
+            config: &s.config,
+            project: &project,
+            credentials: &[],
+            origin: &origin,
+            revision: &revision,
+        };
+        let mirror = root.path().join("mirror");
+        git(&path, &["clone", "--bare", ".", mirror.to_str().unwrap()]);
+        git(
+            &path,
+            &["remote", "set-url", "origin", mirror.to_str().unwrap()],
+        );
+        let target = root.path().join("target");
+        let result = remote
+            .checkout(&target, None, || std::future::ready(Ok(())))
+            .await;
+        assert_eq!(result.unwrap_err().status, 409);
+        assert!(!target.exists());
         s.shutdown.cancel();
     }
 

@@ -23,7 +23,8 @@ snapshots keep their existing behavior.
 ## Remote project history
 
 A new remote project import or checkout starts with the configured branch at
-depth one, including its whole current tree. This also applies to on-demand
+depth one, including its whole current tree. Initial checkouts omit tags.
+Ordinary subsequent fetches keep Git’s default tag-following behavior. This also applies to on-demand
 opens, nonisolated clones and background refreshes. Existing checkouts, pinned
 seeds and exact archive hits keep the history they already have. A local
 project or an originless repository keeps its previous copy or worktree policy.

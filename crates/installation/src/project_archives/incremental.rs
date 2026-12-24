@@ -30,6 +30,17 @@ pub(super) enum Transfer {
 }
 
 impl Remote<'_> {
+    pub async fn check_origin(&self) -> Result<()> {
+        let source = Path::new(text(self.project, "path"));
+        let current = crate::project_git::origin(source, self.config)
+            .await
+            .and_then(|raw| crate::project_git::remote(&raw, self.credentials).ok());
+        if current.as_deref() != Some(self.origin) {
+            return Err(Error::conflict("Project remote changed during checkout."));
+        }
+        Ok(())
+    }
+
     pub async fn checkout<F, Fut>(
         &self,
         target: &Path,
@@ -40,6 +51,13 @@ impl Remote<'_> {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<()>>,
     {
+        // The registered repository can change outside the project database
+        // while checkout waits on publication or verifies a large predecessor.
+        let guard = || async {
+            authorize().await?;
+            self.check_origin().await?;
+            authorize().await
+        };
         let branch = text(self.project, "baseBranch");
         // Relative filesystem remotes resolve differently under git -C.
         let stable_origin = Path::new(self.origin).is_absolute()
@@ -54,7 +72,7 @@ impl Remote<'_> {
             && base.bytes >= 16 * 1024 * 1024
         {
             authorize().await?;
-            match self.reuse_pack(target, base, branch, &authorize).await {
+            match self.reuse_pack(target, base, branch, guard).await {
                 Ok(true) => return Ok(Transfer::Reused),
                 Ok(false) => {}
                 Err(error) if matches!(error.status, 401 | 403 | 409) => return Err(error),
@@ -74,9 +92,10 @@ impl Remote<'_> {
             self.origin,
             target,
             branch,
-            authorize,
+            guard,
         )
         .await?;
+        self.check_origin().await?;
         Ok(Transfer::Cloned)
     }
 
@@ -158,6 +177,8 @@ impl Remote<'_> {
             &[
                 "-C",
                 dir,
+                "-c",
+                "remote.origin.followRemoteHEAD=never",
                 "fetch",
                 "--no-auto-maintenance",
                 "--no-write-fetch-head",

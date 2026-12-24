@@ -461,6 +461,7 @@ where
             "clone",
             "--no-local",
             "--depth=1",
+            "--no-tags",
             "--single-branch",
             "--branch",
             branch,
@@ -477,12 +478,28 @@ where
         config,
         &[],
         &["-C", target, "symbolic-ref", "HEAD"],
-        authorize,
+        &authorize,
     )
     .await?;
     if head != format!("refs/heads/{branch}") {
         return Err(Error::bad("Project branch changed during clone."));
     }
+    // --no-tags persists on clone. Only suppress tags during seeding, as on
+    // an incremental fetch. Future ordinary fetches should follow tags.
+    git_authorized(
+        config,
+        &[],
+        &[
+            "-C",
+            target,
+            "config",
+            "--local",
+            "--unset-all",
+            "remote.origin.tagOpt",
+        ],
+        authorize,
+    )
+    .await?;
     Ok(())
 }
 
