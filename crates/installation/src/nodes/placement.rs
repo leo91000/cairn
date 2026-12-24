@@ -136,6 +136,21 @@ enum PreparationProof {
     Unavailable,
 }
 
+impl PreparationProof {
+    /// What a preparation on this host proves for `run`.
+    fn for_run(self, run: &Value) -> Self {
+        match self {
+            Self::PrepareLocally
+                if crate::native::policy::supports(&run["snapshot"]["agent"], "native") =>
+            {
+                Self::InspectSource
+            }
+            Self::PrepareLocally => Self::ProtocolBound,
+            proof => proof,
+        }
+    }
+}
+
 impl<'a> Request<'a> {
     fn new(run: &'a Value, access: &'a Value, checkpoint: &'a Value) -> Self {
         Self {
@@ -387,6 +402,23 @@ pub(crate) fn nodes_for(
         })
         .map(|node| text(node, "id").to_owned())
         .collect())
+}
+
+/// The node that the queued `run` would take now, if any.
+pub(crate) fn destination(db: &Db<'_>, run: &str, configured: bool) -> Result<Option<String>> {
+    let Some(run) = db.run(run)? else {
+        return Ok(None);
+    };
+    // Its launch reports why it has no destination.
+    let Ok(snapshot) = Snapshot::load(db, &run, configured) else {
+        return Ok(None);
+    };
+    let mut request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
+    request.preparation = PreparationProof::PrepareLocally.for_run(&run);
+    Ok(snapshot
+        .select(db, &request, configured)
+        .ok()
+        .map(|chosen| text(&chosen.node, "id").to_owned()))
 }
 
 /// The environment that `run` continues, without what no longer binds it.
@@ -2187,15 +2219,7 @@ fn check_during(
         .claims
         .give_way(db, before, &snapshot.nodes, &snapshot.attempts, configured)?;
     let mut request = Request::new(run, &snapshot.access, &snapshot.checkpoint);
-    request.preparation = match proof {
-        PreparationProof::PrepareLocally
-            if crate::native::policy::supports(&run["snapshot"]["agent"], "native") =>
-        {
-            PreparationProof::InspectSource
-        }
-        PreparationProof::PrepareLocally => PreparationProof::ProtocolBound,
-        proof => proof,
-    };
+    request.preparation = proof.for_run(run);
     let selection = match snapshot.select(db, &request, configured) {
         Err(error) if !is_no_capacity(&error) => return Err(error),
         result => result,

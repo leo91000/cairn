@@ -76,7 +76,8 @@ choice of node still comes first.
 After waiting ten minutes, a background turn may take a reserved slot while background
 work holds fewer than `max(1, slots / 4)` slots of that node. It also passes ahead of
 people there, unless a background turn was the last to start on that node. The two
-take turns, so that neither keeps a single slot from the other.
+take turns, so that neither keeps a single slot from the other. A turn that could start on
+several nodes passes ahead only if the one it would take now owes it that turn.
 
 Agents that run as processes of the host, as in development, have no reserve and no
 record of who started last. There, overdue background work passes ahead of people only

@@ -7118,8 +7118,69 @@ async fn a_pass_puts_people_first_until_background_work_is_owed_its_share() {
                 "nodeId": node, "runId": "task", "createdAt": now(), "released": true,
             }))?;
             assert_eq!(order(db)?, people);
+
+            // An idle node of the same agent is owed a background turn, but this one would
+            // still start on Titan, the agent's first choice, ahead of the person there.
+            let boreas = crate::config::id();
+            let mut idle = titan.clone();
+            (idle["id"], idle["name"]) = (json!(boreas), "Boreas".into());
+            db.put_node_fixture(&idle)?;
+            let mut agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
+            agent["access"]["nodes"] = json!([node, boreas]);
+            let mut prefer = |first: &Value, second: &Value| -> Result<()> {
+                agent["nodePriorities"] = json!([first, second]);
+                db.save_agent(&serde_json::from_value(agent.clone())?)?;
+                Ok(())
+            };
+            prefer(node, &json!(boreas))?;
+            assert_eq!(order(db)?, people);
+            prefer(&json!(boreas), node)?;
+            assert_eq!(order(db)?, owed);
             Ok(())
         })
         .await
         .unwrap();
+}
+
+/// Overdue turns that start together as processes of the host stay within one share.
+#[tokio::test]
+async fn overdue_host_processes_pass_ahead_within_their_share() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, [first, person, second]) = background_and_people(root.path(), 8).await;
+    background_too(&service, &second).await;
+    let order = |concurrency: usize, active: Vec<String>| {
+        let overdue = [first.clone(), second.clone()];
+        let store = service.store.clone();
+        async move {
+            store
+                .transaction(move |db| {
+                    let ago = now() - 11 * 60_000;
+                    for (at, run) in overdue.iter().enumerate() {
+                        db.update_run_boundary(run, &json!({ "queuedAt": ago + at as i64 }))?;
+                    }
+                    let mut queue = db.queued_run_candidates()?;
+                    crate::admission_priority::order(
+                        &mut queue,
+                        |queued| queued.turn,
+                        || Owed::load(db, &active, concurrency, false),
+                        |owed, queued| owed.covers(db, &queued.state.chat_id, true),
+                    )?;
+                    Ok(queue
+                        .into_iter()
+                        .map(|run| run.state.chat_id)
+                        .collect::<Vec<_>>())
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let [first, second, person] = [&first, &second, &person].map(Clone::clone);
+    let ahead = |runs: &[&String]| runs.iter().map(|run| (*run).clone()).collect::<Vec<_>>();
+    // One of four places, two of eight, and none when there is a single one.
+    assert_eq!(order(4, vec![]).await, ahead(&[&first, &person, &second]));
+    assert_eq!(order(8, vec![]).await, ahead(&[&first, &second, &person]));
+    assert_eq!(order(1, vec![]).await, ahead(&[&person, &first, &second]));
+    // The share counts what already runs.
+    let running = vec![first.clone()];
+    assert_eq!(order(4, running).await, ahead(&[&person, &first, &second]));
 }

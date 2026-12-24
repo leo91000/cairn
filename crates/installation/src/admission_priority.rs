@@ -13,7 +13,7 @@ use crate::{
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
 
 /// Background work that waited this long gets its guaranteed share of a node, even while
 /// people keep writing.
@@ -326,9 +326,12 @@ fn background_attempts(db: &Db<'_>, attempts: &[Attempt]) -> Result<HashMap<Stri
 /// not start last: it takes turns with people, or it would keep a single slot from them.
 pub(crate) struct Owed {
     nodes: Vec<Value>,
+    /// The other nodes with a free slot, where people go first.
+    others: Vec<Value>,
     attempts: Vec<Attempt>,
     configured: bool,
-    host: bool,
+    /// Turns that may still pass ahead of people on the host.
+    host: Cell<u64>,
 }
 
 impl Owed {
@@ -341,47 +344,61 @@ impl Owed {
     ) -> Result<Self> {
         let attempts = db.attempts()?;
         let background = background_attempts(db, &attempts)?;
-        let mut nodes = Vec::new();
+        let (mut nodes, mut others) = (Vec::new(), Vec::new());
         for (node, capacity) in placement::nodes_with_room(db, &attempts, configured)? {
             let id = text(&node, "id");
-            if background.get(id).copied().unwrap_or(0) >= guaranteed(capacity) {
-                continue;
-            }
+            let below = background.get(id).copied().unwrap_or(0) < guaranteed(capacity);
             // The most recent attempt comes first.
             let last = attempts.iter().find(|attempt| attempt.node_id == id);
-            if match last {
+            let person_was_last = match last {
                 Some(last) => Turn::of(db, &last.run_id)?.person,
                 None => true,
-            } {
+            };
+            if below && person_was_last {
                 nodes.push(node);
+            } else {
+                others.push(node);
             }
         }
         let mut hosted_background = 0;
         for run in hosted {
             hosted_background += u64::from(!Turn::of(db, run)?.person);
         }
+        // Nothing records who started last here, so people keep a single slot.
+        let host = if hosted.len() < concurrency && concurrency > 1 {
+            guaranteed(concurrency as u64).saturating_sub(hosted_background)
+        } else {
+            0
+        };
         Ok(Self {
             nodes,
+            others,
             attempts,
             configured,
-            // Nothing records who started last here, so people keep a single slot.
-            host: hosted.len() < concurrency
-                && concurrency > 1
-                && hosted_background < guaranteed(concurrency as u64),
+            host: Cell::new(host),
         })
     }
 
-    /// Whether the queued `run` can start in one of these places. `hosted` runs start as
+    /// Whether the queued `run` would start in one of these places. `hosted` runs start as
     /// processes of the host, others in a slot of a node their agent may use.
     pub(crate) fn covers(&self, db: &Db<'_>, run: &str, hosted: bool) -> Result<bool> {
         if hosted {
-            return Ok(self.host);
+            let left = self.host.get();
+            self.host.set(left.saturating_sub(1));
+            return Ok(left > 0);
         }
-        if self.nodes.is_empty() {
-            return Ok(false);
+        let among = |nodes: &[Value]| {
+            if nodes.is_empty() {
+                return Ok(Vec::new());
+            }
+            placement::nodes_for(db, run, nodes, &self.attempts, self.configured)
+        };
+        let owed = among(&self.nodes)?;
+        if owed.is_empty() || among(&self.others)?.is_empty() {
+            return Ok(!owed.is_empty());
         }
-        placement::nodes_for(db, run, &self.nodes, &self.attempts, self.configured)
-            .map(|nodes| !nodes.is_empty())
+        // Passing ahead for one node must not take the slot of another from a person.
+        Ok(placement::destination(db, run, self.configured)?.is_some_and(|id| owed.contains(&id)))
     }
 }
 
