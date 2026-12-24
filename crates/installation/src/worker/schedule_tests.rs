@@ -6801,7 +6801,7 @@ async fn tick_keeps_project_locks_but_rechecks_host_slots_after_a_managed_candid
     }
 }
 
-/// A node of `slots` slots, one background turn and one person's turn, both queued.
+/// A node of `slots` slots with queued turns: one of background work, then people's.
 async fn background_and_people<const N: usize>(
     root: &std::path::Path,
     slots: u64,
@@ -7059,6 +7059,7 @@ async fn background_work_leaves_a_slot_to_each_person_who_prepares_next() {
 
 #[tokio::test]
 async fn a_pass_puts_people_first_until_background_work_is_owed_its_share() {
+    use crate::conversation_writers::{EntryWriter, record_message};
     use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
     let root = tempfile::tempdir().unwrap();
     let (service, [background, person]) = background_and_people(root.path(), 8).await;
@@ -7116,6 +7117,29 @@ async fn a_pass_puts_people_first_until_background_work_is_owed_its_share() {
             assert_eq!(order(db)?, owed);
             db.put_attempt_fixture(&json!({
                 "nodeId": node, "runId": "task", "createdAt": now(), "released": true,
+            }))?;
+            assert_eq!(order(db)?, people);
+
+            // The conversation of that background turn waits again, now for a person. It
+            // still started last.
+            db.0.execute("DELETE FROM attempts", [])?;
+            let started = |db: &Db<'_>, writer: &EntryWriter| -> Result<()> {
+                record_message(db, &person, "message-1", writer)
+            };
+            started(db, &EntryWriter::Agent)?;
+            let id = crate::config::id();
+            db.put_attempt_fixture(&json!({
+                "id": id, "nodeId": node, "runId": person, "createdAt": now(), "released": true,
+            }))?;
+            let attempt = db.attempt(&id)?.unwrap();
+            crate::admission_priority::record_start(db, &attempt)?;
+            started(db, &EntryWriter::Person("alice".into()))?;
+            assert_eq!(order(db)?, people);
+            // Without its record, as after an update, the current class decides.
+            db.delete(&format!("node-last-start:{}", attempt.node_id))?;
+            assert_eq!(order(db)?, owed);
+            db.put_attempt_fixture(&json!({
+                "nodeId": node, "runId": "task", "createdAt": now() + 1, "released": true,
             }))?;
             assert_eq!(order(db)?, people);
 

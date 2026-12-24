@@ -1024,11 +1024,10 @@ impl Snapshot {
         )
     }
 
-    /// Only people take the reserve ahead of a node with room outside of it.
+    /// Whether `node` has room outside its reserve. A turn that may use the reserve still
+    /// prefers such a node.
     fn spare(&self, node: &Value) -> bool {
-        !self.claims.turn.person()
-            || self.fleet().free_slots(node)
-                > crate::admission_priority::reserve(slot_capacity(node))
+        self.fleet().free_slots(node) > crate::admission_priority::reserve(slot_capacity(node))
     }
 
     fn priority(&self, node: &Value) -> usize {
@@ -2390,6 +2389,7 @@ fn admit(
         lease_duration_ms: None,
     };
     db.save_attempt(&record)?;
+    crate::admission_priority::record_start(db, &record)?;
     db.put("node-volumes", &volume)?;
     if let Some(charge) = best.staging_charge {
         super::disk_capacity::reserve_stage(db, attempt, id, charge)?;

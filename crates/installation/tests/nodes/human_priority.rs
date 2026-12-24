@@ -198,6 +198,24 @@ async fn overdue_background_work_gets_a_bounded_share_while_people_keep_writing(
 }
 
 #[tokio::test]
+async fn overdue_background_work_prefers_a_free_node_to_the_reserve() {
+    let fleet = Fleet::new(4).await;
+    for _ in 0..3 {
+        let run = fleet.on(fleet.person().await, &fleet.titan).await;
+        fleet.reserve(&run).await.unwrap();
+    }
+    let run = fleet.background().await;
+    fleet.waiting_since(&run, now() - ELEVEN_MINUTES).await;
+    assert_eq!(fleet.reserve(&run).await.unwrap().1, fleet.desk);
+    // Each node remembers the class of the turn that took its last slot.
+    let store = &fleet.owner.service.store;
+    for (node, person) in [(&fleet.titan, true), (&fleet.desk, false)] {
+        let start = store.kv(&format!("node-last-start:{node}")).await.unwrap();
+        assert_eq!(start.unwrap()["person"], person);
+    }
+}
+
+#[tokio::test]
 async fn an_exclusive_reservation_still_closes_the_node_to_people() {
     let fleet = Fleet::new(8).await;
     let mut reservation: Reservation = serde_json::from_value(json!({

@@ -67,16 +67,18 @@ transaction as the slot count, so concurrent admissions cannot both take it.
 
 A turn that goes first because of its deadline may also use the reserve.
 
-New conversations of people prefer a node with room outside its reserve, because an
-environment that already exists on a node has nowhere else to go. An explicit
-choice of node still comes first.
+A new environment goes to a node with room outside its reserve when there is one, even
+for a turn that may use the reserve, because an environment that already exists on a node
+has nowhere else to go. An explicit choice of node still comes first.
 
 ### Background work is not starved
 
 After waiting ten minutes, a background turn may take a reserved slot while background
 work holds fewer than `max(1, slots / 4)` slots of that node. It also passes ahead of
 people there, unless a background turn was the last to start on that node. The two
-take turns, so that neither keeps a single slot from the other. A turn that could start on
+take turns, so that neither keeps a single slot from the other. Admission records the
+class of the turn that takes a slot, since its conversation may wait again with a turn of
+the other class. A turn that could start on
 several nodes passes ahead only if the one it would take now owes it that turn.
 
 Agents that run as processes of the host, as in development, have no reserve and no

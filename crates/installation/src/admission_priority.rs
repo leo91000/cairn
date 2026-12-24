@@ -12,7 +12,7 @@ use crate::{
     validation::text,
 };
 use rusqlite::{OptionalExtension, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{cell::Cell, collections::HashMap};
 
 /// Background work that waited this long gets its guaranteed share of a node, even while
@@ -25,6 +25,9 @@ const EXPIRY_MARGIN_MS: i64 = 5 * 60_000;
 
 /// Outlives any turn that can still start from the message.
 const PLUGIN_PERSON_TTL_MS: i64 = 30 * 86_400_000;
+
+/// Drops the record of a node that no longer takes work.
+const LAST_START_TTL_MS: i64 = 30 * 86_400_000;
 
 /// Whether a person wrote the message that entry `w` attests. `?1` is the current time.
 macro_rules! by_person {
@@ -308,6 +311,34 @@ impl Claims {
     }
 }
 
+fn last_start_key(node: &str) -> String {
+    format!("node-last-start:{node}")
+}
+
+/// Records the class of the turn that takes a slot. Its conversation may already wait with
+/// a turn of the other class when the next one is chosen.
+pub(crate) fn record_start(db: &Db<'_>, attempt: &Attempt) -> Result<()> {
+    let person = Turn::of(db, &attempt.run_id)?.person;
+    db.set(
+        &last_start_key(&attempt.node_id),
+        &json!({ "attemptId": attempt.id, "person": person }),
+        Some(now() + LAST_START_TTL_MS),
+    )
+}
+
+/// Whether a person's turn was the last to start on `node`, or none did.
+fn person_started_last(db: &Db<'_>, node: &str, attempts: &[Attempt]) -> Result<bool> {
+    // The most recent attempt comes first.
+    let Some(last) = attempts.iter().find(|attempt| attempt.node_id == node) else {
+        return Ok(true);
+    };
+    match db.kv(&last_start_key(node))? {
+        Some(start) if start["attemptId"] == last.id => Ok(start["person"] == true),
+        // An older version admitted it, or the record expired.
+        _ => Ok(Turn::of(db, &last.run_id)?.person),
+    }
+}
+
 /// Active attempts of background turns on each node.
 fn background_attempts(db: &Db<'_>, attempts: &[Attempt]) -> Result<HashMap<String, u64>> {
     let mut nodes = HashMap::new();
@@ -348,13 +379,7 @@ impl Owed {
         for (node, capacity) in placement::nodes_with_room(db, &attempts, configured)? {
             let id = text(&node, "id");
             let below = background.get(id).copied().unwrap_or(0) < guaranteed(capacity);
-            // The most recent attempt comes first.
-            let last = attempts.iter().find(|attempt| attempt.node_id == id);
-            let person_was_last = match last {
-                Some(last) => Turn::of(db, &last.run_id)?.person,
-                None => true,
-            };
-            if below && person_was_last {
+            if below && person_started_last(db, id, &attempts)? {
                 nodes.push(node);
             } else {
                 others.push(node);
@@ -447,7 +472,6 @@ mod tests {
         run_status::RunStatus,
         worker::checkpoint::RunCheckpoint,
     };
-    use serde_json::json;
 
     fn turn(person: bool, waited: i64) -> Turn {
         let since = now() - waited;
