@@ -33,6 +33,7 @@ use crate::{
     validation::text,
 };
 use cairn_contracts::EventKind;
+use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -51,6 +52,16 @@ const SUMMARY_LIMIT: usize = 100_000;
 #[cfg(test)]
 #[path = "launch_stream_tests.rs"]
 mod stream_tests;
+
+/// Boxes a large future outside its caller's frame. A debug build constructs the
+/// future on the stack first, and a caller that did it would keep that space
+/// while the future runs: nested turns would then exhaust a worker's stack.
+fn boxed<'f, F>(build: impl FnOnce() -> F) -> BoxFuture<'f, F::Output>
+where
+    F: Future + Send + 'f,
+{
+    Box::pin(build())
+}
 
 /// Runs `run` until it finishes, retrying on another account when usage runs out.
 pub(super) async fn execute(
@@ -112,9 +123,7 @@ async fn execute_inner(
         timing.next("session_lookup");
         let resume = execution.resume_session(&workspace).await?;
         timing.finish();
-        execution
-            .run_turns(workspace, resume, ResumeWindow::default())
-            .await
+        boxed(|| execution.run_turns(workspace, resume, ResumeWindow::default())).await
     }
     .await;
     execution.release_reservation().await?;
@@ -642,7 +651,7 @@ impl Execution<'_> {
         resume: Option<String>,
         mut window: ResumeWindow,
     ) -> Result<()> {
-        let result = self.follow_turns(&mut workspace, resume, &mut window).await;
+        let result = boxed(|| self.follow_turns(&mut workspace, resume, &mut window)).await;
         match result {
             Err(error) if self.checkpoint.took_idle() && self.return_unsent(&error).await? => {
                 Ok(())
@@ -660,22 +669,24 @@ impl Execution<'_> {
         let mut log_total = 0;
         let mut replacing_account = false;
         loop {
-            match Box::pin(self.attempt(
-                workspace,
-                resume.as_deref(),
-                &mut log_total,
-                replacing_account,
-                window,
-            ))
+            match boxed(|| {
+                self.attempt(
+                    workspace,
+                    resume.as_deref(),
+                    &mut log_total,
+                    replacing_account,
+                    window,
+                )
+            })
             .await?
             {
                 Attempt::Reprepare => {
                     self.discard_preparation().await?;
                     if self.retained {
-                        self.prepare_retained_workspace(workspace).await?;
+                        boxed(|| self.prepare_retained_workspace(workspace)).await?;
                     } else {
                         let mut retry = Operation::new("agent_prepare", &self.id, "access");
-                        *workspace = self.prepare_workspace(true, &mut retry).await?;
+                        *workspace = boxed(|| self.prepare_workspace(true, &mut retry)).await?;
                         retry.finish();
                     }
                 }
@@ -689,7 +700,7 @@ impl Execution<'_> {
                     };
                     replacing_account = false;
                     self.checkpoint.set_took_idle(false);
-                    if !Box::pin(self.wait_for_next_turn(workspace, window)).await? {
+                    if !boxed(|| self.wait_for_next_turn(workspace, window)).await? {
                         return Ok(());
                     }
                     resume = self.resume_session(workspace).await?;

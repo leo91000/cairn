@@ -1697,6 +1697,28 @@ async fn consecutive_messages_of_one_person_keep_the_same_identity() {
         crate::config::id(),
         crate::config::id(),
     );
+    service
+        .skills
+        .save(
+            "checks",
+            "---\nname: checks\ndescription: Run the checks\n---\nRun them.",
+            None,
+        )
+        .await
+        .unwrap();
+    let path = root.path().join("project");
+    std::fs::create_dir(&path).unwrap();
+    let project = cairn_contracts::Project {
+        id: cairn_contracts::ProjectId(uuid::Uuid::new_v4()),
+        settings: serde_json::from_value(json!({
+            "name": "Fixture", "path": path, "sourceMode": "remote", "baseBranch": "main",
+        }))
+        .unwrap(),
+        origin: "https://example.test/repo.git".into(),
+        source: None,
+        revision: crate::config::id(),
+        created_at: now(),
+    };
     let (first, second, node_id) = (person.clone(), other.clone(), node.clone());
     service
         .store
@@ -1721,6 +1743,7 @@ async fn consecutive_messages_of_one_person_keep_the_same_identity() {
             agent.settings.access.backend = serde_json::from_value(json!("native"))?;
             agent.settings.access.nodes = Some(vec![node_id.clone()]);
             db.save_agent(&agent)?;
+            db.save_project(&project, None)?;
             Ok(())
         })
         .await
@@ -1774,6 +1797,8 @@ async fn consecutive_messages_of_one_person_keep_the_same_identity() {
     let send = |text: &str| json!({ "id": crate::config::id(), "text": text });
     let initial = turn(&person, send("First")).await;
     assert_eq!(initial["nativePrincipals"], json!([person]));
+    assert_eq!(initial["snapshot"]["skills"][0]["name"], "checks");
+    assert_eq!(initial["snapshot"]["projects"][0]["name"], "Fixture");
     let next = turn(&person, send("Second")).await;
     assert_ne!(initial["chatExecution"], next["chatExecution"]);
     assert_eq!(idle::identity(&initial), idle::identity(&next));
