@@ -136,7 +136,9 @@ budget = min(18 GiB, max(room / 4, min(2.25 GiB, room / 2)))
 - **Background work.** Builds, refreshes and preloads replace superseded archives
   only. When current archives do not all fit, those of the least recently used
   projects stay out instead of taking turns. A project whose new revision is being
-  built keeps its place for an hour, even if the first build fails.
+  built keeps its place for an hour, even if the first build fails. When nothing is
+  free beyond the reserve, only such a replacement is built. It may use 2.25 GiB, and
+  half of the free space for its checkout.
 - **Pins.** An archive that a run still links is never evicted. A start is not
   charged for it either, since evicting it would free nothing. Background work is
   charged for it only while it is current, because it then stays after the run.
@@ -163,7 +165,9 @@ them are while the node is paused. A node removes a replaced archive after an ho
 which no run used it.
 
 Markers and indexes of projects that no longer exist go after a day without use. Losing
-any of these files changes only what is evicted first.
+a marker or `node-catalog` changes only the order of eviction, and which archives give
+way to a preload. Without its index, an archive on the manager is deleted, and the
+project is cloned again.
 
 Each manager checkout logs `project_archive_checkout` and each eviction logs
 `project_archive_eviction` under the `cairn_performance` target, with bytes and

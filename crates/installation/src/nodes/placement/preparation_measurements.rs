@@ -76,10 +76,15 @@ fn tree(path: &Path) -> (u64, u64) {
 }
 
 fn written() -> u64 {
+    storage_io("write_bytes: ")
+}
+
+/// Bytes this process and its reaped children moved to or from storage.
+fn storage_io(field: &str) -> u64 {
     std::fs::read_to_string("/proc/self/io")
         .unwrap()
         .lines()
-        .find_map(|line| line.strip_prefix("write_bytes: "))
+        .find_map(|line| line.strip_prefix(field))
         .unwrap()
         .parse()
         .unwrap()
@@ -377,9 +382,11 @@ async fn measure_project_archive_retention() {
         }
         std::fs::write("/proc/self/clear_refs", "5").unwrap();
         let (before, cpu, started) = (written(), cpu_ms(), Instant::now());
+        let read = storage_io("read_bytes: ");
         let sample = start(s.clone(), project.clone()).await;
         let elapsed = started.elapsed();
         let (cpu, dirtied) = (cpu_ms() - cpu, written() - before);
+        let read = storage_io("read_bytes: ") - read;
 
         let archive = cache.join(format!("{}.zip", sample.archive));
         let bytes = std::fs::metadata(archive).map_or(0, |file| file.len());
@@ -396,7 +403,7 @@ async fn measure_project_archive_retention() {
             "{}",
             json!({
                 "step": step, "hit": hit, "wallMs": ms(elapsed), "processCpuMs": cpu,
-                "processWriteBytes": dirtied, "archiveBytes": bytes,
+                "processReadBytes": read, "processWriteBytes": dirtied, "archiveBytes": bytes,
                 "peakMemoryKiB": peak_memory(), "cacheAllocatedBytes": tree_bytes(&cache),
             })
         );

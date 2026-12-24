@@ -448,10 +448,37 @@ async fn a_node_gives_up_replaced_archives_first_whichever_process_asks() {
     assert_eq!(superseded(&inventory), 1);
     // It makes way for others, but nothing replaced it.
     assert!(!inventory.holds_replaced(Duration::ZERO));
+    // Its successor does, even after such an absence.
+    follow(&[offer("a", "a-new"), offer("b", "b-new")]).await;
+    let inventory = cache.inventory().await;
+    assert_eq!(inventory.remove_replaced(hours(1)).await.unwrap(), 0);
+    let file = std::fs::read_to_string(directory.join("node-catalog")).unwrap();
+    assert!(file.contains(r#""replaced":{"b":"#));
+    let removed = inventory.remove_replaced(Duration::ZERO).await;
+    assert_eq!(removed.unwrap(), GIB);
+    assert_eq!(cache.names(), ["a-new"]);
 
     // A damaged record proves nothing.
     std::fs::write(directory.join("node-catalog"), b"{").unwrap();
     assert_eq!(superseded(&cache.inventory().await), 0);
+}
+
+#[test]
+fn earlier_nodes_are_only_offered_what_their_fixed_cache_holds() {
+    let mut offers = [("a", LARGE), ("b", SMALL), ("c", 30 * MIB)].map(|(name, bytes)| {
+        let mut offer = offer(name, name);
+        offer.archive.bytes = bytes;
+        offer
+    });
+    let names = |mut offers: Vec<Offer>| {
+        crate::project_archives::limit_to_fixed_cache(&mut offers);
+        let names = offers.into_iter().map(|offer| offer.archive.hash);
+        names.collect::<Vec<_>>()
+    };
+    // The most recently used come first; "b" would push "a" out.
+    assert_eq!(names(offers.to_vec()), ["a", "c"]);
+    offers.reverse();
+    assert_eq!(names(offers.to_vec()), ["c", "b"]);
 }
 
 #[tokio::test]

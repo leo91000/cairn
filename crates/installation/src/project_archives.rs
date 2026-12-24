@@ -21,7 +21,7 @@ pub(crate) use node::{abandon_stage, prefetch, stage, stop_prefetch};
 pub(crate) use seed::{is_pin, is_pinned_path, materialize, materialize_all, pinned_payload};
 
 use crate::error::{Error, Result};
-use retention::{Budget, Inventory};
+use retention::{Budget, Inventory, Space};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -257,6 +257,22 @@ async fn clean_interrupted_downloads(root: &Path) -> Result<u64> {
         }
     }
     Ok(freed)
+}
+
+/// Sent with a catalogue request by nodes that size their cache themselves.
+pub(crate) const ADAPTIVE_CACHE: &str = "adaptiveCache";
+
+/// Earlier nodes keep 2 GiB and evict the oldest archive for each preload, current
+/// or not. Offered more, they would download it all again on every request.
+pub(crate) fn limit_to_fixed_cache(offers: &mut Vec<Offer>) {
+    let mut room = MAX_ARCHIVE_BYTES;
+    offers.retain(|offer| {
+        let fits = offer.archive.bytes <= room;
+        if fits {
+            room -= offer.archive.bytes;
+        }
+        fits
+    });
 }
 
 /// What `reclaim_archives` could take from the archive cache. Archives pinned by

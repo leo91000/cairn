@@ -675,7 +675,7 @@ async fn warm_archives(
                         .map_err(Error::internal)?,
                 )
                 .bearer_auth(&token)
-                .json(&json!({}))
+                .json(&json!({ crate::project_archives::ADAPTIVE_CACHE: true }))
                 .send()
                 .await
                 .map_err(|_| Error::unavailable("Controller configuration transport failed."))?

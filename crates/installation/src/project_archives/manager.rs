@@ -125,7 +125,7 @@ async fn build_authorized(
     let inventory = Inventory::of_manager(&config.data_dir)
         .await?
         .replacing(&descriptor.key, &target);
-    let budget = inventory.budget(retention::manager_usable(&root)?);
+    let budget = inventory.budget(retention::manager_space(&root)?.usable);
     inventory.admit_foreground(&target, bytes, budget).await?;
     recheck().await?;
     tokio::fs::rename(temp.path(), target).await?;
@@ -260,6 +260,10 @@ pub(crate) async fn checkout(
         }
     }
     let previous = latest(config, project).await.unwrap_or_default();
+    let previous = previous.or_else(|| {
+        let index = format!("{}.json", key(project));
+        retention::retired(&config.data_dir.join("project-archives").join(index))
+    });
     Box::pin(remote.checkout(target, previous.as_ref(), recheck)).await?;
     recheck().await?;
     let actual = crate::project_git::revision(target, config).await?;
@@ -539,6 +543,9 @@ struct Maintenance {
     /// Replaces the budget that follows free space.
     #[cfg(test)]
     capacity: Option<u64>,
+    /// Replaces the free space of the disk.
+    #[cfg(test)]
+    space: Option<Space>,
     // No complete descriptor exists for a ZIP that hit the encoder limit.
     // Keep at most one such identity per registered project in this worker.
     oversized: HashMap<String, (String, String)>,
@@ -551,6 +558,8 @@ impl Maintenance {
         Self {
             #[cfg(test)]
             capacity: None,
+            #[cfg(test)]
+            space: None,
             oversized: HashMap::new(),
             #[cfg(test)]
             packing: None,
@@ -561,6 +570,11 @@ impl Maintenance {
     fn fixed(capacity: u64) -> Self {
         Self {
             capacity: Some(capacity),
+            // Whatever the machine that runs the tests has.
+            space: Some(Space {
+                free: u64::MAX,
+                usable: u64::MAX,
+            }),
             ..Self::new()
         }
     }
@@ -575,28 +589,62 @@ impl Maintenance {
         MAX_ARCHIVE_BYTES
     }
 
-    fn budget(&self, root: &Path, inventory: &Inventory) -> Result<Budget> {
+    fn space(&self, root: &Path) -> Result<Space> {
+        #[cfg(test)]
+        if let Some(space) = self.space {
+            return Ok(space);
+        }
+        retention::manager_space(root)
+    }
+
+    /// The budget for a build that takes the place of `replaced`, if any. Like a
+    /// start, it may use the floor however full the disk is.
+    fn budget(
+        &self,
+        root: &Path,
+        inventory: &Inventory,
+        replaced: Option<&Archive>,
+    ) -> Result<Budget> {
         #[cfg(test)]
         if let Some(capacity) = self.capacity {
             return Ok(Budget::fixed(capacity));
         }
-        Ok(inventory.budget(retention::manager_usable(root)?))
+        let budget = inventory.budget(self.space(root)?.usable);
+        Ok(if replaced.is_some_and(|old| old.path(root).exists()) {
+            budget.at_least(Budget::floor())
+        } else {
+            budget
+        })
     }
 }
 
-/// Whether a speculative build of a version of known size is worth starting.
-async fn worth_building(root: &Path, state: &Maintenance, known: Option<&Archive>) -> Result<bool> {
-    let Some(archive) = known else {
+/// Whether a speculative build is worth starting. Its size is estimated from the
+/// `evicted` version of the same revision, or from the `replaced` revision.
+async fn worth_building(
+    root: &Path,
+    state: &Maintenance,
+    evicted: Option<&Archive>,
+    replaced: Option<&Archive>,
+) -> Result<bool> {
+    let space = state.space(root)?;
+    let Some(archive) = evicted.or(replaced) else {
         // Its size is unknown. Leave a disk without spare space to running work.
-        return Ok(retention::manager_usable(root)? > 0);
+        return Ok(space.usable > 0);
     };
-    let inventory = Inventory::of_manager(root).await?;
+    let target = archive.path(root);
+    let inventory = Inventory::of_manager(root)
+        .await?
+        .replacing(&archive.key, Path::new(""));
     // The build holds a whole checkout beside its archive.
     let scratch = archive.bytes.saturating_add(archive.logical_bytes);
-    Ok(
-        inventory.background_fits(archive.bytes, state.budget(root, &inventory)?)
-            && scratch <= retention::manager_usable(root)?,
-    )
+    // Without its successor, an active project would be cloned on its next start.
+    let room = if replaced.is_some() && target.exists() {
+        space.usable.max(space.free / 2)
+    } else {
+        space.usable
+    };
+    let budget = state.budget(root, &inventory, replaced)?;
+    Ok(scratch <= room && inventory.background_fits(archive.bytes, budget))
 }
 
 async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Result<()> {
@@ -707,9 +755,13 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
     }
     state.oversized.remove(&project_key);
 
+    if previous.is_none() && retired.is_none() {
+        // An earlier build of this revision did not finish.
+        retired = retention::retired(&index);
+    }
     // Eviction keeps the last measured size. Retry only when it could fit, even
     // across a manager restart.
-    if !worth_building(data, state, previous.as_ref()).await? {
+    if !worth_building(data, state, previous.as_ref(), retired.as_ref()).await? {
         return Ok(());
     }
 
@@ -799,7 +851,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
     let inventory = Inventory::of_manager(data)
         .await?
         .replacing(&descriptor.key, &descriptor.path(data));
-    let budget = state.budget(data, &inventory)?;
+    let budget = state.budget(data, &inventory, retired.as_ref())?;
     if inventory.background_fits(bytes, budget) {
         inventory.admit_background(bytes, budget).await?;
         retention::date(
@@ -832,7 +884,7 @@ async fn tidy(s: &Service, registered: &HashSet<String>) -> Result<()> {
     let inventory = Inventory::of_manager(data).await?;
     inventory.remove_superseded().await?;
     let inventory = Inventory::of_manager(data).await?;
-    let budget = inventory.budget(retention::manager_usable(data)?);
+    let budget = inventory.budget(retention::manager_space(data)?.usable);
     inventory.trim(budget).await?;
     Ok(())
 }
@@ -1031,6 +1083,40 @@ mod tests {
         assert_ne!(first[0].hash, second[0].hash);
         assert!(available(data, &second).await.unwrap());
         assert!(available(data, &first).await.unwrap());
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_push_is_prepared_in_the_place_of_the_previous_archive_on_a_full_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("only");
+        let project = repository(&s, &path, 1).await;
+        let data = &s.config.data_dir;
+        let first = sweep(&s, std::slice::from_ref(&project), 1024 * 1024).await;
+        git(&path, &["commit", "--allow-empty", "-m", "move"]);
+
+        // Nothing is free beyond the reserve, and the checkout does not even fit.
+        let mut full = Maintenance::new();
+        full.space = Some(Space { free: 1, usable: 0 });
+        refresh(&s, &project, &mut full).await.unwrap();
+        assert!(latest(&s.config, &project).await.unwrap().is_none());
+        assert!(first[0].path(data).exists());
+
+        // Also after an earlier pass that could not build it.
+        full.space = Some(Space {
+            free: 1024 * 1024 * 1024,
+            usable: 0,
+        });
+        refresh(&s, &project, &mut full).await.unwrap();
+        let second = latest(&s.config, &project).await.unwrap().unwrap();
+        assert_ne!(first[0].hash, second.hash);
+        assert!(available(data, &[second]).await.unwrap());
+
+        // Without a previous archive, the reserve stays for running work.
+        let other = repository(&s, &root.path().join("other"), 2).await;
+        refresh(&s, &other, &mut full).await.unwrap();
+        assert!(latest(&s.config, &other).await.unwrap().is_none());
         s.shutdown.cancel();
     }
 
@@ -1558,18 +1644,27 @@ mod tests {
         assert_eq!(sweep(&s, &projects, 2 * capacity).await, expanded);
 
         // Change just the actual Git origin, keeping both the project key
-        // and commit fixed. An oversized replacement must retire the offer.
+        // and commit fixed. Without room for a replacement of the same size, the
+        // offer is still withdrawn, and nothing is cloned to find that out.
         let mirror = root.path().join("mirror");
         git(&third, &["clone", "--bare", ".", mirror.to_str().unwrap()]);
         git(
             &third,
             &["remote", "set-url", "origin", mirror.to_str().unwrap()],
         );
-        let deferred = sweep(&s, &projects, capacity).await;
-        assert_eq!(deferred[2].revision, expanded[2].revision);
-        assert_ne!(deferred[2].origin_hash, expanded[2].origin_hash);
-        assert!(!available(data, &deferred[2..]).await.unwrap());
-        assert_eq!(sweep(&s, &projects, capacity).await, deferred);
+        std::fs::remove_dir(&staging).unwrap();
+        let mut state = Maintenance::fixed(capacity);
+        for _ in 0..2 {
+            refresh(&s, &projects[2], &mut state).await.unwrap();
+            assert!(latest(&s.config, &projects[2]).await.unwrap().is_none());
+            assert!(!staging.exists());
+        }
+
+        // With enough room again, the new origin gets its archive.
+        let replaced = sweep(&s, &projects, 2 * capacity).await;
+        assert_eq!(replaced[2].revision, expanded[2].revision);
+        assert_ne!(replaced[2].origin_hash, expanded[2].origin_hash);
+        assert!(available(data, &replaced).await.unwrap());
         s.shutdown.cancel();
     }
 

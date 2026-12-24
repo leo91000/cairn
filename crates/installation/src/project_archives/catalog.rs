@@ -15,10 +15,17 @@ use std::{
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Catalog {
-    /// Hash of each project's current archive.
-    current: BTreeMap<String, String>,
+    /// The last archive offered for each project.
+    current: BTreeMap<String, Current>,
     /// Archives that a newer one of their project replaced, and when.
     replaced: BTreeMap<String, SystemTime>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Current {
+    hash: String,
+    /// Whether the last catalogue still had it.
+    offered: bool,
 }
 
 impl Catalog {
@@ -45,27 +52,27 @@ impl Catalog {
         }
         let known = Self::load(directory);
         let mut catalog = known.clone().unwrap_or_default();
-        let offered = offers
-            .iter()
-            .map(|offer| offer.archive.project_id.as_str())
-            .collect::<HashSet<_>>();
-        // Until it is used again, a project that left for good only needs its
-        // archive for as long as an active one would.
-        catalog.current.retain(|project, hash| {
-            offered.contains(project.as_str()) || idle.get(hash).is_some_and(|idle| *idle < ACTIVE)
-        });
+        // Remembered while it is cached, so that its successor is recognised.
+        catalog
+            .current
+            .retain(|_, last| idle.contains_key(&last.hash));
+        for last in catalog.current.values_mut() {
+            last.offered = false;
+        }
         for Offer { archive, .. } in offers {
-            let previous = catalog
-                .current
-                .insert(archive.project_id.clone(), archive.hash.clone());
-            if let Some(previous) = previous.filter(|previous| *previous != archive.hash) {
-                catalog.replaced.insert(previous, SystemTime::now());
+            let next = Current {
+                hash: archive.hash.clone(),
+                offered: true,
+            };
+            let previous = catalog.current.insert(archive.project_id.clone(), next);
+            if let Some(previous) = previous.filter(|previous| previous.hash != archive.hash) {
+                catalog.replaced.insert(previous.hash, SystemTime::now());
             }
         }
-        let current = catalog.current.values().collect::<HashSet<_>>();
-        catalog
-            .replaced
-            .retain(|hash, _| idle.contains_key(hash) && !current.contains(hash));
+        let current = &catalog.current;
+        catalog.replaced.retain(|hash, _| {
+            idle.contains_key(hash) && !current.values().any(|current| current.hash == *hash)
+        });
         if known.as_ref() != Some(&catalog) {
             crate::skills::atomic_write(&Self::path(directory), &serde_json::to_vec(&catalog)?)
                 .await?;
@@ -73,11 +80,11 @@ impl Catalog {
         Ok(())
     }
 
-    /// Whether another archive replaced this one, or no project has needed it for
-    /// a day. Runs may use archives that the catalogue never offered.
+    /// Whether another archive replaced this one, or it is no longer offered and
+    /// nothing has used it for a day. Runs may use archives never offered here.
     pub(super) fn obsolete(&self, hash: &str, idle: Duration) -> bool {
-        !self.current.values().any(|current| current == hash)
-            && (self.replaced.contains_key(hash) || idle >= ACTIVE)
+        let offered = |current: &Current| current.offered && current.hash == hash;
+        !self.current.values().any(offered) && (self.replaced.contains_key(hash) || idle >= ACTIVE)
     }
 
     /// Time since a newer archive replaced this one.
@@ -93,11 +100,12 @@ impl Catalog {
             .current
             .iter()
             .filter(|(project, _)| !own(project))
-            .map(|(_, hash)| hash)
+            .map(|(_, current)| &current.hash)
             .chain(wanted.iter().map(|archive| &archive.hash))
             .collect::<HashSet<_>>();
         self.current
             .values()
+            .map(|current| &current.hash)
             .filter(|hash| !kept.contains(hash))
             .cloned()
             .collect()

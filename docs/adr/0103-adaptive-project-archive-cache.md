@@ -33,8 +33,9 @@ rebuild and download loops, whatever the budget.
 
 A start may always use 2.25 GiB, so a full disk makes it no worse than before. The
 cache in turn yields to work that lacks space: down to that floor when a start waits,
-and entirely if that is not enough. It yields only what helps. An installed node keeps
-its native pool on another filesystem, where evicting archives frees the node's disk
+and entirely if that is not enough. Down to the floor it yields without knowing the
+need, so a start that also waits for other runs can cost an archive in vain. Below the
+floor it yields only what covers the need. An installed node keeps its native pool on another filesystem, where evicting archives frees the node's disk
 budget but no pool space.
 
 The last use is stored as file times beside the archives, and a node also records the
@@ -55,7 +56,8 @@ an archive or pausing the node also causes it.
   project that outgrows it is not cached at all. That limit also bounds placement and
   transfers, so raising it is a separate decision.
 - A manager and nodes of different versions keep working together. Without a last use
-  in the catalogue, a node orders archives by its own uses.
+  in the catalogue, a node orders archives by its own uses. A node announces that it
+  sizes its own cache; the manager offers others only what fits their fixed 2 GiB.
 
 ## Alternatives rejected
 

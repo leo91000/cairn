@@ -45,7 +45,7 @@ impl Budget {
         Self(bytes)
     }
 
-    fn at_least(self, other: Self) -> Self {
+    pub(super) fn at_least(self, other: Self) -> Self {
         Self(self.0.max(other.0))
     }
 
@@ -532,6 +532,12 @@ pub(super) fn retire(index: &Path) -> Result<()> {
     Ok(std::fs::rename(index, index.with_extension("retired"))?)
 }
 
+/// The archive that `retire` withdrew and nothing has replaced yet.
+pub(super) fn retired(index: &Path) -> Option<Archive> {
+    let recorded = std::fs::read(index.with_extension("retired")).ok()?;
+    serde_json::from_slice(&recorded).ok()
+}
+
 /// The project has published its new archive, or will not have one.
 pub(super) fn settle(index: &Path) {
     if let Err(error) = std::fs::remove_file(index.with_extension("retired"))
@@ -607,10 +613,18 @@ pub(super) async fn forget_projects(root: &Path, registered: &HashSet<String>) -
     .map_err(Error::internal)?
 }
 
-/// Free space on the manager's disk beyond what running work should keep.
-pub(super) fn manager_usable(root: &Path) -> Result<u64> {
+/// Free space on the manager's disk.
+#[derive(Clone, Copy)]
+pub(super) struct Space {
+    pub free: u64,
+    /// The part beyond what running work should keep.
+    pub usable: u64,
+}
+
+pub(super) fn manager_space(root: &Path) -> Result<Space> {
     let (total, free) = crate::storage::policy::physical_space(root)?;
-    Ok(beyond_reserve(total, free))
+    let usable = beyond_reserve(total, free);
+    Ok(Space { free, usable })
 }
 
 /// A native node may share this disk and keeps the same reserve for its own work.
