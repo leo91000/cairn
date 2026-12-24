@@ -448,6 +448,11 @@ function togglePanel(trigger: HTMLElement) {
   }
 }
 
+function uncoverSide() {
+  if (fileBeside.value)
+    activity.value?.closeFiles()
+}
+
 watch(sideOpen, (open) => {
   if (open) {
     if (fileBeside.value)
@@ -902,6 +907,7 @@ const held = computed(() => !!detail.value?.paused && !resumesOnSend.value)
 const writing = ref(false)
 // A question open in the composer's place hides it, with its draft untouched.
 const questionPlaced = ref(false)
+const questionCard = ref<InstanceType<typeof ChatQuestions>>()
 let readingRevision = 0
 const canFoldComposer = computed(() => !!detail.value && timeline.value.length > 0
   && !readOnly.value && !noAgent.value && !editing.value && !held.value && !pending.value.length
@@ -1818,7 +1824,9 @@ function edit(message: ChatMessage) {
   reasoning.value = message.reasoning || ''
   planning.value = message.plan === true
   speed.value = message.speed || ''
-  textarea.value?.focus()
+  // The message to edit is in the composer, which an open question may hide.
+  questionCard.value?.setAside()
+  void nextTick(() => textarea.value?.focus())
 }
 
 // A turn that failed or stopped returns the messages it never delivered to the person who wrote
@@ -2126,6 +2134,7 @@ function key(event: KeyboardEvent) {
         :provider="detail.provider"
         :docked="docked"
         :covered="fileBeside"
+        @show="uncoverSide"
         @back="backToPanel"
         @close="closePanel"
         @reveal="revealSideReply"
@@ -2385,6 +2394,7 @@ function key(event: KeyboardEvent) {
             </UiNotice>
             <ChatQuestions
               v-if="detail"
+              ref="questionCard"
               :questions="detail.questions || []"
               :active="active"
               :suspended="suspended"

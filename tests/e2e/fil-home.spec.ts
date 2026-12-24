@@ -62,7 +62,7 @@ test('the home page answers a plain question in place and leads to what comes ne
   await page.keyboard.press('Enter')
   await expect.poll(() => workspace.service.questions.list(asks.id)[0].status).toBe('answered')
   await expect(card).toHaveCount(0, { timeout: 30000 })
-  await expect(planning).toBeVisible()
+  await expect(planning).toBeFocused()
 
   await planning.getByRole('link', { name: 'Answer', exact: true }).click()
   await expect(page).toHaveURL(/\/chats\//)

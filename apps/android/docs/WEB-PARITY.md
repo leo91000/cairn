@@ -1647,7 +1647,7 @@ coverage used, not a claim that every production account/provider was exercised.
 - On wide web screens, the column beside the rail lists the settings sections while Settings is open, and the Space while its pages are, with Integrations tabs across Connections, Plugins and MCPs. Android selects Espace from the dock or rail and opens Réglages from it, with each destination pushed as its own screen.
 - The web shell offers **Skip to main content** and moves focus into the page
   when a rail link or New conversation is activated by keyboard.
-  Keyboard entry to Integrations starts at the active tab, and **Back to settings**
+  Keyboard entry to Integrations starts at the active tab. On phones, **Back to settings**
   returns keyboard focus to the Integrations link.
 - Web moves focus to the corresponding control when switching between the sidebar
   and phone layouts. Cancelling a search command that would discard a draft returns

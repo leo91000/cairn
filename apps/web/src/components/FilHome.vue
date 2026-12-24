@@ -132,6 +132,17 @@ const wide = computed(() => {
   return keys
 })
 
+// The live list takes an answered card away: its reader goes on to the next one, or to the composer.
+watch(cards, async () => {
+  const card = document.activeElement?.closest<HTMLElement>('[data-home-card]')
+  if (!card)
+    return
+
+  await nextTick()
+  if (!card.isConnected && document.activeElement === document.body)
+    (root.value?.querySelector<HTMLElement>('[data-home-card]') ?? document.querySelector<HTMLElement>('.chat-composer textarea'))?.focus({ preventScroll: true })
+})
+
 // Number keys point at a choice of the focused card, or of the first question; Enter confirms it.
 function pick(event: KeyboardEvent) {
   if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || !/^[1-4]$/.test(event.key)
@@ -208,6 +219,8 @@ function when(at: number) {
           class="flex min-w-0 flex-col rounded-[18px] border border-line bg-surface p-4.5"
           :class="{ 'col-span-full': wide.has(item.key) }"
           :aria-label="item.title"
+          data-home-card
+          tabindex="-1"
           :data-home-question="quick(item)?.options.length ? '' : undefined"
         >
           <header class="flex items-center gap-2.5">

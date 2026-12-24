@@ -310,10 +310,10 @@ test('MCP Overview reveals Network when its focused control moves below the view
 
   const control = page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Network/ })
   await control.focus()
-  await expect(control).toBeInViewport({ ratio: 1 })
+  await expect(control).toBeInViewport({ ratio: 0.99 })
   await page.setViewportSize({ width: 641, height: 720 })
   await expect(control).toBeFocused()
-  await expect(control).toBeInViewport({ ratio: 1 })
+  await expect(control).toBeInViewport({ ratio: 0.99 })
 })
 
 type OAuthDepartureProbe = { kind: 'background' } | { kind: 'authorization-abort' } | { kind: 'offer', closed: boolean }

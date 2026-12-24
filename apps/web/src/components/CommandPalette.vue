@@ -125,7 +125,7 @@ const actions = computed<Command[]>(() => {
       id: 'space',
       group: 'Go to',
       label: 'Go to Space',
-      hint: 'Projects, connections, machines and skills',
+      hint: state.installationRole === 'owner' ? 'Projects, connections, machines and skills' : 'Projects and skills',
       icon: Box,
       keys: ['G', 'P'],
       to: '/projects',

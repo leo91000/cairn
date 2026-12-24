@@ -11,6 +11,7 @@ import {
   nextTick,
   onBeforeUpdate,
   onMounted,
+  onUpdated,
   ref,
   watch,
 } from 'vue'
@@ -159,14 +160,27 @@ const groups = computed(() => {
   return Map.groupBy(matches.reverse(), prompt => day.format(prompt.time))
 })
 
+const root = ref<HTMLElement>()
+let pressed: string | undefined
 // An incoming turn can disable the focused action while the panel stays open.
 onBeforeUpdate(() => {
   const active = document.activeElement
   if (!(active instanceof HTMLButtonElement) || !active.dataset.conversationAction || !active.closest('[data-testid="conversation-panel"]'))
     return
   const next = props.actions.find(item => item.id === active.dataset.conversationAction)
-  if (!next || next.disabled)
+  if (!next || next.disabled) {
+    // An action that stays, such as Pause, is only disabled while it is carried out.
+    pressed = next?.stays ? next.id : undefined
     closeButton.value?.focus()
+  }
+})
+onUpdated(() => {
+  if (!pressed || props.actions.find(item => item.id === pressed)?.disabled)
+    return
+
+  if (document.activeElement === closeButton.value)
+    root.value?.querySelector<HTMLElement>(`[data-conversation-action="${pressed}"]`)?.focus()
+  pressed = undefined
 })
 
 onMounted(() => {
@@ -177,6 +191,7 @@ onMounted(() => {
 
 <template>
   <div
+    ref="root"
     class="conversation-tools flex min-h-0 flex-1 flex-col text-ink"
     data-testid="conversation-panel"
     v-on="swipe"

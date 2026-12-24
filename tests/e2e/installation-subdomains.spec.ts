@@ -1164,7 +1164,7 @@ async function runInstallationSubdomainJourney(
     })
     await page.getByRole('button', { name: 'Open account settings', exact: true }).press('Enter')
     const requestedAccount = new URL((await beaconNavigation).url())
-    expect(requestedAccount.searchParams.get('workspace_return')).toBe(`${hostedOrigin}/chats`)
+    expect(requestedAccount.searchParams.get('workspace_return')).toBe(`${hostedOrigin}/`)
     for (const value of requestedAccount.searchParams.values()) {
       expect(decodeURIComponent(value).replaceAll('+', ' ')).not.toContain(unsent)
       expect(decodeURIComponent(value)).not.toContain('draft=')
@@ -1172,9 +1172,10 @@ async function runInstallationSubdomainJourney(
 
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
     await returnFromAccountWithKeyboard(page.getByRole('link', { name: 'Back to Cairn', exact: true }))
-    await expect(page).toHaveURL(`${hostedOrigin}/chats`)
+    await expect(page).toHaveURL(`${hostedOrigin}/`)
     await expect(composer).toHaveValue(unsent)
     await composer.fill('')
+    await page.goto(`${hostedOrigin}/chats`)
 
     await page.addInitScript((workspaceOrigin) => {
       if (location.origin === workspaceOrigin && localStorage.getItem('test-long-account-visit') === '1') {
@@ -1232,9 +1233,10 @@ async function runInstallationSubdomainJourney(
       await palette.getByRole('combobox', { name: 'Search', exact: true }).fill(privateDraft)
       await palette.getByRole('option', { name: /^Give “/ }).click()
       await expect(composer).toHaveValue(privateDraft)
-      await expect(page).toHaveURL(`${hostedOrigin}/chats`)
 
-      const workspace = `${hostedOrigin}/chats`
+      const workspace = `${hostedOrigin}/`
+      await expect(page).toHaveURL(workspace)
+
       await page.evaluate(() => localStorage.setItem('test-long-account-visit', '1'))
       const id = await openAccountWithDraft(privateDraft, workspace)
       await followDraftReturnLink(privateDraft, id)

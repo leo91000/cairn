@@ -48,6 +48,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   back: []
+  /** Something is asked for here, though a file may cover the panel. */
+  show: []
   /** Follow a side question back to the reply it is about. */
   reveal: [reply: { itemId: string, replyEventId: number | null }]
 }>()
@@ -183,6 +185,7 @@ function openDefault() {
 }
 
 function ask(about: { itemId: string, replyEventId: number | null, quote: string }) {
+  emit('show')
   draftRevision++
   if (!open.value)
     openedFromDefault.value = false
@@ -205,6 +208,7 @@ function show(reply?: {
   replyEventIds: number[]
   opener?: HTMLElement
 }) {
+  emit('show')
   draftRevision++
   if (!open.value)
     openedFromDefault.value = false

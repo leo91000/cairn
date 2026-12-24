@@ -1119,6 +1119,14 @@ test('a file beside the conversation leaves its shortcuts, its files and its pan
   await expect(panel).toBeVisible()
   await expect(row).toBeFocused()
 
+  // Pausing disables the action while it is saved, then gives the keyboard its place back.
+  await panel.getByRole('button', { name: 'Overview', exact: true }).click()
+  await panel.getByRole('button', { name: 'Pause the queue', exact: true }).press('Enter')
+  const resume = panel.getByRole('button', { name: 'Resume the queue', exact: true })
+  await expect(resume).toBeFocused()
+  await resume.press('Enter')
+  await expect(panel.getByRole('button', { name: 'Pause the queue', exact: true })).toBeFocused()
+
   workspace.service.store.event(chat.id, 'item.completed', '', {
     type: 'item.completed',
     item: {
@@ -1145,4 +1153,28 @@ test('a file beside the conversation leaves its shortcuts, its files and its pan
   await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
   await expect(viewer).toHaveCount(0)
   await expect(activity).toBeVisible()
+
+  // A passage asked about while a file covers the side questions brings them forward.
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review it again. fixture:chat-hang' })
+  try {
+    const passage = page.locator('.activity-message .markdown p').filter({ hasText: 'I’ll trace the component boundaries' }).last()
+    const ask = page.getByRole('button', { name: 'Ask about selection' })
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
+    await passage.evaluate(paragraph => document.getSelection()!.selectAllChildren(paragraph))
+    await ask.click()
+    const questions = page.getByRole('dialog', { name: 'Side questions' })
+    await expect(questions).toBeVisible()
+
+    await first.click()
+    await expect(viewer).toBeVisible()
+    await expect(questions).toBeHidden()
+    await passage.evaluate(paragraph => document.getSelection()!.selectAllChildren(paragraph))
+    await ask.click()
+    await expect(viewer).toHaveCount(0)
+    await expect(questions).toBeVisible()
+    await expect(questions.getByRole('textbox')).toBeFocused()
+  }
+  finally {
+    await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
+  }
 })

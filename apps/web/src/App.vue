@@ -214,11 +214,11 @@ function trackConversationPointer(event: PointerEvent) {
 
 const phoneQuery = window.matchMedia('(width <= 640px)')
 const phone = ref(phoneQuery.matches)
-// The agent of the new message on screen, on the home page or in a new conversation.
-const newMessageAgent = computed(() => route.path === '/' && phone.value ? undefined : conversationView.value?.newMessageAgent)
+// The agent of the message being prepared on the home page of a wide window.
+const newMessageAgent = computed(() => route.path === '/' && !phone.value ? conversationView.value?.newMessageAgent : undefined)
 
 async function newConversation(text: string, keyboard: boolean, query?: LocationQueryRaw) {
-  // Words typed in the palette join the message already being prepared, with its files and choices.
+  // On the home page, words typed in the palette join the message being prepared, with its files and choices.
   if (!query && text && newMessageAgent.value) {
     closeNewComposerDialogs()
     conversationView.value?.addWords(text)

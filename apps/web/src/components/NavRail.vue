@@ -43,7 +43,6 @@ interface Place {
   label: string
   icon: IconName
   section: ReturnType<typeof workspaceSection>
-  keys: string
 }
 
 const places: Place[] = [
@@ -52,28 +51,24 @@ const places: Place[] = [
     label: 'Fil',
     icon: Inbox,
     section: 'fil',
-    keys: 'G F',
   },
   {
     to: '/agents',
     label: 'Agents',
     icon: Robot,
     section: 'agents',
-    keys: 'G A',
   },
   {
     to: '/rules',
     label: 'Rules',
     icon: Zap,
     section: 'rules',
-    keys: 'G R',
   },
   {
     to: '/projects',
     label: 'Space',
     icon: Box,
     section: 'space',
-    keys: 'G P',
   },
 ]
 </script>
@@ -117,7 +112,6 @@ const places: Place[] = [
             :aria-description="place.to === '/' && badge ? badgeLabel : undefined"
             :aria-disabled="disabled ? 'true' : undefined"
             :tabindex="disabled ? -1 : undefined"
-            :aria-keyshortcuts="place.keys"
             :data-responsive-nav="place.to"
             @click="disabled ? $event.preventDefault() : actions.followWorkspacePage($event, navigate, place.to)"
           >

@@ -63,8 +63,20 @@ const dialog = ref<HTMLDialogElement>()
 const viewer = ref<HTMLElement>()
 const selected = ref(props.initial ?? '')
 // Beside the conversation, another file can be opened from there.
-watch(() => props.initial, initial => selected.value = initial ?? '')
+watch(() => props.initial, (initial = '') => {
+  if (initial === selected.value)
+    return
+
+  selected.value = initial
+  trackOpened()
+})
 watch(selected, id => emit('select', id))
+
+function trackOpened() {
+  const item = props.items.find(item => item.id === props.initial) ?? props.items[0]
+  analytics.track('artifact_opened', item ? { kind: item.kind } : undefined)
+}
+
 const current = computed(() => props.items.find(item => item.id === selected.value))
 const latest = computed(() => latestArtifacts(props.items))
 const selecting = ref(false)
@@ -316,8 +328,7 @@ watch(beside, present, { flush: 'post' })
 onMounted(() => {
   present()
   revealCurrent()
-  const initialItem = props.items.find(item => item.key === props.initial) ?? props.items[0]
-  analytics.track('artifact_opened', initialItem ? { kind: initialItem.kind } : undefined)
+  trackOpened()
 })
 onBeforeUnmount(() => {
   // Beside the conversation, the focus may already be elsewhere in the workspace: leave it there.

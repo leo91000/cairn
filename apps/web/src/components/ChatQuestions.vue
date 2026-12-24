@@ -209,6 +209,12 @@ async function keepFocus(focused: HTMLElement | null) {
     focused.focus({ preventScroll: true })
 }
 
+function setAside() {
+  open.value = false
+}
+
+defineExpose({ setAside })
+
 async function move(direction: number) {
   step.value += direction
   await focusCard()
