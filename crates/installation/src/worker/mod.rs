@@ -335,7 +335,10 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             let returned = resting
                 && saved.turn_pending == Some(true)
                 && matches!(current.status, RunStatus::Queued | RunStatus::Running);
-            if (closing && queued_turn) || returned {
+            // Like a turn started in a new environment, it has no hold to inherit.
+            let received_after_idle =
+                current.status == RunStatus::Running && saved.idle_input_acknowledged();
+            if (closing && queued_turn) || returned || received_after_idle {
                 // The accepted fresh turn already owns its own input boundary.
                 saved.retired_environment_deadline = None;
             }

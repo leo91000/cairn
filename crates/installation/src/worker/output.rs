@@ -746,12 +746,17 @@ pub(super) async fn record(
             .await
     {
         let message = message.to_owned();
+        let took_idle = checkpoint.took_idle();
         checkpoint
             .decide(move |saved, _| {
                 if saved.native_recovery_turn.is_some()
                     && saved.launched_turn.as_deref() == Some(message.as_str())
                 {
-                    saved.acknowledge_native_input();
+                    if took_idle {
+                        saved.acknowledge_idle_input();
+                    } else {
+                        saved.acknowledge_native_input();
+                    }
                 }
                 Ok(())
             })

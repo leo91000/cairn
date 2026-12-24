@@ -269,9 +269,6 @@ struct ResumeWindow {
     clock: Option<(nodes::disk_capacity::PoolStamp, tokio::time::Instant)>,
     quota_cutoff: Option<u64>,
     quota_deadline: Option<tokio::time::Instant>,
-    /// The turn took an idle environment. Nothing else runs there, so a message
-    /// that did not reach its engine is left to an ordinary start.
-    from_idle: bool,
 }
 
 #[derive(Clone)]
@@ -647,7 +644,9 @@ impl Execution<'_> {
     ) -> Result<()> {
         let result = self.follow_turns(&mut workspace, resume, &mut window).await;
         match result {
-            Err(error) if window.from_idle && self.return_unsent(&error).await? => Ok(()),
+            Err(error) if self.checkpoint.took_idle() && self.return_unsent(&error).await? => {
+                Ok(())
+            }
             result => result,
         }
     }
@@ -689,6 +688,7 @@ impl Execution<'_> {
                         ..ResumeWindow::default()
                     };
                     replacing_account = false;
+                    self.checkpoint.set_took_idle(false);
                     if !Box::pin(self.wait_for_next_turn(workspace, window)).await? {
                         return Ok(());
                     }
@@ -1931,7 +1931,7 @@ impl Execution<'_> {
                     if expired() {
                         return Ok(HeldTurn::Expired);
                     }
-                    window.from_idle = resting.is_some();
+                    self.checkpoint.set_took_idle(resting.is_some());
                     self.end_rest(&mut resting, &hold, "reused").await?;
                     self.retained = true;
                     return Ok(HeldTurn::Resume);

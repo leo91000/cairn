@@ -354,16 +354,7 @@ impl Fixture {
                 if let Err(error) = sent
                     && !execution.return_unsent(&error).await.unwrap()
                 {
-                    // The worker records what its launch reported.
-                    crate::worker::execution::record_failure_fixture(
-                        &self.service,
-                        &self.checkpoint,
-                        &self.cancel,
-                        &error,
-                        &[],
-                    )
-                    .await
-                    .unwrap();
+                    self.record_failure(&error).await;
                 }
             }
             if self.controller.fences.load(Ordering::SeqCst) {
@@ -404,6 +395,19 @@ impl Fixture {
         execution
             .resume_environment(workspace, json!({}), &mut launch, window)
             .await
+    }
+
+    /// The worker records what its launch reported.
+    async fn record_failure(&self, error: &Error) {
+        crate::worker::execution::record_failure_fixture(
+            &self.service,
+            &self.checkpoint,
+            &self.cancel,
+            error,
+            &[],
+        )
+        .await
+        .unwrap();
     }
 
     /// What the worker does with every execution its launch leaves behind.
@@ -627,6 +631,173 @@ async fn a_message_no_engine_received_starts_again_in_a_new_environment() {
         // The old environment can still be writing files the message needs.
         fixture.fence().await;
         check(disk == Disk::Pending).await;
+    }
+}
+
+/// What ends the turn of an engine that took over an idle environment.
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    ConnectionLost,
+    ProviderError,
+    Stop,
+    Restart,
+    Maintenance,
+}
+
+/// Once its engine confirmed the message, the turn recovers, retries, resumes
+/// and pauses like one started in a new environment. Before that, none of these
+/// may send the message again.
+#[tokio::test]
+async fn a_confirmed_message_follows_the_rules_of_a_new_environment() {
+    for ending in [
+        Ending::ConnectionLost,
+        Ending::ProviderError,
+        Ending::Stop,
+        Ending::Restart,
+        Ending::Maintenance,
+    ] {
+        for confirmed in [true, false] {
+            check_ending(ending, confirmed).await;
+        }
+    }
+}
+
+async fn check_ending(ending: Ending, confirmed: bool) {
+    let case = format!("{ending:?}, confirmed {confirmed}");
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    *fixture.controller.turn.lock().unwrap() = Some(TurnReply::Accepted);
+    let resumed = fixture
+        .hold(async {
+            fixture.idle().await;
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(resumed, "{case}");
+    let (service, checkpoint) = (&fixture.service, &fixture.checkpoint);
+    // The relay of the accepted turn has started.
+    let attempt = fixture.attempt.clone();
+    checkpoint
+        .update(|saved| {
+            saved.turn_pending = None;
+            saved.progress = Some(crate::worker::progress::Progress::launched(
+                "execution".into(),
+                Some(attempt),
+                None,
+                Some("second".into()),
+                0,
+            ));
+        })
+        .await
+        .unwrap();
+    let dispatched = checkpoint.snapshot().await.native_resume;
+    assert!(
+        matches!(dispatched, Some(NativeResume::Dispatched { .. })),
+        "{case}"
+    );
+    if confirmed {
+        let event = json!({ "type": "chat.delivered", "messageId": "second" });
+        let (tx, mut events) = tokio::sync::mpsc::channel(1);
+        output::read_output(format!("{event}\n").as_bytes(), false, tx, Vec::new()).await;
+        output::record(
+            service,
+            &events.recv().await.unwrap(),
+            checkpoint,
+            output::Attempt::default(),
+            &[],
+            &mut 0,
+            &mut crate::performance::Activity::new("run", "attempt", "worker", Provider::Codex),
+        )
+        .await
+        .unwrap();
+    }
+
+    let id = fixture.id();
+    match ending {
+        Ending::ConnectionLost => {
+            let error = Error::unavailable("The node is unreachable.");
+            fixture.record_failure(&error).await;
+            let saved = checkpoint.snapshot().await;
+            assert_eq!(saved.settled().is_none(), confirmed, "{case}");
+            assert_eq!(
+                saved.controller_recoveries(),
+                u64::from(confirmed),
+                "{case}"
+            );
+        }
+        Ending::Stop => {
+            fixture.cancel.cancel();
+            fixture
+                .record_failure(&Error::conflict("Execution stopped."))
+                .await;
+            let saved = checkpoint.snapshot().await;
+            let settled = saved.settled().unwrap();
+            assert_eq!(settled.status, RunStatus::Cancelled, "{case}");
+            assert_eq!(
+                settled.summary.as_deref()
+                    == Some("Run stopped. You can resume this conversation."),
+                confirmed,
+                "{case}"
+            );
+        }
+        Ending::ProviderError => {
+            let retried = service
+                .store
+                .transaction(move |db| {
+                    let mut saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                    let cause = crate::run_retry::Cause {
+                        kind: cairn_contracts::FailureKind::Server,
+                        message: "The model is overloaded.".into(),
+                        startup: false,
+                    };
+                    saved.provider_failed = Some(true);
+                    saved.provider_failure_attempt = saved.runner_id().map(str::to_owned);
+                    saved.terminal_code = Some(Some(1));
+                    saved.retry_cause = Some(Some(cause.clone()));
+                    assert!(saved.confirmed_provider_failure().is_some());
+                    let state = db.run_state(&id)?.unwrap();
+                    let run = db.run(&id)?.unwrap();
+                    crate::worker::retry::schedule_in(db, &id, &mut saved, &state, &run, cause)
+                })
+                .await
+                .unwrap();
+            assert_eq!(retried, confirmed, "{case}");
+        }
+        Ending::Restart => {
+            service.worker.initialize(service).await.unwrap();
+            let saved = RunCheckpoint::load(&service.store, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(saved.held_environment.is_none(), "{case}");
+            assert_eq!(saved.native_replay_refused(), !confirmed, "{case}");
+            // A later failure must not be read as the end of a hold.
+            assert_eq!(
+                saved.retired_environment_deadline.is_none(),
+                confirmed,
+                "{case}"
+            );
+        }
+        Ending::Maintenance => {
+            let run = service.store.run(&id).await.unwrap();
+            let mut saved = checkpoint.snapshot().await;
+            let turn_id = saved.native_recovery_turn.clone().unwrap();
+            saved.record_native_pause(
+                &run,
+                "execution",
+                dispatched,
+                crate::background_jobs::controller::TurnReceipt {
+                    attempt_id: fixture.attempt.clone(),
+                    generation: "generation".into(),
+                    turn_id,
+                    code: crate::background_jobs::environment::NATIVE_TURN_PAUSED,
+                    log_start: 0,
+                    log_end: 0,
+                },
+            );
+            assert!(saved.native_turn_paused(), "{case}");
+            // Only an uncertain message inherits the deadline of its old hold.
+            assert_eq!(saved.native_resume.is_none(), confirmed, "{case}");
+        }
     }
 }
 

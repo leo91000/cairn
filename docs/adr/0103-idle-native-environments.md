@@ -63,8 +63,9 @@ not receive or accept it, for example because an attachment could not be
 transferred or the node lacked disk space, the environment closes and the
 message returns to the queue for an ordinary start, without using a recovery.
 If the connection was lost before an answer, Cairn cannot know, and the message
-is not sent again. Once the environment accepts the message, the ordinary rules
-of a held turn apply.
+is not sent again. The same holds until the engine confirms that it received the
+message, as for any held turn. From then on the turn recovers, retries, resumes
+after Stop and restarts like one started in a new environment.
 
 An environment is compared with the settings it was built with. It does not
 become idle if a later turn it held brought others.

@@ -971,7 +971,9 @@ impl RunCheckpoint {
             return;
         }
 
-        if let Some(resume) = dispatched {
+        if let Some(resume) = dispatched
+            && !self.idle_input_acknowledged()
+        {
             let NativeResume::Dispatched { deadline } = resume else {
                 return;
             };
@@ -1378,6 +1380,21 @@ impl RunCheckpoint {
         if let Some(history) = &mut self.native_history {
             history.require_saved = true;
         }
+    }
+
+    /// The engine received the message an idle environment took. No uncertain
+    /// delivery remains, so failures, Stop and restarts follow the rules of a
+    /// turn started in a new environment.
+    pub(super) fn acknowledge_idle_input(&mut self) {
+        self.acknowledge_native_input();
+        if self.native_history.is_none() {
+            self.native_resume = None;
+            self.native_resume_quota_required = None;
+        }
+    }
+
+    pub(super) fn idle_input_acknowledged(&self) -> bool {
+        self.native_resume.is_none() && self.native_steering_ready == Some(true)
     }
 
     pub(crate) fn native_replay_refused(&self) -> bool {
@@ -2382,6 +2399,9 @@ pub struct Checkpoint {
     deadline_base: Option<i64>,
     /// Set while the saved budget can already belong to the next message.
     budget_released: AtomicBool,
+    /// The current turn took an idle environment. Nothing else runs there, so
+    /// this turn alone decides what its failure means.
+    took_idle: AtomicBool,
     administrative_pause_ms: AtomicU64,
     pause_observation: SyncMutex<(String, u64)>,
 }
@@ -2395,6 +2415,7 @@ impl Checkpoint {
         Self {
             deadline_base: state.deadline(),
             budget_released: AtomicBool::new(false),
+            took_idle: AtomicBool::new(false),
             administrative_pause_ms: AtomicU64::new(0),
             pause_observation: SyncMutex::new((previous.attempt, previous.total_ms)),
             state: Mutex::new(state),
@@ -2421,6 +2442,14 @@ impl Checkpoint {
     /// message that comes next. Its own writes must not replace that budget.
     pub(super) fn release_budget(&self, released: bool) {
         self.budget_released.store(released, Ordering::SeqCst);
+    }
+
+    pub(super) fn set_took_idle(&self, took: bool) {
+        self.took_idle.store(took, Ordering::SeqCst);
+    }
+
+    pub(super) fn took_idle(&self) -> bool {
+        self.took_idle.load(Ordering::SeqCst)
     }
 
     // A deadline including pause credit and its cumulative counter must be

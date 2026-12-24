@@ -559,7 +559,7 @@ impl Execution<'_> {
                 // The controller refused before forwarding this request. A
                 // timeout or ambiguous reply never authorizes another dispatch.
                 *attempted = false;
-                if window.from_idle {
+                if self.checkpoint.took_idle() {
                     // Pressure can no longer release this place. An ordinary
                     // start waits for storage without one.
                     return Err(Error::conflict(
