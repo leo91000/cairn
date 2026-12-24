@@ -1746,6 +1746,59 @@ async fn only_the_question_a_turn_stops_on_stands_for_its_end() {
 }
 
 #[tokio::test]
+async fn an_answer_moves_on_even_while_the_queue_is_paused() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    app.request(
+        &app.owner,
+        "POST",
+        &format!("/api/chats/{chat}/pause"),
+        json!({ "paused": true }),
+    )
+    .await;
+    let (sent, body) = app
+        .request(
+            &app.owner,
+            "POST",
+            &format!("/api/chats/{chat}/messages"),
+            json!({ "id": id(), "text": "Private answer" }),
+        )
+        .await;
+    assert_eq!(sent, StatusCode::OK, "{body}");
+    let answers = async |question: Option<String>| {
+        app.service
+            .store
+            .transaction(move |db| {
+                db.0.execute(
+                    "UPDATE chat_messages SET question_id=? WHERE status='queued'",
+                    [question],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    };
+
+    // The pause lets an answer start the next turn, which may only be slow to.
+    answers(Some("a".repeat(64))).await;
+    app.elapse().await;
+    assert!(app.pushed().await.is_empty());
+
+    // Any other message waits for the person to resume the queue.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    answers(None).await;
+    app.elapse().await;
+    let pushed = app.pushed().await;
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0]["turn"], "finished");
+}
+
+#[tokio::test]
 async fn an_older_beacon_receives_no_turn() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;

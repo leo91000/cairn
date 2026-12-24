@@ -222,6 +222,9 @@ internal fun ChatPage(
     LaunchedEffect(state.usableAgents, state.agents, id) {
         val deleted = state.agents.isNotEmpty() && state.agents.none { it.id == agent }
         if (id == null && (deleted || !canUseAgent(state.usableAgents, agent))) {
+            // One this page was opened for, as by its shortcut, is never replaced in silence.
+            if (savedTarget == null && agent.isNotEmpty() && agent == initialAgent)
+                vm.notify("Cet agent n’est plus accessible.")
             agent = proposedAgent(state, project)
             // The conversation already created belongs to the agent that is gone.
             createdId = null

@@ -81,19 +81,33 @@ class FollowingTest {
 
     @Test
     fun `a message still to be sent keeps it going unless the queue is paused`() {
-        fun chat(paused: Boolean) =
+        fun chat(paused: Boolean, questionId: String? = null, error: String? = null) =
             Chat(
                 id = "chat",
                 agentName = "Marius",
                 title = "Site",
                 paused = paused,
-                messages = listOf(ChatMessage(id = "message", text = "Et le pied de page")),
+                error = error,
+                messages =
+                    listOf(
+                        ChatMessage(
+                            id = "message",
+                            text = "Et le pied de page",
+                            questionId = questionId,
+                        )
+                    ),
             )
         assertEquals(
             Following.Working("Marius · Site", "En attente", "", null),
             following(live("succeeded", chat = chat(paused = false))),
         )
         assertTrue(following(live("succeeded", chat = chat(paused = true))) is Following.Ended)
+        // An answer starts the next turn all the same, unless one just failed.
+        val answered = chat(paused = true, questionId = "question")
+        assertTrue(following(live("succeeded", chat = answered)) is Following.Working)
+        assertTrue(following(live("failed", chat = answered)) is Following.Ended)
+        val refused = chat(paused = true, questionId = "question", error = "Indisponible")
+        assertTrue(following(live("succeeded", chat = refused)) is Following.Ended)
     }
 
     @Test

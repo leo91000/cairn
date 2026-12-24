@@ -1760,6 +1760,27 @@ class SignalJourneyTest {
         }
 
     @Test
+    fun `a shortcut opened before the agents load says when its own is gone`() {
+        listedAgents = emptyList()
+        journey { vm ->
+            waitText("Refonte de l’application")
+            compose.runOnIdle { notification = NEW_CHAT_TARGET + "shortcut/" + designer.id }
+            // Without the list, the page opens after a while.
+            compose.waitUntil(30000) {
+                compose.mainClock.advanceTimeBy(1_000)
+                notification.isEmpty()
+            }
+            waitTag("new-conversation")
+            assertNull(vm.state.value.notice)
+
+            listedAgents = listOf(main)
+            compose.runOnIdle { vm.perform { refresh() } }
+            waitDescription("Agent : ${main.name}")
+            assertEquals("Cet agent n’est plus accessible.", vm.state.value.notice)
+        }
+    }
+
+    @Test
     fun `only a working conversation offers to be followed`() = journey {
         val application = ApplicationProvider.getApplicationContext<Application>()
         org.robolectric.Shadows.shadowOf(application)
