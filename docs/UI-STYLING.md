@@ -53,6 +53,11 @@ The home page `/` is the new-conversation view of `Chats.vue` with `FilHome.vue`
 below its composer. `fil-home.ts` holds its rules: which pairs to offer, which
 questions one choice settles, and what comes next.
 
+In a conversation, the panel (`ConversationPanel.vue`) and a file (`ArtifactViewer.vue`,
+`docked`) share the right side. `--tool-width` tells the conversation how much room
+they take, so its column moves only by the space that is missing. Build the panel's
+rows with `PanelRow.vue`.
+
 ## Icons
 
 `@egoist/tailwindcss-icons` discovers the installed Lucide, Tabler, and Simple

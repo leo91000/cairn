@@ -15,8 +15,15 @@ const questions = shallowRef<ChatQuestion[]>([])
 const history = shallowRef<TimelineEntry[]>([])
 const readOnly = shallowRef(false)
 const highlighted = shallowRef<string>()
+const inline = shallowRef(false)
+const writing = shallowRef(false)
 window.questionnaireAccess = (value: boolean) => {
   readOnly.value = value
+}
+
+window.questionnaireInline = (isWriting = false) => {
+  inline.value = true
+  writing.value = isWriting
 }
 
 window.questionnaireHighlight = (id?: string) => {
@@ -78,6 +85,9 @@ createApp({
     active: false,
     readOnly: readOnly.value,
     highlighted: highlighted.value,
+    inline: inline.value,
+    writing: writing.value,
+    agent: 'Designer',
     onAnswered: () => {
       questions.value = []
     },
@@ -99,6 +109,7 @@ declare global {
     questionnaireHistory: (text: string) => void
     questionnaire: (fields: unknown) => void
     questionnaireAccess: (readOnly: boolean) => void
+    questionnaireInline: (writing?: boolean) => void
     questionnaireHighlight: (id?: string) => void
   }
 }

@@ -273,7 +273,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     await pullRequest.locator('.data-content').evaluate(el => el.scrollTo(0, 0))
     await screenshot(`${viewport.width}-structured-files`)
     await expect(page.getByTestId('agent-step').first()).toBeVisible()
-    const { action } = await openChatDetails(page, 'actions')
+    const { action } = await openChatDetails(page)
     await action('Technical details').click()
     await expect(page.getByRole('dialog', { name: 'Technical details', exact: true })).toBeVisible()
     await screenshot(`${viewport.width}-technical-details`)

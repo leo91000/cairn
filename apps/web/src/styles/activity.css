@@ -780,8 +780,11 @@
 }
 .chat-workspace.with-panel { --tool-width: 352px; }
 .chat-workspace.with-thread { --tool-width: 400px; }
+/* A file beside the conversation; the viewer lives in the body, so its width is shared here. */
+:root { --file-width: clamp(420px, 37.5vw, 720px); }
+.chat-workspace.with-file { --tool-width: calc(var(--file-width) + 12px); }
 .chat-workspace {
-  --chat-inset: clamp(0px, 820px + 2 * var(--tool-width, 0px) - 100cqi, var(--tool-width, 0px));
+  --chat-inset: clamp(0px, 778px + 2 * var(--tool-width, 0px) - 100cqi, var(--tool-width, 0px));
   --scroll-edge: 0px;
   --scroll-extension: calc(var(--chat-inset) + var(--scroll-edge));
   margin-right: calc(-1 * var(--scroll-edge));

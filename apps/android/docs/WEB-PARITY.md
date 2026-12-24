@@ -18,7 +18,7 @@ management, warn about credentials and host sudo, preserve concurrent decisions
 on reload and record a boolean on the existing agent save events. The server
 enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
 
-## Web redesign, first step: frame, Fil and home (2026-12-24)
+## Web redesign, first step: frame, Fil, home and conversation (2026-12-24)
 
 The web takes the look of the mobile rework, laid out for wide windows. Data,
 operations and MCP tools do not change.
@@ -34,6 +34,12 @@ operations and MCP tools do not change.
   together. Android proposes the shown project and its first usable agent instead.
 - **All balanced**: the home page says when nothing needs the person, as the Fil does
   on Android.
+- **Conversation panel**: Overview, Files and Messages, like the right drawer of the
+  mobile rework. A file opens beside the conversation when the window is wide enough;
+  Android keeps its full-screen viewer.
+- **Questions** take the composer's place on wide windows, one question at a time, and
+  a number key picks a choice. Android and phones on the web keep their sheet.
+- **Search** gives the typed words to an agent with `Ctrl` or `⌘` and `Enter`.
 - `G` then `F`, `A`, `R`, `P` or `S` opens the Fil, Agents, Rules, Space and Settings.
 
 ## Mobile rework, first step: shared base and Fil (2026-12-23)

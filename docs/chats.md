@@ -145,8 +145,12 @@ Validation includes authenticated API boundaries, restricted project access, liv
 
 Codex, Claude Code and OpenCode use the same `cairn_workspace.ask_questions`
 interface. It creates a questionnaire and immediately returns its ID. The agent
-can continue independent work or end its turn while it waits for the answer. A **Your input** card opens the questionnaire on web; Android presents the
-same choices in its native dialog. A question with a single choice to make can also be
+can continue independent work or end its turn while it waits for the answer. On wide web
+windows the questionnaire takes the composer's place, one question at a time, with
+numbered choices. It opens with its conversation, or as it arrives when nobody is in
+the message field; otherwise it waits in a banner above the composer. **Answer later**
+returns to that banner and to the untouched draft. Phones open it as a sheet, and
+Android presents the same choices in its native dialog. A question with a single choice to make can also be
 answered from the home page on web, and from its notification on Android.
 
 Each question defaults to single choice, or can allow multiple choices with
@@ -169,6 +173,23 @@ a new chat message. Repeated creation and submission requests are idempotent.
 Native question tools are disabled or rejected. Questions and their
 notification outbox entries are committed together. See the [questionnaire
 contract and examples](USER-QUESTIONS.md) and [ADR-0074](adr/0074-common-agent-question-tool.md).
+
+## Conversation panel
+
+The button at the top right opens what belongs to the conversation:
+
+- **Overview**: Share, Fork, and Pause or Stop while they apply; the current plan;
+  the context used; the machine and project it runs on; then the other actions.
+- **Files**: every published file, and the gallery to select or clear them.
+- **Messages**: the person's own messages, by day, with a search. Older ones load on demand.
+
+On wide web windows the panel floats beside the conversation and a file opens in its
+place, so both stay usable; its full-screen button gives the file the whole window. Narrower
+windows and phones open the panel as a drawer and a file over the page.
+
+Search (`Ctrl` or `⌘` and `K`) finds conversations, pages, agents, projects and
+skills. `Ctrl` or `⌘` and `Enter` gives the typed words to an agent as a new
+conversation, which you can still edit before sending.
 
 ## Side questions
 

@@ -309,7 +309,7 @@ test.describe('native touch search selection', () => {
       await expect(decoyOption).toBeVisible()
       const filDecoy = page.getByRole('button', { name: `Open “${title}”`, exact: true, includeHidden: true })
       await expect(filDecoy).toHaveCount(1)
-      const start = palette.getByRole('option', { name: /^Start a conversation:/ })
+      const start = palette.getByRole('option', { name: /^Give “/ })
       const bounds = await start.boundingBox()
       expect(bounds).not.toBeNull()
       const point = { x: bounds!.x + bounds!.width / 2, y: bounds!.y + bounds!.height / 2 }

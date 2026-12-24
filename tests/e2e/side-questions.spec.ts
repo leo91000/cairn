@@ -420,8 +420,8 @@ test('retained questions without a reply stay accessible after reopening', async
   await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
   // The desktop panel can still be leaving as the mobile drawer opens.
   const drawer = page.getByRole('dialog', { name: 'Conversation panel', exact: true })
-  await drawer.getByRole('button', { name: /Go to prompt/ }).click()
-  await page.getByRole('button', { name: 'Conversation', exact: true }).click()
+  await drawer.getByRole('button', { name: 'Messages', exact: true }).click()
+  await drawer.getByRole('button', { name: 'Overview', exact: true }).click()
   await drawer.getByTestId('side-question-button').click()
   await expect(panel.getByText('General question', { exact: true })).toBeVisible()
   await panel.getByRole('button', { name: 'Close dialog' }).click()

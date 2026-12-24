@@ -208,3 +208,61 @@ for (const invalid of ['missing IDs', 'duplicate IDs']) {
     await expect(page.getByRole('dialog')).not.toBeVisible()
   })
 }
+
+test('in place of the composer a questionnaire goes one question at a time and can wait', async ({ page }) => {
+  let answer: any
+  await page.route('**/api/chats/chat/questions/question/answer', async (route) => {
+    answer = route.request().postDataJSON()
+    await route.fulfill({ json: { status: 'answering' } })
+  })
+  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
+  await page.waitForFunction(() => window.questionnaire)
+  await page.evaluate(() => {
+    window.questionnaireInline()
+    window.questionnaire([
+      { id: 'title', title: 'Which title?', options: [{ id: 'friendly', label: 'Nothing waits for you' }, { id: 'plain', label: 'All clear', description: 'Two words' }] },
+      { id: 'tone', title: 'Which tone?' },
+    ])
+  })
+
+  const card = page.getByRole('form', { name: 'Designer asks' })
+  await expect(card).toBeVisible()
+  await expect(card).toContainText('1 of 2')
+  // It opened by itself: the focus stays where it was.
+  await expect(page.locator('body')).toBeFocused()
+  const next = card.getByRole('button', { name: 'Next', exact: true })
+  await expect(next).toBeDisabled()
+
+  await card.getByRole('button', { name: 'Answer later', exact: true }).press('Enter')
+  await expect(card).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Answer pending questions', exact: true })).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(card.getByRole('radio', { name: 'Nothing waits for you', exact: true })).toBeFocused()
+
+  await page.keyboard.press('2')
+  await expect(card.getByRole('radio', { name: 'All clear Two words', exact: true })).toBeChecked()
+  await next.click()
+  await expect(card).toContainText('2 of 2')
+  await expect(card.getByText('Which title?')).toHaveCount(0)
+  await expect(card.getByRole('textbox', { name: 'Your answer', exact: true })).toBeFocused()
+
+  // Going back keeps the choice.
+  await card.getByRole('button', { name: 'Previous step', exact: true }).click()
+  await expect(card.getByRole('radio', { name: 'All clear Two words', exact: true })).toBeChecked()
+  await next.click()
+  await page.keyboard.type('Calm')
+  await page.keyboard.press('Enter')
+  await expect(card).toHaveCount(0)
+  expect(answer.answers).toEqual({ title: { selected: ['plain'], comment: '' }, tone: { selected: [], comment: 'Calm' } })
+})
+
+test('a question that arrives while a message is being written waits in its banner', async ({ page }) => {
+  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
+  await page.waitForFunction(() => window.questionnaire)
+  await page.evaluate(() => {
+    window.questionnaireInline(true)
+    window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
+  })
+  await expect(page.getByRole('button', { name: 'Answer pending questions', exact: true })).toBeVisible()
+  await expect(page.getByRole('form', { name: 'Designer asks' })).toHaveCount(0)
+})

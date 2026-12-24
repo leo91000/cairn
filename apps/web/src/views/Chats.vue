@@ -128,7 +128,6 @@ import {
   Info,
   KeyRound,
   Layers,
-  Link,
   LoaderCircle,
   Lock,
   Minimize2,
@@ -136,11 +135,15 @@ import {
   PanelLeft,
   PanelRight,
   Paperclip,
+  Pause,
   Pencil,
+  Play,
   Plug,
   Plus,
   Settings,
+  Share2,
   Shield,
+  Square,
   Trash2,
   X,
   Zap,
@@ -408,6 +411,18 @@ const onPanelResize = () => panelFits.value = panelQuery.matches
 panelQuery.addEventListener('change', onPanelResize)
 onBeforeUnmount(() => panelQuery.removeEventListener('change', onPanelResize))
 const docked = computed(() => panelFits.value && !activity.value?.fullscreen)
+// A file needs more room than the panel, whose place it takes while it is open.
+const fileQuery = window.matchMedia('(width >= 1360px) and (height >= 520px)')
+const fileFits = ref(fileQuery.matches)
+const onFileResize = () => fileFits.value = fileQuery.matches
+fileQuery.addEventListener('change', onFileResize)
+onBeforeUnmount(() => fileQuery.removeEventListener('change', onFileResize))
+const fileBeside = ref(false)
+// A window that becomes too narrow shows the file alone, not under the panel's sheet.
+watch(docked, (fits) => {
+  if (!fits && fileBeside.value)
+    panelOpen.value = false
+})
 let panelTrigger: HTMLElement | null = null
 
 function togglePanel(trigger: HTMLElement) {
@@ -417,7 +432,12 @@ function togglePanel(trigger: HTMLElement) {
     return
   }
 
-  panelOpen.value = !panelOpen.value
+  // A file covers the panel: the button brings the panel back in its place.
+  const covered = fileBeside.value
+  if (covered)
+    activity.value?.closeFiles()
+
+  panelOpen.value = covered || !panelOpen.value
   openedSubagent.value = null
   if (panelOpen.value) {
     analytics.track('conversation_panel_opened')
@@ -426,6 +446,8 @@ function togglePanel(trigger: HTMLElement) {
 
 watch(sideOpen, (open) => {
   if (open) {
+    if (fileBeside.value)
+      activity.value?.closeFiles()
     panelOpen.value = false
     openedSubagent.value = null
   }
@@ -533,6 +555,11 @@ const subagentTeam = computed(() => activity.value?.teams.find(team => team.some
 const subagentBar = computed(() => currentSubagents.value.some(agent => subagentState(agent, runActive.value, delegatedChats.value) === 'running'))
 
 async function detailAction(item: ConversationAction) {
+  if (item.stays) {
+    item.run()
+    return
+  }
+
   const trigger = panelTrigger ?? detailsButton.value
   closePanel()
   await nextTick()
@@ -862,6 +889,8 @@ const held = computed(() => !!detail.value?.paused && !resumesOnSend.value)
 // Keep controls visible for setup, pending work and recovery. Once the thread
 // settles, the same text field can fold without losing its draft or selection.
 const writing = ref(false)
+// A question open in the composer's place hides it, with its draft untouched.
+const questionPlaced = ref(false)
 let readingRevision = 0
 const canFoldComposer = computed(() => !!detail.value && timeline.value.length > 0
   && !readOnly.value && !noAgent.value && !editing.value && !held.value && !pending.value.length
@@ -1420,7 +1449,8 @@ const conversationActions = computed(() => {
     actions.push({
       id: 'share',
       label: 'Share conversation',
-      icon: Link,
+      tile: 'Share',
+      icon: Share2,
       dialog: true,
       run: () => { sharing.value = true },
     })
@@ -1443,10 +1473,37 @@ const conversationActions = computed(() => {
     actions.push({
       id: 'fork',
       label: 'Fork conversation',
+      tile: 'Fork',
       icon: GitFork,
       dialog: true,
       run: () => openFork(null),
     })
+  }
+
+  if (chat && !inactive.value && !readOnly.value) {
+    actions.push({
+      id: 'pause',
+      label: chat.paused ? 'Resume the queue' : 'Pause the queue',
+      tile: chat.paused ? 'Resume' : 'Pause',
+      hint: chat.paused ? 'Messages go out again in order' : 'Nothing is sent until you resume',
+      icon: chat.paused ? Play : Pause,
+      disabled: busy.value,
+      stays: true,
+      run: () => { void action('pause', { paused: !chat.paused }) },
+    })
+    if (canStopRun(chat.execution) || chat.wakeup) {
+      actions.push({
+        id: 'stop',
+        label: scheduled.value ? 'Cancel the scheduled wait' : 'Stop the agent',
+        tile: scheduled.value ? 'Cancel' : 'Stop',
+        hint: 'This also stops all active delegated tasks.',
+        icon: Square,
+        danger: true,
+        disabled: busy.value,
+        stays: true,
+        run: () => { void action('stop') },
+      })
+    }
   }
 
   if (chat?.compaction?.supported && !inactive.value && !readOnly.value) {
@@ -1513,6 +1570,7 @@ const conversationActions = computed(() => {
 
   return actions
 })
+const shareAction = computed(() => conversationActions.value.find(item => item.id === 'share'))
 
 const panelProps = computed(() => ({
   docked: docked.value,
@@ -1534,6 +1592,7 @@ const panelProps = computed(() => ({
   project: headerProject.value,
   origin: panelProject.value?.origin,
   prompts: activity.value?.prompts ?? [],
+  plan: activity.value?.plan,
   files: files.value,
   node: detail.value?.execution?.nodeId || nodeExecution.value?.relevant ? nodeExecution.value : undefined,
   sideQuestions: sideQuestionIndicator.value,
@@ -1955,7 +2014,7 @@ function key(event: KeyboardEvent) {
     @close="technicalDetailsOpen = false"
   />
   <div class="flex h-full min-h-0 min-w-0 flex-1">
-    <div :class="{ 'restoring-motion': restoringMotion, 'reading-chat': feedShown }" class="chat-page relative flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 px-6 pb-4 pt-3 phone:gap-0 phone:px-3 phone:pb-2 phone:pt-[env(safe-area-inset-top)]" v-on="edgeSwipe">
+    <div :class="{ 'restoring-motion': restoringMotion, 'reading-chat': feedShown, 'file-beside': fileBeside && docked }" class="chat-page relative flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 px-6 pb-4 pt-3 phone:gap-0 phone:px-3 phone:pb-2 phone:pt-[env(safe-area-inset-top)]" v-on="edgeSwipe">
       <ChatSwitcher
         v-if="history"
         :chats="chats"
@@ -2010,17 +2069,30 @@ function key(event: KeyboardEvent) {
           :disk-label="diskWait ? waitNotice?.message : undefined"
           @switch="openConversations"
         />
-        <button
-          ref="detailsButton"
-          class="chat-float relative grid size-11 place-items-center"
-          aria-label="Conversation panel"
-          :aria-expanded="panelOpen || sideOpen"
-          :aria-description="[liveStatus, files.length ? `Files: ${files.length}` : ''].filter(Boolean).join(' · ') || undefined"
-          @click="togglePanel($event.currentTarget as HTMLElement)"
-        >
-          <Icon :name="PanelRight" :size="20" />
-          <span v-if="headerState?.failed || nodeExecution?.attention || contextAlert" aria-hidden="true" class="absolute top-0 right-0 size-2.5 rounded-full bg-coral ring-2 ring-surface" />
-        </button>
+        <div class="flex justify-self-end gap-2.5">
+          <button
+            v-if="shareAction"
+            class="chat-float grid size-11 place-items-center tablet:hidden"
+            :aria-label="shareAction.label"
+            aria-haspopup="dialog"
+            :data-tip="shareAction.label"
+            data-side="bottom"
+            @click="shareAction.run()"
+          >
+            <Icon :name="Share2" :size="19" />
+          </button>
+          <button
+            ref="detailsButton"
+            class="chat-float relative grid size-11 place-items-center"
+            aria-label="Conversation panel"
+            :aria-expanded="(panelOpen && !fileBeside) || sideOpen"
+            :aria-description="[liveStatus, files.length ? `Files: ${files.length}` : ''].filter(Boolean).join(' · ') || undefined"
+            @click="togglePanel($event.currentTarget as HTMLElement)"
+          >
+            <Icon :name="PanelRight" :size="20" />
+            <span v-if="headerState?.failed || nodeExecution?.attention || contextAlert" aria-hidden="true" class="absolute top-0 right-0 size-2.5 rounded-full bg-coral ring-2 ring-surface" />
+          </button>
+        </div>
       </header>
       <NodeExecution
         v-if="detail?.execution && state.installationRole === 'owner'"
@@ -2048,8 +2120,8 @@ function key(event: KeyboardEvent) {
       <Transition v-if="docked" name="conversation-panel">
         <aside
           v-if="panelOpen"
-          v-show="!subagentTeam"
-          class="absolute right-6 top-1/2 z-10 flex h-[min(41rem,calc(100%-168px))] w-88 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-line/80 bg-raised shadow-[0_3px_8px_#10182806,0_14px_38px_#1018280d]"
+          v-show="!subagentTeam && !fileBeside"
+          class="absolute top-[68px] right-4 bottom-4 z-10 flex w-84 flex-col overflow-hidden rounded-[20px] border border-line bg-surface shadow-[0_3px_8px_#10182806,0_14px_38px_#1018280d]"
           aria-label="Conversation panel"
         >
           <ConversationPanel ref="overview" v-bind="panelProps" />
@@ -2058,7 +2130,7 @@ function key(event: KeyboardEvent) {
       <aside
         v-if="subagentTeam && docked"
         ref="subagentActivity"
-        class="absolute inset-y-[84px] right-6 z-10 w-100 overflow-hidden rounded-[22px] border border-line bg-raised shadow-lg"
+        class="absolute top-[68px] right-4 bottom-4 z-10 w-100 overflow-hidden rounded-[20px] border border-line bg-surface shadow-lg"
         aria-label="Subagent activity"
       >
         <SubagentPanel
@@ -2074,7 +2146,7 @@ function key(event: KeyboardEvent) {
         <section
           ref="chatBody"
           class="chat-workspace relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-          :class="[docked && (subagentTeam || sideOpen ? 'with-thread' : panelOpen && 'with-panel'), { 'chat-start': centred }]"
+          :class="[docked && (fileBeside ? 'with-file' : subagentTeam || sideOpen ? 'with-thread' : panelOpen && 'with-panel'), { 'chat-start': centred }]"
           :style="{ '--dock-overlap': `${dockOverlap}px` }"
           :aria-busy="!!route.params.id && !detail"
           aria-label="Chat workspace"
@@ -2259,10 +2331,12 @@ function key(event: KeyboardEvent) {
             :fork-sources="forkSources"
             :side-questions="sideQuestionCounts"
             :panel-open="panelOpen || sideOpen"
+            :files-docked="docked && fileFits"
             compact-toolbar
             chat
             :can-implement="!readOnly && !hasDraft && !editing && !busy && !inactive && !active && !pending.length && !delivery.sending.length"
             @toggle-panel="togglePanel"
+            @file-beside="fileBeside = $event"
             @fork="openFork"
             @ask="sideQuestions?.ask($event)"
             @side-questions="sideQuestions?.show($event)"
@@ -2283,7 +2357,7 @@ function key(event: KeyboardEvent) {
           <div
             v-if="!inactive"
             ref="dock"
-            :class="[centred ? 'max-w-188' : 'max-w-205 pt-3', { 'chat-dock': feedShown, 'is-compact': compactComposer }]"
+            :class="[centred ? 'max-w-188' : 'max-w-205 pt-3', { 'chat-dock': feedShown, 'is-compact': compactComposer && !questionPlaced }]"
             class="mx-auto w-full shrink-0 px-5 pb-1 phone:px-0 phone:pt-2"
           >
             <UiNotice
@@ -2301,6 +2375,11 @@ function key(event: KeyboardEvent) {
               :suspended="suspended"
               :highlighted="typeof route.query.question === 'string' ? route.query.question : undefined"
               :read-only="readOnly"
+              :inline="!phone"
+              :writing="hasDraft || !!editing"
+              :agent="detail.agentName"
+              @place="questionPlaced = $event"
+              @release="textarea?.focus()"
             />
             <UiNotice
               v-if="noAgent"
@@ -2455,6 +2534,7 @@ function key(event: KeyboardEvent) {
             <!-- Each conversation shows its own bar: switching shows the next one at rest. -->
             <PlanBar v-if="currentPlan" :key="streamPath" :plan="currentPlan" />
             <form
+              v-show="!questionPlaced"
               ref="composerForm"
               class="chat-composer relative rounded-card border border-line bg-surface p-1 focus-within:border-focus-ring"
               @submit.prevent="send(editing ? editedMode : steers ? 'steer' : 'queue')"
@@ -2758,9 +2838,10 @@ function key(event: KeyboardEvent) {
 @media (max-width: 640px) {
   .reading-chat .chat-header { inset-inline: 12px; top: max(6px, env(safe-area-inset-top)); }
 }
+.file-beside .chat-header { inset-inline-end: calc(var(--file-width) + 32px); }
 .chat-header {
   display: grid;
-  grid-template-columns: 44px minmax(0, 1fr) 44px;
+  grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr);
   align-items: center;
   gap: 10px;
   flex: none;
@@ -2777,7 +2858,7 @@ function key(event: KeyboardEvent) {
   transition: background .16s, color .16s;
 }
 .chat-header :deep(.chat-float:hover) { background: var(--color-hover); }
-.chat-header > button[aria-expanded=true].chat-float:not([aria-controls="workspace-sidebar"]) { background: var(--color-accent); color: var(--color-on-brand); }
+.chat-header button[aria-expanded=true].chat-float:not([aria-controls="workspace-sidebar"]) { background: var(--color-accent); color: var(--color-on-brand); }
 @media (max-width: 640px) {
  .chat-header { gap: 7px; padding-block: 8px; }
 }

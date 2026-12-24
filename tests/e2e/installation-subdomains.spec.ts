@@ -401,7 +401,6 @@ async function runInstallationSubdomainJourney(
       try {
         await deletingTab.goto(`${hostedOrigin}/chats/${deleted.slug}`)
         await deletingTab.getByRole('button', { name: 'Conversation panel', exact: true }).click()
-        await deletingTab.getByTestId('conversation-panel').getByRole('button', { name: 'Actions', exact: true }).click()
         await deletingTab.getByRole('button', { name: 'Delete conversation', exact: true }).click()
         await deletingTab.getByRole('button', { name: 'Delete now', exact: true }).click()
         await expect(deletingTab).toHaveURL(`${hostedOrigin}/chats`)
@@ -466,7 +465,7 @@ async function runInstallationSubdomainJourney(
         await expect(search).toBeFocused()
         if (text)
           await search.fill(text)
-        const label = text ? `Start a conversation: “${text}”` : 'New conversation'
+        const label = text ? `Give “${text}” to` : 'New conversation'
         await expect(palette.getByRole('option', { selected: true })).toContainText(label)
 
         const arrival = page.waitForRequest(request => request.isNavigationRequest() && request.frame() === page.mainFrame()
@@ -1155,7 +1154,7 @@ async function runInstallationSubdomainJourney(
     const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
     const unsent = 'Pineapples report to the midnight observatory'
     await palette.getByRole('combobox', { name: 'Search', exact: true }).fill(unsent)
-    await palette.getByRole('option', { name: /^Start a conversation:/ }).click()
+    await palette.getByRole('option', { name: /^Give “/ }).click()
     await expect(composer).toHaveValue(unsent)
 
     await page.getByRole('link', { name: 'Settings', exact: true }).press('Enter')
@@ -1231,7 +1230,7 @@ async function runInstallationSubdomainJourney(
       const privateDraft = 'The owls moved the private rehearsal to Thursday'
       await page.getByRole('button', { name: 'Search workspace', exact: true }).click()
       await palette.getByRole('combobox', { name: 'Search', exact: true }).fill(privateDraft)
-      await palette.getByRole('option', { name: /^Start a conversation:/ }).click()
+      await palette.getByRole('option', { name: /^Give “/ }).click()
       await expect(composer).toHaveValue(privateDraft)
       await expect(page).toHaveURL(`${hostedOrigin}/chats`)
 
