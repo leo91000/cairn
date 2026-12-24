@@ -30,8 +30,10 @@ fn command(binary: &str) -> Command {
     command
 }
 
+const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(25);
+
 async fn output(binary: &str, args: &[&str]) -> Result<std::process::Output> {
-    tokio::time::timeout(Duration::from_secs(25), command(binary).args(args).output())
+    tokio::time::timeout(SUPERVISOR_TIMEOUT, command(binary).args(args).output())
         .await
         .map_err(|_| Error::timeout("Native supervisor operation timed out."))?
         .map_err(Error::from)
@@ -456,6 +458,8 @@ pub(super) async fn stop_workload_in(state_directory: &Path, attempt: &str) -> R
     if let Err(error) = super::docker::lifecycle::stop_attempt(state_directory, attempt).await {
         tracing::warn!(attempt, %error, "Native Docker could not stop cleanly; fencing its cgroup");
     }
+
+    let stop_deadline = tokio::time::Instant::now() + SUPERVISOR_TIMEOUT;
     let stopped = output("/usr/bin/systemctl", &["stop", &unit]).await?;
     // A collected or never-started transient unit has no processes to fence.
     let state = output(
@@ -478,11 +482,19 @@ pub(super) async fn stop_workload_in(state_directory: &Path, attempt: &str) -> R
         let path = Path::new("/sys/fs/cgroup")
             .join(group.trim().trim_start_matches('/'))
             .join("cgroup.events");
-        match tokio::fs::read_to_string(&path).await {
+        let events = observe_workload_events(
+            state.trim(),
+            stopped.status.success(),
+            stop_deadline,
+            || tokio::fs::read_to_string(&path),
+        )
+        .await;
+        match events {
             Ok(events) => {
                 frozen = diagnostics::frozen(&events);
                 observed_group = path.parent().map(Path::to_owned);
-                events.lines().any(|line| line == "populated 1")
+                workload_populated(&events)
+                    .ok_or_else(|| Error::unavailable("Native cgroup population is unknown."))?
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
@@ -505,6 +517,49 @@ pub(super) async fn stop_workload_in(state_directory: &Path, attempt: &str) -> R
     Err(Error::unavailable(
         "Native workload termination is not confirmed.",
     ))
+}
+
+fn workload_populated(events: &str) -> Option<bool> {
+    let mut population = events.lines().filter(|line| line.starts_with("populated "));
+    match (population.next(), population.next()) {
+        (Some("populated 0"), None) => Some(false),
+        (Some("populated 1"), None) => Some(true),
+        _ => None,
+    }
+}
+
+async fn observe_workload_events<Fut>(
+    state: &str,
+    stop_succeeded: bool,
+    stop_deadline: tokio::time::Instant,
+    mut read: impl FnMut() -> Fut,
+) -> std::io::Result<String>
+where
+    Fut: std::future::Future<Output = std::io::Result<String>>,
+{
+    let mut events = read().await?;
+    if !stop_succeeded || !matches!(state, "inactive" | "failed") {
+        return Ok(events);
+    }
+
+    // A terminal systemd job can precede the last tasks leaving a delegated
+    // Docker cgroup. Observe only that same group before aborting disk I/O.
+    let deadline = stop_deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
+    while workload_populated(&events) == Some(true) {
+        let Ok(next) = tokio::time::timeout_at(deadline, async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            read().await
+        })
+        .await
+        else {
+            break;
+        };
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        events = next?;
+    }
+    Ok(events)
 }
 
 fn guardian_unit(attempt: &str) -> Result<String> {
@@ -1358,6 +1413,99 @@ mod slice_path_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_workload_waits_for_the_last_tasks_to_leave() {
+        for state in ["failed", "inactive"] {
+            let mut samples = ["populated 1", "populated 1", "populated 0"].into_iter();
+            let deadline = tokio::time::Instant::now() + SUPERVISOR_TIMEOUT;
+            let events = observe_workload_events(state, true, deadline, || {
+                std::future::ready(Ok(samples.next().unwrap().into()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(events, "populated 0");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_permanently_populated_workload_stays_unconfirmed() {
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_millis(125);
+        let mut reads = 0;
+        let events = observe_workload_events("failed", true, deadline, || {
+            reads += 1;
+            std::future::ready(Ok("populated 1\nfrozen 0".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(workload_populated(&events), Some(true));
+        assert_eq!(reads, 3);
+        assert_eq!(tokio::time::Instant::now(), deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workload_drain_never_extends_stop_or_credits_a_stalled_read() {
+        for remaining in [Duration::from_millis(75), SUPERVISOR_TIMEOUT] {
+            let start = tokio::time::Instant::now();
+            let mut reads = 0;
+            let events = observe_workload_events("failed", true, start + remaining, || {
+                reads += 1;
+                let first = reads == 1;
+                async move {
+                    if first {
+                        return Ok("populated 1".into());
+                    }
+                    if remaining == SUPERVISOR_TIMEOUT {
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::time::sleep_until(start + remaining).await;
+                    Ok("populated 0".into())
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(workload_populated(&events), Some(true));
+            assert_eq!(reads, 2);
+            assert_eq!(start.elapsed(), remaining.min(Duration::from_secs(1)));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workload_drain_requires_a_terminal_stop_and_known_population() {
+        let start = tokio::time::Instant::now();
+        for (state, stopped, initial, expected) in [
+            ("active", true, "populated 1", Some(true)),
+            ("failed", false, "populated 1", Some(true)),
+            ("inactive", true, "populated 0", Some(false)),
+            ("failed", true, "frozen 0", None),
+            ("failed", true, "populated 1\npopulated 0", None),
+        ] {
+            let events =
+                observe_workload_events(state, stopped, start + SUPERVISOR_TIMEOUT, || {
+                    std::future::ready(Ok(initial.into()))
+                })
+                .await
+                .unwrap();
+            assert_eq!(workload_populated(&events), expected);
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workload_drain_preserves_removal_and_read_errors() {
+        use std::io::ErrorKind;
+        for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied] {
+            let mut samples = [Ok("populated 1".into()), Err(kind.into())].into_iter();
+            let deadline = tokio::time::Instant::now() + SUPERVISOR_TIMEOUT;
+            let error = observe_workload_events("failed", true, deadline, || {
+                std::future::ready(samples.next().unwrap())
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+        }
+    }
 
     #[test]
     fn only_administrator_codex_gets_a_private_daemon_mount() {
