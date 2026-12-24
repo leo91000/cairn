@@ -10,9 +10,12 @@ data class BuildCacheSettings(
     val enabled: Boolean,
     val endpoint: String,
     val localGiB: Int,
+    val protectedNative: Boolean = false,
     val publish: Boolean,
     val region: String,
     val revision: String,
+    val serverUrl: String = "",
+    val virtualMachines: Boolean = false,
 ) {
     init {
         require(localGiB in 1..4096)

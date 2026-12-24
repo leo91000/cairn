@@ -162,6 +162,10 @@ async fn build_cache_settings_have_http_and_both_mcp_parity() {
         .unwrap();
     let mut settings = common::read_json(common::send(&app, request).await).await;
     assert_eq!(settings["localGiB"], 100);
+    assert_eq!(settings["virtualMachines"], false);
+    assert_eq!(settings["protectedNative"], false);
+    settings["serverUrl"] = "https://cache.internal".into();
+    settings["protectedNative"] = true.into();
     assert_eq!(settings["enabled"], false);
     settings["enabled"] = true.into();
     let (_, denied) = McpEndpoint::public(&app, &read)
@@ -175,6 +179,19 @@ async fn build_cache_settings_have_http_and_both_mcp_parity() {
     let response = common::send(&app, request).await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut current = common::read_json(response).await;
+    let mut legacy = current.clone();
+    legacy["localGiB"] = 200.into();
+    for field in ["serverUrl", "protectedNative", "virtualMachines"] {
+        legacy.as_object_mut().unwrap().remove(field);
+    }
+    let request = owner
+        .authorize(common::request("PUT", path))
+        .body(Body::from(legacy.to_string()))
+        .unwrap();
+    assert_eq!(
+        common::send(&app, request).await.status(),
+        StatusCode::CONFLICT
+    );
     for rpc in [
         McpEndpoint::public(&app, &token),
         McpEndpoint::installation(&app, client.token()),
@@ -182,10 +199,22 @@ async fn build_cache_settings_have_http_and_both_mcp_parity() {
         let (_, view) = rpc.call("get_build_cache_settings", json!({})).await;
         assert_eq!(result(&view), &current);
         current["localGiB"] = (current["localGiB"].as_u64().unwrap() + 1).into();
+        current["virtualMachines"] = (current["virtualMachines"] != true).into();
+        current["publish"] = current["virtualMachines"].clone();
         let (_, saved) = rpc.call("save_build_cache_settings", current.clone()).await;
+        for field in ["serverUrl", "protectedNative", "virtualMachines", "publish"] {
+            assert_eq!(result(&saved)[field], current[field]);
+        }
         assert_eq!(result(&saved)["localGiB"], current["localGiB"]);
         current = result(&saved).clone();
     }
+    current["serverUrl"] = "".into();
+    current["protectedNative"] = false.into();
+    let request = owner
+        .authorize(common::request("PUT", path))
+        .body(Body::from(current.to_string()))
+        .unwrap();
+    assert_eq!(common::send(&app, request).await.status(), StatusCode::OK);
 }
 
 #[tokio::test]

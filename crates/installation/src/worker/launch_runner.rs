@@ -240,19 +240,15 @@ impl Execution<'_> {
                 &workspace.prepared,
             );
             plan["chat"] = native_chat;
-            plan["buildCache"] = crate::build_cache::for_turn(
-                self.s,
-                self.run,
-                &plan["backend"],
-                &plan["nativeMode"],
-            )
-            .await?
-            .unwrap_or_default();
             plan["nativeResumeQuotaRequired"] =
                 (saved.native_resume_quota_required == Some(true)).into();
         } else {
             plan["chat"] = chat;
         }
+        plan["buildCache"] =
+            crate::build_cache::for_turn(self.s, self.run, &plan["backend"], &plan["nativeMode"])
+                .await?
+                .unwrap_or_default();
         plan["mcpEnv"] = workspace.mcp["env"].clone();
         plan["turnId"] = self.turn.clone().into();
         if let Some(proof) = &launch.wait_input {
