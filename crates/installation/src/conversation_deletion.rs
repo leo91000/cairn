@@ -472,6 +472,7 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
         format!("turn-returned:{run}"),
         format!("turn-settled:{run}"),
         format!("environment-control-failure:{run}"),
+        crate::worker::idle::marker(run),
         format!("chat-error:{cid}"),
         crate::delegation::snapshot::key(cid),
         crate::delegation::tree::key(cid),

@@ -37,7 +37,7 @@ An idle environment gives way to everything else:
   lease, manager shutdown, a pause, a wait and an expiration close it.
 - A message that cannot lease an account immediately returns to the queue.
 - A job or container found later makes it an ordinary ADR-0089 hold again, so
-  reuse and pressure never stop work.
+  reuse and pressure never stop observed work.
 
 The turn queued next must match the one that built the environment. Compare its
 saved snapshot and execution rights, excluding the task and the agent fields
@@ -48,8 +48,9 @@ answer once more, with its disk writable. Any difference or failure up to this
 point closes it and leaves the message queued for an ordinary start, under the
 time limit it was sent with. The engine has not received that message, so this
 cannot run it twice. If the old environment is still writing its disk, the
-message waits for those files instead of failing. From the `ResumeTurn` request
-on, its existing dispatch rules apply.
+message waits for those files instead of failing. It fails only if the disk
+reports that the finished turn's files were not flushed, as any next message
+would. From the `ResumeTurn` request on, its existing dispatch rules apply.
 
 Delegated tasks and agents with a time limit keep no idle environment. A limit
 applies to one turn while the environment has one fixed deadline. For the same

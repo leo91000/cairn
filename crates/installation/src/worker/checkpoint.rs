@@ -2380,8 +2380,8 @@ pub struct Checkpoint {
     pub id: String,
     state: Mutex<RunCheckpoint>,
     deadline_base: Option<i64>,
-    /// Set once the saved budget belongs to a message this worker will not run.
-    budget_handed_over: AtomicBool,
+    /// Set while the saved budget can already belong to the next message.
+    budget_released: AtomicBool,
     administrative_pause_ms: AtomicU64,
     pause_observation: SyncMutex<(String, u64)>,
 }
@@ -2394,7 +2394,7 @@ impl Checkpoint {
             .unwrap_or_default();
         Self {
             deadline_base: state.deadline(),
-            budget_handed_over: AtomicBool::new(false),
+            budget_released: AtomicBool::new(false),
             administrative_pause_ms: AtomicU64::new(0),
             pause_observation: SyncMutex::new((previous.attempt, previous.total_ms)),
             state: Mutex::new(state),
@@ -2417,10 +2417,10 @@ impl Checkpoint {
         })
     }
 
-    /// Leave the saved budget to the next owner of the conversation. This worker
-    /// still writes its cleanup, which must not spend it.
-    pub(super) fn hand_over_budget(&self) {
-        self.budget_handed_over.store(true, Ordering::SeqCst);
+    /// While its environment is idle, this worker leaves the saved budget to the
+    /// message that comes next. Its own writes must not replace that budget.
+    pub(super) fn release_budget(&self, released: bool) {
+        self.budget_released.store(released, Ordering::SeqCst);
     }
 
     // A deadline including pause credit and its cumulative counter must be
@@ -2431,7 +2431,7 @@ impl Checkpoint {
             attempt: previous.0.clone(),
             total_ms: previous.1,
         };
-        let owned = !self.budget_handed_over.load(Ordering::SeqCst);
+        let owned = !self.budget_released.load(Ordering::SeqCst);
         (owned.then(|| self.deadline()), observation)
     }
 

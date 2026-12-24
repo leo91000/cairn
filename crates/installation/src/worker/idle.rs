@@ -309,7 +309,7 @@ fn unchanged_node(db: &Db<'_>, attempt: &str) -> Result<Option<Value>> {
     Ok((unchanged && crate::nodes::placement::unrestricted(db, &node)?).then_some(node))
 }
 
-fn marker(run: &str) -> String {
+pub(crate) fn marker(run: &str) -> String {
     format!("idle-environment:{run}")
 }
 
@@ -384,8 +384,6 @@ pub(super) fn return_to_queue(db: &Db<'_>, id: &str, saved: &mut RunCheckpoint) 
     }
     saved.native_resume = None;
     saved.native_resume_quota_required = None;
-    // The message starts in a new environment, with the time limit it was sent under.
-    saved.remaining_ms = Some(crate::run_limits::budget_ms(&run["snapshot"]["agent"]));
     db.change_run(
         id,
         crate::runs::RunChanges {

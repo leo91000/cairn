@@ -316,6 +316,7 @@ impl Fixture {
                 let mut saved = RunCheckpoint::load_in(db, &id)?.unwrap();
                 saved.completed = Some(false);
                 saved.turn_pending = Some(true);
+                saved.remaining_ms = Some(crate::run_limits::budget_ms(&run["snapshot"]["agent"]));
                 saved.native_resume =
                     saved
                         .held_environment
@@ -1103,6 +1104,38 @@ async fn a_manager_restart_settles_an_idle_environment_as_a_finished_turn() {
     assert_eq!(events, 0);
 }
 
+#[tokio::test]
+async fn a_manager_restart_keeps_a_message_queued_on_an_idle_environment() {
+    let fixture = fixture(Provider::Claude, WINDOW).await;
+    let (store, id) = (&fixture.service.store, fixture.id());
+    let idle = id.clone();
+    store
+        .transaction(move |db| {
+            let held = RunCheckpoint::load_in(db, &idle)?.unwrap().held_environment;
+            assert!(idle::begin(db, &idle, &held.unwrap())?.is_some());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    fixture
+        .queue_follow_up(|snapshot| snapshot["agent"]["timeoutMinutes"] = 2.into())
+        .await;
+    fixture
+        .service
+        .worker
+        .initialize(&fixture.service)
+        .await
+        .unwrap();
+    let run = store.run_state(&id).await.unwrap();
+    assert_eq!(run.status, RunStatus::Queued);
+    assert!(run.recovery_pending);
+    let saved = RunCheckpoint::load(store, &id).await.unwrap().unwrap();
+    assert!(saved.held_environment.is_none());
+    assert_eq!(saved.turn_pending, Some(true));
+    assert_eq!(saved.remaining_ms, Some(Some(120_000)));
+    fixture.assert_no_error().await;
+}
+
 /// The real conversation flow must not vary the identity by itself, or no
 /// message would ever reuse an environment.
 #[tokio::test]
@@ -1201,4 +1234,39 @@ async fn consecutive_messages_of_one_person_keep_the_same_identity() {
     assert_eq!(idle::identity(&initial), idle::identity(&next));
     let shared = turn(&other, send("Third")).await;
     assert_ne!(idle::identity(&next), idle::identity(&shared));
+
+    // Only a message accepted on an idle environment brings its own time limit.
+    for idle in [false, true] {
+        let current = id.clone();
+        service
+            .store
+            .transaction(move |db| {
+                let mut agent = db.agent(crate::config::MAIN_AGENT_ID)?.unwrap();
+                agent.settings.timeout_minutes = serde_json::from_value(json!(2))?;
+                db.save_agent(&agent)?;
+                let mut saved = RunCheckpoint::load_in(db, &current)?.unwrap();
+                saved.runner_id = Some(Some("attempt".into()));
+                saved.remaining_ms = Some(None);
+                saved.held_environment = Some(HeldEnvironment {
+                    attempt: "attempt".into(),
+                    generation: "generation".into(),
+                    expires_at: now() + crate::microvm::plan::MAX_ENVIRONMENT_MS,
+                });
+                saved.store_in(db, &current)?;
+                if idle {
+                    db.set(
+                        &idle::marker(&current),
+                        &json!({ "attempt": "attempt" }),
+                        None,
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        turn(&other, send("Limited")).await;
+        let saved = RunCheckpoint::load(&service.store, &id).await.unwrap();
+        let expected = idle.then_some(120_000);
+        assert_eq!(saved.unwrap().remaining_ms, Some(expected));
+    }
 }

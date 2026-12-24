@@ -2084,10 +2084,6 @@ impl Execution<'_> {
                 },
             );
         }
-        if resting {
-            // A returned message keeps the time limit it was sent under.
-            checkpoint.hand_over_budget();
-        }
         let interruption = result
             .err()
             .or(early_failure)
@@ -2169,6 +2165,7 @@ impl Execution<'_> {
         let Some((node, identity)) = begun else {
             return Ok(None);
         };
+        self.checkpoint.release_budget(true);
         hold.set_idle(Some(node));
         Ok(Some(Idle::new(identity, window)))
     }
@@ -2189,6 +2186,7 @@ impl Execution<'_> {
             .transaction(move |db| idle::end(db, &id))
             .await?;
         hold.set_idle(None);
+        self.checkpoint.release_budget(false);
         idle.outcome = outcome;
         idle.record(&self.id);
         *resting = None;
