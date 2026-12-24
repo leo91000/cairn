@@ -124,9 +124,9 @@ free space plus what evicting cached archives could give back:
 budget = min(18 GiB, max(room / 4, min(2.25 GiB, room / 2)))
 ```
 
-- **Usable space.** The manager first leaves 10 GiB, or 10% of a smaller disk, to
-  running work. A node uses what its storage budget can still give, after existing
-  reservations.
+- **Usable space.** The manager first leaves the default storage reserve, 10 GiB or 5%
+  of a larger disk, to running work, but at most 10% of the disk. A node uses what its
+  storage budget can still give, after existing reservations.
 - **Small projects.** One ninth of the budget is out of reach of archives above
   128 MiB, so a large project cannot push out all the small ones.
 - **Starts.** A start may always use 2.25 GiB, the largest archive plus the small
@@ -135,7 +135,8 @@ budget = min(18 GiB, max(room / 4, min(2.25 GiB, room / 2)))
   when that makes the new archive fit.
 - **Background work.** Builds, refreshes and preloads replace superseded archives
   only. When current archives do not all fit, those of the least recently used
-  projects stay out instead of taking turns.
+  projects stay out instead of taking turns. A project whose new revision is being
+  built keeps its place for an hour, even if the first build fails.
 - **Pins.** An archive that a run still links is never evicted. A start is not
   charged for it either, since evicting it would free nothing. Background work is
   charged for it only while it is current, because it then stays after the run.
@@ -151,9 +152,18 @@ budget = min(18 GiB, max(room / 4, min(2.25 GiB, room / 2)))
 A project's last use is the last start that needed it, not the last build. The
 manager keeps it in `<key>.used` beside the index, so it survives eviction, new
 revisions and restarts. The heartbeat sends it with each archive, and a node dates its
-own copies with it or with a later local use. A node removes copies that left the
-catalogue an hour ago and that no run has used since. Markers and indexes of projects that no longer exist go
-after a day without use. Losing any of these files changes only what is evicted first.
+own copies with it or with a later local use.
+
+On the manager, an archive that no index names is superseded. A node records the
+catalogue in `node-catalog`, which its connector writes and its controller reads. There,
+an archive is superseded once the catalogue offers another one for the same project, or
+when it is not current and nothing has used it for a day. Being absent from the
+catalogue proves nothing: a project is absent while its archive is rebuilt, and all of
+them are while the node is paused. A node removes a replaced archive after an hour in
+which no run used it.
+
+Markers and indexes of projects that no longer exist go after a day without use. Losing
+any of these files changes only what is evicted first.
 
 Each manager checkout logs `project_archive_checkout` and each eviction logs
 `project_archive_eviction` under the `cairn_performance` target, with bytes and

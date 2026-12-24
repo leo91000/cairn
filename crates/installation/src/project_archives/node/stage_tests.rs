@@ -264,9 +264,25 @@ async fn current_archives_child() -> Result<()> {
     let cached = offer("c".repeat(64), GIB);
     let missing = offer("d".repeat(64), GIB);
     let tiny = offer(blake3::hash(b"tiny").to_hex().to_string(), 4);
-    let obsolete = offer("f".repeat(64), 1);
+    let mut obsolete = offer("f".repeat(64), 1);
+    obsolete.archive.project_id = tiny.archive.project_id.clone();
     present(&cached, 3 * SUPERSEDED_GRACE);
     present(&obsolete, 90 * SUPERSEDED_GRACE);
+    let follow = async |offers: &[Offer], grace| {
+        follow_catalog(&data, offers, grace, false, &CancellationToken::new()).await
+    };
+    follow(&[obsolete.clone(), cached.clone()], Duration::ZERO).await?;
+
+    // The manager offers nothing for a project while it rebuilds the archive, and
+    // nothing at all to a paused node. Neither makes an archive obsolete.
+    follow(&[], Duration::ZERO).await?;
+    follow(std::slice::from_ref(&missing), Duration::ZERO).await?;
+    let available = 512 * disk::MIB;
+    let refused = Purpose::Preload.admit(&data, &missing.archive, available);
+    assert_eq!(refused.await.unwrap_err().status, 413);
+    assert!(cached.archive.path(&data).exists());
+    assert!(obsolete.archive.path(&data).exists());
+    follow(&[obsolete.clone(), cached.clone()], Duration::ZERO).await?;
 
     for _ in 0..3 {
         prefetch(
@@ -287,9 +303,6 @@ async fn current_archives_child() -> Result<()> {
     // A run prepared before a push may still ask for the previous revision,
     // even of a project that had not started for days.
     assert!(obsolete.archive.path(&data).exists());
-    let follow = async |offers: &[Offer], grace| {
-        follow_catalog(&data, offers, grace, false, &CancellationToken::new()).await
-    };
     let offers = [cached.clone(), tiny.clone()];
     follow(&offers, Duration::ZERO).await?;
     assert!(!obsolete.archive.path(&data).exists());

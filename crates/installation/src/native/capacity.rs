@@ -55,6 +55,14 @@ impl Shortage {
         }
     }
 
+    /// Cached archives that `reclaim_archives` could take.
+    pub(super) async fn archive_bytes(self, data: &Path, state: &Path, unused: u64) -> Result<u64> {
+        if self.due_from_archives(unused, archives_share_pool(data, state)) == 0 {
+            return Ok(0);
+        }
+        crate::project_archives::reclaimable(data).await
+    }
+
     /// The caller owns the storage gate.
     pub(super) async fn reclaim_archives(
         self,
@@ -1233,7 +1241,15 @@ mod tests {
                 .unwrap()
         };
 
+        // Prepared environments only count on the archives where they would help.
+        let counted = async |logical, physical| {
+            let shortage = Shortage::new(5 * MIB, logical, physical);
+            let bytes = shortage.archive_bytes(data.path(), state.path(), 0);
+            bytes.await.unwrap()
+        };
         let full = i128::from(100 * MIB);
+        assert_eq!(counted(full, 0).await, 0);
+        assert_eq!(counted(0, full).await, 10 * MIB);
         // The pool is short: evicting archives would free nothing there.
         assert_eq!(reclaim(5 * MIB, full, 0, 0).await, 0);
         assert_eq!(reclaim(5 * MIB, 0, 0, 4 * MIB).await, 0);

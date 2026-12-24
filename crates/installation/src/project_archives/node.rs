@@ -1,14 +1,10 @@
-use super::*;
+use super::{catalog::Catalog, *};
 use crate::{
-    native::disk::Preparation,
+    native::disk::{Preparation, StagingSample},
     nodes::workspace::{await_preparation, check_preparing},
 };
 use futures_util::StreamExt;
-use std::{
-    collections::{HashMap, HashSet},
-    os::unix::fs::MetadataExt,
-    time::{Duration, Instant},
-};
+use std::{os::unix::fs::MetadataExt, time::Duration};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
@@ -29,109 +25,30 @@ fn archive_directory_credit(blocks: u64) -> u64 {
     blocks.saturating_mul(512).min(ENTRY_OVERHEAD)
 }
 
-/// The manager's last catalogue, for starts between two heartbeats. After a
-/// restart, and until the next one, only the last use orders evictions.
-#[derive(Default)]
-struct Catalog {
-    root: PathBuf,
-    /// Hash and project of each current archive.
-    current: Vec<(String, String)>,
-    /// When cached archives were first seen missing from the catalogue.
-    left: HashMap<String, Instant>,
-}
-
-static CATALOG: std::sync::Mutex<Option<Catalog>> = std::sync::Mutex::new(None);
-
-impl Catalog {
-    fn last() -> std::sync::MutexGuard<'static, Option<Self>> {
-        CATALOG
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Replace the catalogue. Returns the hashes among `superseded` that a run
-    /// prepared before they left it may still ask for.
-    fn follow(
-        root: &Path,
-        offers: &[Offer],
-        superseded: impl Iterator<Item = String>,
-        grace: Duration,
-    ) -> HashSet<String> {
-        let mut last = Self::last();
-        let mut left = last
-            .take()
-            .filter(|catalog| catalog.root == root)
-            .map(|catalog| catalog.left)
-            .unwrap_or_default();
-        let left = superseded
-            .map(|hash| {
-                let at = left.remove(&hash).unwrap_or_else(Instant::now);
-                (hash, at)
-            })
-            .collect::<HashMap<_, _>>();
-        let spared = left
-            .iter()
-            .filter(|(_, at)| at.elapsed() < grace)
-            .map(|(hash, _)| hash.clone())
-            .collect();
-        let current = offers
-            .iter()
-            .map(|offer| (offer.archive.hash.clone(), offer.archive.project_id.clone()));
-        *last = Some(Self {
-            root: root.to_owned(),
-            current: current.collect(),
-            left,
-        });
-        spared
-    }
-}
-
-/// The cache as a start sees it: its projects give up their own other revisions
-/// before any other project loses its archive.
-async fn inventory_for_start(root: &Path, archives: &[&Archive]) -> Result<Inventory> {
-    let inventory = Inventory::read(root).await?;
-    let last = Catalog::last();
-    let Some(catalog) = last.as_ref().filter(|catalog| catalog.root == root) else {
-        return Ok(inventory);
-    };
-    let others = catalog
-        .current
-        .iter()
-        .filter(|(hash, project)| {
-            archives.iter().any(|archive| archive.hash == *hash)
-                || archives
-                    .iter()
-                    .all(|archive| archive.project_id != *project)
-        })
-        .map(|(hash, _)| hash.clone())
-        .collect();
-    Ok(inventory.with_current(&others))
-}
-
 /// Who downloads an archive, and so what it may push out of the cache.
 #[derive(Clone, Copy)]
-enum Purpose<'a> {
+enum Purpose {
     /// A start needs it now. Other projects' archives may go.
     Start,
-    /// Speculative. Only archives missing from this catalogue may go, otherwise
+    /// Speculative. Only superseded archives may go, otherwise
     /// two current ones that do not fit together would replace each other forever.
-    Preload(&'a HashSet<String>),
+    Preload,
 }
 
-impl Purpose<'_> {
+impl Purpose {
     /// Caller owns the cache lock. `available` is what the pool can still give.
     async fn admit(self, root: &Path, archive: &Archive, available: u64) -> Result<()> {
         match self {
             Self::Start => {
-                let inventory = inventory_for_start(root, &[archive]).await?;
+                let inventory = Inventory::for_start(root, &[archive]).await?;
                 let budget = inventory.budget(available);
                 let target = archive.path(root);
                 inventory
                     .admit_foreground(&target, archive.bytes, budget)
                     .await
             }
-            Self::Preload(current) => {
-                let inventory = Inventory::read(root).await?.with_current(current);
+            Self::Preload => {
+                let inventory = Inventory::read(root).await?;
                 let budget = inventory.budget(available);
                 let budget = retention::after_pressure(&crate::native::state_dir(), budget);
                 inventory.admit_background(archive.bytes, budget).await
@@ -141,13 +58,8 @@ impl Purpose<'_> {
 }
 
 /// Before transferring anything, whether a preload could be published.
-async fn preload_fits(
-    root: &Path,
-    archive: &Archive,
-    current: &HashSet<String>,
-    available: u64,
-) -> Result<bool> {
-    let inventory = Inventory::read(root).await?.with_current(current);
+async fn preload_fits(root: &Path, archive: &Archive, available: u64) -> Result<bool> {
+    let inventory = Inventory::read(root).await?;
     let budget =
         retention::after_pressure(&crate::native::state_dir(), inventory.budget(available));
     Ok(inventory.background_fits(archive.bytes, budget))
@@ -158,7 +70,7 @@ async fn download(
     descriptor: &Archive,
     response: reqwest::Response,
     budget: u64,
-    purpose: Purpose<'_>,
+    purpose: Purpose,
     stop: &CancellationToken,
 ) -> Result<std::fs::File> {
     let mut admission = None;
@@ -200,7 +112,7 @@ async fn download_admitted(
     descriptor: &Archive,
     response: reqwest::Response,
     budget: u64,
-    purpose: Purpose<'_>,
+    purpose: Purpose,
     stop: &CancellationToken,
     admit: &mut (impl FnMut(&Path, u64) -> Result<()> + Send),
 ) -> Result<std::fs::File> {
@@ -217,13 +129,12 @@ async fn download_admitted(
     } else {
         match purpose {
             Purpose::Start => {
-                let inventory = inventory_for_start(root, &[descriptor]).await?;
+                let inventory = Inventory::for_start(root, &[descriptor]).await?;
                 inventory.reclaim(missing, &[]).await?
             }
-            Purpose::Preload(current) => {
-                let current = current.iter().cloned().collect::<Vec<_>>();
+            Purpose::Preload => {
                 let inventory = Inventory::read(root).await?;
-                inventory.reclaim(missing, &current).await?
+                inventory.reclaim_superseded(missing).await?
             }
         }
     };
@@ -300,15 +211,18 @@ async fn receive(
 }
 
 async fn budget() -> Result<u64> {
-    budget_for(0).await
+    Ok(sample_for(0).await?.available_bytes)
 }
 
 /// Background preparation makes way when `needed` bytes do not fit.
-async fn budget_for(needed: u64) -> Result<u64> {
+async fn sample_for(needed: u64) -> Result<StagingSample> {
     if crate::native::enabled() {
-        crate::native::disk::staging_budget(needed).await
+        crate::native::disk::staging_sample(needed).await
     } else {
-        Ok(MAX_ARCHIVE_BYTES)
+        Ok(StagingSample {
+            available_bytes: MAX_ARCHIVE_BYTES,
+            ..StagingSample::default()
+        })
     }
 }
 
@@ -644,10 +558,12 @@ async fn stage_files(
         if crate::native::enabled() {
             stop_prefetch(&state).await?;
         }
-        let available = await_preparation(stop, budget_for(minimum)).await?;
-        if minimum > available {
-            let inventory = inventory_for_start(&data, &downloads).await?;
-            inventory.reclaim_covering(minimum - available, 0).await?;
+        let missing = await_preparation(stop, sample_for(minimum))
+            .await?
+            .lacks(minimum);
+        if missing > 0 {
+            let inventory = Inventory::for_start(&data, &downloads).await?;
+            inventory.reclaim_covering(missing, 0).await?;
         }
         retried = true;
     };
@@ -795,19 +711,19 @@ pub(crate) async fn abandon_stage(root: &Path, seed: Option<u64>, attempt: &str)
         Err(error) => return Err(error.into()),
     }
     if let Some(bytes) = seed {
-        let available = budget_for(bytes).await?;
+        let sample = sample_for(bytes).await?;
         let inventory = Inventory::read(&crate::nodes::node_data_dir()).await?;
-        if inventory.evictable_bytes() >= bytes.saturating_sub(available) {
+        if inventory.evictable_bytes() >= sample.lacks(bytes) {
             // Files take whole blocks, which can double a tree of small ones.
-            let ample = bytes.saturating_mul(2).saturating_sub(available);
+            let ample = sample.lacks(bytes.saturating_mul(2));
             inventory.reclaim(ample, &[]).await?;
         }
     }
     Ok(())
 }
 
-/// How long a node keeps an archive that left the manager's catalogue, and that
-/// no run has used since. Runs prepared just before a push still ask for it.
+/// How long a node keeps an archive after a newer one of its project was offered,
+/// and after its last use. Runs prepared just before a push still ask for it.
 const SUPERSEDED_GRACE: Duration = Duration::from_secs(60 * 60);
 
 /// Follow the manager's catalogue: learn which projects are in use, drop
@@ -848,18 +764,11 @@ async fn follow_catalog(
         }
     }
 
-    let current = offers
-        .iter()
-        .map(|offer| offer.archive.hash.clone())
-        .collect();
-    let read = || async { Ok::<_, Error>(Inventory::read(root).await?.with_current(&current)) };
-    let inventory = read().await?;
-    let superseded = || inventory.superseded().map(|(hash, _)| hash.to_owned());
-    let mut spared = Catalog::follow(root, offers, superseded(), grace);
-    let recent = inventory.superseded().filter(|(_, idle)| *idle < grace);
-    spared.extend(recent.map(|(hash, _)| hash.to_owned()));
+    let idle = Inventory::read(root).await?.idle();
+    Catalog::follow(&root.join("project-archives"), offers, &idle).await?;
+    let inventory = Inventory::read(root).await?;
     let measure = check_pressure && inventory.holds_more_than_floor();
-    if !measure && superseded().all(|hash| spared.contains(&hash)) {
+    if !measure && !inventory.holds_replaced(grace) {
         return Ok(());
     }
 
@@ -874,13 +783,10 @@ async fn follow_catalog(
         };
         (None, Some(cache))
     };
-    read()
-        .await?
-        .remove_superseded(|hash| spared.contains(hash))
-        .await?;
+    Inventory::read(root).await?.remove_replaced(grace).await?;
     if measure {
         let available = await_preparation(stop, budget()).await?;
-        let inventory = read().await?;
+        let inventory = Inventory::read(root).await?;
         inventory.trim(inventory.budget(available)).await?;
     }
     Ok(())
@@ -894,10 +800,6 @@ async fn prefetch_into(
     offers: Vec<Offer>,
     stop: CancellationToken,
 ) -> Result<()> {
-    let current = offers
-        .iter()
-        .map(|offer| offer.archive.hash.clone())
-        .collect::<HashSet<_>>();
     // Each refusal measured the pool under the storage gate.
     let mut refused = u64::MAX;
     for offer in offers {
@@ -918,7 +820,7 @@ async fn prefetch_into(
         // too small, measuring the pool again every time would be wasted work.
         let physical =
             crate::storage::policy::physical_space(&root).map_or(u64::MAX, |(_, free)| free);
-        if !preload_fits(&root, descriptor, &current, physical).await? {
+        if !preload_fits(&root, descriptor, physical).await? {
             continue;
         }
 
@@ -930,7 +832,6 @@ async fn prefetch_into(
                 client: &client,
                 master: &master,
                 token: &token,
-                current: &current,
             };
             match source.reserved(&offer, &stop).await {
                 Ok(true) => {}
@@ -988,7 +889,7 @@ async fn prefetch_into(
         let transfer = stop.child_token();
         let fetch = async {
             let available = budget().await?;
-            if !preload_fits(&root, descriptor, &current, available).await? {
+            if !preload_fits(&root, descriptor, available).await? {
                 return Err(crate::native::ingress::capacity_refusal());
             }
             let response = await_preparation(
@@ -1006,7 +907,7 @@ async fn prefetch_into(
             } else {
                 None
             };
-            let purpose = Purpose::Preload(&current);
+            let purpose = Purpose::Preload;
             download(&root, descriptor, response, available, purpose, &transfer).await?;
             retention::date(&descriptor.path(&root), offer.last_use());
             Ok::<_, Error>(())
@@ -1108,7 +1009,6 @@ struct Prefetch<'a> {
     client: &'a reqwest::Client,
     master: &'a url::Url,
     token: &'a str,
-    current: &'a HashSet<String>,
 }
 
 impl Prefetch<'_> {
@@ -1135,7 +1035,7 @@ impl Prefetch<'_> {
             Err(error) => return Err(error),
         };
         let available = await_preparation(stop, budget()).await?;
-        if !preload_fits(self.root, descriptor, self.current, available).await? {
+        if !preload_fits(self.root, descriptor, available).await? {
             return Err(crate::native::ingress::capacity_refusal());
         }
         let room = available / crate::native::ROOM_SHARE;
@@ -1254,7 +1154,7 @@ impl Prefetch<'_> {
         let private = target.parent().expect("private staging directory");
         admission.check_archive_commit(private, 0)?;
         reservation.publishing_links()?;
-        Purpose::Preload(self.current)
+        Purpose::Preload
             .admit(self.root, descriptor, available)
             .await?;
         retention::date(&target, offer.last_use());

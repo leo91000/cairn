@@ -437,7 +437,9 @@ impl Warmer {
             match storage_gate(bases, "") {
                 Ok(owner) => {
                     let unused = bases.unused_bytes(None).await?;
-                    let withdrawn = self.withdraw_covering(bases, needed, unused, None)?;
+                    let archives = shortage.archive_bytes(&bases.data, &bases.state, unused);
+                    let other = unused.saturating_add(archives.await?);
+                    let withdrawn = self.withdraw_covering(bases, needed, other, None)?;
                     let mut evicted = Evicted::default();
                     if withdrawn.is_empty() {
                         let ranks = self.queue().ranks.clone();

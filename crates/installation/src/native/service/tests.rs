@@ -847,6 +847,19 @@ async fn a_start_beyond_the_node_budget_takes_no_archive_in_vain() {
 
     // Without the archive, the seed and its copy still exceed this limit.
     assert_eq!(start(8).await.unwrap_err().status, 507);
+    // The archive, the seed and the reserve already exceed it by 98 MiB.
+    for active in [false, true] {
+        if active {
+            disk::use_active_allowances(&controller.state)
+                .await
+                .unwrap();
+        }
+        let sample = controller.staging_sample(0).await.unwrap();
+        assert_eq!(sample.available_bytes, 0);
+        assert!((98 * disk::MIB..99 * disk::MIB).contains(&sample.overrun_bytes));
+        assert_eq!(sample.lacks(disk::MIB), disk::MIB + sample.overrun_bytes);
+        assert_eq!(sample.lacks(0), 0);
+    }
     assert!(cached.exists());
     start(50).await.unwrap();
     assert!(!cached.exists());

@@ -665,25 +665,32 @@ impl Controller {
             return Ok(disk::StagingSample {
                 available_bytes: disk::available(limit, used),
                 used_bytes: Some(used),
+                overrun_bytes: used
+                    .saturating_add(disk::METADATA_RESERVE)
+                    .saturating_sub(limit),
             });
         }
         let (logical, physical, used) = self
             .independent_copy_headroom(&self.data, &storage::policy::Policy::default(), limit)
             .await?;
+        let reserve = i128::from(disk::METADATA_RESERVE);
+        let available = (logical - reserve).max(0) as u64;
         Ok(disk::StagingSample {
-            available_bytes: logical.min(physical),
+            available_bytes: available.min(physical),
             used_bytes: Some(used),
+            overrun_bytes: (reserve - logical).max(0) as u64,
         })
     }
 
     /// The caller owns the storage gate and can promise the returned bytes
-    /// before another independent writer or workload is admitted.
+    /// before another independent writer or workload is admitted. The logical part
+    /// excludes the metadata reserve and is negative when overdrawn.
     async fn independent_copy_headroom(
         &self,
         filesystem: &Path,
         policy: &storage::policy::Policy,
         limit: u64,
-    ) -> Result<(u64, u64, u64)> {
+    ) -> Result<(i128, u64, u64)> {
         let capacity = Arc::new(self.capacity.lock().await.clone());
         let headroom = self.allowance_headroom(capacity, limit, None).await?;
         let same_pool = std::fs::metadata(filesystem)?.dev() == headroom.work_device;
@@ -700,11 +707,7 @@ impl Controller {
             disk::physical_headroom(&self.state, filesystem, policy, None)?
                 .saturating_sub(disk::METADATA_RESERVE)
         };
-        Ok((
-            (headroom.logical.max(0) as u64).saturating_sub(disk::METADATA_RESERVE),
-            physical,
-            headroom.used,
-        ))
+        Ok((headroom.logical, physical, headroom.used))
     }
 
     #[cfg(test)]
@@ -744,7 +747,9 @@ impl Controller {
         let needed = shortage.needed();
         let bases = self.bases();
         let unused = bases.unused_bytes(base).await?;
-        if self.release_spares(needed, unused, spare).await?
+        let archives = shortage.archive_bytes(&self.data, &self.state, unused);
+        let other = unused.saturating_add(archives.await?);
+        if self.release_spares(needed, other, spare).await?
             || self.base_warmer.trim_covering(&bases, needed, base).await? > 0
         {
             return Ok(true);
@@ -1066,7 +1071,8 @@ impl Controller {
                 let (growth, physical, _) = self
                     .independent_copy_headroom(filesystem, policy, self.disk_limit().await?)
                     .await?;
-                (growth, physical)
+                let growth = growth.saturating_sub(disk::METADATA_RESERVE.into());
+                (u64::try_from(growth).unwrap_or(0), physical)
             } else {
                 let physical = disk::physical_headroom(&self.state, filesystem, policy, None)?;
                 (

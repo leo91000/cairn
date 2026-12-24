@@ -1323,15 +1323,25 @@ pub(crate) async fn observed_lock(
 /// Called with the storage lock held, before receiving a temporary seed. A
 /// missing or incompatible controller cannot authorize unbounded staging. When
 /// `needed` bytes do not fit, background preparation gives its space back first.
-pub(crate) async fn staging_budget(needed: u64) -> Result<u64> {
-    Ok(staging_sample(needed).await?.available_bytes)
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StagingSample {
     pub available_bytes: u64,
     pub used_bytes: Option<u64>,
+    /// By how much the node already exceeds its budget. It has to be freed before
+    /// any space becomes available. A controller of an earlier version omits it.
+    #[serde(default)]
+    pub overrun_bytes: u64,
+}
+
+impl StagingSample {
+    /// What must be freed before `needed` bytes fit.
+    pub(crate) fn lacks(&self, needed: u64) -> u64 {
+        match needed.saturating_sub(self.available_bytes) {
+            0 => 0,
+            missing => missing.saturating_add(self.overrun_bytes),
+        }
+    }
 }
 
 pub(crate) async fn staging_sample(needed: u64) -> Result<StagingSample> {

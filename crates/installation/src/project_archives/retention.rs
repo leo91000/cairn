@@ -4,7 +4,7 @@
 //! and never evicts a current archive; only a start does, least recently used
 //! first. An archive that a run still links occupies its blocks whatever the
 //! cache does, so it is neither charged to a start nor evicted.
-use super::MAX_ARCHIVE_BYTES;
+use super::{Archive, MAX_ARCHIVE_BYTES, catalog::Catalog};
 use crate::error::{Error, Result};
 use std::{
     collections::{HashMap, HashSet},
@@ -19,7 +19,9 @@ const CEILING: u64 = 8 * FLOOR;
 const SMALL_SHARE: u64 = 9;
 const SMALL_BYTES: u64 = 128 * 1024 * 1024;
 /// An archive used this recently belongs to an active project.
-const ACTIVE: Duration = Duration::from_secs(24 * 60 * 60);
+pub(super) const ACTIVE: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a project keeps its place while its new revision is being built.
+const REBUILD: Duration = Duration::from_secs(60 * 60);
 /// How long background downloads keep to the floor after a start lacked space.
 const PRESSURE_PAUSE: Duration = Duration::from_secs(10 * 60);
 const PRESSURE: &str = "archive-pressure";
@@ -115,6 +117,11 @@ struct Entry {
     used: SystemTime,
     /// No project currently resolves to it.
     superseded: bool,
+    /// Superseded, but its project is still building the archive that replaces it.
+    /// Meanwhile, background work for other projects may not take its place.
+    held: bool,
+    /// On a node, time since a newer archive of its project was offered.
+    replaced: Option<Duration>,
     /// Linked by a run, or by a download that is being published.
     pinned: bool,
     /// Keys of the projects whose index names it, on the manager.
@@ -126,7 +133,8 @@ pub(super) struct Inventory(Vec<Entry>);
 
 impl Inventory {
     /// The manager records each project's archive in an index and its last use
-    /// in a marker. A node has neither; there the file time is the last use.
+    /// in a marker. A node has neither; there the file time is the last use, and
+    /// the manager's last catalogue tells which archives are obsolete.
     pub(super) async fn read(root: &Path) -> Result<Self> {
         Self::load_from(root, false).await
     }
@@ -151,17 +159,34 @@ impl Inventory {
         for entry in &mut self.0 {
             let only =
                 !entry.projects.is_empty() && entry.projects.iter().all(|key| key == project);
-            entry.superseded |= only && entry.path != target;
+            if only && entry.path != target {
+                entry.superseded = true;
+                entry.held = false;
+            }
         }
         self
     }
 
-    /// On a node, only the manager's catalogue tells which archives are current.
-    pub(super) fn with_current(mut self, current: &HashSet<String>) -> Self {
-        for entry in &mut self.0 {
-            entry.superseded = !current.contains(&entry.hash);
+    /// As `read`, on a node about to stage `wanted`: their projects give up their
+    /// other revisions before any other project loses its archive.
+    pub(super) async fn for_start(root: &Path, wanted: &[&Archive]) -> Result<Self> {
+        let mut inventory = Self::read(root).await?;
+        if let Some(catalog) = Catalog::load(&root.join("project-archives")) {
+            let replaced = catalog.giving_way_to(wanted);
+            for entry in &mut inventory.0 {
+                entry.superseded |= replaced.contains(&entry.hash);
+            }
         }
-        self
+        Ok(inventory)
+    }
+
+    /// Time since the last use of each archive.
+    pub(super) fn idle(&self) -> HashMap<String, Duration> {
+        let now = SystemTime::now();
+        let entries = self.0.iter();
+        entries
+            .map(|entry| (entry.hash.clone(), idle(entry, now).unwrap_or_default()))
+            .collect()
     }
 
     /// What eviction could free.
@@ -190,7 +215,7 @@ impl Inventory {
     /// Whether background work may add `bytes` without losing a current archive.
     /// Current ones count even while linked: they stay once their runs end.
     pub(super) fn background_fits(&self, bytes: u64, budget: Budget) -> bool {
-        let kept = self.load(|entry| !entry.superseded);
+        let kept = self.load(|entry| !entry.superseded || entry.held);
         budget.accepts(kept.with(bytes), Some(bytes))
     }
 
@@ -259,29 +284,34 @@ impl Inventory {
         // A run can hold a superseded archive for days. That must not keep out the
         // revision that replaces it.
         let load = self
-            .load(|entry| !(entry.superseded && entry.pinned))
+            .load(|entry| !entry.superseded || entry.held || !entry.pinned)
             .with(bytes);
-        let (victims, enough) = self.select(load, Some(bytes), budget, |entry| entry.superseded);
+        let replaceable = |entry: &Entry| entry.superseded && !entry.held;
+        let (victims, enough) = self.select(load, Some(bytes), budget, replaceable);
         admitted(victims, enough, "refresh").await
     }
 
-    /// Give up archives that no project uses any more, except those `spared`.
-    pub(super) async fn remove_superseded(&self, spared: impl Fn(&str) -> bool) -> Result<u64> {
-        let old = self
-            .0
-            .iter()
-            .filter(|entry| entry.superseded && !entry.pinned && !spared(&entry.hash));
-        remove(old.collect(), "superseded").await
+    /// Give up archives that no project uses any more.
+    pub(super) async fn remove_superseded(&self) -> Result<u64> {
+        let old = |entry: &&Entry| entry.superseded && !entry.held && !entry.pinned;
+        remove(self.0.iter().filter(old).collect(), "superseded").await
     }
 
-    /// Superseded archives that could go, with the time since their last use.
-    pub(super) fn superseded(&self) -> impl Iterator<Item = (&str, Duration)> {
+    /// Archives of a node that were replaced, and last used, at least `grace` ago.
+    fn replaced(&self, grace: Duration) -> Vec<&Entry> {
         let now = SystemTime::now();
-        let entries = self
-            .0
-            .iter()
-            .filter(|entry| entry.superseded && !entry.pinned);
-        entries.map(move |entry| (entry.hash.as_str(), idle(entry, now).unwrap_or_default()))
+        let since = |time: Option<Duration>| time.is_some_and(|time| time >= grace);
+        let old =
+            |entry: &&Entry| !entry.pinned && since(entry.replaced) && since(idle(entry, now));
+        self.0.iter().filter(old).collect()
+    }
+
+    pub(super) fn holds_replaced(&self, grace: Duration) -> bool {
+        !self.replaced(grace).is_empty()
+    }
+
+    pub(super) async fn remove_replaced(&self, grace: Duration) -> Result<u64> {
+        remove(self.replaced(grace), "superseded").await
     }
 
     /// Return to the budget once free space has shrunk well below it. Archives
@@ -314,10 +344,21 @@ impl Inventory {
     /// Free `needed` bytes for foreground work, whatever the budget, sparing the
     /// archives in `keep`.
     pub(super) async fn reclaim(&self, needed: u64, keep: &[String]) -> Result<u64> {
+        self.reclaim_from(needed, |entry| !keep.contains(&entry.hash))
+            .await
+    }
+
+    /// As `reclaim`, for background work.
+    pub(super) async fn reclaim_superseded(&self, needed: u64) -> Result<u64> {
+        self.reclaim_from(needed, |entry| entry.superseded && !entry.held)
+            .await
+    }
+
+    async fn reclaim_from(&self, needed: u64, may: impl Fn(&Entry) -> bool) -> Result<u64> {
         let mut candidates = self
             .0
             .iter()
-            .filter(|entry| !entry.pinned && !keep.contains(&entry.hash))
+            .filter(|entry| !entry.pinned && may(entry))
             .collect::<Vec<_>>();
         candidates.sort_by_key(|entry| (!entry.superseded, entry.used));
         let mut freed = 0u64;
@@ -328,7 +369,17 @@ impl Inventory {
             }
             take
         });
-        remove(candidates, "foreground work").await
+        // A large archive taken last can make smaller ones unnecessary.
+        let mut victims = Vec::new();
+        for entry in candidates.into_iter().rev() {
+            let without = freed - entry.bytes;
+            if !entry.superseded && without >= needed {
+                freed = without;
+            } else {
+                victims.push(entry);
+            }
+        }
+        remove(victims, "foreground work").await
     }
 
     /// As `reclaim`, only when that covers all of `needed` beside the `other`
@@ -384,6 +435,7 @@ fn read(directory: &Path, manager: bool) -> Result<Inventory> {
 
     let mut entries = Vec::new();
     let mut indexed = HashMap::<String, (Option<SystemTime>, Vec<String>)>::new();
+    let mut held = HashMap::<String, Vec<String>>::new();
     let mut complete = true;
     for item in std::fs::read_dir(directory)? {
         let item = item?;
@@ -396,7 +448,7 @@ fn read(directory: &Path, manager: bool) -> Result<Inventory> {
             match std::fs::read(&path) {
                 Ok(bytes) => {
                     // A damaged index already counts as a missing one.
-                    if let Ok(archive) = serde_json::from_slice::<super::Archive>(&bytes) {
+                    if let Ok(archive) = serde_json::from_slice::<Archive>(&bytes) {
                         let used = last_use(directory, stem);
                         let (latest, projects) = indexed.entry(archive.hash).or_default();
                         *latest = (*latest).max(used);
@@ -407,6 +459,15 @@ fn read(directory: &Path, manager: bool) -> Result<Inventory> {
                 // An unreadable index could name any archive. Until it can be
                 // read, none of them is known to be superseded.
                 Err(_) => complete = false,
+            }
+        } else if extension == Some("retired") {
+            let recent = item.metadata().and_then(|file| file.modified());
+            let recent = recent.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < REBUILD));
+            let archive = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Archive>(&bytes).ok());
+            if let Some(archive) = archive.filter(|_| recent) {
+                held.entry(archive.hash).or_default().push(stem.to_owned());
             }
         } else if extension == Some("zip") && item.file_type()?.is_file() {
             // Pins and catalogue updates may race with this listing.
@@ -420,6 +481,8 @@ fn read(directory: &Path, manager: bool) -> Result<Inventory> {
                 bytes: metadata.len(),
                 used: metadata.modified()?,
                 superseded: false,
+                held: false,
+                replaced: None,
                 pinned: metadata.nlink() > 1,
                 projects: Vec::new(),
                 path,
@@ -435,6 +498,18 @@ fn read(directory: &Path, manager: bool) -> Result<Inventory> {
                 }
                 None => entry.superseded = complete,
             }
+            if entry.superseded
+                && let Some(projects) = held.remove(&entry.hash)
+            {
+                entry.held = true;
+                entry.projects = projects;
+            }
+        }
+    } else if let Some(catalog) = Catalog::load(directory) {
+        let now = SystemTime::now();
+        for entry in &mut entries {
+            entry.superseded = catalog.obsolete(&entry.hash, idle(entry, now).unwrap_or_default());
+            entry.replaced = catalog.replaced_for(&entry.hash);
         }
     }
     Ok(Inventory(entries))
@@ -448,6 +523,22 @@ fn last_use(directory: &Path, key: &str) -> Option<SystemTime> {
     std::fs::metadata(marker(directory, key))
         .and_then(|metadata| metadata.modified())
         .ok()
+}
+
+/// Withdraw the index of an obsolete archive. Its project keeps its place in the
+/// cache for the archive that replaces it, even if the first build fails.
+pub(super) fn retire(index: &Path) -> Result<()> {
+    std::fs::File::open(index)?.set_modified(SystemTime::now())?;
+    Ok(std::fs::rename(index, index.with_extension("retired"))?)
+}
+
+/// The project has published its new archive, or will not have one.
+pub(super) fn settle(index: &Path) {
+    if let Err(error) = std::fs::remove_file(index.with_extension("retired"))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(kind = ?error.kind(), "Retired project archive index not removed");
+    }
 }
 
 /// When a start last used a project on this manager. Unlike the archive, it
@@ -488,9 +579,11 @@ pub(super) async fn forget_projects(root: &Path, registered: &HashSet<String>) -
         let now = SystemTime::now();
         for item in std::fs::read_dir(&directory)? {
             let path = item?.path();
-            let record = path
-                .extension()
-                .is_some_and(|extension| extension == "json" || extension == "used");
+            let record = path.extension().is_some_and(|extension| {
+                ["json", "used", "retired"]
+                    .iter()
+                    .any(|name| extension == *name)
+            });
             let Some(key) = path.file_stem().and_then(|value| value.to_str()) else {
                 continue;
             };
@@ -517,8 +610,13 @@ pub(super) async fn forget_projects(root: &Path, registered: &HashSet<String>) -
 /// Free space on the manager's disk beyond what running work should keep.
 pub(super) fn manager_usable(root: &Path) -> Result<u64> {
     let (total, free) = crate::storage::policy::physical_space(root)?;
-    let reserve = crate::storage::policy::Policy::default().reserve_mi_b * 1024 * 1024;
-    Ok(free.saturating_sub(reserve.min(total / 10)))
+    Ok(beyond_reserve(total, free))
+}
+
+/// A native node may share this disk and keeps the same reserve for its own work.
+fn beyond_reserve(total: u64, free: u64) -> u64 {
+    let reserve = crate::storage::policy::Policy::default().reserve(total);
+    free.saturating_sub(reserve.min(total / 10))
 }
 
 /// Remember across processes and restarts that foreground work lacked space.

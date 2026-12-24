@@ -37,8 +37,11 @@ and entirely if that is not enough. It yields only what helps. An installed node
 its native pool on another filesystem, where evicting archives frees the node's disk
 budget but no pool space.
 
-The last use is stored as file times beside the archives. It affects only the order
-of eviction, so it needs no migration, no durability and no recovery.
+The last use is stored as file times beside the archives, and a node also records the
+manager's last catalogue there. Both affect only the order of eviction, so they need no
+migration, no durability and no recovery. On a node, only a newer archive of the same
+project makes one obsolete. Its absence from the catalogue does not, because rebuilding
+an archive or pausing the node also causes it.
 
 ## Consequences
 

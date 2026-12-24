@@ -1,5 +1,5 @@
 use super::*;
-use crate::project_archives::Archive;
+use crate::project_archives::Offer;
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -86,6 +86,11 @@ impl Cache {
         date(&path, Some(SystemTime::now()));
         Ok(hit)
     }
+}
+
+fn superseded(inventory: &Inventory) -> usize {
+    let entries = inventory.0.iter();
+    entries.filter(|entry| entry.superseded).count()
 }
 
 fn hours(hours: u64) -> Duration {
@@ -233,20 +238,20 @@ async fn an_unreadable_index_leaves_every_archive_current() {
     cache.add("known", MIB, hours(1));
     cache.add("unknown", MIB, hours(1));
     cache.index("first", "known");
-    assert_eq!(cache.inventory().await.superseded().count(), 1);
+    assert_eq!(superseded(&cache.inventory().await), 1);
     std::fs::create_dir(cache.data().join("project-archives/second.json")).unwrap();
     let inventory = cache.inventory().await;
-    assert_eq!(inventory.superseded().count(), 0);
-    assert_eq!(inventory.remove_superseded(|_| false).await.unwrap(), 0);
+    assert_eq!(superseded(&inventory), 0);
+    assert_eq!(inventory.remove_superseded().await.unwrap(), 0);
 }
 
 #[tokio::test]
 async fn without_any_index_only_the_manager_knows_archives_as_superseded() {
     let cache = Cache::new();
     cache.add("left", MIB, hours(1));
-    assert_eq!(cache.inventory().await.superseded().count(), 0);
+    assert_eq!(superseded(&cache.inventory().await), 0);
     let manager = Inventory::of_manager(cache.data()).await.unwrap();
-    assert_eq!(manager.superseded().count(), 1);
+    assert_eq!(superseded(&manager), 1);
 }
 
 #[tokio::test]
@@ -283,18 +288,20 @@ async fn small_archives_are_admitted_by_the_rule_that_announced_them() {
         cache.add("medium", 150 * MIB, hours(3));
         cache.add("small", 100 * MIB, hours(2));
         cache.add("small-old", SMALL, hours(1));
+        for name in ["large", "medium", "small"] {
+            cache.index(name, name);
+        }
     };
-    let current = ["large", "medium", "small"].map(str::to_owned).into();
     let cache = Cache::new();
     fill(&cache);
-    let inventory = cache.inventory().await.with_current(&current);
+    let inventory = cache.inventory().await;
     assert!(inventory.background_fits(SMALL, budget));
     inventory.admit_background(SMALL, budget).await.unwrap();
     assert_eq!(cache.names(), ["large", "medium", "small"]);
 
     // Nor does a start take more than the small ones it replaces.
     fill(&cache);
-    let inventory = cache.inventory().await.with_current(&current);
+    let inventory = cache.inventory().await;
     let target = cache.path("small-new");
     inventory
         .admit_foreground(&target, SMALL, budget)
@@ -384,6 +391,108 @@ async fn refused_work_only_takes_archives_that_cover_what_it_lacks() {
 }
 
 #[tokio::test]
+async fn reclaiming_a_large_archive_leaves_the_small_ones_it_makes_unnecessary() {
+    let cache = Cache::new();
+    cache.add("small", SMALL, hours(3));
+    cache.add("large", LARGE, hours(2));
+    cache.add("recent", LARGE, hours(1));
+    let inventory = cache.inventory().await;
+    assert_eq!(inventory.reclaim(GIB, &[]).await.unwrap(), LARGE);
+    assert_eq!(cache.names(), ["recent", "small"]);
+}
+
+fn offer(project: &str, hash: &str) -> Offer {
+    Offer {
+        archive: Archive {
+            project_id: project.into(),
+            revision: "a".repeat(40),
+            origin_hash: None,
+            key: "b".repeat(64),
+            hash: hash.into(),
+            bytes: 1,
+            logical_bytes: 1,
+        },
+        last_used_at: None,
+    }
+}
+
+#[tokio::test]
+async fn a_node_gives_up_replaced_archives_first_whichever_process_asks() {
+    let cache = Cache::new();
+    let directory = cache.data().join("project-archives");
+    let follow = async |offers: &[Offer]| {
+        let idle = cache.inventory().await.idle();
+        Catalog::follow(&directory, offers, &idle).await.unwrap();
+    };
+    // The run that pinned the previous revision used it after the push.
+    cache.add("a-old", GIB, Duration::ZERO);
+    cache.add("a-new", GIB, hours(1));
+    cache.add("b", GIB, hours(5));
+    follow(&[offer("a", "a-old"), offer("b", "b")]).await;
+    assert_eq!(superseded(&cache.inventory().await), 0);
+    follow(&[offer("a", "a-new"), offer("b", "b")]).await;
+    // Only the recorded catalogue tells them apart, as in the controller.
+    let reclaimed = crate::project_archives::reclaim_archives(cache.data(), 1, &[]).await;
+    assert_eq!(reclaimed.unwrap(), GIB);
+    assert_eq!(cache.names(), ["a-new", "b"]);
+
+    // A project that left the catalogue keeps its archive for a day. One that the
+    // catalogue still offers is current however long it has been idle.
+    cache.add("b", GIB, hours(23));
+    cache.add("a-new", GIB, hours(100));
+    follow(&[offer("a", "a-new")]).await;
+    assert_eq!(superseded(&cache.inventory().await), 0);
+    cache.add("b", GIB, hours(25));
+    follow(&[offer("a", "a-new")]).await;
+    let inventory = cache.inventory().await;
+    assert_eq!(superseded(&inventory), 1);
+    // It makes way for others, but nothing replaced it.
+    assert!(!inventory.holds_replaced(Duration::ZERO));
+
+    // A damaged record proves nothing.
+    std::fs::write(directory.join("node-catalog"), b"{").unwrap();
+    assert_eq!(superseded(&cache.inventory().await), 0);
+}
+
+#[tokio::test]
+async fn a_project_keeps_its_place_while_its_new_revision_is_built() {
+    let cache = Cache::new();
+    let budget = Budget(FLOOR);
+    cache.add("a-old", GIB, hours(1));
+    let index = cache.index("a", "a-old");
+    retire(&index).unwrap();
+    let inventory = Inventory::of_manager(cache.data()).await.unwrap();
+    assert!(!inventory.background_fits(3 * GIB / 2, budget));
+    assert!(
+        inventory
+            .admit_background(3 * GIB / 2, budget)
+            .await
+            .is_err()
+    );
+    assert_eq!(inventory.remove_superseded().await.unwrap(), 0);
+
+    // Its own build takes that place.
+    let inventory = inventory.replacing("a", &cache.path("a-new"));
+    assert!(inventory.background_fits(3 * GIB / 2, budget));
+
+    // An index that nothing replaced for an hour no longer counts.
+    let retired = std::fs::File::open(index.with_extension("retired")).unwrap();
+    let modified = SystemTime::now() - REBUILD;
+    retired.set_modified(modified).unwrap();
+    let inventory = Inventory::of_manager(cache.data()).await.unwrap();
+    assert!(inventory.background_fits(3 * GIB / 2, budget));
+    settle(&index);
+    assert!(!index.with_extension("retired").exists());
+}
+
+#[test]
+fn the_manager_leaves_the_reserve_that_a_node_on_its_disk_keeps() {
+    assert_eq!(beyond_reserve(1000 * GIB, 60 * GIB), 10 * GIB);
+    assert_eq!(beyond_reserve(100 * GIB, 60 * GIB), 50 * GIB);
+    assert_eq!(beyond_reserve(20 * GIB, 6 * GIB), 4 * GIB);
+}
+
+#[tokio::test]
 async fn the_last_use_of_a_project_survives_eviction_and_new_revisions() {
     let cache = Cache::new();
     let data = cache.data();
@@ -420,7 +529,7 @@ async fn unregistered_projects_are_forgotten_only_once_unused() {
     let registered = HashSet::from(["kept".to_owned()]);
     forget_projects(data, &registered).await.unwrap();
     let inventory = cache.inventory().await;
-    inventory.remove_superseded(|_| false).await.unwrap();
+    inventory.remove_superseded().await.unwrap();
     assert_eq!(cache.names(), ["kept", "running"]);
     assert!(project_last_use(data, "gone").is_none());
 }

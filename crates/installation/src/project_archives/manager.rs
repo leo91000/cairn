@@ -130,14 +130,16 @@ async fn build_authorized(
     recheck().await?;
     tokio::fs::rename(temp.path(), target).await?;
     recheck().await?;
+    let index = root.join(format!("{}.json", descriptor.key));
     crate::native::atomic_write(
-        &root.join(format!("{}.json", descriptor.key)),
+        &index,
         &serde_json::to_vec(&seed::Recorded {
             archive: descriptor.clone(),
             contents: Some(contents),
         })?,
     )
     .await?;
+    retention::settle(&index);
     recheck().await?;
     let file = cached(&config.data_dir, &descriptor)
         .await?
@@ -364,7 +366,11 @@ pub(crate) async fn run_archives(
         }
         .await;
         match archive {
-            Ok((archive, _file)) => archives.push(archive),
+            Ok((archive, _file)) => {
+                // Without a remote, `checkout` has not recorded this use.
+                retention::touch_project(&s.config.data_dir, &archive.key);
+                archives.push(archive);
+            }
             Err(error) => {
                 tracing::warn!(
                     status = error.status,
@@ -669,7 +675,14 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
             if latest(&s.config, project).await? != previous {
                 return Ok(());
             }
-            tokio::fs::remove_file(&index).await?;
+            retention::retire(&index)?;
+            if matches!(
+                remote,
+                Ok(RefreshTarget::MissingBranch | RefreshTarget::Local)
+            ) {
+                // Nothing will replace it.
+                retention::settle(&index);
+            }
             retired = previous.take();
         }
     }
@@ -739,6 +752,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
             .map_err(Error::internal)??;
     let Some(logical_bytes) = packed else {
         state.oversized.insert(project_key, (revision, origin_hash));
+        retention::settle(&index);
         return Ok(());
     };
     let (hash, bytes) = fingerprint(temp.reopen()?).await?;
@@ -782,7 +796,9 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
     }
 
     recheck().await?;
-    let inventory = Inventory::of_manager(data).await?;
+    let inventory = Inventory::of_manager(data)
+        .await?
+        .replacing(&descriptor.key, &descriptor.path(data));
     let budget = state.budget(data, &inventory)?;
     if inventory.background_fits(bytes, budget) {
         inventory.admit_background(bytes, budget).await?;
@@ -800,7 +816,9 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         contents: Some(contents),
     };
     recheck().await?;
-    crate::native::atomic_write(&index, &serde_json::to_vec(&recorded)?).await
+    crate::native::atomic_write(&index, &serde_json::to_vec(&recorded)?).await?;
+    retention::settle(&index);
+    Ok(())
 }
 
 /// Bring the cache back within what the disk allows. A build only replaces what
@@ -812,7 +830,7 @@ async fn tidy(s: &Service, registered: &HashSet<String>) -> Result<()> {
     retention::forget_projects(data, registered).await?;
     // Without an index, nothing on the manager can look these up.
     let inventory = Inventory::of_manager(data).await?;
-    inventory.remove_superseded(|_| false).await?;
+    inventory.remove_superseded().await?;
     let inventory = Inventory::of_manager(data).await?;
     let budget = inventory.budget(retention::manager_usable(data)?);
     inventory.trim(budget).await?;
