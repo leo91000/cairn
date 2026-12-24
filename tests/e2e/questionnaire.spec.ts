@@ -231,6 +231,10 @@ test('in place of the composer a questionnaire goes one question at a time and c
   await expect(card).toContainText('1 of 2')
   // It opened by itself: the focus stays where it was.
   await expect(page.locator('body')).toBeFocused()
+  // The numbers shown beside the choices work from there.
+  await page.keyboard.press('1')
+  await expect(card.getByRole('radio', { name: 'Nothing waits for you', exact: true })).toBeChecked()
+  await card.getByRole('button', { name: 'Clear choices' }).click()
   const next = card.getByRole('button', { name: 'Next', exact: true })
   await expect(next).toBeDisabled()
 

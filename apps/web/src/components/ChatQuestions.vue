@@ -4,6 +4,7 @@ import {
   computed,
   nextTick,
   onBeforeUnmount,
+  onMounted,
   ref,
   useId,
   watch,
@@ -66,6 +67,8 @@ const step = ref(0)
 const announcement = ref('')
 const taken = computed(() => !!props.inline && open.value && !!question.value && !props.readOnly)
 watch(taken, value => emit('place', value), { immediate: true })
+onMounted(() => document.addEventListener('keydown', pick))
+onBeforeUnmount(() => document.removeEventListener('keydown', pick))
 // The page outlives this card: leaving the conversation gives the composer its place back.
 onBeforeUnmount(() => emit('place', false))
 // Answered from another device while the person was in it: the card goes, their place does not.
@@ -257,8 +260,11 @@ function enter(event: KeyboardEvent) {
   submit()
 }
 
-// Number keys pick a choice of the question on screen, as on the home page.
+// Number keys pick a choice of the question on screen, wherever the focus is, as on the home page.
 function pick(event: KeyboardEvent) {
+  if (!taken.value || event.defaultPrevented || document.querySelector('dialog:modal, [popover]:popover-open'))
+    return
+
   const field = shown.value[0]
   const writing = typingTarget(event.target) && !(event.target instanceof HTMLInputElement && ['radio', 'checkbox'].includes(event.target.type))
   if (!/^[1-9]$/.test(event.key) || !field || writing || event.ctrlKey || event.metaKey || event.altKey)
@@ -269,6 +275,7 @@ function pick(event: KeyboardEvent) {
     return
 
   event.preventDefault()
+  unasked = false
   toggle(field, option.id)
 }
 
@@ -401,7 +408,6 @@ async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
     :aria-labelledby="`${id}-asks`"
     @submit.prevent="submit"
     @focusin="unasked = false"
-    @keydown="pick"
     @keydown.esc.stop.prevent="later"
   >
     <header class="flex shrink-0 items-center gap-2 pt-3 pr-3 pl-5 text-[13px]">

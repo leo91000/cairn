@@ -223,3 +223,15 @@ test('long names are shortened inside the home page and the list of agents', asy
   await expect(row).toBeVisible()
   expect(await fits(row)).toBe(true)
 })
+
+test('the rail keeps the account within reach under a tall bar above the workspace', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await openHome(page)
+  // The command of a new installation takes about this much room.
+  await page.evaluate(() => document.querySelector('.shell')!.insertAdjacentHTML('beforebegin', '<div style="height: 380px; flex-shrink: 0"></div>'))
+  const account = page.getByRole('button', { name: /^Account(?::|$)/ })
+  await account.scrollIntoViewIfNeeded()
+  await expect(account).toBeInViewport({ ratio: 0.99 })
+  await account.click()
+  await expect(page.getByRole('menuitem', { name: 'Account settings', exact: true })).toBeVisible()
+})
