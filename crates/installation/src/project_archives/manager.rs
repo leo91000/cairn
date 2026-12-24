@@ -1088,7 +1088,7 @@ mod tests {
         std::fs::create_dir_all(&s.config.home).unwrap();
         std::fs::write(
             s.config.home.join(".gitconfig"),
-            "[protocol]\nversion = 0\n",
+            "[protocol]\nversion = 0\n[clone]\ndefaultRemoteName = upstream\n",
         )
         .unwrap();
         let mut replaced = base.clone();
@@ -1124,6 +1124,7 @@ mod tests {
             git(checkout, &["show-ref", "--verify", "refs/tags/current"]);
         }
         assert_eq!(refs[0], refs[1]);
+        assert!(refs[0].contains("refs/remotes/origin/main"));
         assert!(!refs[0].contains("refs/tags/"));
 
         let zip = base.path(&s.config.data_dir);

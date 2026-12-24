@@ -461,6 +461,8 @@ where
             "clone",
             "--no-local",
             "--depth=1",
+            "--origin",
+            "origin",
             "--no-tags",
             "--single-branch",
             "--branch",
