@@ -210,8 +210,12 @@ mod tests {
 
     #[test]
     fn retained_guests_use_current_runner_code_without_exposing_storage_or_overwriting_commands() {
-        let plan = Plan::new(json!({ "id": "attempt", "storage": { "grant": "private" } }));
+        let plan = Plan::new(json!({
+            "id": "attempt", "storage": { "grant": "private" },
+            "buildCache": { "client": "firecracker", "remote": { "server": "https://cache.internal" } }
+        }));
         let guest = plan.for_guest();
+        assert_eq!(guest["buildCache"], plan.as_value()["buildCache"]);
         assert_eq!(guest["command"], json!([ENTRYPOINT, "environment-entry"]));
         assert!(guest.get("storage").is_none());
         assert!(plan.as_value().get("command").is_none());
