@@ -3,6 +3,7 @@ package build.cairn.app.ui
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import build.cairn.contracts.BuildCacheSettings
 import build.cairn.contracts.TaskStorageLimits
 import java.util.concurrent.CopyOnWriteArrayList
 import org.junit.Assert.assertEquals
@@ -13,6 +14,52 @@ abstract class TaskStorageSettingsCases {
     @get:Rule val compose = createComposeRule()
     private val field = "Disque maximal par tâche (Gio)"
     private val button = "Enregistrer la limite"
+
+    @Test
+    fun cacheSupportsR2AndKeepsTheRevision() {
+        val saves = CopyOnWriteArrayList<BuildCacheSettings>()
+        val original = BuildCacheSettings("", false, "", 100, false, "", "revision")
+        compose.setContent {
+            MaterialTheme {
+                Page {
+                    BuildCachePanel(
+                        load = { original },
+                        save = {
+                            saves += it
+                            it.copy(revision = "next")
+                        },
+                    )
+                }
+            }
+        }
+        compose
+            .onNodeWithText("Cible locale par machine (Gio)")
+            .performScrollTo()
+            .assertTextContains("100")
+        compose
+            .onNodeWithContentDescription("Partager les compilations Rust")
+            .performScrollTo()
+            .performClick()
+        compose
+            .onNodeWithText("Bucket S3 (facultatif)")
+            .performScrollTo()
+            .performTextReplacement("cairn-test")
+        val endpoint = "https://example.r2.cloudflarestorage.com"
+        compose.onNodeWithText("Adresse S3").performScrollTo().performTextReplacement(endpoint)
+        compose.onNodeWithText("Région S3").performScrollTo().assertTextContains("auto")
+        compose.onNodeWithText("Enregistrer le cache").performScrollTo().performClick()
+        compose.waitUntil { saves.size == 1 }
+        assertEquals(
+            original.copy(
+                enabled = true,
+                bucket = "cairn-test",
+                endpoint = endpoint,
+                region = "auto",
+            ),
+            saves.single(),
+        )
+        compose.onNodeWithText("Enregistrer le cache").assertIsNotEnabled()
+    }
 
     @Test
     fun customInstallationLimitLoadsAndSavesWithItsRevision() {

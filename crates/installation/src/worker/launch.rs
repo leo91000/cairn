@@ -354,6 +354,8 @@ struct RunnerPlan<'a> {
     resources: &'a Value,
     node_lease_required: bool,
     native_mode: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_cache: Option<Value>,
     backend: &'a Value,
     runtime_id: &'a Value,
     storage: RunnerStorage<'a>,

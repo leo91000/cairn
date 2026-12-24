@@ -31,6 +31,7 @@ import {
   installationSubdomains,
 } from '../beacon-location'
 import AccountConfirmation from '../components/AccountConfirmation.vue'
+import BuildCacheSettings from '../components/BuildCacheSettings.vue'
 import ChatPlanSettings from '../components/ChatPlanSettings.vue'
 import ConversationRetentionSettings from '../components/ConversationRetentionSettings.vue'
 import Icon from '../components/Icon.vue'
@@ -380,6 +381,7 @@ async function copy(value: string) {
             </p>
           </section>
           <TaskStorageSettings />
+          <BuildCacheSettings />
           <ChatPlanSettings />
           <ConversationRetentionSettings />
           <section class="panel border-b border-line overflow-hidden settings-section mb-5.5 px-0 py-7 phone:py-5">

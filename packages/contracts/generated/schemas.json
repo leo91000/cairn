@@ -1050,6 +1050,51 @@
       ],
       "type": "object"
     },
+    "BuildCacheSettings": {
+      "additionalProperties": false,
+      "description": "An empty bucket selects local-only mode. Credentials are host provisioned.",
+      "properties": {
+        "bucket": {
+          "maxLength": 63,
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "endpoint": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "localGiB": {
+          "format": "uint16",
+          "maximum": 4096,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "publish": {
+          "type": "boolean"
+        },
+        "region": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "revision": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "enabled",
+        "localGiB",
+        "bucket",
+        "endpoint",
+        "region",
+        "publish",
+        "revision"
+      ],
+      "type": "object"
+    },
     "Cause": {
       "properties": {
         "kind": {
@@ -4940,6 +4985,10 @@
         "chatId",
         "requestId"
       ],
+      "type": "object"
+    },
+    "GetBuildCacheSettingsInput": {
+      "additionalProperties": false,
       "type": "object"
     },
     "GetChatInput": {
@@ -12276,6 +12325,7 @@
     "AvatarConfiguration": "serialize",
     "BeginMcpInput": "deserialize",
     "BeginMcpOutput": "serialize",
+    "BuildCacheSettings": "deserialize",
     "CancelChatOutput": "serialize",
     "ChangeNativeNodeModeInput": "deserialize",
     "Chat": "deserialize",
@@ -12355,6 +12405,7 @@
     "ExportSkillArchiveInput": "deserialize",
     "ForgetSkillSourceOutput": "deserialize",
     "ForkChatInput": "deserialize",
+    "GetBuildCacheSettingsInput": "deserialize",
     "GetChatInput": "deserialize",
     "GetChatOutput": "deserialize",
     "GetChatPlanSettingsInput": "deserialize",
