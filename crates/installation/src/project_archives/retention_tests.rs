@@ -89,7 +89,7 @@ impl Cache {
 }
 
 fn superseded(inventory: &Inventory) -> usize {
-    let entries = inventory.0.iter();
+    let entries = inventory.entries.iter();
     entries.filter(|entry| entry.superseded).count()
 }
 
@@ -335,6 +335,87 @@ async fn trimming_waits_for_a_real_shortage_and_does_not_undo_itself() {
 }
 
 #[tokio::test]
+async fn a_push_does_not_cost_a_project_its_place_while_idle_ones_keep_theirs() {
+    // 8.5 GiB, cached while more was free. The budget has since dropped to 8 GiB.
+    let fill = |cache: &Cache| {
+        for (name, age) in [("a-old", 0), ("b", 500), ("c", 700), ("d", 900)] {
+            cache.add(name, 2 * GIB, hours(age));
+        }
+        cache.add("e", GIB / 2, hours(900));
+    };
+    let usable = 47 * GIB / 2;
+
+    let cache = Cache::new();
+    fill(&cache);
+    for name in ["b", "c", "d", "e"] {
+        cache.index(name, name);
+    }
+    let index = cache.index("a", "a-old");
+    retire(&index).unwrap();
+    let manager = async || Inventory::of_manager(cache.data()).await.unwrap();
+    let inventory = manager().await.replacing("a", &cache.path("a-new"));
+    assert!(inventory.is_replacement());
+    let budget = inventory.budget(usable);
+    assert!(inventory.background_fits(2 * GIB, budget));
+    // Below that margin, the cache is due for a trim.
+    assert!(!inventory.background_fits(2 * GIB, inventory.budget(usable / 2)));
+    // Another project does not get the margin.
+    let other = manager().await.replacing("f", &cache.path("f"));
+    assert!(!other.is_replacement());
+    assert!(!other.background_fits(2 * GIB, other.budget(usable)));
+
+    inventory.admit_background(2 * GIB, budget).await.unwrap();
+    cache.add("a-new", 2 * GIB, Duration::ZERO);
+    cache.index("a", "a-new");
+    settle(&index);
+    manager().await.remove_superseded().await.unwrap();
+    let inventory = manager().await;
+    let trimmed = inventory.trim(inventory.budget(usable)).await;
+    assert_eq!(trimmed.unwrap(), 0);
+    assert_eq!(cache.names(), ["a-new", "b", "c", "d", "e"]);
+
+    // The same on a node, before and after it learns of the new revision.
+    let cache = Cache::new();
+    fill(&cache);
+    let next = offer("a", "a-new").archive;
+    let mut offers = ["a-old", "b", "c", "d", "e"].map(|name| offer(&name[..1], name));
+    for current in ["a-old", "a-new"] {
+        offers[0].archive.hash = current.into();
+        let idle = cache.inventory().await.idle();
+        let directory = cache.data().join("project-archives");
+        Catalog::follow(&directory, &offers, &idle).await.unwrap();
+        for inventory in [
+            Inventory::for_preload(cache.data(), &next).await.unwrap(),
+            Inventory::for_start(cache.data(), &[&next]).await.unwrap(),
+        ] {
+            assert!(inventory.is_replacement());
+        }
+    }
+    let inventory = Inventory::for_preload(cache.data(), &next).await.unwrap();
+    assert!(inventory.background_fits(2 * GIB, inventory.budget(usable)));
+    let other = offer("f", "f").archive;
+    let inventory = Inventory::for_preload(cache.data(), &other).await.unwrap();
+    assert!(!inventory.is_replacement());
+}
+
+#[test]
+fn a_background_build_does_not_shrink_the_cache_for_a_start() {
+    let root = tempfile::tempdir().unwrap();
+    // More than any disk has, whichever machine runs this.
+    let usable = 1 << 60;
+    let space = Space {
+        free: usable,
+        usable,
+    };
+    let build = BackgroundBuild::begin(root.path(), space);
+    assert_eq!(usable_for_start(root.path(), 0).unwrap(), usable);
+    drop(build);
+    assert!(usable_for_start(root.path(), 0).unwrap() < usable);
+    // The start's own archive is on the disk, but not in the cache yet.
+    assert!(usable_for_start(root.path(), usable).unwrap() >= usable);
+}
+
+#[tokio::test]
 async fn active_projects_keep_the_floor_on_a_full_disk() {
     let cache = Cache::new();
     cache.add("active", LARGE, hours(1));
@@ -453,7 +534,7 @@ async fn a_node_gives_up_replaced_archives_first_whichever_process_asks() {
     let inventory = cache.inventory().await;
     assert_eq!(inventory.remove_replaced(hours(1)).await.unwrap(), 0);
     let file = std::fs::read_to_string(directory.join("node-catalog")).unwrap();
-    assert!(file.contains(r#""replaced":{"b":"#));
+    assert!(file.contains(r#""replaced":{"b":{"project":"b""#));
     let removed = inventory.remove_replaced(Duration::ZERO).await;
     assert_eq!(removed.unwrap(), GIB);
     assert_eq!(cache.names(), ["a-new"]);
@@ -537,7 +618,7 @@ async fn the_last_use_of_a_project_survives_eviction_and_new_revisions() {
     cache.index("a", "next");
     cache.add("next", GIB, hours(500));
     let inventory = cache.inventory().await;
-    let next = inventory.0.iter().find(|entry| entry.hash == "next");
+    let next = inventory.entries.iter().find(|entry| entry.hash == "next");
     assert_eq!(next.map(|entry| entry.used), project_last_use(data, "a"));
 }
 

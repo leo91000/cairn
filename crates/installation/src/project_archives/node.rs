@@ -48,7 +48,7 @@ impl Purpose {
                     .await
             }
             Self::Preload => {
-                let inventory = Inventory::read(root).await?;
+                let inventory = Inventory::for_preload(root, archive).await?;
                 let budget = inventory.budget(available);
                 let budget = retention::after_pressure(&crate::native::state_dir(), budget);
                 inventory.admit_background(archive.bytes, budget).await
@@ -59,7 +59,7 @@ impl Purpose {
 
 /// Before transferring anything, whether a preload could be published.
 async fn preload_fits(root: &Path, archive: &Archive, available: u64) -> Result<bool> {
-    let inventory = Inventory::read(root).await?;
+    let inventory = Inventory::for_preload(root, archive).await?;
     let budget =
         retention::after_pressure(&crate::native::state_dir(), inventory.budget(available));
     Ok(inventory.background_fits(archive.bytes, budget))
@@ -733,10 +733,12 @@ pub(crate) async fn prefetch(
     client: reqwest::Client,
     master: url::Url,
     token: String,
-    offers: Vec<Offer>,
+    mut offers: Vec<Offer>,
     check_pressure: bool,
     stop: CancellationToken,
 ) -> Result<()> {
+    // Their hashes name files from here on.
+    offers.retain(|offer| offer.archive.validate().is_ok());
     let root = crate::nodes::node_data_dir();
     let followed = follow_catalog(&root, &offers, SUPERSEDED_GRACE, check_pressure, &stop);
     if let Err(error) = followed.await {

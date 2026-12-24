@@ -51,7 +51,8 @@ an archive or pausing the node also causes it.
   rebuilt when they start.
 - The cache can occupy more disk than before. It counts as reclaimable space and is
   trimmed when free space shrinks. Trimming starts at one and a half times the budget
-  so that eviction and refilling do not alternate.
+  so that eviction and refilling do not alternate. Up to there a project may still
+  replace its own archive.
 - The limit of 2 GiB per archive, and per set of projects in a run, is unchanged. A
   project that outgrows it is not cached at all. That limit also bounds placement and
   transfers, so raising it is a separate decision.

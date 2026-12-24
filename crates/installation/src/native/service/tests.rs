@@ -860,6 +860,14 @@ async fn a_start_beyond_the_node_budget_takes_no_archive_in_vain() {
         assert_eq!(sample.lacks(disk::MIB), disk::MIB + sample.overrun_bytes);
         assert_eq!(sample.lacks(0), 0);
     }
+    // So does what the disk itself lacks, here to keep a reserve of 16 TiB.
+    let policy = controller.state.join("storage-policy.json");
+    std::fs::write(&policy, r#"{"reserveMiB":16777216}"#).unwrap();
+    controller.budget.lock().await["limits"]["diskMiB"] = (1u64 << 30).into();
+    let sample = controller.staging_sample(0).await.unwrap();
+    assert_eq!(sample.available_bytes, 0);
+    assert!(sample.lacks(disk::MIB) > 1024 * 1024 * disk::MIB);
+    std::fs::remove_file(policy).unwrap();
     assert!(cached.exists());
     start(50).await.unwrap();
     assert!(!cached.exists());

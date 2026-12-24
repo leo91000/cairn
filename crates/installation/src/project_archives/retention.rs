@@ -7,8 +7,9 @@
 use super::{Archive, MAX_ARCHIVE_BYTES, catalog::Catalog};
 use crate::error::{Error, Result};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
 
@@ -53,9 +54,10 @@ impl Budget {
         Self(self.0.min(other.0))
     }
 
-    /// Reached only when free space has dropped well below what the budget was
-    /// filled with. The gap keeps eviction and refilling from alternating.
-    fn pressure(self) -> Self {
+    /// Exceeded only when free space has dropped well below what the budget was
+    /// filled with. Until then nothing is trimmed, and a project may replace its
+    /// archive. The gap keeps eviction and refilling from alternating.
+    fn with_margin(self) -> Self {
         Self(self.0.saturating_add(self.0 / 2))
     }
 
@@ -129,7 +131,11 @@ struct Entry {
 }
 
 /// The cached archives, read under the cache lock by callers that evict.
-pub(super) struct Inventory(Vec<Entry>);
+pub(super) struct Inventory {
+    entries: Vec<Entry>,
+    /// The archive to admit takes the place of a cached one of its project.
+    replacement: bool,
+}
 
 impl Inventory {
     /// The manager records each project's archive in an index and its last use
@@ -156,12 +162,13 @@ impl Inventory {
     /// Before publishing `target` for a project: the archive that its index still
     /// names is about to be replaced, however recently it was used.
     pub(super) fn replacing(mut self, project: &str, target: &Path) -> Self {
-        for entry in &mut self.0 {
+        for entry in &mut self.entries {
             let only =
                 !entry.projects.is_empty() && entry.projects.iter().all(|key| key == project);
             if only && entry.path != target {
                 entry.superseded = true;
                 entry.held = false;
+                self.replacement = true;
             }
         }
         self
@@ -173,17 +180,36 @@ impl Inventory {
         let mut inventory = Self::read(root).await?;
         if let Some(catalog) = Catalog::load(&root.join("project-archives")) {
             let replaced = catalog.giving_way_to(wanted);
-            for entry in &mut inventory.0 {
+            for entry in &mut inventory.entries {
                 entry.superseded |= replaced.contains(&entry.hash);
             }
+            inventory.replacement = inventory.holds_previous(&catalog, wanted);
         }
         Ok(inventory)
+    }
+
+    /// As `read`, on a node about to preload `archive`.
+    pub(super) async fn for_preload(root: &Path, archive: &Archive) -> Result<Self> {
+        let mut inventory = Self::read(root).await?;
+        if let Some(catalog) = Catalog::load(&root.join("project-archives")) {
+            inventory.replacement = inventory.holds_previous(&catalog, &[archive]);
+        }
+        Ok(inventory)
+    }
+
+    fn holds_previous(&self, catalog: &Catalog, wanted: &[&Archive]) -> bool {
+        let mut hashes = self.entries.iter().map(|entry| &entry.hash);
+        hashes.any(|hash| wanted.iter().any(|next| catalog.precedes(hash, next)))
+    }
+
+    pub(super) fn is_replacement(&self) -> bool {
+        self.replacement
     }
 
     /// Time since the last use of each archive.
     pub(super) fn idle(&self) -> HashMap<String, Duration> {
         let now = SystemTime::now();
-        let entries = self.0.iter();
+        let entries = self.entries.iter();
         entries
             .map(|entry| (entry.hash.clone(), idle(entry, now).unwrap_or_default()))
             .collect()
@@ -195,7 +221,7 @@ impl Inventory {
     }
 
     fn load(&self, charged: impl Fn(&Entry) -> bool) -> Load {
-        let charged = self.0.iter().filter(|entry| charged(entry));
+        let charged = self.entries.iter().filter(|entry| charged(entry));
         charged.fold(Load::default(), |load, entry| load.with(entry.bytes))
     }
 
@@ -207,9 +233,16 @@ impl Inventory {
         self.evictable_bytes() > FLOOR
     }
 
-    /// The budget when `usable` bytes are free for the cache.
+    /// The budget when `usable` bytes are free for the cache. A replacement barely
+    /// changes what the cache holds, so it has until the next trim: a project in use
+    /// must not lose its place to idle ones when free space drops a little.
     pub(super) fn budget(&self, usable: u64) -> Budget {
-        Budget::for_room(usable.saturating_add(self.evictable_bytes()))
+        let budget = Budget::for_room(usable.saturating_add(self.evictable_bytes()));
+        if self.replacement {
+            budget.with_margin()
+        } else {
+            budget
+        }
     }
 
     /// Whether background work may add `bytes` without losing a current archive.
@@ -231,7 +264,7 @@ impl Inventory {
         may: impl Fn(&Entry) -> bool,
     ) -> (Vec<&Entry>, bool) {
         let mut candidates = self
-            .0
+            .entries
             .iter()
             .filter(|entry| !entry.pinned && may(entry))
             .collect::<Vec<_>>();
@@ -294,7 +327,7 @@ impl Inventory {
     /// Give up archives that no project uses any more.
     pub(super) async fn remove_superseded(&self) -> Result<u64> {
         let old = |entry: &&Entry| entry.superseded && !entry.held && !entry.pinned;
-        remove(self.0.iter().filter(old).collect(), "superseded").await
+        remove(self.entries.iter().filter(old).collect(), "superseded").await
     }
 
     /// Archives of a node that were replaced, and last used, at least `grace` ago.
@@ -303,7 +336,7 @@ impl Inventory {
         let since = |time: Option<Duration>| time.is_some_and(|time| time >= grace);
         let old =
             |entry: &&Entry| !entry.pinned && since(entry.replaced) && since(idle(entry, now));
-        self.0.iter().filter(old).collect()
+        self.entries.iter().filter(old).collect()
     }
 
     pub(super) fn holds_replaced(&self, grace: Duration) -> bool {
@@ -319,7 +352,7 @@ impl Inventory {
     /// write more than its archive holds.
     pub(super) async fn trim(&self, budget: Budget) -> Result<u64> {
         let load = self.evictable();
-        if budget.pressure().admits(load) {
+        if budget.with_margin().admits(load) {
             return Ok(0);
         }
         let now = SystemTime::now();
@@ -356,7 +389,7 @@ impl Inventory {
 
     async fn reclaim_from(&self, needed: u64, may: impl Fn(&Entry) -> bool) -> Result<u64> {
         let mut candidates = self
-            .0
+            .entries
             .iter()
             .filter(|entry| !entry.pinned && may(entry))
             .collect::<Vec<_>>();
@@ -512,7 +545,10 @@ fn read(directory: &Path, manager: bool) -> Result<Inventory> {
             entry.replaced = catalog.replaced_for(&entry.hash);
         }
     }
-    Ok(Inventory(entries))
+    Ok(Inventory {
+        entries,
+        replacement: false,
+    })
 }
 
 fn marker(directory: &Path, key: &str) -> PathBuf {
@@ -627,10 +663,40 @@ pub(super) fn manager_space(root: &Path) -> Result<Space> {
     Ok(Space { free, usable })
 }
 
-/// A native node may share this disk and keeps the same reserve for its own work.
+/// A native node may share this disk and keeps this reserve too, or a larger one.
 fn beyond_reserve(total: u64, free: u64) -> u64 {
     let reserve = crate::storage::policy::Policy::default().reserve(total);
     free.saturating_sub(reserve.min(total / 10))
+}
+
+/// Usable space of a data directory before the background build in progress there.
+static BEFORE_BUILD: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+/// A background build in progress. Its files are gone when it ends, so they must not
+/// cost a start that runs meanwhile an archive that fits.
+pub(super) struct BackgroundBuild(PathBuf);
+
+impl BackgroundBuild {
+    pub(super) fn begin(root: &Path, space: Space) -> Self {
+        let mut before = BEFORE_BUILD.lock().unwrap_or_else(PoisonError::into_inner);
+        before.insert(root.to_owned(), space.usable);
+        Self(root.to_owned())
+    }
+}
+
+impl Drop for BackgroundBuild {
+    fn drop(&mut self) {
+        let mut before = BEFORE_BUILD.lock().unwrap_or_else(PoisonError::into_inner);
+        before.remove(&self.0);
+    }
+}
+
+/// What the cache can use when a start publishes an archive whose `written` bytes
+/// are already on the disk.
+pub(super) fn usable_for_start(root: &Path, written: u64) -> Result<u64> {
+    let usable = manager_space(root)?.usable.saturating_add(written);
+    let before = BEFORE_BUILD.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(usable.max(before.get(root).copied().unwrap_or_default()))
 }
 
 /// Remember across processes and restarts that foreground work lacked space.

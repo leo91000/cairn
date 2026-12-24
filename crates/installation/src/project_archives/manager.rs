@@ -125,7 +125,7 @@ async fn build_authorized(
     let inventory = Inventory::of_manager(&config.data_dir)
         .await?
         .replacing(&descriptor.key, &target);
-    let budget = inventory.budget(retention::manager_space(&root)?.usable);
+    let budget = inventory.budget(retention::usable_for_start(&config.data_dir, bytes)?);
     inventory.admit_foreground(&target, bytes, budget).await?;
     recheck().await?;
     tokio::fs::rename(temp.path(), target).await?;
@@ -592,29 +592,32 @@ impl Maintenance {
     fn space(&self, root: &Path) -> Result<Space> {
         #[cfg(test)]
         if let Some(space) = self.space {
-            return Ok(space);
+            // As on a disk that a checkout has filled.
+            let mut staged = std::fs::read_dir(root.join("project-archive-staging"))
+                .into_iter()
+                .flatten();
+            return Ok(if staged.next().is_some() {
+                Space { free: 0, usable: 0 }
+            } else {
+                space
+            });
         }
         retention::manager_space(root)
     }
 
-    /// The budget for a build that takes the place of `replaced`, if any. Like a
-    /// start, it may use the floor however full the disk is.
-    fn budget(
-        &self,
-        root: &Path,
-        inventory: &Inventory,
-        replaced: Option<&Archive>,
-    ) -> Result<Budget> {
+    /// Like a start, a build that takes the place of the project's previous archive
+    /// may use the floor however full the disk is.
+    fn budget(&self, space: Space, inventory: &Inventory) -> Budget {
         #[cfg(test)]
         if let Some(capacity) = self.capacity {
-            return Ok(Budget::fixed(capacity));
+            return Budget::fixed(capacity);
         }
-        let budget = inventory.budget(self.space(root)?.usable);
-        Ok(if replaced.is_some_and(|old| old.path(root).exists()) {
+        let budget = inventory.budget(space.usable);
+        if inventory.is_replacement() {
             budget.at_least(Budget::floor())
         } else {
             budget
-        })
+        }
     }
 }
 
@@ -623,27 +626,26 @@ impl Maintenance {
 async fn worth_building(
     root: &Path,
     state: &Maintenance,
+    space: Space,
     evicted: Option<&Archive>,
     replaced: Option<&Archive>,
 ) -> Result<bool> {
-    let space = state.space(root)?;
     let Some(archive) = evicted.or(replaced) else {
         // Its size is unknown. Leave a disk without spare space to running work.
         return Ok(space.usable > 0);
     };
-    let target = archive.path(root);
     let inventory = Inventory::of_manager(root)
         .await?
         .replacing(&archive.key, Path::new(""));
     // The build holds a whole checkout beside its archive.
     let scratch = archive.bytes.saturating_add(archive.logical_bytes);
     // Without its successor, an active project would be cloned on its next start.
-    let room = if replaced.is_some() && target.exists() {
+    let room = if inventory.is_replacement() {
         space.usable.max(space.free / 2)
     } else {
         space.usable
     };
-    let budget = state.budget(root, &inventory, replaced)?;
+    let budget = state.budget(space, &inventory);
     Ok(scratch <= room && inventory.background_fits(archive.bytes, budget))
 }
 
@@ -761,9 +763,11 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
     }
     // Eviction keeps the last measured size. Retry only when it could fit, even
     // across a manager restart.
-    if !worth_building(data, state, previous.as_ref(), retired.as_ref()).await? {
+    let space = state.space(data)?;
+    if !worth_building(data, state, space, previous.as_ref(), retired.as_ref()).await? {
         return Ok(());
     }
+    let _build = retention::BackgroundBuild::begin(data, space);
 
     // Keep slow work outside the foreground lock and its .tmp cleanup.
     let root = data.join("project-archive-staging");
@@ -851,7 +855,9 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
     let inventory = Inventory::of_manager(data)
         .await?
         .replacing(&descriptor.key, &descriptor.path(data));
-    let budget = state.budget(data, &inventory, retired.as_ref())?;
+    // The checkout still takes space here. Measuring again would refuse what was
+    // approved, and the next pass would build it again.
+    let budget = state.budget(space, &inventory);
     if inventory.background_fits(bytes, budget) {
         inventory.admit_background(bytes, budget).await?;
         retention::date(
@@ -1112,6 +1118,17 @@ mod tests {
         let second = latest(&s.config, &project).await.unwrap().unwrap();
         assert_ne!(first[0].hash, second.hash);
         assert!(available(data, &[second]).await.unwrap());
+
+        // The checkout itself must not make the disk look too full for its archive.
+        let mut roomy = Maintenance::new();
+        roomy.space = Some(Space {
+            free: 2 * 1024 * 1024,
+            usable: 2 * 1024 * 1024,
+        });
+        let third = repository(&s, &root.path().join("third"), 3).await;
+        refresh(&s, &third, &mut roomy).await.unwrap();
+        let built = latest(&s.config, &third).await.unwrap().unwrap();
+        assert!(available(data, &[built]).await.unwrap());
 
         // Without a previous archive, the reserve stays for running work.
         let other = repository(&s, &root.path().join("other"), 2).await;

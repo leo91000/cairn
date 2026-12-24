@@ -142,6 +142,11 @@ budget = min(18 GiB, max(room / 4, min(2.25 GiB, room / 2)))
 - **Pins.** An archive that a run still links is never evicted. A start is not
   charged for it either, since evicting it would free nothing. Background work is
   charged for it only while it is current, because it then stays after the run.
+- **New revisions.** An archive that replaces one of its own project may exceed the
+  budget by half, up to where trimming starts. Otherwise a push would cost a project in
+  use its place after a small loss of free space, while idle projects keep theirs. A
+  build and its archive are judged by the space free before the build, because its
+  checkout goes away when it ends.
 - **Disk pressure.** Once archives exceed the budget by half, maintenance trims them
   back to it, projects idle for 24 hours first. Archives of projects used since then may
   keep 2.25 GiB. On a node, a start waiting for space takes archives back to that floor

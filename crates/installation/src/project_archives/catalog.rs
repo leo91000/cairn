@@ -17,8 +17,14 @@ use std::{
 pub(super) struct Catalog {
     /// The last archive offered for each project.
     current: BTreeMap<String, Current>,
-    /// Archives that a newer one of their project replaced, and when.
-    replaced: BTreeMap<String, SystemTime>,
+    /// Archives that a newer one of their project replaced.
+    replaced: BTreeMap<String, Replaced>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Replaced {
+    project: String,
+    at: SystemTime,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -66,7 +72,11 @@ impl Catalog {
             };
             let previous = catalog.current.insert(archive.project_id.clone(), next);
             if let Some(previous) = previous.filter(|previous| previous.hash != archive.hash) {
-                catalog.replaced.insert(previous.hash, SystemTime::now());
+                let replaced = Replaced {
+                    project: archive.project_id.clone(),
+                    at: SystemTime::now(),
+                };
+                catalog.replaced.insert(previous.hash, replaced);
             }
         }
         let current = &catalog.current;
@@ -89,7 +99,16 @@ impl Catalog {
 
     /// Time since a newer archive replaced this one.
     pub(super) fn replaced_for(&self, hash: &str) -> Option<Duration> {
-        self.replaced.get(hash)?.elapsed().ok()
+        self.replaced.get(hash)?.at.elapsed().ok()
+    }
+
+    /// Whether `hash` is another archive of the project of `next`.
+    pub(super) fn precedes(&self, hash: &str, next: &Archive) -> bool {
+        let current = self.current.get(&next.project_id);
+        let replaced = self.replaced.get(hash);
+        hash != next.hash
+            && (current.is_some_and(|current| current.hash == hash)
+                || replaced.is_some_and(|replaced| replaced.project == next.project_id))
     }
 
     /// The current archives of the same projects as `wanted`, which are about to
