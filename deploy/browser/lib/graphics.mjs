@@ -158,17 +158,21 @@ async function profileHolders(userDataDir) {
   return targets
 }
 
+async function settledWithin(promise, ms) {
+  let timer = null
+  await Promise.race([promise, new Promise(resolve => timer = setTimeout(resolve, ms))])
+  clearTimeout(timer)
+}
+
 // Makes sure no Chrome keeps the profile once its card is refused: the next one could not
 // open it. A launch that failed leaves no context, but Patchright may still be waiting for
 // the process. One held by a stuck driver would only close after thirty seconds.
-export async function closeRefusedBrowser(context, userDataDir, graceMs = CLOSE_GRACE_MS) {
+export async function closeRefusedBrowser(context, userDataDir, graceMs = CLOSE_GRACE_MS, endMs = END_TIMEOUT_MS) {
   const closed = context?.close().catch(() => {})
-  let timer = null
   if (closed)
-    await Promise.race([closed, new Promise(resolve => timer = setTimeout(resolve, graceMs))])
-  clearTimeout(timer)
+    await settledWithin(closed, graceMs)
 
-  const deadline = Date.now() + END_TIMEOUT_MS
+  const deadline = Date.now() + endMs
   while (Date.now() < deadline) {
     const targets = await profileHolders(userDataDir)
     if (targets.size === 0)
@@ -185,5 +189,8 @@ export async function closeRefusedBrowser(context, userDataDir, graceMs = CLOSE_
     await sleep(50)
   }
 
-  await closed
+  // A process blocked inside the driver cannot even be killed, and Patchright waits for it.
+  // The profile is free once Chrome itself is gone, so do not wait with it.
+  if (closed)
+    await settledWithin(closed, Math.max(0, deadline - Date.now()))
 }

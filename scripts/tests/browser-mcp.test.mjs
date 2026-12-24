@@ -814,6 +814,9 @@ describe('patchright browser MCP helpers', () => {
       await closeRefusedBrowser({ close: async () => void await member.exited }, profile, 20)
       expect(await member.exited).toBe('SIGKILL')
 
+      // Even a process that cannot be killed does not hold the next browser.
+      await closeRefusedBrowser({ close: () => new Promise(() => {}) }, profile, 20, 100)
+
       await closeRefusedBrowser({ close: async () => {} }, profile, 20)
       expect(other.chrome.exitCode ?? other.chrome.signalCode).toBeNull()
     }
