@@ -16,6 +16,7 @@ import build.cairn.app.system.ChatNotifier
 import build.cairn.app.system.TurnEnd
 import build.cairn.app.system.nativeSeenKey
 import build.cairn.app.system.turnEnd
+import build.cairn.app.system.writtenAgain
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
@@ -119,7 +120,7 @@ class NativeNotificationReceiver(
         if (running?.chatExecution?.operation != null)
             return notifier.turn(turn, null, checkNotNull(alert))
         // A push can arrive an hour late: read elsewhere, working again or ended otherwise since.
-        return detail.unread && end != null && notifier.turn(end, detail)
+        return detail.unread && !writtenAgain(detail) && end != null && notifier.turn(end, detail)
     }
 
     private suspend fun notifyRule(address: ChatAddress, rule: String, alert: String): Boolean {

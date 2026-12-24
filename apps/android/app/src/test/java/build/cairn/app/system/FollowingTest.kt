@@ -1,6 +1,7 @@
 package build.cairn.app.system
 
 import build.cairn.app.data.Chat
+import build.cairn.app.data.ChatMessage
 import build.cairn.app.data.ChatQuestion
 import build.cairn.app.data.ConversationExecution
 import build.cairn.app.data.LiveSnapshot
@@ -59,6 +60,23 @@ class FollowingTest {
             Following.Lost,
             following(live("running", chat = Chat(id = "chat", lifecycle = "deleted"))),
         )
+    }
+
+    @Test
+    fun `a message still to be sent keeps it going unless the queue is paused`() {
+        fun chat(paused: Boolean) =
+            Chat(
+                id = "chat",
+                agentName = "Marius",
+                title = "Site",
+                paused = paused,
+                messages = listOf(ChatMessage(id = "message", text = "Et le pied de page")),
+            )
+        assertEquals(
+            Following.Working("Marius · Site", "En attente", "", null),
+            following(live("succeeded", chat = chat(paused = false))),
+        )
+        assertTrue(following(live("succeeded", chat = chat(paused = true))) is Following.Ended)
     }
 
     @Test

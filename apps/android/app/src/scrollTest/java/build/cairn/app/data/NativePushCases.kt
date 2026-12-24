@@ -297,6 +297,17 @@ abstract class NativePushCases {
             assertTrue(receiver.receive(ends("finished")))
             shown(3, "Arrêt sur une erreur : Panne")
 
+            // Written again, while the next turn has yet to start.
+            detail.set(
+                ended(
+                        70,
+                        """"status":"succeeded"""",
+                    )
+                    .dropLast(1) +
+                    ""","messages":[{"id":"next","text":"Encore","status":"queued"}]}"""
+            )
+            assertFalse(receiver.receive(ends("finished")))
+
             // Compacting hides the reply for a while: its end is still told, without its text.
             detail.set(
                 chat(

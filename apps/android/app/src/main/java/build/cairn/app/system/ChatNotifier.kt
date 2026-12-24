@@ -77,6 +77,13 @@ internal fun turnEnd(chat: Chat): TurnEnd? {
     }
 }
 
+/**
+ * Whoever wrote again already moved on, as on the server: the next turn may only be slow to start.
+ * A paused queue starts nothing.
+ */
+internal fun writtenAgain(chat: Chat): Boolean =
+    !chat.paused && chat.messages.any { it.status == "queued" || it.status == "sending" }
+
 /** How close to the end of a turn a question still stands for that end, as on the server. */
 private const val FINAL_QUESTION_MS = 60_000L
 

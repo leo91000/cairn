@@ -62,7 +62,10 @@ internal fun following(live: LiveSnapshot): Following? {
     val chat = live.state?.withChatExecution()?.chat ?: return null
     if (chat.lifecycle != "active") return Following.Lost
     val active = chat.execution?.active == true
-    if (!active && scheduledWakeup(chat) == null) return Following.Ended(chat)
+    if (!active && scheduledWakeup(chat) == null) {
+        if (!writtenAgain(chat)) return Following.Ended(chat)
+        return Following.Working(chatNoticeTitle(chat), "En attente", "", null)
+    }
 
     val wait = if (active) backgroundWait(live.entries) else null
     val state = conversationState(chat, chat.agentName, wait)
