@@ -365,8 +365,7 @@ async fn people_pass_the_backlog_of_a_small_node() {
         assert_eq!(run["status"], RunStatus::Succeeded, "{run}");
     }
     let first = |chat: &str| node.starts(chat)[0];
-    assert!(first(&asked) < first(&new));
-    assert!(first(&new) < first(&task));
+    assert!(first(&asked).max(first(&new)) < first(&task));
     assert_eq!(node.starts(&task).len(), 1);
     fixture.stop(false).await;
     server.abort();

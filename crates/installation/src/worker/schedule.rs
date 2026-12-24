@@ -116,7 +116,9 @@ impl HostCapacity {
 struct Pass {
     projects: HashSet<String>,
     /// People whose turn found no capacity.
-    people: Vec<String>,
+    refused: Vec<String>,
+    /// People whose turn comes when another person's ends its preparation.
+    next: Vec<String>,
 }
 
 impl Worker {
@@ -350,7 +352,7 @@ impl Worker {
         // the node slot. Running VMs use node slots without a global ceiling.
         // A person never waits for a background run to prepare its workspace,
         // unless both would need the same last slot.
-        let mut beside = None;
+        let mut before = Vec::new();
         let preparation = if execution::uses_vm(&run, &s.config) {
             let (lane, other) = if turn.person() {
                 (&self.person_preparation, &self.preparation)
@@ -365,15 +367,21 @@ impl Worker {
                     phase = "preparation_lock",
                     event = "deferred"
                 );
+                if turn.person() {
+                    pass.next.push(run_id);
+                }
                 return Ok(());
             };
             // Only this pass starts preparations, so the other can only end from here.
             let mut preparing = self.preparing.lock().unwrap();
             preparing[usize::from(turn.person())].clone_from(&run_id);
             if other.try_lock().is_err() {
-                beside = Some(preparing[usize::from(!turn.person())].clone());
+                before.push(preparing[usize::from(!turn.person())].clone());
             }
             drop(preparing);
+            if !turn.person() {
+                before.extend(pass.next.iter().cloned());
+            }
             Some(guard)
         } else {
             None
@@ -383,11 +391,11 @@ impl Worker {
         // Waiting here keeps the account free and retries on every tick.
         if execution::uses_vm(&run, &s.config) {
             let current = s.store.run(&run_id).await?;
-            let promised = beside.is_some();
-            let mut checked = crate::nodes::placement::check_beside(s, &current, beside).await;
+            let promised = !before.is_empty();
+            let mut checked = crate::nodes::placement::check_after(s, &current, before).await;
             if promised && checked.as_ref().is_err_and(Error::is_unavailable) {
-                // Without the slot promised to the other preparation, this run
-                // could start: that preparation wakes the scheduler when it ends.
+                // Without the slots promised to others, this run could start. The
+                // preparation that they wait for wakes the scheduler when it ends.
                 checked = crate::nodes::placement::check(s, &current).await;
                 if checked.is_ok() {
                     return Ok(());
@@ -397,7 +405,7 @@ impl Worker {
                 && error.is_unavailable()
             {
                 if turn.person() {
-                    pass.people.push(run_id.clone());
+                    pass.refused.push(run_id.clone());
                 }
                 // A full, offline or maintained node keeps its environment: it waits.
                 return report_capacity_wait(
@@ -409,8 +417,9 @@ impl Worker {
                 .await;
             }
             if !turn.person() {
-                for person in &pass.people {
-                    let Ok(waiting) = s.store.run(person).await else {
+                // Once per pass: slots are rarely freed between two launches.
+                for person in std::mem::take(&mut pass.refused) {
+                    let Ok(waiting) = s.store.run(&person).await else {
                         continue;
                     };
                     // A slot was freed since this pass refused it to a person.

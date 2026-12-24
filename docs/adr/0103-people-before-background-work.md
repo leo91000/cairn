@@ -55,6 +55,9 @@ interruption, or of the environment it continues.
 A slot can be freed while a pass goes through the queue. Before a background turn takes
 a slot, the pass checks again the people it already refused.
 
+People prepare one after another. Background work leaves a slot to the person who
+prepares and to each person who comes next, on every node where they may start.
+
 ### Slots kept for people
 
 Background work leaves `max(1, slots / 8)` slots of each node free, and none on a node

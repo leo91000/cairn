@@ -2607,6 +2607,19 @@ async fn public_question_partial_answers_require_the_starters_authority() {
             Some(json!(true)),
             "{message}"
         );
+        let id = text(message, "id").to_owned();
+        let writer: String = s
+            .store
+            .read(move |db| {
+                Ok(db.0.query_row(
+                    "SELECT writer FROM conversation_entry_writers WHERE message_id=?",
+                    [id],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(writer, "unknown");
     }
     session.stop().await;
     server.abort();

@@ -6,11 +6,10 @@
 //! without that record is background work.
 use crate::{
     config::now,
-    error::{Error, Result},
+    error::Result,
     nodes::{attempts::Attempt, placement},
     store::{Db, Store},
     validation::text,
-    worker::checkpoint::RunCheckpoint,
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
@@ -65,7 +64,8 @@ pub(crate) use answers_person;
 
 /// The columns of a [`Turn`] for execution `e`, in the order of its fields. `?1` is the
 /// current time. An execution from before `queuedAt` existed, or in its first turn, was
-/// queued when it was created. The deadlines are those that end a queued turn.
+/// queued when it was created. The deadlines are those that end a queued turn: a turn
+/// that changes account after its quota ran out outlives a retry that already happened.
 macro_rules! turn_columns {
     () => {
         concat!(
@@ -75,6 +75,9 @@ macro_rules! turn_columns {
                        json_extract(e.boundary,'$.queuedAt'),e.created_at)
              ,(SELECT MIN(deadline) FROM (
                  SELECT e.retry_deadline_at AS deadline
+                   WHERE e.retry_next_at IS NOT NULL OR NOT EXISTS(
+                     SELECT 1 FROM conversation_checkpoints WHERE chat_id=e.chat_id
+                       AND json_extract(state,'$.codexQuota'))
                  UNION ALL SELECT json_extract(state,'$.recoveryDeadlineMs')
                    FROM conversation_checkpoints WHERE chat_id=e.chat_id
                  UNION ALL SELECT json_extract(state,'$.nativeResume.deadline')
@@ -200,50 +203,20 @@ pub(crate) fn guaranteed(capacity: u64) -> u64 {
     (capacity / 4).max(1)
 }
 
-/// The slot that another run may take when it ends its preparation.
+/// The slot that another run may take before this one.
 #[derive(Clone)]
 struct Promise {
     claims: Claims,
-    /// The only node it can use, when it is known.
-    node: Option<String>,
-}
-
-impl Promise {
-    /// Nothing is promised once `run` holds its slot: it already counts as used.
-    fn load(db: &Db<'_>, run: &str, attempts: &[Attempt]) -> Result<Option<Self>> {
-        if attempts
-            .iter()
-            .any(|attempt| attempt.run_id == run && crate::nodes::is_active_attempt(attempt))
-        {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            claims: Claims::load(db, run, attempts)?,
-            node: destination_node(db, run)?,
-        }))
-    }
-}
-
-/// The node where `run` has to start: its environment, a move or a restriction.
-fn destination_node(db: &Db<'_>, run: &str) -> Result<Option<String>> {
-    let current = db
-        .run(run)?
-        .ok_or_else(|| Error::not_found("Run not found"))?;
-    let environment = RunCheckpoint::load_in(db, run)?
-        .filter(|_| current["environmentExpired"] != true)
-        .and_then(|saved| saved.node_id.flatten());
-    Ok(environment.or_else(|| {
-        ["targetNodeId", "pinnedNodeId"]
-            .into_iter()
-            .find_map(|field| current[field].as_str().map(str::to_owned))
-    }))
+    /// Where that run may start.
+    nodes: Vec<String>,
 }
 
 /// What a placement decision needs to share the slots of a node.
 #[derive(Clone)]
 pub(crate) struct Claims {
     pub turn: Turn,
-    promise: Option<Box<Promise>>,
+    /// Runs that go before this one, first come first served.
+    promises: Vec<Promise>,
     /// Active background attempts per node, read only for overdue background work.
     background: HashMap<String, u64>,
 }
@@ -253,7 +226,7 @@ impl Claims {
         let turn = Turn::of(db, run)?;
         Ok(Self {
             turn,
-            promise: None,
+            promises: Vec::new(),
             background: if turn.overdue() {
                 background_attempts(db, attempts)?
             } else {
@@ -262,28 +235,37 @@ impl Claims {
         })
     }
 
-    /// Accounts for `other`, which prepares at the same time as this run.
-    pub(crate) fn beside(
+    /// Accounts for `others`, which go before this run on `nodes`: one that prepares, or
+    /// people whose turn to prepare comes next. A run that holds its slot already counts.
+    pub(crate) fn give_way(
         &mut self,
         db: &Db<'_>,
-        other: Option<&str>,
+        others: &[String],
+        nodes: &[Value],
         attempts: &[Attempt],
+        configured: bool,
     ) -> Result<()> {
-        self.promise = other
-            .map(|run| Promise::load(db, run, attempts))
-            .transpose()?
-            .flatten()
-            .map(Box::new);
+        for run in others {
+            let admitted = attempts
+                .iter()
+                .any(|attempt| attempt.run_id == *run && crate::nodes::is_active_attempt(attempt));
+            if !admitted {
+                self.promises.push(Promise {
+                    claims: Self::load(db, run, attempts)?,
+                    nodes: placement::nodes_for(db, run, nodes, attempts, configured)?,
+                });
+            }
+        }
         Ok(())
     }
 
     /// How many of the `free` slots of a node this turn may take now.
     pub(crate) fn available(&self, node: &str, capacity: u64, free: u64) -> u64 {
-        let promised = self.promise.as_ref().is_some_and(|other| {
-            other.node.as_deref().is_none_or(|only| only == node)
-                && other.claims.available(node, capacity, free) > 0
+        let free = self.promises.iter().fold(free, |free, other| {
+            let promised = other.nodes.iter().any(|id| id == node)
+                && other.claims.available(node, capacity, free) > 0;
+            free - u64::from(promised)
         });
-        let free = free.saturating_sub(promised.into());
         let background = self.background.get(node).copied().unwrap_or(0);
         if self.turn.person
             || self.turn.expiring()
@@ -307,7 +289,7 @@ impl Default for Claims {
                 waits_since: 0,
                 deadline: None,
             },
-            promise: None,
+            promises: Vec::new(),
             background: HashMap::new(),
         }
     }
@@ -384,7 +366,8 @@ impl Owed {
         if self.nodes.is_empty() {
             return Ok(false);
         }
-        placement::may_start_on(db, run, &self.nodes, &self.attempts, self.configured)
+        placement::nodes_for(db, run, &self.nodes, &self.attempts, self.configured)
+            .map(|nodes| !nodes.is_empty())
     }
 }
 
@@ -431,6 +414,7 @@ mod tests {
         conversation_writers::{EntryWriter, record_message},
         run_fixture::DbRunFixture,
         run_status::RunStatus,
+        worker::checkpoint::RunCheckpoint,
     };
     use serde_json::json;
 
@@ -447,7 +431,7 @@ mod tests {
     fn claims(person: bool, waited: i64, background: u64, promise: Option<&Promise>) -> Claims {
         Claims {
             turn: turn(person, waited),
-            promise: promise.cloned().map(Box::new),
+            promises: promise.cloned().into_iter().collect(),
             background: HashMap::from([("node".to_owned(), background)]),
         }
     }
@@ -475,7 +459,7 @@ mod tests {
         let late = BACKGROUND_PATIENCE_MS;
         let promise = |person, waited, background| Promise {
             claims: claims(person, waited, background, None),
-            node: None,
+            nodes: vec!["node".into()],
         };
         let (ordinary, person) = (promise(false, 0, 0), promise(true, 0, 0));
         let (overdue, served) = (promise(false, late, 1), promise(false, late, 2));
@@ -486,7 +470,7 @@ mod tests {
         };
         let expiring = Promise {
             claims: left(EXPIRY_MARGIN_MS),
-            node: None,
+            nodes: vec!["node".into()],
         };
         for (claims, free, available) in [
             (claims(true, 0, 0, None), 1, 1),
@@ -516,7 +500,7 @@ mod tests {
             0
         );
         let elsewhere = Promise {
-            node: Some("other".into()),
+            nodes: vec!["other".into()],
             ..ordinary
         };
         assert_eq!(
@@ -526,23 +510,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reserved_slot_is_not_promised_twice() {
-        use crate::attempt_fixture::DbAttemptFixture;
+    async fn a_run_counts_once_and_only_where_it_may_start() {
+        use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
+                let ids = [crate::config::id(), crate::config::id()];
+                let agent = crate::agent_fixture::profile(json!({
+                    "id": crate::config::id(), "access": { "backend": "auto", "nodes": ids },
+                }))?;
+                db.save_agent(&agent)?;
                 db.save_conversation_boundary(&json!({
-                    "id": "chat", "agentId": crate::config::MAIN_AGENT_ID,
+                    "id": "chat", "agentId": agent.id,
                 }))?;
                 db.add_run_fixture(&json!({
-                    "chatId": "chat", "status": "running", "pinnedNodeId": "titan",
-                    "snapshot": { "agent": { "provider": "codex" } },
+                    "chatId": "chat", "status": "running", "pinnedNodeId": ids[0],
+                    "snapshot": { "agent": agent },
                 }))?;
-                let promise = Promise::load(db, "chat", &db.attempts()?)?.unwrap();
-                assert_eq!(promise.node.as_deref(), Some("titan"));
-                db.put_attempt_fixture(&json!({ "runId": "chat" }))?;
-                assert!(Promise::load(db, "chat", &db.attempts()?)?.is_none());
+                let nodes = ids.each_ref().map(|id| {
+                    json!({
+                        "id": id, "accepting": true, "executionReady": true, "lastSeen": now(),
+                        "runtimeId": crate::nodes::component_runtime(),
+                        "capabilities": { "kvm": true },
+                    })
+                });
+                let behind = |db: &Db<'_>, run: &str| {
+                    let mut claims = claims(true, 0, 0, None);
+                    claims.give_way(db, &[run.into()], &nodes, &db.attempts()?, true)?;
+                    Ok::<_, crate::error::Error>(
+                        ids.each_ref().map(|node| claims.available(node, 1, 1)),
+                    )
+                };
+                assert_eq!(behind(db, "chat")?, [0, 1]);
+                assert_eq!(behind(db, "deleted")?, [1, 1]);
+                db.put_node_fixture(&nodes[0])?;
+                db.put_attempt_fixture(&json!({ "runId": "chat", "nodeId": ids[0] }))?;
+                assert_eq!(behind(db, "chat")?, [1, 1]);
                 Ok(())
             })
             .await
@@ -768,6 +772,16 @@ mod tests {
                 assert!(ends.is_some());
                 assert_eq!(deadline(db)?, ends);
                 assert_eq!(db.queued_run_candidates()?[0].turn.deadline, ends);
+
+                // That retry has run since, then the quota of its account ran out.
+                RunCheckpoint {
+                    codex_quota: Some(true),
+                    ..Default::default()
+                }
+                .store_in(db, "chat")?;
+                assert_eq!(deadline(db)?, ends);
+                db.0.execute("UPDATE conversation_executions SET retry_next_at=NULL", [])?;
+                assert_eq!(deadline(db)?, None);
                 Ok(())
             })
             .await

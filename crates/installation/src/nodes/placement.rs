@@ -361,28 +361,32 @@ pub(crate) fn nodes_with_room(
         .collect())
 }
 
-/// Whether the queued `run` may start on one of `nodes`, whatever they have free.
-pub(crate) fn may_start_on(
+/// Those of `nodes` where the queued `run` may start, whatever they have free.
+pub(crate) fn nodes_for(
     db: &Db<'_>,
     run: &str,
     nodes: &[Value],
     attempts: &[Attempt],
     configured: bool,
-) -> Result<bool> {
+) -> Result<Vec<String>> {
     let Some(run) = db.run(run)? else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
     let Some(agent) = db.agent_snapshot(super::run_agent(&run))? else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
     let access = policy(&agent);
     let checkpoint = placement_checkpoint(db, &run, attempts)?;
     let request = Request::new(&run, &access, &checkpoint);
-    Ok(nodes.iter().any(|node| {
-        request.eligible(node, configured)
-            && (!crate::native::policy::node_native(node)
-                || crate::native::policy::allows(db, &run, node).unwrap_or(false))
-    }))
+    Ok(nodes
+        .iter()
+        .filter(|node| {
+            request.eligible(node, configured)
+                && (!crate::native::policy::node_native(node)
+                    || crate::native::policy::allows(db, &run, node).unwrap_or(false))
+        })
+        .map(|node| text(node, "id").to_owned())
+        .collect())
 }
 
 /// The environment that `run` continues, without what no longer binds it.
@@ -2154,7 +2158,7 @@ fn check_in(
     excluded: &HashSet<String>,
     proof: PreparationProof,
 ) -> Result<(Result<CandidateReports>, Option<Pressure>)> {
-    check_during(db, run, configured, excluded, proof, None)
+    check_during(db, run, configured, excluded, proof, &[])
 }
 
 fn check_during(
@@ -2163,7 +2167,7 @@ fn check_during(
     configured: bool,
     excluded: &HashSet<String>,
     proof: PreparationProof,
-    beside: Option<&str>,
+    before: &[String],
 ) -> Result<(Result<CandidateReports>, Option<Pressure>)> {
     let current = db.run(text(run, "chatId"))?;
     if let Some(current) = &current {
@@ -2179,7 +2183,9 @@ fn check_during(
     let automatic = without_stale_target(db, run)?;
     let run = automatic.as_ref().unwrap_or(run);
     let mut snapshot = Snapshot::load(db, run, configured)?;
-    snapshot.claims.beside(db, beside, &snapshot.attempts)?;
+    snapshot
+        .claims
+        .give_way(db, before, &snapshot.nodes, &snapshot.attempts, configured)?;
     let mut request = Request::new(run, &snapshot.access, &snapshot.checkpoint);
     request.preparation = match proof {
         PreparationProof::PrepareLocally
@@ -2240,11 +2246,11 @@ fn check_during(
 /// Checks placement before acquiring a coding account. Prefer reclaiming a
 /// better-ranked node when its idle environments can cover the shortfall.
 pub async fn check(s: &Service, run: &Value) -> Result<()> {
-    check_beside(s, run, None).await
+    check_after(s, run, Vec::new()).await
 }
 
-/// As [`check`], while run `other` prepares and may not hold its slot yet.
-pub(crate) async fn check_beside(s: &Service, run: &Value, other: Option<String>) -> Result<()> {
+/// As [`check`], leaving a slot to each run of `before` that does not hold one yet.
+pub(crate) async fn check_after(s: &Service, run: &Value, before: Vec<String>) -> Result<()> {
     let _ = super::refresh_local(s).await;
     let configured = !s.config.runner_url.is_empty();
     let run = run.clone();
@@ -2258,7 +2264,7 @@ pub(crate) async fn check_beside(s: &Service, run: &Value, other: Option<String>
                 configured,
                 &active,
                 PreparationProof::PrepareLocally,
-                other.as_deref(),
+                &before,
             )
         })
         .await?;

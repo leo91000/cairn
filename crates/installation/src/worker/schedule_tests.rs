@@ -6802,12 +6802,15 @@ async fn tick_keeps_project_locks_but_rechecks_host_slots_after_a_managed_candid
 }
 
 /// A node of `slots` slots, one background turn and one person's turn, both queued.
-async fn background_and_person(root: &std::path::Path, slots: u64) -> (Arc<Service>, [String; 2]) {
+async fn background_and_people<const N: usize>(
+    root: &std::path::Path,
+    slots: u64,
+) -> (Arc<Service>, [String; N]) {
     let service = Service::new(crate::config::Config::for_test(root))
         .await
         .unwrap();
     service.worker.initialize(&service).await.unwrap();
-    let ids = [crate::config::id(), crate::config::id()];
+    let ids = std::array::from_fn(|_| crate::config::id());
     let runs = ids.clone();
     let agent = service
         .agent_snapshot(crate::config::MAIN_AGENT_ID)
@@ -6859,6 +6862,39 @@ async fn background_and_person(root: &std::path::Path, slots: u64) -> (Arc<Servi
     (service, ids)
 }
 
+/// Fills `slots` slots of the node with the active attempts of other runs.
+async fn occupy(service: &Arc<Service>, slots: usize) -> Vec<String> {
+    use crate::attempt_fixture::DbAttemptFixture;
+    service
+        .store
+        .transaction(move |db| {
+            let nodes = db.nodes_boundary()?;
+            let titan = &nodes.iter().find(|node| node["name"] == "Titan").unwrap()["id"];
+            (0..slots)
+                .map(|_| {
+                    let id = crate::config::id();
+                    db.put_attempt_fixture(&json!({ "id": id, "nodeId": titan }))?;
+                    Ok(id)
+                })
+                .collect()
+        })
+        .await
+        .unwrap()
+}
+
+async fn release(service: &Arc<Service>, attempts: Vec<String>) {
+    service
+        .store
+        .transaction(move |db| {
+            for id in attempts {
+                db.0.execute("UPDATE attempts SET released=1 WHERE id=?", [id])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 /// Without a signed-in account, an admitted turn stops at the account it needs.
 async fn reached_account(service: &Service, run: &str) -> bool {
     let state = service.store.run_state(run).await.unwrap();
@@ -6871,13 +6907,16 @@ async fn reached_account(service: &Service, run: &str) -> bool {
 #[tokio::test]
 async fn a_person_does_not_wait_for_a_background_run_to_prepare() {
     let root = tempfile::tempdir().unwrap();
-    let (service, [background, person]) = background_and_person(root.path(), 8).await;
+    let (service, [background, person]) = background_and_people(root.path(), 8).await;
+    // Only the slot kept for people is left.
+    let slots = occupy(&service, 7).await;
     let preparing = service.worker.preparation.lock().await;
     service.worker.preparing.lock().unwrap()[0].clone_from(&background);
     service.worker.tick(&service).await.unwrap();
     assert!(reached_account(&service, &person).await);
     assert!(!reached_account(&service, &background).await);
     drop(preparing);
+    release(&service, slots).await;
     service.worker.tick(&service).await.unwrap();
     assert!(reached_account(&service, &background).await);
 }
@@ -6885,7 +6924,7 @@ async fn a_person_does_not_wait_for_a_background_run_to_prepare() {
 #[tokio::test]
 async fn two_preparations_never_count_on_the_same_last_slot() {
     let root = tempfile::tempdir().unwrap();
-    let (service, [background, person]) = background_and_person(root.path(), 1).await;
+    let (service, [background, person]) = background_and_people(root.path(), 1).await;
     let preparing = service.worker.preparation.lock().await;
     service.worker.preparing.lock().unwrap()[0].clone_from(&background);
     service.worker.tick(&service).await.unwrap();
@@ -6901,34 +6940,64 @@ async fn two_preparations_never_count_on_the_same_last_slot() {
     assert!(reached_account(&service, &person).await);
 }
 
+/// One step of a scheduling pass.
+async fn step(service: &Arc<Service>, run: &str, pass: &mut Pass) {
+    let id = run.to_owned();
+    let queued = service
+        .store
+        .read(move |db| {
+            let mut queue = db.queued_run_candidates()?.into_iter();
+            Ok(queue.find(|queued| queued.state.chat_id == id).unwrap())
+        })
+        .await
+        .unwrap();
+    service
+        .worker
+        .try_launch(service, queued, pass)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_slot_freed_during_a_pass_goes_to_the_person_it_was_refused() {
     let root = tempfile::tempdir().unwrap();
-    let (service, [task, person]) = background_and_person(root.path(), 1).await;
-    let launch = async |people: Vec<String>| {
-        let run = service.store.run(&task).await.unwrap();
-        let state = service.store.run_state(&task).await.unwrap();
-        let mut pass = Pass {
-            people,
-            ..Default::default()
-        };
-        service
-            .worker
-            .try_launch(&service, background(run, state), &mut pass)
-            .await
-            .unwrap();
-        reached_account(&service, &task).await
-    };
-    assert!(!launch(vec![person]).await);
-    // Someone deleted since does not hold it back.
-    assert!(launch(vec![crate::config::id()]).await);
+    let (service, [task, person]) = background_and_people(root.path(), 1).await;
+    let slot = occupy(&service, 1).await;
+    let mut pass = Pass::default();
+    step(&service, &person, &mut pass).await;
+    assert!(!reached_account(&service, &person).await);
+    release(&service, slot).await;
+    step(&service, &task, &mut pass).await;
+    assert!(!reached_account(&service, &task).await);
+
+    // The next pass starts with the person.
+    let mut pass = Pass::default();
+    step(&service, &person, &mut pass).await;
+    assert!(reached_account(&service, &person).await);
+    step(&service, &task, &mut pass).await;
+    assert!(reached_account(&service, &task).await);
+}
+
+#[tokio::test]
+async fn background_work_leaves_a_slot_to_each_person_who_prepares_next() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, [task, first, second]) = background_and_people(root.path(), 2).await;
+    let preparing = service.worker.person_preparation.lock().await;
+    service.worker.preparing.lock().unwrap()[1].clone_from(&first);
+    // One of the two slots is for the person who prepares, the other for the next one.
+    service.worker.tick(&service).await.unwrap();
+    assert!(!reached_account(&service, &second).await);
+    assert!(!reached_account(&service, &task).await);
+    drop(preparing);
+    service.worker.tick(&service).await.unwrap();
+    assert!(reached_account(&service, &second).await);
 }
 
 #[tokio::test]
 async fn a_pass_puts_people_first_until_background_work_is_owed_its_share() {
     use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
     let root = tempfile::tempdir().unwrap();
-    let (service, [background, person]) = background_and_person(root.path(), 8).await;
+    let (service, [background, person]) = background_and_people(root.path(), 8).await;
     let s = service.clone();
     service
         .store
