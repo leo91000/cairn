@@ -908,6 +908,18 @@ describe('parallel CI coverage', () => {
     }
   })
 
+  it('uses Lavapipe for the Android device suites on headless runners', () => {
+    const emulator = android.jobs.device.steps.find(step => step.uses?.startsWith('reactivecircus/android-emulator-runner@'))
+    expect(emulator.with['emulator-options'].split(/\s+/)).toEqual([
+      '-no-window',
+      '-gpu',
+      'lavapipe',
+      '-no-snapshot',
+      '-noaudio',
+      '-no-boot-anim',
+    ])
+  })
+
   it('sets up the shared Robolectric SDK cache before Android unit tests', () => {
     const setupAction = './.github/actions/setup-robolectric'
     const fullSteps = android.jobs.check.steps
