@@ -19,6 +19,15 @@ use std::sync::{
 
 const WINDOW: Duration = Duration::from_secs(60);
 
+/// How the fake node answers the fence of a closed environment.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Disk {
+    #[default]
+    Flushed,
+    Pending,
+    Refused,
+}
+
 /// What the fake controller received and how it answers.
 #[derive(Default)]
 struct Controller {
@@ -29,6 +38,7 @@ struct Controller {
     close_fails: AtomicBool,
     /// Finish the turn as the ordinary outer fence does after the hold.
     fences: AtomicBool,
+    disk: Mutex<Disk>,
     activity: Mutex<usize>,
     /// Holds activity replies back while a test owns it.
     replies: tokio::sync::Mutex<()>,
@@ -98,9 +108,26 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
             }
         }),
     );
+    let (state, closing) = (controller.clone(), attempt.clone());
     let router = router.route(
         &format!("/internal/execution/{node}/runs/{attempt}"),
-        axum::routing::delete(|| async { StatusCode::NO_CONTENT }),
+        axum::routing::delete(move || async move {
+            match *state.disk.lock().unwrap() {
+                Disk::Flushed => Ok(Json(json!({ "StatusCode": 0, "PhysicalFinalized": true }))),
+                Disk::Pending => Ok(Json(json!({ "NativeCleanup": {
+                    "attemptId": closing, "workloadFenced": true, "message": "Disk pending.",
+                } }))),
+                Disk::Refused => Err(StatusCode::CONFLICT),
+            }
+        }),
+    );
+    let (state, closing) = (controller.clone(), attempt.clone());
+    let router = router.route(
+        &format!("/internal/execution/{node}/runs/{attempt}/cleanup-status"),
+        axum::routing::get(move || async move {
+            let flushed = *state.disk.lock().unwrap() == Disk::Flushed;
+            Json(json!({ "attemptId": closing, "flushed": flushed, "reusable": flushed }))
+        }),
     );
     let server = AbortOnDropHandle::new(tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
@@ -263,16 +290,14 @@ impl Fixture {
         .expect("the owner did not decide")
     }
 
+    /// What the worker does with every execution its launch leaves behind.
     async fn fence(&self) {
-        let (id, attempt) = (self.id(), self.attempt.clone());
-        self.service
-            .store
-            .transaction(move |db| {
-                let mut saved = RunCheckpoint::load_in(db, &id)?.unwrap();
-                saved.native_flushed_attempt = Some(attempt);
-                saved.store_in(db, &id)?;
-                crate::worker::schedule::finish_recovery(db, &id, Some(&saved))
-            })
+        let (service, checkpoint) = (&self.service, &self.checkpoint);
+        let fenced = crate::worker::execution::fence(service, checkpoint)
+            .await
+            .unwrap();
+        checkpoint.persist().await.unwrap();
+        crate::worker::execution::release(service, checkpoint, None, fenced)
             .await
             .unwrap();
     }
@@ -899,31 +924,50 @@ async fn an_unconfirmed_close_does_not_fail_the_finished_turn() {
 
 #[tokio::test]
 async fn moving_the_conversation_or_revoking_the_node_keeps_the_finished_turn() {
-    for cause in [Cause::NodeChange, Cause::NodeRevocation] {
+    for (cause, disk) in [
+        (Cause::NodeChange, Disk::Flushed),
+        (Cause::NodeChange, Disk::Pending),
+        (Cause::NodeChange, Disk::Refused),
+        (Cause::NodeRevocation, Disk::Refused),
+    ] {
         let fixture = fixture(Provider::Codex, WINDOW).await;
+        let service = &fixture.service;
         fixture.controller.fences.store(true, Ordering::SeqCst);
+        *fixture.controller.disk.lock().unwrap() = disk;
         let id = fixture.id();
         let resumed = fixture
             .hold(async {
                 fixture.idle().await;
-                fixture
-                    .service
-                    .expire_environment(&id, Expiration::new(cause), |_| Ok(()))
-                    .await
-                    .unwrap();
+                if cause == Cause::NodeRevocation {
+                    let discard = json!({ "discardWorkingFiles": true });
+                    nodes::revoke_live(service, &fixture.node, discard, Authorization::default())
+                        .await
+                        .unwrap();
+                } else {
+                    service
+                        .expire_environment(&id, Expiration::new(cause), |_| Ok(()))
+                        .await
+                        .unwrap();
+                }
             })
             .await;
         assert!(!resumed, "{cause:?}");
         fixture.assert_closed_quietly().await;
-        fixture.service.detach_stopped_environments().await.unwrap();
-        let run = fixture.service.store.run(&id).await.unwrap();
-        assert_eq!(run["status"], "succeeded", "{cause:?}");
-        assert!(run["cancelRequestedAt"].is_null(), "{cause:?}");
-        assert!(!fixture.cancel.is_cancelled(), "{cause:?}");
-        let pending = crate::environment_expiration::pending_runs(&fixture.service)
+        crate::worker::schedule::observe_native_cleanup(service)
             .await
             .unwrap();
-        assert!(pending.is_empty(), "{cause:?}");
+        service.detach_stopped_environments().await.unwrap();
+        let run = service.store.run(&id).await.unwrap();
+        assert_eq!(run["status"], "succeeded", "{cause:?} {disk:?}");
+        assert!(run["error"].is_null(), "{cause:?} {disk:?}");
+        assert!(run["cancelRequestedAt"].is_null(), "{cause:?} {disk:?}");
+        fixture.assert_no_error().await;
+        let revoked = cause == Cause::NodeRevocation;
+        assert_eq!(fixture.cancel.is_cancelled(), revoked);
+        let pending = crate::environment_expiration::pending_runs(service)
+            .await
+            .unwrap();
+        assert!(pending.is_empty(), "{cause:?} {disk:?}");
     }
 }
 
@@ -1106,6 +1150,17 @@ async fn a_manager_restart_settles_an_idle_environment_as_a_finished_turn() {
 
 #[tokio::test]
 async fn a_manager_restart_keeps_a_message_queued_on_an_idle_environment() {
+    for (status, late) in [
+        (RunStatus::Queued, false),
+        (RunStatus::Running, false),
+        (RunStatus::Queued, true),
+    ] {
+        check_message_after_restart(status, late).await;
+    }
+}
+
+/// `late` restarts the manager after the deadline of the environment.
+async fn check_message_after_restart(status: RunStatus, late: bool) {
     let fixture = fixture(Provider::Claude, WINDOW).await;
     let (store, id) = (&fixture.service.store, fixture.id());
     let idle = id.clone();
@@ -1120,6 +1175,22 @@ async fn a_manager_restart_keeps_a_message_queued_on_an_idle_environment() {
     fixture
         .queue_follow_up(|snapshot| snapshot["agent"]["timeoutMinutes"] = 2.into())
         .await;
+    let current = id.clone();
+    store
+        .transaction(move |db| {
+            let mut saved = RunCheckpoint::load_in(db, &current)?.unwrap();
+            if late {
+                saved.held_environment.as_mut().unwrap().expires_at = now() - 1;
+            }
+            saved.store_in(db, &current)?;
+            let status = crate::runs::RunChanges {
+                status: Some(status),
+                ..Default::default()
+            };
+            db.change_run(&current, status).map(|_| ())
+        })
+        .await
+        .unwrap();
     fixture
         .service
         .worker
@@ -1131,6 +1202,8 @@ async fn a_manager_restart_keeps_a_message_queued_on_an_idle_environment() {
     assert!(run.recovery_pending);
     let saved = RunCheckpoint::load(store, &id).await.unwrap().unwrap();
     assert!(saved.held_environment.is_none());
+    assert!(saved.native_resume.is_none());
+    assert!(saved.settled().is_none());
     assert_eq!(saved.turn_pending, Some(true));
     assert_eq!(saved.remaining_ms, Some(Some(120_000)));
     fixture.assert_no_error().await;

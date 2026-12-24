@@ -1769,6 +1769,13 @@ fn finish_recovery_in(
     let expiring_native = super::control::native_cleanup_pending_in(db, current)?
         && (detaching || crate::environment_expiration::pending(db, id)?);
     let has_native_fence = checkpoint.is_some_and(|saved| saved.pending_native_cleanup().is_some());
+    // Expiration discards the files of an idle environment with it. Whether its
+    // disk was flushed first says nothing about the turn that finished before.
+    let discards_idle = expiring_native
+        && match checkpoint {
+            Some(saved) => super::idle::resting(db, id, saved)?,
+            None => false,
+        };
     let observed_control_failure = if let Some(saved) = checkpoint {
         super::held::take_observed_control_failure(db, id, saved)?
     } else {
@@ -1821,6 +1828,7 @@ fn finish_recovery_in(
         {
             match pending.state {
                 DeferredCleanupState::Observing if !expiring_native => return Ok(false),
+                _ if discards_idle => {}
                 DeferredCleanupState::Observing | DeferredCleanupState::Unconfirmed => saved
                     .record_controller_result(
                         db,
@@ -1973,7 +1981,11 @@ fn finish_recovery_in(
             db.change_run(id, cleanup_failure(&message))?;
             return Ok(false);
         }
-        if expiring_native && !has_native_fence && !checkpoint.native_flush_confirmed() {
+        if expiring_native
+            && !discards_idle
+            && !has_native_fence
+            && !checkpoint.native_flush_confirmed()
+        {
             crate::chats::continuation::cancel_for_run(db, id)?;
             db.change_run(
                 id,

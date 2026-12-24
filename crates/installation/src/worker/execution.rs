@@ -795,7 +795,7 @@ fn failure_changes(status: RunStatus, needs_fence: bool, summary: &str) -> crate
 
 /// Returns whether the execution is confirmed stopped. Otherwise recovery
 /// still owes the fence, with the outcome saved in the checkpoint.
-async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
+pub(super) async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
     let run_id = checkpoint.id.as_str();
     let has_runner = checkpoint
         .read(|c| c.isolated() && c.runner_id().is_some())
@@ -832,7 +832,7 @@ async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
     Ok(false)
 }
 
-async fn release(
+pub(super) async fn release(
     s: &Service,
     checkpoint: &Checkpoint,
     account: Option<&Lease>,

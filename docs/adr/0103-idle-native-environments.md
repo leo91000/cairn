@@ -50,7 +50,8 @@ time limit it was sent with. The engine has not received that message, so this
 cannot run it twice. If the old environment is still writing its disk, the
 message waits for those files instead of failing. It fails only if the disk
 reports that the finished turn's files were not flushed, as any next message
-would. From the `ResumeTurn` request on, its existing dispatch rules apply.
+would. Once the environment accepts the message, the ordinary rules of a held
+turn apply.
 
 Delegated tasks and agents with a time limit keep no idle environment. A limit
 applies to one turn while the environment has one fixed deadline. For the same

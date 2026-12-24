@@ -322,11 +322,7 @@ pub(super) fn begin(
     let (Some(node), Some(run)) = (eligible(db, id, held)?, db.run(id)?) else {
         return Ok(None);
     };
-    db.set(
-        &marker(id),
-        &json!({ "attempt": held.attempt }),
-        Some(held.expires_at),
-    )?;
+    db.set(&marker(id), &json!({ "attempt": held.attempt }), None)?;
     Ok(Some((node, identity(&run))))
 }
 
@@ -335,7 +331,8 @@ pub(super) fn end(db: &Db<'_>, id: &str) -> Result<()> {
 }
 
 /// The turn is over and only its idle environment remains to be closed. There
-/// is nothing to stop, and losing that environment loses no work.
+/// is nothing to stop, and losing that environment loses no work. The marker
+/// outlives the hold: a manager can restart after its deadline.
 pub(crate) fn resting(db: &Db<'_>, id: &str, saved: &RunCheckpoint) -> Result<bool> {
     let Some(attempt) = saved.runner_id() else {
         return Ok(false);

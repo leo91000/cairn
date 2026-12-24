@@ -328,7 +328,14 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             let current = db
                 .run_state(&id)?
                 .ok_or_else(|| Error::not_found("Run not found"))?;
-            if closing && current.status == RunStatus::Queued && saved.turn_pending == Some(true) {
+            let resting = idle::resting(db, &id, &saved)?;
+            let queued_turn =
+                current.status == RunStatus::Queued && saved.turn_pending == Some(true);
+            // The marker goes before dispatch, so no engine received this message.
+            let returned = resting
+                && saved.turn_pending == Some(true)
+                && matches!(current.status, RunStatus::Queued | RunStatus::Running);
+            if (closing && queued_turn) || returned {
                 // The accepted fresh turn already owns its own input boundary.
                 saved.retired_environment_deadline = None;
             }
@@ -351,9 +358,6 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 .filter(|_| current.cancel_requested_at.is_none() && saved.settled().is_none());
             let received_completion = received.is_some();
             let expired = !closing && now() >= held.expires_at;
-            let resting = idle::resting(db, &id, &saved)?;
-            let queued_turn =
-                current.status == RunStatus::Queued && saved.turn_pending == Some(true);
             let held_between_turns =
                 matches!(current.status, RunStatus::Waiting | RunStatus::Succeeded) || queued_turn;
             if let (Some(receipt), Some(run)) = (received, chat_run.as_ref()) {
@@ -382,7 +386,7 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                     saved.settled = Some(Some(checkpoint::Settled::from_state(&completed)));
                 }
             }
-            if can_harvest_at_fence && !closing && !expired {
+            if can_harvest_at_fence && !closing && !expired && !returned {
                 saved.remember_native_wake(db, &id, &held.attempt, held.expires_at)?;
             }
             if can_harvest_at_fence
@@ -391,13 +395,16 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 && current.cancel_requested_at.is_none()
                 && current.session_id.is_some()
                 && saved.native_resume.is_none()
+                && !returned
                 && (awaiting_launch || queued_turn)
             {
                 saved.native_resume = Some(checkpoint::NativeResume::Preparing {
                     deadline: held.expires_at,
                 });
             }
-            if expired
+            if returned {
+                idle::return_to_queue(db, &id, &mut saved)?;
+            } else if expired
                 && saved.settled().is_none()
                 && (held_between_turns || awaiting_launch || received_completion)
             {
