@@ -6951,11 +6951,20 @@ async fn a_person_does_not_wait_for_a_background_run_to_prepare() {
 #[tokio::test]
 async fn two_preparations_never_count_on_the_same_last_slot() {
     let root = tempfile::tempdir().unwrap();
-    let (service, [background, person]) = background_and_people(root.path(), 1).await;
+    let (service, [background, person, other]) = background_and_people(root.path(), 1).await;
     let lane = prepare(&service, &background, false).await;
     service.worker.tick(&service).await.unwrap();
     assert!(!reached_account(&service, &person).await);
     give_up(&service, &background, lane).await;
+
+    // That preparation can also end during a pass: its slot goes to the person first.
+    background_too(&service, &other).await;
+    let lane = prepare(&service, &background, false).await;
+    let mut pass = Pass::default();
+    step(&service, &person, &mut pass).await;
+    give_up(&service, &background, lane).await;
+    step(&service, &other, &mut pass).await;
+    assert!(!reached_account(&service, &other).await);
 
     let lane = prepare(&service, &person, true).await;
     service.worker.tick(&service).await.unwrap();
@@ -7058,19 +7067,27 @@ async fn a_pass_puts_people_first_until_background_work_is_owed_its_share() {
             };
             let (people, owed) = (
                 vec![person.clone(), background.clone()],
-                vec![background.clone(), person],
+                vec![background.clone(), person.clone()],
             );
             assert_eq!(order(db)?, people);
             let eleven_minutes_ago = now() - 11 * 60_000;
             db.update_run_boundary(&background, &json!({ "queuedAt": eleven_minutes_ago }))?;
             assert_eq!(order(db)?, owed);
 
-            // Two of eight slots is its share of the node.
+            // It takes turns with people, up to its share: two of eight slots.
             let nodes = db.nodes_boundary()?;
             let node = &nodes.iter().find(|node| node["name"] == "Titan").unwrap()["id"];
-            for expected in [&owed, &people] {
-                db.put_attempt_fixture(&json!({ "nodeId": node }))?;
-                assert_eq!(order(db)?, *expected);
+            let last = now();
+            for (at, run, expected) in [
+                (last - 4, "task", &people),
+                (last - 3, person.as_str(), &owed),
+                (last - 2, "another task", &people),
+                (last - 1, person.as_str(), &people),
+            ] {
+                db.put_attempt_fixture(&json!({
+                    "nodeId": node, "runId": run, "createdAt": at, "released": run == person,
+                }))?;
+                assert_eq!(order(db)?, *expected, "{run}");
             }
 
             // Room on a node its agent may not use does not concern it.
@@ -7078,6 +7095,21 @@ async fn a_pass_puts_people_first_until_background_work_is_owed_its_share() {
                 "id": crate::config::id(), "name": "Atlas", "accepting": true,
                 "executionReady": true, "runtimeId": crate::nodes::component_runtime(),
                 "lastSeen": now(), "slots": 8, "capabilities": { "kvm": true },
+            }))?;
+            assert_eq!(order(db)?, people);
+
+            // On a single slot, each of them waits for one turn of the other at most.
+            let mut titan = nodes
+                .iter()
+                .find(|node| node["name"] == "Titan")
+                .unwrap()
+                .clone();
+            titan["slots"] = 1.into();
+            db.put_node_fixture(&titan)?;
+            db.0.execute("UPDATE attempts SET released=1", [])?;
+            assert_eq!(order(db)?, owed);
+            db.put_attempt_fixture(&json!({
+                "nodeId": node, "runId": "task", "createdAt": now(), "released": true,
             }))?;
             assert_eq!(order(db)?, people);
             Ok(())

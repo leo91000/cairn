@@ -73,9 +73,10 @@ choice of node still comes first.
 
 ### Background work is not starved
 
-After waiting ten minutes, a background turn may take a reserved slot and pass
-ahead of people while background work holds fewer than `max(1, slots / 4)` slots of
-that node.
+After waiting ten minutes, a background turn may take a reserved slot while background
+work holds fewer than `max(1, slots / 4)` slots of that node. It also passes ahead of
+people there, unless a background turn was the last to start on that node. The two
+take turns, so that neither keeps a single slot from the other.
 
 ### Preparation
 
@@ -90,8 +91,9 @@ and tries again after 30 seconds.
 - While people occupy no more than the reserve, a message starts without waiting for
   a background turn to end. Beyond it, people wait for the next slot that any turn
   frees, first come first served. A long turn started by a person counts as such.
-- A node with fewer than four slots has no reserve. People pass its backlog, but wait
-  for a running turn to end. The owner bounds that wait by offering four slots.
+- A node with fewer than four slots has no reserve. People pass its backlog, except
+  for one overdue turn between two of theirs, but wait for a running turn to end. The
+  owner bounds that wait by offering four slots.
 - A node saturated by background work alone runs one eighth fewer turns at eight
   slots, and one quarter fewer at four.
 - The reserve covers slots. Memory or disk pressure, accounts and delegation limits

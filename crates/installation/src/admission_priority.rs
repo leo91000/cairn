@@ -322,7 +322,8 @@ fn background_attempts(db: &Db<'_>, attempts: &[Attempt]) -> Result<HashMap<Stri
     Ok(nodes)
 }
 
-/// Places with a free slot where background work is below its guaranteed share.
+/// Places with a free slot where background work is below its guaranteed share, and did
+/// not start last: it takes turns with people, or it would keep a single slot from them.
 pub(crate) struct Owed {
     nodes: Vec<Value>,
     attempts: Vec<Attempt>,
@@ -340,13 +341,21 @@ impl Owed {
     ) -> Result<Self> {
         let attempts = db.attempts()?;
         let background = background_attempts(db, &attempts)?;
-        let nodes = placement::nodes_with_room(db, &attempts, configured)?
-            .into_iter()
-            .filter(|(node, capacity)| {
-                background.get(text(node, "id")).copied().unwrap_or(0) < guaranteed(*capacity)
-            })
-            .map(|(node, _)| node)
-            .collect();
+        let mut nodes = Vec::new();
+        for (node, capacity) in placement::nodes_with_room(db, &attempts, configured)? {
+            let id = text(&node, "id");
+            if background.get(id).copied().unwrap_or(0) >= guaranteed(capacity) {
+                continue;
+            }
+            // The most recent attempt comes first.
+            let last = attempts.iter().find(|attempt| attempt.node_id == id);
+            if match last {
+                Some(last) => Turn::of(db, &last.run_id)?.person,
+                None => true,
+            } {
+                nodes.push(node);
+            }
+        }
         let mut hosted_background = 0;
         for run in hosted {
             hosted_background += u64::from(!Turn::of(db, run)?.person);
@@ -355,7 +364,10 @@ impl Owed {
             nodes,
             attempts,
             configured,
-            host: hosted.len() < concurrency && hosted_background < guaranteed(concurrency as u64),
+            // Nothing records who started last here, so people keep a single slot.
+            host: hosted.len() < concurrency
+                && concurrency > 1
+                && hosted_background < guaranteed(concurrency as u64),
         })
     }
 

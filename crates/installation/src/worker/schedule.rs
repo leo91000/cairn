@@ -398,6 +398,9 @@ impl Worker {
                 // preparation that they wait for wakes the scheduler when it ends.
                 checked = crate::nodes::placement::check(s, &current).await;
                 if checked.is_ok() {
+                    if turn.person() {
+                        pass.refused.push(run_id);
+                    }
                     return Ok(());
                 }
             }
