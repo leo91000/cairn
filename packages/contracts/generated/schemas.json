@@ -1171,6 +1171,13 @@
           "default": "",
           "type": "string"
         },
+        "answersHeld": {
+          "description": "A Stop holds the answers still queued: unlike others, they start nothing while paused.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "canAskSideQuestion": {
           "default": false,
           "description": "The running reply's coding agent can answer a side question now.",

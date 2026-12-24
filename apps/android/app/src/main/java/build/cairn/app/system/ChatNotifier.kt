@@ -86,8 +86,8 @@ internal fun turnEndedAt(chat: Chat): Long =
 
 /**
  * Whoever wrote again already moved on, as on the server: the next turn may only be slow to start.
- * A paused queue starts nothing but the answer to a question, after a turn that did not fail. A
- * turn that failed holds or returns what was written before.
+ * A paused queue starts nothing but the answer to a question, unless a Stop holds it or the turn
+ * before it failed. A turn that failed holds or returns what was written before.
  */
 internal fun writtenAgain(chat: Chat): Boolean {
     val status = chat.execution?.status
@@ -95,7 +95,11 @@ internal fun writtenAgain(chat: Chat): Boolean {
     return chat.messages.any {
         (it.status == "queued" || it.status == "sending") &&
             when {
-                chat.paused -> it.questionId != null && chat.error == null && status == "succeeded"
+                chat.paused ->
+                    it.questionId != null &&
+                        chat.answersHeld != true &&
+                        chat.error == null &&
+                        status == "succeeded"
                 failed -> it.createdAt > turnEndedAt(chat)
                 else -> true
             }

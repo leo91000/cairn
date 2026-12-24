@@ -118,6 +118,8 @@ class FollowingTest {
         val answered = chat(paused = true, questionId = "question")
         assertTrue(following(live("succeeded", chat = answered)) is Following.Working)
         assertTrue(following(live("failed", chat = answered)) is Following.Ended)
+        val held = answered.copy(answersHeld = true)
+        assertTrue(following(live("succeeded", chat = held)) is Following.Ended)
         val refused = chat(paused = true, questionId = "question", error = "Indisponible")
         assertTrue(following(live("succeeded", chat = refused)) is Following.Ended)
     }

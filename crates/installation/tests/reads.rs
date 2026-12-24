@@ -1800,6 +1800,20 @@ async fn an_answer_moves_on_even_while_the_queue_is_paused() {
     app.elapse().await;
     assert!(app.pushed().await.is_empty());
 
+    // A Stop holds that answer too, and the app following the conversation is told so.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    let path = format!("/api/chats/{chat}");
+    assert!(app.get(&app.owner, &path).await["answersHeld"].is_null());
+    let (stopped, body) = app
+        .request(&app.owner, "POST", &format!("{path}/stop"), json!({}))
+        .await;
+    assert_eq!(stopped, StatusCode::OK, "{body}");
+    assert_eq!(app.get(&app.owner, &path).await["answersHeld"], true);
+    app.elapse().await;
+    let pushed = app.pushed().await;
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0]["turn"], "finished");
+
     // Any other message waits for the person to resume the queue.
     app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
     answers(None).await;

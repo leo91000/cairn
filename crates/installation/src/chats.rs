@@ -339,6 +339,7 @@ fn conversation_view_with_run(
     }
     let mut view = Chat {
         next_selection: None,
+        answers_held: None,
         turn_returned: run
             .map(|run| turn_returned(db, text(run, "chatId")))
             .transpose()?
@@ -642,6 +643,12 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
         result["resolvedDeliveryIds"] = serde_json::to_value(resolved)?;
     }
     result["messages"] = messages.into();
+    if result["paused"] == true
+        && !held_answers(db, id, true)?.is_empty()
+        && !paused_answer_runnable(db, id)?
+    {
+        result["answersHeld"] = true.into();
+    }
     result["execution"] = run.unwrap_or(Value::Null);
     Ok(result)
 }
