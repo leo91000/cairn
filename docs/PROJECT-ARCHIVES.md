@@ -12,7 +12,8 @@ remembers that version until the remote changes or the worker restarts.
 Only resident ZIPs enter the catalog. Foreground
 requests can still evict other projects to meet demand. Nodes read the complete
 versions they are authorized to hold every 30 seconds, and as soon as a heartbeat
-reply shows a new `projectCatalogGeneration`. They preload them over their
+reply shows a new `projectCatalogGeneration`. The manager changes it when a check
+finds that a project offers another archive, or none. They preload them over their
 authenticated outbound connection. This is background distribution,
 not a new inbound port or an agent-visible filesystem share.
 

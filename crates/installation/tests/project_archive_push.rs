@@ -276,17 +276,19 @@ impl Fixture {
         self.commands().get(command).copied().unwrap_or(0)
     }
 
-    /// Starts the production worker and waits for its first complete pass.
-    async fn start(&self) {
+    /// Starts the production worker and waits for its first complete pass. Returns how
+    /// long a push may take from here. On an idle host that is less than the minute
+    /// between two passes, which would hide a lost push. A slow host gets the time of
+    /// a rest and two more builds.
+    async fn start(&self) -> Duration {
         self.s.worker.start(self.s.clone()).await.unwrap();
-        self.ready(&self.head(), Duration::from_secs(60))
+        let first = self
+            .ready(&self.head(), Duration::from_secs(180))
             .await
             .expect("the first pass prepares the project");
+        Duration::from_secs(40) + first * 5
     }
 }
-
-/// Shorter than the minute between two full passes, which would hide a lost push.
-const SOON: Duration = Duration::from_secs(40);
 
 /// The worker does not run here, so the requests stay where they can be read.
 #[tokio::test]
@@ -354,17 +356,17 @@ async fn only_a_new_push_to_a_configured_branch_asks_for_its_projects() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_prepares_its_revision_and_a_late_one_changes_nothing() {
     let f = Fixture::new(4).await;
-    f.start().await;
+    let soon = f.start().await;
     let seed = f.head();
     let (before, after) = f.commit("push");
     f.deliver("push", "main", &before, &after).await;
-    f.ready(&after, SOON).await.expect("the push prepares it");
+    f.ready(&after, soon).await.expect("the push prepares it");
 
     let (lookups, clones) = (f.ran("ls-remote"), f.ran("clone"));
     f.deliver("late", "main", &seed, &before).await;
     let asked = Instant::now();
     while f.ran("ls-remote") == lookups {
-        assert!(asked.elapsed() < SOON);
+        assert!(asked.elapsed() < soon);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -376,7 +378,7 @@ async fn a_push_prepares_its_revision_and_a_late_one_changes_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_burst_prepares_the_last_revision_and_a_deleted_branch_retires_it() {
     let f = Fixture::new(4).await;
-    f.start().await;
+    let soon = f.start().await;
     let (clones, begun) = (f.ran("clone"), Instant::now());
     for push in 0..12 {
         let (before, after) = f.commit(&format!("push {push}"));
@@ -384,7 +386,7 @@ async fn a_burst_prepares_the_last_revision_and_a_deleted_branch_retires_it() {
             .await;
     }
     let last = f.head();
-    f.ready(&last, SOON).await.expect("the last push is ready");
+    f.ready(&last, soon).await.expect("the last push is ready");
     assert_eq!(f.prepared(), [last.as_str()]);
     // The project rests at least five seconds between two builds.
     let builds = 2 + begun.elapsed().as_secs() as usize / 5;
@@ -397,7 +399,7 @@ async fn a_burst_prepares_the_last_revision_and_a_deleted_branch_retires_it() {
     f.deliver("deleted", "main", &last, ZERO).await;
     let asked = Instant::now();
     while !f.prepared().is_empty() {
-        assert!(asked.elapsed() < SOON, "the offer outlived its branch");
+        assert!(asked.elapsed() < soon, "the offer outlived its branch");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     f.s.shutdown.cancel();

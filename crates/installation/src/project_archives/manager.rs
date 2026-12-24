@@ -517,6 +517,8 @@ struct Maintenance {
     // No complete descriptor exists for a ZIP that hit the encoder limit.
     // Keep at most one such identity per registered project in this worker.
     oversized: HashMap<String, (String, String)>,
+    // The archive each registered project offered at its last look.
+    offered: HashMap<String, Option<String>>,
     #[cfg(test)]
     packing: Option<Arc<tokio::sync::Barrier>>,
 }
@@ -527,6 +529,7 @@ impl Maintenance {
             capacity,
             free: None,
             oversized: HashMap::new(),
+            offered: HashMap::new(),
             #[cfg(test)]
             packing: None,
         }
@@ -809,14 +812,17 @@ async fn begin_pass(s: &Service, state: &mut Maintenance) -> Result<VecDeque<Str
         .iter()
         .map(|project| text(project, "id").to_owned())
         .collect();
-    s.archive_requests.retain(&ids.iter().cloned().collect());
+    let known: HashSet<_> = ids.iter().cloned().collect();
+    s.archive_requests.retain(&known);
+    state.offered.retain(|id, _| known.contains(id));
     Ok(ids)
 }
 
 /// Refreshes one project as it is registered now, for a request or a full pass.
 async fn look_at(s: &Service, id: &str, requested: Option<Instant>, state: &mut Maintenance) {
     let started = Instant::now();
-    s.archive_requests.answer(id);
+    // A pass can reach a project before its request is due, and answers it.
+    let requested = requested.or(s.archive_requests.answer(id));
     if requested.is_some() {
         state.free = None;
     }
@@ -824,7 +830,19 @@ async fn look_at(s: &Service, id: &str, requested: Option<Instant>, state: &mut 
         let Some(project) = s.store.project(id).await? else {
             return Ok(Refreshed::Settled);
         };
-        refresh(s, &serde_json::to_value(project)?, state).await
+        let project = serde_json::to_value(project)?;
+        let refreshed = refresh(s, &project, state).await;
+
+        // Conversations publish too, and a failed refresh can retire an offer.
+        let offered = match latest(&s.config, &project).await? {
+            Some(offer) if cached(&s.config.data_dir, &offer).await?.is_some() => Some(offer.hash),
+            _ => None,
+        };
+        let known = state.offered.insert(id.to_owned(), offered.clone());
+        if known.flatten() != offered {
+            s.archive_requests.offers_changed();
+        }
+        refreshed
     }
     .await;
 
@@ -842,7 +860,6 @@ async fn look_at(s: &Service, id: &str, requested: Option<Instant>, state: &mut 
     match refreshed {
         Ok(Refreshed::Settled | Refreshed::Unfit) => {}
         Ok(Refreshed::Published) => {
-            s.archive_requests.published();
             tracing::info!(
                 target: "cairn_performance",
                 operation = "project_archive_refresh",
@@ -1307,9 +1324,11 @@ mod tests {
         assert_eq!(s.archive_requests.generation(), generation);
         assert!(s.archive_requests.rests(id) > Duration::from_secs(50));
 
-        // With room, the same request publishes and tells the nodes.
+        // With room, the request publishes and tells the nodes. A pass that comes
+        // before the rest ends answers it in the same way.
         let mut state = Maintenance::new(CACHE_BYTES);
-        look_at(&s, id, Some(Instant::now()), &mut state).await;
+        s.archive_requests.add([id.to_owned()]);
+        look_at(&s, id, None, &mut state).await;
         assert_ne!(s.archive_requests.generation(), generation);
         let offer = latest(&s.config, &project).await.unwrap().unwrap();
         assert!(
@@ -1329,6 +1348,22 @@ mod tests {
             assert_eq!(offered.revision, offer.revision);
             assert_eq!(s.archive_requests.waiting(), waiting);
         }
+        // The nodes also learn of the revision a conversation prepared first, and
+        // of an offer that ends.
+        let generation = s.archive_requests.generation();
+        git(&path, &["commit", "--allow-empty", "-m", "move"]);
+        let target = root.path().join("conversation");
+        assert!(
+            checkout_tree(&path, &target, &project, &s.config)
+                .await
+                .unwrap()
+        );
+        look_at(&s, id, Some(Instant::now()), &mut state).await;
+        let told = s.archive_requests.generation();
+        assert_ne!(told, generation);
+        git(&path, &["branch", "-m", "main", "renamed"]);
+        look_at(&s, id, Some(Instant::now()), &mut state).await;
+        assert_ne!(s.archive_requests.generation(), told);
         s.shutdown.cancel();
     }
 

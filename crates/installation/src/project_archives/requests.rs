@@ -45,7 +45,7 @@ impl Default for Requests {
         Self {
             projects: Mutex::default(),
             changed: Notify::new(),
-            // Differs after a restart, when a node may have missed a publication.
+            // Differs after a restart, when a node may have missed a change.
             generation: AtomicU64::new(crate::config::now().unsigned_abs()),
         }
     }
@@ -77,10 +77,9 @@ impl Requests {
     }
 
     /// A lookup that starts now answers every earlier request for the project.
-    pub(super) fn answer(&self, id: &str) {
-        if let Some(project) = self.projects.lock().unwrap().get_mut(id) {
-            project.waiting = None;
-        }
+    /// Returns when the oldest one arrived.
+    pub(super) fn answer(&self, id: &str) -> Option<Instant> {
+        self.projects.lock().unwrap().get_mut(id)?.waiting.take()
     }
 
     /// Requests for the project now wait at least this long.
@@ -142,12 +141,12 @@ impl Requests {
         }
     }
 
-    pub(super) fn published(&self) {
+    pub(super) fn offers_changed(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Changes with every archive the worker publishes. It names no project: a node
-    /// still asks for the catalogue it may read.
+    /// Changes when the worker sees that a project offers another archive, or none.
+    /// It names no project: a node still asks for the catalogue it may read.
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
     }

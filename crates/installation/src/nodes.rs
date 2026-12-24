@@ -1331,7 +1331,7 @@ struct HeartbeatReply {
     disk_growth: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     allowance_release_epoch: Option<String>,
-    /// Differs when the node's project catalogue may have changed.
+    /// Differs once the archive worker saw that a project's offer changed.
     project_catalog_generation: u64,
     heartbeat_interval_ms: i64,
     disconnect_timeout_ms: i64,
