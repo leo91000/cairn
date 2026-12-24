@@ -10,7 +10,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use cairn_installation::{
-    auth::{InstallationIdentity, InstallationRole},
+    auth::{InstallationIdentity, InstallationRole, digest},
     config::{MAIN_AGENT_ID, id, now},
     plugins::connections,
     service::Service,
@@ -19,6 +19,7 @@ use cairn_protocol::provider_webhooks::{DELIVERY_PATH, Provider, Source};
 use common::{
     AgentFixture,
     github::{self, Github},
+    node_fixture::StoreNodeFixture,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -208,16 +209,58 @@ impl Fixture {
                 "sender": { "login": "ada" }, "commits": [],
             },
         });
-        let request = Request::post(DELIVERY_PATH)
-            .header("host", "localhost")
-            .header("content-type", "application/json")
-            .extension(ConnectInfo(
-                "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
-            ))
+        let request = post(DELIVERY_PATH)
             .extension(InstallationIdentity::trusted(InstallationRole::Owner, ""))
             .body(Body::from(body.to_string()))
             .unwrap();
         self.router.clone().oneshot(request).await.unwrap().status()
+    }
+
+    /// Enrolls a node by its stored state and returns its credential.
+    async fn node(&self) -> String {
+        let (node, token) = (id(), "n".repeat(43));
+        self.s
+            .store
+            .put_node_fixture(json!({ "id": node, "capabilities": { "kvm": true } }))
+            .await
+            .unwrap();
+        let key = format!("node-token:{}", digest(&token));
+        self.s
+            .store
+            .transaction(move |db| db.set(&key, &json!(node), None))
+            .await
+            .unwrap();
+        token
+    }
+
+    /// The catalogue generation in the manager's reply to a node's heartbeat.
+    async fn generation(&self, token: &str) -> u64 {
+        let request = post("/internal/nodes/heartbeat")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(
+                json!({ "runtimeId": "development" }).to_string(),
+            ))
+            .unwrap();
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let reply = axum::body::to_bytes(response.into_body(), 100_000)
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        reply["projectCatalogGeneration"].as_u64().unwrap()
+    }
+
+    /// The generation that follows `known`, once the worker has finished its look.
+    async fn next_generation(&self, node: &str, known: u64, within: Duration) -> u64 {
+        let started = Instant::now();
+        loop {
+            let generation = self.generation(node).await;
+            if generation != known {
+                return generation;
+            }
+            assert!(started.elapsed() < within, "no heartbeat announced it");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// The revisions whose archive is indexed and present.
@@ -356,14 +399,22 @@ async fn only_a_new_push_to_a_configured_branch_asks_for_its_projects() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_prepares_its_revision_and_a_late_one_changes_nothing() {
     let f = Fixture::new(4).await;
+    let node = f.node().await;
+    let initial = f.generation(&node).await;
     let soon = f.start().await;
     let seed = f.head();
+    let generation = f.next_generation(&node, initial, soon).await;
     let (before, after) = f.commit("push");
-    f.deliver("push", "main", &before, &after).await;
+    let status = f.deliver("push", "main", &before, &after).await;
+    assert_eq!(status, StatusCode::OK);
     f.ready(&after, soon).await.expect("the push prepares it");
 
+    // A heartbeat then tells the nodes, before they would read the catalogue again.
+    f.next_generation(&node, generation, soon).await;
+
     let (lookups, clones) = (f.ran("ls-remote"), f.ran("clone"));
-    f.deliver("late", "main", &seed, &before).await;
+    let status = f.deliver("late", "main", &seed, &before).await;
+    assert_eq!(status, StatusCode::OK);
     let asked = Instant::now();
     while f.ran("ls-remote") == lookups {
         assert!(asked.elapsed() < soon);
@@ -382,8 +433,10 @@ async fn a_burst_prepares_the_last_revision_and_a_deleted_branch_retires_it() {
     let (clones, begun) = (f.ran("clone"), Instant::now());
     for push in 0..12 {
         let (before, after) = f.commit(&format!("push {push}"));
-        f.deliver(&format!("burst-{push}"), "main", &before, &after)
+        let status = f
+            .deliver(&format!("burst-{push}"), "main", &before, &after)
             .await;
+        assert_eq!(status, StatusCode::OK);
     }
     let last = f.head();
     f.ready(&last, soon).await.expect("the last push is ready");
@@ -403,6 +456,15 @@ async fn a_burst_prepares_the_last_revision_and_a_deleted_branch_retires_it() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     f.s.shutdown.cancel();
+}
+
+fn post(path: &str) -> axum::http::request::Builder {
+    Request::post(path)
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .extension(ConnectInfo(
+            "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
+        ))
 }
 
 fn write_files(directory: &Path, files: usize) {
