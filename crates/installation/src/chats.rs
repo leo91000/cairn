@@ -142,7 +142,7 @@ fn find_message(db: &Db<'_>, chat: &str, id: &str) -> Result<Option<Message>> {
     db.conversation_message(chat, id)
 }
 
-fn run_is_active(run: &Value) -> bool {
+pub(crate) fn run_is_active(run: &Value) -> bool {
     RunStatus::of(run).is_some_and(RunStatus::is_active)
 }
 

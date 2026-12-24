@@ -115,7 +115,7 @@ private fun agentShortcut(
 
 /**
  * A pinned agent whose name this session has not read: one of another installation, or one the
- * account may no longer use. Its opening checks the access and names it, or says it is gone.
+ * account may no longer use. Opening it checks the access, or says it is gone.
  */
 private fun unnamedShortcut(context: Context, id: String, account: String) =
     ShortcutInfoCompat.Builder(context, id)

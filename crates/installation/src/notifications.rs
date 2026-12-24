@@ -163,6 +163,14 @@ fn unread_turn(db: &Db<'_>, chat_id: &str, account: &str) -> Result<Option<TurnO
     })
 }
 
+/// A compaction restores the reply it follows once it ends: whether that reply is still to be
+/// read is decided then.
+fn compacting(db: &Db<'_>, chat_id: &str) -> Result<bool> {
+    Ok(db
+        .conversation_run(chat_id)?
+        .is_some_and(|run| crate::chats::is_compaction(&run) && crate::chats::run_is_active(&run)))
+}
+
 /// Moves the notices whose reader did not open the conversation to the outbox.
 fn release_turn_notices(db: &Db<'_>) -> Result<()> {
     for (key, value) in db.keys(TURN_NOTICES)? {
@@ -174,6 +182,9 @@ fn release_turn_notices(db: &Db<'_>) -> Result<()> {
                 continue;
             }
         };
+        if compacting(db, &notice.chat_id).unwrap_or_default() {
+            continue;
+        }
         db.delete(&key)?;
         // The turn that just ended replaces an earlier one still waiting to be told.
         for (key, value) in db.keys("push-outbox:")? {
@@ -289,6 +300,11 @@ pub async fn pending(
                     continue;
                 }
 
+                if matches!(event.kind, NotificationKind::Alert { turn: Some(_), .. })
+                    && compacting(db, &event.chat_id).unwrap_or_default()
+                {
+                    continue;
+                }
                 if obsolete(db, &event)? {
                     db.delete(&key)?;
                     continue;

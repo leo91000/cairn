@@ -49,6 +49,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 // Keep the navigation bar inside the chat canvas. Only the controls need its bottom
 // inset. Scaffold already accounts for the IME and continues to position the snackbar.
@@ -553,8 +554,24 @@ private fun WorkspaceApp(
         val here = targetCacheScope == vm.api.cacheScope || (starts && targetCacheScope.isBlank())
         if (starts && here) {
             val (source, agent) = targetChat.removePrefix(NEW_CHAT_TARGET).split('/')
+            // A request meant for one agent never goes to another in silence. Without the
+            // lists after a while, such as offline, the page opens and checks once they load.
+            val loaded =
+                if (agent.isEmpty()) null
+                else
+                    withTimeoutOrNull(10_000) {
+                        vm.state.first { !it.busy && it.agents.isNotEmpty() }
+                    }
             if (agent.isEmpty()) create()
-            else {
+            else if (
+                loaded != null &&
+                    (loaded.agents.none { it.id == agent } ||
+                        !canUseAgent(loaded.usableAgents, agent))
+            ) {
+                vm.notify("Cet agent n’est plus accessible.")
+                consumedTarget()
+                return@LaunchedEffect
+            } else {
                 startNew(agent)
                 focusComposer()
             }

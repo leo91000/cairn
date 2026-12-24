@@ -1750,6 +1750,16 @@ class SignalJourneyTest {
     }
 
     @Test
+    fun `a shortcut to an agent no longer shared opens no other agent`() =
+        journey(usableAgents = listOf(main.id)) { vm ->
+            waitText("Choisir la pagination")
+            compose.runOnIdle { notification = NEW_CHAT_TARGET + "shortcut/" + designer.id }
+            compose.waitUntil(15000) { notification.isEmpty() }
+            assertEquals("Cet agent n’est plus accessible.", vm.state.value.notice)
+            compose.onNodeWithTag("new-conversation").assertDoesNotExist()
+        }
+
+    @Test
     fun `only a working conversation offers to be followed`() = journey {
         val application = ApplicationProvider.getApplicationContext<Application>()
         org.robolectric.Shadows.shadowOf(application)

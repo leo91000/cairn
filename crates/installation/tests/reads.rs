@@ -1596,6 +1596,48 @@ async fn a_person_who_writes_where_the_fil_stays_quiet_is_still_told() {
 }
 
 #[tokio::test]
+async fn a_compaction_only_delays_the_end_of_the_turn_it_follows() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+    let compaction = async |status: RunStatus, finished_at: Option<i64>| {
+        let chat = chat.clone();
+        app.service
+            .store
+            .transaction(move |db| {
+                db.update_run_boundary_fixture(
+                    &chat,
+                    &json!({
+                        "status": status, "finishedAt": finished_at,
+                        "chatExecution": { "operation": "compact" },
+                    }),
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    };
+
+    // Before the notice is queued, then once it waits for Beacon.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    let finished_at = now();
+    compaction(RunStatus::Running, None).await;
+    app.elapse().await;
+    assert!(app.pushed().await.is_empty());
+    compaction(RunStatus::Succeeded, Some(finished_at)).await;
+    assert_eq!(app.pushed().await.len(), 1);
+    compaction(RunStatus::Running, None).await;
+    assert!(app.pushed().await.is_empty());
+    compaction(RunStatus::Succeeded, Some(finished_at)).await;
+    let pushed = app.pushed().await;
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0]["turn"], "finished");
+}
+
+#[tokio::test]
 async fn an_older_beacon_receives_no_turn() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;

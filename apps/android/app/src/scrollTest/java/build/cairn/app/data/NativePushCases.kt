@@ -297,6 +297,21 @@ abstract class NativePushCases {
             assertTrue(receiver.receive(ends("finished")))
             shown(3, "Arrêt sur une erreur : Panne")
 
+            // Compacting hides the reply for a while: its end is still told, without its text.
+            detail.set(
+                chat(
+                    """"unread":false,"execution":{"chatId":"$chat","status":"running","chatExecution":{"operation":"compact"}}"""
+                )
+            )
+            assertTrue(receiver.receive(ends("finished")))
+            assertEquals(
+                "Un agent a terminé",
+                manager.activeNotifications
+                    .single { it.id == 3 }
+                    .notification
+                    .said("android.title"),
+            )
+
             assertFalse(receiver.receive(ends("unknown")))
             assertFalse(receiver.receive(asks + ("turn" to "finished")))
             assertFalse(receiver.receive(base + ("turnId" to UUID.randomUUID().toString())))
