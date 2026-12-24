@@ -1422,7 +1422,7 @@ async fn a_message_returned_by_an_idle_environment_waits_for_its_disk() {
                         &json!({
                             "status": RunStatus::Queued, "sessionId": "saved-session",
                             "workspace": workspace, "resumeAvailable": true,
-                            "snapshot": { "agent": agent },
+                            "recoveryPending": true, "snapshot": { "agent": agent },
                             "chatExecution": { "messageId": "next-message", "text": "Next" },
                         }),
                     )?;

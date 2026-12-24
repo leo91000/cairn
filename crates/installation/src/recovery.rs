@@ -476,11 +476,11 @@ async fn fence_attempt_authorized(
                             let settles_completed_turn = state.as_ref().is_some_and(|state| {
                                 state.status == RunStatus::Succeeded && state.recovery_pending
                             });
-                            let precedes_message =
-                                crate::worker::idle::precedes_queued_message(db, &id, saved)?;
                             let waits_for_reuse = pending.awaiting_retirement()
-                                && (precedes_message
-                                    || explicit_native_cleanup_retry(saved, &attempt))
+                                && (explicit_native_cleanup_retry(saved, &attempt)
+                                    || crate::worker::idle::precedes_queued_message(
+                                        db, &id, saved,
+                                    )?)
                                 && state.is_some_and(|state| {
                                     state.status == RunStatus::Queued
                                         && state.cancel_requested_at.is_none()
@@ -499,16 +499,6 @@ async fn fence_attempt_authorized(
                                         "environmentAdmissionRevision": crate::config::id(),
                                     });
                                     db.update_run_boundary(&id, &boundary)?;
-                                    if precedes_message {
-                                        // Recovery starts the message once the files are free.
-                                        db.change_run(
-                                            &id,
-                                            crate::runs::RunChanges {
-                                                recovery_pending: Some(true),
-                                                ..Default::default()
-                                            },
-                                        )?;
-                                    }
                                 }
                                 if settles_completed_turn && let Some(reason) = reason {
                                     saved.record_terminal_reason(db, &id, &attempt, reason)?;

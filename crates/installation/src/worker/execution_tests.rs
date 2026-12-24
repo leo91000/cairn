@@ -424,6 +424,45 @@ enum NativeDeleteResponse {
     Flushed,
 }
 
+#[tokio::test]
+async fn a_message_after_a_closed_idle_environment_needs_no_second_fence() {
+    for idle in [true, false] {
+        let (_root, service, server) = fence_service(axum::Router::new()).await;
+        let id = crate::config::id();
+        let fixture = id.clone();
+        let saved = service
+            .store
+            .transaction(move |db| {
+                db.add_run_fixture(&json!({
+                    "id": fixture, "taskId": fixture, "status": "queued",
+                    "sessionId": "saved-session", "recoveryPending": true,
+                }))?;
+                if idle {
+                    db.set(
+                        &format!("idle-environment:{fixture}"),
+                        &json!({ "attempt": "attempt" }),
+                        None,
+                    )?;
+                }
+                let saved = RunCheckpoint::from_value(json!({
+                    "runnerId": "attempt", "turnPending": true, "remainingMs": 120_000,
+                    "prepared": { "backend": "native", "isolated": true },
+                }))?;
+                saved.store_in(db, &fixture)?;
+                Ok(saved)
+            })
+            .await
+            .unwrap();
+        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+        release(&service, &checkpoint, None, true).await.unwrap();
+        let run = service.store.run_state(&id).await.unwrap();
+        assert_eq!(run.status, RunStatus::Queued);
+        assert_eq!(run.recovery_pending, !idle);
+        server.abort();
+        service.shutdown.cancel();
+    }
+}
+
 async fn request_during_native_delete(stop: bool, response: NativeDeleteResponse) {
     use crate::environment_expiration::Expiration;
     use axum::{

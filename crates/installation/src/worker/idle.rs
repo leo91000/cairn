@@ -390,6 +390,8 @@ pub(super) fn return_to_queue(db: &Db<'_>, id: &str, saved: &mut RunCheckpoint) 
         id,
         crate::runs::RunChanges {
             status: Some(RunStatus::Queued),
+            // The old environment still has to be fenced, also after a restart.
+            recovery_pending: Some(true),
             finished_at: Some(None),
             ..Default::default()
         },

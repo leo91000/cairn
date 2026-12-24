@@ -874,6 +874,21 @@ async fn release(
                 super::schedule::finish_recovery(db, &id, current.as_ref()).map(|_| ())
             })
             .await?;
+    } else if fenced && !restart_cleanup {
+        // An idle environment is confirmed closed. Its next message can start.
+        let (id, mut expected) = (run_id.to_owned(), saved.clone());
+        expected.process = None;
+        s.store
+            .transaction(move |db| {
+                if let Some(current) = RunCheckpoint::load_in(db, &id)?
+                    && recovery::same_execution(Some(&current), Some(&expected))
+                    && super::idle::precedes_queued_message(db, &id, &current)?
+                {
+                    super::schedule::finish_recovery(db, &id, Some(&current))?;
+                }
+                Ok(())
+            })
+            .await?;
     }
     if fenced
         && let Some(account) = account

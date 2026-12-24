@@ -358,7 +358,10 @@ impl Fixture {
         assert!(saved.native_resume.is_none());
         assert!(saved.settled().is_none());
         assert_eq!(saved.turn_pending, Some(true));
-        assert_eq!(self.status().await, RunStatus::Queued);
+        let run = self.service.store.run_state(&self.id()).await.unwrap();
+        assert_eq!(run.status, RunStatus::Queued);
+        // A manager lost before the fence must find the environment to stop.
+        assert!(run.recovery_pending);
         self.assert_no_error().await;
     }
 
