@@ -193,6 +193,7 @@ pub(crate) async fn for_turn(
     run: &Value,
     backend: &Value,
     mode: &Value,
+    node: Option<&str>,
 ) -> Result<Option<Value>> {
     let access = crate::service::policy(&run["snapshot"]["agent"]);
     let Some(client) = Client::select(backend, mode, &access["sandbox"]) else {
@@ -201,13 +202,109 @@ pub(crate) async fn for_turn(
     let project = run["snapshot"]["task"]["projectId"]
         .as_str()
         .and_then(|id| id.parse().ok());
-    s.store.read(move |db| policy(db, client, project)).await
+    let node = node.map(str::to_owned);
+    let chat = run["chatId"]
+        .as_str()
+        .and_then(|id| id.parse::<uuid::Uuid>().ok());
+    s.store
+        .read(move |db| {
+            let Some(mut cache) = policy(db, client, project)? else {
+                return Ok(None);
+            };
+            if let Some(chat) = chat {
+                cache["conversation"] = json!(chat);
+            }
+            // Every administrator workspace on this node shares one mbx ledger.
+            // Leave room below memory.high (90%) for agents, fixtures and file cache.
+            if client == Client::Administrator
+                && let Some(id) = node
+                && let Some(node) = db.node(&id)?
+            {
+                cache["pool"] = compiler_pool(&node.limits);
+            }
+            Ok(Some(cache))
+        })
+        .await
+}
+
+fn compiler_pool(limits: &cairn_contracts::NodeResources) -> Value {
+    json!({
+        "cpus": limits.cpu,
+        "memoryMiB": limits.memory_mi_b * 7 / 10,
+    })
+}
+
+const GUARD: &str = "/opt/cairn-mbx/bin/cairn-rustc";
+
+// Cargo gives the environment precedence over config files. Leave resolution
+// to Cargo when a project or home config could supply its own wrapper. Do not
+// read arbitrary workload files or try to resolve their includes here.
+fn cargo_config_present(plan: &Value, env: &Environment) -> bool {
+    use std::path::{Path, PathBuf};
+
+    let Some(cwd) = plan["cwd"].as_str().map(Path::new) else {
+        return true;
+    };
+    let home = env
+        .get("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env.get("HOME").map(|home| Path::new(home).join(".cargo")));
+    cwd.ancestors()
+        .map(|dir| dir.join(".cargo"))
+        .chain(home)
+        .any(|dir| {
+            ["config", "config.toml"]
+                .iter()
+                .any(|name| dir.join(name).try_exists().unwrap_or(true))
+        })
+}
+
+fn configure_guard(env: &mut Environment, policy: &Value, installed: bool) {
+    if !installed
+        || !policy["pool"].is_object()
+        || env.contains_key("RUSTC_WRAPPER")
+        || env.contains_key("CARGO_BUILD_RUSTC_WRAPPER")
+    {
+        return;
+    }
+    // A separate, non-credentialed guard survives PATH edits and an unset
+    // CAIRN_BUILD_CACHE. Normal cargo launches give rustc directly to mbx.
+    let (Some(namespace), Some(cpus), Some(memory)) = (
+        policy["namespace"].as_str(),
+        policy["pool"]["cpus"].as_u64(),
+        policy["pool"]["memoryMiB"].as_u64(),
+    ) else {
+        return;
+    };
+    env.insert("CAIRN_BUILD_GUARD".into(), namespace.to_owned());
+    env.insert("CAIRN_BUILD_CPUS".into(), cpus.to_string());
+    env.insert("CAIRN_BUILD_MEMORY_MIB".into(), memory.to_string());
+    if let Some(chat) = policy["conversation"].as_str() {
+        env.insert("CAIRN_BUILD_CONVERSATION".into(), chat.to_owned());
+    }
+    env.insert("CARGO_BUILD_RUSTC_WRAPPER".into(), GUARD.into());
 }
 
 pub fn configure(plan: &Value, env: &mut Environment) {
     // A retained job registry may still have the previous turn's policy.
     const ADMIN: &str = "/opt/cairn-mbx/bin";
     const ISOLATED: &str = "/usr/local/lib/cairn-mbx/bin";
+    for key in [
+        "CAIRN_DEFAULT_BUILD_JOBS",
+        "CAIRN_BUILD_MAX_JOBS",
+        "CAIRN_BUILD_CPUS",
+        "CAIRN_BUILD_MEMORY_MIB",
+        "CAIRN_BUILD_CONVERSATION",
+    ] {
+        env.remove(key);
+    }
+    if env.remove("CAIRN_BUILD_GUARD").is_some()
+        && env
+            .get("CARGO_BUILD_RUSTC_WRAPPER")
+            .is_some_and(|p| p == GUARD)
+    {
+        env.remove("CARGO_BUILD_RUSTC_WRAPPER");
+    }
     if env.remove("CAIRN_BUILD_CACHE").is_some()
         && let Some(path) = env.get_mut("PATH")
         && let Some((prefix, original)) = path.split_once(':')
@@ -243,7 +340,17 @@ pub fn configure(plan: &Value, env: &mut Environment) {
     };
     let Some(path) = env.get("PATH") else { return };
     env.insert("PATH".into(), format!("{prefix}:{path}"));
-    env.insert("CAIRN_BUILD_CACHE".into(), plan["buildCache"].to_string());
+    env.insert("CAIRN_BUILD_CACHE".into(), cache.to_string());
+    if client == Client::Administrator {
+        if let Some(jobs) = plan["nativeBuildJobs"].as_u64() {
+            env.insert("CAIRN_DEFAULT_BUILD_JOBS".into(), jobs.to_string());
+            if let Some(grant) = plan["resources"]["cpu"].as_u64() {
+                env.insert("CAIRN_BUILD_MAX_JOBS".into(), grant.to_string());
+            }
+        }
+        let available = std::path::Path::new(GUARD).is_file() && !cargo_config_present(plan, env);
+        configure_guard(env, cache, available);
+    }
 }
 
 #[cfg(test)]
@@ -285,6 +392,51 @@ mod tests {
     }
 
     #[test]
+    fn leave_cargo_config_wrappers_in_control() {
+        let root = tempfile::tempdir().unwrap();
+        let cargo = root.path().join(".cargo");
+        let plan = json!({"cwd": root.path().join("member")});
+        let home = root.path().join("cargo-home");
+        let mut env = Environment::new();
+        env.insert("CARGO_HOME".into(), home.display().to_string());
+        for dir in [cargo, home] {
+            std::fs::create_dir(&dir).unwrap();
+            for name in ["config", "config.toml"] {
+                let path = dir.join(name);
+                std::fs::write(&path, "[build]\nrustc-wrapper = 'custom'").unwrap();
+                assert!(cargo_config_present(&plan, &env));
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn compiler_guard_respects_existing_wrappers_and_expires_with_the_grant() {
+        let pool = compiler_pool(&cairn_contracts::NodeResources {
+            cpu: 24,
+            memory_mi_b: 65536,
+            disk_mi_b: 1024,
+        });
+        assert_eq!(pool, json!({"cpus": 24, "memoryMiB": 45875}));
+        let cache = json!({"pool": pool, "namespace": id(), "remote": {"bucket": "private"}});
+        let mut env = Environment::new();
+        configure_guard(&mut env, &cache, false);
+        assert!(env.is_empty());
+        for key in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
+            env.insert(key.into(), "custom".into());
+            configure_guard(&mut env, &cache, true);
+            assert_eq!(env[key], "custom");
+            assert!(!env.contains_key("CAIRN_BUILD_GUARD"));
+            env.clear();
+        }
+        configure_guard(&mut env, &cache, true);
+        assert_eq!(env["CARGO_BUILD_RUSTC_WRAPPER"], GUARD);
+        assert!(!env["CAIRN_BUILD_GUARD"].contains("private"));
+        configure(&Value::Null, &mut env);
+        assert!(env.is_empty());
+    }
+
+    #[test]
     fn only_native_administrator_plans_get_the_legacy_shim() {
         for (backend, mode, sandbox, enabled) in [
             ("native", "protected", "yolo", false),
@@ -297,12 +449,19 @@ mod tests {
             configure(
                 &json!({
                     "backend": backend, "nativeMode": {"mode": mode},
+                    "nativeBuildJobs": 3, "resources": {"cpu": 6},
                     "chat": {"sandbox": sandbox}, "buildCache": {"localGiB": 100}
                 }),
                 &mut env,
             );
             assert_eq!(env.contains_key("CAIRN_BUILD_CACHE"), enabled);
             assert_eq!(env["PATH"].starts_with("/opt/cairn-mbx/bin:"), enabled);
+            assert_eq!(
+                env.get("CAIRN_BUILD_MAX_JOBS").map(String::as_str),
+                enabled.then_some("6")
+            );
+            configure(&Value::Null, &mut env);
+            assert!(!env.contains_key("CAIRN_BUILD_MAX_JOBS"));
         }
     }
 

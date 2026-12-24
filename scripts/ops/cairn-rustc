@@ -1,0 +1,68 @@
+#!/bin/bash
+# Keep Cargo's jobserver descriptors open across exec. The mbx compiler
+# shim makes its own reservation. Never hold an outer permit for it.
+set -eu
+if [[ ${1##*/} = mbx-rustc ]]; then
+    exec "$@"
+fi
+uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+if [[ ! ${CAIRN_BUILD_GUARD:-} =~ $uuid || ! ${CAIRN_BUILD_CPUS:-} =~ ^[1-9][0-9]*$ || ! ${CAIRN_BUILD_MEMORY_MIB:-} =~ ^[1-9][0-9]*$ ]]; then
+    exec "$@"
+fi
+# Cargo can move long compiler arguments into a response file. Reserve
+# conservatively without reading it or changing its contents.
+compile=false
+query=false
+print_next=false
+for arg in "$@"; do
+    if [[ $print_next = true ]]; then
+        arg="--print=$arg"
+        print_next=false
+    fi
+    case "$arg" in
+        --print) print_next=true ;;
+        # These print modes still run compilation and linking.
+        --print=link-args|--print=link-args=*|--print=native-static-libs|--print=native-static-libs=*) compile=true ;;
+        --print=*) query=true ;;
+        --crate-name|--crate-name=*|@?*) compile=true ;;
+    esac
+done
+if [[ $query = true || $compile = false ]]; then
+    exec "$@"
+fi
+
+if [[ ${CAIRN_CARGO_UNCACHED:-} = 1 ]]; then
+    echo 'Cairn: uncached diagnostic compile.' >&2
+else
+    echo 'Cairn: compiler bypassed the build cache. Keep the Cairn cargo launcher first on PATH and preserve CAIRN_BUILD_CACHE.' >&2
+fi
+# Bound metadata even if every compiler bypasses the normal launcher.
+if [[ ${CAIRN_BUILD_CONVERSATION:-} =~ $uuid && -n ${HOME:-} ]]; then
+    marker=bypassed
+    if [[ ${CAIRN_CARGO_UNCACHED:-} = 1 ]]; then
+        marker=diagnostic
+    fi
+    (umask 077; mkdir -p "$HOME/.cache/cairn-builds/$CAIRN_BUILD_CONVERSATION/$marker") ||
+        echo 'Cairn: unable to record uncached compilation.' >&2
+fi
+
+# mbx reserve disables inner scheduling. A compiler can also own a
+# permit for this build without disabling scheduling in its children.
+# Requesting a second permit can deadlock with the parent.
+if [[ -v MBX_SCHED_DISABLE ]] ||
+    [[ -n ${MBX_SCHED_PERMIT_HELD:-} && $MBX_SCHED_PERMIT_HELD = "${MBX_SCHED_BUILD_ID:-}" ]]; then
+    exec "$@"
+fi
+
+bin=${0%/*}
+export MBX_CACHE_DIR="$bin/../cache/$CAIRN_BUILD_GUARD"
+if [[ ! -x $bin/mbx ]] || ! mkdir -p -m 700 "$MBX_CACHE_DIR" || [[ ! -w $MBX_CACHE_DIR ]]; then
+    echo 'Cairn: shared compiler scheduler unavailable.' >&2
+    exec "$@"
+fi
+
+export MBX_SCHEDULER=true MBX_SCHEDULER_PRESSURE=true
+export MBX_SCHEDULER_CPUS="$CAIRN_BUILD_CPUS" MBX_SCHEDULER_MEMORY="${CAIRN_BUILD_MEMORY_MIB}MiB"
+# A plain compiler has no mbx prediction. Reserve a conservative fixed share.
+memory=$(( CAIRN_BUILD_MEMORY_MIB < 4096 ? CAIRN_BUILD_MEMORY_MIB : 4096 ))
+exec "$bin/mbx" reserve --cpus 1 --memory "${memory}MiB" -- "$@"
