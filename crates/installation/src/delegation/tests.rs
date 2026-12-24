@@ -515,7 +515,7 @@ fn rejects_an_invalid_archive_directory_before_parsing_entries() {
     // The terminal record announces more entries than the capture format allows.
     let mut end = [0; 22];
     end[..4].copy_from_slice(b"PK\x05\x06");
-    let count = 20_004u16.to_le_bytes();
+    let count = 20_005u16.to_le_bytes();
     end[8..10].copy_from_slice(&count);
     end[10..12].copy_from_slice(&count);
     end[16..20].copy_from_slice(&4u32.to_le_bytes());
@@ -605,4 +605,48 @@ async fn publishing_a_capture_rechecks_the_prospective_targets_remote_ancestry()
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn shallow_capture_keeps_local_history_and_only_reachable_boundaries_offline() {
+    for format in ["sha1", "sha256"] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let remote = root.join("remote");
+        let ancestor = seed(&remote, format);
+        let boundary = git(&remote, &["rev-parse", "HEAD"]);
+        git(
+            root,
+            &["clone", "--no-local", "--depth=1", "remote", "parent"],
+        );
+        let parent = root.join("parent");
+        git(&parent, &["fetch", "--depth=1", "origin", &ancestor]);
+        fs::remove_dir_all(remote).unwrap();
+        fs::write(parent.join("edit"), "unpushed").unwrap();
+        git(&parent, &["commit", "-am", "local"]);
+        let head = git(&parent, &["rev-parse", "HEAD"]);
+        fs::write(parent.join("edit"), "staged").unwrap();
+        git(&parent, &["add", "edit"]);
+        fs::write(parent.join("edit"), "working").unwrap();
+        fs::write(parent.join("extra"), "selected").unwrap();
+
+        let archive = root.join("capture");
+        assert_eq!(capture(&parent, &archive, &["extra"]), 0);
+        let child = root.join("child");
+        let restored = restore(File::open(archive).unwrap(), &child, vec!["extra".into()])
+            .await
+            .unwrap();
+        assert_eq!(restored, head);
+        assert_eq!(git(&child, &["rev-parse", "HEAD^"]), boundary);
+        assert_eq!(git(&child, &["rev-list", "--count", "HEAD"]), "2");
+        assert_eq!(
+            fs::read_to_string(child.join(".git/shallow")).unwrap(),
+            format!("{boundary}\n")
+        );
+        assert_eq!(git(&child, &["show", ":edit"]), "staged");
+        assert_eq!(fs::read_to_string(child.join("edit")).unwrap(), "working");
+        assert_eq!(fs::read_to_string(child.join("extra")).unwrap(), "selected");
+        assert_eq!(git(&child, &["remote"]), "");
+        git(&child, &["fsck", "--strict"]);
+    }
 }

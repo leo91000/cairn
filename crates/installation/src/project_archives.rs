@@ -1,6 +1,7 @@
 //! Immutable, disposable project seeds shared across conversations. Only project
 //! files are cached; homes, credentials and conversation changes remain private.
 mod archive;
+mod incremental;
 mod manager;
 mod node;
 mod seed;
