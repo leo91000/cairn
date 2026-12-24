@@ -800,6 +800,7 @@ pub(crate) async fn configure_node_live(
             record.limits = request.limits;
             if let Some(slots) = request.slots { record.slots = Some(slots); }
             if let Some(enabled) = request.native_enabled { record.native_enabled = enabled; }
+            if let Some(disabled) = request.browser_gpu_disabled { record.browser_gpu_disabled = disabled; }
             if let Some(accounts) = request.native_accounts {
                 if accounts.len() > 100 { return Err(Error::bad("Use at most 100 trusted native accounts.")); }
                 let authority = db.kv("native-authority")?.unwrap_or_default();

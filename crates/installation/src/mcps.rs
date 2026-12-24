@@ -105,6 +105,43 @@ fn agent_origin<'a>(s: &'a Service, run: &Value) -> &'a str {
     }
 }
 
+/// Where each coding agent's chat plan keeps the environment of `cairn_browser`.
+const BROWSER_ENVIRONMENTS: [&str; 4] = [
+    "/codexConfig/mcp_servers/cairn_browser/env",
+    "/claudeMcps/mcpServers/cairn_browser/env",
+    "/opencodeConfig/mcp/cairn_browser/environment",
+    "/antigravityMcp/mcpServers/cairn_browser/env",
+];
+
+/// Lets this turn's browser use the graphics card of the native node it runs on.
+/// The MCP configuration is built before a node is chosen, so this completes the chat
+/// plan after placement. VMs keep software rendering.
+pub(crate) async fn offer_graphics_card(
+    s: &Service,
+    chat: &mut Value,
+    backend: &Value,
+    node: Option<&str>,
+) -> Result<()> {
+    let Some(node) = node.filter(|_| backend == "native") else {
+        return Ok(());
+    };
+    let Some(path) = BROWSER_ENVIRONMENTS
+        .into_iter()
+        .find(|path| chat.pointer(path).is_some_and(Value::is_object))
+    else {
+        return Ok(());
+    };
+
+    let offered = s.store.node(node).await?.is_some_and(|node| {
+        node.capabilities.backend == cairn_contracts::NodeBackend::Native
+            && !node.browser_gpu_disabled
+    });
+    if offered && let Some(environment) = chat.pointer_mut(path) {
+        environment["CAIRN_BROWSER_GPU"] = "1".into();
+    }
+    Ok(())
+}
+
 /// Drops OAuth authorizations started for this connection.
 pub(crate) fn cancel_pending(db: &Db<'_>, id: &str) -> Result<()> {
     db.cancel_mcp_oauth(id)

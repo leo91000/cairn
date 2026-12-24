@@ -582,6 +582,28 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
             .await;
         assert_eq!(result(&updated)["nativeEnabled"], true);
         assert_eq!(result(&updated)["capabilities"]["backend"], "native");
+        // Browsers use the graphics card until someone turns it off, and a client that
+        // does not know the setting leaves it alone.
+        assert_eq!(result(&updated)["browserGpuDisabled"], false);
+        for change in [Some(true), None, Some(false)] {
+            let mut node = json!({
+                "revision": s.get_node(next).await.unwrap().revision,
+                "name": "Trusted desktop", "tags": ["gpu"],
+                "limits": { "cpu": 2, "memoryMiB": 2048, "diskMiB": 8192 },
+                "accepting": true,
+            });
+            if let Some(disabled) = change {
+                node["browserGpuDisabled"] = disabled.into();
+            }
+            let (_, changed) = rpc
+                .call("update_node", json!({ "nodeId": next, "node": node }))
+                .await;
+            assert_eq!(
+                result(&changed)["browserGpuDisabled"],
+                change.unwrap_or(true),
+                "{changed}"
+            );
+        }
         let (_, preview) = rpc
             .call(
                 "change_native_node_mode",
