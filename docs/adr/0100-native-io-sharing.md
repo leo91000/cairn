@@ -21,15 +21,27 @@ four executions, the baseline share no longer exceeds individual protection.
 
 ### Sustained groups
 
-Four simultaneous compilers can saturate the 256 MiB/s slice even when the
-backing queue stays responsive. A group of four through eight executions may
-probe for spare throughput after two calm, well-utilized intervals with
-unchanged membership. Use the actual collective share as the starting point
-because the parent can throttle a service below 64 MiB/s. Increase only one
-direction and cap all loans together at 1 GiB/s. Buffered demand alone,
-interactive peers, competing disk users, low uptake and missing samples
-prevent a loan. The existing short pressure watch and restore path still
-apply. Larger groups retain the conservative limits pending measurement.
+Four to eight compilers often read dependencies while writing linker
+outputs. A busy NVMe can still complete those requests quickly. For these
+groups we use mean service time and queue depth on both devices instead
+of requiring less than 45% busy time. The short pressure watch, saturation
+cooldown and protection for a light peer remain active.
+
+Each service gets one equal share in its dominant direction. Two samples
+must agree on membership and directions, confirm demand in each service
+and show matching progress on both layers per direction. Never qualify
+a write on the strength of completed reads. Hold a loan at intermediate
+uptake to avoid repeatedly falling back and probing again. The sum of
+boosted rates defaults to 1 GiB/s. The ordinary limit in the other
+direction remains available, subject to the collective limit.
+
+The compiler cache often shares the backing disk with the loop device.
+Allow bounded extra backing traffic while still checking both queues
+and rejecting unaccounted work on the pool. The node operator controls
+the latency threshold, backing margin and aggregate loan limit through
+[local native settings](../NATIVE-NODES.md#tune-four-to-eight-concurrent-transfers).
+We keep these controls on the host that owns the physical device.
+Larger groups retain the conservative limits pending measurement.
 
 ### Two executions on a fast disk
 
