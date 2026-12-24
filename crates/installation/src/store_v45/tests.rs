@@ -70,6 +70,19 @@ fn legacy_database(config: &crate::config::Config) -> Connection {
     db
 }
 
+/// Writes a node with the current code into a database that keeps its v44 or v45 columns.
+fn save_legacy_node(db: &Connection, node: Value) {
+    db.execute_batch(
+        "ALTER TABLE nodes ADD COLUMN browser_gpu_disabled INTEGER NOT NULL DEFAULT 0 CHECK(browser_gpu_disabled IN (0,1))",
+    )
+    .unwrap();
+    Db(db)
+        .save_node(&crate::node_fixture::node(node).unwrap())
+        .unwrap();
+    db.execute_batch("ALTER TABLE nodes DROP COLUMN browser_gpu_disabled")
+        .unwrap();
+}
+
 async fn check_chat_requests(store: &crate::store::Store) {
     for prefix in ["wait-takeover:", "chat-title-pending:"] {
         let request = store
@@ -111,8 +124,7 @@ async fn migrated_environments_detach_clean_up_and_admit_again() {
     let mut config = crate::common::config(root.path());
     {
         let db = legacy_database(&config);
-        let node = crate::node_fixture::node(json!({"id": NODE})).unwrap();
-        Db(&db).save_node(&node).unwrap();
+        save_legacy_node(&db, json!({"id": NODE}));
         db.execute(
             "INSERT INTO placements(id,run_id,node_id,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at)
              VALUES (?1,?2,?3,1,128,256,'runtime',1)",
@@ -363,8 +375,7 @@ async fn capacity_records_follow_conversations_without_crediting_a_new_disk() {
     {
         let conn = legacy_database(&config);
         let db = Db(&conn);
-        let node = crate::node_fixture::node(json!({"id": NODE})).unwrap();
-        db.save_node(&node).unwrap();
+        save_legacy_node(&conn, json!({"id": NODE}));
         let capacity = json!({
             "capturedAt": 1, "usedBytes": 100, "freeBytes": 200, "requests": [],
             "ownedBytes": {(ATTEMPT): 32}, "retainedBytes": {(RETAINED_RUN): 64, "other": 4},
@@ -1174,14 +1185,12 @@ async fn v45_manager_seed_repair_preserves_a_real_offline_disk() {
     let local = crate::nodes::LOCAL_NODE_ID;
     {
         let conn = legacy_database(&config);
-        Db(&conn)
-            .save_node(
-                &crate::node_fixture::node(json!({
-                    "id":crate::nodes::LOCAL_NODE_ID, "local":true, "retainedRuns":["unrelated"],
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+        save_legacy_node(
+            &conn,
+            json!({
+                "id":crate::nodes::LOCAL_NODE_ID, "local":true, "retainedRuns":["unrelated"],
+            }),
+        );
         let db = Db(&conn);
         db.remove("node-volumes", &format!("{RETAINED_RUN}:{NODE}"))
             .unwrap();
@@ -1239,14 +1248,12 @@ async fn v44_fixed_backend_seed_before_placement_has_no_synthetic_local_disk() {
     let config = crate::common::config(root.path());
     {
         let conn = legacy_database(&config);
-        Db(&conn)
-            .save_node(
-                &crate::node_fixture::node(json!({
-                    "id":crate::nodes::LOCAL_NODE_ID, "local":true, "retainedRuns":["unrelated"],
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+        save_legacy_node(
+            &conn,
+            json!({
+                "id":crate::nodes::LOCAL_NODE_ID, "local":true, "retainedRuns":["unrelated"],
+            }),
+        );
         Db(&conn)
             .remove("node-volumes", &format!("{RETAINED_RUN}:{NODE}"))
             .unwrap();
@@ -1293,8 +1300,7 @@ async fn a_remote_reservation_does_not_imply_a_local_disk_on_either_upgrade_path
             let db = Db(&conn);
             db.remove("node-volumes", &format!("{RETAINED_RUN}:{NODE}"))
                 .unwrap();
-            db.save_node(&crate::node_fixture::node(json!({"id": NODE})).unwrap())
-                .unwrap();
+            save_legacy_node(&conn, json!({"id": NODE}));
             conn.execute(
                 "INSERT INTO placements(id,run_id,node_id,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at)
                  VALUES (?1,?2,?3,1,128,256,'remote',1)",

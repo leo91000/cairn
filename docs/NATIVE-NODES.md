@@ -329,6 +329,13 @@ window appears on the machine. Without it the node still updates, but Chrome run
 headless, sites that block automated browsers may refuse it, and
 `browser_navigate` reports `displayWarning`.
 
+Agent browsers use the node's graphics card when it passes a drawing test at startup,
+and software rendering otherwise. This needs Xvfb, the card's OpenGL driver (Mesa for
+Intel and AMD, NVIDIA's own driver) and access to `/dev/dri/renderD*`, which the
+installer gives `cairn-workload` through the `render` and `video` groups. To keep
+software rendering on a node, open **Nodes → Configure** and turn off **Use the
+graphics card for agent browsers**; the next turn applies it.
+
 The combined tool and managed browser bundles require native host protocol 4. If an authenticated
 supervisor omits `nativeHostProtocol` or reports an incompatible protocol,
 **Nodes** shows “The native supervisor on this node cannot install this Cairn

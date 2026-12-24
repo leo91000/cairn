@@ -3434,6 +3434,181 @@ async fn native_initial_admission_binds_the_wire_turn_without_codex_metadata() {
     service.shutdown.cancel();
 }
 
+/// The agent names its backend, so nothing knows the node before placement.
+#[tokio::test]
+async fn a_native_turn_offers_the_graphics_card_of_the_node_it_was_placed_on() {
+    use crate::{
+        attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture, run_fixture::DbRunFixture,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, fixture) = preparation_fixture(root.path()).await;
+    let principal = crate::config::id();
+    let authority = json!({
+        "observedAt": now(),
+        "accounts": { (&principal): { "email": "fixture@example.test", "accessId": "one" } },
+    });
+    service
+        .store
+        .set("native-authority", authority, None)
+        .await
+        .unwrap();
+
+    for (provider, disabled) in Provider::ALL
+        .into_iter()
+        .flat_map(|provider| [(provider, false), (provider, true)])
+    {
+        let (id, node, runner) = (
+            crate::config::id(),
+            crate::config::id(),
+            crate::config::id(),
+        );
+        let mut agent = fixture["snapshot"]["agent"].clone();
+        agent["id"] = crate::config::id().into();
+        agent["provider"] = serde_json::to_value(provider).unwrap();
+        agent["access"]["backend"] = "native".into();
+        agent["access"]["browser"] = true.into();
+        agent["access"]["nodes"] = json!([node]);
+        let machine = json!({
+            "id": node, "nativeEnabled": true, "nativeAccounts": [principal],
+            "nativeModeObserved": { "mode": "protected", "generation": null, "status": "applied" },
+            "capabilities": { "backend": "native" }, "browserGpuDisabled": disabled,
+        });
+        let switched = {
+            let mut machine = machine.clone();
+            machine["browserGpuDisabled"] = (!disabled).into();
+            machine
+        };
+        let (owner, attempt, host, person) =
+            (id.clone(), runner.clone(), node.clone(), principal.clone());
+        let mut run = service
+            .store
+            .transaction(move |db| {
+                let agent = crate::agent_fixture::profile(agent)?;
+                db.save_agent(&agent)?;
+                db.put_node_fixture(&machine)?;
+                db.put_attempt_fixture(&json!({
+                    "id": attempt, "runId": owner, "nodeId": host, "released": false,
+                    "nativeMode": { "mode": "protected", "generation": null },
+                }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": owner, "status": "running",
+                    "snapshot": { "agent": agent, "task": { "id": owner }, "projects": [] },
+                    "nativeProvenanceUnknown": false, "nativePrincipals": [person],
+                    "nativeAuthorityNodes": [host],
+                }))
+            })
+            .await
+            .unwrap();
+
+        let checkpoint = Checkpoint::new(
+            service.store.clone(),
+            id.clone(),
+            RunCheckpoint::fresh(None),
+        );
+        let mcp = service
+            .mcps
+            .run_configuration(&service, &run)
+            .await
+            .unwrap();
+        let chat = provider.adapter().chat_mcp(&mcp);
+        assert!(!chat.to_string().contains("CAIRN_BROWSER_GPU"));
+        let mut workspace = Workspace {
+            prepared: json!({ "backend": "native", "isolated": true, "mounts": [] }),
+            state_home: root.path().into(),
+            env: Environment::new(),
+            mcp,
+            authorization: crate::plugins::run_credentials::Authorization::new(
+                &service,
+                Authority::default(),
+                &RunCredentials::default(),
+            ),
+        };
+        let mut launch = Launch {
+            delivery: None,
+            native: None,
+            binary: String::new(),
+            args: vec![],
+            prompt: String::new(),
+            wait_input: None,
+        };
+        let mut execution = Execution {
+            s: &service,
+            id: id.clone(),
+            admission_revision: run["environmentAdmissionRevision"].clone(),
+            run: &mut run,
+            account: &mut None,
+            preparation: None,
+            cancel: &CancellationToken::new(),
+            checkpoint: &checkpoint,
+            sensitive: &History::default(),
+            observation: None,
+            provider,
+            directory: root.path().into(),
+            attempt_id: crate::config::id(),
+            reservation: None,
+            retained: false,
+            turn: crate::config::id(),
+            output_probe: None,
+        };
+        let offered = async || {
+            let path = nodes::workspace::runner_plan_path(&service, &runner);
+            let plan = nodes::workspace::read_runner_plan(&path).await.unwrap();
+            plan["chat"]
+                .to_string()
+                .contains(r#""CAIRN_BROWSER_GPU":"1""#)
+        };
+
+        let placement = json!({
+            "nodeId": node, "nativeMode": { "mode": "protected", "generation": null },
+        });
+        workspace.prepared["backend"] = "firecracker".into();
+        execution
+            .write_runner_plan(&workspace, &runner, &placement, None, chat.clone(), &launch)
+            .await
+            .unwrap();
+        assert!(!offered().await, "a VM has no graphics card");
+
+        workspace.prepared["backend"] = "native".into();
+        execution
+            .write_runner_plan(&workspace, &runner, &placement, None, chat.clone(), &launch)
+            .await
+            .unwrap();
+        assert_eq!(offered().await, !disabled, "first turn of {provider:?}");
+
+        // A later turn reuses the environment and follows the switch as it is now.
+        service
+            .store
+            .transaction(move |db| db.put_node_fixture(&switched))
+            .await
+            .unwrap();
+        let held = super::super::checkpoint::HeldEnvironment {
+            attempt: runner.clone(),
+            generation: "generation".into(),
+            expires_at: now() + 1_000,
+        };
+        checkpoint
+            .update(|saved| {
+                saved.node_id = Some(Some(node.clone()));
+                saved.held_environment = Some(held);
+            })
+            .await
+            .unwrap();
+        // The fixture has no controller to answer; the plan is written before.
+        execution
+            .resume_environment(
+                &mut workspace,
+                chat,
+                &mut launch,
+                &mut ResumeWindow::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(offered().await, disabled, "retained turn of {provider:?}");
+    }
+    service.shutdown.cancel();
+}
+
 #[tokio::test]
 async fn planned_native_replacement_rechecks_the_placement_before_dispatch() {
     use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};

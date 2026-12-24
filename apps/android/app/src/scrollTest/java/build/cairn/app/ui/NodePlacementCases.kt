@@ -735,6 +735,11 @@ abstract class NodePlacementCases {
             }
             compose.onNodeWithText("Activer l’exécution native").performScrollTo().performClick()
             compose.onNodeWithText("trusted@example.test").performScrollTo().performClick()
+            compose
+                .onNodeWithText("Utiliser la carte graphique pour les navigateurs")
+                .performScrollTo()
+                .assertIsOn()
+                .performClick()
             compose.onNodeWithText("Enregistrer").performClick()
 
             // Then the same add-only step, offering native agents only.
@@ -759,6 +764,7 @@ abstract class NodePlacementCases {
                     "/api/installations/fixture/api/nodes/aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503"
             }
             assertEquals(JsonPrimitive(true), configured.second["nativeEnabled"])
+            assertEquals(JsonPrimitive(true), configured.second["browserGpuDisabled"])
             val grant =
                 writes
                     .first {

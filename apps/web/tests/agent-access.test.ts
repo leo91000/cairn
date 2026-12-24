@@ -36,6 +36,7 @@ const gpu = {
   systemTags: [],
   runtimeSlots: null,
   nativeEnabled: false,
+  browserGpuDisabled: false,
   nativeAccounts: [],
   nativeReviewedAgents: [],
   nativeModeRequest: null,

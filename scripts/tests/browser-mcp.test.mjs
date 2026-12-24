@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import {
   mkdir,
@@ -13,6 +14,7 @@ import {
 } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
 import { gzipSync } from 'node:zlib'
 import {
   describe,
@@ -35,6 +37,7 @@ import {
   stageUploadFiles,
   validateUploadPaths,
 } from '../../deploy/browser/lib/files.mjs'
+import { closeRefusedBrowser, graphicsChoices, requireGraphicsCard } from '../../deploy/browser/lib/graphics.mjs'
 import {
   isIncludedProfilePath,
   packProfileDirectory,
@@ -674,6 +677,218 @@ describe('patchright browser MCP helpers', () => {
     expect(launches.at(-1).options.env).not.toHaveProperty('DISPLAY')
     expect(launches.at(-1).options.args).toContain('--window-size=1440,900')
     await session.close()
+  })
+
+  it('draws with the first graphics card that passes a drawing test, then with software', async () => {
+    const intel = {
+      name: 'the default graphics card',
+      args: ['--use-angle=gl-egl'],
+      env: {},
+      timeout: 1000,
+    }
+    const nvidia = { ...intel, name: 'the NVIDIA card', env: { __EGL_VENDOR_LIBRARY_FILENAMES: '/nvidia.json' } }
+    const software = { name: 'software rendering', args: [], env: {} }
+    const base = ['--password-store=basic', '--mute-audio']
+
+    // Runs one session whose launches answer with these drawing tests, in order.
+    const open = async (samples, { display = true } = {}) => {
+      const launches = []
+      const contexts = []
+      const stopped = []
+      const session = new ManagedBrowserSession({
+        syncEnabled: false,
+        startDisplay: async () => {
+          if (!display)
+            throw new Error('Xvfb is not installed')
+          return { env: { DISPLAY: ':42' }, stop: () => stopped.push(contexts.map(context => context.closed)) }
+        },
+        findGraphics: async () => [intel, nvidia, software],
+        loadChromium: async () => ({
+          async launchPersistentContext(_userDataDir, options) {
+            const sample = samples[launches.length]
+            launches.push(options)
+            if (sample instanceof Error)
+              throw sample
+            const page = new FakePage()
+            const evaluate = page.evaluate.bind(page)
+            page.evaluate = async (task, ...rest) => task.name === 'drawSample' ? sample : evaluate(task, ...rest)
+            const context = new FakeContext(page)
+            contexts.push(context)
+            return context
+          },
+        }),
+      })
+      await session.navigate({ url: 'https://portal.example.test/' })
+      return {
+        session,
+        launches,
+        contexts,
+        stopped,
+      }
+    }
+
+    const intelWorks = await open([{ renderer: 'ANGLE (Intel, Mesa Intel(R) Graphics, OpenGL ES 3.2)', drawn: true }])
+    expect(intelWorks.launches).toHaveLength(1)
+    expect(intelWorks.launches[0]).toMatchObject({ args: [...base, '--use-angle=gl-egl'], env: { DISPLAY: ':42' }, timeout: 1000 })
+    expect(intelWorks.launches[0].env).not.toHaveProperty('__EGL_VENDOR_LIBRARY_FILENAMES')
+    await intelWorks.session.close()
+
+    // Mesa without its own card draws on the processor: ask the NVIDIA driver instead.
+    const nvidiaWorks = await open([
+      { renderer: 'ANGLE (Mesa, llvmpipe (LLVM 20.1), OpenGL 4.5)', drawn: true },
+      { renderer: 'ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 4080, OpenGL ES 3.2)', drawn: true },
+      { renderer: 'ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 4080, OpenGL ES 3.2)', drawn: true },
+    ])
+    expect(nvidiaWorks.launches).toHaveLength(2)
+    expect(nvidiaWorks.launches[1].env).toMatchObject({ DISPLAY: ':42', __EGL_VENDOR_LIBRARY_FILENAMES: '/nvidia.json' })
+    // The screen outlives the refused browser, and only that one is closed.
+    expect(nvidiaWorks.stopped).toEqual([])
+    expect(nvidiaWorks.contexts.map(context => context.closed)).toEqual([true, false])
+    await nvidiaWorks.session.close()
+    expect(nvidiaWorks.stopped).toEqual([[true, true]])
+    // The next browser of this session starts with the card that worked.
+    await nvidiaWorks.session.navigate({ url: 'https://portal.example.test/' })
+    expect(nvidiaWorks.launches).toHaveLength(3)
+    expect(nvidiaWorks.launches[2].env).toHaveProperty('__EGL_VENDOR_LIBRARY_FILENAMES')
+    await nvidiaWorks.session.close()
+
+    for (const failures of [
+      [new Error('GPU process crashed'), { renderer: 'ANGLE (NVIDIA)', drawn: false }],
+      [{ renderer: '', drawn: false }, { renderer: 'ANGLE (Google, SwiftShader Device)', drawn: true }],
+    ]) {
+      const fallback = await open(failures)
+      expect(fallback.launches).toHaveLength(3)
+      expect(fallback.launches[2].args).toEqual(base)
+      expect(fallback.launches[2]).not.toHaveProperty('timeout')
+      expect(fallback.stopped).toEqual([])
+      await fallback.session.close()
+    }
+
+    const headless = await open([], { display: false })
+    expect(headless.launches).toHaveLength(1)
+    expect(headless.launches[0]).toMatchObject({ headless: true })
+    expect(headless.launches[0].args).not.toContain('--use-angle=gl-egl')
+    await headless.session.close()
+  })
+
+  it('refuses a graphics card whose drawing test never ends', async () => {
+    const page = { evaluate: () => new Promise(() => {}) }
+    await expect(requireGraphicsCard({ pages: () => [page] }, 20)).rejects.toThrow('did not finish')
+  })
+
+  it('ends a refused Chrome that still holds the profile', async () => {
+    const profile = await mkdtemp(path.join(os.tmpdir(), 'cairn-refused-'))
+    // Stands for a Chrome that never answers, with the command line Patchright gives it.
+    const start = async (userDataDir, options = { detached: true }) => {
+      const chrome = spawn(process.execPath, ['-e', 'console.log("up"); setInterval(() => {}, 1000)', '--', `--user-data-dir=${userDataDir}`], { ...options, stdio: ['ignore', 'pipe', 'ignore'] })
+      const exited = new Promise(resolve => chrome.once('exit', (_code, signal) => resolve(signal)))
+      await new Promise(resolve => chrome.stdout.once('data', resolve))
+      return { chrome, exited }
+    }
+
+    const other = await start(`${profile}-other`)
+    const started = [other]
+    try {
+      const stuck = await start(profile)
+      started.push(stuck)
+      // Closing only returns once the process is gone, as with Patchright.
+      await closeRefusedBrowser({ close: async () => void await stuck.exited }, profile, 20)
+      expect(await stuck.exited).toBe('SIGKILL')
+
+      // A launch that timed out has no context, yet its process remains.
+      const launching = await start(profile)
+      started.push(launching)
+      await closeRefusedBrowser(null, profile)
+      expect(await launching.exited).toBe('SIGKILL')
+
+      // Chrome has exited, but its stuck graphics process and a helper have not.
+      const leader = spawn('/bin/sh', ['-c', '"$0" -e "$1" -- "$2" & sleep 60 & echo up', process.execPath, 'setInterval(() => {}, 1000)', `--type=gpu-process --user-data-dir=${profile} --shared`], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] })
+      const released = new Promise(resolve => leader.once('close', resolve))
+      await new Promise(resolve => leader.once('exit', resolve))
+      leader.stdout.resume()
+      await closeRefusedBrowser({ close: async () => void await released }, profile, 200)
+
+      // A process that shares this one's group is ended alone.
+      const member = await start(profile, {})
+      started.push(member)
+      await closeRefusedBrowser({ close: async () => void await member.exited }, profile, 20)
+      expect(await member.exited).toBe('SIGKILL')
+
+      // Even a process that cannot be killed does not hold the next browser.
+      await closeRefusedBrowser({ close: () => new Promise(() => {}) }, profile, 20, 100)
+
+      await closeRefusedBrowser({ close: async () => {} }, profile, 20)
+      expect(other.chrome.exitCode ?? other.chrome.signalCode).toBeNull()
+    }
+    finally {
+      for (const { chrome } of started)
+        chrome.kill('SIGKILL')
+      await rm(profile, { recursive: true, force: true })
+    }
+  })
+
+  it('never gives up the sandbox because of a graphics driver', async () => {
+    const card = { name: 'the default graphics card', args: ['--use-angle=gl-egl'], env: {} }
+    const launch = async (message) => {
+      const launches = []
+      const session = new ManagedBrowserSession({
+        syncEnabled: false,
+        startDisplay: async () => ({ env: { DISPLAY: ':42' }, stop: () => {} }),
+        findGraphics: async () => [card, { name: 'software rendering', args: [], env: {} }],
+        loadChromium: async () => ({
+          async launchPersistentContext(_userDataDir, options) {
+            const graphics = options.args.includes('--use-angle=gl-egl')
+            launches.push(`${graphics ? 'card' : 'software'} ${options.chromiumSandbox ? 'sandboxed' : 'open'}`)
+            if (graphics)
+              throw new Error(message)
+            return new FakeContext(new FakePage())
+          },
+        }),
+      })
+      await session.navigate({ url: 'https://portal.example.test/' })
+      await session.close()
+      return launches
+    }
+
+    vi.stubEnv('CAIRN_BROWSER_NO_SANDBOX', '')
+    const uid = vi.spyOn(process, 'getuid').mockReturnValue(1000)
+    try {
+      expect(await launch('libEGL: ioctl: Operation not permitted')).toEqual(['card sandboxed', 'software sandboxed'])
+      expect(await launch('FATAL: No usable sandbox!')).toEqual(['card sandboxed', 'card open', 'software sandboxed'])
+    }
+    finally {
+      uid.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('looks for graphics cards only when Cairn offers them', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'cairn-graphics-'))
+    const vendor = path.join(root, '10_nvidia.json')
+    const choices = async (offered = '1') => {
+      const found = await graphicsChoices({ env: { CAIRN_BROWSER_GPU: offered }, devices: root, vendors: ['/nonexistent.json', vendor] })
+      return found.map(choice => [choice.args, choice.env])
+    }
+
+    const egl = ['--use-angle=gl-egl']
+    const software = [[], {}]
+    try {
+      expect(await choices()).toEqual([software])
+      await mkdir(path.join(root, 'dri'))
+      await writeFile(path.join(root, 'dri/card0'), '')
+      expect(await choices()).toEqual([software])
+      await writeFile(path.join(root, 'dri/renderD128'), '')
+      expect(await choices()).toEqual([[egl, {}], software])
+      // The driver file alone is not a card.
+      await writeFile(vendor, '{}')
+      expect(await choices()).toEqual([[egl, {}], software])
+      await writeFile(path.join(root, 'nvidiactl'), '')
+      expect(await choices()).toEqual([[egl, {}], [egl, { __EGL_VENDOR_LIBRARY_FILENAMES: vendor }], software])
+      expect(await choices('0')).toEqual([software])
+    }
+    finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 
   it('never reaches the desktop of the machine it runs on', () => {
