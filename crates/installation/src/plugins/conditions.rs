@@ -605,7 +605,7 @@ fn watched(owner: &crate::waits::Owner, run: &Value, time: i64) -> Vec<Slot> {
         .collect()
 }
 
-fn github_repository(origin: &str) -> Option<String> {
+pub(super) fn github_repository(origin: &str) -> Option<String> {
     let path = if origin.contains("://") {
         let url = url::Url::parse(origin).ok()?;
         if url.host_str() != Some("github.com")

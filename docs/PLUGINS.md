@@ -997,7 +997,9 @@ The bundled GitHub package (`plugins/github/`) is an ordinary package built on t
   secret, and the individual events in GitHub settings. The dashboard confirms
   that Cairn received a signed delivery. Select each event relevant to your rules
   from the table. To also accelerate CI waits, subscribe to `workflow_run`,
-  `check_run`, `check_suite`, `status`, and `pull_request`.
+  `check_run`, `check_suite`, `status`, and `pull_request`. Subscribe to `push` to
+  [prepare a project's new revision](PROJECT-ARCHIVES.md#preparing-a-pushed-revision)
+  when its branch changes, with or without a rule.
   These names match [GitHub webhook events](https://docs.github.com/en/webhooks/webhook-events-and-payloads).
 
   “Notifications for rules” separately reads the 50 newest `/notifications` threads,

@@ -69,10 +69,14 @@ async fn exercise(blocked: &'static str) {
         axum::serve(listener, controller).await.unwrap();
     });
     let version_errors = Arc::new(AtomicUsize::new(0));
+    let heartbeats = Arc::new(AtomicUsize::new(0));
+    let catalogs = Arc::new(AtomicUsize::new(0));
     let manager = Router::new().fallback(any({
-        let version_errors = version_errors.clone();
+        let (version_errors, heartbeats, catalogs) =
+            (version_errors.clone(), heartbeats.clone(), catalogs.clone());
         move |request: Request| {
-            let version_errors = version_errors.clone();
+            let (version_errors, heartbeats, catalogs) =
+                (version_errors.clone(), heartbeats.clone(), catalogs.clone());
             async move {
                 if request.uri().path() == "/internal/nodes/heartbeat" {
                     let bytes = axum::body::to_bytes(request.into_body(), 100000).await.unwrap();
@@ -81,7 +85,15 @@ async fn exercise(blocked: &'static str) {
                         version_errors.fetch_add(1, Ordering::SeqCst);
                         return axum::http::StatusCode::CONFLICT.into_response();
                     }
+                    let beat = heartbeats.fetch_add(1, Ordering::SeqCst);
+                    // One manager predates the field, one stays idle, one publishes.
+                    let generation = match blocked {
+                        "health" => Value::Null,
+                        "budget" => json!(7),
+                        _ => json!(beat),
+                    };
                     return Json(json!({
+                        "projectCatalogGeneration": generation,
                         "slots": 2,"limits": {"cpu": 2,"memoryMiB": 2048,"diskMiB": 4096},
                         "leases": [{"id":"00000000-0000-4000-8000-000000000123","remainingMs":60000}],
                         "nativeMode": {"mode":"protected","generation": if blocked == "mode" {json!(1)} else {Value::Null}},
@@ -89,6 +101,7 @@ async fn exercise(blocked: &'static str) {
                     })).into_response();
                 }
                 if request.uri().path() == "/internal/nodes/project-catalog" {
+                    catalogs.fetch_add(1, Ordering::SeqCst);
                     return Json(json!([])).into_response();
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -126,6 +139,13 @@ async fn exercise(blocked: &'static str) {
     result.expect("three renewals must arrive while diagnostics or configuration is blocked");
     assert!(exited.is_none(), "connector exited: {blocked}");
     assert_eq!(version_errors.load(Ordering::SeqCst), 0);
+    // Well before the 30-second poll. The third heartbeat may still be in progress.
+    let catalogs = catalogs.load(Ordering::SeqCst);
+    match blocked {
+        "health" => assert_eq!(catalogs, 1),
+        "budget" => assert_eq!(catalogs, 2),
+        _ => assert!(catalogs >= 3, "{catalogs}"),
+    }
     if blocked != "health" {
         assert_eq!(
             config_calls.load(Ordering::SeqCst),

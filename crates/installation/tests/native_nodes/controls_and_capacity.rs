@@ -1604,6 +1604,7 @@ async fn native_growth_counts_only_active_allowances() {
         let response = common::send(&f.router, request).await;
         assert_eq!(response.status(), StatusCode::OK);
         let reply = read_json(response).await;
+        assert!(reply["projectCatalogGeneration"].is_u64());
         if boot_ms == 5 {
             allowance_release_epoch =
                 Some(reply["allowanceReleaseEpoch"].as_str().unwrap().to_owned());
