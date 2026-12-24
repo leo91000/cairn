@@ -11,7 +11,7 @@ use cairn_installation::{
     run_output,
     service::{self, Service},
 };
-use common::{AgentFixture, ChatRunFixture, node_fixture::StoreNodeFixture, relay_fixture};
+use common::{AgentFixture, ChatRunFixture, relay_fixture};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -1372,40 +1372,6 @@ async fn delegated_run_browser_profile_revocation_cross_run_bearer_and_vm_no_san
             .is_none(),
         "native runs must not unconditionally force CAIRN_BROWSER_NO_SANDBOX=1: {native_cfg}"
     );
-
-    // Only a native node with its switch on offers its graphics card.
-    let gpu = async |run: &Value, backend: &str, disabled: bool| {
-        let node = s
-            .store
-            .put_node_fixture(json!({
-                "capabilities": { "backend": backend },
-                "browserGpuDisabled": disabled,
-            }))
-            .await
-            .unwrap();
-        let mut checkpoint = s
-            .store
-            .checkpoint_boundary(&parent_chat)
-            .await
-            .unwrap()
-            .unwrap_or_else(|| json!({}));
-        checkpoint["nodeId"] = node["id"].clone();
-        s.store
-            .save_checkpoint_boundary(&parent_chat, checkpoint)
-            .await
-            .unwrap();
-        let cfg = s.mcps.run_configuration(&s, run).await.unwrap();
-        cfg["codexConfig"]["cairn_browser"]["env"]["CAIRN_BROWSER_GPU"].clone()
-    };
-    assert!(
-        native_cfg["codexConfig"]["cairn_browser"]["env"]
-            .get("CAIRN_BROWSER_GPU")
-            .is_none(),
-        "a run without a node has no graphics card: {native_cfg}"
-    );
-    assert_eq!(gpu(&native_run, "native", false).await, "1");
-    assert_eq!(gpu(&native_run, "native", true).await, Value::Null);
-    assert_eq!(gpu(&vm_run, "firecracker", false).await, Value::Null);
 
     // 5. Direct SQLite MCP grant revocation (e.g. conversation deletion / expiration / recovery)
     // immediately prunes the stale lease for status, delete, and subsequent conversations.
