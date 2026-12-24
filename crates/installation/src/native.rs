@@ -1,5 +1,6 @@
 //! Host execution. Permissions and lifecycle are separate from coding-engine adapters.
 pub(crate) mod bases;
+mod bases_flight;
 #[cfg(test)]
 mod bases_tests;
 mod bases_warmer;

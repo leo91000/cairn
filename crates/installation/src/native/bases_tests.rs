@@ -1,4 +1,4 @@
-use super::{bases::*, capacity::Shortage, disk};
+use super::{bases::*, capacity::Shortage, disk, spares::SpareUse};
 use crate::{
     microvm::budget::Budget,
     project_archives::Archive,
@@ -10,12 +10,16 @@ use std::{io::Write, os::unix::fs::MetadataExt, path::Path};
 use tokio_util::sync::CancellationToken;
 
 fn warm_budget() -> std::sync::Arc<tokio::sync::Mutex<Budget>> {
+    disk_budget(16384)
+}
+
+fn disk_budget(disk_mi_b: u64) -> std::sync::Arc<tokio::sync::Mutex<Budget>> {
     std::sync::Arc::new(tokio::sync::Mutex::new(Budget {
         slots: 1,
         limits: crate::nodes::Resources {
             cpu: 1,
             memory_mi_b: 1024,
-            disk_mi_b: 16384,
+            disk_mi_b,
         },
     }))
 }
@@ -431,6 +435,678 @@ async fn changed_cache_payload_is_rejected_before_a_conversation_can_claim_it() 
     );
 }
 
+/// Files of equal and of different sizes, one of them hashed in several steps.
+fn varied_archive(bases: &Bases) -> Archive {
+    let options = zip::write::SimpleFileOptions::default();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let large = vec![7; 5 * disk::MIB as usize];
+    for (name, contents) in [
+        ("file", &b"first"[..]),
+        ("other", &b"again"[..]),
+        ("large", &large[..]),
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(contents).unwrap();
+    }
+    // The base gives this directory another mode before it is hashed.
+    zip.add_directory("sealed", options.unix_permissions(0o555))
+        .unwrap();
+    zip.add_symlink("link", "file", options).unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    let hash = blake3::hash(&bytes).to_hex().to_string();
+    let cached = bases.data.join("project-archives");
+    std::fs::write(cached.join(format!("{hash}.zip")), &bytes).unwrap();
+    Archive {
+        project_id: crate::config::id(),
+        revision: "a".repeat(40),
+        origin_hash: None,
+        key: "b".repeat(64),
+        hash,
+        bytes: bytes.len() as u64,
+        logical_bytes: 5 * disk::MIB + 14,
+    }
+}
+
+#[tokio::test]
+async fn every_change_to_a_base_is_found_after_a_restart_under_both_digests() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for earlier in [false, true] {
+        for change in [
+            "none", "contents", "large", "swap", "link", "mode", "name", "extra",
+        ] {
+            let (_root, mut bases, _, policy) = fixture().await;
+            bases.build_fixture = BuildFixture::DirectorySync;
+            let archive = varied_archive(&bases);
+            let archives = std::slice::from_ref(&archive);
+            let stop = CancellationToken::new();
+            bases
+                .warm(archives, 128, 16 * 1024 * disk::MIB, &policy, &stop)
+                .await
+                .unwrap();
+            let ready = bases.lookup(archives, 128).await.unwrap().unwrap();
+            if earlier {
+                super::bases::record_earlier_digest(&bases, &ready.key);
+            }
+
+            let project = bases
+                .contents(&ready.key)
+                .join("workspaces")
+                .join(&archive.project_id);
+            let file = project.join("file");
+            match change {
+                "contents" => {
+                    let mut bytes = std::fs::read(&file).unwrap();
+                    bytes[0] ^= 1;
+                    std::fs::write(&file, bytes).unwrap();
+                }
+                "large" => {
+                    let large = project.join("large");
+                    let mut bytes = std::fs::read(&large).unwrap();
+                    *bytes.last_mut().unwrap() ^= 1;
+                    std::fs::write(&large, bytes).unwrap();
+                }
+                "swap" => {
+                    let other = project.join("other");
+                    let contents = [&other, &file].map(|path| std::fs::read(path).unwrap());
+                    std::fs::write(&file, &contents[0]).unwrap();
+                    std::fs::write(&other, &contents[1]).unwrap();
+                }
+                "link" => {
+                    std::fs::remove_file(project.join("link")).unwrap();
+                    std::os::unix::fs::symlink("fire", project.join("link")).unwrap();
+                }
+                "mode" => {
+                    let mode = std::fs::Permissions::from_mode(0o711);
+                    std::fs::set_permissions(&file, mode).unwrap();
+                }
+                "name" => std::fs::rename(&file, project.join("renamed")).unwrap(),
+                "extra" => std::fs::create_dir(project.join("extra")).unwrap(),
+                _ => {}
+            }
+            forget_verification(&ready.key);
+            let found = bases.lookup(archives, 128).await.unwrap().is_some();
+            assert_eq!(found, change == "none", "{change}, earlier: {earlier}");
+        }
+    }
+}
+
+/// A warmer whose builds stop at a chosen stage, for starts of one project.
+struct SharedBuild {
+    _root: tempfile::TempDir,
+    bases: Bases,
+    archive: Archive,
+    key: String,
+    capacity: std::sync::Arc<tokio::sync::Mutex<super::capacity::Capacity>>,
+    warmer: std::sync::Arc<super::bases_warmer::Warmer>,
+    entered: std::sync::Arc<tokio::sync::Notify>,
+    proceed: std::sync::Arc<tokio::sync::Notify>,
+    progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    stop: CancellationToken,
+}
+
+impl SharedBuild {
+    async fn new(
+        stage: impl FnOnce([std::sync::Arc<tokio::sync::Notify>; 2]) -> BuildFixture,
+    ) -> Self {
+        let (root, mut bases, archive, policy) = fixture().await;
+        let (entered, proceed) = Default::default();
+        bases.build_fixture = stage([
+            std::sync::Arc::clone(&entered),
+            std::sync::Arc::clone(&proceed),
+        ]);
+        super::atomic_write(
+            &bases.state.join("storage-policy.json"),
+            &serde_json::to_vec(&policy).unwrap(),
+        )
+        .await
+        .unwrap();
+        disk::use_active_allowances(&bases.state).await.unwrap();
+        assume_reflink(&bases).await;
+        let capacity = std::sync::Arc::default();
+        Self {
+            key: bases.key(std::slice::from_ref(&archive), 128).unwrap(),
+            warmer: std::sync::Arc::new(super::bases_warmer::Warmer::new(std::sync::Arc::clone(
+                &capacity,
+            ))),
+            _root: root,
+            bases,
+            archive,
+            capacity,
+            entered,
+            proceed,
+            progress: std::sync::Arc::default(),
+            stop: CancellationToken::new(),
+        }
+    }
+
+    fn start_with(
+        &self,
+        archive: Archive,
+        disk_mib: u64,
+        limit: u64,
+    ) -> tokio::task::JoinHandle<crate::error::Result<()>> {
+        let (warmer, bases, stop) = (self.warmer.clone(), self.bases.clone(), self.stop.clone());
+        let progress = self.progress.clone();
+        tokio::spawn(async move {
+            let report = |steps| {
+                progress.fetch_add(steps, std::sync::atomic::Ordering::Relaxed);
+            };
+            let budget = disk_budget(limit);
+            warmer
+                .share(&bases, vec![archive], disk_mib, &budget, &stop, &report)
+                .await
+        })
+    }
+
+    fn start(&self) -> tokio::task::JoinHandle<crate::error::Result<()>> {
+        self.start_with(self.archive.clone(), 128, 16384)
+    }
+
+    async fn prepare_in_background(&self) {
+        let request = json!({ "archives": [self.archive], "diskMiB": 128 });
+        let (bases, budget) = (self.bases.clone(), warm_budget());
+        self.warmer
+            .enqueue(bases, request, budget, self.stop.clone())
+            .await
+            .unwrap();
+    }
+
+    async fn building(&self) {
+        within(self.entered.notified()).await;
+    }
+
+    /// Until so many starts wait for the build, or none remains.
+    async fn waiting(&self, starts: Option<usize>) {
+        until(|| self.warmer.waiting(&self.key) == starts).await;
+    }
+
+    fn hold_storage(&self) -> crate::file_lock::Guard {
+        crate::file_lock::exclusive(&self.bases.state.join("storage.lock"), "fixture owner")
+            .unwrap()
+    }
+
+    /// Until something in the foreground waits for the held storage.
+    async fn storage_wanted(&self) {
+        let intent = self.bases.state.join("storage-foreground.lock");
+        until(|| crate::file_lock::exclusive(&intent, "probe").is_err()).await;
+    }
+
+    async fn published(&self) -> bool {
+        let archives = std::slice::from_ref(&self.archive);
+        self.bases.lookup(archives, 128).await.unwrap().is_some()
+    }
+
+    /// Builds with contents on the pool. Each has reserved its space.
+    fn builds(&self) -> usize {
+        // A build refused early has not created these directories.
+        let names = |path: std::path::PathBuf| {
+            std::fs::read_dir(path)
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.unwrap().file_name())
+        };
+        let builds = names(super::workspace::data_root(&self.bases.state).join(POOL_DIRECTORY))
+            .filter(|name| name != self.key.as_str())
+            .count();
+        let reserved = names(self.bases.state.join("native-preparations")).count();
+        assert_eq!(builds > 0, reserved > 0);
+        builds
+    }
+}
+
+async fn within<T>(operation: impl Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(20), operation)
+        .await
+        .expect("the operation did not finish")
+}
+
+async fn until(reached: impl Fn() -> bool) {
+    within(async {
+        while !reached() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn starts_wait_for_one_build_that_ends_with_the_last_of_them() {
+    let shared = SharedBuild::new(|[entered, _]| BuildFixture::WaitForCancellation(entered)).await;
+    let first = shared.start();
+    shared.building().await;
+    let second = shared.start();
+    shared.waiting(Some(2)).await;
+
+    // A cancelled start leaves the build to the other one.
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    shared.waiting(Some(1)).await;
+    assert_eq!(shared.builds(), 1);
+    assert!(!second.is_finished());
+
+    second.abort();
+    assert!(second.await.unwrap_err().is_cancelled());
+    shared.waiting(None).await;
+    assert_eq!(shared.builds(), 0);
+}
+
+#[tokio::test]
+async fn an_abandoned_build_ends_without_waiting_for_storage() {
+    let shared = SharedBuild::new(|_| BuildFixture::DirectorySync).await;
+    let storage = shared.hold_storage();
+    let start = shared.start();
+    shared.storage_wanted().await;
+    start.abort();
+    assert!(start.await.unwrap_err().is_cancelled());
+    shared.waiting(None).await;
+    drop(storage);
+    assert_eq!(shared.builds(), 0);
+    assert!(!shared.published().await);
+}
+
+#[tokio::test]
+async fn a_start_continues_alone_when_its_build_has_no_room() {
+    let shared = SharedBuild::new(|[entered, _]| BuildFixture::WaitForCancellation(entered)).await;
+    // An eighth of this budget cannot hold the base.
+    let refused = shared.start_with(shared.archive.clone(), 128, 128);
+    within(refused).await.unwrap().unwrap();
+    assert_eq!(shared.builds(), 0);
+
+    // Neither may it use what this grant can still claim. Both stay far below
+    // the free space of the machine, which bounds the room as well.
+    let start = || shared.start_with(shared.archive.clone(), 128, 1024);
+    let grant = |mib: u64| {
+        let capacity = shared.capacity.clone();
+        async move {
+            capacity
+                .lock()
+                .await
+                .register("active", "run", mib * disk::MIB);
+        }
+    };
+    grant(1020).await;
+    within(start()).await.unwrap().unwrap();
+    assert_eq!(shared.builds(), 0);
+
+    // A waiting start may use all that remains. A later one gets a quarter.
+    grant(1024 - 56).await;
+    let start = start();
+    shared.building().await;
+    assert_eq!(shared.builds(), 1);
+    start.abort();
+    shared.waiting(None).await;
+}
+
+#[tokio::test]
+async fn a_start_that_the_base_would_not_fit_leaves_it_to_the_others() {
+    let shared = SharedBuild::new(|_| BuildFixture::DirectorySync).await;
+    let archive = Archive {
+        logical_bytes: 4090 * disk::MIB,
+        ..shared.archive.clone()
+    };
+    // Both grants would use the same base.
+    let archives = std::slice::from_ref(&archive);
+    let key = shared.bases.key(archives, CATALOGUE_MIB).unwrap();
+    let storage = shared.hold_storage();
+    let larger = shared.start_with(archive.clone(), 8192, 64 * 1024);
+    until(|| shared.warmer.waiting(&key) == Some(1)).await;
+    let smaller = shared.start_with(archive.clone(), 4096, 64 * 1024);
+    within(smaller).await.unwrap().unwrap();
+    assert_eq!(shared.warmer.waiting(&key), Some(1));
+
+    larger.abort();
+    until(|| shared.warmer.waiting(&key).is_none()).await;
+    drop(storage);
+}
+
+#[tokio::test]
+async fn a_start_continues_alone_when_another_needs_the_space_of_its_build() {
+    let shared = SharedBuild::new(|[entered, _]| BuildFixture::WaitForCancellation(entered)).await;
+    let start = shared.start();
+    shared.building().await;
+    // The other one holds the gate meanwhile.
+    let storage = shared.hold_storage();
+    assert!(within(shared.warmer.yield_space()).await);
+    within(start).await.unwrap().unwrap();
+    assert_eq!(shared.builds(), 0);
+    drop(storage);
+    assert!(!shared.published().await);
+}
+
+#[tokio::test]
+async fn every_running_build_ends_before_its_space_is_used() {
+    let shared = SharedBuild::new(|[entered, _]| BuildFixture::WaitForCancellation(entered)).await;
+    let other = Archive {
+        project_id: crate::config::id(),
+        ..shared.archive.clone()
+    };
+    let first = shared.start();
+    shared.building().await;
+    let second = shared.start_with(other, 128, 16384);
+    shared.building().await;
+    assert_eq!(shared.builds(), 2);
+
+    let storage = shared.hold_storage();
+    assert!(within(shared.warmer.yield_space()).await);
+    assert_eq!(shared.builds(), 0);
+    drop(storage);
+    within(first).await.unwrap().unwrap();
+    within(second).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_build_that_waits_to_publish_stops_while_storage_is_held() {
+    let shared = SharedBuild::new(BuildFixture::HoldPublication).await;
+    let start = shared.start();
+    shared.building().await;
+    let storage = shared.hold_storage();
+    shared.proceed.notify_one();
+    shared.storage_wanted().await;
+    assert!(within(shared.warmer.interrupt()).await);
+    within(start).await.unwrap().unwrap();
+    assert_eq!(shared.builds(), 0);
+    drop(storage);
+    assert!(!shared.published().await);
+}
+
+#[tokio::test]
+async fn a_start_that_arrives_after_the_publication_builds_nothing() {
+    use std::os::unix::fs::MetadataExt;
+
+    let shared = SharedBuild::new(|_| BuildFixture::DirectorySync).await;
+    within(shared.start()).await.unwrap().unwrap();
+    let published = || {
+        let contents = std::fs::metadata(shared.bases.contents(&shared.key)).unwrap();
+        let steps = shared.progress.load(std::sync::atomic::Ordering::Relaxed);
+        (contents.ino(), steps)
+    };
+    let before = published();
+    // It looked for a base just before that one was published.
+    within(shared.start()).await.unwrap().unwrap();
+    assert_eq!(published(), before);
+}
+
+#[tokio::test]
+async fn a_base_that_the_pool_could_not_write_out_is_never_published() {
+    let shared = SharedBuild::new(|_| BuildFixture::FailFlush).await;
+    within(shared.start()).await.unwrap().unwrap();
+    assert_eq!(shared.builds(), 0);
+    assert!(!shared.published().await);
+}
+
+#[tokio::test]
+async fn a_start_joins_the_background_build_and_keeps_it_from_yielding() {
+    let shared = SharedBuild::new(BuildFixture::HoldExtraction).await;
+    shared.prepare_in_background().await;
+    shared.building().await;
+    let start = shared.start();
+    shared.waiting(Some(1)).await;
+
+    // A start that waits at the manager only takes what nobody waits for.
+    assert!(!within(shared.warmer.yield_unawaited_space()).await);
+    assert_eq!(shared.builds(), 1);
+    shared.proceed.notify_one();
+    within(start).await.unwrap().unwrap();
+    assert!(shared.published().await);
+    let steps = shared.progress.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(steps > 0, "the start reported no progress");
+    let again = tokio::time::timeout(std::time::Duration::ZERO, shared.entered.notified()).await;
+    assert!(again.is_err(), "the base was built twice");
+    shared.stop.cancel();
+    within(shared.warmer.wait_idle()).await;
+}
+
+#[tokio::test]
+async fn a_background_build_yields_again_once_no_start_waits() {
+    let shared = SharedBuild::new(BuildFixture::HoldExtraction).await;
+    shared.prepare_in_background().await;
+    shared.building().await;
+    let start = shared.start();
+    shared.waiting(Some(1)).await;
+    start.abort();
+    assert!(start.await.unwrap_err().is_cancelled());
+    shared.waiting(Some(0)).await;
+    assert_eq!(shared.builds(), 1);
+    assert!(within(shared.warmer.yield_unawaited_space()).await);
+    assert_eq!(shared.builds(), 0);
+    within(shared.warmer.wait_idle()).await;
+}
+
+#[tokio::test]
+async fn growth_elsewhere_leaves_a_build_that_a_start_waits_for() {
+    let shared = SharedBuild::new(|[entered, _]| BuildFixture::WaitForCancellation(entered)).await;
+    let other = Archive {
+        project_id: crate::config::id(),
+        ..shared.archive.clone()
+    };
+    let archives = std::slice::from_ref(&other);
+    let mut bases = shared.bases.clone();
+    bases.build_fixture = BuildFixture::DirectorySync;
+    let (policy, limit) = (crate::storage::policy::Policy::default(), 16384 * disk::MIB);
+    bases
+        .warm(archives, 128, limit, &policy, &shared.stop)
+        .await
+        .unwrap();
+    let ready = bases.lookup(archives, 128).await.unwrap().unwrap();
+    super::spares::record_ready(&bases.state, &ready).await;
+
+    let start = shared.start();
+    shared.building().await;
+    let shortage = Shortage::new(1, 0, 0);
+    shared
+        .warmer
+        .relieve(bases.clone(), shortage, shared.stop.clone());
+    within(shared.warmer.wait_idle()).await;
+    // The build keeps its space, so a prepared environment goes at once.
+    assert!(!super::spares::is_prepared(&bases.state, &ready.key).unwrap());
+    // The other base stays next to it.
+    assert_eq!(shared.builds(), 2);
+    assert!(!start.is_finished());
+    start.abort();
+    shared.waiting(None).await;
+}
+
+#[tokio::test]
+async fn background_work_waits_for_the_build_of_a_start_and_uses_it() {
+    let shared = SharedBuild::new(BuildFixture::HoldExtraction).await;
+    shared.warmer.claimed(&shared.key);
+    let start = shared.start();
+    shared.building().await;
+    shared.prepare_in_background().await;
+    within(shared.warmer.foreground_deferred.notified()).await;
+    shared.proceed.notify_one();
+    within(start).await.unwrap().unwrap();
+    assert!(shared.published().await);
+    let again = tokio::time::timeout(std::time::Duration::ZERO, shared.entered.notified()).await;
+    assert!(again.is_err(), "the base was built twice");
+    within(shared.warmer.wait_idle()).await;
+    // It then prepares the spare, which takes privileges where blocks are shared.
+    let missed = shared
+        .warmer
+        .miss(&shared.bases, std::slice::from_ref(&shared.archive), 128)
+        .await
+        .unwrap();
+    let shares_blocks = super::spares::supported(&shared.bases.state).unwrap();
+    assert!(shares_blocks || !matches!(missed, SpareUse::Claimed));
+}
+
+#[tokio::test]
+async fn a_start_continues_alone_when_its_archive_is_damaged_or_gone() {
+    let shared = SharedBuild::new(|_| BuildFixture::DirectorySync).await;
+    let cached = shared.bases.data.join("project-archives");
+    let cached = cached.join(format!("{}.zip", shared.archive.hash));
+    let mut bytes = std::fs::read(&cached).unwrap();
+    // Payload of the first entry: the directory of the archive stays valid.
+    bytes[36] ^= 1;
+    std::fs::write(&cached, bytes).unwrap();
+    within(shared.start()).await.unwrap().unwrap();
+    assert_eq!(shared.builds(), 0);
+
+    std::fs::remove_file(cached).unwrap();
+    within(shared.start()).await.unwrap().unwrap();
+    assert_eq!(shared.builds(), 0);
+    assert_eq!(shared.warmer.waiting(&shared.key), None);
+}
+
+#[tokio::test]
+async fn the_base_of_a_waiting_start_replaces_one_of_a_recently_used_project() {
+    let shared = SharedBuild::new(|_| BuildFixture::DirectorySync).await;
+    let used = varied_archive(&shared.bases);
+    let request = json!({ "archives": [&used], "diskMiB": 128 });
+    let (bases, budget) = (shared.bases.clone(), warm_budget());
+    let enqueued = shared
+        .warmer
+        .enqueue(bases, request, budget, shared.stop.clone());
+    enqueued.await.unwrap();
+    within(shared.warmer.wait_idle()).await;
+    let used = [used];
+    assert!(shared.bases.lookup(&used, 128).await.unwrap().is_some());
+
+    // An eighth of this budget holds either base but not both.
+    let start = shared.start_with(shared.archive.clone(), 128, 136);
+    within(start).await.unwrap().unwrap();
+    assert!(shared.published().await);
+    assert!(shared.bases.lookup(&used, 128).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_base_stays_until_the_start_that_wants_it_has_pinned_it() {
+    let shared = SharedBuild::new(|_| BuildFixture::DirectorySync).await;
+    let kept = [varied_archive(&shared.bases)];
+    let wanted = shared.warmer.want(&kept);
+    let start = shared.start_with(kept[0].clone(), 128, 16384);
+    within(start).await.unwrap().unwrap();
+
+    // Whether the wanted base is still there, and the other one next to it.
+    let after_another_start = async || {
+        // An eighth of this budget holds either base but not both.
+        let start = shared.start_with(shared.archive.clone(), 128, 136);
+        within(start).await.unwrap().unwrap();
+        let kept = shared.bases.lookup(&kept, 128).await.unwrap();
+        (kept.is_some(), shared.published().await)
+    };
+    assert_eq!(after_another_start().await, (true, false));
+    drop(wanted);
+    assert_eq!(after_another_start().await, (false, true));
+}
+
+#[tokio::test]
+async fn every_stage_of_a_shared_build_counts_as_progress() {
+    let shared = SharedBuild::new(|_| BuildFixture::DirectorySync).await;
+    let varied = varied_archive(&shared.bases);
+    let start = shared.start_with(varied.clone(), 128, 16384);
+    within(start).await.unwrap().unwrap();
+    assert!(shared.bases.lookup(&[varied], 128).await.unwrap().is_some());
+
+    // The archive is read once and then found to have ended.
+    let checksum = 2;
+    // One batch holds the small entries, one the large file of five parts.
+    let extraction = 2 + 5;
+    // Five directories and a marker around the project, and its five entries.
+    let ownership = 6 + 5;
+    // Six directories, four files and a second step of the large one.
+    let digest = 6 + 4 + 1;
+    let measurement = 1;
+    assert_eq!(
+        shared.progress.load(std::sync::atomic::Ordering::Relaxed),
+        checksum + extraction + ownership + digest + measurement
+    );
+}
+
+#[tokio::test]
+async fn simultaneous_builds_share_the_budget_of_the_cache() {
+    // An eighth of this budget holds the used base beside one build, not two.
+    const LIMIT: u64 = 280;
+    let shared = SharedBuild::new(BuildFixture::HoldPublication).await;
+    let used = [varied_archive(&shared.bases)];
+    let start = shared.start_with(used[0].clone(), 128, LIMIT);
+    shared.building().await;
+    shared.proceed.notify_one();
+    within(start).await.unwrap().unwrap();
+
+    let first = shared.start_with(shared.archive.clone(), 128, LIMIT);
+    shared.building().await;
+    assert!(shared.bases.lookup(&used, 128).await.unwrap().is_some());
+    let other = Archive {
+        project_id: crate::config::id(),
+        ..shared.archive.clone()
+    };
+    let second = shared.start_with(other.clone(), 128, LIMIT);
+    shared.building().await;
+    // The second made room for both, not for itself alone.
+    assert!(shared.bases.lookup(&used, 128).await.unwrap().is_none());
+
+    shared.proceed.notify_one();
+    until(|| first.is_finished() || second.is_finished()).await;
+    shared.proceed.notify_one();
+    within(first).await.unwrap().unwrap();
+    within(second).await.unwrap().unwrap();
+    assert!(shared.published().await);
+    assert!(shared.bases.lookup(&[other], 128).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_the_build_of_a_start() {
+    let shared = SharedBuild::new(BuildFixture::HoldPublication).await;
+    let start = shared.start();
+    shared.building().await;
+    shared.stop.cancel();
+    start.abort();
+    let mut finish = std::pin::pin!(shared.warmer.finish());
+    let early = tokio::time::timeout(std::time::Duration::from_millis(100), &mut finish).await;
+    assert!(early.is_err());
+    shared.proceed.notify_one();
+    within(finish).await;
+    assert_eq!(shared.builds(), 0);
+    assert!(!shared.published().await);
+}
+
+#[test]
+fn a_stopped_build_ends_while_it_hashes() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("file"), "contents").unwrap();
+    let stop = CancellationToken::new();
+    let digest = || contents_digest(root.path(), &crate::parallel::Foreground, &stop);
+    assert!(digest().is_ok());
+    stop.cancel();
+    assert!(digest().is_err());
+}
+
+#[tokio::test]
+async fn background_builds_yield_until_a_start_takes_them_over() {
+    let shared = SharedBuild::new(BuildFixture::HoldExtraction).await;
+    shared.prepare_in_background().await;
+    shared.building().await;
+    assert!(within(shared.warmer.yield_unawaited_space()).await);
+    within(shared.warmer.wait_idle()).await;
+    assert_eq!(shared.builds(), 0);
+
+    // The pause that follows holds for later starts, not for a waiting one.
+    let start = shared.start();
+    shared.building().await;
+    shared.proceed.notify_one();
+    within(start).await.unwrap().unwrap();
+    assert!(shared.published().await);
+}
+
+#[tokio::test]
+async fn a_start_builds_the_base_itself_when_the_background_gave_up() {
+    let shared = SharedBuild::new(BuildFixture::HoldExtraction).await;
+    shared.prepare_in_background().await;
+    shared.building().await;
+    let start = shared.start();
+    shared.waiting(Some(1)).await;
+    assert!(within(shared.warmer.yield_space()).await);
+    shared.building().await;
+    assert!(!start.is_finished());
+    shared.proceed.notify_one();
+    within(start).await.unwrap().unwrap();
+    assert!(shared.published().await);
+    shared.stop.cancel();
+    within(shared.warmer.wait_idle()).await;
+}
+
 #[test]
 fn background_preparation_yields_to_foreground_intent_and_then_finishes() {
     crate::test_process::run_ignored_with_timeout(
@@ -757,17 +1433,31 @@ async fn a_base_makes_way_with_its_spare_only_when_that_is_known_to_help() {
     let budget = cache_limit(limit);
     let prepared = || super::spares::is_prepared(&bases.state, &ready.key).unwrap();
 
+    let full = || Space {
+        limit,
+        room: u64::MAX,
+        building: 0,
+    };
+
     // One block of free space is missing. Clones may still share the base's.
     let admission = bases
-        .admit_build(&another, 128, 4096, limit, reserve, |_| {
-            Some(Eviction::LessUsed(1))
-        })
+        .admit_build(
+            &another,
+            128,
+            4096,
+            Space {
+                limit,
+                room: reserve,
+                building: 0,
+            },
+            |_| Some(Eviction::LessUsed(1)),
+        )
         .await
         .unwrap();
     assert!(matches!(admission, BuildAdmission::Refused));
     // The cache budget counts recorded sizes, but this base must stay.
     let admission = bases
-        .admit_build(&another, 128, budget - reserve, limit, u64::MAX, |_| None)
+        .admit_build(&another, 128, budget - reserve, full(), |_| None)
         .await
         .unwrap();
     assert!(matches!(admission, BuildAdmission::Refused));
@@ -775,7 +1465,7 @@ async fn a_base_makes_way_with_its_spare_only_when_that_is_known_to_help() {
     assert!(bases.lookup(archives, 128).await.unwrap().is_some());
 
     let admission = bases
-        .admit_build(&another, 128, budget - reserve, limit, u64::MAX, |_| {
+        .admit_build(&another, 128, budget - reserve, full(), |_| {
             Some(Eviction::LessUsed(1))
         })
         .await

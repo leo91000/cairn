@@ -57,6 +57,7 @@ pub mod network;
 pub mod nodes;
 pub mod notifications;
 pub mod outcome;
+pub(crate) mod parallel;
 pub mod performance;
 pub mod plugins;
 pub mod process;

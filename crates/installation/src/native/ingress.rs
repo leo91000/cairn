@@ -8,6 +8,7 @@ use crate::{
 use std::{
     future::Future,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -120,6 +121,15 @@ impl AllocationTarget {
             Self::Project(path) => super::quota::usage(path),
         }
     }
+}
+
+/// How long writers may rely on one sample of the node's usage.
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The node's current policy and budget, read again for every debit.
+struct Rules {
+    policy: storage::policy::Policy,
+    limit: u64,
 }
 
 struct Observation {
@@ -408,6 +418,21 @@ impl Admission {
     }
 
     pub fn admit(&mut self, allocation: u64) -> Result<()> {
+        let rules = self.rules()?;
+        if self.sample_due() {
+            let started = Instant::now();
+            // The tree first: what other threads write between both samples then
+            // counts twice. In the other order it would not count at all.
+            let allocated = self.target.allocated()?;
+            #[cfg(test)]
+            between_samples();
+            let used = self.current_usage()?;
+            self.observe(started, used, allocated)?;
+        }
+        self.debit(allocation, &rules)
+    }
+
+    fn rules(&mut self) -> Result<Rules> {
         let policy = current_limit(
             &self.state.join("storage-policy.json"),
             &mut self.saved_policy,
@@ -426,53 +451,72 @@ impl Admission {
             },
         )?;
         self.check_archive_limit(limit)?;
+        Ok(Rules { policy, limit })
+    }
 
-        if self.observation.at.elapsed() >= Duration::from_millis(250) {
-            let started = Instant::now();
-            let used = if self.negotiated_archive {
-                disk::actual_usage_sync(&self.data, &self.state)?
-            } else if self.staging_reservation {
-                let progress = self
-                    .progress
-                    .as_ref()
-                    .expect("staging reservation progress");
-                disk::usage_except(&self.data, &self.state, &progress.path)?
-            } else {
-                disk::usage_sync(&self.data, &self.state)?.saturating_sub(self.reservation)
-            };
-            let growth = self.target.allocated()?.saturating_sub(self.initial_target);
-            if self.credit_progress
-                && let Some(progress) = &self.progress
-            {
-                // Archive metadata is prepaid for the entire batch. Extents
-                // beyond EOF can disappear on close and must never consume
-                // the allocation allowance of a later ZIP.
-                let materialized = if self.archive_budget.is_some()
-                    && let AllocationTarget::Tree(path) = &self.target
-                {
-                    workspace::credit_bytes(path)?
-                } else {
-                    growth
-                };
-                progress.credit(materialized.min(self.submitted))?;
-            }
-            let peer_reservations = self.peer_reservations()?;
-            // Delayed allocation and small-file overhead must not erase a
-            // debit merely because a new usage sample does not show it yet.
-            let outstanding = self.submitted.saturating_sub(growth);
-            if started.elapsed() > Duration::from_secs(5) {
-                return Err(Error::unavailable(
-                    "Native ingress capacity observation is stale.",
-                ));
-            }
-            self.observation = Observation {
-                at: Instant::now(),
-                used: used.saturating_add(outstanding),
-                submitted: self.submitted,
-                outstanding,
-                peer_reservations,
-            };
+    /// As a writer that was admitted just before the next sample.
+    #[cfg(test)]
+    fn debit_for_test(&mut self, allocation: u64) {
+        let rules = self.rules().unwrap();
+        self.debit(allocation, &rules).unwrap();
+    }
+
+    fn sample_due(&self) -> bool {
+        self.observation.at.elapsed() >= SAMPLE_INTERVAL
+    }
+
+    fn current_usage(&self) -> Result<u64> {
+        if self.negotiated_archive {
+            disk::actual_usage_sync(&self.data, &self.state)
+        } else if self.staging_reservation {
+            let progress = self
+                .progress
+                .as_ref()
+                .expect("staging reservation progress");
+            disk::usage_except(&self.data, &self.state, &progress.path)
+        } else {
+            Ok(disk::usage_sync(&self.data, &self.state)?.saturating_sub(self.reservation))
         }
+    }
+
+    fn observe(&mut self, started: Instant, used: u64, allocated: u64) -> Result<()> {
+        let growth = allocated.saturating_sub(self.initial_target);
+        if self.credit_progress
+            && let Some(progress) = &self.progress
+        {
+            // Archive metadata is prepaid for the entire batch. Extents
+            // beyond EOF can disappear on close and must never consume
+            // the allocation allowance of a later ZIP.
+            let materialized = if self.archive_budget.is_some()
+                && let AllocationTarget::Tree(path) = &self.target
+            {
+                workspace::credit_bytes(path)?
+            } else {
+                growth
+            };
+            progress.credit(materialized.min(self.submitted))?;
+        }
+        let peer_reservations = self.peer_reservations()?;
+        // Delayed allocation and small-file overhead must not erase a
+        // debit merely because a new usage sample does not show it yet.
+        let outstanding = self.submitted.saturating_sub(growth);
+        if started.elapsed() > Duration::from_secs(5) {
+            return Err(Error::unavailable(
+                "Native ingress capacity observation is stale.",
+            ));
+        }
+
+        self.observation = Observation {
+            at: Instant::now(),
+            used: used.saturating_add(outstanding),
+            submitted: self.submitted,
+            outstanding,
+            peer_reservations,
+        };
+        Ok(())
+    }
+
+    fn debit(&mut self, allocation: u64, rules: &Rules) -> Result<()> {
         let since = self.submitted.saturating_sub(self.observation.submitted);
         let projected = self
             .observation
@@ -484,7 +528,7 @@ impl Admission {
             .saturating_sub(disk::physical_reserve(
                 &self.state,
                 &self.filesystem,
-                &policy,
+                &rules.policy,
                 total,
             ))
             // Even a serialized fallback can overlap peers that released
@@ -494,12 +538,11 @@ impl Admission {
             .saturating_sub(since);
         let required = allocation.saturating_add(disk::MIB);
         let enough_physical = required <= physical
-            || self
-                .reconciled_headroom(&policy, || {
+            || required
+                <= self.reconciled_headroom(&rules.policy, || {
                     storage::policy::physical_space(&self.filesystem).map_err(Error::from)
-                })?
-                .is_some_and(|headroom| required <= headroom);
-        if !enough_physical || projected > limit.saturating_sub(disk::MIB) {
+                })?;
+        if !enough_physical || projected > rules.limit.saturating_sub(disk::MIB) {
             return Err(capacity_refusal());
         }
         self.submitted = self.submitted.saturating_add(allocation);
@@ -509,32 +552,27 @@ impl Admission {
     fn reconciled_headroom(
         &self,
         policy: &storage::policy::Policy,
-        mut sample: impl FnMut() -> Result<(u64, u64)>,
-    ) -> Result<Option<u64>> {
+        sample: impl FnOnce() -> Result<(u64, u64)>,
+    ) -> Result<u64> {
         let own = self
             .progress
             .as_ref()
             .map(|progress| progress.path.as_path());
-        for _ in 0..3 {
-            let before = sample()?;
-            let peers = disk::reconciled_physical_preparations(&self.state, &self.filesystem, own)?;
-            let growth = self.target.allocated()?.saturating_sub(self.initial_target);
-            let after = sample()?;
-            if before == after {
-                let (total, free) = after;
-                return Ok(Some(
-                    free.saturating_sub(disk::physical_reserve(
-                        &self.state,
-                        &self.filesystem,
-                        policy,
-                        total,
-                    ))
-                    .saturating_sub(peers)
-                    .saturating_sub(self.submitted.saturating_sub(growth)),
-                ));
-            }
-        }
-        Ok(None)
+        // Free space last: other threads of this operation, and peers, may still
+        // write what they were admitted. Those bytes then count twice. In the
+        // other order they would not count at all.
+        let peers = disk::reconciled_physical_preparations(&self.state, &self.filesystem, own)?;
+        let growth = self.target.allocated()?.saturating_sub(self.initial_target);
+        let (total, free) = sample()?;
+        Ok(free
+            .saturating_sub(disk::physical_reserve(
+                &self.state,
+                &self.filesystem,
+                policy,
+                total,
+            ))
+            .saturating_sub(peers)
+            .saturating_sub(self.submitted.saturating_sub(growth)))
     }
 
     fn peer_reservations(&self) -> Result<u64> {
@@ -545,6 +583,83 @@ impl Admission {
                 .as_ref()
                 .map(|progress| progress.path.as_path()),
         )
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BETWEEN_SAMPLES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Stands for another thread that writes while this one takes its samples.
+#[cfg(test)]
+fn between_samples() {
+    if let Some(write) = BETWEEN_SAMPLES.take() {
+        write();
+    }
+}
+
+/// Admission for several writers of one tree. Walking a large tree takes longer
+/// than the sample interval, so one writer takes each sample while the others
+/// continue against the previous one, with everything they submitted since.
+pub(super) struct SharedAdmission {
+    data: PathBuf,
+    state: PathBuf,
+    target: PathBuf,
+    reservation: u64,
+    sampling: Mutex<()>,
+    admission: Mutex<Admission>,
+}
+
+impl SharedAdmission {
+    /// For the tree of a build that owns `reservation`.
+    pub fn new(
+        data: &Path,
+        state: &Path,
+        target: &Path,
+        filesystem: &Path,
+        limit: u64,
+        policy: &storage::policy::Policy,
+        reservation: &disk::Preparation,
+    ) -> Result<Self> {
+        let admission = Admission::new(data, state, target, filesystem, limit, policy)?
+            .with_reservation(reservation, true)?;
+        Ok(Self {
+            data: data.to_owned(),
+            state: state.to_owned(),
+            target: target.to_owned(),
+            reservation: reservation.bytes,
+            sampling: Mutex::new(()),
+            admission: Mutex::new(admission),
+        })
+    }
+
+    pub fn admit(&self, allocation: u64) -> Result<()> {
+        let due = self.lock()?.sample_due();
+        let turn = if due {
+            self.sampling.try_lock().ok()
+        } else {
+            None
+        };
+        // Another writer may have finished this sample since the first look.
+        if turn.is_some() && self.lock()?.sample_due() {
+            let started = Instant::now();
+            // In this order for the same reason as in `Admission::admit`.
+            let allocated = allocated(&self.target)?;
+            #[cfg(test)]
+            between_samples();
+            let used = disk::usage_sync(&self.data, &self.state)?.saturating_sub(self.reservation);
+            self.lock()?.observe(started, used, allocated)?;
+        }
+
+        let mut admission = self.lock()?;
+        let rules = admission.rules()?;
+        admission.debit(allocation, &rules)
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Admission>> {
+        self.admission.lock().map_err(Error::internal)
     }
 }
 
@@ -617,6 +732,124 @@ mod tests {
         assert!(writer.admit(4096).is_err());
         std::fs::remove_file(policy_path).unwrap();
         writer.admit(4096).unwrap();
+    }
+
+    #[tokio::test]
+    async fn writers_continue_during_a_sample_and_every_debit_stays_counted() {
+        let temp = tempfile::tempdir().unwrap();
+        let (data, state) = (temp.path().join("data"), temp.path().join("state"));
+        let target = data.join("build");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        let policy = storage::policy::for_node(&serde_json::json!({
+            "reserveMiB": 64,
+            "reservePercent": 1
+        }))
+        .unwrap();
+        let reservation =
+            disk::Preparation::reserve_on(&state, &crate::config::id(), 8 * disk::MIB, &data)
+                .await
+                .unwrap();
+        let limit = 16 * disk::MIB;
+        let writers =
+            SharedAdmission::new(&data, &state, &target, &data, limit, &policy, &reservation)
+                .unwrap();
+        let expire = || {
+            let mut admission = writers.lock().unwrap();
+            admission.observation.at = Instant::now().checked_sub(SAMPLE_INTERVAL).unwrap();
+        };
+
+        // Another writer walks the tree. This one neither waits nor escapes the limit.
+        expire();
+        let walking = writers.sampling.lock().unwrap();
+        writers.admit(4 * disk::MIB).unwrap();
+        assert!(writers.lock().unwrap().sample_due());
+        assert_eq!(writers.admit(12 * disk::MIB).unwrap_err().status, 507);
+        drop(walking);
+
+        // A sample that does not show the admitted bytes yet keeps their debit.
+        writers.admit(disk::MIB).unwrap();
+        {
+            let admission = writers.lock().unwrap();
+            assert_eq!(admission.observation.outstanding, 4 * disk::MIB);
+            assert_eq!(admission.submitted, 5 * disk::MIB);
+        }
+        assert_eq!(writers.admit(11 * disk::MIB).unwrap_err().status, 507);
+
+        // Written bytes move from the debit to the measured usage.
+        std::fs::write(target.join("file"), vec![1; 5 * disk::MIB as usize]).unwrap();
+        std::fs::File::open(target.join("file"))
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        expire();
+        writers.admit(0).unwrap();
+        let admission = writers.lock().unwrap();
+        assert_eq!(admission.observation.outstanding, 0);
+        // Its own reservation covers these bytes and is not charged beside them.
+        let used = admission.observation.used;
+        assert!((5 * disk::MIB..6 * disk::MIB).contains(&used), "{used}");
+    }
+
+    #[tokio::test]
+    async fn bytes_written_between_both_samples_stay_counted() {
+        const WRITTEN: u64 = 4 * disk::MIB;
+
+        for shared in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (data, state) = (temp.path().join("data"), temp.path().join("state"));
+            let target = data.join("build");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::create_dir(&state).unwrap();
+            let policy = storage::policy::for_node(&serde_json::json!({
+                "reserveMiB": 64,
+                "reservePercent": 1
+            }))
+            .unwrap();
+            let written = target.join("file");
+            BETWEEN_SAMPLES.set(Some(Box::new(move || {
+                std::fs::write(&written, vec![1; WRITTEN as usize]).unwrap();
+                std::fs::File::open(&written).unwrap().sync_all().unwrap();
+            })));
+            let expired = Instant::now().checked_sub(SAMPLE_INTERVAL).unwrap();
+            let counted = |admission: &Admission| {
+                assert_eq!(admission.submitted, WRITTEN);
+                admission.observation.used + admission.observation.outstanding
+            };
+
+            let counted = if shared {
+                let id = crate::config::id();
+                let reservation = disk::Preparation::reserve_on(&state, &id, WRITTEN, &data)
+                    .await
+                    .unwrap();
+                let (limit, target) = (64 * disk::MIB, &target);
+                let writers = SharedAdmission::new(
+                    &data,
+                    &state,
+                    target,
+                    &data,
+                    limit,
+                    &policy,
+                    &reservation,
+                )
+                .unwrap();
+                writers.lock().unwrap().debit_for_test(WRITTEN);
+                writers.lock().unwrap().observation.at = expired;
+                writers.admit(0).unwrap();
+                let admission = writers.lock().unwrap();
+                counted(&admission)
+            } else {
+                let limit = 64 * disk::MIB;
+                let mut admission =
+                    Admission::new(&data, &state, &target, &data, limit, &policy).unwrap();
+                admission.debit_for_test(WRITTEN);
+                admission.observation.at = expired;
+                admission.admit(0).unwrap();
+                counted(&admission)
+            };
+            assert!(BETWEEN_SAMPLES.take().is_none(), "no sample was taken");
+            assert!(counted >= WRITTEN, "shared: {shared}, counted: {counted}");
+        }
     }
 
     #[tokio::test]
@@ -800,7 +1033,7 @@ mod tests {
         let free = commit.policy.reserve(total) + 2 * disk::MIB + 8192;
         assert_eq!(
             commit.reconciled_headroom(&commit.policy, || Ok((total, free)))?,
-            Some(disk::MIB + 8192)
+            disk::MIB + 8192
         );
         Ok(())
     }
@@ -871,8 +1104,50 @@ mod tests {
             admission
                 .reconciled_headroom(&policy, || Ok((total, free)))
                 .unwrap(),
-            Some(14 * disk::MIB)
+            14 * disk::MIB
         );
+    }
+
+    #[tokio::test]
+    async fn writes_during_a_reconciliation_neither_refuse_nor_free_any_space() {
+        let temp = tempfile::tempdir().unwrap();
+        let (data, state) = (temp.path().join("data"), temp.path().join("state"));
+        let target = data.join("project");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        let policy = storage::policy::Policy::default();
+        let mut admission =
+            Admission::new(&data, &state, &target, &data, u64::MAX, &policy).unwrap();
+        admission.submitted = 8 * disk::MIB;
+        let peer = data.join("runs/.cairn-seed-peer");
+        std::fs::create_dir_all(&peer).unwrap();
+        let id = crate::config::id();
+        let promised = 4 * disk::MIB;
+        let _reservation =
+            disk::Preparation::reserve_staging(&state, &id, promised, &data, &peer, None)
+                .await
+                .unwrap();
+
+        // Another thread writes one more admitted file right after each sample,
+        // and a peer does so just before.
+        let write = |directory: &Path, name: usize| {
+            let contents = vec![1; disk::MIB as usize];
+            std::fs::write(directory.join(name.to_string()), contents).unwrap();
+        };
+        write(&target, 0);
+        let total = 1024 * disk::MIB;
+        let mut samples = 0;
+        let headroom = admission
+            .reconciled_headroom(&policy, || {
+                write(&peer, samples);
+                let written = allocated(&target)? - admission.initial_target + disk::MIB;
+                samples += 1;
+                write(&target, samples);
+                Ok((total, policy.reserve(total) + 20 * disk::MIB - written))
+            })
+            .unwrap();
+        // Neither the written megabyte of the peer nor its promise is missed.
+        assert_eq!(headroom, 7 * disk::MIB);
     }
 
     #[test]
@@ -945,7 +1220,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the disposable ext4 quota pool with a privileged parent"]
     async fn kernel_privileged_parent_cannot_bypass_writer_quotas() {
-        use std::io::Write;
         assert_eq!(
             std::env::var("CAIRN_NATIVE_DISPOSABLE_HOST").as_deref(),
             Ok("1")
@@ -974,32 +1248,37 @@ mod tests {
                 .unwrap();
             let target = workload.clone();
             write((), async move {
-                let error = if inodes {
-                    let mut failure = None;
-                    for index in 0..10_000 {
-                        if let Err(error) =
-                            std::fs::File::create(target.join(format!("entry-{index}")))
-                        {
-                            failure = Some(error);
-                            break;
-                        }
-                    }
-                    failure.expect("writer bypassed inode quota")
-                } else {
-                    let mut file = std::fs::File::create(target.join("payload"))?;
-                    let mut failure = None;
-                    for _ in 0..128 {
-                        if let Err(error) = file.write_all(&[42; 65536]) {
-                            failure = Some(error);
-                            break;
-                        }
-                    }
-                    failure.expect("writer bypassed byte quota")
+                let refused = |error: std::io::Error| {
+                    assert!(matches!(
+                        error.raw_os_error(),
+                        Some(libc::EDQUOT | libc::ENOSPC)
+                    ));
                 };
-                assert!(matches!(
-                    error.raw_os_error(),
-                    Some(libc::EDQUOT | libc::ENOSPC)
-                ));
+                let payload: &[u8] = if inodes { &[] } else { &[42; 65536] };
+                // Threads started here inherit the boundary. The calling thread
+                // writes nothing, so only they can reach it.
+                let caller = std::thread::current().id();
+                let written = crate::parallel::for_each(
+                    10_000,
+                    &crate::parallel::Foreground,
+                    || (),
+                    |(), index| {
+                        if std::thread::current().id() == caller {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            return Ok(());
+                        }
+                        std::fs::write(target.join(format!("thread-{index}")), payload)
+                    },
+                );
+                refused(written.expect_err("a writer thread bypassed the quota"));
+
+                for entry in std::fs::read_dir(&target)? {
+                    std::fs::remove_file(entry?.path())?;
+                }
+                let written = (0..10_000).try_for_each(|index| {
+                    std::fs::write(target.join(format!("entry-{index}")), payload)
+                });
+                refused(written.expect_err("the writer bypassed the quota"));
                 Ok(())
             })
             .await

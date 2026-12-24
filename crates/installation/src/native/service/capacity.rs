@@ -498,10 +498,12 @@ impl Controller {
         if reply["startWaiting"] == true {
             // Background reservations count against it, and a running copy
             // withholds the generation that expiring environments requires.
+            // One that admitted starts wait for ends soon and saves them each
+            // a copy of their own.
             let controller = self.clone();
             tokio::spawn(async move {
                 let state = &controller.state;
-                controller.base_warmer.yield_space().await;
+                controller.base_warmer.yield_unawaited_space().await;
                 if let Err(error) = crate::project_archives::stop_prefetch(state).await {
                     tracing::warn!(
                         status = error.status,
