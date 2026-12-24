@@ -150,6 +150,13 @@ where
         return Ok(());
     }
     if !data.join(".cairn-seed-complete").exists() {
+        // Staging relied on a retained disk and brought no project files. Its
+        // import directories are empty and must never become the workspace.
+        if plan["workspaceSeeded"] == false && !plan["nativeProjectArchives"].is_array() {
+            return Err(Error::conflict(
+                "Resuming requires an initialized native disk; source files are preserved.",
+            ));
+        }
         // No writer has been admitted while block-seeding is present. Build the
         // initial contents off to one side and install only a complete copy.
         // Observe writeback errors from the first extracted byte, including
@@ -435,13 +442,17 @@ pub(crate) enum ArchiveSeed {
     Retained,
 }
 
+/// Whether the conversation's private filesystem finished its initialization.
+/// Project seeds are never read again after that.
+pub(crate) fn initialized(state: &Path, run: &str) -> Result<bool> {
+    let marker = workspace::directory(state, run)?.join("block-initialized");
+    Ok(marker.try_exists()?)
+}
+
 /// Directory publication can precede extraction on the cold path, or follow
 /// a complete private base clone. Only a new directory can claim a base.
 pub(crate) async fn archive_seed(state: &Path, run: &str) -> Result<ArchiveSeed> {
-    if workspace::directory(state, run)?
-        .join("block-initialized")
-        .try_exists()?
-    {
+    if initialized(state, run)? {
         return Ok(ArchiveSeed::Retained);
     }
     if !exists(state, run).await? {
