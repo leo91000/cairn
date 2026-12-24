@@ -73,9 +73,10 @@ memory limits. The workload cgroup remains the final resource boundary.
 Keep the installed launcher first on PATH. With the guard installed Cairn
 sets `CARGO_BUILD_RUSTC_WRAPPER` unless a compiler wrapper is already set
 or a Cargo configuration file exists in the launch directory hierarchy or
-Cargo home. This leaves custom project wrappers in control. When switching
-to a subproject with a different wrapper after launch, unset the guard
-variable `CARGO_BUILD_RUSTC_WRAPPER` first.
+Cargo home. The launcher checks again on each invocation, leaving custom
+project wrappers in control. When bypassing the launcher after switching
+to a subproject with a different wrapper, unset the Cairn-provided
+`CARGO_BUILD_RUSTC_WRAPPER` first.
 If a shell changes PATH or removes `CAIRN_BUILD_CACHE`, a plain Cargo
 compilation warns and uses `mbx reserve` for one core and up to 4 GiB
 instead of looking up or publishing artifacts. For one intentional
@@ -86,6 +87,7 @@ requires the same writable cache and working mbx binary as normal builds.
 
 Run `cargo cairn-stats` in the conversation to inspect its latest 64
 records from mbx 2.5.1. The lookup percentage excludes unconsulted work.
+The summary reports compiler bypasses separately from unconsulted work.
 Downloads include prefetches. Estimated compiler work avoided overlaps
 across parallel workers and differs from wall-clock savings. A warning
 identifies a bypass or diagnostic since the conversation home was created.

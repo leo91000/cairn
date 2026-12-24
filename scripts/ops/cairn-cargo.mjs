@@ -67,6 +67,26 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const guard = join(bin, 'cairn-rustc')
 const reportLimit = 64
 
+// A provider can change directory or Cargo home after launch. Check again
+// before any delegation, including a diagnostic or unavailable cache.
+function cargoConfigPresent() {
+  const dirs = [env.CARGO_HOME || join(env.HOME, '.cargo')]
+  let cwd = process.cwd()
+  for (;;) {
+    dirs.push(join(cwd, '.cargo'))
+    if (dirname(cwd) === cwd)
+      break
+    cwd = dirname(cwd)
+  }
+
+  try {
+    return dirs.some(dir => ['config', 'config.toml'].some(file => lstatSync(join(dir, file), { throwIfNoEntry: false })))
+  }
+  catch {
+    return true
+  }
+}
+
 function scheduler(pool) {
   env.MBX_SCHEDULER = 'true'
   env.MBX_SCHEDULER_PRESSURE = 'true'
@@ -112,6 +132,7 @@ function reports(conversation) {
 
 function showStats(files) {
   let builds = 0
+  let bypasses = 0
   const totals = {
     hits: 0,
     misses: 0,
@@ -131,6 +152,9 @@ function showStats(files) {
         continue
       for (const key of keys)
         totals[key] += report[key]
+      const count = report.compiler?.bypass?.invocations
+      if (Number.isSafeInteger(count) && count > 0)
+        bypasses += count
       builds++
     }
     catch {
@@ -142,12 +166,17 @@ function showStats(files) {
   const rate = lookups ? `${(100 * totals.hits / lookups).toFixed(1)}%` : 'n/a'
   if (files?.bypassed)
     console.error('Cairn: cache bypass detected in this conversation.')
+  if (bypasses)
+    console.error(`Cairn: mbx reported ${bypasses} compiler invocations bypassing the cache.`)
   if (files?.diagnostic)
     console.error('Cairn: uncached diagnostic used in this conversation.')
   if (!files)
     console.error('Cairn: conversation statistics unavailable.')
   console.log(`Cairn • last ${builds} build reports • ${totals.hits}/${lookups} cache hits (${rate}), ${totals.unconsulted} not looked up • ${(totals.downloaded_bytes / 1048576).toFixed(1)} MiB downloaded, ${totals.remote_failures} remote failures • ${(totals.estimated_compiler_duration_avoided_ns / 1e9).toFixed(1)}s estimated compiler work avoided`)
 }
+
+if (env.CARGO_BUILD_RUSTC_WRAPPER === guard && env.CAIRN_BUILD_GUARD && (!env.HOME || cargoConfigPresent()))
+  delete env.CARGO_BUILD_RUSTC_WRAPPER
 
 const policy = JSON.parse(env.CAIRN_BUILD_CACHE || 'null')
 if (!policy || !uuid.test(policy.namespace))

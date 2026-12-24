@@ -158,7 +158,7 @@ echo "jobs=$CARGO_BUILD_JOBS wrapper=$CARGO_BUILD_RUSTC_WRAPPER wrap=$MBX_WRAP_E
 if [ "$1" = nested ]; then
   echo "$MBX_STATS_REPORT"
 fi
-echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"downloaded_bytes":1048576,"estimated_compiler_duration_avoided_ns":2500000000,"remote_failures":0}' > "$MBX_STATS_REPORT"
+echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"compiler":{"bypass":{"invocations":1}},"downloaded_bytes":1048576,"estimated_compiler_duration_avoided_ns":2500000000,"remote_failures":0}' > "$MBX_STATS_REPORT"
 `, { mode: 0o700 })
     const options = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
     const cargo = (command, extra = {}) => execFileSync(process.execPath, [shim, ...[command].flat()], { ...options, env: { ...env, ...extra } }).trim()
@@ -182,6 +182,7 @@ echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"downloaded_bytes":104857
     const result = spawnSync(process.execPath, [shim, 'cairn-stats'], { env, encoding: 'utf8' })
     expect(result.status).toBe(0)
     expect(result.stderr).toContain('cache bypass detected')
+    expect(result.stderr).toContain('mbx reported 2 compiler invocations bypassing the cache')
     expect(result.stdout).toContain('6/8 cache hits')
 
     env.CAIRN_BUILD_CACHE = JSON.stringify({
@@ -210,6 +211,20 @@ echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"downloaded_bytes":104857
       expect(cargo('check')).toContain('jobs=3')
       expect(bypass(['/bin/echo', '--crate-name', 'x'])).toBe('--crate-name x')
     }
+
+    delete env.MBX_SCHED_DISABLE
+    const subproject = join(root, 'member')
+    mkdirSync(join(subproject, '.cargo'), { recursive: true })
+    mkdirSync(join(subproject, 'src'))
+    writeFileSync(join(subproject, '.cargo/config.toml'), '[build]\nrustc-wrapper = \'custom\'')
+    const invoke = extra => execFileSync(process.execPath, [shim, 'build'], {
+      ...options,
+      env: { ...env, ...extra },
+      cwd: join(subproject, 'src'),
+    })
+    expect(invoke({})).toContain('jobs=3 wrapper= wrap=')
+    expect(invoke({ CARGO_BUILD_RUSTC_WRAPPER: 'user' })).toContain('jobs=3 wrapper=user')
+    expect(cargo('build', { CARGO_HOME: join(subproject, '.cargo') })).toContain('jobs=3 wrapper= wrap=')
   }
   finally {
     rmSync(root, { recursive: true, force: true })
