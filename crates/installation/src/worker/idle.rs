@@ -48,9 +48,11 @@ const PER_TURN_AGENT_FIELDS: [&str; 8] = [
 ];
 
 /// Rights and placement chosen for the conversation outside its agent snapshot.
-const EXECUTION_FIELDS: [&str; 11] = [
+const EXECUTION_FIELDS: [&str; 13] = [
     "nativePrincipals",
     "nativeAuthorityNodes",
+    "nativeParentChatId",
+    "nativeParentAccess",
     "nativePluginGrants",
     "nativeProvenanceUnknown",
     "nativeModeInterruption",

@@ -55,6 +55,8 @@ fn only_per_turn_choices_keep_the_same_identity() {
     for field in [
         "nativePrincipals",
         "nativeAuthorityNodes",
+        "nativeParentChatId",
+        "nativeParentAccess",
         "nativePluginGrants",
         "nativeProvenanceUnknown",
         "nativeModeInterruption",
