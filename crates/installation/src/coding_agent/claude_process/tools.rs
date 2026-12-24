@@ -105,8 +105,9 @@ mod side_question_tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        let fd = stdin.as_raw_fd();
+        let pipe = child.stdin.take().unwrap();
+        let fd = pipe.as_raw_fd();
+        let mut stdin = super::Input::new(pipe);
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         assert!(flags >= 0 && flags & libc::O_NONBLOCK != 0);
         // The child keeps its read end open but never reads it. Fill even the
