@@ -505,6 +505,7 @@ test('sending from the keyboard keeps the focus on a refusal and returns it to t
   })
   const card = page.getByRole('form', { name: 'Designer asks' })
   const answer = card.getByRole('textbox', { name: 'Your answer', exact: true })
+  await expect(answer).toHaveAccessibleDescription('Which plan?')
   await answer.fill('The short one')
 
   // Escape that cancels a composed word does not put the question aside.

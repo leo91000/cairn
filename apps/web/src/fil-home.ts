@@ -103,7 +103,10 @@ export function filBadge(fil: Fil) {
   return { count: needs.length + toRead, urgent: needs.length > 0, label: label.filter(Boolean).join(' · ') }
 }
 
-/** The one question a card can settle with a single choice; anything richer opens the conversation. */
+/**
+ * The one question a card can settle with a single choice. Anything richer opens the conversation,
+ * such as choices that come with an explanation: a card never sends an answer it has not shown whole.
+ */
 export function quickQuestion(questions: readonly ChatQuestion[]) {
   const pending = questions.filter(question => question.status === 'pending')
   const question = pending[0]
@@ -112,7 +115,7 @@ export function quickQuestion(questions: readonly ChatQuestion[]) {
   const field = question.fields[0]
   const quick = pending.length === 1 && question.fields.length === 1 && !!field && field.mode === 'single' && !field.secret
     && field.options.length > 0 && field.options.length <= 4
-    && field.options.every(option => option.id) && new Set(field.options.map(option => option.id)).size === field.options.length
+    && field.options.every(option => option.id && !option.description) && new Set(field.options.map(option => option.id)).size === field.options.length
   return {
     question,
     title: field?.title ?? '',

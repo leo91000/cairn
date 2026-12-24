@@ -240,3 +240,32 @@ test('the rail keeps the account within reach under a tall bar above the workspa
   await account.click()
   await expect(page.getByRole('menuitem', { name: 'Account settings', exact: true })).toBeVisible()
 })
+
+test('words given while the home message is being sent never join it', async ({ page, workspace }) => {
+  workspace.service.agent({ name: 'Ops' })
+  await useRelayForHttpMocks(page)
+  const release = Promise.withResolvers<void>()
+  const sent: string[] = []
+  await page.route('**/api/chats/*/messages', async (route) => {
+    sent.push(route.request().postDataJSON().text)
+    await release.promise
+    await route.continue()
+  })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await openHome(page)
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await message.fill('Check the backups')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => sent.length).toBe(1)
+
+  await page.keyboard.press('Control+k')
+  await page.getByRole('dialog', { name: 'Search and commands' }).getByRole('combobox').fill('Sort the inbox')
+  await page.getByRole('option', { name: /^Give “Sort the inbox”/ }).click()
+  await expect(page.getByRole('status').filter({ hasText: 'Your message is still being sent.' })).toBeVisible()
+  await expect(message).not.toHaveValue(/Sort the inbox/)
+
+  release.resolve()
+  await expect(page).toHaveURL(/\/chats\/.+/)
+  await expect(message).toHaveValue('')
+  expect(sent).toEqual(['Check the backups'])
+})

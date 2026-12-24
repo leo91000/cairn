@@ -1220,7 +1220,7 @@ const edgeSwipe = drawerSwipe((direction) => {
     openConversations()
   else if (detailsButton.value)
     togglePanel(detailsButton.value)
-}, () => !docked.value && !history.value && !panelOpen.value && !sideOpen.value
+}, () => !home.value && !docked.value && !history.value && !panelOpen.value && !sideOpen.value
   && !openedSubagent.value && !document.querySelector('dialog:modal, :popover-open'))
 
 defineExpose({
@@ -1228,6 +1228,8 @@ defineExpose({
   focusNewComposer,
   newMessageAgent: computed(() => chatId.value || noAgent.value ? undefined : agentId.value || undefined),
   addWords,
+  /** The first message of a new conversation is on its way. */
+  sendingFirst: computed(() => submitting.value && !chatId.value),
 })
 
 async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId: string, revision: string }) {

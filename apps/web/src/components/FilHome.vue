@@ -244,7 +244,7 @@ function when(at: number) {
               <Icon :name="ArrowUpRight" :size="18" />
             </RouterLink>
           </header>
-          <p v-if="body(item)" class="mt-3 line-clamp-3 text-sm leading-relaxed wrap-anywhere text-ink/85">
+          <p v-if="body(item)" class="mt-3 text-sm leading-relaxed wrap-anywhere text-ink/85" :class="{ 'line-clamp-3': !quick(item)?.options.length }">
             {{ body(item) }}
           </p>
           <UiAlert v-if="failed?.chatId === item.chatId" class="mt-3">
@@ -258,13 +258,12 @@ function when(at: number) {
                 type="button"
                 data-home-choice
                 class="press inline-flex min-h-9 max-w-full items-center gap-2 rounded-xl border border-line px-3 py-1.5 text-left text-[13px] font-semibold text-ink hover:border-transparent hover:bg-primary hover:text-on-primary focus-visible:border-transparent focus-visible:bg-primary focus-visible:text-on-primary disabled:opacity-50"
-                :title="option.description || undefined"
-                :aria-description="option.recommended ? 'Recommended' : undefined"
                 :disabled="!!busy"
                 @click="answer(item, quick(item)!.question, quick(item)!.fieldId, option)"
               >
                 <span aria-hidden="true" class="grid size-5 shrink-0 place-items-center rounded-md border border-current/35 text-2xs">{{ choice + 1 }}</span>
                 <span class="min-w-0 wrap-anywhere">{{ option.label }}</span>
+                <span v-if="option.recommended" class="shrink-0 text-2xs font-medium opacity-75">Recommended</span>
               </button>
               <RouterLink :to="{ path: item.to, query: { question: quick(item)!.question.id } }" class="ml-auto inline-flex min-h-9 items-center gap-2 rounded-xl px-3 text-[13px] font-semibold text-muted hover:bg-hover hover:text-ink">
                 <Icon :name="MessageCircle" :size="16" />{{ quick(item)!.options.length ? 'Reply in words' : 'Answer' }}

@@ -219,6 +219,12 @@ const phone = ref(phoneQuery.matches)
 const newMessageAgent = computed(() => route.path === '/' && !phone.value ? conversationView.value?.newMessageAgent : undefined)
 
 async function newConversation(text: string, keyboard: boolean, query?: LocationQueryRaw) {
+  // Until the home page's message has left, words added to it would go to the wrong conversation.
+  if (route.path === '/' && conversationView.value?.sendingFirst) {
+    notify('Your message is still being sent. Try again in a moment.')
+    return
+  }
+
   // On the home page, words typed in the palette join the message being prepared, with its files and choices.
   if (!query && text && newMessageAgent.value) {
     closeNewComposerDialogs()

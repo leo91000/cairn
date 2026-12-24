@@ -183,6 +183,7 @@ describe('quick question', () => {
       [question({ fields: [field({ options: [] })] })],
       [question({ fields: [field({ options: ['a', 'b', 'c', 'd', 'e'].map(option) })] })],
       [question({ fields: [field({ options: [option('same'), option('same')] })] })],
+      [question({ fields: [field({ options: [{ ...option('drop'), description: 'Deletes the old table' }, option('keep')] })] })],
     ]
     for (const questions of rich)
       expect(quickQuestion(questions)?.options).toEqual([])

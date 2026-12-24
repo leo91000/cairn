@@ -523,7 +523,7 @@ onBeforeUnmount(() => {
           </div>
         </Modal>
         <p
-          v-if="state.toast"
+          v-if="state.toast && !beside"
           role="status"
           aria-live="polite"
           class="m-0! shrink-0 border-y border-line px-5 py-2 text-xs text-muted"

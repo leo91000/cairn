@@ -460,7 +460,7 @@ async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
         This question uses an unsupported format. Update the Cairn installation, then ask the agent to ask again. You can withdraw this question below.
       </UiAlert>
       <fieldset v-for="field in shown" :key="`${question.id}:${field.id}`" class="m-0! min-w-0 border-0! p-0!">
-        <legend class="mb-3 font-heading text-lg! leading-snug! font-bold! wrap-anywhere text-ink!">
+        <legend :id="`${id}-${field.id}`" class="mb-3 font-heading text-lg! leading-snug! font-bold! wrap-anywhere text-ink!">
           {{ field.title }}
         </legend>
         <div class="grid gap-1.5">
@@ -517,6 +517,7 @@ async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
           v-model="custom[question.id]![field.id]"
           type="password"
           autocomplete="off"
+          :aria-describedby="`${id}-${field.id}`"
           aria-label="Your answer"
           class="min-h-11 min-w-0 flex-1 rounded-[14px]!"
           maxlength="10000"
@@ -528,6 +529,7 @@ async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
           maxlength="10000"
           class="field-sizing-content max-h-32 min-h-11! min-w-0 flex-1 resize-none rounded-[14px]! bg-canvas! px-3.5! py-2.5! text-sm"
           :aria-label="field.options.length ? 'Comment or your own answer (optional with choices)' : 'Your answer'"
+          :aria-describedby="`${id}-${field.id}`"
           :placeholder="field.options.length ? 'Or answer in your own words…' : 'Your answer…'"
           @keydown.enter="enter"
         />
