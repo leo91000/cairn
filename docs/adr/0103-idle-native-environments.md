@@ -62,6 +62,8 @@ The message then travels to the environment. If Cairn knows the environment did
 not receive or accept it, for example because an attachment could not be
 transferred or the node lacked disk space, the environment closes and the
 message returns to the queue for an ordinary start, without using a recovery.
+If the engine proves that it failed before it submitted the message, the
+automatic retry is an ordinary start too.
 If the connection was lost before an answer, Cairn cannot know, and the message
 is not sent again. The same holds until the engine confirms that it received the
 message, as for any held turn. From then on the turn recovers, retries, resumes

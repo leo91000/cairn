@@ -1942,8 +1942,10 @@ impl Execution<'_> {
                     if expired() {
                         return Ok(HeldTurn::Expired);
                     }
-                    self.checkpoint.set_took_idle(resting.is_some());
-                    self.end_rest(&mut resting, &hold, "reused").await?;
+                    if resting.is_some() {
+                        self.checkpoint.set_took_idle(true);
+                        self.end_rest(&mut resting, &hold, "reused").await?;
+                    }
                     self.retained = true;
                     return Ok(HeldTurn::Resume);
                 }
@@ -2227,9 +2229,14 @@ impl Execution<'_> {
             return Ok(());
         };
         let id = self.id.clone();
+        let taken =
+            (outcome == "reused").then(|| text(&self.run["chatExecution"], "messageId").to_owned());
         self.s
             .store
-            .transaction(move |db| idle::end(db, &id))
+            .transaction(move |db| match &taken {
+                Some(message) => idle::hand_over(db, &id, message),
+                None => idle::end(db, &id),
+            })
             .await?;
         hold.set_idle(None);
         self.checkpoint.release_budget(false);

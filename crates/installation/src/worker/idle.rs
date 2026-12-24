@@ -346,6 +346,22 @@ pub(super) fn end(db: &Db<'_>, id: &str) -> Result<()> {
     db.delete(&marker(id))
 }
 
+/// The environment is no longer idle, but its marker names the message it took.
+/// Its failure to start is then one of an ordinary start, also after a restart.
+pub(super) fn hand_over(db: &Db<'_>, id: &str, message: &str) -> Result<()> {
+    db.set(&marker(id), &json!({ "message": message }), None)
+}
+
+/// Whether an idle environment took the message this checkpoint launched.
+pub(super) fn took(db: &Db<'_>, id: &str, saved: &RunCheckpoint) -> Result<bool> {
+    let Some(message) = saved.launched_turn.as_deref() else {
+        return Ok(false);
+    };
+    Ok(db
+        .kv(&marker(id))?
+        .is_some_and(|marker| marker["message"] == message))
+}
+
 /// The turn is over and only its idle environment remains to be closed. There
 /// is nothing to stop, and losing that environment loses no work. The marker
 /// outlives the hold: a manager can restart after its deadline.

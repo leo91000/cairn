@@ -801,6 +801,59 @@ async fn check_ending(ending: Ending, confirmed: bool) {
     }
 }
 
+/// Codex can fail before it submits the message. Its retry then starts a new
+/// environment, and no rule of the old one applies to it.
+#[tokio::test]
+async fn an_engine_that_did_not_start_leaves_an_ordinary_retry() {
+    // A pause can follow a submission: the same message was launched before.
+    for paused_before in [false, true] {
+        let fixture = fixture(Provider::Codex, WINDOW).await;
+        *fixture.controller.turn.lock().unwrap() = Some(TurnReply::Accepted);
+        let resumed = fixture
+            .hold(async {
+                fixture.idle().await;
+                fixture.follow_up(|_| {}).await;
+            })
+            .await;
+        assert!(resumed);
+        let (service, id) = (&fixture.service, fixture.id());
+        let saved = service
+            .store
+            .transaction(move |db| {
+                let mut saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                assert_eq!(saved.launched_turn_before.as_deref(), Some("first"));
+                if paused_before {
+                    saved.launched_turn_before = saved.launched_turn.clone();
+                }
+                let cause = crate::run_retry::Cause {
+                    kind: cairn_contracts::FailureKind::Connection,
+                    message: "Codex did not start.".into(),
+                    startup: true,
+                };
+                saved.turn_pending = None;
+                saved.provider_failed = Some(true);
+                saved.provider_failure_attempt = saved.runner_id().map(str::to_owned);
+                saved.turn_failure_confirmed = Some(true);
+                saved.retry_cause = Some(Some(cause.clone()));
+                assert_eq!(saved.confirmed_provider_failure(), Some(&cause));
+                let state = db.run_state(&id)?.unwrap();
+                let run = db.run(&id)?.unwrap();
+                assert!(crate::worker::retry::schedule_in(
+                    db, &id, &mut saved, &state, &run, cause,
+                )?);
+                Ok(saved)
+            })
+            .await
+            .unwrap();
+        let kept = matches!(saved.native_resume, Some(NativeResume::Preparing { .. }));
+        assert_eq!(kept, paused_before);
+        assert_eq!(saved.native_resume.is_none(), !paused_before);
+        let earlier = if paused_before { "second" } else { "first" };
+        assert_eq!(saved.launched_turn.as_deref(), Some(earlier));
+        assert_eq!(fixture.status().await, RunStatus::Queued);
+    }
+}
+
 /// The agent is saved just before the message is sent. Its new rights refuse
 /// this environment, and the ordinary start then decides with those rights.
 #[tokio::test]
