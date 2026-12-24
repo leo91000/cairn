@@ -11,8 +11,8 @@ mod tests;
 
 pub(crate) use archive::MAX_ENTRIES as MAX_ARCHIVE_ENTRIES;
 pub(crate) use manager::{
-    Checkout, archiveable_workspaces, catalog, checkout, maintain, run_archives, serve_cached,
-    serve_run,
+    Checkout, Offer, archiveable_workspaces, catalog, checkout, maintain, offer, run_archives,
+    serve_cached, serve_run,
 };
 #[cfg(test)]
 pub(crate) use node::foreground_waiter;
@@ -75,7 +75,7 @@ fn key(project: &Value) -> String {
         .to_string()
 }
 
-fn lock() -> &'static tokio::sync::Mutex<()> {
+pub(crate) fn lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(tokio::sync::Mutex::default)
 }

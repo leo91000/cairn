@@ -1,5 +1,8 @@
 //! Node-side attempt staging and scoped refresh/inbox lifetimes.
-use super::workspace::{await_preparation, check_preparing, fetch, seed, seed_with_stop};
+use super::workspace::{
+    accept, await_preparation, check_preparing, fetch, plan_observation::Node as PlanObservation,
+    seed, seed_with_stop, send,
+};
 use crate::{
     error::{Error, Result},
     performance::Operation,
@@ -38,6 +41,33 @@ impl Session {
         .json()
         .await
         .map_err(Error::internal)
+    }
+
+    /// The attempt's plan. With `defer`, the manager reports a project archive it
+    /// would first have to build as `archivesDeferred` instead of building it.
+    pub(super) async fn plan(&self, defer: bool) -> Result<Value> {
+        let mut observation = PlanObservation::new(&self.attempt, defer);
+        let received = self.receive_plan(defer, &mut observation).await;
+        observation.finish(received.is_ok());
+        received
+    }
+
+    async fn receive_plan(&self, defer: bool, observation: &mut PlanObservation) -> Result<Value> {
+        let request = json!({ "deferArchives": defer });
+        let response = send(
+            &self.client,
+            &self.master,
+            &self.token,
+            &self.attempt,
+            "plan",
+            &request,
+        )
+        .await?;
+        observation.responded(&response);
+        let response = accept(response, "plan").await?;
+        let bytes = response.bytes().await.map_err(Error::internal)?;
+        observation.received(bytes.len());
+        serde_json::from_slice(&bytes).map_err(Error::internal)
     }
 
     async fn seed(&self, selection: Value, target: &Path) -> Result<()> {
@@ -216,7 +246,10 @@ impl Executor {
         crate::validation::uuid(attempt)?;
         let mut timing = Operation::new("node_prepare", attempt, "plan");
         let data = self.data.clone();
-        let descriptor = await_preparation(&stop, session.json("plan", &json!({}))).await?;
+        let descriptor = await_preparation(&stop, session.plan(self.native)).await?;
+        // Let the manager build a missing archive before taking the staging fence.
+        // The answer is settled again under the fence, where it cannot change.
+        let (descriptor, _) = settle_archive_offer(&session, descriptor, &stop).await?;
         let run = text(&descriptor["plan"], "runId");
         crate::validation::uuid(run)?;
         timing.next("queue");
@@ -561,7 +594,38 @@ mod runtime_manifest_tests {
     }
 }
 
-/// Fetches the attempt's plan and initial files, and stores the plan for the local runner.
+/// Settles a deferred archive offer: unless the retained disk already holds the
+/// projects, asks for the complete plan, whatever it costs. Also returns whether
+/// an offer of archives can be left unused because of that disk.
+///
+/// Only a finished initialization counts: an interrupted one may still need its
+/// archives. The answer is final once the caller owns the run's staging fence.
+async fn settle_archive_offer(
+    session: &Session,
+    descriptor: Value,
+    stop: &CancellationToken,
+) -> Result<(Value, bool)> {
+    let deferred = descriptor["archivesDeferred"] == true;
+    if !deferred && !descriptor["projectArchives"].is_array() {
+        return Ok((descriptor, false));
+    }
+    let run = text(&descriptor["plan"], "runId");
+    crate::validation::uuid(run)?;
+    let retained = crate::native::enabled()
+        && crate::native::directory::initialized(&crate::native::state_dir(), run)?;
+    if retained || !deferred {
+        return Ok((descriptor, retained));
+    }
+    let complete = await_preparation(stop, session.plan(false)).await?;
+    if complete["archivesDeferred"] == true || complete["plan"]["runId"] != run {
+        return Err(Error::conflict(
+            "Execution plan changed during preparation.",
+        ));
+    }
+    Ok((complete, false))
+}
+
+/// Fetches the attempt's initial files and stores its plan for the local runner.
 async fn stage_plan(
     session: &Session,
     data: &Path,
@@ -569,6 +633,14 @@ async fn stage_plan(
     stop: &CancellationToken,
     publication: Option<&Mutex<()>>,
 ) -> Result<Value> {
+    let mut timing = super::workspace::seed_observation::Seed::new(
+        crate::native::enabled(),
+        "node_stage_plan",
+        &session.attempt,
+        "archive_offer",
+        std::time::Instant::now(),
+    );
+    let (descriptor, retained) = settle_archive_offer(session, descriptor, stop).await?;
     let mut plan = descriptor["plan"].clone();
     if !crate::native::enabled() && descriptor["dataRoot"] != data.to_string_lossy().as_ref() {
         return Err(Error::conflict(
@@ -608,19 +680,27 @@ async fn stage_plan(
     } else {
         None
     };
-    let mut seed_workspace =
-        (crate::native::enabled() || plan["resumeWorkspace"] != true) && archives.is_none();
-    let mut timing = super::workspace::seed_observation::Seed::new(
-        crate::native::enabled(),
-        "node_stage_plan",
-        &session.attempt,
-        "initial_seed",
-        std::time::Instant::now(),
-    );
+    let mut seed_workspace = (crate::native::enabled() || plan["resumeWorkspace"] != true)
+        && archives.is_none()
+        && !retained;
+    timing.next("initial_seed");
     session
         .seed_preparation(
-            json!({ "kind": "initial", "workspace": seed_workspace, "projectArchives": archives.is_some(),
-                "keepArchives": archives.as_ref().map(|archives| archives.iter().map(|archive| &archive.hash).collect::<Vec<_>>()) }),
+            json!({
+                "kind": "initial",
+                "workspace": seed_workspace,
+                // A manager that knows nothing of retained projects uses the
+                // archives it offered. Others need not look them up again: the
+                // branch may have moved since the plan.
+                "projectArchives": archives.is_some(),
+                "projectsRetained": retained,
+                "keepArchives": archives.as_ref().map(|archives| {
+                    archives
+                        .iter()
+                        .map(|archive| &archive.hash)
+                        .collect::<Vec<_>>()
+                }),
+            }),
             &root,
             stop,
             publication,
@@ -1094,6 +1174,268 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_archive_is_requested_only_without_an_initialized_disk() {
+        let fixture = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "nodes::executor::tests::native_deferred_archive_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("CAIRN_NODE_BACKEND", "native")
+            .env("DATA_DIR", fixture.path().join("data"))
+            .env("RUNNER_STATE_DIR", fixture.path().join("state"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated native node environment; run by its parent"]
+    async fn native_deferred_archive_child() {
+        let data = crate::nodes::node_data_dir();
+        let state = crate::native::state_dir();
+        let budget_server = serve_staging_budget(&data, &state).await;
+
+        let source = tempfile::tempdir().unwrap();
+        std::fs::create_dir(source.path().join("home")).unwrap();
+        std::fs::write(source.path().join("home/config"), b"fresh configuration").unwrap();
+        let mut frames = Vec::new();
+        crate::nodes::files::send(source.path(), &mut frames)
+            .await
+            .unwrap();
+        // The complete plan of the attempt being staged, and what the node asked.
+        let complete = Arc::new(std::sync::Mutex::new(Value::Null));
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<(&str, Value)>::new()));
+        let (reply, plans, seeds) = (complete.clone(), asked.clone(), asked.clone());
+        let app = Router::new()
+            .route(
+                "/internal/node-workspace/{attempt}/plan",
+                post(move |Json(request): Json<Value>| async move {
+                    plans.lock().unwrap().push(("plan", request));
+                    let descriptor = reply.lock().unwrap().clone();
+                    Json(descriptor)
+                }),
+            )
+            .route(
+                "/internal/node-workspace/{attempt}/seed",
+                post(move |Json(selection): Json<Value>| async move {
+                    seeds.lock().unwrap().push(("seed", selection));
+                    Body::from(frames)
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let master: url::Url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // An interrupted extraction may still need its archives.
+        for marker in [Some("block-initialized"), Some("block-seeding"), None] {
+            let (run, attempt, project) = (
+                crate::config::id(),
+                crate::config::id(),
+                crate::config::id(),
+            );
+            let retained = state.join("native").join(&run);
+            crate::skills::private_dir(&retained).await.unwrap();
+            if let Some(marker) = marker {
+                std::fs::write(retained.join(marker), b"1").unwrap();
+            }
+            let guest = Path::new("/data/runs")
+                .join(&run)
+                .join("workspace-fdeab5b6");
+            let answer = json!({
+                "dataRoot": "/data",
+                "plan": {
+                    "id": attempt,
+                    "runId": run,
+                    "backend": "native",
+                    "expires": null,
+                    "cwd": guest.join(&project),
+                    "projectRoot": guest,
+                    "resumeWorkspace": true,
+                    "requiresProjectArchives": true,
+                    "imports": [
+                        { "source": guest, "target": guest },
+                        { "source": guest.join(&project), "target": guest.join(&project) }
+                    ]
+                }
+            });
+            let mut deferred = answer.clone();
+            deferred["archivesDeferred"] = true.into();
+            let session = Session {
+                client: reqwest::Client::new(),
+                master: master.clone(),
+                token: "fixture".into(),
+                attempt: attempt.clone(),
+            };
+            let stop = CancellationToken::new();
+            let stage = || stage_plan(&session, &data, deferred.clone(), &stop, None);
+            asked.lock().unwrap().clear();
+
+            if marker != Some("block-initialized") {
+                // Another conversation's plan, or a second deferral, is refused
+                // before any file is requested.
+                let mut other = answer.clone();
+                other["plan"]["runId"] = crate::config::id().into();
+                for unusable in [other, deferred.clone()] {
+                    *complete.lock().unwrap() = unusable;
+                    assert!(stage().await.unwrap_err().is_conflict());
+                }
+                *complete.lock().unwrap() = answer.clone();
+                asked.lock().unwrap().clear();
+                let staged = stage().await.unwrap();
+                assert_eq!(staged["workspaceSeeded"], true);
+                let asked = asked.lock().unwrap();
+                let operations: Vec<_> = asked.iter().map(|(operation, _)| *operation).collect();
+                assert_eq!(operations, ["plan", "seed"]);
+                assert_eq!(asked[0].1["deferArchives"], false);
+                assert_eq!(asked[1].1["projectsRetained"], false);
+                assert_eq!(asked[1].1["workspace"], true);
+                continue;
+            }
+
+            std::fs::write(retained.join("preserved"), b"existing workspace").unwrap();
+            let staged = stage().await.unwrap();
+            assert_eq!(staged["workspaceSeeded"], false);
+            assert!(staged.get("nativeProjectArchives").is_none());
+            assert!(staged.get("archivesDeferred").is_none());
+            {
+                let asked = asked.lock().unwrap();
+                assert_eq!(asked.len(), 1);
+                let (operation, selection) = &asked[0];
+                assert_eq!(*operation, "seed");
+                assert_eq!(selection["projectsRetained"], true);
+                assert_eq!(selection["workspace"], false);
+                assert_eq!(selection["projectArchives"], false);
+            }
+            crate::native::validate_staged_plan(&data, &attempt)
+                .await
+                .unwrap();
+            let root = data.join("runs").join(&run);
+            assert_eq!(
+                std::fs::read(root.join("home/config")).unwrap(),
+                b"fresh configuration"
+            );
+            assert_eq!(
+                std::fs::read(retained.join("preserved")).unwrap(),
+                b"existing workspace"
+            );
+            let directory = root.join("workspace-fdeab5b6").join(&project);
+            assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
+
+            asked.lock().unwrap().clear();
+            let planned = || !asked.lock().unwrap().is_empty();
+            prepare_with_a_disk_lost_while_waiting(
+                &session, &retained, &complete, &answer, planned,
+            )
+            .await;
+            let requests = std::mem::take(&mut *asked.lock().unwrap());
+            let plans: Vec<_> = requests
+                .iter()
+                .filter(|(operation, _)| *operation == "plan")
+                .map(|(_, request)| request["deferArchives"].clone())
+                .collect();
+            assert_eq!(plans, [true, false]);
+            let (_, selection) = requests
+                .iter()
+                .find(|(_, selection)| selection["kind"] == "initial")
+                .unwrap();
+            assert_eq!(selection["projectsRetained"], false);
+            assert_eq!(selection["workspace"], true);
+
+            // A stopped preparation does not ask for anything more.
+            std::fs::write(retained.join("block-initialized"), b"1").unwrap();
+            asked.lock().unwrap().clear();
+            stop.cancel();
+            assert!(stage().await.is_err());
+            assert!(asked.lock().unwrap().is_empty());
+        }
+        server.abort();
+        budget_server.abort();
+    }
+
+    /// Prepares the session's attempt with a disk that disappears after the plan
+    /// was deferred for it, while an earlier writer still owns the staging fence.
+    async fn prepare_with_a_disk_lost_while_waiting(
+        session: &Session,
+        retained: &Path,
+        reply: &std::sync::Mutex<Value>,
+        complete: &Value,
+        planned: impl Fn() -> bool,
+    ) {
+        let mut deferred = complete.clone();
+        deferred["archivesDeferred"] = true.into();
+        *reply.lock().unwrap() = deferred;
+        let run = text(&complete["plan"], "runId");
+        let fence = crate::native::disk::lock_staging(&crate::native::state_dir(), run)
+            .await
+            .unwrap();
+        let executor = Arc::new(Executor::default());
+        let preparing = executor.prepare(
+            &session.client,
+            &session.master,
+            &session.token,
+            &session.attempt,
+        );
+        tokio::pin!(preparing);
+        let waiting = async {
+            while !planned() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Leaves time to settle the answer and reach the fence.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        tokio::select! {
+            _ = &mut preparing => panic!("preparation must wait for the staging fence"),
+            () = waiting => {}
+        }
+        std::fs::remove_file(retained.join("block-initialized")).unwrap();
+        *reply.lock().unwrap() = complete.clone();
+        drop(fence);
+        // The fixture grants no lease, so preparation ends after staging.
+        let ended = tokio::time::timeout(Duration::from_secs(30), &mut preparing).await;
+        assert!(ended.unwrap().is_err());
+    }
+
+    async fn serve_staging_budget(data: &Path, state: &Path) -> tokio::task::JoinHandle<()> {
+        crate::skills::private_dir(data).await.unwrap();
+        crate::skills::private_dir(state).await.unwrap();
+        tokio::fs::write(
+            state.join("storage-policy.json"),
+            serde_json::to_vec(&json!({
+                "reserveMiB": 64, "reservePercent": 1,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            state.join(crate::microvm::budget::FILE),
+            serde_json::to_vec(&json!({
+                "nativeModeProtocol": 1, "slots": 1,
+                "limits": {"cpu": 1, "memoryMiB": 1024, "diskMiB": 1024},
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let budget = Router::new().route(
+            "/staging-budget",
+            axum::routing::get(|| async { Json(json!({ "availableBytes": 1_000_000 })) }),
+        );
+        let socket = tokio::net::UnixListener::bind(state.join("controller.sock")).unwrap();
+        tokio::spawn(async move { axum::serve(socket, budget).await.unwrap() })
+    }
+
+    #[test]
     fn native_archive_resume_stages_generated_imports_for_controller_validation() {
         let fixture = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1121,33 +1463,7 @@ mod tests {
     async fn native_archive_resume_child() {
         let data = crate::nodes::node_data_dir();
         let state = crate::native::state_dir();
-        crate::skills::private_dir(&data).await.unwrap();
-        crate::skills::private_dir(&state).await.unwrap();
-        tokio::fs::write(
-            state.join("storage-policy.json"),
-            serde_json::to_vec(&json!({
-                "reserveMiB": 64, "reservePercent": 1,
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        tokio::fs::write(
-            state.join(crate::microvm::budget::FILE),
-            serde_json::to_vec(&json!({
-                "nativeModeProtocol": 1, "slots": 1,
-                "limits": {"cpu": 1, "memoryMiB": 1024, "diskMiB": 1024},
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        let budget = Router::new().route(
-            "/staging-budget",
-            axum::routing::get(|| async { Json(json!({ "availableBytes": 1_000_000 })) }),
-        );
-        let socket = tokio::net::UnixListener::bind(state.join("controller.sock")).unwrap();
-        let budget_server = tokio::spawn(async move { axum::serve(socket, budget).await.unwrap() });
+        let budget_server = serve_staging_budget(&data, &state).await;
 
         let source = tempfile::tempdir().unwrap();
         tokio::fs::create_dir(source.path().join("home"))
@@ -1167,6 +1483,7 @@ mod tests {
                 async move {
                     assert_eq!(selection["workspace"], false);
                     assert_eq!(selection["projectArchives"], true);
+                    assert_eq!(selection["projectsRetained"], true);
                     Body::from(frames)
                 }
             }),

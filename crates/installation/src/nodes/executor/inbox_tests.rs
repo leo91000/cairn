@@ -262,22 +262,31 @@ async fn parked_inbox_rechecks_node_identity_and_attempt_ownership() {
         let poll = tokio::spawn(async move { session.json("inbox", &request).await });
         inbox.waiting().await;
 
-        if revoke_token {
-            let key = format!("node-token:{}", auth::digest(&inbox.session.token));
-            inbox.service.store.delete(&key).await.unwrap();
-        } else {
-            let id = inbox.session.attempt.clone();
-            inbox
-                .service
-                .store
-                .transaction(move |db| {
-                    let mut attempt = db.attempt(&id)?.unwrap();
-                    attempt.released = true;
-                    db.save_attempt(&attempt)
-                })
-                .await
-                .unwrap();
-        }
+        // Hold the parked request until the withdrawal is stored. A slow disk
+        // must not let its one-second wait end first.
+        let (service, attempt) = (&inbox.service, &inbox.session.attempt);
+        let key = format!("node-token:{}", auth::digest(&inbox.session.token));
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::scope(|scope| {
+            let withdrawal = async {
+                if revoke_token {
+                    service.store.delete(&key).await.unwrap();
+                    return;
+                }
+                let id = attempt.clone();
+                service
+                    .store
+                    .transaction(move |db| {
+                        let mut attempt = db.attempt(&id)?.unwrap();
+                        attempt.released = true;
+                        db.save_attempt(&attempt)
+                    })
+                    .await
+                    .unwrap();
+            };
+            let stored = scope.spawn(move || runtime.block_on(withdrawal));
+            stored.join().unwrap();
+        });
         if wake {
             inbox.publish(b"[1]").await;
         }
