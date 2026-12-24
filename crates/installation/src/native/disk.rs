@@ -1320,7 +1320,7 @@ pub(crate) async fn observed_lock(
     })?
 }
 
-#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StagingSample {
     pub available_bytes: u64,
@@ -1329,9 +1329,28 @@ pub(crate) struct StagingSample {
     /// any space becomes available. A controller of an earlier version omits it.
     #[serde(default)]
     pub overrun_bytes: u64,
+    /// What the node's budget leaves, when the archives are on another disk than the
+    /// pool. That disk has no free-space target to keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_bytes: Option<u64>,
 }
 
 impl StagingSample {
+    pub(crate) fn of(available_bytes: u64) -> Self {
+        Self {
+            available_bytes,
+            ..Self::default()
+        }
+    }
+
+    /// What the archive cache may count on.
+    pub(crate) fn usable(&self) -> crate::project_archives::Usable {
+        crate::project_archives::Usable {
+            disk: self.available_bytes,
+            budget: Some(self.budget_bytes.unwrap_or(self.available_bytes)),
+        }
+    }
+
     /// What must be freed before `needed` bytes fit.
     pub(crate) fn lacks(&self, needed: u64) -> u64 {
         match needed.saturating_sub(self.available_bytes) {

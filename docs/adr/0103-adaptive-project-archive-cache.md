@@ -20,17 +20,21 @@ A larger constant would only move the threshold, and would be wrong on small dis
 
 ## Decision
 
-The budget is 2.25 GiB, unless that exceeds half of what the cache could occupy. It
-grows only out of space that would otherwise stay unused: by a quarter of what is free
-beyond 64 GiB, or beyond the configured free-space target if that is larger, up to
-18 GiB. The manager first sets aside the free-space reserve of the storage policy.
+The budget is a quarter of the space that the cache could occupy, at most 18 GiB, and
+at least 2.25 GiB unless that exceeds half of this space. The manager first sets aside
+the free-space reserve of the storage policy.
 
-The target matters because the manager expires idle environments, with their unpushed
-changes, when a node has less than that free. A disposable cache must never cause it.
-The manager therefore sends the target with each heartbeat reply, and a node's
-controller checks the cache before it publishes each measurement of its disk. If the
-archives no longer fit, it removes them and measures again. While other work prevents
-that, the measurement does not authorize any expiration.
+A node must also respect its storage budget. The manager expires idle environments, with
+their unpushed changes, when less than a configured target is left of it, 64 GiB by
+default. A larger cache must not be what brings a node below that. There, archives beyond
+2.25 GiB may take a quarter of what is left beyond the target, or beyond 64 GiB if that
+is more, and the smaller of both results applies. The manager sends the target with each
+heartbeat reply, and a node's controller checks the cache before it publishes each
+measurement of its disk. If the archives no longer fit, it removes them and measures
+again. While other work prevents that, the measurement does not authorize any expiration.
+
+The target does not concern a disk without the native pool, which includes the manager's.
+No environment expires because such a disk is full.
 
 Eviction follows use. Superseded archives go first, then the least recently used
 projects. One ninth of the budget is reserved for archives of at most 128 MiB.
@@ -58,15 +62,21 @@ an archive or pausing the node also causes it.
 - Projects alternating on a manager or a node keep their archives while the disk has
   room for them. On a disk too small for all of them, the least recent ones are
   rebuilt when they start.
-- The cache can occupy more disk than before, but beyond the floor only while more
-  than the free-space target is unused. Trimming starts at one and a half times the
-  budget, or at that target, so that eviction and refilling do not alternate. Up to
-  there a project may still replace its own archive.
+- The cache can occupy more disk than before, but beyond the floor only while more than
+  the free-space target is left of a node's budget. Trimming starts at one and a half
+  times the budget, or at that target, so that eviction and refilling do not alternate.
+  Up to there a project may still replace its own archive.
 - The reservations of active work count as used, so a busy node can trim archives that
   would fit once that work ends. Preloads fetch them again after ten minutes at the
   earliest, a start whenever it needs one.
-- On a disk with less than about 73 GiB of room, the cache stays at its floor. Two
-  projects like those above fit there. Several large ones still take turns.
+- On a node with less than about 73 GiB left in its storage budget, or a disk with less
+  than about 9 GiB of room, the cache stays at 2.25 GiB. Two projects like those above fit
+  there. Several large ones still take turns.
+- A single start that needs more than the target can still find idle environments
+  expired although archives beyond 2.25 GiB hold part of what it lacks. The manager does
+  not know their size, and the node only gives them up once the start waits. The fixed
+  2 GiB had the same effect. Closing this gap would make every expiration wait for
+  another measurement, which belongs to admission.
 - The archives within the floor count as used space for admission, as the fixed 2 GiB
   did.
 - The limit of 2 GiB per archive, and per set of projects in a run, is unchanged. A

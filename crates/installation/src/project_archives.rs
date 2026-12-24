@@ -23,6 +23,7 @@ pub(crate) use requests::Requests;
 pub(crate) use seed::{is_pin, is_pinned_path, materialize, materialize_all, pinned_payload};
 
 use crate::error::{Error, Result};
+pub(crate) use retention::Usable;
 use retention::{Budget, Inventory, Space};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -331,7 +332,7 @@ pub(crate) async fn follow_free_space_target(root: &Path, target: u64) -> Result
     retention::follow_free_space_target(&directory, target).await
 }
 
-/// The free space that the cache under `root` currently leaves.
+/// What the cache under `root` currently leaves of the node's budget.
 pub(crate) fn kept_free(root: &Path) -> u64 {
     retention::free_space_target(&root.join("project-archives"))
 }
@@ -345,8 +346,8 @@ pub(crate) enum Trim {
     Blocked,
 }
 
-/// Bring the cache back within what a disk with `usable` free bytes allows.
-pub(crate) async fn trim(root: &Path, state: &Path, usable: u64) -> Result<Trim> {
+/// Bring the cache of a node back within what the `usable` space allows.
+pub(crate) async fn trim(root: &Path, state: &Path, usable: Usable) -> Result<Trim> {
     let inventory = Inventory::read(root).await?;
     if !inventory.holds_more_than_floor() || !inventory.needs_trim(usable) {
         return Ok(Trim::Settled);

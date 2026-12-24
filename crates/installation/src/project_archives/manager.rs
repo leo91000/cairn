@@ -721,12 +721,7 @@ impl Maintenance {
         if let Some(capacity) = self.capacity {
             return Budget::fixed(capacity);
         }
-        let budget = inventory.budget(space.usable);
-        if inventory.is_replacement() {
-            budget.at_least(Budget::floor())
-        } else {
-            budget
-        }
+        inventory.budget(Usable::of_manager(space.usable))
     }
 }
 
@@ -1025,20 +1020,13 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
 async fn tidy(s: &Service, registered: &HashSet<String>) -> Result<()> {
     let data = &s.config.data_dir;
     let _guard = lock().lock().await;
-    // A native node on the same disk expires environments below that target.
-    let target = s.store.read(|db| free_space_target(db)).await?;
-    if let Err(error) = follow_free_space_target(data, target).await {
-        // A full disk needs the cleanup below all the more.
-        tracing::warn!(status = error.status, "Free-space target not recorded");
-    }
     retention::forget_projects(data, registered).await?;
     // Without an index, nothing on the manager can look these up.
     let inventory = Inventory::of_manager(data).await?;
     inventory.remove_superseded().await?;
     let inventory = Inventory::of_manager(data).await?;
-    inventory
-        .trim(retention::manager_space(data)?.usable)
-        .await?;
+    let usable = retention::manager_space(data)?.usable;
+    inventory.trim(Usable::of_manager(usable)).await?;
     Ok(())
 }
 
@@ -1374,19 +1362,6 @@ mod tests {
         let other = repository(&s, &root.path().join("other"), 2).await;
         refresh(&s, &other, &mut full).await.unwrap();
         assert!(latest(&s.config, &other).await.unwrap().is_none());
-        s.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn the_manager_keeps_the_configured_free_space_target_too() {
-        let root = tempfile::tempdir().unwrap();
-        let s = service(&root).await;
-        let policy = json!({ "inactivityDays": 7, "nativeReserveGiB": 100 });
-        s.save_conversation_retention(policy).await.unwrap();
-        tidy(&s, &HashSet::new()).await.unwrap();
-        let recorded = s.config.data_dir.join("project-archives/free-space-target");
-        let recorded = std::fs::read_to_string(recorded).unwrap();
-        assert_eq!(recorded, (100u64 << 30).to_string());
         s.shutdown.cancel();
     }
 

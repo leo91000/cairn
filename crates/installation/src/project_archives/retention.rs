@@ -26,11 +26,43 @@ const REBUILD: Duration = Duration::from_secs(60 * 60);
 /// How long background downloads keep to the floor after other work lacked space.
 const PRESSURE_PAUSE: Duration = Duration::from_secs(10 * 60);
 const PRESSURE: &str = "archive-pressure";
-/// Free space that the cache never uses beyond its floor: the default free-space target,
-/// or the configured one when it is larger. Below that target the manager expires idle
-/// environments, and a cache must not be what causes it.
+/// Space of a node's budget that the cache never uses beyond its floor: the default
+/// free-space target, or the configured one when it is larger. Below that target the
+/// manager expires idle environments, and a cache must not be what causes it.
 const KEEP_FREE: u64 = 64 * 1024 * 1024 * 1024;
 const FREE_SPACE_TARGET: &str = "free-space-target";
+
+/// Space that the cache could still take.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Usable {
+    /// On the disk that holds the archives.
+    pub disk: u64,
+    /// In the node's storage budget, to which the free-space target applies. The
+    /// manager has none, and the native pool is never on its disk.
+    pub budget: Option<u64>,
+}
+
+impl Usable {
+    pub(super) fn of_manager(disk: u64) -> Self {
+        Self { disk, budget: None }
+    }
+
+    /// On a node whose archives share the disk of the pool.
+    #[cfg(test)]
+    pub(super) fn of_node(bytes: u64) -> Self {
+        Self {
+            disk: bytes,
+            budget: Some(bytes),
+        }
+    }
+
+    pub(super) fn with(self, freed: u64) -> Self {
+        Self {
+            disk: self.disk.saturating_add(freed),
+            budget: self.budget.map(|bytes| bytes.saturating_add(freed)),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Budget(u64);
@@ -142,7 +174,7 @@ pub(super) struct Inventory {
     entries: Vec<Entry>,
     /// The archive to admit takes the place of a cached one of its project.
     replacement: bool,
-    /// Free space that only the floor may use.
+    /// Space of the node's budget that only the floor may use.
     keep_free: u64,
 }
 
@@ -242,28 +274,35 @@ impl Inventory {
         self.evictable_bytes() > FLOOR
     }
 
-    /// The budget when `usable` bytes are free for the cache. A replacement barely
-    /// changes what the cache holds, so it has until the next trim: a project in use
-    /// must not lose its place to idle ones when free space drops a little.
-    pub(super) fn budget(&self, usable: u64) -> Budget {
-        let room = usable.saturating_add(self.evictable_bytes());
-        let budget = Budget::for_room(room, self.keep_free);
+    /// The budget with that much `usable` space. A replacement barely changes what the
+    /// cache holds, so it has until the next trim: a project in use must not lose its
+    /// place to idle ones when free space drops a little.
+    pub(super) fn budget(&self, usable: Usable) -> Budget {
+        let room = usable.with(self.evictable_bytes());
+        let mut budget = Budget::for_room(room.disk, 0);
+        if let Some(bytes) = room.budget {
+            budget = budget.at_most(Budget::for_room(bytes, self.keep_free));
+        }
         if self.replacement {
             // Its own archive takes space before that trim measures it.
-            self.trim_limit(budget, usable.saturating_sub(MAX_ARCHIVE_BYTES))
+            let left = usable.budget;
+            let left = left.map(|bytes| bytes.saturating_sub(MAX_ARCHIVE_BYTES));
+            self.trim_limit(budget, left)
         } else {
             budget
         }
     }
 
-    /// What the cache may hold before a trim, with `usable` bytes free.
-    fn trim_limit(&self, budget: Budget, usable: u64) -> Budget {
+    /// What the cache may hold before a trim, with `left` in the node's budget.
+    fn trim_limit(&self, budget: Budget, left: Option<u64>) -> Budget {
         // The manager also counts the files of the smallest start.
-        if usable < self.keep_free.saturating_add(SMALL_BYTES) {
-            budget.at_least(Budget::floor())
+        let target = self.keep_free.saturating_add(SMALL_BYTES);
+        let limit = if left.is_some_and(|bytes| bytes < target) {
+            budget
         } else {
             budget.with_margin()
-        }
+        };
+        limit.at_least(Budget::floor())
     }
 
     /// Whether background work may add `bytes` without losing a current archive.
@@ -369,15 +408,15 @@ impl Inventory {
     }
 
     /// Whether `trim` would act.
-    pub(super) fn needs_trim(&self, usable: u64) -> bool {
-        let limit = self.trim_limit(self.budget(usable), usable);
+    pub(super) fn needs_trim(&self, usable: Usable) -> bool {
+        let limit = self.trim_limit(self.budget(usable), usable.budget);
         !limit.admits(self.evictable())
     }
 
     /// Return to the budget once free space has shrunk well below it, or below what
     /// the cache must keep free. Archives of active projects may still use the floor:
     /// cloning one again would write more than its archive holds.
-    pub(super) async fn trim(&self, usable: u64) -> Result<u64> {
+    pub(super) async fn trim(&self, usable: Usable) -> Result<u64> {
         if !self.needs_trim(usable) {
             return Ok(0);
         }
@@ -719,7 +758,7 @@ pub(super) fn manager_space(root: &Path) -> Result<Space> {
     Ok(Space { free, usable })
 }
 
-/// A native node may share this disk and keeps this reserve too, or a larger one.
+/// A native node may keep its own files on this disk, with this reserve or a larger one.
 fn beyond_reserve(total: u64, free: u64) -> u64 {
     let reserve = crate::storage::policy::Policy::default().reserve(total);
     free.saturating_sub(reserve.min(total / 10))
@@ -749,10 +788,11 @@ impl Drop for BackgroundBuild {
 
 /// What the cache can use when a start publishes an archive whose `written` bytes
 /// are already on the disk.
-pub(super) fn usable_for_start(root: &Path, written: u64) -> Result<u64> {
+pub(super) fn usable_for_start(root: &Path, written: u64) -> Result<Usable> {
     let usable = manager_space(root)?.usable.saturating_add(written);
     let before = BEFORE_BUILD.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok(usable.max(before.get(root).copied().unwrap_or_default()))
+    let usable = usable.max(before.get(root).copied().unwrap_or_default());
+    Ok(Usable::of_manager(usable))
 }
 
 /// Remember across processes and restarts that foreground work lacked space.

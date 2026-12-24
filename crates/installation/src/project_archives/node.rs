@@ -36,12 +36,12 @@ enum Purpose {
 }
 
 impl Purpose {
-    /// Caller owns the cache lock. `available` is what the pool can still give.
-    async fn admit(self, root: &Path, archive: &Archive, available: u64) -> Result<()> {
+    /// Caller owns the cache lock.
+    async fn admit(self, root: &Path, archive: &Archive, usable: Usable) -> Result<()> {
         match self {
             Self::Start => {
                 let inventory = Inventory::for_start(root, &[archive]).await?;
-                let budget = inventory.budget(available);
+                let budget = inventory.budget(usable);
                 let target = archive.path(root);
                 inventory
                     .admit_foreground(&target, archive.bytes, budget)
@@ -49,7 +49,7 @@ impl Purpose {
             }
             Self::Preload => {
                 let inventory = Inventory::for_preload(root, archive).await?;
-                let budget = inventory.budget(available);
+                let budget = inventory.budget(usable);
                 let budget = retention::after_pressure(&crate::native::state_dir(), budget);
                 inventory.admit_background(archive.bytes, budget).await
             }
@@ -58,10 +58,9 @@ impl Purpose {
 }
 
 /// Before transferring anything, whether a preload could be published.
-async fn preload_fits(root: &Path, archive: &Archive, available: u64) -> Result<bool> {
+async fn preload_fits(root: &Path, archive: &Archive, usable: Usable) -> Result<bool> {
     let inventory = Inventory::for_preload(root, archive).await?;
-    let budget =
-        retention::after_pressure(&crate::native::state_dir(), inventory.budget(available));
+    let budget = retention::after_pressure(&crate::native::state_dir(), inventory.budget(usable));
     Ok(inventory.background_fits(archive.bytes, budget))
 }
 
@@ -69,7 +68,7 @@ async fn download(
     root: &Path,
     descriptor: &Archive,
     response: reqwest::Response,
-    budget: u64,
+    sample: StagingSample,
     purpose: Purpose,
     stop: &CancellationToken,
 ) -> Result<std::fs::File> {
@@ -78,7 +77,7 @@ async fn download(
         root,
         descriptor,
         response,
-        budget,
+        sample,
         purpose,
         stop,
         &mut |target, bytes| {
@@ -111,7 +110,7 @@ async fn download_admitted(
     root: &Path,
     descriptor: &Archive,
     response: reqwest::Response,
-    budget: u64,
+    sample: StagingSample,
     purpose: Purpose,
     stop: &CancellationToken,
     admit: &mut (impl FnMut(&Path, u64) -> Result<()> + Send),
@@ -122,8 +121,8 @@ async fn download_admitted(
         return Err(Error::unavailable("Project archive download rejected."));
     }
     let freed = clean_interrupted_downloads(root).await?;
-    let budget = budget.saturating_add(freed);
-    let missing = descriptor.bytes.saturating_sub(budget);
+    let available = sample.available_bytes.saturating_add(freed);
+    let missing = descriptor.bytes.saturating_sub(available);
     let reclaimed = if missing == 0 {
         0
     } else {
@@ -138,11 +137,11 @@ async fn download_admitted(
             }
         }
     };
-    let budget = budget.saturating_add(reclaimed);
-    if descriptor.bytes > budget {
+    if reclaimed < missing {
         return Err(crate::native::ingress::capacity_refusal());
     }
-    purpose.admit(root, descriptor, budget).await?;
+    let usable = sample.usable().with(freed.saturating_add(reclaimed));
+    purpose.admit(root, descriptor, usable).await?;
     let directory = root.join("project-archives");
     let temporary = tempfile::NamedTempFile::new_in(&directory)?;
     admit(temporary.path(), ARCHIVE_STAGING_OVERHEAD)?;
@@ -210,19 +209,12 @@ async fn receive(
     Ok(())
 }
 
-async fn budget() -> Result<u64> {
-    Ok(sample_for(0).await?.available_bytes)
-}
-
 /// Background preparation makes way when `needed` bytes do not fit.
 async fn sample_for(needed: u64) -> Result<StagingSample> {
     if crate::native::enabled() {
         crate::native::disk::staging_sample(needed).await
     } else {
-        Ok(StagingSample {
-            available_bytes: MAX_ARCHIVE_BYTES,
-            ..StagingSample::default()
-        })
+        Ok(StagingSample::of(MAX_ARCHIVE_BYTES))
     }
 }
 
@@ -522,8 +514,8 @@ async fn stage_files(
         Some(crate::native::disk::begin_independent_storage_write(&state).await?)
     };
     let mut retried = false;
-    let (staging, per_zip, peak, available) = loop {
-        let available = await_preparation(stop, budget()).await?;
+    let (staging, per_zip, peak, sample) = loop {
+        let sample = await_preparation(stop, sample_for(0)).await?;
         let staging = if downloads.is_empty() {
             None
         } else {
@@ -546,8 +538,8 @@ async fn stage_files(
         } else {
             required
         };
-        if minimum <= available {
-            break (staging, per_zip, peak, available);
+        if minimum <= sample.available_bytes {
+            break (staging, per_zip, peak, sample);
         }
         if retried {
             return Err(crate::native::ingress::capacity_refusal());
@@ -575,7 +567,7 @@ async fn stage_files(
         crate::native::ingress::Admission::archive_staging(&data, &state, staging.path(), active)?;
     let directory_credit = archive_directory_credit(staging.path().metadata()?.blocks());
     let unwritten = peak - directory_credit;
-    let reserved = if peak <= available && admission.reserve_staging(unwritten)? {
+    let reserved = if peak <= sample.available_bytes && admission.reserve_staging(unwritten)? {
         // Only ordinary placements have an existing manager-side promise
         // for encoded objects. A private tree keeps partials out of cache
         // cleanup and binds crash recovery to this receipt's inode.
@@ -647,7 +639,9 @@ async fn stage_files(
         reservation.publishing_links()?;
         for descriptor in downloads {
             check_preparing(stop)?;
-            Purpose::Start.admit(&data, descriptor, available).await?;
+            Purpose::Start
+                .admit(&data, descriptor, sample.usable())
+                .await?;
             check_preparing(stop)?;
             // Never overwrite another publisher. The source stays in the
             // receipt until all pins and the cache barrier have settled.
@@ -674,7 +668,7 @@ async fn stage_files(
                 &data,
                 descriptor,
                 response,
-                await_preparation(stop, budget()).await?,
+                await_preparation(stop, sample_for(0)).await?,
                 Purpose::Start,
                 stop,
             )
@@ -809,7 +803,11 @@ async fn prefetch_into(
         // too small, measuring the pool again every time would be wasted work.
         let physical =
             crate::storage::policy::physical_space(&root).map_or(u64::MAX, |(_, free)| free);
-        if !preload_fits(&root, descriptor, physical).await? {
+        let most = Usable {
+            disk: physical,
+            budget: None,
+        };
+        if !preload_fits(&root, descriptor, most).await? {
             continue;
         }
 
@@ -877,8 +875,8 @@ async fn prefetch_into(
         }
         let transfer = stop.child_token();
         let fetch = async {
-            let available = budget().await?;
-            if !preload_fits(&root, descriptor, available).await? {
+            let sample = sample_for(0).await?;
+            if !preload_fits(&root, descriptor, sample.usable()).await? {
                 return Err(crate::native::ingress::capacity_refusal());
             }
             let response = await_preparation(
@@ -897,7 +895,7 @@ async fn prefetch_into(
                 None
             };
             let purpose = Purpose::Preload;
-            download(&root, descriptor, response, available, purpose, &transfer).await?;
+            download(&root, descriptor, response, sample, purpose, &transfer).await?;
             retention::date(&descriptor.path(&root), offer.last_use());
             Ok::<_, Error>(())
         };
@@ -1023,11 +1021,11 @@ impl Prefetch<'_> {
             Err(error) if error.is_conflict() => return Ok(false),
             Err(error) => return Err(error),
         };
-        let available = await_preparation(stop, budget()).await?;
-        if !preload_fits(self.root, descriptor, available).await? {
+        let sample = await_preparation(stop, sample_for(0)).await?;
+        if !preload_fits(self.root, descriptor, sample.usable()).await? {
             return Err(crate::native::ingress::capacity_refusal());
         }
-        let room = available / crate::native::ROOM_SHARE;
+        let room = sample.available_bytes / crate::native::ROOM_SHARE;
         // A new node has had no conversation that would have created this.
         let runs = self.root.join("runs");
         tokio::fs::create_dir_all(&runs).await?;
@@ -1144,7 +1142,7 @@ impl Prefetch<'_> {
         admission.check_archive_commit(private, 0)?;
         reservation.publishing_links()?;
         Purpose::Preload
-            .admit(self.root, descriptor, available)
+            .admit(self.root, descriptor, sample.usable())
             .await?;
         retention::date(&target, offer.last_use());
         let published = descriptor.path(self.root);
@@ -1396,7 +1394,7 @@ mod tests {
             &data,
             &archive,
             response,
-            0,
+            StagingSample::of(0),
             Purpose::Start,
             &CancellationToken::new(),
             &mut |target, bytes| {
@@ -1469,7 +1467,7 @@ mod tests {
                 &state,
                 &streamed_archive,
                 response,
-                MAX_ARCHIVE_BYTES,
+                StagingSample::of(MAX_ARCHIVE_BYTES),
                 Purpose::Start,
                 &worker_stop,
                 &mut |_, bytes| {
@@ -1535,7 +1533,7 @@ mod tests {
             root.path(),
             &archive,
             response,
-            MAX_ARCHIVE_BYTES,
+            StagingSample::of(MAX_ARCHIVE_BYTES),
             Purpose::Start,
             &CancellationToken::new(),
             &mut |_, bytes| {
@@ -1594,7 +1592,7 @@ mod tests {
                 root.path(),
                 &archive,
                 response,
-                MAX_ARCHIVE_BYTES,
+                StagingSample::of(MAX_ARCHIVE_BYTES),
                 Purpose::Start,
                 &CancellationToken::new(),
             )

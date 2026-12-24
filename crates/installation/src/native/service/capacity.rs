@@ -668,17 +668,20 @@ impl Controller {
                 overrun_bytes: used
                     .saturating_add(disk::METADATA_RESERVE)
                     .saturating_sub(limit),
+                budget_bytes: None,
             });
         }
         let (logical, physical, used) = self
             .independent_copy_headroom(&self.data, &storage::policy::Policy::default(), limit)
             .await?;
-        let headroom = (logical - i128::from(disk::METADATA_RESERVE)).min(physical);
+        let budget = logical - i128::from(disk::METADATA_RESERVE);
+        let headroom = budget.min(physical);
         let bytes = |value: i128| u64::try_from(value.max(0)).unwrap_or(u64::MAX);
         Ok(disk::StagingSample {
             available_bytes: bytes(headroom),
             used_bytes: Some(used),
             overrun_bytes: bytes(-headroom),
+            budget_bytes: (!archives_share_pool(&self.data, &self.state)).then(|| bytes(budget)),
         })
     }
 

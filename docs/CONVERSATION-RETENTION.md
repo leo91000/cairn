@@ -85,6 +85,7 @@ Expiration still removes local changes. Sharing blocks does not back them up.
 Cached project archives count as used space. Beyond 2.25 GiB they only occupy space
 above the disk reserve. A node removes them before a measurement below that reserve can
 expire an environment ([project archives](PROJECT-ARCHIVES.md#cache-budget-and-retention)).
+A start that needs more than the reserve can still expire one first.
 
 The cleanup pass alternates which policy gets first priority every 15 seconds.
 Each pass processes at most one conversation. The reserve uses the same

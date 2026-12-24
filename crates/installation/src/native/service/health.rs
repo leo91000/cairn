@@ -390,12 +390,22 @@ impl Controller {
             .saturating_mul(disk::MIB)
             .saturating_sub(observation.used_bytes)
             .saturating_sub(unspent);
-        let physical = match observation.staging {
-            Some(staging) if staging.shares_pool => staging.headroom_bytes.saturating_sub(unspent),
-            Some(staging) => staging.headroom_bytes,
-            None => crate::storage::policy::physical_space(&self.data)?.1,
+        let (disk, budget) = match observation.staging {
+            // Low space on a separate disk does not expire environments.
+            Some(staging) if !staging.shares_pool => (staging.headroom_bytes, logical),
+            staging => {
+                let physical = match staging {
+                    Some(staging) => staging.headroom_bytes.saturating_sub(unspent),
+                    None => crate::storage::policy::physical_space(&self.data)?.1,
+                };
+                (physical, logical.min(physical))
+            }
         };
-        crate::project_archives::trim(&self.data, &self.state, logical.min(physical)).await
+        let usable = crate::project_archives::Usable {
+            disk,
+            budget: Some(budget),
+        };
+        crate::project_archives::trim(&self.data, &self.state, usable).await
     }
 
     pub(super) async fn sample_health(self) {

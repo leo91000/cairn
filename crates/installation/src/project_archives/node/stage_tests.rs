@@ -282,7 +282,7 @@ async fn current_archives_child() -> Result<()> {
     follow(&[], Duration::ZERO).await?;
     follow(std::slice::from_ref(&missing), Duration::ZERO).await?;
     let available = 512 * disk::MIB;
-    let refused = Purpose::Preload.admit(&data, &missing.archive, available);
+    let refused = Purpose::Preload.admit(&data, &missing.archive, Usable::of_node(available));
     assert_eq!(refused.await.unwrap_err().status, 413);
     assert!(cached.archive.path(&data).exists());
     assert!(obsolete.archive.path(&data).exists());
@@ -328,7 +328,9 @@ async fn current_archives_child() -> Result<()> {
         hash: "8".repeat(64),
         ..cached.archive.clone()
     };
-    Purpose::Start.admit(&data, &next, 0).await?;
+    Purpose::Start
+        .admit(&data, &next, Usable::of_node(0))
+        .await?;
     assert!(other.archive.path(&data).exists());
     assert!(!cached.archive.path(&data).exists());
 
