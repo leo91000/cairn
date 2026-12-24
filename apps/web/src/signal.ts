@@ -48,6 +48,8 @@ export interface FilItem {
   chatId: string
   /** A waiting or snoozed conversation's deadline. */
   wakeAt?: number
+  /** It waits for quota or for someone else, rather than for its own schedule. */
+  held?: boolean
   /** It waits for a condition, so it may resume before `wakeAt`. */
   condition?: boolean
   /** Its result already arrived: it resumes as soon as capacity allows. */
@@ -151,7 +153,12 @@ export function filOf(
     }
     // A question only those with access to its agent may answer waits for them.
     else if (chat.pendingQuestions > 0 && !canDirectChat(usable, chat, chats)) {
-      waiting.push({ ...base, kind: 'waiting', subtitle: 'Waiting for someone with access' })
+      waiting.push({
+        ...base,
+        kind: 'waiting',
+        subtitle: 'Waiting for someone with access',
+        held: true,
+      })
     }
     else if (chat.pendingQuestions > 0) {
       forYou.push({ ...base, kind: 'question', subtitle: chat.pendingQuestions > 1 ? `${chat.pendingQuestions} questions need your answer` : 'Needs your answer' })
@@ -189,7 +196,12 @@ export function filOf(
       live.push({ ...base, kind: 'suspended', subtitle: exclusiveSuspensionLabel })
     }
     else if (isQuotaWait(chat)) {
-      waiting.push({ ...base, kind: 'waiting', subtitle: 'Waiting for quota' })
+      waiting.push({
+        ...base,
+        kind: 'waiting',
+        subtitle: 'Waiting for quota',
+        held: true,
+      })
     }
     else if (chat.status === 'running') {
       live.push({ ...base, kind: 'running', subtitle: 'Working' })

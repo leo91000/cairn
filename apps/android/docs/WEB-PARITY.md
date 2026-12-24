@@ -31,7 +31,8 @@ operations and MCP tools do not change.
   answered there. On Android the same answer is given from the notification or the
   conversation, and the Fil stays the home screen, as on phones on the web.
 - **Recent pairs**: a new conversation offers the last agents and projects used
-  together. Android proposes the shown project and its first usable agent instead.
+  together. The home page replaces them with starting ideas when nothing needs the person.
+  Android proposes the shown project and its first usable agent instead.
 - **All balanced**: the home page says when nothing needs the person, as the Fil does
   on Android.
 - **Conversation panel**: Overview, Files and Messages, like the right drawer of the
@@ -88,7 +89,7 @@ phone.
 - **Espace** gathers what agents work with: projects, skills and, for an owner,
   connections and machines, each row with its state or count. An owner first sees what needs them there, such as an account an agent waits
   for, then the remaining quotas. Rows whose data cannot be read say so. The web keeps
-  these pages in its sidebar and its Settings mode.
+  these pages in the Space column beside its icon rail.
 - **Projects**: the list gives each project's repository, branch and what its
   conversations are doing. A project has a page with its conversations, the agents
   that may work in it, its repository and its skills, and starts a conversation in it.
@@ -118,7 +119,7 @@ phone.
 - **Shown project**: it filters the Fil and becomes the project proposed for new
   conversations, with the default agent or, when it may not use that project, the
   first one that may. The dock badge still counts every project. On the web, the
-  sidebar's text filter already covers projects.
+  Fil's search already covers projects.
 - **Sections**: **À traiter**, **À lire**, **En cours**, **Prévues** and
   **Récentes**, in the same order and with the same rules as the web, which keeps
   its English labels. One chip per present section shows that section alone.
@@ -545,7 +546,7 @@ Android has a dedicated settings search, a native notification switch beside the
 **Notifications** screen, and separate pages instead of one long « Paramètres et
 accès » screen. The mobile rework above describes where they are now. Role
 restrictions (owner vs member) stay aligned with web, the public MCP, and
-`cairn_installation`; web keeps its settings sidebar and dedicated pages.
+`cairn_installation`; web keeps its settings column and dedicated pages.
 
 ## Runs without triggers or recovery points (2026-12-07)
 
@@ -616,9 +617,9 @@ themes. On web, the **Connection** sheet stays open when the viewport width
 changes and returns focus to the visible control. Canceling a new conversation
 started from the palette returns focus to the field being edited.
 
-Web switches to a single sidebar, removes the permanent top bar (it still
-appears as a fallback when an installation update is required or on a protocol
-error), and displays settings as a mode of the sidebar. In recovery mode, web
+Web has an icon rail with, beside it, the column of the current place: the Fil, the
+agents, the Space or the settings. It has no permanent top bar (one still appears as
+a fallback when an installation update is required or on a protocol error). In recovery mode, web
 restricts this navigation to settings sections and Android shows its recovery
 screen. Android keeps its dock on phones and its rail on large screens. Its main
 destinations render without a top bar, and settings open on their own screen.
@@ -1530,7 +1531,7 @@ The public MCP and built-in installation tool return the same inventory fields.
 | Gmail plugin icon | Both clients render the Gmail mark in white on red from the shared plugin manifest on plugin lists and detail pages. Android uses a native vector; web uses inline SVG. | Chromium/mobile WebKit `gmail-plugin` journey checks the normalized catalog and rendered logo |
 | Gmail publishing guidance | The shared manifest separates branding from audience/publishing status. Both clients explain the seven-day limit conditionally for External apps in Testing, personal-use publication with Google's warning/user cap, and the Internal app exemption from the Testing limit. | Gmail browser journey checks the conditional warning and Audience link; native clients render the same manifest checklist |
 | Plugin setup validation and reuse | Editing a setting removes an error for its previous value even when the field does not request form refresh; save still validates on the installation. Presets refresh every changed `refresh` field in order. Shared configurations with secrets remain individually selectable even when visible labels match, and missing optional secrets do not prevent reuse. Both clients follow these same rules with native controls. | Shared `plugin-setup.json` source cases, `PluginsCases.ordinaryFieldsClearStaleErrorsAndPresetsRefreshDependentChoices`, browser TOML package journey, backend optional-secret reuse regression |
-| Navigation | Web uses one workspace sidebar on desktop (installation switcher, New conversation, Search, Rules, Runs, collapsible 5-section Fil, account menu and Settings mode with Integrations tabs for Connections/Plugins/MCPs) and a phone dock (Fil / Rules / Settings / New conversation). Android uses a Fil / Agents / Règles / Espace dock with a new-conversation field on those four pages (rail with a new-conversation button on large windows), an Espace page for what agents work with, which leads to one Connexions page for accounts, plugins and MCP servers and to Réglages, and universal search with direct actions; no workspace-owner decorations. | Workspace and Signal journeys; device review; browser plugin journey |
+| Navigation | Web uses an icon rail on desktop (New conversation, Fil, Agents, Rules, Space, Search, Settings, account) with, beside it, the column of the current place (the collapsible Fil and the installation switcher, the agents, the Space with Integrations tabs for Connections/Plugins/MCPs, or the settings sections) and a phone dock (Fil / Rules / Settings / New conversation). Android uses a Fil / Agents / Règles / Espace dock with a new-conversation field on those four pages (rail with a new-conversation button on large windows), an Espace page for what agents work with, which leads to one Connexions page for accounts, plugins and MCP servers and to Réglages, and universal search with direct actions; no workspace-owner decorations. | Workspace and Signal journeys; device review; browser plugin journey |
 | Conversation backend migration | Both clients offer an explicit destination and confirmation after the agent profile switches Linux backend. The same fil, history and durable files remain; the next message starts a fresh engine session. Progress and retry errors survive closing the screen. Web uses English copy and Android French Material controls. Public MCP and `cairn_installation` expose the same preview/mutation with live management/native grants. | S3 VM/native roundtrip and interrupted restore tests; MCP authorization regression; Chromium/WebKit migration journey; `NodePlacementCases.backendMigrationRequiresConfirmationAndFollowsItsCompletion` on JVM/device |
 | Conversation retention | Owner setting shared with web. Both apps support a delay of 7 days by default, custom whole days or 0 to disable automatic cleanup, and a background disk reserve of 0–65535 GiB per native node, with a default of 64 GiB and 0 disabling the reserve. Confirmation explains irreversible working-environment expiration, including early expiration before work is queued with a positive reserve, while retaining history, uploaded attachments, all artifact versions and shared links. Both clients mark each recorded expiration with an hourglass divider in the conversation, like context compaction. A fork that expires before its first run keeps the marker from the chat timestamp. Earlier publications stay above the divider even when the agent stopped before replying. Until work resumes, the divider also explains that the next message keeps history and unpushed changes are lost. Any cleanup retry appears separately. The next message starts a fresh environment with preserved history and an agent warning. An expired conversation can explicitly confirm a backend change to an empty environment with the same authorization checks. Both clients explain the loss of old working files. Explicit deletion still erases the conversation. Android uses French native text, inputs and dialogs. Web uses Settings → Installation. Android keeps native spacing and shapes. | Backend lifecycle and MCP parity tests, settings browser journey, `ConversationRetentionTest` / `ConversationRetentionDeviceTest`, backend-change browser and shared node-placement JVM/device journeys |
 | Typed conversations and messages (A7) | Both apps replace handwritten chat/message/execution/context and quota-option models with Rust-generated contracts and retain their native composers, queues, steering, confirmations and timeline presentation. Message identities persist through direct/relay retries; editing keeps an omitted Codex speed. Pause/stop/resume, compaction, mission conversion, slugs, irreversible deletion, retention and delegated conversations retain their behavior. Public MCP and `cairn_installation` use the same typed commands and redacted reads; tool message pages are bounded, while the apps keep their full frames. Retention policy commands are available to authorized management agents; Beacon account actions remain UI-only. | Shared conversation contract corpus; `chat_process`, `mission_chat`, `conversation_lifecycle`, `creation_retries`, `live`, `installation_mcp`, storage notification and delegation regressions; existing chat browser/device journeys |
@@ -1643,9 +1644,9 @@ coverage used, not a claim that every production account/provider was exercised.
   every window size, where the wide web layout shows a left navigation next to the content. System Back
   closes a section, then asks before discarding unsaved changes (web: route guard and
   `beforeunload`).
-- On wide web screens, Settings switches the single sidebar into Settings mode with a left section list (`Workspace`, `Installation`, `You`, `Sensitive zone`) and uses Integrations tabs across Connections, Plugins and MCPs. Android selects Espace from the dock or rail and opens Réglages from it, with each destination pushed as its own screen.
+- On wide web screens, the column beside the rail lists the settings sections while Settings is open, and the Space while its pages are, with Integrations tabs across Connections, Plugins and MCPs. Android selects Espace from the dock or rail and opens Réglages from it, with each destination pushed as its own screen.
 - The web shell offers **Skip to main content** and moves focus into the page
-  when the sidebar's Rules, Runs or New conversation link is activated by keyboard.
+  when a rail link or New conversation is activated by keyboard.
   Keyboard entry to Integrations starts at the active tab, and **Back to settings**
   returns keyboard focus to the Integrations link.
 - Web moves focus to the corresponding control when switching between the sidebar

@@ -41,6 +41,8 @@ const props = defineProps<{
   /** Why a side question cannot be asked now, from the server. */
   reason?: string | null
   provider?: Provider | null
+  /** A file beside the conversation has its place for now. */
+  covered?: boolean
   docked: boolean
 }>()
 const emit = defineEmits<{
@@ -368,7 +370,7 @@ defineExpose({
     :is="docked ? 'section' : Modal"
     v-if="open"
     v-bind="docked
-      ? { 'class': 'side-thread absolute right-6 top-1/2 z-20 flex max-h-[calc(100%-168px)] w-100 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-line bg-raised shadow-lg', 'role': 'dialog', 'aria-label': 'Side questions' }
+      ? { 'class': ['side-thread absolute right-6 top-1/2 z-20 flex max-h-[calc(100%-168px)] w-100 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-line bg-raised shadow-lg', { 'hidden!': covered }], 'role': 'dialog', 'aria-label': 'Side questions' }
       : { title: 'Side questions', drawer: true, floating: true, mobileFullscreen: true, headless: true }"
     @close="close(true)"
   >

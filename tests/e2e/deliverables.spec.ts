@@ -1135,5 +1135,14 @@ test('a file beside the conversation leaves its shortcuts, its files and its pan
   await team.getByRole('button', { name: /Accessibility reviewer/ }).click()
   await team.getByRole('button', { name: 'Open full activity', exact: true }).click()
   await expect(viewer).toHaveCount(0)
-  await expect(page.getByRole('complementary', { name: 'Subagent activity' })).toBeVisible()
+  const activity = page.getByRole('complementary', { name: 'Subagent activity' })
+  await expect(activity).toBeVisible()
+
+  // Nothing stays reachable under a file, and the panel button brings back what it covered.
+  await first.click()
+  await expect(viewer).toBeVisible()
+  await expect(activity).toBeHidden()
+  await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+  await expect(viewer).toHaveCount(0)
+  await expect(activity).toBeVisible()
 })

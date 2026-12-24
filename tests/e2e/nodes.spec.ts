@@ -302,7 +302,7 @@ test('registers, configures and revokes a node through the owner interface', asy
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.screenshot({ path: 'test-results/nodes-desktop-dark.png' })
   // Compact rows keep runtime and agent identities below the name.
-  await page.setViewportSize({ width: 1140, height: 844 })
+  await page.setViewportSize({ width: 1200, height: 844 })
   await expect(row.getByText('Usage unavailable')).toBeVisible()
   await expect(row.locator('.node-agents')).toBeVisible()
   const machines = page.getByRole('region', { name: 'Machines', exact: true })

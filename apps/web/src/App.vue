@@ -212,9 +212,21 @@ function trackConversationPointer(event: PointerEvent) {
   pointerOutsideConversation.value = !(event.target instanceof Element && event.target.closest('main, [data-fil-key]'))
 }
 
+const phoneQuery = window.matchMedia('(width <= 640px)')
+const phone = ref(phoneQuery.matches)
+// The agent of the new message on screen, on the home page or in a new conversation.
+const newMessageAgent = computed(() => route.path === '/' && phone.value ? undefined : conversationView.value?.newMessageAgent)
+
 async function newConversation(text: string, keyboard: boolean, query?: LocationQueryRaw) {
-  // Words given to a new task start it afresh; home otherwise keeps its unsent message and choices.
-  if (!query && (route.path.startsWith('/chats') || (text && route.path === '/')) && conversationView.value?.newConversation) {
+  // Words typed in the palette join the message already being prepared, with its files and choices.
+  if (!query && text && newMessageAgent.value) {
+    closeNewComposerDialogs()
+    conversationView.value?.addWords(text)
+    await conversationView.value?.focusNewComposer()
+    return
+  }
+
+  if (!query && route.path.startsWith('/chats') && conversationView.value?.newConversation) {
     closeNewComposerDialogs()
     return conversationView.value.newConversation(text)
   }
@@ -228,7 +240,7 @@ async function newConversation(text: string, keyboard: boolean, query?: Location
     if (!failure && text) {
       await nextTick()
       if (route.path === '/chats')
-        conversationView.value?.setDraft(text)
+        conversationView.value?.addWords(text)
     }
 
     return failure
@@ -240,7 +252,7 @@ async function newConversation(text: string, keyboard: boolean, query?: Location
     closeNewComposerDialogs()
     await nextTick()
     if (text && route.path === '/chats')
-      conversationView.value?.setDraft(text)
+      conversationView.value?.addWords(text)
     await conversationView.value?.focusNewComposer?.(duplicate && !!(query?.agent || query?.project))
   }
 
@@ -319,8 +331,6 @@ const workspaceLink = computed(() => {
 const sidebarBackLink = ref<HTMLAnchorElement>()
 const workspaceReturnFromKeyboard = ref(false)
 const pendingFilReturn = shallowRef<{ path: string, fallback: Element }>()
-const phoneQuery = window.matchMedia('(width <= 640px)')
-const phone = ref(phoneQuery.matches)
 provide(phoneLayoutKey, phone)
 const phoneFil = ref<HTMLElement>()
 const returningPhoneRow = ref<string>()
@@ -806,10 +816,14 @@ function key(event: KeyboardEvent) {
     void openNewConversation('', true, document.activeElement as HTMLElement | null)
   }
   else if (letter === 'r') {
-    const composer = document.querySelector<HTMLTextAreaElement>('.chat-composer textarea')
-    if (composer) {
+    // An open question has the composer's place.
+    const question = document.querySelector('.question-card')
+    const field = question
+      ? question.querySelector<HTMLElement>('input:checked') ?? question.querySelector<HTMLElement>('input, textarea')
+      : document.querySelector<HTMLElement>('.chat-composer textarea')
+    if (field) {
       event.preventDefault()
-      composer.focus()
+      field.focus()
     }
   }
 }
@@ -1156,6 +1170,7 @@ function submitSnooze() {
   <CommandPalette
     v-if="paletteOpen"
     :unread="unread"
+    :agent-id="newMessageAgent"
     @close="closePalette"
     @shortcuts="openShortcuts"
     @navigate="navigateWorkspace"

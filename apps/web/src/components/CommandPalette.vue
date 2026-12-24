@@ -50,7 +50,11 @@ import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 
 // Universal search with direct actions: conversations, agents, projects and skills.
-const props = defineProps<{ unread: FilItem[] }>()
+const props = defineProps<{
+  unread: FilItem[]
+  /** The agent of the message already being prepared, which receives the words given as a task. */
+  agentId?: string
+}>()
 const emit = defineEmits<{
   close: []
   shortcuts: []
@@ -77,7 +81,7 @@ type Command = {
   at?: number
 } & ({ to: string } | { create: string } | { createForAgent: string } | { run: () => void })
 
-const starting = computed(() => defaultAgent(state.usableAgents, state.agents))
+const starting = computed(() => props.agentId || defaultAgent(state.usableAgents, state.agents))
 const startingName = computed(() => starting.value === MAIN_AGENT_ID ? 'the main agent' : state.agents.find(agent => agent.id === starting.value)?.name ?? 'your agent')
 
 const actions = computed<Command[]>(() => {

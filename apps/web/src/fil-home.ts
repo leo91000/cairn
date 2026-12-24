@@ -116,13 +116,13 @@ export interface AgentStatus {
 /** What each agent is up to, the most pressing thing first: a question outranks work in progress. */
 export function agentStatuses(fil: Fil) {
   const statuses = new Map<string, AgentStatus>()
-  const say = (items: readonly FilItem[], kind: AgentStatus['kind'], label: (count: number) => string) => {
+  const say = (items: readonly FilItem[], kind: AgentStatus['kind'], label: (count: number, item: FilItem) => string) => {
     const counts = new Map<string, number>()
     for (const item of items)
       counts.set(item.agentKey, (counts.get(item.agentKey) ?? 0) + 1)
     for (const [agent, count] of counts) {
       if (!statuses.has(agent))
-        statuses.set(agent, { kind, label: label(count) })
+        statuses.set(agent, { kind, label: label(count, items.find(item => item.agentKey === agent)!) })
     }
   }
 
@@ -132,6 +132,7 @@ export function agentStatuses(fil: Fil) {
   say(of('failed'), 'failed', count => count === 1 ? '1 failed task' : `${count} failed tasks`)
   say(waiting.filter(item => item.kind === 'review' || item.kind === 'reconnect'), 'review', () => 'Blocked, needs you')
   say(fil.live, 'working', count => `At work on ${count} ${count === 1 ? 'task' : 'tasks'}`)
-  say(fil.waiting.filter(item => item.kind === 'waiting'), 'waiting', count => count === 1 ? '1 scheduled task' : `${count} scheduled tasks`)
+  say(fil.waiting.filter(item => item.held), 'waiting', (_, item) => item.subtitle)
+  say(fil.waiting.filter(item => item.kind === 'waiting' && !item.held), 'waiting', count => count === 1 ? '1 scheduled task' : `${count} scheduled tasks`)
   return statuses
 }

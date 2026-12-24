@@ -5,7 +5,7 @@
   "start_url": "/chats",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#0F0F14",
+  "background_color": "#13131A",
   "theme_color": "#14365A",
   "icons": [
     {

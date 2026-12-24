@@ -60,12 +60,12 @@ window.questionnaireHistory = (text: string) => {
   }]
 }
 
-window.questionnaireRaw = (fields: unknown) => {
+window.questionnaireRaw = (fields: unknown, status: ChatQuestion['status'] = 'pending') => {
   questions.value = [{
     id: 'question',
     chatId: 'chat',
     blocking: false,
-    status: 'pending',
+    status,
     source: 'cairn',
     createdAt: 1,
     fields: fields as ChatQuestion['fields'],
@@ -117,7 +117,7 @@ createApp({
 }).mount('#app')
 declare global {
   interface Window {
-    questionnaireRaw: (fields: unknown) => void
+    questionnaireRaw: (fields: unknown, status?: ChatQuestion['status']) => void
     questionnaireHistory: (text: string) => void
     questionnaire: (fields: unknown, chatId?: string) => void
     questionnaireAccess: (readOnly: boolean) => void

@@ -58,7 +58,7 @@ isolatedWorkspaceTest('agents distinguish a lost connection and a failed load fr
   firstList = false
   await expect(empty).toHaveCount(0)
   await page.evaluate(() => window.dispatchEvent(new Event('online')))
-  await expect(page.getByRole('link', { name: agent.name, exact: true })).toBeVisible()
+  await expect(page.getByRole('main').getByRole('link', { name: agent.name, exact: true })).toBeVisible()
 })
 
 isolatedWorkspaceTest('a schedule offers no projects until the selected agent’s access is known', async ({ page, workspace }) => {
@@ -130,7 +130,7 @@ isolatedWorkspaceTest('browser history between Agent profiles asks before discar
   await authenticateWorkspace(page)
   await expect(page.getByRole('heading', { name: first.name, level: 1 })).toBeVisible()
   await page.getByRole('link', { name: 'Back to agents' }).click()
-  await page.getByRole('link', { name: second.name, exact: true }).click()
+  await page.getByRole('main').getByRole('link', { name: second.name, exact: true }).click()
   await openAgentSection(page, 'Identity & instructions')
   const name = page.getByLabel('Name', { exact: true })
   await name.fill('Unsaved history draft')
@@ -467,7 +467,7 @@ test('an agent is created on its page and its access is inherited by a scheduled
   await expect(page.getByRole('heading', { name: 'Scoped reviewer', level: 1 })).toBeVisible()
   await page.getByRole('link', { name: 'Back to agents' }).click()
   await expect(page.locator('article').filter({ hasText: 'Scoped reviewer' })).toContainText('1 project · 1 node')
-  await expect(page.locator(`a[href$="/agents/${id}"]`).first()).toBeVisible()
+  await expect(page.getByRole('main').locator(`a[href$="/agents/${id}"]`).first()).toBeVisible()
   await page.goto(workspacePath(`/rules?agent=${id}`))
   await page.getByRole('button', { name: 'Schedule an agent' }).click()
   await expect(page.getByRole('combobox', { name: 'Agent', exact: true })).toHaveValue('Scoped reviewer')

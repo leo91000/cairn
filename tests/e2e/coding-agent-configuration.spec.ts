@@ -374,7 +374,7 @@ test('reset all replaces invalid form drafts and can save the engine defaults', 
   await expect.poll(async () => (await read(workspace)).document.trim()).toBe('')
 })
 
-test('Claude and OpenCode use their native JSON editors and reject unsupported options', async ({ page, workspace }) => {
+isolatedWorkspaceTest('Claude and OpenCode use their native JSON editors and reject unsupported options', async ({ page, workspace }) => {
   await save(workspace, '{"language":"French","spinnerTipsEnabled":false}\n', 'claude')
   await page.goto(workspacePath('/settings/coding-agents/claude'))
   await expect(page.getByLabel('Response language', { exact: true })).toHaveValue('French')

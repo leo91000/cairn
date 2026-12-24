@@ -420,22 +420,26 @@ onBeforeUnmount(() => fileQuery.removeEventListener('change', onFileResize))
 const fileBeside = ref(false)
 // A window that becomes too narrow shows the file alone, not under the panel's sheet.
 watch(docked, (fits) => {
-  if (!fits && fileBeside.value)
+  if (!fits && (fileBeside.value || activity.value?.filesOpen))
     panelOpen.value = false
 })
 let panelTrigger: HTMLElement | null = null
 
 function togglePanel(trigger: HTMLElement) {
   panelTrigger = trigger
-  if (sideOpen.value) {
-    sideQuestions.value?.close()
-    return
-  }
-
-  // A file covers the panel: the button brings the panel back in its place.
+  // A file covers what the side showed: the button brings that back in its place.
   const covered = fileBeside.value
   if (covered)
     activity.value?.closeFiles()
+
+  if (sideOpen.value) {
+    if (!covered)
+      sideQuestions.value?.close()
+    return
+  }
+
+  if (covered && openedSubagent.value)
+    return
 
   panelOpen.value = covered || !panelOpen.value
   openedSubagent.value = null
@@ -780,8 +784,13 @@ function startWith(pair: { agentId: string, projectId: string }) {
 
 const ideas = ['Explore this project', 'Review recent changes', 'Help me build…']
 
+// Words from elsewhere never replace a message being written.
+function addWords(text: string) {
+  draft.value = draft.value.trim() ? `${draft.value.trimEnd()}\n\n${text}` : text
+}
+
 function startFrom(idea: string) {
-  draft.value = idea
+  addWords(idea)
   textarea.value?.focus()
 }
 
@@ -1180,7 +1189,7 @@ function newConversation(text = '', { focus = true } = {}) {
       return
     loadDraft()
     if (text)
-      draft.value = text
+      addWords(text)
     if (focus)
       void focusNewComposer()
   })
@@ -1203,7 +1212,8 @@ const edgeSwipe = drawerSwipe((direction) => {
 defineExpose({
   newConversation,
   focusNewComposer,
-  setDraft: (text: string) => { draft.value = text },
+  newMessageAgent: computed(() => chatId.value || noAgent.value ? undefined : agentId.value || undefined),
+  addWords,
 })
 
 async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId: string, revision: string }) {
@@ -2088,7 +2098,7 @@ function key(event: KeyboardEvent) {
             ref="detailsButton"
             class="chat-float relative grid size-11 place-items-center"
             aria-label="Conversation panel"
-            :aria-expanded="(panelOpen && !fileBeside) || sideOpen"
+            :aria-expanded="(panelOpen || sideOpen) && !fileBeside"
             :aria-description="[liveStatus, files.length ? `Files: ${files.length}` : ''].filter(Boolean).join(' · ') || undefined"
             @click="togglePanel($event.currentTarget as HTMLElement)"
           >
@@ -2115,6 +2125,7 @@ function key(event: KeyboardEvent) {
         :reason="detail.sideQuestionReason"
         :provider="detail.provider"
         :docked="docked"
+        :covered="fileBeside"
         @back="backToPanel"
         @close="closePanel"
         @reveal="revealSideReply"
@@ -2132,6 +2143,7 @@ function key(event: KeyboardEvent) {
       </Transition>
       <aside
         v-if="subagentTeam && docked"
+        v-show="!fileBeside"
         ref="subagentActivity"
         class="absolute top-[68px] right-4 bottom-4 z-10 w-100 overflow-hidden rounded-[20px] border border-line bg-surface shadow-lg"
         aria-label="Subagent activity"
@@ -2329,7 +2341,7 @@ function key(event: KeyboardEvent) {
             :loading="catchingUp"
             :trimmed="0"
             :skills="skillNames"
-            :subagent-bar="!!overview?.home && panelOpen && subagentBar"
+            :subagent-bar="!!overview?.home && panelOpen && !fileBeside && subagentBar"
             :can-ask="!readOnly && !!detail?.canAskSideQuestion"
             :fork-sources="forkSources"
             :side-questions="sideQuestionCounts"
@@ -2540,6 +2552,7 @@ function key(event: KeyboardEvent) {
               v-show="!questionPlaced"
               ref="composerForm"
               class="chat-composer relative rounded-card border border-line bg-surface p-1 focus-within:border-focus-ring"
+              :class="{ 'z-10': centred }"
               @submit.prevent="send(editing ? editedMode : steers ? 'steer' : 'queue')"
               @dragenter.prevent="dragging++"
               @dragover.prevent

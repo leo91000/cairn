@@ -178,12 +178,13 @@ it('says the most pressing thing each agent is up to', () => {
   const statuses = agentStatuses(fil({
     forYou: [item('question', 'main'), item('failed', 'ops', { title: 'a' }), item('failed', 'ops', { title: 'b' }), item('unread', 'writer')],
     live: [item('running', 'main'), item('running', 'designer')],
-    waiting: [item('waiting', 'designer'), item('waiting', 'planner')],
+    waiting: [item('waiting', 'designer'), item('waiting', 'planner'), item('waiting', 'planner', { held: true, subtitle: 'Waiting for quota' }), item('waiting', 'reader', { held: true, subtitle: 'Waiting for quota' })],
   }))
   expect(Object.fromEntries([...statuses].map(([agent, status]) => [agent, status.label]))).toEqual({
     main: 'Asks you a question',
     ops: '2 failed tasks',
     designer: 'At work on 1 task',
-    planner: '1 scheduled task',
+    planner: 'Waiting for quota',
+    reader: 'Waiting for quota',
   })
 })

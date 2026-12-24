@@ -913,7 +913,7 @@ onBeforeUnmount(() => {
             :disabled="!!query"
             @click="toggleFilSection(section.key)"
           >
-            {{ section.label }}<span class="font-medium tabular-nums opacity-80">{{ section.count }}</span>
+            {{ section.label }}<span class="font-medium tabular-nums">{{ section.count }}</span>
             <Icon
               :name="section.collapsed ? ChevronRight : ChevronDown"
               :size="13"

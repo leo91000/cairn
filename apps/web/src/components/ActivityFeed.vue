@@ -1351,6 +1351,7 @@ defineExpose({
   loadOlder,
   openFiles: (id = '') => { artifactViewer.value = id },
   closeFiles: () => { artifactViewer.value = null },
+  filesOpen: computed(() => artifactViewer.value !== null),
   enterFullscreen,
   followLatest,
 })

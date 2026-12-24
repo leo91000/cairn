@@ -63,10 +63,24 @@ const id = useId()
 const card = ref<HTMLFormElement>()
 const banner = ref<HTMLButtonElement>()
 const step = ref(0)
+const announcement = ref('')
 const taken = computed(() => !!props.inline && open.value && !!question.value && !props.readOnly)
 watch(taken, value => emit('place', value), { immediate: true })
 // The page outlives this card: leaving the conversation gives the composer its place back.
 onBeforeUnmount(() => emit('place', false))
+// Answered from another device while the person was in it: the card goes, their place does not.
+watch(taken, (value) => {
+  if (value)
+    return
+
+  announcement.value = ''
+  if (focusedInCard()) {
+    void nextTick(() => {
+      if (document.activeElement === document.body)
+        emit('release')
+    })
+  }
+})
 watch(() => question.value?.id, () => step.value = 0)
 // In place of the composer the fields come one by one; a sheet scrolls through all of them.
 const shown = computed(() => fields.value ? props.inline ? fields.value.slice(step.value, step.value + 1) : fields.value : [])
@@ -132,6 +146,7 @@ watch([() => pending.value.map(item => item.id).join(), () => props.inline], (_,
 
   open.value = true
   unasked = true
+  void nextTick(() => announcement.value = taken.value ? `${props.agent || 'Your agent'} asks: ${question.value!.fields[0]?.title ?? ''}` : '')
   if (inField)
     void focusCard()
 }, { immediate: true })
@@ -350,6 +365,9 @@ async function withdraw() {
       </template>
     </div>
   </MotionCollapse>
+  <p class="sr-only" aria-live="polite">
+    {{ announcement }}
+  </p>
   <!-- In place of the composer: the question, its numbered choices, and room for other words. -->
   <form
     v-if="taken && question"

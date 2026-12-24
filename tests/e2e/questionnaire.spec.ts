@@ -227,6 +227,7 @@ test('in place of the composer a questionnaire goes one question at a time and c
 
   const card = page.getByRole('form', { name: 'Designer asks' })
   await expect(card).toBeVisible()
+  await expect(page.locator('[aria-live="polite"]').filter({ hasText: 'Designer asks: Which title?' })).toHaveCount(1)
   await expect(card).toContainText('1 of 2')
   // It opened by itself: the focus stays where it was.
   await expect(page.locator('body')).toBeFocused()
@@ -317,6 +318,10 @@ test('a question opened from a link takes the focus', async ({ page }) => {
     window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
   })
   await expect(page.getByRole('form', { name: 'Designer asks' }).getByRole('textbox', { name: 'Your answer', exact: true })).toBeFocused()
+
+  // Answered from another device meanwhile: the person stays where they were writing.
+  await page.evaluate(() => window.questionnaireRaw([], 'answered'))
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
 })
 
 test('sending from the keyboard keeps the focus on a refusal and returns it to the composer once accepted', async ({ page }) => {

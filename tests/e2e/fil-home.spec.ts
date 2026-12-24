@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test'
 import type { Workspace } from './fixtures'
+import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -122,12 +122,15 @@ test('the home page says when all is balanced and starts again with a recent pai
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
 })
 
-test('home keeps its choices across a narrow window, and words given from the palette start afresh', async ({ page, workspace }) => {
+test('home keeps its message and choices across a narrow window and adds the words given from the palette', async ({ page, workspace }) => {
   workspace.service.agent({ name: 'Ops' })
   await page.setViewportSize({ width: 1280, height: 800 })
   await openHome(page)
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
-  await expect(message).toBeVisible()
+  await message.fill('Before the release:')
+  await page.getByLabel('Attach files', { exact: true }).setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes') })
+  const file = page.locator('.chat-composer').getByText('notes.txt')
+  await expect(file).toBeVisible()
   await chooseTarget(page, 'Agent', 'Ops')
   await expectTarget(page, 'Agent', 'Ops')
 
@@ -136,15 +139,16 @@ test('home keeps its choices across a narrow window, and words given from the pa
   await expect(message).toBeHidden()
   await page.setViewportSize({ width: 1280, height: 800 })
   await expectTarget(page, 'Agent', 'Ops')
+  await expect(message).toHaveValue('Before the release:')
+  await expect(file).toBeVisible()
 
   await page.keyboard.press('Control+k')
   await page.getByRole('dialog', { name: 'Search and commands' }).getByRole('combobox').fill('Sort the inbox')
-  const give = page.getByRole('option', { name: /^Give “Sort the inbox” to / })
-  const agent = (await workspace.api('/api/agents')).find((item: { id: string }) => item.id === MAIN_AGENT_ID).name
-  expect(agent).not.toBe('Ops')
-  await give.click()
-  await expect(message).toHaveValue('Sort the inbox')
-  await expectTarget(page, 'Agent', agent)
+  await page.getByRole('option', { name: /^Give “Sort the inbox” to Ops/ }).click()
+  await expect(message).toHaveValue('Before the release:\n\nSort the inbox')
+  await expect(message).toBeFocused()
+  await expect(file).toBeVisible()
+  await expectTarget(page, 'Agent', 'Ops')
 })
 
 test('what comes next follows the server once a run has passed', async ({ page, workspace }) => {
