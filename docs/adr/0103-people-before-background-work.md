@@ -101,9 +101,11 @@ and tries again after 30 seconds.
 - While people occupy no more than the reserve, a message starts without waiting for
   a background turn to end. Beyond it, people wait for the next slot that any turn
   frees, first come first served. A long turn started by a person counts as such.
-- That bound has two exceptions, where background work can hold the reserve: turns
-  close to their deadline, and overdue turns within their guaranteed share. A person
-  who writes during such a turn waits for a slot like beyond the reserve.
+- Background work can still hold the reserve, and a person who writes then waits as
+  beyond it. Turns close to their deadline and overdue turns within their guaranteed
+  share may take it. Work that took a slot for a person also keeps it when no person
+  waits for it any more, for example while its environment waits for a job and during the
+  continuation that follows. Taking the slot back would interrupt that work.
 - `list_nodes` counts reserved slots as available, since a conversation may answer a
   person. Its descriptions tell agents that background work normally cannot use them.
 - A turn that gives up its slot to change accounts keeps its place, but its wait starts

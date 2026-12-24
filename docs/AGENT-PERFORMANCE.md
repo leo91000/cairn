@@ -409,9 +409,10 @@ observational; it does not send test messages or resume production conversations
 `wait_ms`, with its `class`: `person` or `background`
 ([ADR-0103](adr/0103-people-before-background-work.md)). The wait starts when the turn
 enters the queue, or gives up its slot to change accounts. It includes the delay before
-an automatic retry and the time spent waiting for an account and preparing the workspace
-before the slot is reserved. It excludes starting the environment. Each reservation is
-one event, so a turn prepared again has several. Turns that continue in an environment
+an automatic retry and the time spent waiting for an account and preparing the
+workspace. An agent whose backend is chosen automatically can reserve its slot before
+that preparation, which is still counted. It excludes starting the environment. Each
+admission is one event, so a turn prepared again has several. Turns that continue in an environment
 already running take no new slot and are not recorded, nor are host processes in
 development.
 
