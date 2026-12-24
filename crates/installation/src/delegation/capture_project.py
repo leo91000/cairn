@@ -220,14 +220,29 @@ def refuses_extras(paths):
     return ignored.returncode != 1
 
 
+def shallow_roots(head):
+    # Other fetched branches are private. Only preserve boundaries reached by
+    # the exact revision sent to pack-objects. Never fetch from workload config.
+    if git(["rev-parse", "--is-shallow-repository"]).strip() == b"false":
+        return b""
+    with os.fdopen(os.open(".git/shallow", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            fail(22)
+        data = f.read(MAX_GIT_OUTPUT + 1)
+    if len(data) > MAX_GIT_OUTPUT:
+        fail(28)
+    boundaries = set(data.splitlines())
+    roots = git(["rev-list", "--max-parents=0", head.decode("ascii"), "--"])
+    return b"".join(sha + b"\n" for sha in roots.splitlines() if sha in boundaries)
+
+
 def capture(root, destination, selected):
     if git(["rev-parse", "--git-common-dir"]).strip() != b".git":
-        fail(22)
-    if git(["rev-parse", "--is-shallow-repository"]).strip() != b"false":
         fail(22)
     head = git(["rev-parse", "--verify", "HEAD^{commit}"]).strip()
     if not re.fullmatch(rb"(?:[a-f0-9]{40}|[a-f0-9]{64})", head):
         fail(22)
+    shallow = shallow_roots(head)
     index = resolved_index(head)
     paths = set()
     objects = {head}
@@ -271,7 +286,9 @@ def capture(root, destination, selected):
             archive.writestr("head", head)
             staged = b"\0".join(kept) + b"\0" if kept else b""
             archive.writestr("index", staged)
-            snapshot.remaining -= len(head) + len(staged)
+            if shallow:
+                archive.writestr("shallow", shallow)
+            snapshot.remaining -= len(head) + len(staged) + len(shallow)
             # Revision and staged objects only. Never copy refs, reflogs,
             # alternates, hooks, configs, or the Git object store directory.
             with subprocess.Popen(
@@ -295,7 +312,7 @@ def capture(root, destination, selected):
                 fail(23)
             if git(["rev-parse", "--verify", "HEAD^{commit}"]).strip() != head:
                 fail(24)
-            if resolved_index(head) != index:
+            if resolved_index(head) != index or shallow_roots(head) != shallow:
                 fail(24)
             # Ignore rules can change independently of the Git index. Verify
             # them after collection and before comparing captured file metadata.

@@ -194,6 +194,13 @@ pub(crate) async fn checkout(
         return Ok(Checkout::Unavailable);
     };
     let origin_hash = blake3::hash(origin.as_bytes()).to_hex().to_string();
+    let remote = incremental::Remote {
+        config,
+        credentials,
+        project,
+        origin: &origin,
+        revision: &revision,
+    };
     let hit = async {
         let lookup = || open_published(config, project, &revision, Some(&origin_hash));
         if let Some(hit) = lookup().await? {
@@ -220,6 +227,7 @@ pub(crate) async fn checkout(
         };
         match provided.await {
             Ok(checkout) => {
+                remote.check_origin().await?;
                 recheck().await?;
                 return Ok(checkout);
             }
@@ -242,10 +250,27 @@ pub(crate) async fn checkout(
             }
         }
     }
-    crate::project_git::clone_authorized(source, target, project, config, credentials, recheck)
-        .await?;
+    let previous = latest(config, project).await.unwrap_or_default();
+    Box::pin(remote.checkout(target, previous.as_ref(), recheck)).await?;
     recheck().await?;
     let actual = crate::project_git::revision(target, config).await?;
+    // A concurrent push between lookup and clone is fine only if the remote
+    // confirms the new tip under the same authorization and origin.
+    if actual != revision
+        && crate::project_git::remote_revision_authorized(
+            source,
+            project,
+            config,
+            credentials,
+            recheck,
+        )
+        .await?
+            != Some((actual.clone(), origin))
+    {
+        return Err(Error::conflict(
+            "Project branch moved during checkout. Retry the run.",
+        ));
+    }
     recheck().await?;
     if let Err(error) = build_authorized(config, project, target, &actual, authorization).await {
         tracing::warn!(
@@ -543,15 +568,15 @@ enum Refreshed {
     Published,
     /// The build produced nothing to offer: too large, or no spare room.
     Unfit,
-    /// The remote, the project, its access or its offer changed meanwhile, so
-    /// nothing was published. The project needs another look.
+    /// The remote or the offer changed meanwhile, so nothing was published. The
+    /// project needs another look.
     Moved,
 }
 
-/// The Git credentials for a project some agent may use, if any still may.
-async fn fetch_credentials(s: &Service, project: &Value) -> Result<Option<Vec<GitAccess>>> {
+async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Result<Refreshed> {
+    let capacity = state.capacity;
     if project["sourceMode"] == "local" {
-        return Ok(None);
+        return Ok(Refreshed::Settled);
     }
     let agents = s.store.agent_snapshots().await?;
     let Some(agent) = agents.iter().find(|agent| {
@@ -560,55 +585,24 @@ async fn fetch_credentials(s: &Service, project: &Value) -> Result<Option<Vec<Gi
             text(project, "id"),
         )
     }) else {
-        return Ok(None);
-    };
-    crate::plugins::run_credentials::fetch(s, Some(text(agent, "id")), project)
-        .await
-        .map(Some)
-}
-
-/// Whether the project keeps the identity its archive was built for.
-async fn registered(s: &Service, project: &Value) -> Result<bool> {
-    let Some(current) = s.store.project(text(project, "id")).await? else {
-        return Ok(false);
-    };
-    let current = serde_json::to_value(current)?;
-    Ok(current["sourceMode"] == project["sourceMode"] && key(&current) == key(project))
-}
-
-/// A clone and pack can take minutes. Before offering the result, ask the remote
-/// again with the credentials that are valid now.
-async fn still_current(
-    s: &Service,
-    project: &Value,
-    built_revision: &str,
-    built_origin: &str,
-) -> Result<bool> {
-    if !registered(s, project).await? {
-        return Ok(false);
-    }
-    let Some(credentials) = fetch_credentials(s, project).await? else {
-        return Ok(false);
-    };
-    let source = Path::new(text(project, "path"));
-    let remote =
-        crate::project_git::refresh_target(source, project, &s.config, &credentials).await?;
-    Ok(matches!(
-        remote,
-        RefreshTarget::Remote { revision, origin }
-            if revision == built_revision && origin == built_origin
-    ))
-}
-
-async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Result<Refreshed> {
-    let capacity = state.capacity;
-    let Some(credentials) = fetch_credentials(s, project).await? else {
         return Ok(Refreshed::Settled);
     };
+    let (credentials, authorization) =
+        crate::plugins::run_credentials::for_refresh(s, agent, project).await?;
+    let recheck = || authorization.recheck();
 
     let source = Path::new(text(project, "path"));
     let mut previous = latest(&s.config, project).await?;
-    let remote = crate::project_git::refresh_target(source, project, &s.config, &credentials).await;
+    let mut retired = None;
+    let remote = crate::project_git::refresh_target(
+        source,
+        project,
+        &s.config,
+        &credentials,
+        &authorization,
+    )
+    .await;
+    recheck().await?;
     let hash_origin = |origin: &str| blake3::hash(origin.as_bytes()).to_hex().to_string();
 
     let data = &s.config.data_dir;
@@ -657,7 +651,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
                 return Ok(Refreshed::Moved);
             }
             tokio::fs::remove_file(&index).await?;
-            previous = None;
+            retired = previous.take();
             state.free = None;
         }
     }
@@ -699,13 +693,20 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
     crate::skills::private_dir(&root).await?;
     let temporary = tempfile::tempdir_in(root)?;
     let target = temporary.path().join("repository");
-    crate::project_git::clone(source, &target, project, &s.config, &credentials).await?;
-    // The branch may have moved since the lookup. The clone is what gets packed.
-    let revision = crate::project_git::revision(&target, &s.config).await?;
-    if crate::project_git::origin(&target, &s.config)
-        .await
-        .as_ref()
-        != Some(&origin)
+    let remote = incremental::Remote {
+        config: &s.config,
+        credentials: &credentials,
+        project,
+        origin: &origin,
+        revision: &revision,
+    };
+    Box::pin(remote.checkout(&target, retired.as_ref(), recheck)).await?;
+    recheck().await?;
+    if crate::project_git::revision(&target, &s.config).await? != revision
+        || crate::project_git::origin(&target, &s.config)
+            .await
+            .as_ref()
+            != Some(&origin)
     {
         return Ok(Refreshed::Moved);
     }
@@ -729,6 +730,20 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
     };
     let (hash, bytes) = fingerprint(temp.reopen()?).await?;
     let contents = seed::contents(temp.reopen()?).await?;
+    // Background packing can outlast the branch or a change of remote.
+    let confirmed = crate::project_git::refresh_target(
+        source,
+        project,
+        &s.config,
+        &credentials,
+        &authorization,
+    )
+    .await?;
+    if !matches!(confirmed, RefreshTarget::Remote { revision: tip, origin: url } if tip == revision && url == origin)
+    {
+        return Ok(Refreshed::Moved);
+    }
+
     let descriptor = Archive {
         project_id: text(project, "id").into(),
         revision,
@@ -739,10 +754,6 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         logical_bytes,
     };
     descriptor.validate()?;
-
-    if !still_current(s, project, &descriptor.revision, &origin).await? {
-        return Ok(Refreshed::Moved);
-    }
 
     let _guard = lock().lock().await;
     let offered = latest(&s.config, project).await?;
@@ -758,10 +769,6 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
             Refreshed::Moved
         });
     }
-    // The wait for the lock can outlast an edit or a deletion.
-    if !registered(s, project).await? {
-        return Ok(Refreshed::Moved);
-    }
 
     // Repacking an immutable run seed can restore the exact same hash
     // without changing its descriptor while a fresh clone is being packed.
@@ -771,6 +778,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         return Ok(Refreshed::Settled);
     }
 
+    recheck().await?;
     let (keep, available) = residents(s, capacity).await?;
     state.free = Some(available);
     let resident = bytes <= available;
@@ -786,6 +794,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         archive: descriptor,
         contents: Some(contents),
     };
+    recheck().await?;
     crate::native::atomic_write(&index, &serde_json::to_vec(&recorded)?).await?;
     Ok(if resident {
         Refreshed::Published
@@ -1125,6 +1134,216 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn moving_tips_reuse_verified_objects_without_retaining_deleted_files_or_private_edits() {
+        use incremental::{Remote, Transfer};
+        use rand::{RngCore, SeedableRng};
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let project = repository(&s, &path, 8).await;
+        let mut bytes = vec![0; 9 * 1024 * 1024];
+        rand::rngs::StdRng::seed_from_u64(42).fill_bytes(&mut bytes);
+        std::fs::write(path.join("large"), &bytes).unwrap();
+        git(&path, &["add", "large"]);
+        git(&path, &["commit", "-m", "large tree"]);
+
+        let first = root.path().join("first");
+        checkout_tree(&path, &first, &project, &s.config)
+            .await
+            .unwrap();
+        let base = latest(&s.config, &project).await.unwrap().unwrap();
+        git(&path, &["tag", "previous"]);
+        let deleted = crate::project_git::git(
+            &s.config,
+            &[],
+            &["-C", first.to_str().unwrap(), "rev-parse", "HEAD:binary"],
+        )
+        .await
+        .unwrap();
+        std::fs::write(first.join("large"), b"private").unwrap();
+        git(&path, &["rm", "binary"]);
+        git(&path, &["commit", "-m", "small change"]);
+        git(&path, &["commit", "--allow-empty", "-m", "another change"]);
+        git(&path, &["tag", "current"]);
+        let next = crate::project_git::revision(&path, &s.config)
+            .await
+            .unwrap();
+        let remote = Remote {
+            config: &s.config,
+            project: &project,
+            credentials: &[],
+            origin: path.to_str().unwrap(),
+            revision: &next,
+        };
+        let allow = || std::future::ready(Ok(()));
+        std::fs::create_dir_all(&s.config.home).unwrap();
+        std::fs::write(
+            s.config.home.join(".gitconfig"),
+            "[fetch]\nprune = true\npruneTags = true\n",
+        )
+        .unwrap();
+        let target = root.path().join("target");
+        let transfer = remote.checkout(&target, Some(&base), allow).await.unwrap();
+        assert_eq!(transfer, Transfer::Reused);
+        assert_eq!(std::fs::read(target.join("large")).unwrap(), bytes);
+        assert!(!target.join("binary").exists());
+        assert_eq!(
+            crate::project_git::revision(&target, &s.config)
+                .await
+                .unwrap(),
+            next
+        );
+        git(&target, &["fsck", "--full"]);
+        git(&target, &["diff", "--exit-code", "@{u}"]);
+        for object in [&base.revision, &deleted] {
+            assert!(
+                !std::process::Command::new("git")
+                    .current_dir(&target)
+                    .args(["cat-file", "-e", object])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let denied = root.path().join("denied");
+        let calls = std::cell::Cell::new(0);
+        let revoked = || {
+            calls.set(calls.get() + 1);
+            std::future::ready(if calls.get() > 1 {
+                Err(Error::forbidden("Revoked during pack reuse"))
+            } else {
+                Ok(())
+            })
+        };
+        assert_eq!(
+            remote
+                .checkout(&denied, Some(&base), revoked)
+                .await
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert!(!denied.exists());
+
+        // Unlike protocol v2, v0 advertises the default branch to a
+        // single-branch clone even when the branch was named explicitly.
+        std::fs::write(
+            s.config.home.join(".gitconfig"),
+            "[protocol]\nversion = 0\n[clone]\ndefaultRemoteName = upstream\n",
+        )
+        .unwrap();
+        let mut replaced = base.clone();
+        replaced.origin_hash = Some("0".repeat(64));
+        let other = root.path().join("other");
+        assert_eq!(
+            remote
+                .checkout(&other, Some(&replaced), allow)
+                .await
+                .unwrap(),
+            Transfer::Cloned
+        );
+
+        // Fresh and reused seeds must expose the same refs and follow tags
+        // normally on the agent's next fetch.
+        let mut refs = Vec::new();
+        for checkout in [&other, &target] {
+            refs.push(
+                crate::project_git::git(
+                    &s.config,
+                    &[],
+                    &[
+                        "-C",
+                        checkout.to_str().unwrap(),
+                        "for-each-ref",
+                        "--format=%(refname)",
+                    ],
+                )
+                .await
+                .unwrap(),
+            );
+            git(checkout, &["fetch", "origin"]);
+            git(checkout, &["show-ref", "--verify", "refs/tags/current"]);
+        }
+        assert_eq!(refs[0], refs[1]);
+        assert!(refs[0].contains("refs/remotes/origin/main"));
+        assert!(!refs[0].contains("refs/tags/"));
+
+        let zip = base.path(&s.config.data_dir);
+        let mut damaged = std::fs::read(&zip).unwrap();
+        damaged[0] ^= 1;
+        std::fs::write(&zip, damaged).unwrap();
+        let fallback = root.path().join("fallback");
+        assert_eq!(
+            remote
+                .checkout(&fallback, Some(&base), allow)
+                .await
+                .unwrap(),
+            Transfer::Cloned
+        );
+        assert_eq!(
+            crate::project_git::revision(&fallback, &s.config)
+                .await
+                .unwrap(),
+            next
+        );
+        assert_eq!(std::fs::read(first.join("large")).unwrap(), b"private");
+        git(&target, &["fetch", "--unshallow", "origin"]);
+        git(&target, &["cat-file", "-e", &deleted]);
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn checkout_rejects_an_origin_replaced_after_resolution_at_the_same_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let project = repository(&s, &path, 10).await;
+        let (revision, origin) =
+            crate::project_git::remote_revision_authorized(&path, &project, &s.config, &[], || {
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let remote = incremental::Remote {
+            config: &s.config,
+            project: &project,
+            credentials: &[],
+            origin: &origin,
+            revision: &revision,
+        };
+        let mirror = root.path().join("mirror");
+        git(&path, &["clone", "--bare", ".", mirror.to_str().unwrap()]);
+        git(
+            &path,
+            &["remote", "set-url", "origin", mirror.to_str().unwrap()],
+        );
+        let target = root.path().join("target");
+        let result = remote
+            .checkout(&target, None, || std::future::ready(Ok(())))
+            .await;
+        assert_eq!(result.unwrap_err().status, 409);
+        assert!(!target.exists());
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_a_replaced_project_before_publishing() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let mut project = repository(&s, &path, 9).await;
+        project["revision"] = "stale".into();
+        let mut state = Maintenance::new(CACHE_BYTES);
+        assert_eq!(
+            refresh(&s, &project, &mut state).await.unwrap_err().status,
+            403
+        );
+        assert!(latest(&s.config, &project).await.unwrap().is_none());
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
     async fn missing_branch_releases_space_without_allowing_stale_checkout() {
         let root = tempfile::tempdir().unwrap();
         let s = service(&root).await;
@@ -1187,6 +1406,30 @@ mod tests {
         git(&path, &["commit", "--allow-empty", "-m", "move"]);
         refresh(&s, &project, &mut state).await.unwrap();
         assert!(staging.exists());
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn maintenance_drops_a_tip_that_moved_while_packing() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let project = repository(&s, &path, 12).await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut state = Maintenance::new(CACHE_BYTES);
+        state.packing = Some(barrier.clone());
+        let push = async {
+            barrier.wait().await;
+            git(&path, &["commit", "--allow-empty", "-m", "move"]);
+            barrier.wait().await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(refresh(&s, &project, &mut state), push)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(latest(&s.config, &project).await.unwrap().is_none());
         s.shutdown.cancel();
     }
 
@@ -1285,7 +1528,11 @@ mod tests {
             })
             .await
             .unwrap();
-            assert_eq!(result.unwrap(), Refreshed::Moved, "{change}");
+            // An edit ends the authorization the build started with.
+            match change {
+                "push" | "older" | "origin" => assert_eq!(result.unwrap(), Refreshed::Moved),
+                _ => assert_eq!(result.unwrap_err().status, 403, "{change}"),
+            }
             let offered = latest(&s.config, &project).await.unwrap();
             let expected = (change == "older").then_some(&old);
             assert_eq!(
