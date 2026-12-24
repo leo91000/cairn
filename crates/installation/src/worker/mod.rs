@@ -337,9 +337,13 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             let returned = resting
                 && saved.turn_pending == Some(true)
                 && matches!(current.status, RunStatus::Queued | RunStatus::Running);
+            let running = current.status == RunStatus::Running;
+            // The unfinished turn took an idle environment. Nothing else ran there.
+            let took_idle = (running || current.status == RunStatus::Queued)
+                && idle::took(db, &id, &db.run(&id)?.unwrap_or_default())?;
             // Like a turn started in a new environment, it has no hold to inherit.
             let received_after_idle =
-                current.status == RunStatus::Running && saved.idle_input_acknowledged();
+                took_idle && saved.native_resume.is_none() && saved.native_history.is_none();
             if (closing && queued_turn) || returned || received_after_idle {
                 // The accepted fresh turn already owns its own input boundary.
                 saved.retired_environment_deadline = None;
@@ -438,11 +442,9 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             } else {
                 RunStatus::Waiting
             };
-            // Nothing but this turn ran in the idle environment it took.
-            let took_idle = current.status == RunStatus::Running && idle::took(db, &id, message)?;
-            if took_idle {
+            if took_idle && running {
                 db.event(&id, &EventKind::Status, RECOVERING, None)?;
-            } else if !resting {
+            } else if !took_idle && !resting {
                 db.event(&id, &EventKind::Status,
                     "Background work was interrupted by a manager restart; the old environment will be stopped before resuming.", None)?;
             }
@@ -451,7 +453,7 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 crate::runs::RunChanges {
                     status: Some(status),
                     recovery_pending: Some(true),
-                    account_wait_reason: (took_idle && status == RunStatus::Queued)
+                    account_wait_reason: (took_idle && running && status == RunStatus::Queued)
                         .then(|| Some(format!("{RECOVERING}."))),
                     ..Default::default()
                 },

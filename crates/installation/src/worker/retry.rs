@@ -101,11 +101,7 @@ pub(super) fn schedule_in(
     let native_preparation = match current.native_resume {
         // Only an idle environment was left to continue, and no engine ever
         // received the message: its next start is an ordinary one.
-        Some(_)
-            if confirmed_unsent && super::idle::took(db, id, current.launched_turn.as_deref())? =>
-        {
-            None
-        }
+        Some(_) if confirmed_unsent && super::idle::took(db, id, boundary)? => None,
         Some(super::checkpoint::NativeResume::Dispatched {
             deadline: Some(deadline),
         }) if cause.startup => Some(super::checkpoint::NativeResume::Preparing { deadline }),

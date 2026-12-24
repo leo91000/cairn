@@ -352,9 +352,9 @@ pub(super) fn hand_over(db: &Db<'_>, id: &str, message: &str) -> Result<()> {
     db.set(&marker(id), &json!({ "message": message }), None)
 }
 
-/// Whether `message` took an idle environment.
-pub(super) fn took(db: &Db<'_>, id: &str, message: Option<&str>) -> Result<bool> {
-    let Some(message) = message else {
+/// Whether the current message of `run` took an idle environment.
+pub(super) fn took(db: &Db<'_>, id: &str, run: &Value) -> Result<bool> {
+    let Some(message) = run["chatExecution"]["messageId"].as_str() else {
         return Ok(false);
     };
     Ok(db

@@ -658,6 +658,7 @@ enum Ending {
     ProviderError,
     Stop,
     Restart,
+    Shutdown,
     Maintenance,
 }
 
@@ -671,6 +672,7 @@ async fn a_confirmed_message_follows_the_rules_of_a_new_environment() {
         Ending::ProviderError,
         Ending::Stop,
         Ending::Restart,
+        Ending::Shutdown,
         Ending::Maintenance,
     ] {
         for confirmed in [true, false] {
@@ -768,8 +770,16 @@ async fn check_ending(ending: Ending, confirmed: bool) {
                 .unwrap();
             assert_eq!(retried, confirmed, "{case}");
         }
-        Ending::Restart => {
-            service.worker.initialize(service).await.unwrap();
+        Ending::Restart | Ending::Shutdown => {
+            let shutdown = matches!(ending, Ending::Shutdown);
+            if shutdown {
+                service.shutdown.cancel();
+                let error = Error::conflict("Worker is restarting");
+                fixture.record_failure(&error).await;
+                assert_eq!(fixture.status().await, RunStatus::Queued, "{case}");
+            }
+            let restart = |db: &mut crate::store::Db<'_>| crate::worker::restore_after_restart(db);
+            service.store.transaction(restart).await.unwrap();
             let saved = RunCheckpoint::load(&service.store, &id)
                 .await
                 .unwrap()
@@ -789,11 +799,14 @@ async fn check_ending(ending: Ending, confirmed: bool) {
                 .read(move |db| db.events_before(&chat, i64::MAX));
             let (events, _) = events.await.unwrap();
             let recovering = "Recovering after worker restart";
-            let last = events.last().unwrap();
-            assert_eq!(last.text, recovering, "{case}");
+            let last = &events.last().unwrap().text;
+            assert!(!last.starts_with("Background work"), "{case}: {last}");
+            assert_eq!(last == recovering, !shutdown, "{case}: {last}");
             let run = service.store.run_state(&id).await.unwrap();
             assert_eq!(run.status, RunStatus::Queued, "{case}");
-            assert_eq!(run.account_wait_reason, Some(format!("{recovering}.")));
+            if !shutdown {
+                assert_eq!(run.account_wait_reason, Some(format!("{recovering}.")));
+            }
         }
         Ending::Maintenance => {
             let run = service.store.run(&id).await.unwrap();
