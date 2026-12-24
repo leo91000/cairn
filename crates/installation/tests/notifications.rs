@@ -135,9 +135,10 @@ async fn malformed_outbox_questions_are_discarded() {
     let mut old = s.store.kv(&key).await.unwrap().unwrap();
     old.as_object_mut().unwrap().remove("questionRecipients");
     s.store.set(&key, old, None).await.unwrap();
-    let pending = cairn_installation::notifications::pending(&s, HashSet::new(), String::new(), 4)
-        .await
-        .unwrap();
+    let pending =
+        cairn_installation::notifications::pending(&s, HashSet::new(), String::new(), 4, true)
+            .await
+            .unwrap();
     assert!(pending.is_empty());
     assert!(s.store.kv(&key).await.unwrap().is_none());
 }

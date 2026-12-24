@@ -26,5 +26,7 @@ class NativePushTest : NativePushCases() {
     fun allInstallationsAndRevocation() =
         bothInstallationsNotifyButRemovedMembersAndLoggedOutDevicesDoNot()
 
+    @Test fun chatNotifications() = chatNotificationsSayWhatHappenedAndOfferAnAnswer()
+
     @Test fun ruleBudgetAlerts() = ruleBudgetAlertsReachTheirCreatorWithoutAConversation()
 }

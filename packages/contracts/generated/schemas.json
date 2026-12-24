@@ -1171,6 +1171,13 @@
           "default": "",
           "type": "string"
         },
+        "answersHeld": {
+          "description": "A Stop holds the answers still queued: unlike others, they start nothing while paused.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "canAskSideQuestion": {
           "default": false,
           "description": "The running reply's coding agent can answer a side question now.",
@@ -3383,6 +3390,15 @@
             }
           ],
           "default": null
+        },
+        "turnStartedAt": {
+          "default": null,
+          "description": "When the last turn started, where `startedAt` is the start of the first one. Absent for\nthat first turn.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "turnTiming": {
           "anyOf": [
@@ -14190,6 +14206,15 @@
           ],
           "default": null
         },
+        "turnStartedAt": {
+          "default": null,
+          "description": "When the last turn started, where `startedAt` is the start of the first one. Absent for\nthat first turn.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "turnTiming": {
           "anyOf": [
             {
@@ -14258,6 +14283,7 @@
         "capacityWaitUntil",
         "retry",
         "requestedBy",
+        "turnStartedAt",
         "snapshot",
         "isolated",
         "workspaces",
