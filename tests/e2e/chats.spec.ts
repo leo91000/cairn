@@ -438,6 +438,33 @@ for (const entry of ['command', 'workspace link', 'search draft'] as const) {
   })
 }
 
+test('home is ready for new work while a message still leaves another conversation', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await useRelayForHttpMocks(page)
+  const release = Promise.withResolvers<void>()
+  await page.route(/\/chats\/[^/]+\/messages$/, async (route) => {
+    await release.promise
+    await route.continue()
+  })
+  try {
+    await page.goto(workspacePath(`/chats/${chat.id}`))
+    await authenticateWorkspace(page)
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    await composer.fill('Slow to leave')
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'Sending…', exact: true })).toBeVisible()
+
+    await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Fil', exact: true }).click()
+    await expect(page.getByRole('heading', { name: /^(What are we building\?|All balanced)$/, level: 1 })).toBeVisible()
+    await composer.fill('Other work')
+    await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled()
+    await expect(page.getByRole('button', { name: /^Agent: / })).toBeEnabled()
+  }
+  finally {
+    release.resolve()
+  }
+})
+
 for (const change of ['a new conversation', 'another agent'] as const) {
   test(`${change} from the home page leaves an uncertain first message behind`, async ({ page, workspace }) => {
     const ops = workspace.service.agent({ name: 'Apart' })
@@ -467,6 +494,14 @@ for (const change of ['a new conversation', 'another agent'] as const) {
     }
     else {
       await chooseTarget(page, 'Agent', 'Apart')
+      // New words would start apart, with the usual agent: the search names that one.
+      await page.keyboard.press('Control+k')
+      const search = page.getByRole('dialog', { name: 'Search and commands', exact: true })
+      await search.getByRole('combobox').fill('Something else')
+      await expect(search.getByRole('option', { name: /^Give “Something else” to the main agent/ })).toBeVisible()
+      await page.keyboard.press('Escape')
+      await page.keyboard.press('Escape')
+      await expect(search).toHaveCount(0)
     }
 
     await page.getByRole('button', { name: 'Send', exact: true }).click()

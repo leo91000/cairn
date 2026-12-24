@@ -1045,11 +1045,14 @@ test('exclusive reservation is granted per node from the agent page once the age
   await expect(exclusive).not.toBeChecked()
   await run.check()
   await exclusive.check()
+  // Beside the lists, the page is much narrower than the window: the names keep their room.
+  const nodeName = page.getByRole('listitem', { name: 'gpu-box' }).getByText('gpu-box', { exact: true })
   for (const colorScheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme })
-    for (const width of [1440, 390, 320]) {
+    for (const width of [1440, 1280, 390, 320]) {
       await page.setViewportSize({ width, height: 900 })
       await expectSingleScroll(page)
+      expect((await nodeName.boundingBox())!.width).toBeGreaterThan(120)
       await page.screenshot({ path: testInfo.outputPath(`agent-nodes-${colorScheme}-${width}.png`), fullPage: true, animations: 'disabled' })
     }
   }

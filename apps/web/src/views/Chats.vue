@@ -981,7 +981,7 @@ const projects = computed(() => [{
   label: 'All authorized projects',
 }, ...state.projects.filter(project => selectedAgent.value?.access.projects === null || selectedAgent.value?.access.projects.includes(project.id)).map(project => ({ value: project.id, label: project.name }))])
 const draftScope = captureWorkspaceDraftScope(state.accountId, state.installationId, state.installationSlug)
-let createdChat: Chat | undefined
+const createdChat = shallowRef<Chat>()
 let draftKey = ''
 let restoringDraft = false
 let draftEdited = false
@@ -1077,7 +1077,7 @@ watch([draftAccess, agents], ([usable]) => {
     waitingForDraftAgent = false
 })
 watch([selectedChatId, resolvedChatSlug], ([id]) => {
-  loadDraft({ keepPlanning: !!createdChat && (id === createdChat.id || chatId.value === createdChat.slug) })
+  loadDraft({ keepPlanning: !!createdChat.value && (id === createdChat.value.id || chatId.value === createdChat.value.slug) })
 })
 watch([draft, planning], () => {
   // Save user changes before a navigation can change the destination key.
@@ -1175,7 +1175,7 @@ function replaceComposition() {
 }
 
 function forgetAttempt() {
-  createdChat = undefined
+  createdChat.value = undefined
   submission = undefined
   outgoing.value = null
   error.value = ''
@@ -1230,10 +1230,10 @@ const edgeSwipe = drawerSwipe((direction) => {
 defineExpose({
   newConversation,
   focusNewComposer,
-  newMessageAgent: computed(() => chatId.value || noAgent.value ? undefined : agentId.value || undefined),
+  newMessageAgent: computed(() => chatId.value || noAgent.value || createdChat.value ? undefined : agentId.value || undefined),
   addWords,
   /** A first message failed or was never confirmed: new work starts apart from it. */
-  attempted: () => !chatId.value && !!createdChat,
+  attempted: () => !chatId.value && !!createdChat.value,
   forgetAttempt,
   /** The first message of a new conversation is on its way. */
   sendingFirst: computed(() => submitting.value && !chatId.value),
@@ -1255,7 +1255,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   const selectedAttachments = [...attachments.value]
   const editingMessage = editing.value
   // A conversation left by a failed first message is reused only for the same agent and project.
-  const retried = createdChat?.agentId === agentId.value && (createdChat.projectId ?? '') === projectId.value ? createdChat : undefined
+  const retried = createdChat.value?.agentId === agentId.value && (createdChat.value.projectId ?? '') === projectId.value ? createdChat.value : undefined
   const target = detail.value ?? retried
   const targetAgent = agentId.value
   const targetProject = projectId.value || null
@@ -1286,7 +1286,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
 
     if (!currentComposition())
       return
-    createdChat = chat
+    createdChat.value = chat
     const uploaded = await uploadAttachments(chat.id, selectedAttachments, currentComposition)
     if (!uploaded || !currentComposition())
       return
@@ -1918,7 +1918,8 @@ async function implementPlan(sourceId: string) {
 
 // The view stays mounted across conversations and across new drafts with different contexts.
 function loadConversation(id: string | undefined, previousId: string | undefined) {
-  if (!id && !previousId && draftKey)
+  // A message still leaving another conversation does not hold the new one.
+  if (!id && (submitting.value || (!previousId && draftKey)))
     replaceComposition()
 
   openedSubagent.value = null
@@ -1943,11 +1944,11 @@ function loadConversation(id: string | undefined, previousId: string | undefined
   model.value = ''
   reasoning.value = ''
   resumeReasoningIntent.value = { kind: 'untouched' }
-  const opening = !!createdChat && createdChat.slug === id
+  const opening = !!createdChat.value && createdChat.value.slug === id
   speed.value = ''
   submission = undefined
-  const destinationId = opening ? createdChat!.id : selectedChatId.value
-  createdChat = undefined
+  const destinationId = opening ? createdChat.value!.id : selectedChatId.value
+  createdChat.value = undefined
   // A first message keeps its optimistic bubble while the new chat opens.
   if (outgoing.value?.chatId !== destinationId)
     outgoing.value = null
