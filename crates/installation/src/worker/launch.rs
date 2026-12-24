@@ -108,59 +108,13 @@ async fn execute_inner(
     let result = async {
         execution.mark_running().await?;
         timing.next("access");
-        let mut workspace = execution.prepare_workspace(existing, &mut timing).await?;
+        let workspace = execution.prepare_workspace(existing, &mut timing).await?;
         timing.next("session_lookup");
-        let mut resume = execution.resume_session(&workspace).await?;
+        let resume = execution.resume_session(&workspace).await?;
         timing.finish();
-        let mut log_total = 0;
-        let mut replacing_account = false;
-        let mut window = ResumeWindow::default();
-        loop {
-            let next = Box::pin(execution.attempt(
-                &mut workspace,
-                resume.as_deref(),
-                &mut log_total,
-                replacing_account,
-                &mut window,
-            ))
-            .await;
-            let next = match next {
-                Err(error) if window.from_idle && execution.return_unsent(&error).await? => {
-                    return Ok(());
-                }
-                next => next?,
-            };
-            match next {
-                Attempt::Reprepare => {
-                    execution.discard_preparation().await?;
-                    if execution.retained {
-                        execution.prepare_retained_workspace(&mut workspace).await?;
-                    } else {
-                        let mut retry = Operation::new("agent_prepare", &execution.id, "access");
-                        workspace = execution.prepare_workspace(true, &mut retry).await?;
-                        retry.finish();
-                    }
-                }
-                Attempt::Finished => return Ok(()),
-                Attempt::Held(native) => {
-                    // One receiver follows the environment through idle,
-                    // account selection, preparation and the next admission.
-                    window = ResumeWindow {
-                        native,
-                        ..ResumeWindow::default()
-                    };
-                    replacing_account = false;
-                    if !Box::pin(execution.wait_for_next_turn(&mut workspace, &mut window)).await? {
-                        return Ok(());
-                    }
-                    resume = execution.resume_session(&workspace).await?;
-                }
-                Attempt::Resume(session) => {
-                    replacing_account = true;
-                    resume = Some(session);
-                }
-            }
-        }
+        execution
+            .run_turns(workspace, resume, ResumeWindow::default())
+            .await
     }
     .await;
     execution.release_reservation().await?;
@@ -682,6 +636,70 @@ impl Execution<'_> {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Run the turn, then each turn its environment is held for.
+    async fn run_turns(
+        &mut self,
+        mut workspace: Workspace,
+        resume: Option<String>,
+        mut window: ResumeWindow,
+    ) -> Result<()> {
+        let result = self.follow_turns(&mut workspace, resume, &mut window).await;
+        match result {
+            Err(error) if window.from_idle && self.return_unsent(&error).await? => Ok(()),
+            result => result,
+        }
+    }
+
+    async fn follow_turns(
+        &mut self,
+        workspace: &mut Workspace,
+        mut resume: Option<String>,
+        window: &mut ResumeWindow,
+    ) -> Result<()> {
+        let mut log_total = 0;
+        let mut replacing_account = false;
+        loop {
+            match Box::pin(self.attempt(
+                workspace,
+                resume.as_deref(),
+                &mut log_total,
+                replacing_account,
+                window,
+            ))
+            .await?
+            {
+                Attempt::Reprepare => {
+                    self.discard_preparation().await?;
+                    if self.retained {
+                        self.prepare_retained_workspace(workspace).await?;
+                    } else {
+                        let mut retry = Operation::new("agent_prepare", &self.id, "access");
+                        *workspace = self.prepare_workspace(true, &mut retry).await?;
+                        retry.finish();
+                    }
+                }
+                Attempt::Finished => return Ok(()),
+                Attempt::Held(native) => {
+                    // One receiver follows the environment through idle,
+                    // account selection, preparation and the next admission.
+                    *window = ResumeWindow {
+                        native,
+                        ..ResumeWindow::default()
+                    };
+                    replacing_account = false;
+                    if !Box::pin(self.wait_for_next_turn(workspace, window)).await? {
+                        return Ok(());
+                    }
+                    resume = self.resume_session(workspace).await?;
+                }
+                Attempt::Resume(session) => {
+                    replacing_account = true;
+                    resume = Some(session);
+                }
+            }
+        }
     }
 
     fn can_reprepare(&self, error: &Error) -> bool {

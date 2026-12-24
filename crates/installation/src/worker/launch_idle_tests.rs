@@ -47,6 +47,8 @@ struct Controller {
     jobs: AtomicBool,
     frozen: AtomicBool,
     close_fails: AtomicBool,
+    /// The agent loses access after the environment took the message.
+    access_reduced: AtomicBool,
     /// Finish the turn as the ordinary outer fence does after the hold.
     fences: AtomicBool,
     disk: Mutex<Disk>,
@@ -333,7 +335,19 @@ impl Fixture {
                 .wait_for_next_turn(&mut workspace, &mut window)
                 .await
                 .unwrap();
-            if resumed && self.controller.turn.lock().unwrap().is_some() {
+            if resumed && self.controller.access_reduced.load(Ordering::SeqCst) {
+                self.service
+                    .store
+                    .transaction(|db| {
+                        let mut agent = db.agent(crate::config::MAIN_AGENT_ID)?.unwrap();
+                        agent.revision = crate::config::id();
+                        agent.settings.access.projects = Some(Vec::new());
+                        db.save_agent(&agent)
+                    })
+                    .await
+                    .unwrap();
+                execution.run_turns(workspace, None, window).await.unwrap();
+            } else if resumed && self.controller.turn.lock().unwrap().is_some() {
                 let sent = self
                     .send_turn(&mut execution, &mut workspace, &mut window)
                     .await;
@@ -614,6 +628,29 @@ async fn a_message_no_engine_received_starts_again_in_a_new_environment() {
         fixture.fence().await;
         check(disk == Disk::Pending).await;
     }
+}
+
+/// The agent is saved just before the message is sent. Its new rights refuse
+/// this environment, and the ordinary start then decides with those rights.
+#[tokio::test]
+async fn a_message_whose_preparation_starts_again_and_fails_returns_to_the_queue() {
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    let reduced = &fixture.controller.access_reduced;
+    reduced.store(true, Ordering::SeqCst);
+    let resumed = fixture
+        .hold(async {
+            fixture.idle().await;
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(resumed);
+    assert_eq!(*fixture.controller.turns.lock().unwrap(), 0);
+    let saved = fixture.checkpoint.snapshot().await;
+    assert!(saved.held_environment.is_none());
+    assert_eq!(saved.launched_turn.as_deref(), Some("first"));
+    assert_eq!(saved.turn_pending, Some(true));
+    assert_eq!(fixture.status().await, RunStatus::Queued);
+    fixture.assert_no_error().await;
 }
 
 #[tokio::test]
