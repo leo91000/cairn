@@ -410,6 +410,23 @@ impl Fixture {
         .unwrap();
     }
 
+    /// The relay delivers a frame of the engine's adapter.
+    async fn record_event(&self, event: Value) {
+        let (tx, mut events) = tokio::sync::mpsc::channel(1);
+        output::read_output(format!("{event}\n").as_bytes(), false, tx, Vec::new()).await;
+        output::record(
+            &self.service,
+            &events.recv().await.unwrap(),
+            &self.checkpoint,
+            output::Attempt::default(),
+            &[],
+            &mut 0,
+            &mut crate::performance::Activity::new("run", "attempt", "worker", Provider::Codex),
+        )
+        .await
+        .unwrap();
+    }
+
     /// What the worker does with every execution its launch leaves behind.
     async fn fence(&self) {
         let (service, checkpoint) = (&self.service, &self.checkpoint);
@@ -695,20 +712,9 @@ async fn check_ending(ending: Ending, confirmed: bool) {
         "{case}"
     );
     if confirmed {
-        let event = json!({ "type": "chat.delivered", "messageId": "second" });
-        let (tx, mut events) = tokio::sync::mpsc::channel(1);
-        output::read_output(format!("{event}\n").as_bytes(), false, tx, Vec::new()).await;
-        output::record(
-            service,
-            &events.recv().await.unwrap(),
-            checkpoint,
-            output::Attempt::default(),
-            &[],
-            &mut 0,
-            &mut crate::performance::Activity::new("run", "attempt", "worker", Provider::Codex),
-        )
-        .await
-        .unwrap();
+        fixture
+            .record_event(json!({ "type": "chat.delivered", "messageId": "second" }))
+            .await;
     }
 
     let id = fixture.id();
@@ -776,6 +782,18 @@ async fn check_ending(ending: Ending, confirmed: bool) {
                 confirmed,
                 "{case}"
             );
+            // The turn was not background work, and is recovered as any other.
+            let chat = id.clone();
+            let events = service
+                .store
+                .read(move |db| db.events_before(&chat, i64::MAX));
+            let (events, _) = events.await.unwrap();
+            let recovering = "Recovering after worker restart";
+            let last = events.last().unwrap();
+            assert_eq!(last.text, recovering, "{case}");
+            let run = service.store.run_state(&id).await.unwrap();
+            assert_eq!(run.status, RunStatus::Queued, "{case}");
+            assert_eq!(run.account_wait_reason, Some(format!("{recovering}.")));
         }
         Ending::Maintenance => {
             let run = service.store.run(&id).await.unwrap();
@@ -798,6 +816,37 @@ async fn check_ending(ending: Ending, confirmed: bool) {
             // Only an uncertain message inherits the deadline of its old hold.
             assert_eq!(saved.native_resume.is_none(), confirmed, "{case}");
         }
+    }
+}
+
+/// Claude Code can refuse to start, for example without its required settings.
+/// The person can then resume, as after the same refusal in a new environment.
+#[tokio::test]
+async fn an_engine_that_reports_its_failure_leaves_no_uncertain_delivery() {
+    for startup in [false, true] {
+        let fixture = fixture(Provider::Claude, WINDOW).await;
+        *fixture.controller.turn.lock().unwrap() = Some(TurnReply::Accepted);
+        let resumed = fixture
+            .hold(async {
+                fixture.idle().await;
+                fixture.follow_up(|_| {}).await;
+            })
+            .await;
+        assert!(resumed);
+        assert!(fixture.checkpoint.snapshot().await.native_replay_refused());
+        let mut error = json!({ "message": "Required settings are unavailable." });
+        if startup {
+            error["code"] = "cairn_startup_timeout".into();
+            error["recoveryPhase"] = "startup".into();
+        }
+        fixture
+            .record_event(json!({ "type": "turn.failed", "error": error }))
+            .await;
+        // An unconfirmed failure to start still waits for its receipt.
+        let saved = fixture.checkpoint.snapshot().await;
+        assert_eq!(saved.native_replay_refused(), startup);
+        assert!(saved.provider_failed());
+        assert_eq!(saved.launched_turn.as_deref(), Some("second"));
     }
 }
 

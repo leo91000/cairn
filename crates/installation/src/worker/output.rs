@@ -762,6 +762,21 @@ pub(super) async fn record(
             })
             .await?;
     }
+    // The adapter that reports a failed turn did receive the message. A failure
+    // to start needs its receipt first, and its retry settles the rest.
+    if event["type"] == "turn.failed"
+        && event["error"]["recoveryPhase"] != "startup"
+        && checkpoint.took_idle()
+    {
+        checkpoint
+            .decide(|saved, _| {
+                if saved.native_recovery_turn.is_some() {
+                    saved.acknowledge_idle_input();
+                }
+                Ok(())
+            })
+            .await?;
+    }
     if handle_chat_control(s, id, &event, secrets).await? {
         return Ok(false);
     }

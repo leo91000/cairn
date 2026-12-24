@@ -300,6 +300,8 @@ impl Worker {
     }
 }
 
+const RECOVERING: &str = "Recovering after worker restart";
+
 /// Recovers executions and unfinished cleanup from the previous worker process.
 fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
     db.restore_chat_summaries(None)?;
@@ -436,7 +438,11 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             } else {
                 RunStatus::Waiting
             };
-            if !resting {
+            // Nothing but this turn ran in the idle environment it took.
+            let took_idle = current.status == RunStatus::Running && idle::took(db, &id, &saved)?;
+            if took_idle {
+                db.event(&id, &EventKind::Status, RECOVERING, None)?;
+            } else if !resting {
                 db.event(&id, &EventKind::Status,
                     "Background work was interrupted by a manager restart; the old environment will be stopped before resuming.", None)?;
             }
@@ -445,6 +451,8 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 crate::runs::RunChanges {
                     status: Some(status),
                     recovery_pending: Some(true),
+                    account_wait_reason: (took_idle && status == RunStatus::Queued)
+                        .then(|| Some(format!("{RECOVERING}."))),
                     ..Default::default()
                 },
             )?;
@@ -500,16 +508,11 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             capacity_wait_until: Some(None),
             // The controller clears a pending disk wait only after startup.
             account_wait_reason: (!disk_wait::pending_admission(&run))
-                .then(|| Some("Recovering after worker restart.".into())),
+                .then(|| Some(format!("{RECOVERING}."))),
             ..Default::default()
         };
         db.change_run(id, patch)?;
-        db.event(
-            id,
-            &EventKind::Status,
-            "Recovering after worker restart",
-            None,
-        )?;
+        db.event(id, &EventKind::Status, RECOVERING, None)?;
     }
     Ok(())
 }

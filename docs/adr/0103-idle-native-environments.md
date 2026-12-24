@@ -65,9 +65,10 @@ message returns to the queue for an ordinary start, without using a recovery.
 If the engine proves that it failed before it submitted the message, the
 automatic retry is an ordinary start too.
 If the connection was lost before an answer, Cairn cannot know, and the message
-is not sent again. The same holds until the engine confirms that it received the
-message, as for any held turn. From then on the turn recovers, retries, resumes
-after Stop and restarts like one started in a new environment.
+is not sent again. The same holds, as for any held turn, until the engine
+confirms that it received the message or reports that its turn failed. From then
+on the turn recovers, retries, resumes after Stop and restarts like one started
+in a new environment.
 
 An environment is compared with the settings it was built with. It does not
 become idle if a later turn it held brought others.
@@ -81,9 +82,9 @@ moving the conversation or revoking the node does not fail the completed turn,
 and a manager restart settles that turn as completed. As in ADR-0089, only a
 confirmed failure to write the turn's files, or a disk cleanup never confirmed,
 still does, now up to one window later. Maintenance announces no interruption
-for it. A key-value marker names the idle attempt. The
-checkpoint format does not change, so the previous manager version can still
-read it.
+for it. A key-value marker names the idle attempt, then the message that took its
+environment. The checkpoint format does not change, so the previous manager
+version can still read it.
 
 ## Consequences
 
