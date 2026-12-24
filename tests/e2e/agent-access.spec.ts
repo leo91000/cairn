@@ -401,16 +401,18 @@ isolatedWorkspaceTest('a rule switch on an agent page tells the truth after a re
   await authenticateWorkspace(page)
   const toggle = page.getByRole('region', { name: 'Rules it follows' }).getByRole('switch', { name: 'Enable Morning triage', exact: true })
   await expect(toggle).toBeChecked()
-  await toggle.click()
+  await toggle.press('Space')
   await expect(page.getByText('The installation is busy', { exact: true })).toBeVisible()
   await expect(toggle).toBeEnabled()
   await expect(toggle).toBeChecked()
+  await expect(toggle).toBeFocused()
 
   refuse = false
-  await toggle.click()
+  await page.keyboard.press('Space')
   await expect(page.getByText('Rule disabled', { exact: true })).toBeVisible()
   // Among more rules than the page lists, it stays there to be switched back.
   await expect(toggle).not.toBeChecked()
+  await expect(toggle).toBeFocused()
   await expect(page.getByRole('region', { name: 'Rules it follows' }).getByRole('switch')).toHaveCount(6)
   expect((await workspace.api(`/api/hook-rules/${rule.id}`)).blocks.map((block: { kind: string }) => block.kind)).toEqual(['disabled'])
 })
@@ -503,6 +505,15 @@ isolatedWorkspaceTest('the menu of an agent page answers the pointer', async ({ 
     await expect(page).toHaveURL(new RegExp(`/rules\\?agent=${agent.id}$`))
     await page.goBack()
   }
+
+  // Staying to keep an edit gives the keyboard its place back.
+  await page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: 'Settings' }).click()
+  await page.getByLabel('Description', { exact: true }).fill('Edited')
+  await more.press('Enter')
+  await page.getByRole('menuitem', { name: 'Rules for this agent', exact: true }).press('Enter')
+  await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Keep editing', exact: true }).press('Enter')
+  await expect(more).toBeFocused()
+  await page.getByRole('button', { name: 'Discard', exact: true }).click()
 
   await more.click()
   await page.getByRole('menuitem', { name: 'Delete Menu agent', exact: true }).click()

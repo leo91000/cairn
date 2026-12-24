@@ -1273,7 +1273,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               type="button"
               role="menuitem"
               class="menu-item"
-              @click="select(() => router.push({ path: '/rules', query: { agent: id } }), false)"
+              @click="select(() => router.push({ path: '/rules', query: { agent: id } }))"
             >
               <Icon :name="Zap" :size="16" />Rules for this agent
             </button>
