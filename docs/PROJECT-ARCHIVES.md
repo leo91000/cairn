@@ -197,7 +197,7 @@ budget = min(18 GiB, max(room / 4, min(2.25 GiB, room / 2)))
 
 A project's last use is the last start that needed it, not the last build. The
 manager keeps it in `<key>.used` beside the index, so it survives eviction, new
-revisions and restarts. The heartbeat sends it with each archive, and a node dates its
+revisions and restarts. The project catalogue sends it with each archive, and a node dates its
 own copies with it or with a later local use.
 
 On the manager, an archive that no index names is superseded. A node records the

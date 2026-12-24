@@ -579,6 +579,13 @@ async fn a_project_keeps_its_place_while_its_new_revision_is_built() {
     );
     assert_eq!(inventory.remove_superseded().await.unwrap(), 0);
 
+    // Its archive was built long before the start that last used it. On a full disk
+    // that start still counts.
+    cache.add("a-old", LARGE, hours(48));
+    touch_project(cache.data(), "a");
+    let inventory = Inventory::of_manager(cache.data()).await.unwrap();
+    assert_eq!(inventory.trim(inventory.budget(0)).await.unwrap(), 0);
+
     // Its own build takes that place.
     let inventory = inventory.replacing("a", &cache.path("a-new"));
     assert!(inventory.background_fits(3 * GIB / 2, budget));

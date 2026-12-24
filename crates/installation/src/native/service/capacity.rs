@@ -36,6 +36,9 @@ struct DiskRecoverySample {
     observed_boot_ms: u64,
 }
 
+/// How long a waiting start leaves an archive cache alone that could not help it.
+const ARCHIVES_RECHECK: Duration = Duration::from_secs(60);
+
 impl Controller {
     pub(super) async fn attempt_storage(
         &self,
@@ -501,16 +504,7 @@ impl Controller {
                         "Project archive preload did not stop"
                     );
                 }
-                // The manager repeats this reply, so a busy gate only delays it.
-                let Ok(_storage) = disk::try_storage_lock(
-                    state,
-                    "native_storage_archive_shrink",
-                    "",
-                    "Native storage is busy.",
-                ) else {
-                    return;
-                };
-                if let Err(error) = controller.shrink_archives().await {
+                if let Err(error) = controller.shrink_for_waiting_start().await {
                     tracing::warn!(
                         status = error.status,
                         "Project archives did not make room for a waiting start"
@@ -767,6 +761,31 @@ impl Controller {
         // The archive cache follows free space, so it can hold what is missing.
         let archives = shortage.reclaim_archives(&self.data, &self.state, unused);
         Ok(archives.await? > 0)
+    }
+
+    /// The manager repeats its reply while a start waits, so a busy gate only delays
+    /// this. The full measurement is not repeated as often: it would keep the gate
+    /// from the work that frees the space.
+    pub(super) async fn shrink_for_waiting_start(&self) -> Result<()> {
+        if !crate::project_archives::exceeds_floor(&self.data).await? {
+            crate::project_archives::pause_preloads(&self.state);
+            return Ok(());
+        }
+        let mut spent = self.archives_spent.lock().await;
+        if spent.is_some_and(|at| at.elapsed() < ARCHIVES_RECHECK) {
+            return Ok(());
+        }
+        let Ok(_storage) = disk::try_storage_lock(
+            &self.state,
+            "native_storage_archive_shrink",
+            "",
+            "Native storage is busy.",
+        ) else {
+            return Ok(());
+        };
+        let freed = self.shrink_archives().await?;
+        *spent = (freed == 0).then(tokio::time::Instant::now);
+        Ok(())
     }
 
     /// Caller holds the storage gate. A waiting start only gains from archives

@@ -536,6 +536,9 @@ fn read(directory: &Path, manager: bool) -> Result<Inventory> {
                 && let Some(projects) = held.remove(&entry.hash)
             {
                 entry.held = true;
+                // Its project is as active as before the push.
+                let used = projects.iter().filter_map(|key| last_use(directory, key));
+                entry.used = used.max().unwrap_or(entry.used);
                 entry.projects = projects;
             }
         }

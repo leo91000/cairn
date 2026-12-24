@@ -561,14 +561,22 @@ async fn a_waiting_start_takes_archives_on_another_disk_only_where_they_help() {
     let filesystem = disk::work_filesystem(&controller.state).unwrap();
     let copy = disk::Preparation::reserve_on(&controller.state, &attempt, 2 * free, &filesystem);
     let copy = copy.await.unwrap();
-    let _storage = disk::lock(&controller.state).await.unwrap();
+    let storage = disk::lock(&controller.state).await.unwrap();
     assert_eq!(controller.shrink_archives().await.unwrap(), 0);
+    drop(storage);
+    controller.shrink_for_waiting_start().await.unwrap();
     drop(copy);
 
     // Their own disk lacks the space in which starts receive their files.
     reserve(16 * 1024 * 1024);
-    let freed = controller.shrink_archives().await.unwrap();
-    assert_eq!(freed, 2 * 1024 * disk::MIB);
+    let cached = || std::fs::read_dir(&archives).unwrap().count();
+    // The manager repeats its reply every few seconds. Measuring each time would
+    // keep the storage gate from the work that frees the space.
+    controller.shrink_for_waiting_start().await.unwrap();
+    assert_eq!(cached(), 2);
+    *controller.archives_spent.lock().await = None;
+    controller.shrink_for_waiting_start().await.unwrap();
+    assert_eq!(cached(), 1);
 }
 
 #[test]
@@ -1142,6 +1150,7 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
         admission: Arc::default(),
         starting: Arc::default(),
         disk_retirements: watch::channel(0).0,
+        archives_spent: Arc::default(),
         exclusive: Arc::default(),
         base_warmer: Arc::default(),
         mode: Arc::new(Mutex::new(

@@ -322,6 +322,11 @@ pub(crate) async fn exceeds_floor(root: &Path) -> Result<bool> {
     Ok(Inventory::read(root).await?.holds_more_than_floor())
 }
 
+/// Keep preloads within the floor while a start waits for space.
+pub(crate) fn pause_preloads(state: &Path) {
+    retention::record_pressure(state);
+}
+
 /// Return what the cache holds beyond its floor while a start waits for space.
 /// The caller owns the storage gate.
 pub(crate) async fn shrink(root: &Path, state: &Path) -> Result<u64> {
