@@ -450,22 +450,18 @@ impl Db<'_> {
     /// preparation lock, including the wakeup, placement and execution boundary.
     pub(crate) fn queued_run_candidates(&self) -> Result<Vec<QueuedRun>> {
         let mut query = self.0.prepare_cached(&format!(
-            "SELECT {STATE_COLUMNS},s.snapshot,{},{}
+            "SELECT {STATE_COLUMNS},s.snapshot,{}
              FROM conversation_executions e
              LEFT JOIN conversation_snapshots s ON s.chat_id=e.chat_id
              WHERE e.status='queued' ORDER BY e.created_at",
-            crate::admission_priority::answers_person!(),
-            crate::admission_priority::queued_since!(),
+            crate::admission_priority::turn_columns!(),
         ))?;
         Ok(query
             .query_map([crate::config::now()], |row| {
                 Ok(QueuedRun {
                     state: state_row(row)?,
                     run: scheduling_run(row, 27)?,
-                    turn: crate::admission_priority::Turn {
-                        person: row.get(28)?,
-                        queued_at: row.get(29)?,
-                    },
+                    turn: crate::admission_priority::Turn::from_row(row, 28)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)

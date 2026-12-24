@@ -48,6 +48,13 @@ People go first, then background work, each by the time its turn was first queue
 turn that loses its slot before it starts, or that a restart or a failure interrupts,
 keeps its place: the backlog does not overtake work under way.
 
+When less than five minutes remain before a deadline that ends a queued turn, that turn
+goes first. The deadline is the one of its automatic retries, of its time limit after an
+interruption, or of the environment it continues.
+
+A slot can be freed while a pass goes through the queue. Before a background turn takes
+a slot, the pass checks again the people it already refused.
+
 ### Slots kept for people
 
 Background work leaves `max(1, slots / 8)` slots of each node free, and none on a node
@@ -55,8 +62,7 @@ with fewer than four slots. People can use every free slot. The reserve is part 
 the owner's slots and never exceeds them. It lives in the same admission
 transaction as the slot count, so concurrent admissions cannot both take it.
 
-An interrupted turn whose deadline keeps running may also use the reserve, because
-waiting could end it.
+A turn that goes first because of its deadline may also use the reserve.
 
 New conversations of people prefer a node with room outside its reserve, because an
 environment that already exists on a node has nowhere else to go. An explicit
@@ -64,7 +70,7 @@ choice of node still comes first.
 
 ### Background work is not starved
 
-After ten minutes in the queue, a background turn may take a reserved slot and pass
+After waiting ten minutes, a background turn may take a reserved slot and pass
 ahead of people while background work holds fewer than `max(1, slots / 4)` slots of
 that node.
 
@@ -72,7 +78,9 @@ that node.
 
 One background run and one person's turn can prepare at the same time. When both
 could need the same last slot of a node, the second waits for the first to reserve, as
-before.
+before. A person does not wait for a preparation that cannot use the reserve. If they
+reserve first and only the reserve is left, that background turn returns to its place
+and tries again after 30 seconds.
 
 ## Consequences
 

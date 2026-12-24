@@ -438,6 +438,22 @@ async fn a_delegated_conversation_remembers_its_requester_and_runs_on_the_chosen
     assert_eq!(delegated["finished"], false);
     let child = text(&delegated, "chatId").to_owned();
 
+    // The task is the agent's work, whoever wrote to the requester: it gets no priority.
+    let task_chat = child.clone();
+    let writer: String = f
+        .s
+        .store
+        .read(move |db| {
+            Ok(db.0.query_row(
+                "SELECT writer FROM conversation_entry_writers WHERE chat_id=? AND message_id IS NOT NULL",
+                [task_chat],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(writer, "agent");
+
     // Retrying the same delegation returns the same conversation.
     let retried = f.delegate(&turn, task).await.unwrap();
     assert_eq!(retried["chatId"], delegated["chatId"]);

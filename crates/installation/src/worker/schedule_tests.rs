@@ -5,10 +5,7 @@ use crate::agent_fixture::AgentFixture;
 use std::{future::Future, task::Poll};
 
 fn background(run: Value, state: ExecutionState) -> QueuedRun {
-    let turn = crate::admission_priority::Turn {
-        person: false,
-        queued_at: now(),
-    };
+    let turn = crate::admission_priority::Claims::background().turn;
     QueuedRun { state, run, turn }
 }
 
@@ -609,7 +606,7 @@ async fn delegated_resume_replaces_a_stale_disk_wait_when_siblings_take_the_slot
     let run = service.store.run(&queued).await.unwrap();
     let state = service.store.run_state(&queued).await.unwrap();
     worker
-        .try_launch(&service, background(run, state), &mut HashSet::new())
+        .try_launch(&service, background(run, state), &mut Pass::default())
         .await
         .unwrap();
 
@@ -1028,7 +1025,7 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
                     service.store.run(&run).await.unwrap(),
                     service.store.run_state(&run).await.unwrap(),
                 ),
-                &mut HashSet::new(),
+                &mut Pass::default(),
             )
             .await
             .unwrap();
@@ -6150,11 +6147,11 @@ async fn deletion_during_account_preparation_leaves_no_orphan_files() {
         .unwrap();
     let account_guard = service.accounts.lock(text(&account, "id")).await;
     let run = service.store.run(&run_id).await.unwrap();
-    let mut projects = HashSet::new();
+    let mut pass = Pass::default();
     let state = service.store.run_state(&run_id).await.unwrap();
     let admission = service
         .worker
-        .try_launch(&service, background(run, state), &mut projects);
+        .try_launch(&service, background(run, state), &mut pass);
     tokio::pin!(admission);
     let account_mutex = tokio::sync::OwnedMutexGuard::mutex(&account_guard);
     let owners = Arc::strong_count(account_mutex);
@@ -6902,6 +6899,29 @@ async fn two_preparations_never_count_on_the_same_last_slot() {
     drop(preparing);
     service.worker.tick(&service).await.unwrap();
     assert!(reached_account(&service, &person).await);
+}
+
+#[tokio::test]
+async fn a_slot_freed_during_a_pass_goes_to_the_person_it_was_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, [task, person]) = background_and_person(root.path(), 1).await;
+    let launch = async |people: Vec<String>| {
+        let run = service.store.run(&task).await.unwrap();
+        let state = service.store.run_state(&task).await.unwrap();
+        let mut pass = Pass {
+            people,
+            ..Default::default()
+        };
+        service
+            .worker
+            .try_launch(&service, background(run, state), &mut pass)
+            .await
+            .unwrap();
+        reached_account(&service, &task).await
+    };
+    assert!(!launch(vec![person]).await);
+    // Someone deleted since does not hold it back.
+    assert!(launch(vec![crate::config::id()]).await);
 }
 
 #[tokio::test]

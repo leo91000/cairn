@@ -20,6 +20,10 @@ use std::collections::HashMap;
 /// people keep writing.
 pub(crate) const BACKGROUND_PATIENCE_MS: i64 = 10 * 60_000;
 
+/// Time left for a queued turn below which it goes first. It has to prepare and retry a
+/// refused admission within that time.
+const EXPIRY_MARGIN_MS: i64 = 5 * 60_000;
+
 /// Outlives any turn that can still start from the message.
 const PLUGIN_PERSON_TTL_MS: i64 = 30 * 86_400_000;
 
@@ -59,16 +63,28 @@ pub(crate) use by_person;
 
 pub(crate) use answers_person;
 
-/// When the current turn of execution `e` was first queued, which is its place in the
-/// queue: an interrupted turn keeps it. Executions from before this record existed, or in
-/// their first turn, fall back to their creation.
-macro_rules! queued_since {
+/// The columns of a [`Turn`] for execution `e`, in the order of its fields. `?1` is the
+/// current time. An execution from before `queuedAt` existed, or in its first turn, was
+/// queued when it was created. The deadlines are those that end a queued turn.
+macro_rules! turn_columns {
     () => {
-        "COALESCE(json_extract(e.boundary,'$.queuedAt'),e.created_at)"
+        concat!(
+            $crate::admission_priority::answers_person!(),
+            ",COALESCE(json_extract(e.boundary,'$.queuedAt'),e.created_at)
+             ,COALESCE(json_extract(e.boundary,'$.requeuedAt'),
+                       json_extract(e.boundary,'$.queuedAt'),e.created_at)
+             ,(SELECT MIN(deadline) FROM (
+                 SELECT e.retry_deadline_at AS deadline
+                 UNION ALL SELECT json_extract(state,'$.recoveryDeadlineMs')
+                   FROM conversation_checkpoints WHERE chat_id=e.chat_id
+                 UNION ALL SELECT json_extract(state,'$.nativeResume.deadline')
+                   FROM conversation_checkpoints WHERE chat_id=e.chat_id
+                     AND json_extract(state,'$.nativeResume.state')='preparing'))"
+        )
     };
 }
 
-pub(crate) use queued_since;
+pub(crate) use turn_columns;
 
 fn plugin_person_key(message: &str) -> String {
     format!("message-plugin-person:{message}")
@@ -94,8 +110,13 @@ pub(crate) fn forget_plugin_person(db: &Db<'_>, message: &str) -> Result<()> {
 pub(crate) struct Turn {
     /// A person waits for it. Delegated tasks, rules, schedules, continuations and
     /// anything unattributed are background work.
-    pub person: bool,
-    pub queued_at: i64,
+    person: bool,
+    /// When it was first queued, which is its place: an interrupted turn keeps it.
+    queued_at: i64,
+    /// When its current wait started.
+    waits_since: i64,
+    /// When waiting ends it: it continues work under a deadline that keeps running.
+    deadline: Option<i64>,
 }
 
 impl Turn {
@@ -104,26 +125,41 @@ impl Turn {
             .0
             .prepare_cached(concat!(
                 "SELECT ",
-                answers_person!(),
-                ",",
-                queued_since!(),
+                turn_columns!(),
                 " FROM conversation_executions e WHERE e.chat_id=?2"
             ))?
-            .query_row(params![now(), run], |row| {
-                Ok(Self {
-                    person: row.get(0)?,
-                    queued_at: row.get(1)?,
-                })
-            })
+            .query_row(params![now(), run], |row| Self::from_row(row, 0))
             .optional()?
             .unwrap_or(Self {
                 person: false,
                 queued_at: now(),
+                waits_since: now(),
+                deadline: None,
             }))
     }
 
-    pub(crate) fn overdue(self) -> bool {
-        !self.person && now() - self.queued_at >= BACKGROUND_PATIENCE_MS
+    /// Reads the [`turn_columns`] that start at column `first`.
+    pub(crate) fn from_row(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            person: row.get(first)?,
+            queued_at: row.get(first + 1)?,
+            waits_since: row.get(first + 2)?,
+            deadline: row.get(first + 3)?,
+        })
+    }
+
+    pub(crate) fn person(self) -> bool {
+        self.person
+    }
+
+    fn overdue(self) -> bool {
+        !self.person && now() - self.waits_since >= BACKGROUND_PATIENCE_MS
+    }
+
+    /// Little time is left before waiting ends it.
+    fn expiring(self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| deadline - now() <= EXPIRY_MARGIN_MS)
     }
 
     pub(crate) fn class(self) -> &'static str {
@@ -137,19 +173,7 @@ pub(crate) async fn log_wait(store: &Store, run: &str) {
         return;
     }
     let id = run.to_owned();
-    let read = store.read(move |db| {
-        // An interrupted turn already ran since it was first queued.
-        let requeued: Option<i64> =
-            db.0.prepare_cached(
-                "SELECT json_extract(boundary,'$.requeuedAt') FROM conversation_executions WHERE chat_id=?",
-            )?
-            .query_row([&id], |row| row.get(0))
-            .optional()?
-            .flatten();
-        let turn = Turn::of(db, &id)?;
-        Ok((turn, requeued.unwrap_or(turn.queued_at)))
-    });
-    let Ok((turn, since)) = read.await else {
+    let Ok(turn) = store.read(move |db| Turn::of(db, &id)).await else {
         return;
     };
     tracing::info!(
@@ -157,7 +181,7 @@ pub(crate) async fn log_wait(store: &Store, run: &str) {
         operation = "admission_wait",
         id = crate::performance::identity(run),
         class = turn.class(),
-        wait_ms = u64::try_from(now() - since).unwrap_or_default()
+        wait_ms = u64::try_from(now() - turn.waits_since).unwrap_or_default()
     );
 }
 
@@ -176,10 +200,10 @@ pub(crate) fn guaranteed(capacity: u64) -> u64 {
     (capacity / 4).max(1)
 }
 
-/// The slot that another run will take when it ends its preparation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Promise {
-    turn: Turn,
+/// The slot that another run may take when it ends its preparation.
+#[derive(Clone)]
+struct Promise {
+    claims: Claims,
     /// The only node it can use, when it is known.
     node: Option<String>,
 }
@@ -194,7 +218,7 @@ impl Promise {
             return Ok(None);
         }
         Ok(Some(Self {
-            turn: Turn::of(db, run)?,
+            claims: Claims::load(db, run, attempts)?,
             node: destination_node(db, run)?,
         }))
     }
@@ -216,27 +240,19 @@ fn destination_node(db: &Db<'_>, run: &str) -> Result<Option<String>> {
 }
 
 /// What a placement decision needs to share the slots of a node.
+#[derive(Clone)]
 pub(crate) struct Claims {
     pub turn: Turn,
-    /// Waiting can end this turn: it continues work under a deadline that keeps running.
-    expiring: bool,
-    promise: Option<Promise>,
+    promise: Option<Box<Promise>>,
     /// Active background attempts per node, read only for overdue background work.
     background: HashMap<String, u64>,
 }
 
 impl Claims {
-    pub(crate) fn load(
-        db: &Db<'_>,
-        run: &str,
-        checkpoint: &Value,
-        attempts: &[Attempt],
-    ) -> Result<Self> {
+    pub(crate) fn load(db: &Db<'_>, run: &str, attempts: &[Attempt]) -> Result<Self> {
         let turn = Turn::of(db, run)?;
         Ok(Self {
             turn,
-            expiring: checkpoint["nativeResume"]["state"] == "preparing"
-                || checkpoint["recoveryDeadlineMs"].is_number(),
             promise: None,
             background: if turn.overdue() {
                 background_attempts(db, attempts)?
@@ -256,27 +272,26 @@ impl Claims {
         self.promise = other
             .map(|run| Promise::load(db, run, attempts))
             .transpose()?
-            .flatten();
+            .flatten()
+            .map(Box::new);
         Ok(())
     }
 
     /// How many of the `free` slots of a node this turn may take now.
     pub(crate) fn available(&self, node: &str, capacity: u64, free: u64) -> u64 {
-        let reserve = reserve(capacity);
         let promised = self.promise.as_ref().is_some_and(|other| {
             other.node.as_deref().is_none_or(|only| only == node)
-                // Ordinary background work never takes the reserve.
-                && (other.turn.person || other.turn.overdue() || free > reserve)
+                && other.claims.available(node, capacity, free) > 0
         });
         let free = free.saturating_sub(promised.into());
         let background = self.background.get(node).copied().unwrap_or(0);
         if self.turn.person
-            || self.expiring
+            || self.turn.expiring()
             || self.turn.overdue() && background < guaranteed(capacity)
         {
             free
         } else {
-            free.saturating_sub(reserve)
+            free.saturating_sub(reserve(capacity))
         }
     }
 }
@@ -289,11 +304,23 @@ impl Default for Claims {
             turn: Turn {
                 person: true,
                 queued_at: 0,
+                waits_since: 0,
+                deadline: None,
             },
-            expiring: false,
             promise: None,
             background: HashMap::new(),
         }
+    }
+}
+
+#[cfg(test)]
+impl Claims {
+    /// Only what the reserve leaves.
+    pub(crate) fn background() -> Self {
+        let mut claims = Self::default();
+        claims.turn.person = false;
+        claims.turn.waits_since = now();
+        claims
     }
 }
 
@@ -361,27 +388,34 @@ impl Owed {
     }
 }
 
-/// Orders a scheduling pass: people first, then background work, each by how long the
-/// turn has waited. Where background work is below its guaranteed share, its overdue
-/// turns pass ahead of people.
+/// Orders a scheduling pass: people first, then background work, each by its place.
+/// Where background work is below its guaranteed share, its overdue turns pass ahead of
+/// people. Turns that waiting would soon end come before all others.
 pub(crate) fn order<T, O>(
     queue: &mut [T],
     turn: impl Fn(&T) -> Turn,
     owed: impl FnOnce() -> Result<O>,
     covers: impl Fn(&O, &T) -> Result<bool>,
 ) -> Result<()> {
-    queue.sort_by_key(|entry| {
+    queue.sort_by_cached_key(|entry| {
         let turn = turn(entry);
-        (!turn.person, turn.queued_at)
+        (!turn.expiring(), !turn.person, turn.queued_at)
     });
-    let people = queue.partition_point(|entry| turn(entry).person);
-    let overdue = queue[people..].partition_point(|entry| turn(entry).overdue());
-    if people == 0 || overdue == 0 {
+    let person = |entry: &T| turn(entry).person;
+    let Some(mut ahead) = queue
+        .iter()
+        .position(|entry| person(entry) && !turn(entry).expiring())
+    else {
+        return Ok(());
+    };
+    let overdue: Vec<_> = (ahead..queue.len())
+        .filter(|index| turn(&queue[*index]).overdue())
+        .collect();
+    if overdue.is_empty() {
         return Ok(());
     }
     let owed = owed()?;
-    let mut ahead = 0;
-    for index in people..people + overdue {
+    for index in overdue {
         if covers(&owed, &queue[index])? {
             queue[ahead..=index].rotate_right(1);
             ahead += 1;
@@ -401,17 +435,19 @@ mod tests {
     use serde_json::json;
 
     fn turn(person: bool, waited: i64) -> Turn {
+        let since = now() - waited;
         Turn {
             person,
-            queued_at: now() - waited,
+            queued_at: since,
+            waits_since: since,
+            deadline: None,
         }
     }
 
     fn claims(person: bool, waited: i64, background: u64, promise: Option<&Promise>) -> Claims {
         Claims {
             turn: turn(person, waited),
-            expiring: false,
-            promise: promise.cloned(),
+            promise: promise.cloned().map(Box::new),
             background: HashMap::from([("node".to_owned(), background)]),
         }
     }
@@ -437,12 +473,21 @@ mod tests {
     #[test]
     fn slots_are_shared_by_class_wait_and_ongoing_preparations() {
         let late = BACKGROUND_PATIENCE_MS;
-        let promise = |person, waited| Promise {
-            turn: turn(person, waited),
+        let promise = |person, waited, background| Promise {
+            claims: claims(person, waited, background, None),
             node: None,
         };
-        let (ordinary, overdue, person) =
-            (promise(false, 0), promise(false, late), promise(true, 0));
+        let (ordinary, person) = (promise(false, 0, 0), promise(true, 0, 0));
+        let (overdue, served) = (promise(false, late, 1), promise(false, late, 2));
+        let left = |ms| {
+            let mut claims = claims(false, 0, 7, None);
+            claims.turn.deadline = Some(now() + ms);
+            claims
+        };
+        let expiring = Promise {
+            claims: left(EXPIRY_MARGIN_MS),
+            node: None,
+        };
         for (claims, free, available) in [
             (claims(true, 0, 0, None), 1, 1),
             (claims(false, 0, 0, None), 1, 0),
@@ -454,6 +499,11 @@ mod tests {
             (claims(true, 0, 0, Some(&ordinary)), 1, 1),
             (claims(true, 0, 0, Some(&ordinary)), 2, 1),
             (claims(true, 0, 0, Some(&overdue)), 1, 0),
+            (claims(true, 0, 0, Some(&served)), 1, 1),
+            (claims(true, 0, 0, Some(&expiring)), 1, 0),
+            // Work that a deadline would soon end does not wait for the reserve.
+            (left(EXPIRY_MARGIN_MS), 1, 1),
+            (left(2 * EXPIRY_MARGIN_MS), 1, 0),
             (claims(false, 0, 0, Some(&person)), 2, 0),
             (claims(false, 0, 0, Some(&person)), 3, 1),
         ] {
@@ -473,10 +523,6 @@ mod tests {
             claims(true, 0, 0, Some(&elsewhere)).available("node", 2, 1),
             1
         );
-        // Work that a deadline would end does not wait for the reserve.
-        let mut expiring = claims(false, 0, 7, None);
-        expiring.expiring = true;
-        assert_eq!(expiring.available("node", 8, 1), 1);
     }
 
     #[tokio::test]
@@ -496,7 +542,7 @@ mod tests {
                 let promise = Promise::load(db, "chat", &db.attempts()?)?.unwrap();
                 assert_eq!(promise.node.as_deref(), Some("titan"));
                 db.put_attempt_fixture(&json!({ "runId": "chat" }))?;
-                assert_eq!(Promise::load(db, "chat", &db.attempts()?)?, None);
+                assert!(Promise::load(db, "chat", &db.attempts()?)?.is_none());
                 Ok(())
             })
             .await
@@ -543,6 +589,12 @@ mod tests {
                 "recent task"
             ]
         );
+        let mut last_chance = turn(false, 0);
+        last_chance.deadline = Some(now() + EXPIRY_MARGIN_MS);
+        let mut urgent = vec![("person", turn(true, 9)), ("last chance", last_chance)];
+        order(&mut urgent, |entry| entry.1, || Ok(()), |(), _| Ok(false)).unwrap();
+        assert_eq!(urgent[0].0, "last chance");
+
         let mut alone = vec![("task", turn(false, 2 * BACKGROUND_PATIENCE_MS))];
         order(
             &mut alone,
@@ -614,6 +666,10 @@ mod tests {
                 };
                 pause(db, true)?;
                 assert!(!person(db)?, "the queue of the conversation is paused");
+                let mut answer = next("queued");
+                answer["questionId"] = "question".into();
+                db.put_message(&answer)?;
+                assert!(person(db)?, "an answer passes the pause");
                 pause(db, false)?;
                 db.put_message(&next("delivered"))?;
                 assert!(!person(db)?);
@@ -627,14 +683,13 @@ mod tests {
                 assert!(first >= before);
 
                 // An interrupted turn keeps its place, and its next wait starts anew.
-                let requeued = |db: &Db<'_>| {
-                    Ok::<_, Error>(db.run_record("chat")?.unwrap().boundary["requeuedAt"].clone())
-                };
                 db.update_run_boundary("chat", &json!({ "queuedAt": 7 }))?;
                 db.change_run("chat", set(RunStatus::Running))?;
                 db.change_run("chat", set(RunStatus::Queued))?;
-                assert_eq!(Turn::of(db, "chat")?.queued_at, 7);
-                assert!(requeued(db)?.as_i64().unwrap() >= before);
+                let interrupted = Turn::of(db, "chat")?;
+                assert_eq!(interrupted.queued_at, 7);
+                assert!(interrupted.waits_since >= before);
+                assert!(!Turn::of(db, "chat")?.overdue(), "the time it ran is no wait");
 
                 // The next input of the conversation goes to the back.
                 db.change_run("chat", set(RunStatus::Running))?;
@@ -645,8 +700,74 @@ mod tests {
                         ..set(RunStatus::Queued)
                     },
                 )?;
-                assert!(Turn::of(db, "chat")?.queued_at >= before);
-                assert!(requeued(db)?.is_null());
+                let next = Turn::of(db, "chat")?;
+                assert!(next.queued_at >= before);
+                assert_eq!(next.waits_since, next.queued_at);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_nearest_deadline_that_ends_a_queued_turn_counts() {
+        use crate::{run_retry::Retry, worker::checkpoint::NativeResume};
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "agentId": crate::config::MAIN_AGENT_ID,
+                }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": "chat", "status": "queued",
+                    "snapshot": { "agent": { "provider": "codex" } },
+                }))?;
+                let deadline = |db: &Db<'_>| Turn::of(db, "chat").map(|turn| turn.deadline);
+                assert_eq!(deadline(db)?, None);
+                for (saved, expected) in [
+                    (RunCheckpoint::default(), None),
+                    (
+                        RunCheckpoint {
+                            recovery_deadline_ms: Some(900),
+                            ..Default::default()
+                        },
+                        Some(900),
+                    ),
+                    (
+                        RunCheckpoint {
+                            recovery_deadline_ms: Some(900),
+                            native_resume: Some(NativeResume::Preparing { deadline: 800 }),
+                            ..Default::default()
+                        },
+                        Some(800),
+                    ),
+                    (
+                        RunCheckpoint {
+                            native_resume: Some(NativeResume::WaitingForStorage { deadline: 800 }),
+                            ..Default::default()
+                        },
+                        None,
+                    ),
+                ] {
+                    saved.store_in(db, "chat")?;
+                    assert_eq!(deadline(db)?, expected);
+                }
+                let cause = serde_json::from_value(json!({
+                    "kind": "server", "message": "Overloaded",
+                }))?;
+                let retry = Retry::next(None, cause, now()).unwrap();
+                let ends = retry.deadline_at;
+                db.change_run(
+                    "chat",
+                    crate::runs::RunChanges {
+                        retry: Some(Some(retry)),
+                        ..Default::default()
+                    },
+                )?;
+                assert!(ends.is_some());
+                assert_eq!(deadline(db)?, ends);
+                assert_eq!(db.queued_run_candidates()?[0].turn.deadline, ends);
                 Ok(())
             })
             .await

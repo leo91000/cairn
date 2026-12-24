@@ -236,7 +236,7 @@ async fn people_start_while_background_work_saturates_the_node() {
 
     let mut background = Vec::new();
     for _ in 0..SLOTS + 2 {
-        background.push(fixture.start_chat(message("lasts 60000")).await);
+        background.push(fixture.start_chat(message("lasts 600000")).await);
     }
     for chat in &background {
         fixture.chat_run(chat).await;
@@ -297,13 +297,13 @@ async fn a_freed_slot_goes_to_the_next_person_and_skips_a_stopped_message() {
     let (mut fixture, node, person, server) = saturable(4).await;
     let mut background = Vec::new();
     for _ in 0..3 {
-        background.push(fixture.start_chat(message("lasts 60000")).await);
+        background.push(fixture.start_chat(message("lasts 600000")).await);
     }
     for chat in &background {
         started(&node, chat, 1).await;
     }
     let first = person.chat().await;
-    person.send(&first, "lasts 60000").await;
+    person.send(&first, "lasts 600000").await;
     started(&node, &first, 1).await;
 
     // All four slots are busy. Background work queues before two more people.
@@ -313,7 +313,7 @@ async fn a_freed_slot_goes_to_the_next_person_and_skips_a_stopped_message() {
     fixture.until(&late, full).await;
     let (stopped, next) = (person.chat().await, person.chat().await);
     for chat in [&stopped, &next] {
-        person.send(chat, "lasts 60000").await;
+        person.send(chat, "lasts 600000").await;
         fixture.chat_run(chat).await;
         fixture.until(chat, full).await;
     }
@@ -344,7 +344,7 @@ async fn a_freed_slot_goes_to_the_next_person_and_skips_a_stopped_message() {
 #[tokio::test]
 async fn people_pass_the_backlog_of_a_small_node() {
     let (mut fixture, node, person, server) = saturable(1).await;
-    let running = fixture.start_chat(message("lasts 60000")).await;
+    let running = fixture.start_chat(message("lasts 600000")).await;
     started(&node, &running, 1).await;
     let task = fixture.start_chat(message("lasts 1")).await;
     let asked = fixture.start_chat(message("lasts 1")).await;

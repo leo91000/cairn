@@ -111,6 +111,14 @@ impl HostCapacity {
     }
 }
 
+/// What a scheduling pass learned from the turns it already tried.
+#[derive(Default)]
+struct Pass {
+    projects: HashSet<String>,
+    /// People whose turn found no capacity.
+    people: Vec<String>,
+}
+
 impl Worker {
     pub async fn tick(self: &Arc<Self>, s: &Arc<Service>) -> Result<()> {
         let Ok(_tick) = self.tick_lock.try_lock() else {
@@ -156,7 +164,7 @@ impl Worker {
             return Ok(());
         }
         let service = s.clone();
-        let (queued, mut projects) = s
+        let (queued, projects) = s
             .store
             .read_snapshot(move |db| {
                 let mut queued = db.queued_run_candidates()?;
@@ -174,12 +182,16 @@ impl Worker {
             })
             .await?;
 
+        let mut pass = Pass {
+            projects,
+            ..Default::default()
+        };
         let mut capacity = HostCapacity::default();
         for queued in queued {
             if !execution::uses_vm(&queued.run, &s.config) && capacity.full(self, s).await? {
                 continue;
             }
-            self.try_launch(s, queued, &mut projects).await?;
+            self.try_launch(s, queued, &mut pass).await?;
         }
         Ok(())
     }
@@ -206,12 +218,12 @@ impl Worker {
         self: &Arc<Self>,
         s: &Arc<Service>,
         queued: QueuedRun,
-        projects: &mut HashSet<String>,
+        pass: &mut Pass,
     ) -> Result<()> {
         let QueuedRun { state, run, turn } = queued;
         let run_id = state.chat_id.clone();
         if state.status != RunStatus::Queued
-            || locked_projects(s, &run).any(|project| projects.contains(&project))
+            || locked_projects(s, &run).any(|project| pass.projects.contains(&project))
         {
             return Ok(());
         }
@@ -252,7 +264,7 @@ impl Worker {
         // A recovering run may still own its workspace, so keep it reserved even
         // when it cannot start in this pass.
         if recovering || launched {
-            projects.extend(locked_projects(s, &run));
+            pass.projects.extend(locked_projects(s, &run));
         }
         if recovering
             && state.cancel_requested_at.is_none()
@@ -340,7 +352,7 @@ impl Worker {
         // unless both would need the same last slot.
         let mut beside = None;
         let preparation = if execution::uses_vm(&run, &s.config) {
-            let (lane, other) = if turn.person {
+            let (lane, other) = if turn.person() {
                 (&self.person_preparation, &self.preparation)
             } else {
                 (&self.preparation, &self.person_preparation)
@@ -357,9 +369,9 @@ impl Worker {
             };
             // Only this pass starts preparations, so the other can only end from here.
             let mut preparing = self.preparing.lock().unwrap();
-            preparing[usize::from(turn.person)].clone_from(&run_id);
+            preparing[usize::from(turn.person())].clone_from(&run_id);
             if other.try_lock().is_err() {
-                beside = Some(preparing[usize::from(!turn.person)].clone());
+                beside = Some(preparing[usize::from(!turn.person())].clone());
             }
             drop(preparing);
             Some(guard)
@@ -384,6 +396,9 @@ impl Worker {
             if let Err(error) = checked
                 && error.is_unavailable()
             {
+                if turn.person() {
+                    pass.people.push(run_id.clone());
+                }
                 // A full, offline or maintained node keeps its environment: it waits.
                 return report_capacity_wait(
                     s,
@@ -392,6 +407,18 @@ impl Worker {
                     error.capacity_nodes.map(Vec::from).unwrap_or_default(),
                 )
                 .await;
+            }
+            if !turn.person() {
+                for person in &pass.people {
+                    let Ok(waiting) = s.store.run(person).await else {
+                        continue;
+                    };
+                    // A slot was freed since this pass refused it to a person.
+                    if crate::nodes::placement::check(s, &waiting).await.is_ok() {
+                        self.notify();
+                        return Ok(());
+                    }
+                }
             }
         }
         let provider = Provider::of_run(&run)?;
@@ -421,7 +448,7 @@ impl Worker {
                 return result.map(|_| ());
             }
         }
-        projects.extend(locked_projects(s, &run));
+        pass.projects.extend(locked_projects(s, &run));
         timing.next("launch");
         let worker = self.clone();
         let s = s.clone();

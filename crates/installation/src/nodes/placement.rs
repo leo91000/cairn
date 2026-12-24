@@ -934,7 +934,7 @@ impl Snapshot {
         });
         let attempts = db.attempts()?;
         let checkpoint = placement_checkpoint(db, run, &attempts)?;
-        let claims = Claims::load(db, text(run, "chatId"), &checkpoint, &attempts)?;
+        let claims = Claims::load(db, text(run, "chatId"), &attempts)?;
         Ok(Self {
             claims,
             access: policy(&agent),
@@ -990,7 +990,7 @@ impl Snapshot {
 
     /// Only people take the reserve ahead of a node with room outside of it.
     fn spare(&self, node: &Value) -> bool {
-        !self.claims.turn.person
+        !self.claims.turn.person()
             || self.fleet().free_slots(node)
                 > crate::admission_priority::reserve(slot_capacity(node))
     }
@@ -4494,6 +4494,28 @@ mod tests {
                     snapshot.pressure(db, &request, true, None, &HashSet::new())?,
                     Some(Pressure::Reclaim { .. }),
                 ));
+                // Background work cannot use the last of four slots, so it expires no
+                // environment to make room there. A person can.
+                let idle = snapshot.attempts.clone();
+                for _ in 0..3 {
+                    let mut active = idle[0].clone();
+                    (active.id, active.run_id) = (id(), id());
+                    (active.node_id, active.released) = (primary.clone(), false);
+                    active.resources.cpu = 0;
+                    active.resources.memory_mi_b = 0;
+                    active.resources.disk_mi_b = 0;
+                    snapshot.attempts.push(active);
+                }
+                assert!(matches!(
+                    snapshot.pressure(db, &request, true, None, &HashSet::new())?,
+                    Some(Pressure::Reclaim { .. }),
+                ));
+                snapshot.claims = Claims::background();
+                assert!(!matches!(
+                    snapshot.pressure(db, &request, true, None, &HashSet::new())?,
+                    Some(Pressure::Reclaim { .. }),
+                ));
+                (snapshot.claims, snapshot.attempts) = (Claims::default(), idle);
                 // A VM deletion has no pool stamp. Its stale heartbeat
                 // cannot justify a destructive native fallback.
                 deferred["error"] = Value::Null;
