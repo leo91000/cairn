@@ -135,6 +135,7 @@ impl RunRecord {
         if let Some(fields) = value.as_object_mut() {
             fields.remove("capacityNodes");
             fields.remove("queuedAt");
+            fields.remove("requeuedAt");
         }
         // An unavailable environment takes precedence over its retained
         // capacity reason until recovery can contact the node again.
@@ -666,15 +667,11 @@ impl Db<'_> {
                     }
                     db.write_run_state(&state)?;
                 }
-                // How long a turn has waited decides its place in the queue. A
-                // caller keeps the original time when the turn never started.
                 let boundary = if state.status == RunStatus::Queued
                     && previous_state.status != RunStatus::Queued
                 {
                     let mut patch = boundary.unwrap_or_else(|| serde_json::json!({}));
-                    if patch.get("queuedAt").is_none() {
-                        patch["queuedAt"] = crate::config::now().into();
-                    }
+                    db.queue_turn(chat_id, previous_state.status, &mut patch)?;
                     Some(patch)
                 } else {
                     boundary
@@ -694,6 +691,29 @@ impl Db<'_> {
                 Ok(state)
             })
         })
+    }
+
+    /// How long a turn has waited decides its place in the queue. An interrupted turn
+    /// keeps its place, so that the backlog does not overtake work under way.
+    fn queue_turn(&self, chat_id: &str, previous: RunStatus, patch: &mut Value) -> Result<()> {
+        let at = crate::config::now();
+        let current: Option<String> =
+            self.0
+                .prepare_cached(
+                    "SELECT json_extract(boundary,'$.chatExecution.messageId') FROM conversation_executions WHERE chat_id=?",
+                )?
+                .query_row([chat_id], |row| row.get(0))?;
+        let next = &patch["chatExecution"]["messageId"];
+        if previous == RunStatus::Running && (next.is_null() || next.as_str() == current.as_deref())
+        {
+            if patch.get("requeuedAt").is_none() {
+                patch["requeuedAt"] = at.into();
+            }
+        } else {
+            patch["queuedAt"] = at.into();
+            patch["requeuedAt"] = Value::Null;
+        }
+        Ok(())
     }
 
     fn write_run_state(&self, state: &ExecutionState) -> Result<()> {

@@ -340,6 +340,38 @@ async fn a_freed_slot_goes_to_the_next_person_and_skips_a_stopped_message() {
     server.abort();
 }
 
+/// Without a reserve, only the order protects people.
+#[tokio::test]
+async fn people_pass_the_backlog_of_a_small_node() {
+    let (mut fixture, node, person, server) = saturable(1).await;
+    let running = fixture.start_chat(message("lasts 60000")).await;
+    started(&node, &running, 1).await;
+    let task = fixture.start_chat(message("lasts 1")).await;
+    let asked = fixture.start_chat(message("lasts 1")).await;
+    let new = person.chat().await;
+    fixture.chat_run(&asked).await;
+    // A person waits for the task that holds up their question.
+    person.send(&asked, "lasts 1").await;
+    person.send(&new, "lasts 1").await;
+    let full = |run: &Value| text(run, "accountWaitReason").contains("has 0 free slots");
+    for chat in [&task, &asked, &new] {
+        fixture.chat_run(chat).await;
+        fixture.until(chat, full).await;
+    }
+
+    node.finish_all();
+    for chat in [&task, &asked, &new] {
+        let run = fixture.until_finished(chat).await;
+        assert_eq!(run["status"], RunStatus::Succeeded, "{run}");
+    }
+    let first = |chat: &str| node.starts(chat)[0];
+    assert!(first(&asked) < first(&new));
+    assert!(first(&new) < first(&task));
+    assert_eq!(node.starts(&task).len(), 1);
+    fixture.stop(false).await;
+    server.abort();
+}
+
 struct Usage {
     cpu_ms: u64,
     peak_kib: u64,
@@ -410,6 +442,16 @@ async fn measure_message_wait_and_background_throughput() {
                     .await,
             );
         }
+        // People write once background work holds all the slots that it can take.
+        eventually(
+            Duration::from_secs(120),
+            Duration::from_millis(10),
+            async || {
+                let begun = backlog.iter().filter(|chat| !node.starts(chat).is_empty());
+                (begun.count() >= SLOTS - 1).then_some(())
+            },
+        )
+        .await;
         let before = usage(&fixture);
         let mut sends = Vec::new();
         for (index, (kind, existing)) in [
@@ -425,7 +467,7 @@ async fn measure_message_wait_and_background_throughput() {
         {
             let (person, node) = (person.clone(), node.clone());
             sends.push(async move {
-                tokio::time::sleep(Duration::from_millis(1_500 + 1_100 * index as u64)).await;
+                tokio::time::sleep(Duration::from_millis(500 + 1_100 * index as u64)).await;
                 let chat = match existing {
                     Some(chat) => chat,
                     None => person.chat().await,

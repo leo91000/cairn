@@ -581,12 +581,9 @@ async fn record_failure_for_revision(
                         recovery_pending: Some(!before_first_attempt),
                         finished_at: Some(None),
                         retry: restored_retry.map(Some),
-                        // It lost its slot before starting: it keeps its place in the queue.
+                        // It never started: it has waited since the same time.
                         boundary: Some(serde_json::json!({
-                            "queuedAt": run
-                                .boundary["queuedAt"]
-                                .as_i64()
-                                .unwrap_or(run.state.created_at),
+                            "requeuedAt": run.boundary["requeuedAt"],
                         })),
                         ..Default::default()
                     },

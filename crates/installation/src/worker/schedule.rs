@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     accounts::Lease,
-    admission_priority::{Destination, Owed, Preparing},
+    admission_priority::{Destination, Owed},
     config::now,
     error::{Error, Result},
     execution,
@@ -338,12 +338,12 @@ impl Worker {
         // the node slot. Running VMs use node slots without a global ceiling.
         // A person never waits for a background run to prepare its workspace,
         // unless both would need the same last slot.
-        let mut preparing = Preparing::Nothing;
+        let mut beside = None;
         let preparation = if execution::uses_vm(&run, &s.config) {
-            let lane = if turn.person {
-                &self.person_preparation
+            let (lane, other) = if turn.person {
+                (&self.person_preparation, &self.preparation)
             } else {
-                &self.preparation
+                (&self.preparation, &self.person_preparation)
             };
             let Ok(guard) = lane.clone().try_lock_owned() else {
                 tracing::info!(
@@ -355,23 +355,13 @@ impl Worker {
                 );
                 return Ok(());
             };
-            // Only this pass starts preparations, so the other lane can only end
-            // from here: at worst its slot is counted twice until the next pass.
-            preparing = if turn.person {
-                match self.preparation.try_lock() {
-                    Ok(_) => Preparing::Nothing,
-                    Err(_) => Preparing::Background {
-                        overdue: self.overdue_preparation.load(Ordering::Relaxed),
-                    },
-                }
-            } else {
-                self.overdue_preparation
-                    .store(turn.overdue(), Ordering::Relaxed);
-                match self.person_preparation.try_lock() {
-                    Ok(_) => Preparing::Nothing,
-                    Err(_) => Preparing::Person,
-                }
-            };
+            // Only this pass starts preparations, so the other can only end from here.
+            let mut preparing = self.preparing.lock().unwrap();
+            preparing[usize::from(turn.person)].clone_from(&run_id);
+            if other.try_lock().is_err() {
+                beside = Some(preparing[usize::from(!turn.person)].clone());
+            }
+            drop(preparing);
             Some(guard)
         } else {
             None
@@ -381,9 +371,9 @@ impl Worker {
         // Waiting here keeps the account free and retries on every tick.
         if execution::uses_vm(&run, &s.config) {
             let current = s.store.run(&run_id).await?;
-            let mut checked = crate::nodes::placement::check_while(s, &current, preparing).await;
-            if preparing != Preparing::Nothing && checked.as_ref().is_err_and(Error::is_unavailable)
-            {
+            let promised = beside.is_some();
+            let mut checked = crate::nodes::placement::check_beside(s, &current, beside).await;
+            if promised && checked.as_ref().is_err_and(Error::is_unavailable) {
                 // Without the slot promised to the other preparation, this run
                 // could start: that preparation wakes the scheduler when it ends.
                 checked = crate::nodes::placement::check(s, &current).await;
@@ -564,18 +554,8 @@ fn order_queue(
             if hosted(&queued.run) {
                 return Ok(Destination::Host);
             }
-            let run = db
-                .run(&queued.state.chat_id)?
-                .ok_or_else(|| Error::not_found("Run not found"))?;
-            let checkpoint = RunCheckpoint::load_in(db, &queued.state.chat_id)?;
-            let environment = checkpoint
-                .filter(|_| run["environmentExpired"] != true)
-                .and_then(|saved| saved.node_id.flatten());
-            Ok(Destination::Node(environment.or_else(|| {
-                ["targetNodeId", "pinnedNodeId"]
-                    .into_iter()
-                    .find_map(|field| run[field].as_str().map(str::to_owned))
-            })))
+            crate::admission_priority::destination_node(db, &queued.state.chat_id)
+                .map(Destination::Node)
         },
     )
 }

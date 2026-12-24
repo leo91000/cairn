@@ -6866,7 +6866,9 @@ async fn background_and_person(root: &std::path::Path, slots: u64) -> (Arc<Servi
 async fn reached_account(service: &Service, run: &str) -> bool {
     let state = service.store.run_state(run).await.unwrap();
     assert_eq!(state.status, RunStatus::Queued);
-    state.account_wait_reason.is_some()
+    state
+        .account_wait_reason
+        .is_some_and(|reason| !reason.starts_with(CAPACITY_WAIT_REASON))
 }
 
 #[tokio::test]
@@ -6874,6 +6876,7 @@ async fn a_person_does_not_wait_for_a_background_run_to_prepare() {
     let root = tempfile::tempdir().unwrap();
     let (service, [background, person]) = background_and_person(root.path(), 8).await;
     let preparing = service.worker.preparation.lock().await;
+    service.worker.preparing.lock().unwrap()[0].clone_from(&background);
     service.worker.tick(&service).await.unwrap();
     assert!(reached_account(&service, &person).await);
     assert!(!reached_account(&service, &background).await);
@@ -6887,14 +6890,51 @@ async fn two_preparations_never_count_on_the_same_last_slot() {
     let root = tempfile::tempdir().unwrap();
     let (service, [background, person]) = background_and_person(root.path(), 1).await;
     let preparing = service.worker.preparation.lock().await;
+    service.worker.preparing.lock().unwrap()[0].clone_from(&background);
     service.worker.tick(&service).await.unwrap();
     assert!(!reached_account(&service, &person).await);
     drop(preparing);
 
     let preparing = service.worker.person_preparation.lock().await;
+    service.worker.preparing.lock().unwrap()[1].clone_from(&person);
     service.worker.tick(&service).await.unwrap();
     assert!(!reached_account(&service, &background).await);
     drop(preparing);
     service.worker.tick(&service).await.unwrap();
     assert!(reached_account(&service, &person).await);
+}
+
+#[tokio::test]
+async fn a_pass_puts_people_first_until_background_work_is_owed_its_share() {
+    use crate::attempt_fixture::DbAttemptFixture;
+    let root = tempfile::tempdir().unwrap();
+    let (service, [background, person]) = background_and_person(root.path(), 8).await;
+    let s = service.clone();
+    service
+        .store
+        .transaction(move |db| {
+            let order = |db: &Db<'_>| -> Result<Vec<String>> {
+                let mut queue = db.queued_run_candidates()?;
+                order_queue(db, &s, &mut queue, &HashSet::new())?;
+                Ok(queue.into_iter().map(|run| run.state.chat_id).collect())
+            };
+            let (people, owed) = (
+                vec![person.clone(), background.clone()],
+                vec![background.clone(), person],
+            );
+            assert_eq!(order(db)?, people);
+            let eleven_minutes_ago = now() - 11 * 60_000;
+            db.update_run_boundary(&background, &json!({ "queuedAt": eleven_minutes_ago }))?;
+            assert_eq!(order(db)?, owed);
+
+            // Two of eight slots is its share of the node.
+            let node = db.nodes_boundary()?[0]["id"].clone();
+            for expected in [&owed, &people] {
+                db.put_attempt_fixture(&json!({ "nodeId": node }))?;
+                assert_eq!(order(db)?, *expected);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
 }

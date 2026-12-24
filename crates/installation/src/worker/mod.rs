@@ -28,10 +28,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, AtomicI64},
-    },
+    sync::{Arc, Weak, atomic::AtomicI64},
     time::Duration,
 };
 use tokio::sync::{Mutex, Notify, OnceCell, OwnedMutexGuard};
@@ -60,8 +57,8 @@ pub struct Worker {
     /// One background run and one person's turn choose a slot at a time.
     preparation: Arc<Mutex<()>>,
     person_preparation: Arc<Mutex<()>>,
-    /// The background run that prepares may take a slot kept for people.
-    overdue_preparation: AtomicBool,
+    /// The last run to take each of these locks, the background one first.
+    preparing: std::sync::Mutex<[String; 2]>,
     run_preparation_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     job_receipt_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     wake: Notify,

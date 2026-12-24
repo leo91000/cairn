@@ -3,7 +3,7 @@ pub(crate) mod headroom;
 
 use super::{LOCAL_NODE_ID, Resources, disk_capacity::Model as DiskModel, is_active_attempt};
 use crate::{
-    admission_priority::{Claims, Preparing},
+    admission_priority::Claims,
     config::now,
     error::{Error, Result},
     run_status::RunStatus,
@@ -907,7 +907,7 @@ impl Snapshot {
             super::db_checkpoint(db, text(run, "chatId"))?
         };
         allow_retry_placement(&mut checkpoint, run, &attempts);
-        let claims = Claims::load(db, text(run, "chatId"), &attempts)?;
+        let claims = Claims::load(db, text(run, "chatId"), &checkpoint, &attempts)?;
         Ok(Self {
             claims,
             access: policy(&agent),
@@ -2127,7 +2127,7 @@ fn check_in(
     excluded: &HashSet<String>,
     proof: PreparationProof,
 ) -> Result<(Result<CandidateReports>, Option<Pressure>)> {
-    check_during(db, run, configured, excluded, proof, Preparing::Nothing)
+    check_during(db, run, configured, excluded, proof, None)
 }
 
 fn check_during(
@@ -2136,7 +2136,7 @@ fn check_during(
     configured: bool,
     excluded: &HashSet<String>,
     proof: PreparationProof,
-    preparing: Preparing,
+    beside: Option<&str>,
 ) -> Result<(Result<CandidateReports>, Option<Pressure>)> {
     let current = db.run(text(run, "chatId"))?;
     if let Some(current) = &current {
@@ -2152,7 +2152,7 @@ fn check_during(
     let automatic = without_stale_target(db, run)?;
     let run = automatic.as_ref().unwrap_or(run);
     let mut snapshot = Snapshot::load(db, run, configured)?;
-    snapshot.claims.preparing = preparing;
+    snapshot.claims.beside(db, beside, &snapshot.attempts)?;
     let mut request = Request::new(run, &snapshot.access, &snapshot.checkpoint);
     request.preparation = match proof {
         PreparationProof::PrepareLocally
@@ -2213,11 +2213,11 @@ fn check_during(
 /// Checks placement before acquiring a coding account. Prefer reclaiming a
 /// better-ranked node when its idle environments can cover the shortfall.
 pub async fn check(s: &Service, run: &Value) -> Result<()> {
-    check_while(s, run, Preparing::Nothing).await
+    check_beside(s, run, None).await
 }
 
-/// As [`check`], while another run prepares and has not reserved its slot yet.
-pub(crate) async fn check_while(s: &Service, run: &Value, preparing: Preparing) -> Result<()> {
+/// As [`check`], while run `other` prepares and may not hold its slot yet.
+pub(crate) async fn check_beside(s: &Service, run: &Value, other: Option<String>) -> Result<()> {
     let _ = super::refresh_local(s).await;
     let configured = !s.config.runner_url.is_empty();
     let run = run.clone();
@@ -2231,7 +2231,7 @@ pub(crate) async fn check_while(s: &Service, run: &Value, preparing: Preparing) 
                 configured,
                 &active,
                 PreparationProof::PrepareLocally,
-                preparing,
+                other.as_deref(),
             )
         })
         .await?;

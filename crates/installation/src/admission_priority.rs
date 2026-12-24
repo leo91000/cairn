@@ -6,11 +6,13 @@
 //! without that record is background work.
 use crate::{
     config::now,
-    error::Result,
+    error::{Error, Result},
     nodes::attempts::Attempt,
     store::{Db, Store},
+    worker::checkpoint::RunCheckpoint,
 };
 use rusqlite::{OptionalExtension, params};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 /// Background work that waited this long gets its guaranteed share of a node, even while
@@ -20,25 +22,45 @@ pub(crate) const BACKGROUND_PATIENCE_MS: i64 = 10 * 60_000;
 /// Outlives any turn that can still start from the message.
 const PLUGIN_PERSON_TTL_MS: i64 = 30 * 86_400_000;
 
-/// Whether the current turn of execution `e` answers a message a person wrote. `?1` is
-/// the current time. Continuations after a wait and compactions have no message, so
-/// they are background work.
-macro_rules! answers_person {
+/// Whether a person wrote the message that entry `w` attests. `?1` is the current time.
+macro_rules! by_person {
     () => {
-        "EXISTS(
-          SELECT 1 FROM conversation_entry_writers w
-          WHERE w.message_id=json_extract(e.boundary,'$.chatExecution.messageId')
-            AND w.chat_id=e.chat_id
-            AND (w.writer='person' OR w.writer='unknown' AND EXISTS(
-              SELECT 1 FROM kv WHERE key='message-plugin-person:'||w.message_id
-                AND (expires IS NULL OR expires>?1))))"
+        "(w.writer='person' OR w.writer='unknown' AND EXISTS(
+           SELECT 1 FROM kv WHERE key='message-plugin-person:'||w.message_id
+             AND (expires IS NULL OR expires>?1)))"
     };
 }
 
+/// Whether a person waits for the current turn of execution `e`: they wrote its message,
+/// or one that this turn holds up. Continuations after a wait and compactions have no
+/// message of their own.
+macro_rules! answers_person {
+    () => {
+        concat!(
+            "(EXISTS(
+               SELECT 1 FROM conversation_entry_writers w
+               WHERE w.message_id=json_extract(e.boundary,'$.chatExecution.messageId')
+                 AND w.chat_id=e.chat_id AND ",
+            $crate::admission_priority::by_person!(),
+            ") OR EXISTS(
+               SELECT 1 FROM chat_messages m
+               JOIN conversations c ON c.id=m.chat_id
+               JOIN conversation_entry_writers w ON w.message_id=m.id AND w.chat_id=m.chat_id
+               WHERE m.chat_id=e.chat_id AND m.status='queued'
+                 AND (c.paused=0 OR m.question_id IS NOT NULL) AND ",
+            $crate::admission_priority::by_person!(),
+            "))"
+        )
+    };
+}
+
+pub(crate) use by_person;
+
 pub(crate) use answers_person;
 
-/// When the current turn of execution `e` was queued. Executions from before this record
-/// existed, or in their first turn, fall back to their creation.
+/// When the current turn of execution `e` was first queued, which is its place in the
+/// queue: an interrupted turn keeps it. Executions from before this record existed, or in
+/// their first turn, fall back to their creation.
 macro_rules! queued_since {
     () => {
         "COALESCE(json_extract(e.boundary,'$.queuedAt'),e.created_at)"
@@ -114,7 +136,19 @@ pub(crate) async fn log_wait(store: &Store, run: &str) {
         return;
     }
     let id = run.to_owned();
-    let Ok(turn) = store.read(move |db| Turn::of(db, &id)).await else {
+    let read = store.read(move |db| {
+        // An interrupted turn already ran since it was first queued.
+        let requeued: Option<i64> =
+            db.0.prepare_cached(
+                "SELECT json_extract(boundary,'$.requeuedAt') FROM conversation_executions WHERE chat_id=?",
+            )?
+            .query_row([&id], |row| row.get(0))
+            .optional()?
+            .flatten();
+        let turn = Turn::of(db, &id)?;
+        Ok((turn, requeued.unwrap_or(turn.queued_at)))
+    });
+    let Ok((turn, since)) = read.await else {
         return;
     };
     tracing::info!(
@@ -122,7 +156,7 @@ pub(crate) async fn log_wait(store: &Store, run: &str) {
         operation = "admission_wait",
         id = crate::performance::identity(run),
         class = turn.class(),
-        wait_ms = u64::try_from(now() - turn.queued_at).unwrap_or_default()
+        wait_ms = u64::try_from(now() - since).unwrap_or_default()
     );
 }
 
@@ -141,31 +175,68 @@ pub(crate) fn guaranteed(capacity: u64) -> u64 {
     (capacity / 4).max(1)
 }
 
-/// Another run is preparing and will take a slot it has not reserved yet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Preparing {
-    #[default]
-    Nothing,
-    Person,
-    Background {
-        overdue: bool,
-    },
+/// The slot that another run will take when it ends its preparation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Promise {
+    turn: Turn,
+    /// The only node it can use, when it is known.
+    node: Option<String>,
+}
+
+impl Promise {
+    /// Nothing is promised once `run` holds its slot: it already counts as used.
+    fn load(db: &Db<'_>, run: &str, attempts: &[Attempt]) -> Result<Option<Self>> {
+        if attempts
+            .iter()
+            .any(|attempt| attempt.run_id == run && crate::nodes::is_active_attempt(attempt))
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            turn: Turn::of(db, run)?,
+            node: destination_node(db, run)?,
+        }))
+    }
+}
+
+/// The node where `run` has to start: its environment, a move or a restriction.
+pub(crate) fn destination_node(db: &Db<'_>, run: &str) -> Result<Option<String>> {
+    let current = db
+        .run(run)?
+        .ok_or_else(|| Error::not_found("Run not found"))?;
+    let environment = RunCheckpoint::load_in(db, run)?
+        .filter(|_| current["environmentExpired"] != true)
+        .and_then(|saved| saved.node_id.flatten());
+    Ok(environment.or_else(|| {
+        ["targetNodeId", "pinnedNodeId"]
+            .into_iter()
+            .find_map(|field| current[field].as_str().map(str::to_owned))
+    }))
 }
 
 /// What a placement decision needs to share the slots of a node.
 pub(crate) struct Claims {
     pub turn: Turn,
-    pub preparing: Preparing,
+    /// Waiting can end this turn: it continues work under a deadline that keeps running.
+    expiring: bool,
+    promise: Option<Promise>,
     /// Active background attempts per node, read only for overdue background work.
     background: HashMap<String, u64>,
 }
 
 impl Claims {
-    pub(crate) fn load(db: &Db<'_>, run: &str, attempts: &[Attempt]) -> Result<Self> {
+    pub(crate) fn load(
+        db: &Db<'_>,
+        run: &str,
+        checkpoint: &Value,
+        attempts: &[Attempt],
+    ) -> Result<Self> {
         let turn = Turn::of(db, run)?;
         Ok(Self {
             turn,
-            preparing: Preparing::Nothing,
+            expiring: checkpoint["nativeResume"]["state"] == "preparing"
+                || checkpoint["recoveryDeadlineMs"].is_number(),
+            promise: None,
             background: if turn.overdue() {
                 background_attempts(db, attempts)?
             } else {
@@ -174,19 +245,34 @@ impl Claims {
         })
     }
 
+    /// Accounts for `other`, which prepares at the same time as this run.
+    pub(crate) fn beside(
+        &mut self,
+        db: &Db<'_>,
+        other: Option<&str>,
+        attempts: &[Attempt],
+    ) -> Result<()> {
+        self.promise = other
+            .map(|run| Promise::load(db, run, attempts))
+            .transpose()?
+            .flatten();
+        Ok(())
+    }
+
     /// How many of the `free` slots of a node this turn may take now.
     pub(crate) fn available(&self, node: &str, capacity: u64, free: u64) -> u64 {
         let reserve = reserve(capacity);
-        let promised = match self.preparing {
-            Preparing::Nothing => false,
-            // It can take any free slot.
-            Preparing::Person | Preparing::Background { overdue: true } => true,
-            // It never takes the reserve.
-            Preparing::Background { overdue: false } => free > reserve,
-        };
+        let promised = self.promise.as_ref().is_some_and(|other| {
+            other.node.as_deref().is_none_or(|only| only == node)
+                // Ordinary background work never takes the reserve.
+                && (other.turn.person || other.turn.overdue() || free > reserve)
+        });
         let free = free.saturating_sub(promised.into());
         let background = self.background.get(node).copied().unwrap_or(0);
-        if self.turn.person || self.turn.overdue() && background < guaranteed(capacity) {
+        if self.turn.person
+            || self.expiring
+            || self.turn.overdue() && background < guaranteed(capacity)
+        {
             free
         } else {
             free.saturating_sub(reserve)
@@ -203,7 +289,8 @@ impl Default for Claims {
                 person: true,
                 queued_at: 0,
             },
-            preparing: Preparing::Nothing,
+            expiring: false,
+            promise: None,
             background: HashMap::new(),
         }
     }
@@ -308,16 +395,22 @@ mod tests {
     use crate::{
         conversation_writers::{EntryWriter, record_message},
         run_fixture::DbRunFixture,
+        run_status::RunStatus,
     };
     use serde_json::json;
 
-    fn claims(person: bool, waited: i64, background: u64, preparing: Preparing) -> Claims {
+    fn turn(person: bool, waited: i64) -> Turn {
+        Turn {
+            person,
+            queued_at: now() - waited,
+        }
+    }
+
+    fn claims(person: bool, waited: i64, background: u64, promise: Option<&Promise>) -> Claims {
         Claims {
-            turn: Turn {
-                person,
-                queued_at: now() - waited,
-            },
-            preparing,
+            turn: turn(person, waited),
+            expiring: false,
+            promise: promise.cloned(),
             background: HashMap::from([("node".to_owned(), background)]),
         }
     }
@@ -342,43 +435,82 @@ mod tests {
 
     #[test]
     fn slots_are_shared_by_class_wait_and_ongoing_preparations() {
-        let idle = Preparing::Nothing;
         let late = BACKGROUND_PATIENCE_MS;
-        let ordinary = Preparing::Background { overdue: false };
-        let overdue = Preparing::Background { overdue: true };
+        let promise = |person, waited| Promise {
+            turn: turn(person, waited),
+            node: None,
+        };
+        let (ordinary, overdue, person) =
+            (promise(false, 0), promise(false, late), promise(true, 0));
         for (claims, free, available) in [
-            (claims(true, 0, 0, idle), 1, 1),
-            (claims(false, 0, 0, idle), 1, 0),
-            (claims(false, 0, 0, idle), 2, 1),
+            (claims(true, 0, 0, None), 1, 1),
+            (claims(false, 0, 0, None), 1, 0),
+            (claims(false, 0, 0, None), 2, 1),
             // Overdue work takes the reserve only below its share of two slots.
-            (claims(false, late, 1, idle), 1, 1),
-            (claims(false, late, 2, idle), 1, 0),
+            (claims(false, late, 1, None), 1, 1),
+            (claims(false, late, 2, None), 1, 0),
             // A background preparation never takes the reserve, so a person can.
-            (claims(true, 0, 0, ordinary), 1, 1),
-            (claims(true, 0, 0, ordinary), 2, 1),
-            (claims(true, 0, 0, overdue), 1, 0),
-            (claims(false, 0, 0, Preparing::Person), 2, 0),
-            (claims(false, 0, 0, Preparing::Person), 3, 1),
+            (claims(true, 0, 0, Some(&ordinary)), 1, 1),
+            (claims(true, 0, 0, Some(&ordinary)), 2, 1),
+            (claims(true, 0, 0, Some(&overdue)), 1, 0),
+            (claims(false, 0, 0, Some(&person)), 2, 0),
+            (claims(false, 0, 0, Some(&person)), 3, 1),
         ] {
             assert_eq!(claims.available("node", 8, free), available);
         }
-        // Without a reserve, both preparations could need the last slot.
-        assert_eq!(claims(true, 0, 0, ordinary).available("node", 2, 1), 0);
+        // Without a reserve, both preparations could need the last slot, unless the
+        // other one has to start elsewhere.
+        assert_eq!(
+            claims(true, 0, 0, Some(&ordinary)).available("node", 2, 1),
+            0
+        );
+        let elsewhere = Promise {
+            node: Some("other".into()),
+            ..ordinary
+        };
+        assert_eq!(
+            claims(true, 0, 0, Some(&elsewhere)).available("node", 2, 1),
+            1
+        );
+        // Work that a deadline would end does not wait for the reserve.
+        let mut expiring = claims(false, 0, 7, None);
+        expiring.expiring = true;
+        assert_eq!(expiring.available("node", 8, 1), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reserved_slot_is_not_promised_twice() {
+        use crate::attempt_fixture::DbAttemptFixture;
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "agentId": crate::config::MAIN_AGENT_ID,
+                }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": "chat", "status": "running", "pinnedNodeId": "titan",
+                    "snapshot": { "agent": { "provider": "codex" } },
+                }))?;
+                let promise = Promise::load(db, "chat", &db.attempts()?)?.unwrap();
+                assert_eq!(promise.node.as_deref(), Some("titan"));
+                db.put_attempt_fixture(&json!({ "runId": "chat" }))?;
+                assert_eq!(Promise::load(db, "chat", &db.attempts()?)?, None);
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[test]
     fn a_pass_serves_people_then_background_work_by_time_waited() {
-        let at = |person, waited| Turn {
-            person,
-            queued_at: now() - waited,
-        };
         let queue = || {
             vec![
-                ("recent task", at(false, 10)),
-                ("second person", at(true, 20)),
-                ("overdue task", at(false, 2 * BACKGROUND_PATIENCE_MS)),
-                ("first person", at(true, 30)),
-                ("overdue elsewhere", at(false, 3 * BACKGROUND_PATIENCE_MS)),
+                ("recent task", turn(false, 10)),
+                ("second person", turn(true, 20)),
+                ("overdue task", turn(false, 2 * BACKGROUND_PATIENCE_MS)),
+                ("first person", turn(true, 30)),
+                ("overdue elsewhere", turn(false, 3 * BACKGROUND_PATIENCE_MS)),
             ]
         };
         let names = |owed: &[&str]| {
@@ -424,7 +556,7 @@ mod tests {
                 "recent task"
             ]
         );
-        let mut alone = vec![("task", at(false, 2 * BACKGROUND_PATIENCE_MS))];
+        let mut alone = vec![("task", turn(false, 2 * BACKGROUND_PATIENCE_MS))];
         order(
             &mut alone,
             |entry| entry.1,
@@ -478,19 +610,56 @@ mod tests {
                 db.update_run_boundary("chat", &json!({ "chatExecution": { "messageId": "wakeup" } }))?;
                 assert!(!person(db)?);
 
+                // It has priority again while it holds up what a person wrote since.
+                let next = |status: &str| {
+                    json!({
+                        "id": "next", "chatId": "chat", "text": "Any news?",
+                        "status": status, "createdAt": 2,
+                    })
+                };
+                db.put_message(&next("queued"))?;
+                record_message(db, "chat", "next", &EntryWriter::Agent)?;
+                assert!(!person(db)?);
+                record_message(db, "chat", "next", &EntryWriter::Person("alice".into()))?;
+                assert!(person(db)?);
+                let chat = db.conversation_boundary("chat")?.unwrap();
+                let mut paused = chat.clone();
+                paused["paused"] = true.into();
+                db.save_conversation_boundary(&paused)?;
+                assert!(!person(db)?, "the queue of the conversation is paused");
+                db.save_conversation_boundary(&chat)?;
+                db.put_message(&next("delivered"))?;
+                assert!(!person(db)?);
+
                 // Each turn waits from when it was queued, not from its first turn.
                 assert_eq!(Turn::of(db, "chat")?.queued_at, 5);
                 let before = now();
-                let queued = || crate::runs::RunChanges {
-                    status: Some(crate::run_status::RunStatus::Queued),
-                    ..Default::default()
-                };
-                db.change_run("chat", queued())?;
+                let set = |status| crate::runs::RunChanges::status(status);
+                db.change_run("chat", set(RunStatus::Queued))?;
                 let first = Turn::of(db, "chat")?.queued_at;
                 assert!(first >= before);
+
+                // An interrupted turn keeps its place, and its next wait starts anew.
+                let requeued = |db: &Db<'_>| {
+                    Ok::<_, Error>(db.run_record("chat")?.unwrap().boundary["requeuedAt"].clone())
+                };
                 db.update_run_boundary("chat", &json!({ "queuedAt": 7 }))?;
-                db.change_run("chat", queued())?;
+                db.change_run("chat", set(RunStatus::Running))?;
+                db.change_run("chat", set(RunStatus::Queued))?;
                 assert_eq!(Turn::of(db, "chat")?.queued_at, 7);
+                assert!(requeued(db)?.as_i64().unwrap() >= before);
+
+                // The next input of the conversation goes to the back.
+                db.change_run("chat", set(RunStatus::Running))?;
+                db.change_run(
+                    "chat",
+                    crate::runs::RunChanges {
+                        boundary: Some(json!({ "chatExecution": { "messageId": "next" } })),
+                        ..set(RunStatus::Queued)
+                    },
+                )?;
+                assert!(Turn::of(db, "chat")?.queued_at >= before);
+                assert!(requeued(db)?.is_null());
                 Ok(())
             })
             .await

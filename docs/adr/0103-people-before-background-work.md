@@ -21,7 +21,8 @@ its workspace.
 
 ### Who waits
 
-A turn has priority when a person wrote its message. Cairn already records the
+A turn has priority when a person wrote its message, or wrote a message that waits
+for this turn to end. A paused queue does not count. Cairn already records the
 writer in the transaction that accepts a message
 ([ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md)); the scheduler reads that
 record and nothing the caller declares. The record covers the web, Android and the
@@ -30,15 +31,22 @@ connection admits, such as a Discord user, keeps its `unknown` writer, because t
 person is not a Cairn account. Cairn records separately, in the same transaction,
 that the connection admitted its author. An edit or a withdrawal removes that record.
 
+That second record trusts the plugin package. Cairn checks the author against the
+connection's audience, but the package names that author, since a timer may also
+accept messages that it polled. An installed package could therefore claim a person
+where there is none. It gains an earlier start for work it can already submit, within
+the message limits of its connection.
+
 Delegated tasks, hook rules, schedules, agents, continuations after a wait,
-compactions and messages without a record are background work. Recovering a turn
-keeps its message, and therefore its class. The class decides scheduling only. It
+compactions and messages without a record are background work. Recovering or resuming
+a turn keeps its message, and therefore its class. The class decides scheduling only. It
 grants no access.
 
 ### Order
 
-People go first, then background work, each by the time its turn was queued. A turn
-that loses its slot before it starts keeps its place.
+People go first, then background work, each by the time its turn was first queued. A
+turn that loses its slot before it starts, or that a restart or a failure interrupts,
+keeps its place: the backlog does not overtake work under way.
 
 ### Slots kept for people
 
@@ -46,6 +54,9 @@ Background work leaves `max(1, slots / 8)` slots of each node free, and none on 
 with fewer than four slots. People can use every free slot. The reserve is part of
 the owner's slots and never exceeds them. It lives in the same admission
 transaction as the slot count, so concurrent admissions cannot both take it.
+
+An interrupted turn whose deadline keeps running may also use the reserve, because
+waiting could end it.
 
 New conversations of people prefer a node with room outside its reserve, because an
 environment that already exists on a node has nowhere else to go. An explicit
@@ -60,20 +71,23 @@ that node.
 ### Preparation
 
 One background run and one person's turn can prepare at the same time. When both
-could need the same last slot, the second waits for the first to reserve, as before.
+could need the same last slot of a node, the second waits for the first to reserve, as
+before.
 
 ## Consequences
 
 - While people occupy no more than the reserve, a message starts without waiting for
   a background turn to end. Beyond it, people wait for the next slot that any turn
   frees, first come first served. A long turn started by a person counts as such.
+- A node with fewer than four slots has no reserve. People pass its backlog, but wait
+  for a running turn to end. The owner bounds that wait by offering four slots.
 - A node saturated by background work alone runs one eighth fewer turns at eight
   slots, and one quarter fewer at four.
 - The reserve covers slots. Memory or disk pressure, accounts and delegation limits
   can still delay a person.
 - Nothing is interrupted, moved or replayed. No setting and no database migration is
   added. The queue time is part of the execution payload; an execution without it
-  uses its creation time.
+  uses its creation time, and an older version ignores it.
 
 ## Alternatives
 
