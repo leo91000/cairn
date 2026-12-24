@@ -16,6 +16,7 @@ import build.cairn.app.system.ChatNotifier
 import build.cairn.app.system.TurnEnd
 import build.cairn.app.system.nativeSeenKey
 import build.cairn.app.system.turnEnd
+import build.cairn.app.system.turnEndedAt
 import build.cairn.app.system.writtenAgain
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -54,6 +55,8 @@ class NativeNotificationReceiver(
         if (data.containsKey("turn") != data.containsKey("turnId")) return false
         if (data.containsKey("turn") && (turn == null || alert == null || rule != null))
             return false
+        val endedAt = data["turnEndedAt"]?.toLongOrNull() ?: 0
+        if (turn != null && endedAt <= 0) return false
         if (beaconOrigin.isBlank()) return false
         val preferences = NotificationPreferences(context)
         if (!preferences.enabled.first() || !notificationsAllowed(context)) return false
@@ -113,14 +116,19 @@ class NativeNotificationReceiver(
             return notifier.question(question, detail)
         }
         if (turn == null) return notifier.attention(checkNotNull(alert), detail)
-        if (detail == null) return notifier.turn(turn, null, checkNotNull(alert))
+        if (detail == null) return notifier.turn(turn, null, endedAt)
         // A compaction hides the reply it follows until it ends, and nobody would tell it then.
+        val running = detail.execution?.takeIf { it.active }?.chatExecution
+        if (running?.operation != null)
+            return running.previous?.finishedAt == endedAt && notifier.turn(turn, null, endedAt)
+        // A push can arrive an hour late: read elsewhere or working again since. A newer turn has
+        // its own push, for whoever asked for it.
         val end = turnEnd(detail)
-        val running = detail.execution?.takeIf { it.active }
-        if (running?.chatExecution?.operation != null)
-            return notifier.turn(turn, null, checkNotNull(alert))
-        // A push can arrive an hour late: read elsewhere, working again or ended otherwise since.
-        return detail.unread && !writtenAgain(detail) && end != null && notifier.turn(end, detail)
+        return detail.unread &&
+            turnEndedAt(detail) == endedAt &&
+            !writtenAgain(detail) &&
+            end != null &&
+            notifier.turn(end, detail, endedAt)
     }
 
     private suspend fun notifyRule(address: ChatAddress, rule: String, alert: String): Boolean {

@@ -19,6 +19,7 @@ import build.cairn.app.data.Chat
 import build.cairn.app.data.KeystoreSessionVault
 import build.cairn.app.data.LiveSnapshot
 import build.cairn.app.data.active
+import build.cairn.app.data.compacts
 import build.cairn.app.data.live
 import build.cairn.app.data.segment
 import build.cairn.app.data.serverOrigin
@@ -54,6 +55,14 @@ internal sealed interface Following {
 
     /** The conversation, or the access to it, is gone. */
     data object Lost : Following
+}
+
+/**
+ * A turn, or the wait before the next one. A compaction is neither: it only hides the last reply.
+ */
+internal fun followable(chat: Chat): Boolean {
+    val works = chat.execution?.let { it.active && !it.compacts } == true
+    return works || scheduledWakeup(chat) != null
 }
 
 /** Null while the stream has yet to confirm the conversation: what was shown stays. */
@@ -154,8 +163,12 @@ class FollowService : Service() {
                     .let(::following)
             val chat = (end as? Following.Ended)?.chat
             val outcome = chat?.let(::turnEnd)
-            if (outcome != null && (outcome == TurnEnd.FAILED || !stoppedOnQuestion(chat)))
-                notifier.turn(outcome, chat)
+            // A compaction that succeeds brings back a reply that was there before it.
+            val said =
+                outcome != TurnEnd.FAILED &&
+                    chat != null &&
+                    (stoppedOnQuestion(chat) || chat.execution?.compacts == true)
+            if (outcome != null && !said) notifier.turn(outcome, chat, turnEndedAt(chat))
         } finally {
             api.closeStreams()
         }

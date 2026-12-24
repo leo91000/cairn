@@ -81,6 +81,7 @@ import build.cairn.app.system.FollowService
 import build.cairn.app.system.OpenConversation
 import build.cairn.app.system.chatNoticeTitle
 import build.cairn.app.system.clearChatNotifications
+import build.cairn.app.system.followable
 import build.cairn.contracts.ChatInput
 import build.cairn.contracts.ChatMessageInput
 import build.cairn.contracts.ChatMessageReference
@@ -792,9 +793,7 @@ internal fun ChatPage(
                 (speed.isNotEmpty() && speed != runningAgent.speed.ifEmpty { "standard" }))
     // While the agent works, a message joins its turn unless it must wait for the next one.
     // A turn being stopped or compacting reads no steering: a message waits for the next turn.
-    val steerable =
-        chat?.execution?.cancelRequestedAt == null &&
-            chat?.execution?.chatExecution?.operation != "compact"
+    val steerable = chat?.execution?.cancelRequestedAt == null && chat?.execution?.compacts != true
     val steers =
         active && steerable && chat?.paused != true && !changesRunningAgent && !steerBlocked
     // After a Stop or a failed turn, the next message resumes an empty queue, whoever paused it.
@@ -1681,11 +1680,7 @@ internal fun ChatPage(
                                     addTile("Ne plus suivre", CairnIcons.Bell) {
                                         leavePanel { FollowService.stop(context) }
                                     }
-                                else if (
-                                    chat != null &&
-                                        (chat.execution?.active == true ||
-                                            scheduledWakeup(chat) != null)
-                                )
+                                else if (chat != null && followable(chat))
                                     addTile("Suivre", CairnIcons.Bell) {
                                         leavePanel {
                                             if (notificationsAllowed(context)) follow(chat)

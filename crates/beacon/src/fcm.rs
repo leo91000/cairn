@@ -32,6 +32,7 @@ fn data_payload(payload: &Value) -> serde_json::Map<String, Value> {
         "alertId",
         "ruleId",
         "turn",
+        "turnEndedAt",
     ]
     .into_iter()
     .filter_map(|name| {
@@ -256,10 +257,11 @@ mod rule_payload_tests {
     fn a_turn_is_not_an_alert_to_an_older_app() {
         let data = data_payload(&json!({
             "accountId": "account", "installationId": "installation", "chatId": "chat",
-            "alertId": "alert", "turn": "finished", "title": "private", "body": "private body",
+            "alertId": "alert", "turn": "finished", "turnEndedAt": "10", "title": "private", "body": "private body",
         }));
         assert_eq!(data["turn"], "finished");
         assert_eq!(data["turnId"], "alert");
-        assert_eq!(data.len(), 5);
+        assert_eq!(data["turnEndedAt"], "10");
+        assert_eq!(data.len(), 6);
     }
 }

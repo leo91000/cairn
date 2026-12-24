@@ -8,6 +8,7 @@ import build.cairn.app.data.LiveSnapshot
 import build.cairn.app.data.LiveState
 import build.cairn.app.data.TaskOutcome
 import build.cairn.app.ui.wakeTime
+import build.cairn.contracts.ChatExecution
 import build.cairn.contracts.ChatWakeup
 import build.cairn.contracts.WaitCondition
 import org.junit.Assert.*
@@ -192,6 +193,26 @@ class FollowingTest {
         // Asked during this turn, then by the one before it.
         assertTrue(stopped(199_000, turnStartedAt = 198_000))
         assertFalse(stopped(199_000, turnStartedAt = 199_500))
+    }
+
+    @Test
+    fun `a turn or a wait can be followed, a compaction cannot`() {
+        fun chat(status: String, operation: String? = null, wakeup: ChatWakeup? = null) =
+            Chat(
+                id = "chat",
+                execution =
+                    ConversationExecution(
+                        chatId = "chat",
+                        status = status,
+                        chatExecution = ChatExecution(messageId = "message", operation = operation),
+                    ),
+                wakeup = wakeup,
+            )
+        assertTrue(followable(chat("running")))
+        assertTrue(followable(chat("queued")))
+        assertTrue(followable(chat("succeeded", wakeup = wakeup(60_000))))
+        assertFalse(followable(chat("succeeded")))
+        assertFalse(followable(chat("running", operation = "compact")))
     }
 
     @Test

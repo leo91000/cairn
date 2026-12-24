@@ -1418,6 +1418,7 @@ async fn a_finished_turn_notifies_the_person_who_asked_for_it_unless_they_read_i
     // Another account's read says nothing about the person who asked.
     let listed = app.get(&app.owner, "/api/chats").await;
     let finished_at = find(&listed, "id", &chat)["readAt"].clone();
+    assert_eq!(pushed[0]["turnEndedAt"], finished_at);
     app.read(&app.owner, &[chat_read(&chat, &finished_at)])
         .await;
     assert_eq!(app.pushed().await.len(), 1);
@@ -1533,7 +1534,17 @@ async fn only_the_latest_turn_is_told_to_the_last_person_who_wrote() {
     assert_eq!(first.len(), 1);
     assert_ne!(first[0]["members"], json!(["fixture-member"]));
 
-    // Beacon was away: the next turn takes the place of the one still queued.
+    // Beacon was away: another turn that ends the same way is not the one still queued, even
+    // before its own notice leaves.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    app.turn(&app.member, &chat, RunStatus::Succeeded).await;
+    assert!(app.pushed().await.is_empty(), "for whoever asked first");
+    app.elapse().await;
+    let second = app.pushed().await;
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0]["members"], json!(["fixture-member"]));
+
+    // The next turn takes the place of the one still queued.
     app.turn_with(
         &app.member,
         &chat,

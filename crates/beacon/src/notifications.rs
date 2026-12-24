@@ -437,7 +437,11 @@ fn payload(installation: &str, event: &cairn_protocol::NotificationEvent) -> Opt
     }
     // A turn's end is one person's: without exactly one recipient it goes to nobody.
     let turn = match &event.kind {
-        NotificationKind::Alert { turn, .. } => *turn,
+        NotificationKind::Alert {
+            turn,
+            turn_ended_at,
+            ..
+        } => turn.map(|turn| (turn, *turn_ended_at)),
         NotificationKind::Question { .. } => None,
     };
     if turn.is_some()
@@ -486,8 +490,10 @@ fn payload(installation: &str, event: &cairn_protocol::NotificationEvent) -> Opt
         }
     };
     payload["installationId"] = installation.into();
-    if let Some(turn) = turn {
+    if let Some((turn, ended_at)) = turn {
         payload["turn"] = json!(turn);
+        // FCM data only carries text.
+        payload["turnEndedAt"] = ended_at?.to_string().into();
     }
     if let Some(rule) = rule {
         payload["ruleId"] = rule.clone().into();
@@ -796,6 +802,7 @@ mod rule_alert_tests {
                 body: "Resume when ready".into(),
                 rule_id: Some(rule.clone()),
                 turn: None,
+                turn_ended_at: None,
             },
             members: Some(vec![uuid::Uuid::new_v4().to_string()]),
         };
@@ -821,12 +828,14 @@ mod rule_alert_tests {
                 body: "Open the conversation to read its reply.".into(),
                 rule_id: None,
                 turn: Some(cairn_protocol::TurnOutcome::Finished),
+                turn_ended_at: Some(1_700_000_000_000),
             },
             members: Some(vec![uuid::Uuid::new_v4().to_string()]),
         };
         let installation = uuid::Uuid::new_v4().to_string();
         let value = payload(&installation, &event).unwrap();
         assert_eq!(value["turn"], "finished");
+        assert_eq!(value["turnEndedAt"], "1700000000000");
         assert_eq!(value["chatId"], event.chat_id);
 
         for members in [None, Some(vec![]), Some(vec!["one".into(), "two".into()])] {

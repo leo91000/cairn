@@ -130,6 +130,10 @@ pub enum NotificationKind {
         /// How the agent's turn ended, for the one person in `members` who wrote to it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<TurnOutcome>,
+        /// Which turn that is, as the conversation's own `readAt`: a device that receives it
+        /// late can tell that another one ended since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_ended_at: Option<i64>,
     },
 }
 

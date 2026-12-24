@@ -117,6 +117,23 @@ class FollowServiceTest {
         }
 
     @Test
+    fun `a compaction does not announce the reply it brings back`() {
+        fun compaction(status: String) =
+            frame(status)
+                .replace(
+                    "\"startedAt\":5",
+                    "\"startedAt\":5,\"chatExecution\":{\"messageId\":\"c\",\"operation\":\"compact\"}",
+                )
+        follow(listOf(stream(compaction("running")), stream(compaction("succeeded")))) {
+            until { shadowOf(it.get()).isStoppedBySelf }
+            assertNull(shown(TURN_NOTIFICATION))
+        }
+        follow(listOf(stream(compaction("running")), stream(compaction("failed")))) {
+            until { shown(TURN_NOTIFICATION) != null }
+        }
+    }
+
+    @Test
     fun `someone who may only read is told of a question without a way to answer`() =
         follow(
             // Each question is told once: not the one of the other test.

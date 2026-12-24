@@ -78,6 +78,13 @@ internal fun turnEnd(chat: Chat): TurnEnd? {
 }
 
 /**
+ * Which turn ended, as the server names it. A turn that could not start leaves the previous
+ * execution's own end unchanged.
+ */
+internal fun turnEndedAt(chat: Chat): Long =
+    maxOf(chat.execution?.finishedAt ?: 0, chat.readAt ?: 0)
+
+/**
  * Whoever wrote again already moved on, as on the server: the next turn may only be slow to start.
  * A paused queue starts nothing but the answer to a question, after a turn that did not fail.
  */
@@ -218,13 +225,12 @@ internal class ChatNotifier(private val context: Context, val address: ChatAddre
             post(EXECUTION_NOTIFICATION, builder.build())
         }
 
-    /** [alert] identifies the push of an end that could not be read. */
-    suspend fun turn(end: TurnEnd, chat: Chat?, alert: String = ""): Boolean {
-        // A turn that could not start leaves the previous execution's own end unchanged.
-        val finishedAt = listOfNotNull(chat?.execution?.finishedAt, chat?.readAt).maxOrNull()
-        // The same end, whether the push or the followed conversation tells it first.
-        val event = if (finishedAt == null) alert else "turn:${address.chat}:$finishedAt"
-        return announce("${address.account}:${address.installation}:$event") {
+    /**
+     * The same end is told once, whether the push or the followed conversation tells it first. A
+     * null [chat] could not be read.
+     */
+    suspend fun turn(end: TurnEnd, chat: Chat?, endedAt: Long): Boolean =
+        announce("${address.account}:${address.installation}:turn:${address.chat}:$endedAt") {
             val title =
                 when (end) {
                     TurnEnd.FINISHED -> "Un agent a terminé"
@@ -240,7 +246,6 @@ internal class ChatNotifier(private val context: Context, val address: ChatAddre
                 )
             post(TURN_NOTIFICATION, builder.build())
         }
-    }
 
     private suspend fun announce(receipt: String, show: () -> Unit): Boolean = announcing.withLock {
         if (OpenConversation.chatId == address.chat) return false

@@ -205,6 +205,8 @@ abstract class NativePushCases {
                                     )
                             "/api/installations/$installation/api/chats/$chat" ->
                                 if (detail.get().isEmpty()) MockResponse().setResponseCode(404)
+                                else if (detail.get() == "unavailable")
+                                    MockResponse().setResponseCode(503)
                                 else MockResponse().setBody(detail.get())
                             else -> MockResponse().setResponseCode(500)
                         }
@@ -219,8 +221,13 @@ abstract class NativePushCases {
             val base =
                 mapOf("accountId" to account, "installationId" to installation, "chatId" to chat)
             val asks = base + ("questionId" to question)
-            fun ends(turn: String) =
-                base + mapOf("turnId" to UUID.randomUUID().toString(), "turn" to turn)
+            fun ends(turn: String, endedAt: Long) =
+                base +
+                    mapOf(
+                        "turnId" to UUID.randomUUID().toString(),
+                        "turn" to turn,
+                        "turnEndedAt" to "$endedAt",
+                    )
             suspend fun shown(id: Int, text: String): Notification {
                 kotlinx.coroutines.withTimeoutOrNull(5000) {
                     while (
@@ -264,11 +271,15 @@ abstract class NativePushCases {
                     """"status":"succeeded","summary":"## Fini\n\nLa **page** est en ligne."""",
                 )
             )
-            assertTrue(receiver.receive(ends("finished")))
+            assertTrue(receiver.receive(ends("finished", 10)))
             shown(3, "Fini\nLa page est en ligne.")
-            assertFalse("the same end is told once", receiver.receive(ends("finished")))
+            assertFalse("the same end is told once", receiver.receive(ends("finished", 10)))
+            // Nor does a second push that cannot be read replace its text.
+            detail.set("unavailable")
+            assertFalse(receiver.receive(ends("finished", 10)))
+            shown(3, "Fini\nLa page est en ligne.")
             detail.set(ended(20, """"status":"failed","error":"Quota atteint""""))
-            assertTrue(receiver.receive(ends("failed")))
+            assertTrue(receiver.receive(ends("failed", 20)))
             shown(3, "Arrêt sur une erreur : Quota atteint")
             detail.set(
                 ended(
@@ -276,7 +287,7 @@ abstract class NativePushCases {
                     """"status":"succeeded","outcome":{"status":"blocked","reason":"Il manque un accès"}""",
                 )
             )
-            assertTrue(receiver.receive(ends("blocked")))
+            assertTrue(receiver.receive(ends("blocked", 30)))
             shown(3, "Bloqué : Il manque un accès")
 
             // The next turn could not start: the execution is still the previous one.
@@ -285,16 +296,18 @@ abstract class NativePushCases {
                     """"unread":true,"readAt":40,"paused":true,"error":"Compte déconnecté","execution":{"chatId":"$chat","finishedAt":30,"status":"succeeded"}"""
                 )
             )
-            assertTrue(receiver.receive(ends("failed")))
+            assertTrue(receiver.receive(ends("failed", 40)))
             shown(3, "Arrêt sur une erreur : Compte déconnecté")
 
-            // Late pushes: read on another device, working again, then ended another way.
+            // Late pushes: read on another device, working again, then after another turn, which
+            // has its own.
             detail.set(ended(50, """"status":"succeeded"""", unread = false))
-            assertFalse(receiver.receive(ends("finished")))
+            assertFalse(receiver.receive(ends("finished", 50)))
             detail.set(ended(50, """"status":"running""""))
-            assertFalse(receiver.receive(ends("finished")))
+            assertFalse(receiver.receive(ends("finished", 50)))
             detail.set(ended(60, """"status":"failed","error":"Panne""""))
-            assertTrue(receiver.receive(ends("finished")))
+            assertFalse(receiver.receive(ends("finished", 50)))
+            assertTrue(receiver.receive(ends("failed", 60)))
             shown(3, "Arrêt sur une erreur : Panne")
 
             // Written again, while the next turn has yet to start.
@@ -306,15 +319,16 @@ abstract class NativePushCases {
                     .dropLast(1) +
                     ""","messages":[{"id":"next","text":"Encore","status":"queued"}]}"""
             )
-            assertFalse(receiver.receive(ends("finished")))
+            assertFalse(receiver.receive(ends("finished", 70)))
 
             // Compacting hides the reply for a while: its end is still told, without its text.
             detail.set(
                 chat(
-                    """"unread":false,"execution":{"chatId":"$chat","status":"running","chatExecution":{"operation":"compact"}}"""
+                    """"unread":false,"execution":{"chatId":"$chat","status":"running","chatExecution":{"messageId":"compact","operation":"compact","previous":{"finishedAt":80,"outcome":null,"summary":"Fini"}}}"""
                 )
             )
-            assertTrue(receiver.receive(ends("finished")))
+            assertFalse("another turn's", receiver.receive(ends("finished", 75)))
+            assertTrue(receiver.receive(ends("finished", 80)))
             assertEquals(
                 "Un agent a terminé",
                 manager.activeNotifications
@@ -323,7 +337,8 @@ abstract class NativePushCases {
                     .said("android.title"),
             )
 
-            assertFalse(receiver.receive(ends("unknown")))
+            assertFalse(receiver.receive(ends("unknown", 90)))
+            assertFalse(receiver.receive(ends("finished", 90) - "turnEndedAt"))
             assertFalse(receiver.receive(asks + ("turn" to "finished")))
             assertFalse(receiver.receive(base + ("turnId" to UUID.randomUUID().toString())))
             preferences.setEnabled(false)

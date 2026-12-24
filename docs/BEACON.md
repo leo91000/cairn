@@ -652,7 +652,9 @@ and reaches nobody else, the owner included. Beacon drops it when it names none 
 several. `Welcome.turn_alerts` tells the installation that Beacon applies this rule.
 With an older Beacon, the installation keeps these alerts, for up to one hour, instead
 of sending them: update Beacon first. The FCM message carries `turnId` in place of
-`alertId`, so an Android app that predates turns shows nothing.
+`alertId`, so an Android app that predates turns shows nothing. `turnEndedAt`, a time in
+milliseconds, says which turn it is: an app that receives it after another turn ended
+stays quiet, as that turn has its own alert, for its own person.
 
 Transient recipient lookup failures keep member deliveries retryable. A missing,
 unsupported or incomplete lookup supplies no member eligibility: the question goes

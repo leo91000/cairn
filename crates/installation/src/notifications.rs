@@ -81,6 +81,7 @@ pub(crate) fn enqueue_alert_to(
                 body: text(alert, "body").chars().take(300).collect(),
                 rule_id: None,
                 turn: None,
+                turn_ended_at: None,
             },
             members,
         },
@@ -107,6 +108,7 @@ pub(crate) fn enqueue_rule_alert(
                 body: body.chars().take(300).collect(),
                 rule_id: Some(rule.to_owned()),
                 turn: None,
+                turn_ended_at: None,
             },
             members: Some(vec![account.to_owned()]),
         },
@@ -139,9 +141,9 @@ pub(crate) fn turn_ended(db: &Db<'_>, chat_id: &str) -> Result<()> {
     )
 }
 
-/// How the last turn ended, while the account still has it to read: read, snoozed, waiting
-/// or working again means there is nothing to say.
-fn unread_turn(db: &Db<'_>, chat_id: &str, account: &str) -> Result<Option<TurnOutcome>> {
+/// How and when the last turn ended, while the account still has it to read: read, snoozed,
+/// waiting or working again means there is nothing to say.
+fn unread_turn(db: &Db<'_>, chat_id: &str, account: &str) -> Result<Option<(TurnOutcome, i64)>> {
     let Some(chat) = db.conversation(chat_id)? else {
         return Ok(None);
     };
@@ -149,6 +151,8 @@ fn unread_turn(db: &Db<'_>, chat_id: &str, account: &str) -> Result<Option<TurnO
         return Ok(None);
     }
     let mut chat = crate::chats::view(db, serde_json::to_value(chat)?)?;
+    // Read before a snooze replaces it for this account.
+    let ended_at = chat["readAt"].as_i64().unwrap_or_default();
     let unread = crate::reads::Reads::load(db, account)?.turn_unread(db, &mut chat)?;
 
     // Whoever wrote again, by answering a question for example, already moved on: the next turn
@@ -198,7 +202,7 @@ fn unread_turn(db: &Db<'_>, chat_id: &str, account: &str) -> Result<Option<TurnO
     if outcome.is_some() && outcome != Some(TurnOutcome::Failed) && asked_at_end()? {
         return Ok(None);
     }
-    Ok(outcome)
+    Ok(outcome.map(|outcome| (outcome, ended_at)))
 }
 
 /// A compaction restores the reply it follows once it ends: whether that reply is still to be
@@ -231,8 +235,8 @@ fn release_turn_notices(db: &Db<'_>) -> Result<()> {
             }
         }
 
-        let outcome = match unread_turn(db, &notice.chat_id, &notice.account_id) {
-            Ok(Some(outcome)) => outcome,
+        let (outcome, ended_at) = match unread_turn(db, &notice.chat_id, &notice.account_id) {
+            Ok(Some(end)) => end,
             Ok(None) => continue,
             Err(error) => {
                 // One unreadable conversation must not hold back the other notifications.
@@ -266,6 +270,7 @@ fn release_turn_notices(db: &Db<'_>) -> Result<()> {
                     body: body.into(),
                     rule_id: None,
                     turn: Some(outcome),
+                    turn_ended_at: Some(ended_at),
                 },
                 members: Some(vec![notice.account_id]),
             },
@@ -282,12 +287,17 @@ fn obsolete(db: &Db<'_>, event: &NotificationEvent) -> Result<bool> {
             Ok(!question.is_some_and(|question| question.status == QuestionStatus::Pending))
         }
         NotificationKind::Alert {
-            turn: Some(turn), ..
+            turn: Some(turn),
+            turn_ended_at,
+            ..
         } => {
             let Some([account]) = event.members.as_deref() else {
                 return Ok(true);
             };
-            Ok(unread_turn(db, &event.chat_id, account).unwrap_or_default() != Some(*turn))
+            // Another turn has its own notice, for whoever asked for it.
+            Ok(turn_ended_at.is_none()
+                || unread_turn(db, &event.chat_id, account).unwrap_or_default()
+                    != turn_ended_at.map(|ended_at| (*turn, ended_at)))
         }
         NotificationKind::Alert { .. } => Ok(false),
     }
