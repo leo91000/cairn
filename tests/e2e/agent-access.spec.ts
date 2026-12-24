@@ -181,6 +181,18 @@ isolatedWorkspaceTest('the list beside an agent finds another, and its page show
   await page.keyboard.press('Escape')
   await expect(find).toHaveValue('')
   await page.keyboard.type('reviewer')
+  // Keys that serve a word being composed neither leave the field nor empty it.
+  for (const key of ['ArrowDown', 'Escape']) {
+    await find.dispatchEvent('keydown', {
+      key,
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    })
+  }
+
+  await expect(find).toBeFocused()
+  await expect(find).toHaveValue('reviewer')
   await page.keyboard.press('ArrowDown')
   await page.keyboard.press('Enter')
 

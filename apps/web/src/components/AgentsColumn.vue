@@ -45,6 +45,10 @@ function searchKey(event: KeyboardEvent) {
 
 // The arrows walk the names from the field, as in the Fil and in search.
 function move(event: KeyboardEvent, step: number) {
+  // The same keys choose a word being composed.
+  if (event.isComposing)
+    return
+
   const links = [...list.value?.querySelectorAll<HTMLElement>('a') ?? []]
   const at = links.indexOf(document.activeElement as HTMLElement)
   if (at < 0 && step < 0)
@@ -54,7 +58,7 @@ function move(event: KeyboardEvent, step: number) {
 }
 
 function clear(event: KeyboardEvent) {
-  if (!query.value)
+  if (!query.value || event.isComposing)
     return
   event.stopPropagation()
   query.value = ''

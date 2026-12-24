@@ -765,11 +765,13 @@ it.each([
     nativeModeStatus: 'pending',
   }],
   ['Mode change failed', { nativeEnabled: true, nativeModeStatus: 'failed' }],
+  ['No trusted people', { nativeEnabled: true, nativeAccounts: [] }],
 ] as const)('says “%s” of a native machine, as the server admits it', (problem, change) => {
   const node = {
     ...gpu,
     accepting: true,
     executionReady: true,
+    nativeAccounts: ['person'],
     capabilities: { ...gpu.capabilities, backend: 'native' },
     ...change,
   } as unknown as ExecutionNode

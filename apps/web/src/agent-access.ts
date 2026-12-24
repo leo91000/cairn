@@ -403,6 +403,9 @@ export function machineProblem(id: string, access: AgentAccess, nodes: Execution
   if (nodeBackend(node) === 'native' && !node.local) {
     if (!node.nativeEnabled)
       return 'Native execution is off'
+    // Every person behind a conversation must be trusted on the machine.
+    if (!node.nativeAccounts?.length)
+      return 'No trusted people'
     if (node.nativeModeRequest?.mode === 'administrator' && !node.nativeReviewedAgents?.includes(agentId ?? ''))
       return 'Requires owner review'
     if (node.nativeModeStatus && node.nativeModeStatus !== 'applied')
