@@ -171,6 +171,10 @@ impl Remote<'_> {
             ],
         )
         .await?;
+        // fetch.pruneTags can inject a tag refspec even with --no-tags.
+        // Request only the configured head regardless of manager defaults.
+        let tracking = format!("refs/remotes/origin/{branch}");
+        let refspec = format!("refs/heads/{branch}:{tracking}");
         git_authorized(
             config,
             self.credentials,
@@ -183,14 +187,17 @@ impl Remote<'_> {
                 "--no-auto-maintenance",
                 "--no-write-fetch-head",
                 "--no-tags",
+                "--no-prune-tags",
+                "--no-prune",
+                "--refmap=",
                 "--depth=1",
                 "origin",
+                &refspec,
             ],
             &authorize,
         )
         .await?;
         authorize().await?;
-        let tracking = format!("refs/remotes/origin/{branch}");
         let fetched = git(
             config,
             &[],

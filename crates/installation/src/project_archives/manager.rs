@@ -1040,6 +1040,12 @@ mod tests {
             revision: &next,
         };
         let allow = || std::future::ready(Ok(()));
+        std::fs::create_dir_all(&s.config.home).unwrap();
+        std::fs::write(
+            s.config.home.join(".gitconfig"),
+            "[fetch]\nprune = true\npruneTags = true\n",
+        )
+        .unwrap();
         let target = root.path().join("target");
         let transfer = remote.checkout(&target, Some(&base), allow).await.unwrap();
         assert_eq!(transfer, Transfer::Reused);
@@ -1085,7 +1091,6 @@ mod tests {
 
         // Unlike protocol v2, v0 advertises the default branch to a
         // single-branch clone even when the branch was named explicitly.
-        std::fs::create_dir_all(&s.config.home).unwrap();
         std::fs::write(
             s.config.home.join(".gitconfig"),
             "[protocol]\nversion = 0\n[clone]\ndefaultRemoteName = upstream\n",
