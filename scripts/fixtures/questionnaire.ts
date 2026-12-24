@@ -109,6 +109,11 @@ window.questionnaireAdd = (id: string, title: string) => {
   questions.value = [...questions.value, value]
 }
 
+// Answered on another device, or withdrawn by the agent.
+window.questionnaireSettle = (id: string) => {
+  questions.value = questions.value.filter(question => question.id !== id)
+}
+
 createApp({
   render: () => h('main', [conversation.value && h(ChatQuestions, {
     questions: questions.value,
@@ -147,6 +152,7 @@ declare global {
     questionnaireHistory: (text: string) => void
     questionnaire: (fields: unknown, chatId?: string) => void
     questionnaireAdd: (id: string, title: string) => void
+    questionnaireSettle: (id: string) => void
     questionnaireAccess: (readOnly: boolean) => void
     questionnaireInline: (writing?: boolean, inline?: boolean) => void
     questionnaireKeep: () => void

@@ -383,6 +383,40 @@ for (const refused of [false, true]) {
   })
 }
 
+test('a question settled elsewhere closes, and the next one opens only when asked for', async ({ page }) => {
+  await page.route('**/api/chats/chat/questions/color/answer', route => route.fulfill({ json: { status: 'answering' } }))
+  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
+  await page.waitForFunction(() => window.questionnaire)
+  await page.evaluate(() => {
+    window.questionnaireInline()
+    window.questionnaireKeep()
+    window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
+    window.questionnaireAdd('color', 'Which color?')
+  })
+  const card = page.getByRole('form', { name: 'Designer asks' })
+  const answer = card.getByRole('textbox', { name: 'Your answer', exact: true })
+  await answer.fill('The short one')
+
+  await page.evaluate(() => window.questionnaireSettle('question'))
+  await expect(card).toHaveCount(0)
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
+  const banner = page.getByRole('button', { name: 'Answer pending questions', exact: true })
+  await expect(banner).toContainText('Which color?')
+
+  await banner.click()
+  await expect(answer).toHaveValue('')
+  await answer.fill('Green')
+  await page.evaluate(() => window.questionnaireAdd('size', 'Which size?'))
+  await expect(card).toContainText('Which color?')
+  await page.keyboard.press('Enter')
+  await expect(card).toHaveCount(0)
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
+
+  // The list may still hold it for a moment: opening again starts from nothing.
+  await banner.click()
+  await expect(answer).toHaveValue('')
+})
+
 test('a question that arrives while a composer button has the focus waits in its banner', async ({ page }) => {
   await page.goto(`${address}scripts/fixtures/questionnaire.html`)
   await page.waitForFunction(() => window.questionnaire)

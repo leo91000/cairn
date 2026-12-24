@@ -96,6 +96,12 @@ let dismissedHighlight: string | undefined
 // Whether the open question opened without the person asking for it.
 let unasked = false
 const announced = new Set<string>()
+
+function prepare(question: ChatQuestion) {
+  answers.value[question.id] ??= {}
+  custom.value[question.id] ??= {}
+}
+
 // Each conversation decides for itself whether its question opens.
 watch(() => question.value?.chatId, (chat, previous) => {
   if (!previous || chat === previous)
@@ -111,13 +117,11 @@ watch(() => props.readOnly, (readOnly) => {
   }
 }, { immediate: true })
 watch(question, (value) => {
-  if (!value) {
+  // The one on screen was settled elsewhere: another that waits is not opened in its place.
+  if (!value || (open.value && selected.value && value.id !== selected.value))
     open.value = false
-    return
-  }
-
-  answers.value[value.id] ??= {}
-  custom.value[value.id] ??= {}
+  if (value)
+    prepare(value)
 }, { immediate: true })
 watch([() => props.highlighted, () => pending.value.some(question => question.id === props.highlighted)], ([highlighted, available], [previousHighlighted]) => {
   if (highlighted !== previousHighlighted)
@@ -181,7 +185,11 @@ async function focusCard() {
 }
 
 async function show() {
-  selected.value = question.value?.id ?? ''
+  if (!question.value)
+    return
+
+  prepare(question.value)
+  selected.value = question.value.id
   open.value = true
   unasked = false
   if (props.inline)
@@ -488,7 +496,7 @@ async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
       >
         <Icon :name="ArrowLeft" :size="17" />
       </button>
-      <template v-for="field in shown" :key="field.id">
+      <template v-for="field in shown" :key="`${question.id}:${field.id}`">
         <input
           v-if="field.secret"
           v-model="custom[question.id]![field.id]"
