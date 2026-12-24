@@ -58,6 +58,8 @@ test('a height-only resize keeps the focused coding-agent field above the save a
   const saveBar = page.getByRole('group', { name: 'Configuration actions', exact: true })
   await expect(context).toBeVisible()
   await page.evaluate(() => document.fonts.ready)
+  // The page slides into place: measured on its way, the field would still move.
+  await context.evaluate(field => Promise.all([...field.closest('.page')!.children].flatMap(child => child.getAnimations()).map(animation => animation.finished)))
   await context.focus()
   await context.evaluate((field) => {
     const scroller = field.closest('.page')!

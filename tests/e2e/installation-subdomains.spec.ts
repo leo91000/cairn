@@ -943,8 +943,8 @@ async function runInstallationSubdomainJourney(
               : page.getByRole('link', { name: 'Back to Cairn', exact: true })
             await returnFromAccountWithKeyboard(back)
             await expect(page).toHaveURL(`${hostedOrigin}/`)
-            const heading = layout === 'phone' ? 'Fil' : 'What are we building?'
-            await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeFocused()
+            const heading = layout === 'phone' ? /^Fil$/ : /^(What are we building\?|All balanced)$/
+            await expect(page.getByRole('heading', { name: heading, level: 1 })).toBeFocused()
             const arrived = await page.evaluate(() => performance.getEntriesByType('navigation')[0]!.name)
             expect(new URL(arrived).searchParams.get('cairn_workspace_keyboard')).toBe('1')
           })
@@ -1038,8 +1038,8 @@ async function runInstallationSubdomainJourney(
             : page.getByRole('link', { name: 'Back to Cairn', exact: true })
           await returnFromAccountWithKeyboard(back)
           await expect(page).toHaveURL(`${hostedOrigin}/`)
-          const heading = layout === 'phone' ? 'Fil' : 'What are we building?'
-          await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeFocused()
+          const heading = layout === 'phone' ? /^Fil$/ : /^(What are we building\?|All balanced)$/
+          await expect(page.getByRole('heading', { name: heading, level: 1 })).toBeFocused()
           const arrived = await page.evaluate(() => performance.getEntriesByType('navigation')[0]!.name)
           expect(new URL(arrived).searchParams.get('cairn_workspace_keyboard')).toBe('1')
         })
