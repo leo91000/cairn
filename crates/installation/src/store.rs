@@ -126,6 +126,17 @@ impl Store {
                 && !tx
                     .prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")?
                     .exists([])?;
+            // The steps below read nodes with the current columns.
+            if version != 0 && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('nodes') WHERE name='browser_gpu_disabled')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+                tx.execute_batch(
+                    "ALTER TABLE nodes ADD COLUMN browser_gpu_disabled INTEGER NOT NULL DEFAULT 0 CHECK(browser_gpu_disabled IN (0,1))",
+                )?;
+            }
+
             if empty {
                 tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,kind TEXT NOT NULL,data TEXT NOT NULL,updated_at INTEGER NOT NULL);
@@ -259,16 +270,6 @@ DROP TABLE agent_permissions_v47;"
             )? {
                 tx.execute_batch(
                     "ALTER TABLE agent_permissions ADD COLUMN agent_administration INTEGER NOT NULL DEFAULT 0 CHECK(agent_administration IN (0,1))",
-                )?;
-            }
-
-            if version != 0 && !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('nodes') WHERE name='browser_gpu_disabled')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )? {
-                tx.execute_batch(
-                    "ALTER TABLE nodes ADD COLUMN browser_gpu_disabled INTEGER NOT NULL DEFAULT 0 CHECK(browser_gpu_disabled IN (0,1))",
                 )?;
             }
 

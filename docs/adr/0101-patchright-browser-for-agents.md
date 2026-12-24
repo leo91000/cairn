@@ -95,9 +95,9 @@ earlier headless Chromium, whose user agent announces `HeadlessChrome`:
   shares the machine's abstract sockets, so a number the desktop uses would take
   over the person's own X applications.
 - Only two switches are added to Patchright's own, plus one for a graphics card
-  (below). `--password-store=basic`, which Patchright also passes, is explicit because the profile moves between machines
-  and a desktop keyring would make its cookies unreadable. `--mute-audio` keeps
-  speakers silent. The profile places the window over the whole screen, since no
+  (below). `--password-store=basic`, which Patchright also passes, is explicit
+  because the profile moves between machines and a desktop keyring would make its
+  cookies unreadable. `--mute-audio` keeps speakers silent. The profile places the window over the whole screen, since no
   window manager can maximize it; popups keep the size their page asks for.
   Desktop Chrome already isolates sites, so `--site-per-process` is no longer
   passed: a cross-site frame that blocks its thread does not freeze the main page.
@@ -152,7 +152,8 @@ instead, unless its switch is off:
   (a render node in `/dev/dri`), then the NVIDIA driver by name, then software. The
   default is the integrated chip on a laptop that pairs one with NVIDIA's own driver,
   the only pair tested. Mesa chooses between two cards it both drives.
-- Each card is tested on the browser that will be used: it must name a hardware
+- Each card is tested on the browser that will be used. Chrome must start within 30
+  seconds, instead of Patchright's three minutes; the card must then name a hardware
   renderer and draw one surface, within 10 seconds. Otherwise that Chrome closes, or is
   ended after 2 more seconds when a stuck driver holds it, and the next choice starts on
   the same screen; the reason goes to standard error. A refused
