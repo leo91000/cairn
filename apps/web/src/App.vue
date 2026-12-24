@@ -1194,8 +1194,8 @@ function submitSnooze() {
 .dock-pill { transition: transform 0.36s var(--ease-spring); }
 /* Focus mode keeps the rail and lets the sheet take the list's place. */
 .sidebar { --list-width: 304px; }
-@media (width <= 1400px) { .sidebar { --list-width: 272px; } }
-@media (width <= 1000px) { .sidebar { --list-width: 236px; } }
+@media (width < 1400px) { .sidebar { --list-width: 272px; } }
+@media (width < 1000px) { .sidebar { --list-width: 236px; } }
 .list-column[inert] {
   visibility: hidden;
   opacity: 0;
