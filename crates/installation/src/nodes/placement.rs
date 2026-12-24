@@ -4305,10 +4305,13 @@ mod tests {
             db.0.execute_batch("SAVEPOINT reserve")?;
             for _ in 0..3 {
                 db.put_attempt_fixture(&json!({
-                    "nodeId": fallback, "resources": {"cpu": 0, "memoryMiB": 0, "diskMiB": 0},
+                    "nodeId": fallback, "resources": {"cpu": 1, "memoryMiB": 128, "diskMiB": 128},
                 }))?;
             }
             snapshot.attempts = db.attempts()?;
+            for attempt in &mut snapshot.attempts {
+                (attempt.resources.cpu, attempt.resources.memory_mi_b) = (0, 0);
+            }
             let priorities = std::mem::take(&mut snapshot.priorities);
             let last = snapshot.select(db, &request, true)?;
             assert_eq!(last.node["id"], fallback);
