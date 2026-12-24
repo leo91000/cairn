@@ -586,11 +586,7 @@ impl Control {
                     updated["mcpEnv"] = plan["mcpEnv"].clone();
                     // Cache consent can change between turns. Keep the node's
                     // canonical backend and privileges for the eligibility check.
-                    if canonical["backend"] == "native"
-                        && canonical["nativeMode"]["mode"] == "administrator"
-                    {
-                        updated["buildCache"] = plan["buildCache"].clone();
-                    }
+                    updated["buildCache"] = plan["buildCache"].clone();
                     if storage_paused.is_some() {
                         updated["turnId"] = turn_id.clone().into();
                         updated["resumeBeforeBootMs"] = plan["resumeBeforeBootMs"].clone();

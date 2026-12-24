@@ -1,4 +1,4 @@
-# Share Rust compilations on trusted native machines
+# Share Rust compilations in Cairn
 
 This optional integration uses [Mr Boxington 2.5.1](https://github.com/jdx/mr-boxington/releases/tag/v2.5.1).
 It starts disabled. In **Settings → Installation → Cargo build cache** (Android
@@ -6,7 +6,8 @@ Storage and cleanup), enable sharing for new native administrator turns with unr
 shell access (`yolo`). Workspace-only, read-only and planning turns cannot
 write the shared host cache and keep their regular Cargo environment. Management
 grants can also change the policy. Each machine must be provisioned separately.
-Protected conversations and VMs keep their current Cargo setup.
+Protected native conversations and VMs keep their current Cargo setup unless
+separately enabled for a private server as described below.
 
 All participating projects on a machine trust each other's compiled code.
 A task can alter shared files, including executables that later run in a
@@ -83,6 +84,85 @@ mismatched credentials produce a local-only warning. A remote error may
 produce a cache miss. Check build output. Configure expiry in the bucket's
 lifecycle rules. Cairn sets no remote size limit.
 
+## Private server for protected native tasks and VMs
+
+Choose a **private mbx-cache server** instead of the direct S3 bucket to let
+administrators, protected native tasks and Firecracker VMs reuse the same
+project's builds. The installation has independent protected native and VM
+switches, both off by default. Only writable, non-planning turns participate
+in these environments. Administrators still require unrestricted shell
+access. The master sharing switch applies to all three. One installation-wide publication
+switch applies to all participating clients, including newly enabled clients.
+Use read-only server grants to restrict individual writers.
+
+Every reader may run code supplied by any writer, including a guest.
+Administrator tasks may then put it in their shared machine cache. Readers can
+also download artifacts containing embedded data. Use this only across
+trusted workloads. Disabling publication affects the launcher on new turns.
+Revoke write grants at the server to enforce read-only access. Revoke tokens
+and purge untrusted artifacts from every participating store if trust changes.
+
+1. Provision [mbx-cache](https://mr-boxington.jdx.dev/cache-server) on a
+   private authenticated HTTPS service reachable by eligible tasks. Firecracker
+   requires a public IPv4 destination outside the controller. Its firewall
+   blocks private address ranges (see [guest networking](MICROVMS.md)).
+   Keep anonymous access off.
+   Configure persistent PostgreSQL metadata with `MBX_CACHE_DATABASE_URL`.
+   For R2 set `MBX_CACHE_STORAGE=s3`, `MBX_CACHE_S3_BUCKET`,
+   `MBX_CACHE_S3_ENDPOINT` (the account's HTTPS S3 origin),
+   `MBX_CACHE_S3_REGION=auto` and `MBX_CACHE_S3_PATH_STYLE=true`. Keep AWS
+   keys exclusively on the server. Use a separate bucket or prefix from
+   direct S3. The server owns its object layout and retention. Cairn sets
+   no remote size limit.
+2. Remove the direct remote in settings, enter the HTTPS origin without a
+   trailing slash, choose the clients and save. For administrators, update
+   the existing launcher and retire unused direct S3 credentials. In protected
+   native machines and inside guest images install only the executables in a
+   read-only system location. Starting with the same verified mbx and Node
+   binaries as above, run these steps as the operator for that filesystem.
+
+```sh
+root=/usr/local/lib/cairn-mbx
+sudo install -d -m 0755 "$root" "$root/bin"
+sudo install -m 0755 "$work/mbx" "$root/bin/mbx"
+sudo install -m 0755 "$(node -p 'process.execPath')" "$root/node"
+sed "1c#!$root/node" scripts/ops/cairn-cargo.mjs > "$work/cargo"
+sudo install -m 0755 "$work/cargo" "$root/bin/cargo"
+```
+
+3. In an eligible new turn, read the installation UUID from `namespace` and
+   the project UUID from `remote.project` in `CAIRN_BUILD_CACHE`. Grant a
+   dedicated service token exactly that scope using the server's
+   `MBX_CACHE_TOKENS_JSON`. Use an empty write list for read-only access.
+
+```json
+[{
+  "token": "<dedicated workload token>",
+  "read": ["cairn/<installation UUID>/<project UUID>"],
+  "write": ["cairn/<installation UUID>/<project UUID>"]
+}]
+```
+
+4. Provision the matching file separately for each workload at
+   `$HOME/.config/cairn-mbx/<installation UUID>/<project UUID>.json`
+   (mode 0600, workload owner). Keep it out of the repository, guest image
+   and shared host directories. Provision it again for a new home. Cargo
+   children can access this service token. Use short-lived or rotated grants.
+
+```json
+{
+  "server": "https://cache.example.org",
+  "namespace": "cairn/<installation UUID>/<project UUID>",
+  "token": "<dedicated workload token>"
+}
+```
+
+Isolated clients keep temporary data under their own `/tmp` with a 1 GiB
+garbage collection target per workload. They never mount the administrator
+store. An absent or mismatched grant falls back to plain Cargo there and to
+local caching on administrator machines. A missing launcher leaves normal
+Cargo on PATH. The installation does not deploy the server, tools or tokens.
+
 ## Verify
 
 In an enabled administrator task, check that `command -v cargo` returns
@@ -91,5 +171,8 @@ In an enabled administrator task, check that `command -v cargo` returns
 target and flags. Inspect the mbx summary for hits. For a remote check, run
 the second build on a second provisioned machine with an empty local cache
 after a successful upload. Check downloaded bytes and cache hits together.
+For the private server repeat with a protected writer and a VM reader.
+Check for `/usr/local/lib/cairn-mbx/bin/cargo` and verify the second build
+downloads results without uploading when given a read-only grant.
 A different toolchain, changed inputs or a newly generated lockfile can cause
 misses. Disable sharing in the apps to return to regular Cargo on the next turn.

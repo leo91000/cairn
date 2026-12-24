@@ -19,11 +19,69 @@ Each version identifies the registered project configuration, source commit,
 BLAKE3 archive checksum, encoded bytes and logical bytes. New foreground checkouts
 still resolve the remote branch with the current granted Git credentials; a
 network/authentication failure never falls back to an older commit. Local project
-snapshots keep their existing behavior. Normal, nonisolated Git clones keep their
-existing contract too.
+snapshots keep their existing behavior.
+
+## Remote project history
+
+A new remote project import or checkout starts with the configured branch at
+depth one, including its whole current tree. Initial checkouts omit tags.
+Ordinary subsequent fetches keep Git’s default tag-following behavior. This also applies to on-demand
+opens, nonisolated clones and background refreshes. Existing checkouts, pinned
+seeds and exact archive hits keep the history they already have. A local
+project or an originless repository keeps its previous copy or worktree policy.
+
+Check the remote and branch before using the following commands in an authorized
+writable private checkout. Replace BASE with the comparison branch and SOURCE
+with the remote branch containing the shallow boundary on the work side. For
+a local-only branch use the remote branch it started from. Omit duplicate refs.
+Use full ref names so that a same-named tag cannot select a different commit.
+
+```sh
+git rev-parse --is-shallow-repository
+git fetch origin refs/heads/BASE:refs/remotes/origin/BASE
+git merge-base HEAD refs/remotes/origin/BASE
+git fetch --deepen=64 origin refs/heads/SOURCE refs/heads/BASE
+git merge-base HEAD refs/remotes/origin/BASE
+```
+
+A missing merge base can be a shallow boundary. For reviews, fetch both sides
+and verify the common ancestor before using a three-dot diff. Fetch more history
+when a boundary can affect the comparison. Before claiming a complete search,
+use `git fetch --unshallow origin refs/heads/SOURCE refs/heads/BASE` if shallow, check again, fetch any other
+required branches explicitly and use `git fetch origin --tags` for tag history.
+A single-branch refspec stays single-branch after deepening. If another task
+pushes first, fetch the upstream branch, verify the base, rebase local work and
+retry a normal push. Report missing access or incomplete history.
+
+Cairn itself does no merge, rebase or history search on project seeds. Its
+managed refresh requests the new tip by branch at depth one, fetching missing
+objects even across multiple skipped revisions. Private delegation carries
+reachable shallow boundaries offline (see [MCP](MCP.md)). No history operation
+runs against a user's registered source or an agent-supplied remote.
+
+## Reusing a previous revision on the manager
+
+For a changed tip, the manager can reuse a previous resident ZIP of at least
+16 MiB under the same project key (including branch) and resolved origin hash.
+Small archives go straight to clone to avoid fixed extraction and Git costs.
+The manager verifies length and BLAKE3, then copies only a single Git pack and
+its matching index from a depth-one seed into a fresh staging repository. It
+advertises the old tip during an authorized fetch, checks the exact new SHA,
+drops the temporary ref, marks the new shallow boundary and repacks before
+checkout. The old pack must disappear. No working tree, credentials, hooks,
+config, alternates or reflogs are inherited. A missing, incompatible or damaged
+base falls back to a fresh shallow clone. Revocation or inability to fetch the
+current branch cannot select an older version.
+
+This costs a local ZIP read and space for repacking. Large replacements may
+save little. No predecessor is pinned against eviction for a future refresh.
+The node still downloads a complete ZIP on a miss. The two versions can
+exceed the cache budget together, and a speculative delta scan can make a
+miss slower. The transfer protocol, node admission and exact-hit path are
+unchanged.
 
 Only repository seeds are shared. Credentials, generated homes, installed skills
-and files edited in a conversation are excluded. The seed retains Git history,
+and files edited in a conversation are excluded. The seed retains the available Git history,
 file modes and symlinks. Extraction rejects traversal, duplicate paths, symlink
 ancestors, unsupported entries and entries exceeding the remaining disk budget.
 Downloads verify both encoded length and BLAKE3 before atomic publication. A
