@@ -24,7 +24,12 @@ async fn new_revisions_are_prefetched_beside_an_active_conversation() {
     run_child("prefetch_beside_conversation_child").await;
 }
 
-async fn run_child(name: &str) {
+#[tokio::test]
+async fn preloads_do_not_replace_current_archives() {
+    run_child("current_archives_child").await;
+}
+
+async fn run_child(name: &str) -> String {
     // The connector resolves the controller socket and data root from the
     // environment. Isolate those and the process-global cache lock.
     let temp = tempfile::tempdir_in("/tmp").unwrap();
@@ -48,6 +53,7 @@ async fn run_child(name: &str) {
         output.status.success() && stdout.contains("1 passed; 0 failed;"),
         "{stdout}\n{stderr}"
     );
+    stdout.into_owned()
 }
 
 fn native_node() -> Result<(PathBuf, PathBuf)> {
@@ -130,7 +136,10 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
             reqwest::Client::new(),
             master.clone(),
             "fixture".into(),
-            vec![archive.clone()],
+            vec![Offer {
+                archive: archive.clone(),
+                last_used_at: None,
+            }],
             CancellationToken::new(),
         );
         tokio::time::timeout(Duration::from_secs(10), run)
@@ -193,6 +202,105 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
     published.unwrap()?;
     assert_eq!(fs::read(archive.path(&data))?, b"partrest");
     assert!(settled());
+    Ok(())
+}
+
+/// Two current archives that do not fit together used to replace each other on
+/// every catalogue refresh.
+#[tokio::test]
+#[ignore = "isolated native archive retention child"]
+async fn current_archives_child() -> Result<()> {
+    const GIB: u64 = 1024 * disk::MIB;
+    let (data, state) = native_node()?;
+    fs::create_dir_all(data.join("project-archives"))?;
+    fs::create_dir(state.join("native"))?;
+    fs::write(
+        state.join("native-active-allowances-only"),
+        crate::nodes::component_runtime(),
+    )?;
+    let socket = tokio::net::UnixListener::bind(state.join("controller.sock"))?;
+    let controller = Router::new().route(
+        "/staging-budget",
+        get(|| async { axum::Json(serde_json::json!({ "availableBytes": 512 * disk::MIB })) }),
+    );
+    tokio::spawn(async move { axum::serve(socket, controller).await.unwrap() });
+    let requests = Arc::new(AtomicU64::new(0));
+    let counter = requests.clone();
+    let manager = Router::new().route(
+        "/internal/node-workspace/cache/{project}",
+        post(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            async { Body::from("tiny") }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let master: url::Url = format!("http://{}", listener.local_addr()?)
+        .parse()
+        .unwrap();
+    tokio::spawn(async move { axum::serve(listener, manager).await.unwrap() });
+
+    let offer = |hash: String, bytes| Offer {
+        archive: Archive {
+            project_id: crate::config::id(),
+            key: "a".repeat(64),
+            revision: "b".repeat(40),
+            origin_hash: None,
+            hash,
+            bytes,
+            logical_bytes: bytes,
+        },
+        last_used_at: Some(1_700_000_000_000),
+    };
+    // Sparse, so that only the cache accounting sees their size.
+    let present = |offer: &Offer, age: Duration| {
+        let file = fs::File::create(offer.archive.path(&data)).unwrap();
+        file.set_len(offer.archive.bytes).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    };
+    let cached = offer("c".repeat(64), GIB);
+    let missing = offer("d".repeat(64), GIB);
+    let tiny = offer(blake3::hash(b"tiny").to_hex().to_string(), 4);
+    let recent = offer("e".repeat(64), 1);
+    let obsolete = offer("f".repeat(64), 1);
+    present(&cached, 3 * SUPERSEDED_GRACE);
+    present(&recent, SUPERSEDED_GRACE / 2);
+    present(&obsolete, 2 * SUPERSEDED_GRACE);
+
+    for _ in 0..3 {
+        prefetch(
+            reqwest::Client::new(),
+            master.clone(),
+            "fixture".into(),
+            vec![missing.clone(), cached.clone(), tiny.clone()],
+            true,
+            CancellationToken::new(),
+        )
+        .await?;
+    }
+    // The large one waits for room; the small one still fits its share.
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    assert_eq!(fs::read(tiny.archive.path(&data))?, b"tiny");
+    assert!(cached.archive.path(&data).exists());
+    assert!(!missing.archive.path(&data).exists());
+    // A run prepared before a push may still ask for the previous revision.
+    assert!(recent.archive.path(&data).exists());
+    assert!(!obsolete.archive.path(&data).exists());
+
+    // A start on another node makes the project recent here as well.
+    let dated = |offer: &Offer| fs::metadata(offer.archive.path(&data))?.modified();
+    let before = dated(&cached)?;
+    let mut used = cached.clone();
+    used.last_used_at = Some(crate::config::now().unsigned_abs());
+    follow_catalog(
+        &data,
+        &[used, tiny.clone()],
+        false,
+        &CancellationToken::new(),
+    )
+    .await?;
+    assert!(dated(&cached)? > before);
+    assert_eq!(Some(dated(&tiny)?), tiny.last_use());
     Ok(())
 }
 
@@ -550,8 +658,9 @@ async fn cold_archive_child() -> Result<()> {
 }
 
 fn staging_tree(data: &Path) -> Option<PathBuf> {
+    // A refusal comes before anything is created.
     fs::read_dir(data.join("runs"))
-        .unwrap()
+        .ok()?
         .filter_map(std::result::Result::ok)
         .find(|entry| {
             entry
@@ -609,5 +718,139 @@ async fn cancel_mixed_waiter(
         hit.bytes
     );
     assert!(!hit.path(data).exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "manual measurement"]
+async fn measure_node_archive_retention() {
+    let output = run_child("node_archive_retention_child").await;
+    println!("{output}");
+}
+
+/// Two projects alternating on a node through the production staging path, with
+/// the archive sizes that evicted each other in production.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "isolated native archive retention child"]
+async fn node_archive_retention_child() -> Result<()> {
+    const CHUNK: usize = 1024 * 1024;
+    let (data, state) = native_node()?;
+    fs::create_dir(data.join("runs"))?;
+    fs::write(
+        state.join("node-budget.json"),
+        br#"{"slots":4,"limits":{"cpu":2,"diskMiB":65536,"memoryMiB":1024},"nativeModeProtocol":1}"#,
+    )?;
+    fs::write(
+        state.join("native-active-allowances-only"),
+        crate::nodes::component_runtime(),
+    )?;
+    let socket = tokio::net::UnixListener::bind(state.join("controller.sock"))?;
+    let controller = Router::new().route(
+        "/staging-budget",
+        get(|| async {
+            let used =
+                disk::usage_sync(&crate::nodes::node_data_dir(), &crate::native::state_dir())
+                    .unwrap();
+            let bytes = disk::available(65536 * disk::MIB, used);
+            axum::Json(serde_json::json!({ "availableBytes": bytes }))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(socket, controller).await.unwrap() });
+
+    let archive = |fill: u8, bytes: u64| {
+        let mut hash = blake3::Hasher::new();
+        let block = vec![fill; CHUNK];
+        let mut left = bytes;
+        while left > 0 {
+            let length = left.min(CHUNK as u64);
+            hash.update(&block[..length as usize]);
+            left -= length;
+        }
+        Archive {
+            project_id: crate::config::id(),
+            key: "a".repeat(64),
+            revision: "b".repeat(40),
+            origin_hash: None,
+            hash: hash.finalize().to_hex().to_string(),
+            bytes,
+            logical_bytes: bytes,
+        }
+    };
+    let large = archive(1, 2_109_337_218);
+    let small = archive(2, 88_175_980);
+    let moved = Archive {
+        project_id: large.project_id.clone(),
+        ..archive(3, 2_109_337_218)
+    };
+    let contents = [(1u8, &large), (2, &small), (3, &moved)]
+        .map(|(fill, archive)| (archive.hash.clone(), fill, archive.bytes));
+
+    let sent = Arc::new(AtomicU64::new(0));
+    let counter = sent.clone();
+    let manager = Router::new().route(
+        "/internal/node-workspace/{attempt}/archive",
+        post(move |axum::Json(selection): axum::Json<Value>| {
+            let contents = contents.clone();
+            let counter = counter.clone();
+            async move {
+                let (_, fill, bytes) = contents
+                    .into_iter()
+                    .find(|(hash, _, _)| selection["hash"] == hash.as_str())
+                    .unwrap();
+                counter.fetch_add(bytes, Ordering::Relaxed);
+                let block = Bytes::from(vec![fill; CHUNK]);
+                let blocks = (0..bytes.div_ceil(CHUNK as u64)).map(move |index| {
+                    let length = (bytes - index * CHUNK as u64).min(CHUNK as u64);
+                    Ok::<_, std::io::Error>(block.slice(..length as usize))
+                });
+                Body::from_stream(futures_util::stream::iter(blocks))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let master = format!("http://{}", listener.local_addr()?)
+        .parse()
+        .unwrap();
+    tokio::spawn(async move { axum::serve(listener, manager).await.unwrap() });
+
+    for (step, archive) in [
+        ("A parent", &large),
+        ("B", &small),
+        ("A child", &large),
+        ("A new revision", &moved),
+        ("B again", &small),
+    ] {
+        let session = Session {
+            client: reqwest::Client::new(),
+            master: url::Url::clone(&master),
+            token: "fixture".into(),
+            attempt: crate::config::id(),
+        };
+        let root = data.join("runs").join(crate::config::id());
+        let before = sent.load(Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        stage(
+            &session,
+            &root,
+            std::slice::from_ref(archive),
+            None,
+            true,
+            &CancellationToken::new(),
+        )
+        .await?;
+        let elapsed = started.elapsed();
+        abandon_stage(&root, false, &session.attempt).await?;
+        fs::remove_dir_all(&root)?;
+        let cached = Inventory::read(&data).await?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "step": step,
+                "wallMs": elapsed.as_millis() as u64,
+                "downloadedBytes": sent.load(Ordering::Relaxed) - before,
+                "cachedBytes": cached.evictable_bytes(),
+            })
+        );
+    }
     Ok(())
 }

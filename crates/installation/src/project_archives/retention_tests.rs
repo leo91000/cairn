@@ -1,0 +1,337 @@
+use super::*;
+use crate::project_archives::Archive;
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+/// Archives that evicted each other in production under a shared 2 GiB.
+const LARGE: u64 = 2_109_337_218;
+const SMALL: u64 = 88_175_980;
+
+struct Cache {
+    root: tempfile::TempDir,
+}
+
+impl Cache {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("project-archives")).unwrap();
+        Self { root }
+    }
+
+    fn data(&self) -> &Path {
+        self.root.path()
+    }
+
+    /// A sparse archive last used `age` ago.
+    fn add(&self, name: &str, bytes: u64, age: Duration) -> PathBuf {
+        let path = self.path(name);
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(bytes).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+        path
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.data()
+            .join("project-archives")
+            .join(format!("{name}.zip"))
+    }
+
+    fn index(&self, key: &str, hash: &str) -> PathBuf {
+        let archive = Archive {
+            project_id: crate::config::id(),
+            revision: "a".repeat(40),
+            origin_hash: None,
+            key: key.into(),
+            hash: hash.into(),
+            bytes: 1,
+            logical_bytes: 1,
+        };
+        let path = self
+            .data()
+            .join("project-archives")
+            .join(format!("{key}.json"));
+        std::fs::write(&path, serde_json::to_vec(&archive).unwrap()).unwrap();
+        path
+    }
+
+    async fn inventory(&self) -> Inventory {
+        Inventory::read(self.data()).await.unwrap()
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names = std::fs::read_dir(self.data().join("project-archives"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "zip"))
+            .map(|path| path.file_stem().unwrap().to_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    /// Publish an archive as a start does, on a disk with `usable` bytes free.
+    async fn start(&self, name: &str, bytes: u64, usable: u64) -> Result<bool> {
+        let path = self.path(name);
+        let hit = path.exists();
+        if !hit {
+            let inventory = self.inventory().await;
+            let budget = inventory.budget(usable);
+            inventory.admit_foreground(&path, bytes, budget).await?;
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_len(bytes)
+                .unwrap();
+        }
+        date(&path, Some(SystemTime::now()));
+        Ok(hit)
+    }
+}
+
+fn hours(hours: u64) -> Duration {
+    Duration::from_secs(hours * 60 * 60)
+}
+
+#[test]
+fn the_budget_follows_free_space_within_its_bounds() {
+    assert_eq!(FLOOR, 9 * GIB / 4);
+    for (room, budget) in [
+        (0, 0),
+        (GIB, GIB / 2),
+        (5 * GIB, FLOOR),
+        (9 * GIB, FLOOR),
+        (40 * GIB, 10 * GIB),
+        (4096 * GIB, CEILING),
+        (u64::MAX, CEILING),
+    ] {
+        assert_eq!(Budget::for_room(room), Budget(budget), "{room}");
+    }
+}
+
+#[tokio::test]
+async fn alternating_projects_keep_their_archives_even_on_a_small_disk() {
+    for usable in [0, 5 * GIB, 100 * GIB] {
+        let cache = Cache::new();
+        let mut hits = Vec::new();
+        for (name, bytes) in [
+            ("a", LARGE),
+            ("b", SMALL),
+            ("a", LARGE),
+            ("b", SMALL),
+            ("a", LARGE),
+        ] {
+            hits.push(cache.start(name, bytes, usable).await.unwrap());
+        }
+        assert_eq!(hits, [false, false, true, true, true], "{usable}");
+    }
+}
+
+#[tokio::test]
+async fn large_archives_take_turns_without_the_small_ones() {
+    let cache = Cache::new();
+    cache.add("small", SMALL, hours(50));
+    cache.add("oldest", LARGE, hours(40));
+    assert!(!cache.start("new", LARGE, 0).await.unwrap());
+    assert_eq!(cache.names(), ["new", "small"]);
+
+    // With room for both, the second large project displaces nothing.
+    assert!(!cache.start("other", LARGE, 40 * GIB).await.unwrap());
+    assert_eq!(cache.names(), ["new", "other", "small"]);
+}
+
+#[tokio::test]
+async fn a_start_evicts_the_least_recent_archive_and_none_in_vain() {
+    let cache = Cache::new();
+    cache.add("a-first", 200 * MIB, hours(3));
+    cache.add("b-second", GIB, hours(2));
+    cache.add("c-third", GIB / 2, hours(1));
+    // The two oldest are needed at first, but the first then fits again.
+    assert!(!cache.start("d-new", GIB, 0).await.unwrap());
+    assert_eq!(cache.names(), ["a-first", "c-third", "d-new"]);
+
+    let inventory = cache.inventory().await;
+    let target = cache.path("huge");
+    let refused = inventory
+        .admit_foreground(&target, 3 * GIB, Budget(0))
+        .await;
+    assert_eq!(refused.unwrap_err().status, 413);
+    assert_eq!(cache.names(), ["a-first", "c-third", "d-new"]);
+}
+
+#[tokio::test]
+async fn linked_archives_are_neither_evicted_nor_charged_to_a_start() {
+    let cache = Cache::new();
+    let linked = cache.add("linked", LARGE, hours(100));
+    let run = cache.data().join("run.zip");
+    std::fs::hard_link(&linked, &run).unwrap();
+    assert!(!cache.start("new", LARGE, 0).await.unwrap());
+    assert_eq!(cache.names(), ["linked", "new"]);
+
+    let inventory = cache.inventory().await;
+    assert_eq!(inventory.evictable_bytes(), LARGE);
+    // Background work counts it: the run can end at any time.
+    assert!(!inventory.background_fits(LARGE, Budget(5 * GIB)));
+    assert_eq!(inventory.reclaim(u64::MAX, &[]).await.unwrap(), LARGE);
+    assert_eq!(cache.names(), ["linked"]);
+
+    // Once the run ends, the archive follows the ordinary rules again.
+    std::fs::remove_file(run).unwrap();
+    assert!(!cache.start("new", LARGE, 0).await.unwrap());
+    assert_eq!(cache.names(), ["new"]);
+}
+
+#[tokio::test]
+async fn background_work_only_replaces_superseded_archives() {
+    let cache = Cache::new();
+    cache.add("current", GIB, hours(100));
+    cache.add("previous", GIB, hours(1));
+    cache.index("key", "current");
+    let inventory = cache.inventory().await;
+    assert!(!inventory.background_fits(3 * GIB / 2, Budget(FLOOR)));
+    assert!(
+        inventory
+            .admit_background(3 * GIB / 2, Budget(FLOOR))
+            .await
+            .is_err()
+    );
+    assert_eq!(cache.names(), ["current", "previous"]);
+
+    assert!(inventory.background_fits(GIB, Budget(FLOOR)));
+    inventory
+        .admit_background(GIB, Budget(FLOOR))
+        .await
+        .unwrap();
+    assert_eq!(cache.names(), ["current"]);
+}
+
+#[tokio::test]
+async fn an_unreadable_index_leaves_every_archive_current() {
+    let cache = Cache::new();
+    cache.add("known", MIB, hours(1));
+    cache.add("unknown", MIB, hours(1));
+    cache.index("first", "known");
+    assert!(cache.inventory().await.has_superseded(Duration::ZERO));
+    std::fs::create_dir(cache.data().join("project-archives/second.json")).unwrap();
+    let inventory = cache.inventory().await;
+    assert!(!inventory.has_superseded(Duration::ZERO));
+    assert_eq!(inventory.remove_superseded(hours(0)).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn trimming_waits_for_a_real_shortage_and_does_not_undo_itself() {
+    let cache = Cache::new();
+    for (name, age) in [("a", 72), ("b", 48), ("c", 30), ("d", 1)] {
+        cache.add(name, 2 * GIB, hours(age));
+    }
+    let trim = async |usable| {
+        let inventory = cache.inventory().await;
+        inventory.trim(inventory.budget(usable)).await.unwrap()
+    };
+    // 8 GiB cached fill the budget of a disk with 32 GiB of room.
+    assert_eq!(trim(24 * GIB).await, 0);
+    // The budget is now below that, but not far enough to act.
+    assert_eq!(trim(16 * GIB).await, 0);
+    assert_eq!(trim(10 * GIB).await, 4 * GIB);
+    assert_eq!(cache.names(), ["c", "d"]);
+
+    // What was freed is free space now. Background work does not refill it.
+    let inventory = cache.inventory().await;
+    let budget = inventory.budget(14 * GIB);
+    assert!(!inventory.background_fits(2 * GIB, budget));
+    assert_eq!(trim(14 * GIB).await, 0);
+}
+
+#[tokio::test]
+async fn active_projects_keep_the_floor_on_a_full_disk() {
+    let cache = Cache::new();
+    cache.add("active", LARGE, hours(1));
+    cache.add("inactive", GIB, hours(48));
+    let inventory = cache.inventory().await;
+    assert_eq!(inventory.trim(inventory.budget(0)).await.unwrap(), GIB);
+    let inventory = cache.inventory().await;
+    assert_eq!(inventory.trim(inventory.budget(0)).await.unwrap(), 0);
+    assert_eq!(cache.names(), ["active"]);
+
+    // Beyond the floor even active projects give way, least recent first.
+    cache.add("recent", GIB, Duration::ZERO);
+    let inventory = cache.inventory().await;
+    inventory.trim(inventory.budget(0)).await.unwrap();
+    assert_eq!(cache.names(), ["recent"]);
+}
+
+#[tokio::test]
+async fn a_waiting_start_takes_back_everything_beyond_the_floor() {
+    let cache = Cache::new();
+    let state = tempfile::tempdir().unwrap();
+    cache.add("old", LARGE, hours(2));
+    cache.add("new", LARGE, hours(1));
+    let budget = Budget(CEILING);
+    assert_eq!(after_pressure(state.path(), budget), budget);
+    let freed = crate::project_archives::shrink(cache.data(), state.path());
+    assert_eq!(freed.await.unwrap(), LARGE);
+    assert_eq!(cache.names(), ["new"]);
+
+    // Downloads leave that space alone for a while, also after a restart.
+    assert_eq!(after_pressure(state.path(), budget), Budget(FLOOR));
+    let marker = std::fs::File::open(state.path().join(PRESSURE)).unwrap();
+    marker
+        .set_modified(SystemTime::now() - PRESSURE_PAUSE)
+        .unwrap();
+    assert_eq!(after_pressure(state.path(), budget), budget);
+}
+
+#[tokio::test]
+async fn refused_work_only_takes_archives_that_cover_what_it_lacks() {
+    let cache = Cache::new();
+    let state = tempfile::tempdir().unwrap();
+    cache.add("old", GIB, hours(2));
+    cache.add("new", GIB, hours(1));
+    let reclaim =
+        |needed| crate::project_archives::reclaim_covering(cache.data(), state.path(), needed, 0);
+    assert_eq!(reclaim(3 * GIB).await.unwrap(), 0);
+    assert_eq!(cache.names(), ["new", "old"]);
+    assert_eq!(reclaim(MIB).await.unwrap(), GIB);
+    assert_eq!(cache.names(), ["new"]);
+}
+
+#[tokio::test]
+async fn the_last_use_of_a_project_survives_eviction_and_new_revisions() {
+    let cache = Cache::new();
+    let data = cache.data();
+    // "used" was built long ago and "warmed" just now, without any start.
+    cache.add("used", GIB, hours(500));
+    cache.add("warmed", GIB, Duration::ZERO);
+    date(&cache.path("warmed"), None);
+    cache.index("a", "used");
+    cache.index("b", "warmed");
+    touch_project(data, "a");
+    assert!(!cache.start("new", GIB, 0).await.unwrap());
+    assert_eq!(cache.names(), ["new", "used"]);
+
+    std::fs::remove_file(cache.path("used")).unwrap();
+    cache.index("a", "next");
+    cache.add("next", GIB, hours(500));
+    let inventory = cache.inventory().await;
+    let next = inventory.0.iter().find(|entry| entry.hash == "next");
+    assert_eq!(next.map(|entry| entry.used), project_last_use(data, "a"));
+}
+
+#[tokio::test]
+async fn unregistered_projects_are_forgotten_only_once_unused() {
+    let cache = Cache::new();
+    let data = cache.data();
+    for (key, age) in [("kept", 90), ("running", 1), ("gone", 90)] {
+        cache.add(key, MIB, hours(90));
+        cache.index(key, key);
+        touch_project(data, key);
+        let marker = marker(&data.join("project-archives"), key);
+        let file = std::fs::File::open(marker).unwrap();
+        file.set_modified(SystemTime::now() - hours(age)).unwrap();
+    }
+    let registered = HashSet::from(["kept".to_owned()]);
+    forget_projects(data, &registered).await.unwrap();
+    let inventory = cache.inventory().await;
+    inventory.remove_superseded(Duration::ZERO).await.unwrap();
+    assert_eq!(cache.names(), ["kept", "running"]);
+    assert!(project_last_use(data, "gone").is_none());
+}

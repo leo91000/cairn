@@ -2,14 +2,15 @@
 
 Native conversations can initialize their private ext4 filesystem from a cached
 ZIP.
-The manager checks remote project branches every minute. Background builds
-can replace obsolete versions but never evict a current project ZIP to warm a
-different project. When a complete archive cannot fit, the manager retains its
-descriptor as a size estimate. It retries when space opens up or the revision,
-origin or project key changes. If encoding hits a hard limit, the worker
-remembers that version until the remote changes or the worker restarts.
-Only resident ZIPs enter the catalog. Foreground
-requests can still evict other projects to meet demand. Nodes learn about
+The manager checks remote project branches every minute, most recently used
+projects first. Background builds can replace obsolete versions but never evict a
+current project ZIP to warm a different project. When a complete archive cannot
+fit, the manager retains its descriptor as a size estimate. It retries when space
+opens up or the revision, origin or project key changes. If encoding hits a hard
+limit, the worker remembers that version until the remote changes or the worker
+restarts. Only resident ZIPs enter the catalog. Foreground requests can still evict
+other projects to meet demand, within [the retention rules](#cache-budget-and-retention).
+Nodes learn about
 complete, authorized versions through their existing heartbeat and preload them
 over their authenticated outbound connection. This is background distribution,
 not a new inbound port or an agent-visible filesystem share.
@@ -29,8 +30,8 @@ Downloads verify both encoded length and BLAKE3 before atomic publication. A
 foreground cache hit on either the master or node is rehashed before it becomes
 a conversation seed, including ZIP names and Unix permissions outside payload CRCs.
 
-The master and each node keep at most 2 GiB of encoded cache objects. A project
-set that exceeds this capacity keeps the established file-transfer path. The node
+A project set of more than 2 GiB of encoded archives keeps the established
+file-transfer path, as does a single archive above that size. The node
 also reclaims unpinned old objects against actual pool pressure, reserving room
 for missing downloads and the final extracted filesystem before admission. Initial
 home/configuration, project and inbox transfers can reclaim unused archives
@@ -54,6 +55,46 @@ budget admission, but yield within the same interval when any foreground waiter
 appears. The priority locks are visible across the connector and controller
 processes. Cancellation discards the incomplete download before releasing its
 locks. Heartbeat and lease renewal do not await downloads.
+
+## Cache budget and retention
+
+The manager and each node size their cache from the space that is really free
+([ADR-0103](adr/0103-adaptive-project-archive-cache.md)). With `room` as the usable
+free space plus what evicting cached archives could give back:
+
+```text
+budget = min(18 GiB, max(room / 4, min(2.25 GiB, room / 2)))
+```
+
+- **Usable space.** The manager first leaves 10 GiB, or 10% of a smaller disk, to
+  running work. A node uses what its storage budget can still give, after existing
+  reservations.
+- **Small projects.** One ninth of the budget is out of reach of archives above
+  128 MiB, so a large project cannot push out all the small ones.
+- **Starts.** A start may always use 2.25 GiB, the largest archive plus the small
+  share, whatever the budget. Beyond its budget it evicts superseded archives, then
+  the least recently used ones, and only when that makes the new archive fit.
+- **Background work.** Builds, refreshes and preloads replace superseded archives
+  only. When current archives do not all fit, those of the least recently used
+  projects stay out instead of taking turns.
+- **Pins.** An archive that a run still links is never evicted. A start is not
+  charged for it either, since evicting it would free nothing.
+- **Disk pressure.** Once archives exceed the budget by half, maintenance trims them
+  back to it, projects idle for 24 hours first. Archives of projects used since then
+  may keep 2.25 GiB. On a node, a start waiting for space takes archives back to
+  that floor at once, and preloads stay below it for ten minutes. Work that still
+  lacks space can take the remaining archives.
+
+A project's last use is the last start that needed it, not the last build. The
+manager keeps it in `<key>.used` beside the index, so it survives eviction, new
+revisions and restarts. The heartbeat sends it with each archive, and a node dates its
+own copies with it or with a later local use. A node removes copies missing from the
+catalogue after an hour. Markers and indexes of projects that no longer exist go
+after a day without use. Losing any of these files changes only what is evicted first.
+
+Each manager checkout logs `project_archive_checkout` and each eviction logs
+`project_archive_eviction` under the `cairn_performance` target, with bytes and
+result or reason, but no project path or URL.
 
 ## Starting without a manager checkout
 
@@ -180,6 +221,21 @@ TMPDIR="$HOME/.cache/cairn-archive-measurement" pnpm test:backend --release \
 It reports a miss, hits, four concurrent hits and an on-demand expansion with their
 elapsed time, process CPU and bytes written. The Git remote is a local directory, so
 the network part of the revision lookup is not included.
+
+Cache retention is measured with two projects of the sizes that evicted each other
+in production, 2,109 MB and 88 MB: A, B, A, a new revision of A, then B. One
+command covers the manager, the other the staging path of a node:
+
+```sh
+mkdir -p "$HOME/.cache/cairn-archive-measurement"
+TMPDIR="$HOME/.cache/cairn-archive-measurement" pnpm test:backend --release \
+  -p cairn-installation --lib measure_project_archive_retention -- --ignored --nocapture
+TMPDIR="$HOME/.cache/cairn-archive-measurement" pnpm test:backend --release \
+  -p cairn-installation --lib measure_node_archive_retention -- --ignored --nocapture
+```
+
+Each run is one trial and needs about 15 GB of free disk. It reports hits, archive
+bytes reused, elapsed time, process CPU, bytes written, peak memory and cache size.
 
 Native nodes can also prepare [local disk bases](NATIVE-BASES.md) from verified
 ZIPs to avoid expanding the same project for each new conversation.

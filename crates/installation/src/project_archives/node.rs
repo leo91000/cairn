@@ -4,7 +4,7 @@ use crate::{
     nodes::workspace::{await_preparation, check_preparing},
 };
 use futures_util::StreamExt;
-use std::os::unix::fs::MetadataExt;
+use std::{collections::HashSet, os::unix::fs::MetadataExt, time::Duration};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
@@ -25,11 +25,58 @@ fn archive_directory_credit(blocks: u64) -> u64 {
     blocks.saturating_mul(512).min(ENTRY_OVERHEAD)
 }
 
+/// Who downloads an archive, and so what it may push out of the cache.
+#[derive(Clone, Copy)]
+enum Purpose<'a> {
+    /// A start needs it now. Other projects' archives may go.
+    Start,
+    /// Speculative. Only archives missing from this catalogue may go, otherwise
+    /// two current ones that do not fit together would replace each other forever.
+    Preload(&'a HashSet<String>),
+}
+
+impl Purpose<'_> {
+    /// Caller owns the cache lock. `available` is what the pool can still give.
+    async fn admit(self, root: &Path, archive: &Archive, available: u64) -> Result<()> {
+        let inventory = Inventory::read(root).await?;
+        let budget = inventory.budget(available);
+        match self {
+            Self::Start => {
+                let target = archive.path(root);
+                inventory
+                    .admit_foreground(&target, archive.bytes, budget)
+                    .await
+            }
+            Self::Preload(current) => {
+                let budget = retention::after_pressure(&crate::native::state_dir(), budget);
+                inventory
+                    .with_current(current)
+                    .admit_background(archive.bytes, budget)
+                    .await
+            }
+        }
+    }
+}
+
+/// Before transferring anything, whether a preload could be published.
+async fn preload_fits(
+    root: &Path,
+    archive: &Archive,
+    current: &HashSet<String>,
+    available: u64,
+) -> Result<bool> {
+    let inventory = Inventory::read(root).await?.with_current(current);
+    let budget =
+        retention::after_pressure(&crate::native::state_dir(), inventory.budget(available));
+    Ok(inventory.background_fits(archive.bytes, budget))
+}
+
 async fn download(
     root: &Path,
     descriptor: &Archive,
     response: reqwest::Response,
     budget: u64,
+    purpose: Purpose<'_>,
     stop: &CancellationToken,
 ) -> Result<std::fs::File> {
     let mut admission = None;
@@ -38,6 +85,7 @@ async fn download(
         descriptor,
         response,
         budget,
+        purpose,
         stop,
         &mut |target, bytes| {
             if !crate::native::enabled() {
@@ -70,6 +118,7 @@ async fn download_admitted(
     descriptor: &Archive,
     response: reqwest::Response,
     budget: u64,
+    purpose: Purpose<'_>,
     stop: &CancellationToken,
     admit: &mut (impl FnMut(&Path, u64) -> Result<()> + Send),
 ) -> Result<std::fs::File> {
@@ -80,11 +129,22 @@ async fn download_admitted(
     }
     let freed = clean_interrupted_downloads(root).await?;
     let budget = budget.saturating_add(freed);
-    let reclaimed = reclaim(root, descriptor.bytes.saturating_sub(budget)).await?;
-    if descriptor.bytes > budget.saturating_add(reclaimed) {
+    let missing = descriptor.bytes.saturating_sub(budget);
+    let reclaimed = if missing == 0 {
+        0
+    } else {
+        let current = match purpose {
+            Purpose::Start => Vec::new(),
+            Purpose::Preload(current) => current.iter().cloned().collect(),
+        };
+        let inventory = Inventory::read(root).await?;
+        inventory.reclaim(missing, &current).await?
+    };
+    let budget = budget.saturating_add(reclaimed);
+    if descriptor.bytes > budget {
         return Err(crate::native::ingress::capacity_refusal());
     }
-    prune(root, descriptor.bytes).await?;
+    purpose.admit(root, descriptor, budget).await?;
     let directory = root.join("project-archives");
     let temporary = tempfile::NamedTempFile::new_in(&directory)?;
     admit(temporary.path(), ARCHIVE_STAGING_OVERHEAD)?;
@@ -161,7 +221,7 @@ async fn budget_for(needed: u64) -> Result<u64> {
     if crate::native::enabled() {
         crate::native::disk::staging_budget(needed).await
     } else {
-        Ok(CACHE_BYTES)
+        Ok(MAX_ARCHIVE_BYTES)
     }
 }
 
@@ -243,6 +303,10 @@ pub(crate) async fn stage(
             for descriptor in descriptors {
                 check_preparing(stop)?;
                 descriptor.validate()?;
+                retention::date(
+                    &descriptor.path(&crate::nodes::node_data_dir()),
+                    Some(std::time::SystemTime::now()),
+                );
                 crate::skills::private_dir(&root.join("workspace").join(&descriptor.project_id))
                     .await?;
             }
@@ -329,6 +393,7 @@ async fn pin_cached<'a>(
             false
         };
         if verified {
+            retention::date(&descriptor.path(data), Some(std::time::SystemTime::now()));
             pins.link(data, descriptor)?;
         } else {
             match tokio::fs::remove_file(descriptor.path(data)).await {
@@ -494,7 +559,8 @@ async fn stage_files(
         }
         let available = await_preparation(stop, budget_for(minimum)).await?;
         if minimum > available {
-            reclaim(&data, minimum - available).await?;
+            let inventory = Inventory::read(&data).await?;
+            inventory.reclaim(minimum - available, &[]).await?;
         }
         retried = true;
     };
@@ -578,7 +644,7 @@ async fn stage_files(
         reservation.publishing_links()?;
         for descriptor in downloads {
             check_preparing(stop)?;
-            prune(&data, descriptor.bytes).await?;
+            Purpose::Start.admit(&data, descriptor, available).await?;
             check_preparing(stop)?;
             // Never overwrite another publisher. The source stays in the
             // receipt until all pins and the cache barrier have settled.
@@ -606,6 +672,7 @@ async fn stage_files(
                 descriptor,
                 response,
                 await_preparation(stop, budget()).await?,
+                Purpose::Start,
                 stop,
             )
             .await?;
@@ -639,27 +706,81 @@ pub(crate) async fn abandon_stage(root: &Path, pressure: bool, attempt: &str) ->
         Err(error) => return Err(error.into()),
     }
     if pressure {
-        reclaim(&crate::nodes::node_data_dir(), u64::MAX).await?;
+        let inventory = Inventory::read(&crate::nodes::node_data_dir()).await?;
+        inventory.reclaim(u64::MAX, &[]).await?;
     }
     Ok(())
 }
 
+/// How long a node keeps an unused archive that left the manager's catalogue.
+/// Runs prepared just before a push still ask for the previous revision.
+const SUPERSEDED_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// Follow the manager's catalogue: learn which projects are in use, drop
+/// obsolete archives, then preload missing ones. With `check_pressure`, also
+/// return space the disk no longer affords, which needs a full measurement.
 pub(crate) async fn prefetch(
     client: reqwest::Client,
     master: url::Url,
     token: String,
-    descriptors: Vec<Archive>,
+    offers: Vec<Offer>,
+    check_pressure: bool,
     stop: CancellationToken,
 ) -> Result<()> {
-    prefetch_into(
-        crate::nodes::node_data_dir(),
-        client,
-        master,
-        token,
-        descriptors,
-        stop,
-    )
-    .await
+    let root = crate::nodes::node_data_dir();
+    if let Err(error) = follow_catalog(&root, &offers, check_pressure, &stop).await {
+        tracing::debug!(status = error.status, "Project archive cleanup deferred");
+    }
+    prefetch_into(root, client, master, token, offers, stop).await
+}
+
+async fn follow_catalog(
+    root: &Path,
+    offers: &[Offer],
+    check_pressure: bool,
+    stop: &CancellationToken,
+) -> Result<()> {
+    for offer in offers {
+        let path = offer.archive.path(root);
+        let known = tokio::fs::metadata(&path)
+            .await
+            .and_then(|file| file.modified());
+        if let (Ok(known), Some(used)) = (known, offer.last_use())
+            && used > known
+        {
+            retention::date(&path, Some(used));
+        }
+    }
+
+    let current = offers
+        .iter()
+        .map(|offer| offer.archive.hash.clone())
+        .collect();
+    let read = || async { Ok::<_, Error>(Inventory::read(root).await?.with_current(&current)) };
+    let inventory = read().await?;
+    let measure = check_pressure && inventory.holds_more_than_floor();
+    if !measure && !inventory.has_superseded(SUPERSEDED_GRACE) {
+        return Ok(());
+    }
+
+    let _guards = if crate::native::enabled() {
+        let Some(guards) = background_guards(&crate::native::state_dir(), "")? else {
+            return Ok(());
+        };
+        (Some(guards), None)
+    } else {
+        let Ok(cache) = lock().try_lock() else {
+            return Ok(());
+        };
+        (None, Some(cache))
+    };
+    read().await?.remove_superseded(SUPERSEDED_GRACE).await?;
+    if measure {
+        let available = await_preparation(stop, budget()).await?;
+        let inventory = read().await?;
+        inventory.trim(inventory.budget(available)).await?;
+    }
+    Ok(())
 }
 
 async fn prefetch_into(
@@ -667,18 +788,37 @@ async fn prefetch_into(
     client: reqwest::Client,
     master: url::Url,
     token: String,
-    descriptors: Vec<Archive>,
+    offers: Vec<Offer>,
     stop: CancellationToken,
 ) -> Result<()> {
+    let current = offers
+        .iter()
+        .map(|offer| offer.archive.hash.clone())
+        .collect::<HashSet<_>>();
     // Each refusal measured the pool under the storage gate.
     let mut refused = u64::MAX;
-    for descriptor in descriptors {
+    for offer in offers {
+        let descriptor = &offer.archive;
         if stop.is_cancelled() {
             return Ok(());
         }
         if descriptor.bytes >= refused {
             continue;
         }
+        if cached(&root, descriptor)
+            .await
+            .is_ok_and(|file| file.is_some())
+        {
+            continue;
+        }
+        // The physical space bounds what the pool can give. When even that is
+        // too small, measuring the pool again every time would be wasted work.
+        let physical =
+            crate::storage::policy::physical_space(&root).map_or(u64::MAX, |(_, free)| free);
+        if !preload_fits(&root, descriptor, &current, physical).await? {
+            continue;
+        }
+
         let state = crate::native::state_dir();
         if crate::native::enabled() && crate::native::disk::active_allowances_only(&state) {
             let source = Prefetch {
@@ -687,8 +827,9 @@ async fn prefetch_into(
                 client: &client,
                 master: &master,
                 token: &token,
+                current: &current,
             };
-            match source.reserved(&descriptor, &stop).await {
+            match source.reserved(&offer, &stop).await {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
                 Err(_) if stop.is_cancelled() => return Ok(()),
@@ -733,7 +874,7 @@ async fn prefetch_into(
             None
         };
         clean_interrupted_downloads(&root).await?;
-        match cached(&root, &descriptor).await {
+        match cached(&root, descriptor).await {
             Ok(Some(_)) => continue,
             Ok(None) => {}
             Err(error) => {
@@ -743,9 +884,13 @@ async fn prefetch_into(
         }
         let transfer = stop.child_token();
         let fetch = async {
+            let available = budget().await?;
+            if !preload_fits(&root, descriptor, &current, available).await? {
+                return Err(crate::native::ingress::capacity_refusal());
+            }
             let response = await_preparation(
                 &transfer,
-                fetch_cached(&client, &master, &token, &descriptor),
+                fetch_cached(&client, &master, &token, descriptor),
             )
             .await?;
             let _background_write = if crate::native::enabled() {
@@ -758,7 +903,9 @@ async fn prefetch_into(
             } else {
                 None
             };
-            download(&root, &descriptor, response, budget().await?, &transfer).await?;
+            let purpose = Purpose::Preload(&current);
+            download(&root, descriptor, response, available, purpose, &transfer).await?;
+            retention::date(&descriptor.path(&root), offer.last_use());
             Ok::<_, Error>(())
         };
         tokio::pin!(fetch);
@@ -858,6 +1005,7 @@ struct Prefetch<'a> {
     client: &'a reqwest::Client,
     master: &'a url::Url,
     token: &'a str,
+    current: &'a HashSet<String>,
 }
 
 impl Prefetch<'_> {
@@ -865,7 +1013,8 @@ impl Prefetch<'_> {
     /// already excludes their allowances; a receipt then reserves the whole
     /// archive from a share of the rest, so the transfer itself holds no storage
     /// lock. Returns false when foreground work comes first.
-    async fn reserved(&self, descriptor: &Archive, stop: &CancellationToken) -> Result<bool> {
+    async fn reserved(&self, offer: &Offer, stop: &CancellationToken) -> Result<bool> {
+        let descriptor = &offer.archive;
         if cached(self.root, descriptor).await?.is_some() {
             return Ok(true);
         }
@@ -882,7 +1031,11 @@ impl Prefetch<'_> {
             Err(error) if error.is_conflict() => return Ok(false),
             Err(error) => return Err(error),
         };
-        let room = await_preparation(stop, budget()).await? / crate::native::ROOM_SHARE;
+        let available = await_preparation(stop, budget()).await?;
+        if !preload_fits(self.root, descriptor, self.current, available).await? {
+            return Err(crate::native::ingress::capacity_refusal());
+        }
+        let room = available / crate::native::ROOM_SHARE;
         // A new node has had no conversation that would have created this.
         let runs = self.root.join("runs");
         tokio::fs::create_dir_all(&runs).await?;
@@ -998,7 +1151,10 @@ impl Prefetch<'_> {
         let private = target.parent().expect("private staging directory");
         admission.check_archive_commit(private, 0)?;
         reservation.publishing_links()?;
-        prune(self.root, descriptor.bytes).await?;
+        Purpose::Preload(self.current)
+            .admit(self.root, descriptor, available)
+            .await?;
+        retention::date(&target, offer.last_use());
         let published = descriptor.path(self.root);
         match tokio::fs::remove_file(&published).await {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
@@ -1165,7 +1321,13 @@ mod tests {
             reqwest::Client::new(),
             master,
             "fixture".into(),
-            vec![first, second.clone()],
+            [first, second.clone()]
+                .into_iter()
+                .map(|archive| Offer {
+                    archive,
+                    last_used_at: None,
+                })
+                .collect(),
             CancellationToken::new(),
         )
         .await
@@ -1243,6 +1405,7 @@ mod tests {
             &archive,
             response,
             0,
+            Purpose::Start,
             &CancellationToken::new(),
             &mut |target, bytes| {
                 if admission.is_none() {
@@ -1314,7 +1477,8 @@ mod tests {
                 &state,
                 &streamed_archive,
                 response,
-                CACHE_BYTES,
+                MAX_ARCHIVE_BYTES,
+                Purpose::Start,
                 &worker_stop,
                 &mut |_, bytes| {
                     if bytes == 4
@@ -1379,7 +1543,8 @@ mod tests {
             root.path(),
             &archive,
             response,
-            CACHE_BYTES,
+            MAX_ARCHIVE_BYTES,
+            Purpose::Start,
             &CancellationToken::new(),
             &mut |_, bytes| {
                 if bytes != 2 * 5120 {
@@ -1437,7 +1602,8 @@ mod tests {
                 root.path(),
                 &archive,
                 response,
-                CACHE_BYTES,
+                MAX_ARCHIVE_BYTES,
+                Purpose::Start,
                 &CancellationToken::new(),
             )
             .await;

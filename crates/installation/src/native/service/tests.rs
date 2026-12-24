@@ -405,6 +405,37 @@ async fn a_start_takes_the_space_of_unused_bases_only_when_that_is_enough() {
 }
 
 #[tokio::test]
+async fn a_start_takes_the_space_of_cached_archives_when_bases_do_not_suffice() {
+    let (_roots, controller, cached, _other) = cached_base_beside_other_work(300 * disk::MIB).await;
+    let project = controller.data.join("runs/new/workspace");
+    private_dir(&project).await.unwrap();
+    let archives = async || {
+        crate::project_archives::reclaimable(&controller.data)
+            .await
+            .unwrap()
+    };
+    assert!(archives().await > 24 * disk::MIB);
+    let start = async |grant: u64| {
+        let plan = json!({
+            "runId": crate::config::id(),
+            "projectRoot": project,
+            "resources": { "diskMiB": grant },
+            "imports": [{ "source": project, "target": project }],
+        });
+        let _storage = disk::lock(&controller.state).await.unwrap();
+        controller.check_preparation_space(&plan, true).await
+    };
+
+    assert_eq!(start(400).await.unwrap_err().status, 507);
+    assert!(
+        archives().await > 0 && cached().await,
+        "nothing goes in vain"
+    );
+    start(335).await.unwrap();
+    assert_eq!(archives().await, 0);
+}
+
+#[tokio::test]
 async fn deferred_growth_is_granted_once_unused_bases_have_left() {
     let (_roots, controller, cached, _other) = cached_base_beside_other_work(300 * disk::MIB).await;
     let active = crate::config::id();

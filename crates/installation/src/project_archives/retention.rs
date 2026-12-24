@@ -1,0 +1,507 @@
+//! How much disk the archive cache may use, and which archives it gives up.
+//!
+//! The budget follows the space that is really free. Background work fills it
+//! and never evicts a current archive; only a start does, least recently used
+//! first. An archive that a run still links occupies its blocks whatever the
+//! cache does, so it is neither charged to a start nor evicted.
+use super::MAX_ARCHIVE_BYTES;
+use crate::error::{Error, Result};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+
+/// Room for the largest archive beside the share kept for small projects.
+const FLOOR: u64 = MAX_ARCHIVE_BYTES / 8 * 9;
+const CEILING: u64 = 8 * FLOOR;
+/// One part in this many of the budget is out of reach of large archives.
+const SMALL_SHARE: u64 = 9;
+const SMALL_BYTES: u64 = 128 * 1024 * 1024;
+/// An archive used this recently belongs to an active project.
+const ACTIVE: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long background downloads keep to the floor after a start lacked space.
+const PRESSURE_PAUSE: Duration = Duration::from_secs(10 * 60);
+const PRESSURE: &str = "archive-pressure";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Budget(u64);
+
+impl Budget {
+    /// `room` is the free space the cache could use plus what it already holds,
+    /// so evicting an archive does not change the budget by itself.
+    pub(super) fn for_room(room: u64) -> Self {
+        Self((room / 4).max(FLOOR.min(room / 2)).min(CEILING))
+    }
+
+    pub(super) fn floor() -> Self {
+        Self(FLOOR)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixed(bytes: u64) -> Self {
+        Self(bytes)
+    }
+
+    fn at_least(self, other: Self) -> Self {
+        Self(self.0.max(other.0))
+    }
+
+    fn at_most(self, other: Self) -> Self {
+        Self(self.0.min(other.0))
+    }
+
+    /// Reached only when free space has dropped well below what the budget was
+    /// filled with. The gap keeps eviction and refilling from alternating.
+    fn pressure(self) -> Self {
+        Self(self.0.saturating_add(self.0 / 2))
+    }
+
+    /// Whether an archive of `bytes`, already in `load`, fits the small share.
+    /// It then neither waits for large archives beyond the budget nor evicts them.
+    fn shares(self, load: Load, bytes: u64) -> bool {
+        bytes <= SMALL_BYTES && load.small <= self.0 / SMALL_SHARE
+    }
+
+    fn admits(self, load: Load) -> bool {
+        let reserve = self.0 / SMALL_SHARE;
+        let shared = load.small.saturating_sub(reserve);
+        load.large.saturating_add(shared) <= self.0 - reserve
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Load {
+    small: u64,
+    large: u64,
+}
+
+impl Load {
+    fn class(&mut self, bytes: u64) -> &mut u64 {
+        if bytes <= SMALL_BYTES {
+            &mut self.small
+        } else {
+            &mut self.large
+        }
+    }
+
+    fn with(mut self, bytes: u64) -> Self {
+        let class = self.class(bytes);
+        *class = class.saturating_add(bytes);
+        self
+    }
+
+    fn without(mut self, bytes: u64) -> Self {
+        let class = self.class(bytes);
+        *class = class.saturating_sub(bytes);
+        self
+    }
+
+    fn total(self) -> u64 {
+        self.small.saturating_add(self.large)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Entry {
+    path: PathBuf,
+    hash: String,
+    bytes: u64,
+    used: SystemTime,
+    /// No project currently resolves to it.
+    superseded: bool,
+    /// Linked by a run, or by a download that is being published.
+    pinned: bool,
+}
+
+/// The cached archives, read under the cache lock by callers that evict.
+pub(super) struct Inventory(Vec<Entry>);
+
+impl Inventory {
+    /// The manager records each project's archive in an index and its last use
+    /// in a marker. A node has neither; there the file time is the last use.
+    pub(super) async fn read(root: &Path) -> Result<Self> {
+        let directory = root.join("project-archives");
+        crate::skills::private_dir(&directory).await?;
+        tokio::task::spawn_blocking(move || read(&directory))
+            .await
+            .map_err(Error::internal)?
+    }
+
+    /// On a node, only the manager's catalogue tells which archives are current.
+    pub(super) fn with_current(mut self, current: &HashSet<String>) -> Self {
+        for entry in &mut self.0 {
+            entry.superseded = !current.contains(&entry.hash);
+        }
+        self
+    }
+
+    /// What eviction could free.
+    fn evictable(&self) -> Load {
+        self.load(|entry| !entry.pinned)
+    }
+
+    fn load(&self, charged: impl Fn(&Entry) -> bool) -> Load {
+        let charged = self.0.iter().filter(|entry| charged(entry));
+        charged.fold(Load::default(), |load, entry| load.with(entry.bytes))
+    }
+
+    pub(super) fn evictable_bytes(&self) -> u64 {
+        self.evictable().total()
+    }
+
+    pub(super) fn holds_more_than_floor(&self) -> bool {
+        self.evictable_bytes() > FLOOR
+    }
+
+    /// The budget when `usable` bytes are free for the cache.
+    pub(super) fn budget(&self, usable: u64) -> Budget {
+        Budget::for_room(usable.saturating_add(self.evictable_bytes()))
+    }
+
+    /// Whether background work may add `bytes` without losing a current archive.
+    /// Linked archives count here: they are charged once their runs end.
+    pub(super) fn background_fits(&self, bytes: u64, budget: Budget) -> bool {
+        let kept = self.load(|entry| entry.pinned || !entry.superseded);
+        let load = kept.with(bytes);
+        budget.shares(load, bytes) || budget.admits(load)
+    }
+
+    /// Entries to remove so that `load` fits, least recently used first, and
+    /// whether that is enough. None goes in vain: large archives do not push out
+    /// the small ones within their share, and the most recent ones that turn out
+    /// to fit after all stay.
+    fn select(
+        &self,
+        mut load: Load,
+        budget: Budget,
+        may: impl Fn(&Entry) -> bool,
+    ) -> (Vec<&Entry>, bool) {
+        let mut candidates = self
+            .0
+            .iter()
+            .filter(|entry| !entry.pinned && may(entry))
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|entry| (!entry.superseded, entry.used));
+
+        let mut selected = Vec::new();
+        for entry in candidates {
+            if budget.admits(load) {
+                break;
+            }
+            if !budget.shares(load, entry.bytes) {
+                load = load.without(entry.bytes);
+                selected.push(entry);
+            }
+        }
+        let enough = budget.admits(load);
+        if enough {
+            let mut removed = Vec::new();
+            for entry in selected.into_iter().rev() {
+                let kept = load.with(entry.bytes);
+                if !entry.superseded && budget.admits(kept) {
+                    load = kept;
+                } else {
+                    removed.push(entry);
+                }
+            }
+            selected = removed;
+        }
+        (selected, enough)
+    }
+
+    /// Make room for an archive of `bytes` that a start needs now. A start may
+    /// always use the floor, so a full disk costs it no more than before.
+    pub(super) async fn admit_foreground(
+        &self,
+        target: &Path,
+        bytes: u64,
+        budget: Budget,
+    ) -> Result<()> {
+        let kept = self.load(|entry| !entry.pinned && entry.path != target);
+        let load = kept.with(bytes);
+        let budget = budget.at_least(Budget::floor());
+        if budget.shares(load, bytes) {
+            return Ok(());
+        }
+        let (victims, enough) = self.select(load, budget, |entry| entry.path != target);
+        admitted(victims, enough, "start").await
+    }
+
+    /// As `admit_foreground`, giving up superseded archives only.
+    pub(super) async fn admit_background(&self, bytes: u64, budget: Budget) -> Result<()> {
+        let load = self.load(|_| true).with(bytes);
+        if budget.shares(load, bytes) {
+            return Ok(());
+        }
+        let (victims, enough) = self.select(load, budget, |entry| entry.superseded);
+        admitted(victims, enough, "refresh").await
+    }
+
+    /// Give up archives that no project uses any more, once idle for `grace`.
+    pub(super) async fn remove_superseded(&self, grace: Duration) -> Result<u64> {
+        let now = SystemTime::now();
+        let old = self.0.iter().filter(|entry| {
+            entry.superseded && !entry.pinned && idle(entry, now).is_some_and(|age| age >= grace)
+        });
+        remove(old.collect(), "superseded").await
+    }
+
+    pub(super) fn has_superseded(&self, grace: Duration) -> bool {
+        let now = SystemTime::now();
+        self.0.iter().any(|entry| {
+            entry.superseded && !entry.pinned && idle(entry, now).is_some_and(|age| age >= grace)
+        })
+    }
+
+    /// Return to the budget once free space has shrunk well below it. Archives
+    /// of active projects may still use the floor: cloning one again would
+    /// write more than its archive holds.
+    pub(super) async fn trim(&self, budget: Budget) -> Result<u64> {
+        let load = self.evictable();
+        if budget.pressure().admits(load) {
+            return Ok(0);
+        }
+        let now = SystemTime::now();
+        let inactive = |entry: &Entry| idle(entry, now).is_some_and(|age| age >= ACTIVE);
+        let (mut victims, enough) = self.select(load, budget, inactive);
+        if !enough {
+            let left = victims
+                .iter()
+                .fold(load, |load, entry| load.without(entry.bytes));
+            let limit = budget.at_least(Budget::floor());
+            victims.extend(self.select(left, limit, |entry| !inactive(entry)).0);
+        }
+        remove(victims, "disk pressure").await
+    }
+
+    /// Give back what the cache holds beyond its floor to a waiting start.
+    pub(super) async fn shrink(&self) -> Result<u64> {
+        let (victims, _) = self.select(self.evictable(), Budget::floor(), |_| true);
+        remove(victims, "waiting start").await
+    }
+
+    /// Free `needed` bytes for foreground work, whatever the budget, sparing the
+    /// archives in `keep`.
+    pub(super) async fn reclaim(&self, needed: u64, keep: &[String]) -> Result<u64> {
+        let mut candidates = self
+            .0
+            .iter()
+            .filter(|entry| !entry.pinned && !keep.contains(&entry.hash))
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|entry| (!entry.superseded, entry.used));
+        let mut freed = 0u64;
+        candidates.retain(|entry| {
+            let take = freed < needed;
+            if take {
+                freed = freed.saturating_add(entry.bytes);
+            }
+            take
+        });
+        remove(candidates, "foreground work").await
+    }
+}
+
+fn idle(entry: &Entry, now: SystemTime) -> Option<Duration> {
+    // A clock that went back leaves future times; those entries are recent.
+    now.duration_since(entry.used).ok()
+}
+
+async fn admitted(victims: Vec<&Entry>, enough: bool, reason: &str) -> Result<()> {
+    if !enough {
+        return Err(Error::too_large(
+            "Project archive exceeds remaining cache space.",
+        ));
+    }
+    remove(victims, reason).await?;
+    Ok(())
+}
+
+async fn remove(entries: Vec<&Entry>, reason: &str) -> Result<u64> {
+    let mut freed = 0u64;
+    for entry in &entries {
+        match tokio::fs::remove_file(&entry.path).await {
+            Ok(()) => freed = freed.saturating_add(entry.bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if !entries.is_empty() {
+        tracing::info!(
+            target: "cairn_performance",
+            operation = "project_archive_eviction",
+            reason,
+            archives = entries.len(),
+            bytes = freed,
+            "Project archives evicted"
+        );
+    }
+    Ok(freed)
+}
+
+fn read(directory: &Path) -> Result<Inventory> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut entries = Vec::new();
+    let mut indexed = HashMap::<String, Option<SystemTime>>::new();
+    let mut complete = true;
+    for item in std::fs::read_dir(directory)? {
+        let item = item?;
+        let path = item.path();
+        let extension = path.extension().and_then(|value| value.to_str());
+        let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if extension == Some("json") {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    // A damaged index already counts as a missing one.
+                    if let Ok(archive) = serde_json::from_slice::<super::Archive>(&bytes) {
+                        let used = last_use(directory, stem);
+                        let latest = indexed.entry(archive.hash).or_default();
+                        *latest = (*latest).max(used);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                // An unreadable index could name any archive. Until it can be
+                // read, none of them is known to be superseded.
+                Err(_) => complete = false,
+            }
+        } else if extension == Some("zip") && item.file_type()?.is_file() {
+            // Pins and catalogue updates may race with this listing.
+            let metadata = match item.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            entries.push(Entry {
+                hash: stem.to_owned(),
+                bytes: metadata.len(),
+                used: metadata.modified()?,
+                superseded: false,
+                pinned: metadata.nlink() > 1,
+                path,
+            });
+        }
+    }
+    if !indexed.is_empty() {
+        for entry in &mut entries {
+            match indexed.get(&entry.hash) {
+                Some(used) => entry.used = used.unwrap_or(entry.used),
+                None => entry.superseded = complete,
+            }
+        }
+    }
+    Ok(Inventory(entries))
+}
+
+fn marker(directory: &Path, key: &str) -> PathBuf {
+    directory.join(format!("{key}.used"))
+}
+
+fn last_use(directory: &Path, key: &str) -> Option<SystemTime> {
+    std::fs::metadata(marker(directory, key))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
+/// When a start last used a project on this manager. Unlike the archive, it
+/// survives eviction and new revisions.
+pub(super) fn project_last_use(root: &Path, key: &str) -> Option<SystemTime> {
+    last_use(&root.join("project-archives"), key)
+}
+
+/// Record that a start uses a project now. Losing it only affects eviction order.
+pub(super) fn touch_project(root: &Path, key: &str) {
+    let path = marker(&root.join("project-archives"), key);
+    let touched = std::fs::File::create(path).and_then(|file| file.set_modified(SystemTime::now()));
+    if let Err(error) = touched
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(kind = ?error.kind(), "Project archive use not recorded");
+    }
+}
+
+/// Date an archive by its last use rather than by its download or build. One
+/// that no start has used yet goes first.
+pub(super) fn date(path: &Path, used: Option<SystemTime>) {
+    let used = used.unwrap_or(SystemTime::UNIX_EPOCH);
+    let dated = std::fs::File::open(path).and_then(|file| file.set_modified(used));
+    if let Err(error) = dated
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(kind = ?error.kind(), "Project archive use not recorded");
+    }
+}
+
+/// Forget projects that are no longer registered and that no run has used for a
+/// day. Their archives are then superseded.
+pub(super) async fn forget_projects(root: &Path, registered: &HashSet<String>) -> Result<()> {
+    let directory = root.join("project-archives");
+    let registered = registered.clone();
+    tokio::task::spawn_blocking(move || {
+        let now = SystemTime::now();
+        for item in std::fs::read_dir(&directory)? {
+            let path = item?.path();
+            let record = path
+                .extension()
+                .is_some_and(|extension| extension == "json" || extension == "used");
+            let Some(key) = path.file_stem().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if !record || registered.contains(key) {
+                continue;
+            }
+            let written = || {
+                std::fs::metadata(&path)
+                    .and_then(|file| file.modified())
+                    .ok()
+            };
+            let used = last_use(&directory, key).or_else(written);
+            let age = used.and_then(|used| now.duration_since(used).ok());
+            if age.is_some_and(|age| age >= ACTIVE) && path.is_file() {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(Error::internal)?
+}
+
+/// Free space on the manager's disk beyond what running work should keep.
+pub(super) fn manager_usable(root: &Path) -> Result<u64> {
+    let (total, free) = crate::storage::policy::physical_space(root)?;
+    let reserve = crate::storage::policy::Policy::default().reserve_mi_b * 1024 * 1024;
+    Ok(free.saturating_sub(reserve.min(total / 10)))
+}
+
+/// Remember across processes and restarts that foreground work lacked space.
+pub(super) fn record_pressure(state: &Path) {
+    let recorded = std::fs::File::create(state.join(PRESSURE))
+        .and_then(|file| file.set_modified(SystemTime::now()));
+    if let Err(error) = recorded {
+        tracing::debug!(kind = ?error.kind(), "Archive space pressure not recorded");
+    }
+}
+
+/// Without this, a download would take the space back while the start waits.
+pub(super) fn after_pressure(state: &Path, budget: Budget) -> Budget {
+    let recent = std::fs::metadata(state.join(PRESSURE))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .is_some_and(|at| {
+            SystemTime::now()
+                .duration_since(at)
+                .map_or(true, |age| age < PRESSURE_PAUSE)
+        });
+    if recent {
+        budget.at_most(Budget::floor())
+    } else {
+        budget
+    }
+}
+
+#[cfg(test)]
+#[path = "retention_tests.rs"]
+mod tests;

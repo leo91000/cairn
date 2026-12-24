@@ -432,6 +432,15 @@ impl Warmer {
                         let ranks = self.queue().ranks.clone();
                         let order = |projects: &Projects| ranks.eviction_order(projects);
                         evicted = bases.evict_covering(needed, order).await?;
+                        if evicted.is_empty() {
+                            crate::project_archives::reclaim_covering(
+                                &bases.data,
+                                &bases.state,
+                                needed,
+                                unused,
+                            )
+                            .await?;
+                        }
                     }
                     evicted.spares.extend(withdrawn);
                     let _deleting = self.deleting();

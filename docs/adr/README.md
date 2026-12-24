@@ -110,6 +110,7 @@ for current behavior.
 | 0099 | [Implicit completion at turn end; only blocking is declared](0099-implicit-completion.md) |
 | 0100 | [Automatically share native pool throughput](0100-native-io-sharing.md) |
 | 0101 | [Cairn-provided Patchright browser and encrypted persistent profiles](0101-patchright-browser-for-agents.md) |
+| 0103 | [Size the project archive cache from free disk, and evict by use](0103-adaptive-project-archive-cache.md) |
 
 ## Renumbered collisions
 

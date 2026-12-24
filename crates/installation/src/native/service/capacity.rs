@@ -492,12 +492,28 @@ impl Controller {
             // Background reservations count against it, and a running copy
             // withholds the generation that expiring environments requires.
             let (warmer, state) = (self.base_warmer.clone(), self.state.clone());
+            let data = self.data.clone();
             tokio::spawn(async move {
                 warmer.yield_space().await;
                 if let Err(error) = crate::project_archives::stop_prefetch(&state).await {
                     tracing::warn!(
                         status = error.status,
                         "Project archive preload did not stop"
+                    );
+                }
+                // The manager repeats this reply, so a busy gate only delays it.
+                let Ok(_storage) = disk::try_storage_lock(
+                    &state,
+                    "native_storage_archive_shrink",
+                    "",
+                    "Native storage is busy.",
+                ) else {
+                    return;
+                };
+                if let Err(error) = crate::project_archives::shrink(&data, &state).await {
+                    tracing::warn!(
+                        status = error.status,
+                        "Project archives did not make room for a waiting start"
                     );
                 }
             });
@@ -731,8 +747,19 @@ impl Controller {
     ) -> Result<bool> {
         let bases = self.bases();
         let unused = bases.unused_bytes(base).await?;
-        Ok(self.release_spares(needed, unused, spare).await?
-            || self.base_warmer.trim_covering(&bases, needed, base).await? > 0)
+        if self.release_spares(needed, unused, spare).await?
+            || self.base_warmer.trim_covering(&bases, needed, base).await? > 0
+        {
+            return Ok(true);
+        }
+        // The archive cache follows free space, so it can hold what is missing.
+        let pool = workspace::data_root(&self.state);
+        let device = |path: &Path| std::fs::metadata(path).ok().map(|path| path.dev());
+        let same_disk = device(&pool).is_some_and(|pool| device(&self.data) == Some(pool));
+        Ok(same_disk
+            && crate::project_archives::reclaim_covering(&self.data, &self.state, needed, unused)
+                .await?
+                > 0)
     }
 
     /// Ceilings are not preallocated reservations. Charge actual retained

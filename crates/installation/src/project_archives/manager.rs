@@ -3,7 +3,11 @@ use crate::project_git::RefreshTarget;
 use crate::validation::text;
 use crate::{config::Config, plugins::run_credentials::GitAccess, service::Service};
 use axum::{body::Body, response::Response};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 async fn recorded(config: &Config, project: &Value) -> Result<Option<seed::Recorded>> {
     let path = config
@@ -97,8 +101,6 @@ async fn build_authorized(
     recheck().await?;
     clean_interrupted_downloads(&config.data_dir).await?;
     recheck().await?;
-    prune(&config.data_dir, 0).await?;
-    recheck().await?;
     let root = config.data_dir.join("project-archives");
     let temp = tempfile::NamedTempFile::new_in(&root)?;
     let source = source.to_owned();
@@ -119,9 +121,12 @@ async fn build_authorized(
     };
     descriptor.validate()?;
     recheck().await?;
-    prune(&config.data_dir, bytes).await?;
+    let target = descriptor.path(&config.data_dir);
+    let inventory = Inventory::read(&config.data_dir).await?;
+    let budget = inventory.budget(retention::manager_usable(&root)?);
+    inventory.admit_foreground(&target, bytes, budget).await?;
     recheck().await?;
-    tokio::fs::rename(temp.path(), descriptor.path(&config.data_dir)).await?;
+    tokio::fs::rename(temp.path(), target).await?;
     recheck().await?;
     crate::native::atomic_write(
         &root.join(format!("{}.json", descriptor.key)),
@@ -185,6 +190,9 @@ pub(crate) async fn checkout(
         return Ok(Checkout::Unavailable);
     };
     let origin_hash = blake3::hash(origin.as_bytes()).to_hex().to_string();
+    // Recorded first, so a concurrent publication already sees this project as used.
+    crate::skills::private_dir(&config.data_dir.join("project-archives")).await?;
+    retention::touch_project(&config.data_dir, &key(project));
     let hit = async {
         let lookup = || open_published(config, project, &revision, Some(&origin_hash));
         if let Some(hit) = lookup().await? {
@@ -212,6 +220,7 @@ pub(crate) async fn checkout(
         match provided.await {
             Ok(checkout) => {
                 recheck().await?;
+                observe_checkout(true, descriptor.bytes);
                 return Ok(checkout);
             }
             Err(error) => {
@@ -238,14 +247,27 @@ pub(crate) async fn checkout(
     recheck().await?;
     let actual = crate::project_git::revision(target, config).await?;
     recheck().await?;
-    if let Err(error) = build_authorized(config, project, target, &actual, authorization).await {
-        tracing::warn!(
-            status = error.status,
-            "Project archive cache unavailable; using the fresh checkout"
-        );
+    match build_authorized(config, project, target, &actual, authorization).await {
+        Ok((descriptor, _file)) => observe_checkout(false, descriptor.bytes),
+        Err(error) => {
+            tracing::warn!(
+                status = error.status,
+                "Project archive cache unavailable; using the fresh checkout"
+            );
+        }
     }
     recheck().await?;
     Ok(Checkout::Tree)
+}
+
+fn observe_checkout(cached: bool, bytes: u64) {
+    tracing::info!(
+        target: "cairn_performance",
+        operation = "project_archive_checkout",
+        cached,
+        bytes,
+        "Project checkout prepared"
+    );
 }
 
 fn archive_project<'a>(projects: &'a [Value], workspace: &Value) -> Option<&'a Value> {
@@ -324,7 +346,7 @@ pub(crate) async fn run_archives(
     // the established file-transfer path rather than repeatedly evicting a
     // sibling archive before the node has received it.
     if archives.is_empty()
-        || archives.iter().map(|archive| archive.bytes).sum::<u64>() > CACHE_BYTES
+        || archives.iter().map(|archive| archive.bytes).sum::<u64>() > MAX_ARCHIVE_BYTES
     {
         return Ok(None);
     }
@@ -374,7 +396,8 @@ async fn allowed(s: &Service, node_id: &str, project: &Value) -> Result<bool> {
     }))
 }
 
-pub(crate) async fn catalog(s: &Service, node: &str) -> Result<Vec<Archive>> {
+/// Archives this node may hold, most recently used projects first.
+pub(crate) async fn catalog(s: &Service, node: &str) -> Result<Vec<Offer>> {
     let mut result = Vec::new();
     for project in s.store.projects().await? {
         let project = serde_json::to_value(project)?;
@@ -384,9 +407,16 @@ pub(crate) async fn catalog(s: &Service, node: &str) -> Result<Vec<Archive>> {
         if let Some(descriptor) = latest(&s.config, &project).await?
             && cached(&s.config.data_dir, &descriptor).await?.is_some()
         {
-            result.push(descriptor);
+            let used = retention::project_last_use(&s.config.data_dir, &descriptor.key);
+            let elapsed =
+                used.and_then(|used| used.duration_since(std::time::SystemTime::UNIX_EPOCH).ok());
+            result.push(Offer {
+                archive: descriptor,
+                last_used_at: elapsed.and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok()),
+            });
         }
     }
+    result.sort_by_key(|offer| std::cmp::Reverse(offer.last_used_at));
     Ok(result)
 }
 
@@ -413,6 +443,7 @@ pub(crate) async fn serve_cached(
     let descriptor = catalog(s, node)
         .await?
         .into_iter()
+        .map(|offer| offer.archive)
         .find(|a| a.project_id == project_id && a.hash == hash)
         .ok_or_else(|| Error::forbidden("Project archive is not authorized on this node."))?;
     let _guard = lock().lock().await;
@@ -466,45 +497,10 @@ pub(crate) async fn serve_run(
     response(file).await
 }
 
-/// Current ZIPs have priority over speculative builds. Count a shared object
-/// once. The estimate used before cloning can go stale, so take a fresh
-/// inventory under the publication lock before making space.
-async fn residents(s: &Service, capacity: u64) -> Result<(HashSet<PathBuf>, u64)> {
-    let mut keep = HashSet::new();
-    let mut free = capacity;
-    for project in s.store.projects().await? {
-        if project.settings.source_mode == "local" {
-            continue;
-        }
-        let project = serde_json::to_value(project)?;
-        let descriptor = match latest(&s.config, &project).await {
-            Ok(Some(descriptor)) => descriptor,
-            Ok(None) => continue,
-            // An unreadable index could reference any ZIP. Use only actual
-            // spare space until we can identify obsolete objects again.
-            Err(_) => {
-                let mut all = HashSet::new();
-                let mut remaining = capacity;
-                for (_, path, bytes) in archive_files(&s.config.data_dir).await? {
-                    all.insert(path);
-                    remaining = remaining.saturating_sub(bytes);
-                }
-                return Ok((all, remaining));
-            }
-        };
-        // Conservatively reserve the declared bytes on an open error.
-        if !matches!(cached(&s.config.data_dir, &descriptor).await, Ok(None))
-            && keep.insert(descriptor.path(&s.config.data_dir))
-        {
-            free = free.saturating_sub(descriptor.bytes);
-        }
-    }
-    Ok((keep, free))
-}
-
 struct Maintenance {
-    capacity: u64,
-    free: Option<u64>,
+    /// Replaces the budget that follows free space.
+    #[cfg(test)]
+    capacity: Option<u64>,
     // No complete descriptor exists for a ZIP that hit the encoder limit.
     // Keep at most one such identity per registered project in this worker.
     oversized: HashMap<String, (String, String)>,
@@ -513,19 +509,59 @@ struct Maintenance {
 }
 
 impl Maintenance {
-    fn new(capacity: u64) -> Self {
+    fn new() -> Self {
         Self {
-            capacity,
-            free: None,
+            #[cfg(test)]
+            capacity: None,
             oversized: HashMap::new(),
             #[cfg(test)]
             packing: None,
         }
     }
+
+    #[cfg(test)]
+    fn fixed(capacity: u64) -> Self {
+        Self {
+            capacity: Some(capacity),
+            ..Self::new()
+        }
+    }
+
+    /// The format limit rather than the current budget: a temporarily small
+    /// budget must not make a version look unpackable.
+    fn archive_limit(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(capacity) = self.capacity {
+            return capacity;
+        }
+        MAX_ARCHIVE_BYTES
+    }
+
+    fn budget(&self, root: &Path, inventory: &Inventory) -> Result<Budget> {
+        #[cfg(test)]
+        if let Some(capacity) = self.capacity {
+            return Ok(Budget::fixed(capacity));
+        }
+        Ok(inventory.budget(retention::manager_usable(root)?))
+    }
+}
+
+/// Whether a speculative build of a version of known size is worth starting.
+async fn worth_building(root: &Path, state: &Maintenance, known: Option<&Archive>) -> Result<bool> {
+    let Some(archive) = known else {
+        // Its size is unknown. Leave a disk without spare space to running work.
+        return Ok(retention::manager_usable(root)? > 0);
+    };
+    let inventory = Inventory::read(root).await?;
+    // The build holds a whole checkout beside its archive.
+    let scratch = archive.bytes.saturating_add(archive.logical_bytes);
+    Ok(
+        inventory.background_fits(archive.bytes, state.budget(root, &inventory)?)
+            && scratch <= retention::manager_usable(root)?,
+    )
 }
 
 async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Result<()> {
-    let capacity = state.capacity;
     if project["sourceMode"] == "local" {
         return Ok(());
     }
@@ -593,7 +629,6 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
             }
             tokio::fs::remove_file(&index).await?;
             previous = None;
-            state.free = None;
         }
     }
 
@@ -601,23 +636,11 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         return Ok(());
     };
     let origin_hash = hash_origin(&origin);
-    if let Some(descriptor) = &previous {
-        if cached(data, descriptor).await?.is_some() {
-            state.oversized.remove(&project_key);
-            return Ok(());
-        }
-
-        // Eviction keeps the last measured size. Retry only when it
-        // could fit, even across a manager restart.
-        if state.free.is_none() {
-            state.free = Some(residents(s, capacity).await?.1);
-        }
-        if state
-            .free
-            .is_some_and(|available| descriptor.bytes > available)
-        {
-            return Ok(());
-        }
+    if let Some(descriptor) = &previous
+        && cached(data, descriptor).await?.is_some()
+    {
+        state.oversized.remove(&project_key);
+        return Ok(());
     }
 
     if state
@@ -628,6 +651,12 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         return Ok(());
     }
     state.oversized.remove(&project_key);
+
+    // Eviction keeps the last measured size. Retry only when it could fit, even
+    // across a manager restart.
+    if !worth_building(data, state, previous.as_ref()).await? {
+        return Ok(());
+    }
 
     // Keep slow work outside the foreground lock and its .tmp cleanup.
     let root = data.join("project-archive-staging");
@@ -653,8 +682,9 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         barrier.wait().await;
     }
 
+    let limit = state.archive_limit();
     let packed =
-        tokio::task::spawn_blocking(move || archive::pack_for_refresh(&target, output, capacity))
+        tokio::task::spawn_blocking(move || archive::pack_for_refresh(&target, output, limit))
             .await
             .map_err(Error::internal)??;
     let Some(logical_bytes) = packed else {
@@ -687,12 +717,15 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         return Ok(());
     }
 
-    let (keep, available) = residents(s, capacity).await?;
-    state.free = Some(available);
-    if bytes <= available {
-        prune_except(data, bytes, capacity, &keep).await?;
+    let inventory = Inventory::read(data).await?;
+    let budget = state.budget(data, &inventory)?;
+    if inventory.background_fits(bytes, budget) {
+        inventory.admit_background(bytes, budget).await?;
+        retention::date(
+            temp.path(),
+            retention::project_last_use(data, &descriptor.key),
+        );
         tokio::fs::rename(temp.path(), descriptor.path(data)).await?;
-        state.free = Some(available - bytes);
     }
 
     // A deferred build leaves exactly the same state as eviction. Both the
@@ -702,6 +735,22 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         contents: Some(contents),
     };
     crate::native::atomic_write(&index, &serde_json::to_vec(&recorded)?).await
+}
+
+/// Bring the cache back within what the disk allows. A build only replaces what
+/// it needs, so obsolete archives and lost free space are handled here.
+async fn tidy(s: &Service, registered: &HashSet<String>) -> Result<()> {
+    let data = &s.config.data_dir;
+    let _guard = lock().lock().await;
+    crate::skills::private_dir(&data.join("project-archives")).await?;
+    retention::forget_projects(data, registered).await?;
+    // Without an index, nothing on the manager can look these up.
+    let inventory = Inventory::read(data).await?;
+    inventory.remove_superseded(Duration::ZERO).await?;
+    let inventory = Inventory::read(data).await?;
+    let budget = inventory.budget(retention::manager_usable(data)?);
+    inventory.trim(budget).await?;
+    Ok(())
 }
 
 pub(crate) async fn maintain(s: Arc<Service>) {
@@ -725,21 +774,29 @@ pub(crate) async fn maintain(s: Arc<Service>) {
         }
     }
 
-    let mut state = Maintenance::new(CACHE_BYTES);
+    let mut state = Maintenance::new();
     loop {
         let refresh_all = async {
-            let projects = s
+            let mut projects = s
                 .store
                 .projects()
                 .await?
                 .into_iter()
                 .map(serde_json::to_value)
                 .collect::<serde_json::Result<Vec<_>>>()?;
-            state.free = None;
-            if !state.oversized.is_empty() {
-                let keys: HashSet<_> = projects.iter().map(key).collect();
-                state.oversized.retain(|key, _| keys.contains(key));
+            let keys: HashSet<_> = projects.iter().map(key).collect();
+            state.oversized.retain(|key, _| keys.contains(key));
+            if let Err(error) = tidy(&s, &keys).await {
+                tracing::warn!(status = error.status, "Project archive cleanup deferred");
             }
+
+            // Spare room goes to the projects in use first.
+            projects.sort_by_cached_key(|project| {
+                std::cmp::Reverse(retention::project_last_use(
+                    &s.config.data_dir,
+                    &key(project),
+                ))
+            });
 
             for project in projects {
                 if let Err(error) = refresh(&s, &project, &mut state).await {
@@ -809,7 +866,7 @@ mod tests {
     }
 
     async fn sweep(s: &Service, projects: &[Value], capacity: u64) -> Vec<Archive> {
-        let mut state = Maintenance::new(capacity);
+        let mut state = Maintenance::fixed(capacity);
         let mut result = Vec::new();
         for project in projects {
             refresh(s, project, &mut state).await.unwrap();
@@ -872,7 +929,7 @@ mod tests {
         let s = service(&root).await;
         let path = root.path().join("repo");
         let project = repository(&s, &path, 1).await;
-        let mut state = Maintenance::new(CACHE_BYTES);
+        let mut state = Maintenance::fixed(MAX_ARCHIVE_BYTES);
         refresh(&s, &project, &mut state).await.unwrap();
         let old = latest(&s.config, &project).await.unwrap().unwrap();
 
@@ -959,7 +1016,7 @@ mod tests {
                 .is_err()
         );
 
-        let mut state = Maintenance::new(capacity);
+        let mut state = Maintenance::fixed(capacity);
         refresh(&s, &projects[0], &mut state).await.unwrap();
         assert!(latest(&s.config, &projects[0]).await.unwrap().is_none());
         let next = sweep(&s, &projects[1..], capacity).await;
@@ -976,7 +1033,7 @@ mod tests {
         let project = repository(&s, &path, 1).await;
 
         // An older clone of the same revision may have fit before eviction.
-        let mut hint = sweep(&s, std::slice::from_ref(&project), CACHE_BYTES)
+        let mut hint = sweep(&s, std::slice::from_ref(&project), MAX_ARCHIVE_BYTES)
             .await
             .remove(0);
         std::fs::remove_file(hint.path(&s.config.data_dir)).unwrap();
@@ -990,7 +1047,7 @@ mod tests {
 
         let staging = s.config.data_dir.join("project-archive-staging");
         std::fs::remove_dir(&staging).unwrap();
-        let mut state = Maintenance::new(64 * 1024);
+        let mut state = Maintenance::fixed(64 * 1024);
         refresh(&s, &project, &mut state).await.unwrap();
         assert!(!available(&s.config.data_dir, &[hint]).await.unwrap());
 
@@ -1011,7 +1068,7 @@ mod tests {
         let path = root.path().join("repo");
         let project = repository(&s, &path, 1).await;
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let mut state = Maintenance::new(CACHE_BYTES);
+        let mut state = Maintenance::fixed(MAX_ARCHIVE_BYTES);
         state.packing = Some(barrier.clone());
 
         let demand = async {
@@ -1054,7 +1111,7 @@ mod tests {
         std::fs::remove_file(original.path(&s.config.data_dir)).unwrap();
 
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let mut state = Maintenance::new(384 * 1024);
+        let mut state = Maintenance::fixed(384 * 1024);
         state.packing = Some(barrier.clone());
         let restore = async {
             barrier.wait().await;
@@ -1101,10 +1158,9 @@ mod tests {
         assert!(!staging.exists());
 
         // Simulate foreground eviction at the scaled cap and demand the
-        // deferred project. A stale free-space estimate cannot evict it.
+        // deferred project. Maintenance cannot evict it to restore the first.
         std::fs::remove_file(cold[0].path(data)).unwrap();
-        let mut state = Maintenance::new(capacity);
-        state.free = Some(residents(&s, capacity).await.unwrap().1);
+        let mut state = Maintenance::fixed(capacity);
         let target = root.path().join("demand");
         assert!(
             checkout_tree(&third, &target, &projects[2], &s.config)
@@ -1288,7 +1344,8 @@ mod tests {
         .await
         .expect("a published archive should remain readable while another is built");
 
-        prune(&config.data_dir, CACHE_BYTES).await.unwrap();
+        let cached = Inventory::read(&config.data_dir).await.unwrap();
+        cached.reclaim(u64::MAX, &[]).await.unwrap();
         drop(publication);
         assert!(!published.path(&config.data_dir).exists());
         let body = axum::body::to_bytes(response.into_body(), published.bytes as usize)
@@ -1434,7 +1491,7 @@ mod tests {
                 revision: "c".repeat(40),
                 origin_hash: None,
                 hash: hash.repeat(64),
-                bytes: CACHE_BYTES * 3 / 5,
+                bytes: MAX_ARCHIVE_BYTES * 3 / 5,
                 logical_bytes: 0,
             };
             // Sparse stand-ins exercise the real catalogue/cache admission seam
