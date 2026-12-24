@@ -915,7 +915,7 @@
   :is(.chat-page, .activity-fullscreen-host) .reply-byline > .message-actions { grid-column: 4; grid-row: 1 / 3; }
 }
 @container (min-width: 980px) {
-  .chat-page .chat-workspace:not(.with-panel, .with-thread) .chat-latest {
+  .chat-page .chat-workspace:not(.with-panel, .with-thread, .with-file) .chat-latest {
     left: calc(50% + 414px);
     bottom: 60px;
   }

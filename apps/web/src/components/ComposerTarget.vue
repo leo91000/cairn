@@ -14,7 +14,8 @@ const props = defineProps<{
 const agent = defineModel<string>('agent', { required: true })
 const project = defineModel<string>('project', { required: true })
 const chosenAgent = computed(() => props.agents.find(item => item.id === agent.value))
-const chosenProject = computed(() => props.projects.find(item => item.value === project.value))
+// A link can name a project this agent may not use: the menu says so and offers the others.
+const projectLabel = computed(() => props.projects.find(item => item.value === project.value)?.label ?? 'Unavailable project')
 const trigger = 'press inline-flex h-9 min-w-0 max-w-48 shrink items-center gap-1.5 rounded-full border border-line bg-surface pr-2.5 text-[13px] font-medium text-ink hover:bg-hover disabled:opacity-50'
 </script>
 
@@ -60,8 +61,7 @@ const trigger = 'press inline-flex h-9 min-w-0 max-w-48 shrink items-center gap-
     </template>
   </MenuButton>
   <MenuButton
-    v-if="chosenProject"
-    :label="`Project: ${chosenProject.label}`"
+    :label="`Project: ${projectLabel}`"
     menu-label="Project"
     align="start"
     :width="264"
@@ -70,7 +70,7 @@ const trigger = 'press inline-flex h-9 min-w-0 max-w-48 shrink items-center gap-
   >
     <template #trigger>
       <Icon :name="FolderGit2" :size="15" class="text-muted" />
-      <span class="truncate">{{ project ? chosenProject.label : 'All projects' }}</span>
+      <span class="truncate">{{ project ? projectLabel : 'All projects' }}</span>
       <Icon :name="ChevronDown" :size="14" class="text-muted" />
     </template>
     <template #default="{ select }">

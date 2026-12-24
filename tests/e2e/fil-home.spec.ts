@@ -190,3 +190,16 @@ test('what comes next follows the server once a run has passed', async ({ page, 
   await page.clock.fastForward(60_000)
   await expect(time).toHaveAttribute('datetime', new Date(now + 86_400_000 * 2).toISOString())
 })
+
+test('a project the agent may not use stays named so another can be chosen', async ({ page, workspace }) => {
+  const allowed = await workspace.service.project({ name: 'Website', path: workspace.projectPath })
+  const ops = workspace.service.agent({ name: 'Ops', access: { projects: [allowed.id], skills: null, mcps: null } })
+  await openHome(page)
+  await page.goto(workspacePath(`/chats?agent=${ops.id}&project=${randomUUID()}`))
+  const project = page.getByRole('button', { name: 'Project: Unavailable project', exact: true })
+  await expect(project).toBeVisible()
+
+  await project.click()
+  await page.getByRole('menuitemradio', { name: 'Website', exact: true }).click()
+  await expectTarget(page, 'Project', 'Website')
+})
