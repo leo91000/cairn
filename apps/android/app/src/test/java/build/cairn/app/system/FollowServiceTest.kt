@@ -44,6 +44,7 @@ class FollowServiceTest {
 
     private fun follow(
         answers: List<MockResponse>,
+        mayAnswer: Boolean = true,
         body: (ServiceController<FollowService>) -> Unit,
     ) {
         MockWebServer().use { server ->
@@ -63,6 +64,7 @@ class FollowServiceTest {
                     .putExtra("installation", "installation")
                     .putExtra("chat", chat)
                     .putExtra("title", "Marius · Site")
+                    .putExtra("mayAnswer", mayAnswer)
             val service = Robolectric.buildService(FollowService::class.java, intent)
             service.create().startCommand(0, 1)
             try {
@@ -102,6 +104,7 @@ class FollowServiceTest {
                 shown(4)!!.publicVersion.extras.getString("android.title"),
             )
             until { shown(QUESTION_NOTIFICATION) != null }
+            assertEquals("Répondre", shown(QUESTION_NOTIFICATION)!!.actions.single().title)
             until { shown(TURN_NOTIFICATION) != null }
             assertEquals(
                 "Page en ligne",
@@ -109,6 +112,17 @@ class FollowServiceTest {
             )
             until { shadowOf(service.get()).isStoppedBySelf }
             assertNull(FollowService.followed.value)
+        }
+
+    @Test
+    fun `someone who may only read is told of a question without a way to answer`() =
+        follow(
+            // Each question is told once: not the one of the other test.
+            listOf(stream(frame("running", question.replace("a".repeat(64), "b".repeat(64))))),
+            mayAnswer = false,
+        ) {
+            until { shown(QUESTION_NOTIFICATION) != null }
+            assertNull(shown(QUESTION_NOTIFICATION)!!.actions)
         }
 
     @Test

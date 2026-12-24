@@ -150,8 +150,11 @@ internal fun plainPreview(source: String, limit: Int = 400): String {
 internal class ChatNotifier(private val context: Context, val address: ChatAddress) {
     private val manager = context.getSystemService(NotificationManager::class.java)
 
-    /** A null [chat] could not be read: the notification then only says that a question waits. */
-    suspend fun question(id: String, chat: Chat?): Boolean =
+    /**
+     * A null [chat] could not be read: the notification then only says that a question waits. Any
+     * member reads a conversation, but not everyone [mayAnswer].
+     */
+    suspend fun question(id: String, chat: Chat?, mayAnswer: Boolean = true): Boolean =
         announce("${address.account}:${address.installation}:$id") {
             val question = chat?.questions?.find { it.id == id }
             val notice =
@@ -164,7 +167,7 @@ internal class ChatNotifier(private val context: Context, val address: ChatAddre
                     "Cairn attend votre réponse",
                     "Une question vous attend dans une conversation.",
                 )
-            if (question != null)
+            if (question != null && mayAnswer)
                 questionActions(context, address, question).forEach(builder::addAction)
             post(QUESTION_NOTIFICATION, builder.build(), address.tag(id))
         }

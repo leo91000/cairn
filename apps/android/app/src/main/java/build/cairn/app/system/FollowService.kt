@@ -104,11 +104,12 @@ class FollowService : Service() {
         )
         current.value = address.chat
         job?.cancel()
-        job = scope.launch { follow(address) }
+        val mayAnswer = intent.getBooleanExtra("mayAnswer", false)
+        job = scope.launch { follow(address, mayAnswer) }
         return START_NOT_STICKY
     }
 
-    private suspend fun follow(address: ChatAddress) {
+    private suspend fun follow(address: ChatAddress, mayAnswer: Boolean) {
         val api =
             withContext(Dispatchers.IO) {
                 CairnApi(
@@ -130,7 +131,7 @@ class FollowService : Service() {
                             ?.questions
                             .orEmpty()
                             .filter { it.status == "pending" }
-                            .forEach { notifier.question(it.id, chat) }
+                            .forEach { notifier.question(it.id, chat, mayAnswer) }
                         val next = following(live)
                         if (next is Following.Working && next != shown) {
                             manager.notify(FOLLOW_NOTIFICATION, notification(address, next))
@@ -232,7 +233,12 @@ class FollowService : Service() {
         /** The conversation followed now, if any: following another one replaces it. */
         internal val followed = current.asStateFlow()
 
-        internal fun start(context: Context, address: ChatAddress, title: String) {
+        internal fun start(
+            context: Context,
+            address: ChatAddress,
+            title: String,
+            mayAnswer: Boolean,
+        ) {
             ContextCompat.startForegroundService(
                 context,
                 Intent(context, FollowService::class.java)
@@ -240,7 +246,8 @@ class FollowService : Service() {
                     .putExtra("account", address.account)
                     .putExtra("installation", address.installation)
                     .putExtra("chat", address.chat)
-                    .putExtra("title", title),
+                    .putExtra("title", title)
+                    .putExtra("mayAnswer", mayAnswer),
             )
             Analytics.track("conversation_follow_started")
         }

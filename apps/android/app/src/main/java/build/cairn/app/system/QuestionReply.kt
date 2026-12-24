@@ -23,6 +23,7 @@ import build.cairn.app.data.ApiException
 import build.cairn.app.data.CairnApi
 import build.cairn.app.data.ChatQuestion
 import build.cairn.app.data.KeystoreSessionVault
+import build.cairn.app.data.Preferences
 import build.cairn.app.data.QUESTION_CHANNEL
 import build.cairn.app.data.QuestionAnswer
 import build.cairn.app.data.QuestionOption
@@ -39,6 +40,9 @@ import build.cairn.contracts.answerChatQuestion
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 
 private const val REPLY_TEXT = "reply"
 private const val REPLY_WORK = "cairn-question-reply"
@@ -226,6 +230,27 @@ internal class QuestionReply(
     private val vault: SessionVault = KeystoreSessionVault(context),
     private val beaconOrigin: String = defaultBeaconOrigin,
 ) {
+    /** Nothing has opened the app in this process, which may end with this work. */
+    private suspend fun measure(api: CairnApi, session: Session, hasComment: Boolean) {
+        if (!Analytics.client.isConfigured) {
+            Analytics.setEnabled(
+                Preferences(context).analyticsEnabled.first(),
+                recordChange = false,
+            )
+            Analytics.configure(api.origin, session.posthog, api.http)
+            session.account?.let { Analytics.identify(it.id, it.email) }
+        }
+        Analytics.track(
+            "conversation_question_answered",
+            mapOf(
+                "question_count" to 1,
+                "has_comment" to hasComment,
+                "source" to "notification",
+            ),
+        )
+        withContext(Dispatchers.IO) { Analytics.client.flushNow() }
+    }
+
     /** Returns whether the answer needs no other attempt, sent or not. */
     suspend fun send(
         question: String,
@@ -264,15 +289,9 @@ internal class QuestionReply(
                         ),
                 )
             )
-            Analytics.track(
-                "conversation_question_answered",
-                mapOf(
-                    "question_count" to 1,
-                    "has_comment" to text.isNotEmpty(),
-                    "source" to "notification",
-                ),
-            )
             showReply(context, address, question, "Réponse envoyée", fades = true)
+            // The answer has left: measuring it can neither fail nor repeat it.
+            runCatching { measure(api, session, hasComment = text.isNotEmpty()) }
             return true
         } catch (error: CancellationException) {
             throw error

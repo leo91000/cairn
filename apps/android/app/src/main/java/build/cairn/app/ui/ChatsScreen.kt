@@ -334,22 +334,6 @@ internal fun ChatPage(
         onDispose { if (OpenConversation.chatId == id) OpenConversation.chatId = null }
     }
     val followed by FollowService.followed.collectAsStateWithLifecycle()
-    fun follow(chat: Chat) {
-        val address =
-            ChatAddress(
-                vm.api.origin.toString(),
-                state.session.account?.id.orEmpty(),
-                vm.api.installationId.orEmpty(),
-                chat.id,
-            )
-        FollowService.start(context, address, chatNoticeTitle(chat))
-        vm.notify("Suivie dans vos notifications jusqu’à la fin de sa réponse.")
-    }
-    val followPermission =
-        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-            if (notificationsAllowed(context)) chat?.let(::follow)
-            else vm.notify("Autorisez les notifications dans Android pour suivre un agent.")
-        }
     val isLive =
         rememberLiveMoments(id, shown, live.synced && !live.catchingUp, live.replayRevision)
     val arrivalClock = LocalArrivalClock.current
@@ -444,6 +428,27 @@ internal fun ChatPage(
     val chats = conversations.state?.chats
     // A member without access to the conversation's agent follows it without directing it.
     val readOnly = chat != null && !canDirectChat(state.usableAgents, chat, chats.orEmpty())
+    fun follow(chat: Chat) {
+        val address =
+            ChatAddress(
+                vm.api.origin.toString(),
+                state.session.account?.id.orEmpty(),
+                vm.api.installationId.orEmpty(),
+                chat.id,
+            )
+        FollowService.start(
+            context,
+            address,
+            chatNoticeTitle(chat),
+            mayAnswer = !readOnly,
+        )
+        vm.notify("Suivie dans vos notifications jusqu’à la fin de sa réponse.")
+    }
+    val followPermission =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            if (notificationsAllowed(context)) chat?.let(::follow)
+            else vm.notify("Autorisez les notifications dans Android pour suivre un agent.")
+        }
 
     val canFork =
         chat != null && chat.lifecycle == "active" && canUseAgent(state.usableAgents, chat.agentId)

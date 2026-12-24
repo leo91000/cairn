@@ -150,6 +150,7 @@ class QuestionReplyTest {
         lastAttempt: Boolean = false,
         option: String? = null,
         text: String = "Rouge",
+        measured: Boolean = false,
     ): Pair<Boolean, List<RecordedRequest>> {
         val answers = mutableListOf<RecordedRequest>()
         MockWebServer().use { server ->
@@ -159,7 +160,7 @@ class QuestionReplyTest {
                         if (request.path == "/api/account/session")
                             return MockResponse()
                                 .setBody(
-                                    """{"authenticated":true,"csrf":"token","account":{"id":"$signedIn","email":"alice@example.test"},"installations":[{"id":"$installation","name":"Installation","role":"member","online":true}]}"""
+                                    """{"authenticated":true,"csrf":"token","account":{"id":"$signedIn","email":"alice@example.test"},"installations":[{"id":"$installation","name":"Installation","role":"member","online":true}]${if (measured) ""","posthog":{"apiKey":"key"}""" else ""}}"""
                                 )
                         answers += request
                         return if (status == 200)
@@ -201,6 +202,31 @@ class QuestionReplyTest {
             Json.parseToJsonElement(request.body.readUtf8()),
         )
         assertEquals("Réponse envoyée", shownText())
+    }
+
+    @Test
+    fun `an answer is measured although nothing opened the app, unless the person refused`() {
+        val preferences = build.cairn.app.data.Preferences(context)
+        fun events() =
+            exchange(200, measured = true)
+                .second
+                .filter { it.path!!.contains("/analytics/") }
+                .joinToString("") { it.body.readUtf8() }
+        try {
+            build.cairn.app.analytics.Analytics.client.close()
+            val sent = events()
+            assertTrue(sent.contains("conversation_question_answered"))
+            assertTrue(sent.contains("notification"))
+            assertFalse(sent.contains("Rouge") || sent.contains(chat))
+
+            build.cairn.app.analytics.Analytics.client.close()
+            runBlocking { preferences.setAnalyticsEnabled(false) }
+            assertEquals("", events())
+        } finally {
+            runBlocking { preferences.setAnalyticsEnabled(true) }
+            build.cairn.app.analytics.Analytics.setEnabled(true, recordChange = false)
+            build.cairn.app.analytics.Analytics.client.close()
+        }
     }
 
     @Test
