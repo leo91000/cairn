@@ -709,6 +709,20 @@ mod tests {
                 assert!(interrupted.waits_since >= before);
                 assert!(!Turn::of(db, "chat")?.overdue(), "the time it ran is no wait");
 
+                // So does one whose failure is still being recovered, unlike a turn that
+                // failed for good and that someone resumes.
+                for recovering in [true, false] {
+                    db.change_run(
+                        "chat",
+                        crate::runs::RunChanges {
+                            recovery_pending: Some(recovering),
+                            ..set(RunStatus::Failed)
+                        },
+                    )?;
+                    db.change_run("chat", set(RunStatus::Queued))?;
+                    assert_eq!(Turn::of(db, "chat")?.queued_at == 7, recovering);
+                }
+
                 // The next input of the conversation goes to the back.
                 db.change_run("chat", set(RunStatus::Running))?;
                 db.change_run(

@@ -394,14 +394,16 @@ impl Worker {
             let promised = !before.is_empty();
             let mut checked = crate::nodes::placement::check_after(s, &current, before).await;
             if promised && checked.as_ref().is_err_and(Error::is_unavailable) {
-                // Without the slots promised to others, this run could start. The
-                // preparation that they wait for wakes the scheduler when it ends.
-                checked = crate::nodes::placement::check(s, &current).await;
-                if checked.is_ok() {
-                    if turn.person() {
-                        pass.refused.push(run_id);
-                    }
+                let alone = crate::nodes::placement::check(s, &current).await;
+                if alone.is_ok() && turn.person() {
+                    // Without the slot promised to a background preparation, this run
+                    // could start: that preparation wakes the scheduler when it ends.
+                    pass.refused.push(run_id);
                     return Ok(());
+                }
+                // Background work reports the slots kept for the people before it.
+                if alone.is_err() {
+                    checked = alone;
                 }
             }
             if let Err(error) = checked

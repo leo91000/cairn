@@ -7041,6 +7041,12 @@ async fn background_work_leaves_a_slot_to_each_person_who_prepares_next() {
     for run in [&second, &third, &task] {
         assert!(!reached_account(&service, run).await);
     }
+    let waiting = service.store.run_state(&task).await.unwrap();
+    let reason = waiting.account_wait_reason.unwrap_or_default();
+    assert!(
+        reason.contains("Titan keeps 4 free slots for messages from people"),
+        "{reason}"
+    );
     // With one more, the task starts beside them.
     release(&service, slot).await;
     service.worker.tick(&service).await.unwrap();

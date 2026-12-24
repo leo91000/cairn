@@ -667,7 +667,9 @@ impl Db<'_> {
                     && previous_state.status != RunStatus::Queued
                 {
                     let mut patch = boundary.unwrap_or_else(|| serde_json::json!({}));
-                    db.queue_turn(chat_id, previous_state.status, &mut patch)?;
+                    let interrupted = previous_state.status == RunStatus::Running
+                        || previous_state.recovery_pending;
+                    db.queue_turn(chat_id, interrupted, &mut patch)?;
                     Some(patch)
                 } else {
                     boundary
@@ -691,7 +693,7 @@ impl Db<'_> {
 
     /// How long a turn has waited decides its place in the queue. An interrupted turn
     /// keeps its place, so that the backlog does not overtake work under way.
-    fn queue_turn(&self, chat_id: &str, previous: RunStatus, patch: &mut Value) -> Result<()> {
+    fn queue_turn(&self, chat_id: &str, interrupted: bool, patch: &mut Value) -> Result<()> {
         let at = crate::config::now();
         let current: Option<String> =
             self.0
@@ -700,8 +702,7 @@ impl Db<'_> {
                 )?
                 .query_row([chat_id], |row| row.get(0))?;
         let next = &patch["chatExecution"]["messageId"];
-        if previous == RunStatus::Running && (next.is_null() || next.as_str() == current.as_deref())
-        {
+        if interrupted && (next.is_null() || next.as_str() == current.as_deref()) {
             if patch.get("requeuedAt").is_none() {
                 patch["requeuedAt"] = at.into();
             }
