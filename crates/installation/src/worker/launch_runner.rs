@@ -248,10 +248,15 @@ impl Execution<'_> {
         let node = saved.node_id.as_ref().and_then(Option::as_deref);
         let backend = plan["backend"].clone();
         crate::mcps::offer_graphics_card(self.s, &mut plan["chat"], &backend, node).await?;
-        plan["buildCache"] =
-            crate::build_cache::for_turn(self.s, self.run, &plan["backend"], &plan["nativeMode"])
-                .await?
-                .unwrap_or_default();
+        plan["buildCache"] = crate::build_cache::for_turn(
+            self.s,
+            self.run,
+            &plan["backend"],
+            &plan["nativeMode"],
+            node,
+        )
+        .await?
+        .unwrap_or_default();
         plan["mcpEnv"] = workspace.mcp["env"].clone();
         plan["turnId"] = self.turn.clone().into();
         if let Some(proof) = &launch.wait_input {
@@ -1186,6 +1191,7 @@ impl Execution<'_> {
                 self.run,
                 &prepared["backend"],
                 &placement["nativeMode"],
+                placement["nodeId"].as_str(),
             )
             .await?,
             backend: &prepared["backend"],

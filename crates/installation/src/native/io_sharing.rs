@@ -1,4 +1,4 @@
-//! Lend idle bandwidth to one attempt or a qualified pair. Otherwise
+//! Lend idle bandwidth to one attempt, a qualified pair or a busy group. Otherwise
 //! split the protected slice among sustained bulk transfers.
 //! systemd retains the conservative configuration on both units. Only the
 //! running kernel cgroups change, never the loop or backing disk's queue.
@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod group;
 mod mixed;
 mod pair;
 pub(super) mod stale;
@@ -358,6 +359,7 @@ fn service_path(slice: &Path, group: &Path) -> Result<Option<PathBuf>> {
 
 #[derive(Default)]
 struct Policy {
+    group: group::Group,
     capacity: mixed::Capacity,
     attempts: HashMap<PathBuf, Demand>,
     previous: Option<([Stats; 2], Instant)>,
@@ -367,6 +369,7 @@ struct Policy {
 impl Policy {
     fn discard_samples(&mut self) {
         // A disappearing service invalidates deltas, not the disk cooldown.
+        self.group = group::Group::default();
         self.previous = None;
         self.capacity = mixed::Capacity::default();
         self.attempts.clear();
@@ -390,6 +393,8 @@ impl Policy {
         stats: [Stats; 2],
         now: Instant,
     ) -> Result<Option<Loans>> {
+        // Every early return breaks the sequence of calm group observations.
+        let mut group = std::mem::take(&mut self.group);
         let previous = self.previous.replace((stats, now));
         // Disk pressure can coincide with a peer arriving, a service being
         // collected, or a shorter retry. Remember it independently of demand.
@@ -496,6 +501,7 @@ impl Policy {
         }
 
         let mut progress = [u64::MAX; 2];
+        let mut peak = [0; 2];
         for (layer, old) in stats.into_iter().zip(prev) {
             let read = layer.read_bytes.checked_sub(old.read_bytes);
             let write = (layer.bytes - layer.read_bytes).checked_sub(old.bytes - old.read_bytes);
@@ -505,6 +511,8 @@ impl Policy {
             };
             progress[0] = progress[0].min(r);
             progress[1] = progress[1].min(w);
+            peak[0] = peak[0].max(r);
+            peak[1] = peak[1].max(w);
         }
         self.capacity.pair.observe(&busy, progress, elapsed, now);
         self.capacity
@@ -521,6 +529,21 @@ impl Policy {
                 (s.millis - p.millis).saturating_mul(4)
                     <= (s.operations - p.operations).saturating_mul(3)
             });
+            if busy.len() >= 4 {
+                if !calm
+                    || !responsive
+                    || stats
+                        .iter()
+                        .zip(prev)
+                        .any(|(s, p)| s.operations <= p.operations)
+                {
+                    return Ok(None);
+                }
+                let loans = group.share(&busy, current, progress, peak, elapsed);
+                self.group = group;
+                return Ok(loans);
+            }
+
             if responsive
                 && let Some(loans) = self
                     .capacity
@@ -965,6 +988,44 @@ mod tests {
             }
             assert!(sample(tick, None).is_none());
         }
+    }
+
+    #[test]
+    fn four_readers_ramp_together_and_fall_back_on_pressure_or_missing_samples() {
+        let root = tempfile::tempdir().unwrap();
+        let readers = ['a', 'b', 'c', 'd'].map(|digit| service(root.path(), digit));
+        let mut policy = Policy::default();
+        let start = Instant::now();
+        let mut sample = |tick: u32, current: Option<&Loans>, pending| {
+            let bytes = u64::from(tick) * 6 * MIB;
+            for reader in &readers {
+                fs::write(
+                    reader.join("io.stat"),
+                    format!("{ID} rbytes={bytes} wbytes=0"),
+                )
+                .unwrap();
+            }
+            let stats = Stats {
+                bytes: bytes * 4,
+                read_bytes: bytes * 4,
+                operations: u64::from(tick) * 24,
+                millis: u64::from(tick) * 8,
+                pending,
+                ..Stats::default()
+            };
+            policy
+                .decide(root.path(), ID, current, [stats; 2], start + SAMPLE * tick)
+                .unwrap()
+        };
+        assert!(sample(0, None, 0).is_none());
+        assert!(sample(1, None, 0).is_none());
+        let loans = sample(2, None, 0).unwrap();
+        assert_eq!(pair::parent(&loans), [512 * MIB, SLICE]);
+        assert!(sample(3, Some(&loans), 4).is_none());
+        assert!(sample(4, None, 0).is_none());
+        assert!(sample(7, None, 0).is_none());
+        assert!(sample(8, None, 0).is_none());
+        assert_eq!(sample(9, None, 0), Some(loans));
     }
 
     #[test]

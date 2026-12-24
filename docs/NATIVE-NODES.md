@@ -260,7 +260,8 @@ The controller sets defaults for Cargo and Gradle in native provider turns and
 background jobs. It divides the node CPU budget by the configured slot count,
 rounds down, caps the result at the conversation CPU grant and allows at least
 one worker. A 32-CPU node with eight slots gives each build up to four workers
-by default, even when a slot is idle. The node records this value when it
+by default. [Guarded Cargo builds](BUILD-CACHE.md#native-administrator-scheduling-and-diagnostics)
+can use spare cores through the shared compiler scheduler. The node records the default when it
 creates the environment. Later turns in that environment keep it.
 `CARGO_BUILD_JOBS` and `GRADLE_OPTS=-Dorg.gradle.workers.max=N` cover ordinary
 Cargo and Gradle wrapper invocations. Explicit `-j` or `--max-workers` options
@@ -461,6 +462,15 @@ Two or three executions that each transfer at least 60% of the protection rate
 in at least one direction for two consecutive intervals can split the slice's
 256 MiB/s equally. Only sustained directions are raised.
 
+Four through eight sustained readers or writers can borrow spare capacity
+in one direction. Two consecutive calm samples must have the same peers,
+average latency at most 0.75 ms on both layers, and at least 80% of the
+current aggregate rate completed on both. Each peer must use 60% of its
+equal share. The controller doubles the fair share up to 1 GiB/s in total
+with an initial floor of 80 MiB/s per execution. The opposite direction
+keeps its existing limits. A low-volume peer, mixed bulk traffic, a missed
+sample or pressure returns the group to the protective rates.
+
 When one service reads and the other writes, each can reach 256 MiB/s in its
 own direction. The controller uses solo rates observed within the last ten
 seconds, after two calm measurements at equal shares. It reserves 20% of the
@@ -499,8 +509,9 @@ each reapplication and skips smoothing if they change.
 
 A single 4 KiB read within the last 300 ms is enough to count an execution as
 active. Outside the fast two-execution case, a lightly active peer restores the
-protection limits. The same applies with four or more active executions,
-significant external traffic, a loaded queue, or lost observations.
+protection limits. The same applies above eight active executions, when a
+group of four to eight fails the sustained demand checks, or with significant
+external traffic, a loaded queue or lost observations.
 Low-throughput saturation suspends attempts for 30 s. After a short-check alert
 with two executions, an estimate younger than 12 s in each raised direction
 allows retrying ordinary sharing after one second if the check arrived in time.
@@ -716,5 +727,6 @@ fall back during a concurrent 4 KiB read. Verify the initial 128 MiB/s
 per-reader split on the 768 MiB/s profile. On the fast profile (3,584 MiB/s),
 add `cairnfast=1` to the guest kernel command line to also require a symmetric
 increase above 256 MiB/s per reader and verify the corresponding collective
-ceiling. The separate systemd qualification also verifies recovery after
+ceiling. That profile also requires four readers to receive equal loans,
+yield on a budget reset and regain capacity. The separate systemd qualification also verifies recovery after
 supervisor loss and preservation of queue settings.
