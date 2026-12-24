@@ -138,7 +138,7 @@ class FollowServiceTest {
             frame("succeeded", open)
                 .replace(
                     "\"finishedAt\":9",
-                    "\"finishedAt\":10,\"turnTiming\":{\"queueMs\":0,\"executionMs\":1,\"totalMs\":1}",
+                    "\"finishedAt\":10,\"turnStartedAt\":9",
                 )
         follow(listOf(stream(frame("running", open)), stream(ended))) {
             until { shown(TURN_NOTIFICATION) != null }

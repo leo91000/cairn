@@ -1696,6 +1696,10 @@ async fn only_the_question_a_turn_stops_on_stands_for_its_end() {
         .await
         .unwrap();
     assert_eq!(turns().await[0]["turn"], "finished");
+    // The app following the conversation tells the two apart by the same start.
+    let path = format!("/api/chats/{chat}");
+    let detail = app.get(&app.owner, &path).await;
+    assert!(detail["execution"]["turnStartedAt"].is_i64());
     let first = chat.clone();
     app.service
         .store

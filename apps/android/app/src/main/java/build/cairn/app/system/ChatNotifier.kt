@@ -93,11 +93,9 @@ private const val FINAL_QUESTION_MS = 60_000L
  */
 internal fun stoppedOnQuestion(chat: Chat): Boolean {
     val finishedAt = chat.execution?.finishedAt ?: return false
-    val lasted = chat.execution.turnTiming?.executionMs ?: Long.MAX_VALUE
-    return chat.questions.any {
-        it.status == "pending" &&
-            finishedAt - (it.createdAt ?: 0) <= minOf(lasted, FINAL_QUESTION_MS)
-    }
+    // Absent for a conversation's first turn, which no question precedes.
+    val since = maxOf(chat.execution.turnStartedAt ?: 0, finishedAt - FINAL_QUESTION_MS)
+    return chat.questions.any { it.status == "pending" && (it.createdAt ?: 0) >= since }
 }
 
 /** What a notification says once unlocked: read from Cairn by this device, never from a push. */

@@ -26,6 +26,7 @@ import build.cairn.app.data.withChatExecution
 import build.cairn.app.ui.backgroundWait
 import build.cairn.app.ui.conversationState
 import build.cairn.app.ui.scheduledWakeup
+import build.cairn.app.ui.waitDeadline
 import build.cairn.app.ui.workingStep
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,14 +63,18 @@ internal fun following(live: LiveSnapshot): Following? {
     val chat = live.state?.withChatExecution()?.chat ?: return null
     if (chat.lifecycle != "active") return Following.Lost
     val active = chat.execution?.active == true
-    if (!active && scheduledWakeup(chat) == null) {
-        if (!writtenAgain(chat)) return Following.Ended(chat)
-        return Following.Working(chatNoticeTitle(chat), "En attente", "", null)
+    if (!active) {
+        if (writtenAgain(chat))
+            return Following.Working(chatNoticeTitle(chat), "En attente", "", null)
+        val wakeup = scheduledWakeup(chat)
+        // A turn that ended blocked has its end to tell, even if it also resumes by itself.
+        if (wakeup == null || turnEnd(chat) != null) return Following.Ended(chat)
+        return Following.Working(chatNoticeTitle(chat), waitDeadline(wakeup), "", null)
     }
 
-    val wait = if (active) backgroundWait(live.entries) else null
+    val wait = backgroundWait(live.entries)
     val state = conversationState(chat, chat.agentName, wait)
-    val since = chat.execution?.startedAt
+    val since = chat.execution?.turnStartedAt ?: chat.execution?.startedAt
     if (!state.isPlace)
         return Following.Working(
             chatNoticeTitle(chat),

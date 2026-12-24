@@ -7,18 +7,31 @@ import build.cairn.app.data.ConversationExecution
 import build.cairn.app.data.LiveSnapshot
 import build.cairn.app.data.LiveState
 import build.cairn.app.data.TaskOutcome
+import build.cairn.app.ui.wakeTime
 import build.cairn.contracts.ChatWakeup
-import build.cairn.contracts.TurnTiming
+import build.cairn.contracts.WaitCondition
 import org.junit.Assert.*
 import org.junit.Test
 
 class FollowingTest {
+    private fun wakeup(wakeAt: Long, condition: WaitCondition? = null) =
+        ChatWakeup(
+            id = "wakeup",
+            reason = "Attente",
+            seconds = 60,
+            createdAt = 0,
+            wakeAt = wakeAt,
+            messageId = null,
+            condition = condition,
+        )
+
     private fun live(
         status: String,
         chat: Chat = Chat(id = "chat", agentName = "Marius", title = "Site"),
         synced: Boolean = true,
         httpStatus: Int? = null,
         outcome: TaskOutcome? = null,
+        turnStartedAt: Long? = null,
     ) =
         LiveSnapshot(
             LiveState(
@@ -29,6 +42,7 @@ class FollowingTest {
                         startedAt = 5,
                         finishedAt = 9,
                         outcome = outcome,
+                        turnStartedAt = turnStartedAt,
                     ),
                 chat = chat,
             ),
@@ -43,6 +57,9 @@ class FollowingTest {
             following(live("running")),
         )
         assertEquals("En attente", (following(live("queued")) as Following.Working).text)
+        // Timed from this turn, not from the conversation's first one.
+        assertEquals(7L, (following(live("running", turnStartedAt = 7)) as Following.Working).since)
+        assertEquals(7L, (following(live("queued", turnStartedAt = 7)) as Following.Working).since)
     }
 
     @Test
@@ -93,17 +110,35 @@ class FollowingTest {
             Chat(
                 id = "chat",
                 execution = ConversationExecution(chatId = "chat", status = "succeeded"),
-                wakeup =
-                    ChatWakeup(
-                        id = "wakeup",
-                        reason = "Attente",
-                        seconds = 60,
-                        createdAt = 0,
-                        wakeAt = 60_000,
-                        messageId = null,
-                    ),
+                wakeup = wakeup(wakeAt = 60_000),
             )
         assertNull(turnEnd(waiting))
+    }
+
+    @Test
+    fun `a scheduled wait says when it is over, without a count that would freeze`() {
+        val soon = System.currentTimeMillis() + 3_600_000
+        fun shown(wakeup: ChatWakeup) =
+            following(live("succeeded", Chat(id = "chat", agentName = "Marius", wakeup = wakeup)))
+        assertEquals(
+            Following.Working("Marius", "Reprise prévue à ${wakeTime(soon)}", "", null),
+            shown(wakeup(soon)),
+        )
+        assertEquals(
+            Following.Working("Marius", "Résultat attendu avant ${wakeTime(soon)}", "", null),
+            shown(wakeup(soon, WaitCondition.B("job"))),
+        )
+        assertEquals(
+            Following.Working("Marius", "Reprise imminente", "", null),
+            shown(wakeup(1)),
+        )
+    }
+
+    @Test
+    fun `a blocked turn ends even with a scheduled wait`() {
+        val chat = Chat(id = "chat", wakeup = wakeup(System.currentTimeMillis() + 3_600_000))
+        val end = following(live("succeeded", chat, outcome = TaskOutcome("blocked")))
+        assertEquals(TurnEnd.BLOCKED, turnEnd((end as Following.Ended).chat))
     }
 
     @Test
@@ -111,7 +146,7 @@ class FollowingTest {
         fun stopped(
             askedAt: Long?,
             status: String = "pending",
-            lasted: Long? = null,
+            turnStartedAt: Long? = null,
         ) =
             stoppedOnQuestion(
                 Chat(
@@ -132,10 +167,7 @@ class FollowingTest {
                             chatId = "chat",
                             status = "succeeded",
                             finishedAt = 200_000,
-                            turnTiming =
-                                lasted?.let {
-                                    TurnTiming(queueMs = 0, executionMs = it, totalMs = it)
-                                },
+                            turnStartedAt = turnStartedAt,
                         ),
                 )
             )
@@ -144,8 +176,8 @@ class FollowingTest {
         assertFalse(stopped(null))
         assertFalse(stopped(199_000, status = "answered"))
         // Asked during this turn, then by the one before it.
-        assertTrue(stopped(199_000, lasted = 2_000))
-        assertFalse(stopped(199_000, lasted = 500))
+        assertTrue(stopped(199_000, turnStartedAt = 198_000))
+        assertFalse(stopped(199_000, turnStartedAt = 199_500))
     }
 
     @Test
