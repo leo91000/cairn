@@ -202,6 +202,12 @@ test('a project the agent may not use stays named so another can be chosen', asy
   await project.click()
   await page.getByRole('menuitemradio', { name: 'Website', exact: true }).click()
   await expectTarget(page, 'Project', 'Website')
+
+  // So does the menu of an agent deleted since the link was made.
+  await page.goto(workspacePath(`/chats?agent=${randomUUID()}`))
+  await page.getByRole('button', { name: 'Agent: Unavailable agent', exact: true }).click()
+  await page.getByRole('menuitemradio', { name: 'Ops', exact: true }).click()
+  await expectTarget(page, 'Agent', 'Ops')
 })
 
 test('long names are shortened inside the home page and the list of agents', async ({ page, workspace }) => {
@@ -257,6 +263,8 @@ test('words given while the home message is being sent never join it', async ({ 
   await message.fill('Check the backups')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect.poll(() => sent.length).toBe(1)
+  for (const idea of await page.getByRole('button', { name: 'Review recent changes', exact: true }).all())
+    await expect(idea).toBeDisabled()
 
   await page.keyboard.press('Control+k')
   await page.getByRole('dialog', { name: 'Search and commands' }).getByRole('combobox').fill('Sort the inbox')

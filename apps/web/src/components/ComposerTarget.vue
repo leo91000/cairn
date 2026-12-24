@@ -13,15 +13,16 @@ const props = defineProps<{
 }>()
 const agent = defineModel<string>('agent', { required: true })
 const project = defineModel<string>('project', { required: true })
-const chosenAgent = computed(() => props.agents.find(item => item.id === agent.value))
-// A link can name a project this agent may not use: the menu says so and offers the others.
+// A link can name an agent since deleted, or a project this agent may not use: the menu says so
+// and offers the others.
+const chosenAgent = computed(() => props.agents.find(item => item.id === agent.value) ?? { id: '', name: 'Unavailable agent' })
 const projectLabel = computed(() => project.value ? props.projects.find(item => item.value === project.value)?.label ?? 'Unavailable project' : 'All projects')
 const trigger = 'press inline-flex h-9 min-w-0 max-w-48 shrink items-center gap-1.5 rounded-full border border-line bg-surface pr-2.5 text-[13px] font-medium text-ink hover:bg-hover disabled:opacity-50'
 </script>
 
 <template>
   <MenuButton
-    v-if="chosenAgent"
+    v-if="agents.length"
     :label="`Agent: ${chosenAgent.name}`"
     menu-label="Agent"
     align="start"

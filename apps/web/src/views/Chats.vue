@@ -2299,7 +2299,8 @@ function key(event: KeyboardEvent) {
                 <button
                   v-for="idea in ideas"
                   :key="idea"
-                  class="rounded-full bg-surface px-4 py-2.5 text-xs text-muted hover:bg-hover hover:text-ink"
+                  class="rounded-full bg-surface px-4 py-2.5 text-xs text-muted hover:bg-hover hover:text-ink disabled:opacity-50"
+                  :disabled="busy"
                   @click="startFrom(idea)"
                 >
                   {{ idea }}
@@ -2786,7 +2787,8 @@ function key(event: KeyboardEvent) {
                 v-for="idea in ideas"
                 :key="idea"
                 type="button"
-                class="press inline-flex h-9 items-center rounded-full border border-line bg-surface px-3.5 text-[13px] font-medium text-ink hover:bg-hover"
+                class="press inline-flex h-9 items-center rounded-full border border-line bg-surface px-3.5 text-[13px] font-medium text-ink hover:bg-hover disabled:opacity-50"
+                :disabled="busy"
                 @click="startFrom(idea)"
               >
                 {{ idea }}
