@@ -2,13 +2,20 @@
 // Cairn unless the node's switch is off). Drivers vary from one machine to the next, so
 // each choice is tried on the real browser and software rendering remains the last one.
 
-import { access, constants, readdir } from 'node:fs/promises'
+import {
+  access,
+  constants,
+  readdir,
+  readlink,
+} from 'node:fs/promises'
+import path from 'node:path'
 import process from 'node:process'
 import { clearTimeout, setTimeout } from 'node:timers'
 
 const CHECK_TIMEOUT_MS = 10000
 // A driver that hangs must not hold the browser for Patchright's own three minutes.
 const LAUNCH_TIMEOUT_MS = 30000
+const CLOSE_GRACE_MS = 2000
 const SOFTWARE_RENDERER_RE = /swiftshader|llvmpipe|softpipe|software/i
 const NVIDIA_EGL_VENDORS = [
   '/usr/share/glvnd/egl_vendor.d/10_nvidia.json',
@@ -53,7 +60,7 @@ export async function graphicsChoices({ env = process.env, devices = '/dev', ven
   const vendor = nvidia && await firstUsable(vendors, constants.R_OK)
 
   return [
-    // The system's first choice: the integrated chip on a laptop that has two cards.
+    // The system's first choice: the integrated chip on a laptop with an NVIDIA card.
     ...(node || nvidia ? [card('the default graphics card')] : []),
     ...(vendor ? [card('the NVIDIA card', { __EGL_VENDOR_LIBRARY_FILENAMES: vendor })] : []),
     software,
@@ -123,4 +130,25 @@ export async function requireGraphicsCard(context, timeoutMs = CHECK_TIMEOUT_MS)
     // The browser is closed after a timeout, which ends the drawing test too.
     sample.catch(() => {})
   }
+}
+
+// Closes a Chrome whose card was refused. One that waits for a stuck driver would only
+// answer after Patchright's thirty seconds, so it is ended after a short grace period.
+export async function closeRefusedBrowser(context, userDataDir, graceMs = CLOSE_GRACE_MS) {
+  // Chrome names its own process in the profile's lock, as "host-pid", and removes the
+  // lock as soon as it starts closing. It leads the process group Patchright gave it.
+  const lock = await readlink(path.join(userDataDir, 'SingletonLock')).catch(() => '')
+  const pid = Number(lock.split('-').at(-1))
+  const timer = setTimeout(() => {
+    try {
+      if (Number.isInteger(pid) && pid > 1)
+        process.kill(-pid, 'SIGKILL')
+    }
+    catch {
+      // It has just exited.
+    }
+  }, graceMs)
+
+  await context.close().catch(() => {})
+  clearTimeout(timer)
 }

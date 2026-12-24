@@ -43,7 +43,7 @@ import {
   stageUploadFiles,
   validateUploadPaths,
 } from './files.mjs'
-import { graphicsChoices, requireGraphicsCard } from './graphics.mjs'
+import { closeRefusedBrowser, graphicsChoices, requireGraphicsCard } from './graphics.mjs'
 import {
   heartbeatProfileLease,
   packProfileDirectory,
@@ -1148,7 +1148,8 @@ export class BrowserSession {
       catch (error) {
         process.stderr.write(`cairn_browser: not using ${choice.name}: ${String(error.message).split('\n')[0]}\n`)
         this.graphics.shift()
-        await context?.close().catch(() => {})
+        if (context)
+          await closeRefusedBrowser(context, userDataDir)
       }
     }
 

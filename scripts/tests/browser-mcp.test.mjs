@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import {
   mkdir,
@@ -13,6 +14,7 @@ import {
 } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { gzipSync } from 'node:zlib'
 import {
   describe,
@@ -35,7 +37,7 @@ import {
   stageUploadFiles,
   validateUploadPaths,
 } from '../../deploy/browser/lib/files.mjs'
-import { graphicsChoices, requireGraphicsCard } from '../../deploy/browser/lib/graphics.mjs'
+import { closeRefusedBrowser, graphicsChoices, requireGraphicsCard } from '../../deploy/browser/lib/graphics.mjs'
 import {
   isIncludedProfilePath,
   packProfileDirectory,
@@ -772,6 +774,31 @@ describe('patchright browser MCP helpers', () => {
   it('refuses a graphics card whose drawing test never ends', async () => {
     const page = { evaluate: () => new Promise(() => {}) }
     await expect(requireGraphicsCard({ pages: () => [page] }, 20)).rejects.toThrow('did not finish')
+  })
+
+  it('ends a refused Chrome that a stuck driver keeps from closing', async () => {
+    const profile = await mkdtemp(path.join(os.tmpdir(), 'cairn-refused-'))
+    const chrome = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' })
+    const exited = new Promise(resolve => chrome.once('exit', (_code, signal) => resolve(signal)))
+    try {
+      await symlink(`some-host-${chrome.pid}`, path.join(profile, 'SingletonLock'))
+      const context = {
+        // Chrome removes its lock first, and closing returns once the process is gone.
+        close: async () => {
+          await rm(path.join(profile, 'SingletonLock'))
+          await exited
+        },
+      }
+      await closeRefusedBrowser(context, profile, 20)
+      expect(await exited).toBe('SIGKILL')
+
+      // Without a lock there is nothing to end: wait for Chrome.
+      await closeRefusedBrowser({ close: () => sleep(60) }, profile, 20)
+    }
+    finally {
+      chrome.kill('SIGKILL')
+      await rm(profile, { recursive: true, force: true })
+    }
   })
 
   it('looks for graphics cards only when Cairn offers them', async () => {

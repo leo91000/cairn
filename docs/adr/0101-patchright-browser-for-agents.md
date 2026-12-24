@@ -94,8 +94,8 @@ earlier headless Chromium, whose user agent announces `HeadlessChrome`:
 - The screen's display number is drawn far above those of a desktop. A native unit
   shares the machine's abstract sockets, so a number the desktop uses would take
   over the person's own X applications.
-- Only two switches are added to Patchright's own, plus one for a graphics card (below). `--password-store=basic`, which
-  Patchright also passes, is explicit because the profile moves between machines
+- Only two switches are added to Patchright's own, plus one for a graphics card
+  (below). `--password-store=basic`, which Patchright also passes, is explicit because the profile moves between machines
   and a desktop keyring would make its cookies unreadable. `--mute-audio` keeps
   speakers silent. The profile places the window over the whole screen, since no
   window manager can maximize it; popups keep the size their page asks for.
@@ -149,11 +149,13 @@ instead, unless its switch is off:
 - One switch is added to Chrome: `--use-angle=gl-egl`. EGL draws on a card that no
   screen is attached to, and works with Chrome's sandbox.
 - `lib/graphics.mjs` proposes only what the account can open: the system's default card
-  (a render node in `/dev/dri`, the integrated chip on a laptop with two cards), then
-  the NVIDIA driver by name, then software.
+  (a render node in `/dev/dri`), then the NVIDIA driver by name, then software. The
+  default is the integrated chip on a laptop that pairs one with NVIDIA's own driver,
+  the only pair tested. Mesa chooses between two cards it both drives.
 - Each card is tested on the browser that will be used: it must name a hardware
-  renderer and draw one surface, within 10 seconds. Otherwise that Chrome closes and the
-  next choice starts on the same screen; the reason goes to standard error. A refused
+  renderer and draw one surface, within 10 seconds. Otherwise that Chrome closes, or is
+  ended after 2 more seconds when a stuck driver holds it, and the next choice starts on
+  the same screen; the reason goes to standard error. A refused
   card is not tried again by the same browser server.
 - Measured on one laptop (Intel integrated chip and NVIDIA RTX 4080): a 3D page took
   about 70% to 90% of a core instead of 240%, and up to 10 cores in a longer pass.
