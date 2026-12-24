@@ -992,7 +992,7 @@ test('answers in-flight questions with choices or free text on desktop and mobil
   await expectChatReady(page)
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(workspacePath('/settings/account'))
-  await expect(page.getByRole('heading', { name: 'Question notifications' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Notifications', exact: true })).toBeVisible()
   await page.screenshot({ path: test.info().outputPath('notifications-mobile.png'), animations: 'disabled' })
 })
 

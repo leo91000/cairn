@@ -25,6 +25,7 @@ import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.analytics.PostHogOptions
 import build.cairn.app.data.*
+import build.cairn.app.system.SharedContent
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.SynchronousQueue
@@ -68,6 +69,8 @@ class SignalJourneyTest {
     private var inputMode: InputModeManager? = null
     /** The target of a notification just opened. */
     private var notification by mutableStateOf("")
+    /** What another app just shared. */
+    private var shared by mutableStateOf<SharedContent?>(null)
 
     private val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
     private val now = System.currentTimeMillis()
@@ -489,6 +492,8 @@ class SignalJourneyTest {
                                 if (notification.isEmpty()) ""
                                 else server.url("/").toString() + "fixture",
                             consumedTarget = { notification = "" },
+                            shared = shared,
+                            consumedShared = { shared = null },
                         )
                     }
                 }
@@ -1685,6 +1690,92 @@ class SignalJourneyTest {
         rail("Fil").assertIsSelected()
         rail("Agents").performClick()
         waitTag("agent-row")
+    }
+
+    @Test
+    fun `a share opens a new conversation it does not send, beside an unsent one`() =
+        journey { vm ->
+            waitText("Choisir la pagination")
+            val context = ApplicationProvider.getApplicationContext<Application>()
+            val photo = android.net.Uri.parse("content://photos/1")
+            val gone = android.net.Uri.parse("content://photos/2")
+            org.robolectric.Shadows.shadowOf(context.contentResolver)
+                .registerInputStream(photo, java.io.ByteArrayInputStream(ByteArray(12)))
+            org.robolectric.Shadows.shadowOf(context.contentResolver).registerInputStreamSupplier(
+                gone
+            ) {
+                throw java.io.IOException("gone")
+            }
+            compose.runOnIdle {
+                shared = SharedContent("Que vois-tu ?", listOf(photo, gone), "image/png")
+            }
+            waitTag("new-conversation")
+            compose.onNode(hasSetTextAction()).assertTextContains("Que vois-tu ?")
+            waitText("Lecture impossible", substring = true)
+            assertEquals(1, vm.chatDrafts.values.single { it.kept }.attachments.size)
+
+            compose.runOnIdle { shared = SharedContent("Autre chose") }
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasSetTextAction() and hasText("Autre chose"))
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            // The first one is still there to pick up.
+            waitText("Que vois-tu ?")
+            assertTrue(calls.none { it.first == "POST" && it.second.endsWith("/messages") })
+        }
+
+    @Test
+    fun `the widget and an agent's shortcut open a new conversation ready to type`() = journey {
+        waitText("Choisir la pagination")
+        compose.runOnIdle { notification = NEW_CHAT_TARGET + "widget/" }
+        waitTag("new-conversation")
+        compose.waitUntil(15000) {
+            compose
+                .onAllNodes(hasSetTextAction() and isFocused())
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        compose.onNodeWithContentDescription("Agent principal", substring = true).assertExists()
+        compose.runOnIdle { notification = NEW_CHAT_TARGET + "shortcut/" + designer.id }
+        compose.waitUntil(15000) { notification.isEmpty() }
+        waitDescription("Agent : Designer")
+        compose.waitUntil(15000) {
+            compose
+                .onAllNodes(hasSetTextAction() and isFocused())
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+    }
+
+    @Test
+    fun `only a working conversation offers to be followed`() = journey {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        org.robolectric.Shadows.shadowOf(application)
+            .grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        waitText("Refonte de l’application")
+        compose.onNodeWithText("Refonte de l’application").performClick()
+        waitDescription("Panneau de la conversation")
+        compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+        waitDescription("Suivre")
+        compose.onNodeWithContentDescription("Suivre").performClick()
+        compose.waitUntil(15000) {
+            org.robolectric.Shadows.shadowOf(application).peekNextStartedService() != null
+        }
+        val started = org.robolectric.Shadows.shadowOf(application).nextStartedService
+        assertEquals(chats[1].id, started.getStringExtra("chat"))
+        assertEquals("fixture", started.getStringExtra("installation"))
+        assertEquals("Agent principal · Refonte de l’application", started.getStringExtra("title"))
+
+        compose.onNodeWithContentDescription("Conversations").performClick()
+        compose.openDrawerTab("Fil")
+        waitText("Répondre")
+        compose.onNodeWithText("Répondre").performClick()
+        waitDescription("Titre de la conversation : Choisir la pagination")
+        compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
+        waitDescription("Pause")
+        compose.onNodeWithContentDescription("Suivre").assertDoesNotExist()
     }
 
     @Test

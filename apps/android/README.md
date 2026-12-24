@@ -141,10 +141,29 @@ are configured; tag CI uses a persistent release key. Never commit a signing key
 - Native push is opt-in and registers each device once with Beacon
   for all installations accessible to its Cairn account. FCM data-only messages
   enqueue WorkManager delivery; the current Cairn session and installation membership
-  are checked before displaying generic text. Removed members and signed-out
-  devices cannot display delayed messages. Settings controls the Android permission
-  and subscription. A notification opens its installation and conversation after
-  checking access again. Force-stopping the app prevents reception until reopened.
+  are checked, then the app reads the conversation from Cairn: the notification
+  names the agent and conversation and shows the question, the reply's opening or
+  the error. That text never travels through Firebase, and a locked screen shows a
+  generic sentence. When the conversation cannot be read, the notification keeps
+  that sentence. Removed members and signed-out devices cannot display delayed
+  messages. Settings controls the Android permission and subscription. A
+  notification opens its installation and conversation after checking access again;
+  opening the conversation clears its notifications. Force-stopping the app prevents reception until reopened.
+- A question with a single field is answered from its notification: up to three
+  choices as buttons, else typed text, after unlocking the device. The answer waits
+  for the network encrypted with a Keystore key and keeps one identity across
+  retries. Private questions and forms open the conversation.
+- **Suivre**, in a working conversation's panel, keeps its current step in an
+  ongoing notification (a live update on Android 16) through a foreground service.
+  It starts only on request, follows one conversation at a time and ends with the
+  turn, **Ne plus suivre**, sign-out or Android's daily limit for such services.
+- Any app can share text and files to Cairn: they open as the first message of a
+  new conversation, within the usual attachment limits, and nothing is sent before
+  the user does. An authorization link still opens the consent screen. Only
+  `content:` addresses of other apps are read.
+- The icon's long press offers a new conversation and the agents last asked
+  something; the **Demander à Cairn** home screen widget opens a new conversation
+  with the keyboard up.
 - Markdown uses native Android text rendering, including tables and
   strikethrough. There is no WebView. Provider device login and OAuth callbacks
   open a browser Custom Tab, as these pages belong to the external provider.
@@ -180,7 +199,8 @@ See [validation](VALIDATION.md).
 | Attachments | Android file/photo picker, pasted images and keyboard image insertion, up to 8 files, 10 MiB per file / 40 MiB per message, stable upload/message identifiers for explicit retries |
 | Artifacts | Authenticated file previews, downloads through Android’s save picker, sharing/open-with, native opening of Markdown artifact links, latest/all versions, groups and search |
 | MCP servers | HTTP/stdio configuration, test/discovery, enabled tool selection, bearer/client secrets, environment variables, OAuth, removal/disconnect |
-| Notifications | Opt-in native FCM through Beacon, one account/device registration for all accessible installations, current-access checks and scoped conversation intents |
+| Notifications | Opt-in native FCM through Beacon, one account/device registration for all accessible installations, current-access checks and scoped conversation intents; questions and ends of turn with their content, answers from the notification, live follow |
+| Android entry points | Text and file sharing into a new conversation, launcher shortcuts, home screen widget |
 
 Destructive actions use native confirmation dialogs and remain subject to the
 same server checks as the web. No live task is launched as part of validation.

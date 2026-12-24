@@ -1,0 +1,118 @@
+package build.cairn.app.system
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import androidx.compose.ui.graphics.toArgb
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.drawable.IconCompat
+import androidx.core.net.toUri
+import build.cairn.app.MainActivity
+import build.cairn.app.R
+import build.cairn.app.data.Agent
+import build.cairn.app.data.NEW_CHAT_ACTION
+import build.cairn.app.data.segment
+import build.cairn.app.ui.identityColor
+import build.cairn.app.ui.initial
+
+/** Where a new conversation was asked for outside the app. */
+internal const val ENTRY_SOURCE = "source"
+
+internal fun newChatIntent(
+    context: Context,
+    source: String,
+    scope: String = "",
+    account: String = "",
+    agent: String = "",
+) =
+    Intent(context, MainActivity::class.java)
+        .setAction(NEW_CHAT_ACTION)
+        // The address tells one agent's shortcut from another's.
+        .setData(
+            "cairn-manager://new/${segment(agent)}?origin=${segment(scope)}&account=${segment(account)}"
+                .toUri()
+        )
+        .putExtra("agent", agent)
+        .putExtra("origin", scope)
+        .putExtra("account", account)
+        .putExtra(ENTRY_SOURCE, source)
+        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+
+/** The app icon's long-press menu: a new conversation, then the agents last talked to. */
+internal fun publishShortcuts(
+    context: Context,
+    scope: String,
+    account: String,
+    agents: List<Agent>,
+    portraits: Map<String, Bitmap> = emptyMap(),
+) {
+    val create =
+        ShortcutInfoCompat.Builder(context, "new")
+            .setShortLabel("Nouvelle conversation")
+            .setIcon(IconCompat.createWithResource(context, R.mipmap.ic_cairn))
+            .setIntent(newChatIntent(context, "shortcut"))
+            .setRank(0)
+            .build()
+    // Launchers show about four entries; the platform itself accepts more.
+    val room = ShortcutManagerCompat.getMaxShortcutCountPerActivity(context) - 1
+    val named =
+        agents.take(minOf(3, room)).mapIndexed { index, agent ->
+            ShortcutInfoCompat.Builder(context, "agent:$scope:${agent.id}")
+                .setShortLabel(agent.name.ifBlank { "Agent" })
+                .setLongLabel("Demander à ${agent.name.ifBlank { "l’agent" }}")
+                .setIcon(
+                    IconCompat.createWithAdaptiveBitmap(
+                        portraits[agent.id]?.let(::portraitIcon)
+                            ?: initialIcon(agent.name, identityColor(agent.id).toArgb())
+                    )
+                )
+                .setIntent(newChatIntent(context, "shortcut", scope, account, agent.id))
+                .setRank(index + 1)
+                .build()
+        }
+    // The launcher may refuse updates from the background: the next opening publishes them.
+    ShortcutManagerCompat.setDynamicShortcuts(context, listOf(create) + named)
+}
+
+/** Agents' names leave the launcher with the session. */
+internal fun clearShortcuts(context: Context) =
+    ShortcutManagerCompat.removeAllDynamicShortcuts(context)
+
+private const val ICON_SIZE = 216
+
+private fun initialIcon(name: String, color: Int): Bitmap {
+    val bitmap = createBitmap(ICON_SIZE, ICON_SIZE)
+    val canvas = Canvas(bitmap)
+    canvas.drawColor(color)
+    val paint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = Color.WHITE
+            textAlign = Paint.Align.CENTER
+            textSize = ICON_SIZE * .36f
+            isFakeBoldText = true
+        }
+    val middle = ICON_SIZE / 2f
+    canvas.drawText(initial(name), middle, middle - (paint.ascent() + paint.descent()) / 2, paint)
+    return bitmap
+}
+
+/** The launcher keeps only the middle two thirds of an adaptive icon. */
+private fun portraitIcon(portrait: Bitmap): Bitmap {
+    val bitmap = createBitmap(ICON_SIZE, ICON_SIZE)
+    val canvas = Canvas(bitmap)
+    canvas.drawColor(Color.WHITE)
+    val margin = ICON_SIZE / 6f
+    canvas.drawBitmap(
+        portrait,
+        null,
+        RectF(margin, margin, ICON_SIZE - margin, ICON_SIZE - margin),
+        Paint(Paint.FILTER_BITMAP_FLAG),
+    )
+    return bitmap
+}

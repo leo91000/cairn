@@ -31,6 +31,7 @@ fn data_payload(payload: &Value) -> serde_json::Map<String, Value> {
         "questionId",
         "alertId",
         "ruleId",
+        "turn",
     ]
     .into_iter()
     .filter_map(|name| {
@@ -237,10 +238,11 @@ mod rule_payload_tests {
     fn rule_alert_identifiers_survive_without_private_display_text() {
         let data = data_payload(&json!({
             "accountId": "account", "installationId": "installation",
-            "ruleId": "rule", "alertId": "alert", "title": "private", "body": "private body",
+            "ruleId": "rule", "alertId": "alert", "turn": "finished", "title": "private", "body": "private body",
         }));
         assert_eq!(data["ruleId"], "rule");
         assert_eq!(data["alertId"], "alert");
+        assert_eq!(data["turn"], "finished");
         assert!(!data.contains_key("title"));
         assert!(!data.contains_key("body"));
     }

@@ -1,0 +1,223 @@
+package build.cairn.app.system
+
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import androidx.core.app.RemoteInput
+import androidx.test.core.app.ApplicationProvider
+import androidx.work.Configuration
+import androidx.work.WorkManager
+import androidx.work.testing.SynchronousExecutor
+import androidx.work.testing.WorkManagerTestInitHelper
+import build.cairn.app.data.ChatQuestion
+import build.cairn.app.data.QuestionField
+import build.cairn.app.data.QuestionOption
+import build.cairn.app.data.SessionVault
+import java.util.UUID
+import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [32])
+class QuestionReplyTest {
+    private val context = ApplicationProvider.getApplicationContext<Context>()
+    private val manager = context.getSystemService(NotificationManager::class.java)
+    private val cipher = DeviceCipher { SecretKeySpec(ByteArray(32) { 7 }, "AES") }
+    private val question = "a".repeat(64)
+    private val account = UUID.randomUUID().toString()
+    private val installation = UUID.randomUUID().toString()
+    private val chat = UUID.randomUUID().toString()
+
+    @Before
+    fun initializeWork() {
+        manager.cancelAll()
+        WorkManagerTestInitHelper.initializeTestWorkManager(
+            context,
+            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
+        )
+    }
+
+    @After fun closeWork() = WorkManagerTestInitHelper.closeWorkDatabase()
+
+    private fun address(origin: String = "https://cairn.example/") =
+        ChatAddress(origin, account, installation, chat)
+
+    private fun asked(vararg fields: QuestionField) =
+        ChatQuestion(
+            blocking = true,
+            chatId = chat,
+            fields = fields.toList(),
+            id = question,
+            status = "pending",
+        )
+
+    private fun field(options: Int = 0, mode: String = "single", secret: Boolean = false) =
+        QuestionField(
+            id = "field",
+            title = "Laquelle ?",
+            mode = mode,
+            secret = secret,
+            options = List(options) { QuestionOption(id = "o$it", label = "Choix $it") },
+        )
+
+    private fun labels(question: ChatQuestion) =
+        questionActions(context, address(), question).map { it.title.toString() }
+
+    @Test
+    fun `short choices are buttons and the rest is typed`() {
+        assertEquals(listOf("Répondre"), labels(asked(field())))
+        assertEquals(listOf("Choix 0", "Choix 1", "Autre réponse"), labels(asked(field(2))))
+        assertEquals(listOf("Choix 0", "Choix 1", "Choix 2"), labels(asked(field(3))))
+        assertEquals(listOf("Répondre"), labels(asked(field(4))))
+        assertEquals(listOf("Répondre"), labels(asked(field(2, mode = "multiple"))))
+        assertTrue(
+            questionActions(context, address(), asked(field(2))).all { it.isAuthenticationRequired }
+        )
+    }
+
+    @Test
+    fun `private, multiple and settled questions are answered in the conversation`() {
+        assertEquals(emptyList<String>(), labels(asked(field(secret = true))))
+        assertEquals(emptyList<String>(), labels(asked(field(), field().copy(id = "other"))))
+        assertEquals(emptyList<String>(), labels(asked(field()).copy(status = "answered")))
+    }
+
+    @Test
+    fun `a typed answer waits encrypted and a blank one is not sent`() {
+        val action = questionActions(context, address(), asked(field())).single()
+        val intent = shadowOf(action.actionIntent).savedIntent
+        fun typed(text: String) =
+            Intent(intent).also {
+                RemoteInput.addResultsToIntent(
+                    checkNotNull(action.remoteInputs),
+                    it,
+                    Bundle().apply { putCharSequence("reply", text) },
+                )
+            }
+        fun waiting() =
+            WorkManager.getInstance(context)
+                .getWorkInfosForUniqueWork("cairn-question-reply-$question")
+                .get()
+        QuestionReplyReceiver().receive(context, typed("  "), cipher)
+        assertTrue(waiting().isEmpty())
+
+        QuestionReplyReceiver().receive(context, typed("Rouge vif"), cipher)
+        assertEquals(1, waiting().size)
+        assertEquals("Envoi de votre réponse…", shownText())
+        val database = context.getDatabasePath("androidx.work.workdb").parentFile!!
+        database
+            .walk()
+            .filter { it.isFile }
+            .forEach { assertFalse(it.readText(Charsets.ISO_8859_1).contains("Rouge vif")) }
+
+        val sealed = cipher.seal("Rouge vif", question)
+        assertEquals("Rouge vif", cipher.open(sealed, question))
+        assertThrows(Exception::class.java) { cipher.open(sealed, "b".repeat(64)) }
+
+        cancelQuestionReplies(context)
+        assertTrue(waiting().all { it.state.isFinished })
+    }
+
+    private fun shownText() =
+        manager.activeNotifications
+            .single()
+            .notification
+            .extras
+            .getCharSequence("android.text")
+            .toString()
+
+    private fun exchange(
+        status: Int,
+        signedIn: String = account,
+        lastAttempt: Boolean = false,
+        option: String? = null,
+        text: String = "Rouge",
+    ): Pair<Boolean, List<RecordedRequest>> {
+        val answers = mutableListOf<RecordedRequest>()
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (request.path == "/api/account/session")
+                            return MockResponse()
+                                .setBody(
+                                    """{"authenticated":true,"csrf":"token","account":{"id":"$signedIn","email":"alice@example.test"},"installations":[{"id":"$installation","name":"Installation","role":"member","online":true}]}"""
+                                )
+                        answers += request
+                        return if (status == 200)
+                            MockResponse()
+                                .setBody(
+                                    """{"id":"$question","chatId":"$chat","blocking":true,"status":"answered","fields":[]}"""
+                                )
+                        else MockResponse().setResponseCode(status).setBody("""{"error":"Refus"}""")
+                    }
+                }
+            server.start()
+            val origin = server.url("/").toString()
+            val vault =
+                object : SessionVault {
+                    override fun read(origin: String) =
+                        "cairn_session=fixture; Path=/; Max-Age=3600"
+
+                    override fun write(origin: String, cookie: String?) = Unit
+                }
+            val settled = runBlocking {
+                QuestionReply(context, address(origin), vault, origin)
+                    .send(question, "field", ANSWER, option, text, lastAttempt)
+            }
+            return settled to answers
+        }
+    }
+
+    @Test
+    fun `an answer is sent with its own identity and confirmed`() {
+        val (settled, requests) = exchange(200, option = "o1", text = "")
+        assertTrue(settled)
+        val request = requests.single()
+        assertEquals("token", request.getHeader("X-CSRF-Token"))
+        assertTrue(request.path!!.contains("/installations/$installation/"))
+        assertEquals(
+            Json.parseToJsonElement(
+                """{"id":"$ANSWER","answers":{"field":{"comment":"","selected":["o1"]}}}"""
+            ),
+            Json.parseToJsonElement(request.body.readUtf8()),
+        )
+        assertEquals("Réponse envoyée", shownText())
+    }
+
+    @Test
+    fun `a lost connection tries again and a refusal keeps the typed text in sight`() {
+        assertFalse(exchange(503).first)
+        assertTrue(manager.activeNotifications.isEmpty())
+        assertTrue(exchange(503, lastAttempt = true).first)
+        assertTrue(shownText().startsWith("Votre réponse n’a pas été envoyée."))
+        assertTrue(shownText().endsWith("Vous aviez écrit : Rouge"))
+        assertTrue(exchange(409).first)
+        assertTrue(shownText().startsWith("Cette question n’attend plus de réponse."))
+    }
+
+    @Test
+    fun `another account never sends it`() {
+        val (settled, requests) = exchange(200, signedIn = UUID.randomUUID().toString())
+        assertTrue(settled)
+        assertTrue(requests.isEmpty())
+    }
+
+    private companion object {
+        const val ANSWER = "bafde3d2-6ef8-4327-8126-e969faea8098"
+    }
+}

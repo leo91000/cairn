@@ -8,11 +8,27 @@ use crate::{
     store::Db,
     validation::text,
 };
-use cairn_protocol::{MAX_NOTIFICATION_IN_FLIGHT, NotificationEvent, NotificationKind};
+use cairn_protocol::{
+    MAX_NOTIFICATION_IN_FLIGHT, NotificationEvent, NotificationKind, TurnOutcome,
+};
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 
 const DELIVERY_TTL_MS: i64 = 3_600_000;
+/// Someone watching the conversation reads the reply within this time and is not notified.
+const TURN_NOTICE_DELAY_MS: i64 = 10_000;
+const TURN_NOTICES: &str = "turn-notice:";
+
+/// A turn that ended, held until its reader had a chance to see it.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnNotice {
+    chat_id: String,
+    account_id: String,
+    after: i64,
+}
 
 fn enqueue_event(db: &Db<'_>, event: &NotificationEvent) -> Result<()> {
     let key = format!("push-outbox:{}", event.id);
@@ -62,6 +78,7 @@ pub(crate) fn enqueue_alert_to(
                 title: text(alert, "title").chars().take(120).collect(),
                 body: text(alert, "body").chars().take(300).collect(),
                 rule_id: None,
+                turn: None,
             },
             members,
         },
@@ -87,13 +104,142 @@ pub(crate) fn enqueue_rule_alert(
                 title: title.chars().take(120).collect(),
                 body: body.chars().take(300).collect(),
                 rule_id: Some(rule.to_owned()),
+                turn: None,
             },
             members: Some(vec![account.to_owned()]),
         },
     )
 }
 
-/// Questions answered while offline are discarded before they enter the relay.
+/// Holds a notice for the last person who wrote in the conversation. A conversation that
+/// only a rule or another agent wrote in notifies nobody; a newer turn replaces the notice.
+pub(crate) fn turn_ended(db: &Db<'_>, chat_id: &str) -> Result<()> {
+    let writer: Option<String> =
+        db.0.prepare_cached(
+            "SELECT writers.account_id FROM conversation_entry_writers AS writers
+             JOIN chat_messages AS messages ON messages.id=writers.message_id
+             WHERE writers.chat_id=? AND writers.writer='person' AND writers.account_id IS NOT NULL
+             ORDER BY messages.created_at DESC, messages.id DESC LIMIT 1",
+        )?
+        .query_row([chat_id], |row| row.get(0))
+        .optional()?;
+    let Some(account_id) = writer else {
+        return Ok(());
+    };
+    db.set_as(
+        &format!("{TURN_NOTICES}{chat_id}"),
+        &TurnNotice {
+            chat_id: chat_id.to_owned(),
+            account_id,
+            after: now() + TURN_NOTICE_DELAY_MS,
+        },
+        Some(now() + DELIVERY_TTL_MS),
+    )
+}
+
+/// How the last turn ended, while the account still has it to read. The Fil's own rules
+/// decide (ADR-0094): read, snoozed, waiting or working again means there is nothing to say.
+fn unread_turn(db: &Db<'_>, chat_id: &str, account: &str) -> Result<Option<TurnOutcome>> {
+    let Some(chat) = db.conversation(chat_id)? else {
+        return Ok(None);
+    };
+    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
+        return Ok(None);
+    }
+    let mut chats = [crate::chats::view(db, serde_json::to_value(chat)?)?];
+    crate::reads::Reads::load(db, account)?.chats(db, &mut chats)?;
+    let [chat] = chats;
+
+    // A pending question has its own notification.
+    if chat["unread"] != true || chat["pendingQuestions"].as_u64().unwrap_or(0) > 0 {
+        return Ok(None);
+    }
+    let failed = chat["error"].is_string() && chat["paused"] == true;
+    Ok(match chat["status"].as_str() {
+        _ if failed => Some(TurnOutcome::Failed),
+        Some("failed" | "interrupted") => Some(TurnOutcome::Failed),
+        Some("succeeded") if chat["outcome"]["status"] == "blocked" => Some(TurnOutcome::Blocked),
+        Some("succeeded") => Some(TurnOutcome::Finished),
+        _ => None,
+    })
+}
+
+/// Moves the notices whose reader did not open the conversation to the outbox.
+fn release_turn_notices(db: &Db<'_>) -> Result<()> {
+    for (key, value) in db.keys(TURN_NOTICES)? {
+        let notice = match serde_json::from_value::<TurnNotice>(value) {
+            Ok(notice) if notice.after > now() => continue,
+            Ok(notice) => notice,
+            Err(_) => {
+                db.delete(&key)?;
+                continue;
+            }
+        };
+        db.delete(&key)?;
+
+        let outcome = match unread_turn(db, &notice.chat_id, &notice.account_id) {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => continue,
+            Err(error) => {
+                // One unreadable conversation must not hold back the other notifications.
+                tracing::warn!(chat_id = %notice.chat_id, error = %error, "Turn notification unavailable");
+                continue;
+            }
+        };
+        let (title, body) = match outcome {
+            TurnOutcome::Finished => (
+                "Your agent has finished",
+                "Open the conversation to read its reply.",
+            ),
+            TurnOutcome::Failed => (
+                "Your agent stopped on an error",
+                "Open the conversation to see what happened.",
+            ),
+            TurnOutcome::Blocked => (
+                "Your agent is blocked",
+                "Open the conversation to see what it needs.",
+            ),
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        enqueue_event(
+            db,
+            &NotificationEvent {
+                id: id.clone(),
+                chat_id: notice.chat_id,
+                kind: NotificationKind::Alert {
+                    alert_id: id,
+                    title: title.into(),
+                    body: body.into(),
+                    rule_id: None,
+                    turn: Some(outcome),
+                },
+                members: Some(vec![notice.account_id]),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether a queued event no longer has anything to say.
+fn obsolete(db: &Db<'_>, event: &NotificationEvent) -> Result<bool> {
+    match &event.kind {
+        NotificationKind::Question { question_id, .. } => {
+            let question = db.question(&event.chat_id, question_id)?;
+            Ok(!question.is_some_and(|question| question.status == QuestionStatus::Pending))
+        }
+        NotificationKind::Alert { turn: Some(_), .. } => {
+            let Some([account]) = event.members.as_deref() else {
+                return Ok(true);
+            };
+            Ok(unread_turn(db, &event.chat_id, account)
+                .unwrap_or_default()
+                .is_none())
+        }
+        NotificationKind::Alert { .. } => Ok(false),
+    }
+}
+
+/// Questions answered and turns read while offline are discarded before they enter the relay.
 pub async fn pending(
     service: &Service,
     recently_sent: HashSet<String>,
@@ -108,6 +254,8 @@ pub async fn pending(
     service
         .store
         .transaction(move |db| {
+            release_turn_notices(db)?;
+
             let mut events = Vec::new();
             let mut pending = db.keys("push-outbox:")?;
             pending.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
@@ -127,13 +275,9 @@ pub async fn pending(
                     continue;
                 }
 
-                if let NotificationKind::Question { question_id, .. } = &event.kind {
-                    let question = db.question(&event.chat_id, question_id)?;
-                    if !question.is_some_and(|question| question.status == QuestionStatus::Pending)
-                    {
-                        db.delete(&key)?;
-                        continue;
-                    }
+                if obsolete(db, &event)? {
+                    db.delete(&key)?;
+                    continue;
                 }
                 events.push(event);
                 if events.len() == limit {

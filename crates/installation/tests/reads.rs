@@ -9,7 +9,9 @@ use common::{RelayContext, relay_fixture::router};
 use axum::{Router, body::Body, http::StatusCode};
 use cairn_installation::{
     config::{MAIN_AGENT_ID, id, now},
+    notifications::pending,
     run_status::RunStatus,
+    runs::RunChanges,
     service::Service,
     validation::text,
 };
@@ -1303,4 +1305,166 @@ async fn delegated_replies_and_failures_stay_quiet_until_they_report_a_block() {
     let item = find(&listed, "id", text(&child, "id"));
     assert_eq!(item["outcome"]["status"], "blocked");
     assert_eq!(item["unread"], true, "{item}");
+}
+
+impl App {
+    /// A turn the account asked for, ending as the worker records it.
+    async fn turn(&self, who: &RelayContext, chat: &str, status: RunStatus) {
+        let message = id();
+        let (sent, body) = self
+            .request(
+                who,
+                "POST",
+                &format!("/api/chats/{chat}/messages"),
+                json!({ "id": message, "text": "Private request" }),
+            )
+            .await;
+        assert_eq!(sent, StatusCode::OK, "{body}");
+
+        let chat = chat.to_owned();
+        self.service
+            .store
+            .transaction(move |db| {
+                db.0.execute(
+                    "UPDATE chat_messages SET status='delivered' WHERE id=?",
+                    [&message],
+                )?;
+                if db.run(&chat)?.is_none() {
+                    db.add_run_fixture(&json!({
+                        "chatId": chat, "status": "running", "createdAt": now(),
+                    }))?;
+                }
+                db.change_run(&chat, RunChanges::status(RunStatus::Running))?;
+                db.change_run(
+                    &chat,
+                    RunChanges {
+                        status: Some(status),
+                        finished_at: Some(Some(now())),
+                        summary: Some("Private reply".into()),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Lets the time a present reader has to open the conversation go by.
+    async fn elapse(&self) {
+        self.service
+            .store
+            .transaction(|db| {
+                for (key, mut notice) in db.keys("turn-notice:")? {
+                    notice["after"] = 0.into();
+                    db.set(&key, &notice, None)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn pushed(&self) -> Vec<Value> {
+        pending(&self.service, HashSet::new(), String::new(), 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|event| serde_json::to_value(event).unwrap())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_finished_turn_notifies_the_person_who_asked_for_it_unless_they_read_it() {
+    let app = App::new().await;
+    common::relay_fixture::allow_member(&app.service, "fixture-member", MAIN_AGENT_ID).await;
+    app.get(&app.owner, "/api/chats").await;
+    app.get(&app.member, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+
+    app.turn(&app.member, &chat, RunStatus::Succeeded).await;
+    assert!(
+        app.pushed().await.is_empty(),
+        "a present reader has time to see it"
+    );
+    app.elapse().await;
+    let pushed = app.pushed().await;
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0]["turn"], "finished");
+    assert_eq!(pushed[0]["chatId"], chat);
+    assert_eq!(pushed[0]["members"], json!(["fixture-member"]));
+    assert!(!pushed[0].to_string().contains("Private"));
+
+    // Another account's read says nothing about the person who asked.
+    let listed = app.get(&app.owner, "/api/chats").await;
+    let finished_at = find(&listed, "id", &chat)["readAt"].clone();
+    app.read(&app.owner, &[chat_read(&chat, &finished_at)])
+        .await;
+    assert_eq!(app.pushed().await.len(), 1);
+
+    // Read while the installation was offline: the queued event is dropped.
+    app.read(&app.member, &[chat_read(&chat, &finished_at)])
+        .await;
+    assert!(app.pushed().await.is_empty());
+
+    // Read before the delay: never queued.
+    app.turn(&app.member, &chat, RunStatus::Failed).await;
+    let listed = app.get(&app.member, "/api/chats").await;
+    let finished_at = find(&listed, "id", &chat)["readAt"].clone();
+    app.read(&app.member, &[chat_read(&chat, &finished_at)])
+        .await;
+    app.elapse().await;
+    assert!(app.pushed().await.is_empty());
+
+    app.turn(&app.member, &chat, RunStatus::Failed).await;
+    app.elapse().await;
+    assert_eq!(app.pushed().await[0]["turn"], "failed");
+}
+
+#[tokio::test]
+async fn stopped_working_and_unattended_turns_notify_nobody() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+
+    app.turn(&app.owner, &chat, RunStatus::Cancelled).await;
+    app.elapse().await;
+    assert!(app.pushed().await.is_empty(), "the person stopped it");
+
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    app.service
+        .store
+        .change_run(&chat, RunChanges::status(RunStatus::Running))
+        .await
+        .unwrap();
+    app.elapse().await;
+    assert!(app.pushed().await.is_empty(), "it is working again");
+
+    // Nobody wrote in this one, as in a rule's or a delegated conversation.
+    let (_, unattended) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let unattended = text(&unattended, "id").to_owned();
+    app.service
+        .store
+        .transaction(move |db| {
+            db.add_run_fixture(&json!({
+                "chatId": unattended, "status": "running", "createdAt": now(),
+            }))?;
+            db.change_run(&unattended, RunChanges::status(RunStatus::Succeeded))?;
+            assert!(
+                db.kv(&format!("turn-notice:{unattended}"))?.is_none(),
+                "no person to notify"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
 }

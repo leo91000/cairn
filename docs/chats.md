@@ -235,7 +235,9 @@ request. The 4,000-character input limit still applies independently.
 
 ## Notifications
 
-Open **Settings → Account** (or the account menu's **Account settings**) and, under **Question notifications**, choose **Enable on this device**. Permission is requested only after that click. Web Push can deliver while the app is closed; clicking a notification opens the relevant chat and question. Each device can opt out independently. The notification contains no question or answer text.
+Open **Settings → Account** (or the account menu's **Account settings**) and, under **Notifications**, choose **Enable on this device**. Permission is requested only after that click. Web Push can deliver while the app is closed; clicking a notification opens the relevant chat and question. Each device can opt out independently. The notification contains no question or answer text.
+
+A device is told about questions, and about the end of a turn: finished, stopped on an error or blocked. Only the last person who wrote in the conversation is told, about ten seconds after the turn ends, and not if they already read the reply, wrote again or stopped the turn themselves. Each conversation keeps a single end-of-turn notification, which the next one replaces.
 
 On iPhone and iPad, install Cairn using Safari's **Share → Add to Home Screen**, then enable notifications from that installed app. This requires iOS/iPadOS 16.4 or newer ([WebKit guidance](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/)). Delivery depends on the browser, OS notification settings, and network availability.
 

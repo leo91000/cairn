@@ -658,6 +658,20 @@ impl Db<'_> {
                 {
                     crate::waits::mark_run_dependency_changed(db, chat_id)?;
                 }
+                let ended = previous_state.status.is_active()
+                    && matches!(
+                        state.status,
+                        RunStatus::Succeeded | RunStatus::Failed | RunStatus::Interrupted
+                    );
+                // A compaction is not a reply: the last one may already have been announced.
+                if ended
+                    && !(state.status == RunStatus::Succeeded
+                        && db
+                            .run(chat_id)?
+                            .is_some_and(|run| crate::chats::is_compaction(&run)))
+                {
+                    crate::notifications::turn_ended(db, chat_id)?;
+                }
                 Ok(state)
             })
         })

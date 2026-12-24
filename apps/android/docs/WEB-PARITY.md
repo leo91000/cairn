@@ -487,6 +487,25 @@ time, a later press abandons an earlier one, and none run offline. Saved copies
 from before summarized activity are dropped: the web moves to `cairn-history-v5`,
 Android to its snapshot format 4 (then 5 once runs merged into conversations).
 
+## Android system integration (2026-12-24)
+
+Both apps announce the end of a turn (finished, stopped on an error, blocked) to
+the last person who wrote in the conversation, unless they read it, stopped it or
+wrote again. The rule lives on the server; see [Notifications](../../../docs/chats.md#notifications).
+The web notification keeps generic text, since the browser shows what the push
+carries. Android reads the conversation itself and shows its content once unlocked.
+
+The rest has no web counterpart, for want of the platform: answering from the
+notification, following a working agent in an ongoing notification, receiving
+shared text and files, launcher shortcuts and the home screen widget. They use the
+same HTTP commands as the screens and add no server capability, so the public MCP
+and `cairn_installation` are unchanged.
+
+`conversation_question_answered` carries `source` (`conversation` or
+`notification`). Android also emits `conversation_follow_started` and
+`quick_entry_opened` with `source` (`widget`, `shortcut` or `share`) and, for a
+share, `has_files`. None carries text, names or identifiers.
+
 ## Native settings (2026-12-10)
 
 Android has a dedicated settings search, a native notification switch beside the full
@@ -1623,9 +1642,10 @@ coverage used, not a claim that every production account/provider was exercised.
 - Installing a plugin package uses the native system folder picker on Android
   and file selection on web. Reviewing files and versions, approving packages,
   the instance setup assistant and configuring Discord are native on Android.
-- Foreground updates use SSE. Background question and execution notifications use
-  account-level native push through Firebase on Android and Web Push in the browser.
-  Android rechecks the account and installation access before displaying a push.
+- Foreground updates use SSE. Background question, end-of-turn and execution
+  notifications use account-level native push through Firebase on Android and Web
+  Push in the browser. Android rechecks the account and installation access before
+  displaying a push.
 - Drafts survive in-app conversation switching; sensitive attachments remain in
   app storage and are cleared with session logout/forget. No draft is uploaded
   before the user sends it.

@@ -2,6 +2,7 @@ package build.cairn.app
 
 import android.app.Application
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.compose.runtime.MutableState
 import androidx.lifecycle.ViewModelProvider
@@ -10,6 +11,8 @@ import androidx.work.Configuration
 import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import build.cairn.app.data.CairnViewModel
+import build.cairn.app.system.SharedContent
+import build.cairn.app.system.newChatIntent
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Before
@@ -66,12 +69,53 @@ class MainActivityShareTest {
         restored.pause().stop().destroy()
     }
 
+    @Test
+    fun `anything but an authorization link waits as a message, through a restore`() {
+        val photo = Uri.parse("content://photos/1")
+        val launch =
+            Intent(Intent.ACTION_SEND)
+                .setType("image/png")
+                .putExtra(Intent.EXTRA_STREAM, photo)
+                .putExtra(Intent.EXTRA_SUBJECT, "Un titre")
+                .putExtra(Intent.EXTRA_TEXT, "https://example.test/article")
+        val first = Robolectric.buildActivity(MainActivity::class.java, launch).setup()
+        val expected =
+            SharedContent("Un titre\nhttps://example.test/article", listOf(photo), "image/png")
+        assertEquals("", first.get().pendingShare())
+        assertEquals(expected, first.get().pending<SharedContent?>("shared"))
+        val saved = Bundle()
+        first.saveInstanceState(saved)
+        first.pause().stop().destroy()
+
+        val restored =
+            Robolectric.buildActivity(MainActivity::class.java, launch.cloneFilter()).setup(saved)
+        assertEquals(expected, restored.get().pending<SharedContent?>("shared"))
+        restored.pause().stop().destroy()
+    }
+
+    @Test
+    fun `the widget's request is not replayed after process death`() {
+        val launch =
+            newChatIntent(ApplicationProvider.getApplicationContext<Application>(), "widget")
+        val first = Robolectric.buildActivity(MainActivity::class.java, launch).setup()
+        assertEquals("@new/widget/", first.get().pending("targetChat"))
+        val saved = Bundle()
+        first.saveInstanceState(saved)
+        first.pause().stop().destroy()
+
+        val restored = Robolectric.buildActivity(MainActivity::class.java, launch).setup(saved)
+        assertEquals("", restored.get().pending("targetChat"))
+        restored.pause().stop().destroy()
+    }
+
+    private fun MainActivity.pendingShare(): String = pending("sharedUrl")
+
     @Suppress("UNCHECKED_CAST")
-    private fun MainActivity.pendingShare(): String =
+    private fun <T> MainActivity.pending(name: String): T =
         MainActivity::class
             .java
-            .getDeclaredField("sharedUrl\$delegate")
+            .getDeclaredField("$name\$delegate")
             .apply { isAccessible = true }
             .get(this)
-            .let { (it as MutableState<String>).value }
+            .let { (it as MutableState<T>).value }
 }

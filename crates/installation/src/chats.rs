@@ -1625,7 +1625,7 @@ fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Res
         None,
     )?;
     pause_in(db, id, true)?;
-    Ok(())
+    crate::notifications::turn_ended(db, id)
 }
 
 #[cfg(test)]

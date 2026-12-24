@@ -106,10 +106,10 @@ async function toggle() {
       <span class="grid size-10 shrink-0 place-items-center rounded-xl bg-accent/10 text-accent"><Icon :name="BellRing" :size="20" /></span>
       <div>
         <h3 class="text-sm font-semibold">
-          Question notifications
+          Notifications
         </h3>
         <p class="mt-1! mb-0! text-xs leading-relaxed text-muted">
-          Know when your agent needs your input, across all your installations, even with the app closed. Question content stays private.
+          Know when your agent asks you something or finishes what you asked, across all your installations, even with the app closed. Questions and replies stay private.
         </p>
       </div>
     </div>

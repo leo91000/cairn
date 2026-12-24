@@ -11,6 +11,11 @@ import androidx.lifecycle.viewModelScope
 import build.cairn.app.BuildConfig
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.analytics.PostHogOptions
+import build.cairn.app.system.FollowService
+import build.cairn.app.system.SharedContent
+import build.cairn.app.system.cancelQuestionReplies
+import build.cairn.app.system.clearShortcuts
+import build.cairn.app.ui.newDraftKey
 import build.cairn.contracts.AccountSignInMethod
 import build.cairn.contracts.ConversationSnoozeAction
 import build.cairn.contracts.GetInstallationOverviewInput
@@ -256,6 +261,17 @@ internal constructor(
                 created = null,
             )
         if (!open) draftRevision++
+    }
+
+    /** Writes what another app shared as the first message of a conversation to start. */
+    internal suspend fun draftShared(content: SharedContent): String {
+        val kept = content.files.take(MAX_MESSAGE_ATTACHMENTS)
+        val (accepted, refused) =
+            files.stageAll(emptyList(), kept, content.mediaType, skipUnreadable = true)
+        if (kept.size < content.files.size) notify("Seuls les 8 premiers fichiers sont joints.")
+        val key = newDraftKey()
+        chatDrafts[key] = ChatDraft(text = content.text, attachments = accepted, rejected = refused)
+        return key
     }
 
     /** How many pages show each draft: a page fading out may overlap the next one. */
@@ -567,6 +583,9 @@ internal constructor(
             connection?.clearSession()
             accountConnection?.clearSession()
             withContext(Dispatchers.IO) { ruleDrafts.clear() }
+            clearShortcuts(getApplication())
+            FollowService.stop(getApplication())
+            cancelQuestionReplies(getApplication())
         }
 
         if (scheduleNotifications != null) schedule(getApplication(), scheduleNotifications)
@@ -1082,6 +1101,7 @@ internal constructor(
                 notificationScope = "",
                 scheduleNotifications = notifications.enabled.first(),
             )
+            clearShortcuts(getApplication())
             lastTrackedTransportRoute = null
             Analytics.setContext(installationRole = "none", transportRoute = "none")
             connection = null

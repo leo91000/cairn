@@ -127,7 +127,18 @@ pub enum NotificationKind {
         /// An installation-level rule alert, with no synthetic conversation target.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule_id: Option<String>,
+        /// How the agent's turn ended, for the one person in `members` who wrote to it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnOutcome>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Finished,
+    Failed,
+    Blocked,
 }
 
 mod body {

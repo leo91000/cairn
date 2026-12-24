@@ -6,7 +6,11 @@
 
 package build.cairn.app.ui
 
+import android.Manifest
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -54,6 +58,7 @@ import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
@@ -66,10 +71,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.withResumed
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
+import build.cairn.app.system.ChatAddress
+import build.cairn.app.system.FollowService
+import build.cairn.app.system.OpenConversation
+import build.cairn.app.system.chatNoticeTitle
+import build.cairn.app.system.clearChatNotifications
 import build.cairn.contracts.ChatInput
 import build.cairn.contracts.ChatMessageInput
 import build.cairn.contracts.ChatMessageReference
@@ -313,6 +324,32 @@ internal fun ChatPage(
     val chatLifecycle = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value
     val visible = chatLifecycle.isAtLeast(Lifecycle.State.STARTED)
     val shown = chatLifecycle.isAtLeast(Lifecycle.State.RESUMED)
+    val context = LocalContext.current
+    // What this page shows needs no notification, and says what earlier ones announced.
+    DisposableEffect(id, shown) {
+        if (id != null && shown) {
+            OpenConversation.chatId = id
+            clearChatNotifications(context, id)
+        }
+        onDispose { if (OpenConversation.chatId == id) OpenConversation.chatId = null }
+    }
+    val followed by FollowService.followed.collectAsStateWithLifecycle()
+    fun follow(chat: Chat) {
+        val address =
+            ChatAddress(
+                vm.api.origin.toString(),
+                state.session.account?.id.orEmpty(),
+                vm.api.installationId.orEmpty(),
+                chat.id,
+            )
+        FollowService.start(context, address, chatNoticeTitle(chat))
+        vm.notify("Suivie dans vos notifications jusqu’à la fin de sa réponse.")
+    }
+    val followPermission =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            if (notificationsAllowed(context)) chat?.let(::follow)
+            else vm.notify("Autorisez les notifications dans Android pour suivre un agent.")
+        }
     val isLive =
         rememberLiveMoments(id, shown, live.synced && !live.catchingUp, live.replayRevision)
     val arrivalClock = LocalArrivalClock.current
@@ -771,39 +808,10 @@ internal fun ChatPage(
         if (uris.isNotEmpty())
             vm.perform {
                 try {
-                    require(attachments.size + uris.size <= 8) {
+                    require(attachments.size + uris.size <= MAX_MESSAGE_ATTACHMENTS) {
                         "Vous pouvez joindre jusqu’à 8 fichiers."
                     }
-                    val accepted = mutableListOf<DraftAttachment>()
-                    val refused = mutableListOf<RejectedAttachment>()
-                    var total = attachments.sumOf { it.attachment.size }
-                    try {
-                        for (uri in uris) {
-                            val draft =
-                                try {
-                                    files.stage(uri, mediaType)
-                                } catch (e: AttachmentRejected) {
-                                    refused += e.rejected
-                                    continue
-                                }
-                            if (total + draft.attachment.size > MAX_MESSAGE_ATTACHMENT_BYTES) {
-                                files.discard(listOf(draft))
-                                refused +=
-                                    RejectedAttachment(
-                                        draft.attachment.id,
-                                        draft.attachment.name,
-                                        draft.attachment.mediaType,
-                                        "Dépasse 40 Mo pour le message",
-                                    )
-                                continue
-                            }
-                            total += draft.attachment.size
-                            accepted += draft
-                        }
-                    } catch (e: Exception) {
-                        files.discard(accepted)
-                        throw e
-                    }
+                    val (accepted, refused) = files.stageAll(attachments, uris, mediaType)
                     attachments = attachments + accepted
                     rejected = rejected + refused
                 } finally {
@@ -1660,6 +1668,28 @@ internal fun ChatPage(
                                         enabled = !state.busy,
                                     ) {
                                         leavePanel { togglePause(chat) }
+                                    }
+                                if (chat != null && followed == chat.id)
+                                    addTile("Ne plus suivre", CairnIcons.Bell) {
+                                        leavePanel { FollowService.stop(context) }
+                                    }
+                                else if (
+                                    chat != null &&
+                                        (chat.execution?.active == true ||
+                                            scheduledWakeup(chat) != null)
+                                )
+                                    addTile("Suivre", CairnIcons.Bell) {
+                                        leavePanel {
+                                            if (notificationsAllowed(context)) follow(chat)
+                                            else if (Build.VERSION.SDK_INT >= 33)
+                                                followPermission.launch(
+                                                    Manifest.permission.POST_NOTIFICATIONS
+                                                )
+                                            else
+                                                vm.notify(
+                                                    "Autorisez les notifications dans Android pour suivre un agent."
+                                                )
+                                        }
                                     }
                                 if (
                                     chat != null &&

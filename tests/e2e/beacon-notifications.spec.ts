@@ -167,7 +167,7 @@ test('a browser registers once for all Cairn installations and can disable accou
     const firstInstallation = page.url().replace(/settings\/account$/, '')
     await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
     await page.goto(`${firstInstallation}settings/installation`)
-    await expect(page.getByRole('heading', { name: 'Question notifications', exact: true })).toHaveCount(0)
+    await expect(page.getByRole('heading', { name: 'Notifications', exact: true })).toHaveCount(0)
     await openSettings(page, 'Installation')
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const secondCode = await page.getByLabel('Installation claim code').inputValue()

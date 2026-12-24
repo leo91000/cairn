@@ -37,10 +37,14 @@ abstract class NativePushCases {
             server.dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
-                        assertEquals("/api/account/session", request.path)
                         assertTrue(
                             request.getHeader("Cookie").orEmpty().contains("cairn_session=fixture")
                         )
+                        // The content is out of reach: the notification stays generic.
+                        if (request.path != "/api/account/session") {
+                            assertTrue(request.path.orEmpty().contains("/api/chats/"))
+                            return MockResponse().setResponseCode(503)
+                        }
                         val installations =
                             accessible.get().joinToString(",") {
                                 """{"id":"$it","name":"Installation","role":"${if (owner.get() && it == first) "owner" else "member"}","online":true}"""
@@ -168,6 +172,119 @@ abstract class NativePushCases {
         }
         manager.cancelAll()
     }
+
+    /** Reads its content from Cairn, tells each event once, and to whoever asked for the work. */
+    fun chatNotificationsSayWhatHappenedAndOfferAnAnswer() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.cancelAll()
+        val account = UUID.randomUUID().toString()
+        val installation = UUID.randomUUID().toString()
+        val chat = UUID.randomUUID().toString()
+        val question = "a".repeat(64)
+        val detail = java.util.concurrent.atomic.AtomicReference("")
+        fun chat(rest: String) =
+            """{"id":"$chat","agentName":"Marius","title":"Site vitrine",$rest}"""
+        fun asked(status: String, options: String = "", secret: Boolean = false) =
+            chat(
+                """"questions":[{"id":"$question","chatId":"$chat","blocking":true,"status":"$status","fields":[{"id":"color","title":"Quelle **couleur** ?","secret":$secret,"options":[$options]}]}]"""
+            )
+        fun ended(finishedAt: Long, rest: String) =
+            chat(""""execution":{"chatId":"$chat","finishedAt":$finishedAt,$rest}""")
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest) =
+                        when (request.path) {
+                            "/api/account/session" ->
+                                MockResponse()
+                                    .setBody(
+                                        """{"authenticated":true,"csrf":"csrf","account":{"id":"$account","email":"alice@example.test"},"installations":[{"id":"$installation","name":"Installation","role":"member","online":true}]}"""
+                                    )
+                            "/api/installations/$installation/api/chats/$chat" ->
+                                if (detail.get().isEmpty()) MockResponse().setResponseCode(404)
+                                else MockResponse().setBody(detail.get())
+                            else -> MockResponse().setResponseCode(500)
+                        }
+                }
+            server.start()
+            val origin = server.url("/").toString()
+            val vault = sessionVault(context)
+            vault.write(origin, "cairn_session=fixture; Path=/; Max-Age=3600")
+            val preferences = NotificationPreferences(context)
+            preferences.setEnabled(true)
+            val receiver = NativeNotificationReceiver(context, vault, origin)
+            val base =
+                mapOf("accountId" to account, "installationId" to installation, "chatId" to chat)
+            val asks = base + ("questionId" to question)
+            fun ends(turn: String) =
+                base + mapOf("alertId" to UUID.randomUUID().toString(), "turn" to turn)
+            suspend fun shown(id: Int, text: String): Notification {
+                kotlinx.coroutines.withTimeoutOrNull(5000) {
+                    while (
+                        manager.activeNotifications.none {
+                            it.id == id && it.notification.said("android.text") == text
+                        }
+                    ) kotlinx.coroutines.delay(25)
+                }
+                val found = manager.activeNotifications.single { it.id == id }.notification
+                assertEquals("Marius · Site vitrine", found.said("android.title"))
+                assertEquals(text, found.said("android.text"))
+                // The lock screen says neither who nor what.
+                val locked = checkNotNull(found.publicVersion)
+                assertFalse(locked.extras.toString().contains("Marius"))
+                assertFalse(locked.extras.toString().contains(text))
+                return found
+            }
+
+            // Answered before the push arrived, or in a conversation deleted since.
+            detail.set(asked("answered"))
+            assertFalse(receiver.receive(asks))
+            detail.set("")
+            assertFalse(receiver.receive(asks))
+
+            detail.set(
+                asked("pending", """{"id":"red","label":"Rouge"},{"id":"blue","label":"Bleu"}""")
+            )
+            build.cairn.app.system.OpenConversation.chatId = chat
+            assertFalse(receiver.receive(asks))
+            build.cairn.app.system.OpenConversation.chatId = null
+            assertTrue(receiver.receive(asks))
+            assertEquals(
+                listOf("Rouge", "Bleu", "Autre réponse"),
+                shown(1, "Quelle couleur ?").actions.map { it.title.toString() },
+            )
+            assertFalse("the same question is told once", receiver.receive(asks))
+
+            detail.set(
+                ended(
+                    10,
+                    """"status":"succeeded","summary":"## Fini\n\nLa **page** est en ligne."""",
+                )
+            )
+            assertTrue(receiver.receive(ends("finished")))
+            shown(3, "Fini\nLa page est en ligne.")
+            assertFalse("the same end is told once", receiver.receive(ends("finished")))
+            detail.set(ended(20, """"status":"failed","error":"Quota atteint""""))
+            assertTrue(receiver.receive(ends("failed")))
+            shown(3, "Arrêt sur une erreur : Quota atteint")
+            detail.set(
+                ended(
+                    30,
+                    """"status":"succeeded","outcome":{"status":"blocked","reason":"Il manque un accès"}""",
+                )
+            )
+            assertTrue(receiver.receive(ends("blocked")))
+            shown(3, "Bloqué : Il manque un accès")
+
+            assertFalse(receiver.receive(ends("unknown")))
+            assertFalse(receiver.receive(asks + ("turn" to "finished")))
+            preferences.setEnabled(false)
+        }
+        manager.cancelAll()
+    }
+
+    private fun Notification.said(key: String) = extras.getCharSequence(key)?.toString()
 
     // Android may add a group summary after the third message; it is not another delivery.
     private fun deliveredNotifications(manager: NotificationManager) =

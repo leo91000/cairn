@@ -19,8 +19,12 @@ import kotlinx.coroutines.flow.map
 
 const val QUESTION_CHANNEL = "cairn-questions"
 const val EXECUTION_CHANNEL = "cairn-execution"
+const val TURN_CHANNEL = "cairn-turns"
 const val INSTALLATION_NOTIFICATION_TARGET = "@installation"
 const val RULE_NOTIFICATION_TARGET_PREFIX = "@rule/"
+/** A conversation to start: where it was asked for, then its agent when a shortcut names one. */
+const val NEW_CHAT_TARGET = "@new/"
+const val NEW_CHAT_ACTION = "build.cairn.app.NEW_CHAT"
 
 internal fun notificationTarget(intent: Intent): String? =
     when (intent.action) {
@@ -39,6 +43,13 @@ internal fun notificationTarget(intent: Intent): String? =
                 .orEmpty()
                 .takeIf { runCatching { UUID.fromString(it) }.isSuccess }
                 .orEmpty()
+        NEW_CHAT_ACTION ->
+            NEW_CHAT_TARGET +
+                (if (intent.getStringExtra("source") == "widget") "widget/" else "shortcut/") +
+                intent
+                    .getStringExtra("agent")
+                    ?.takeIf { runCatching { UUID.fromString(it) }.isSuccess }
+                    .orEmpty()
         else -> null
     }
 
