@@ -190,7 +190,14 @@ function showStats(files) {
   console.log(`Cairn • last ${builds} build reports • ${totals.hits}/${lookups} cache hits (${rate}), ${totals.unconsulted} not looked up • ${(totals.downloaded_bytes / 1048576).toFixed(1)} MiB downloaded, ${totals.remote_failures} remote failures • ${(totals.estimated_compiler_duration_avoided_ns / 1e9).toFixed(1)}s estimated compiler work avoided`)
 }
 
-if (env.CARGO_BUILD_RUSTC_WRAPPER === guard && env.CAIRN_BUILD_GUARD && (!env.HOME || cargoConfigPresent()))
+const args = process.argv.slice(2)
+const end = args.indexOf('--')
+const flags = args.slice(0, end === -1 ? args.length : end)
+// An install or directory override can resolve wrappers outside cwd.
+// Prefer Cargo's own resolution to guessing that configuration tree.
+const otherRoot = (flags.includes('install') && flags.some(arg => arg === '--path' || arg.startsWith('--path=')))
+  || flags.some(arg => arg.startsWith('-C') || arg === '--directory' || arg.startsWith('--directory='))
+if (env.CARGO_BUILD_RUSTC_WRAPPER === guard && env.CAIRN_BUILD_GUARD && (otherRoot || !env.HOME || cargoConfigPresent()))
   delete env.CARGO_BUILD_RUSTC_WRAPPER
 
 let policy
@@ -233,8 +240,10 @@ function printsLinkInfo(args) {
   })
 }
 
-const rustFlags = env.CARGO_ENCODED_RUSTFLAGS?.split('\u001F') ?? env.RUSTFLAGS?.split(/\s+/) ?? []
-if (!isolated && (printsLinkInfo(rustFlags) || (process.argv[2] === 'rustc' && printsLinkInfo(process.argv.slice(3))))) {
+const printLink = printsLinkInfo(env.CARGO_ENCODED_RUSTFLAGS?.split('\u001F') ?? [])
+  || Object.keys(env).some(key => /^(?:RUSTFLAGS|CARGO_(?:BUILD|TARGET_.+)_RUSTFLAGS)$/.test(key) && printsLinkInfo(env[key].split(/\s+/)))
+  || (flags.includes('rustc') && printsLinkInfo(args))
+if (!isolated && printLink) {
   console.error('Cairn: using plain Cargo for compiler link information.')
   uncached(policy)
 }
@@ -302,11 +311,10 @@ Object.assign(env, {
 const guarded = env.CARGO_BUILD_RUSTC_WRAPPER === guard && env.CAIRN_BUILD_GUARD && !env.RUSTC_WRAPPER
 if (guarded)
   env.MBX_WRAP_EXISTING_WRAPPER = 'true'
+else if (!isolated && policy.pool)
+  console.error('Cairn: compiler guard inactive. Cargo configuration or custom wrappers may bypass the cache.')
 
-const args = process.argv.slice(2)
-const end = args.indexOf('--')
-const flags = args.slice(0, end === -1 ? args.length : end)
-const override = flags.some(arg => arg === '--config' || arg.startsWith('--config=') || arg === '-C' || arg.startsWith('+'))
+const override = otherRoot || flags.some(arg => arg === '--config' || arg.startsWith('--config=') || arg.startsWith('+'))
 if (override)
   console.error('Cairn: Cargo --config, directory or toolchain overrides may bypass the cache. Keeping the original job count.')
 

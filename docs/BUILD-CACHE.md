@@ -76,7 +76,10 @@ Keep the installed launcher first on PATH. With the guard installed Cairn
 sets `CARGO_BUILD_RUSTC_WRAPPER` unless a compiler wrapper is already set
 or a Cargo configuration file exists in the launch directory hierarchy or
 Cargo home. The launcher checks again on each invocation, leaving custom
-project wrappers in control. When bypassing the launcher after switching
+project wrappers in control. It also defers to Cargo for installs with
+`--path` and directory overrides. With the guard inactive, a wrapper or
+config include may produce no mbx report. Absolute Cargo calls in that
+environment have no guard diagnostics. When bypassing the launcher after switching
 to a subproject with a different wrapper, unset the Cairn-provided
 `CARGO_BUILD_RUSTC_WRAPPER` first.
 If a shell changes PATH or removes `CAIRN_BUILD_CACHE`, a plain Cargo

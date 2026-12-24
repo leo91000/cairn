@@ -490,8 +490,9 @@ each reapplication and skips smoothing if they change.
 
 A single 4 KiB read within the last 300 ms is enough to count an execution as
 active. Outside the fast two-execution case, a lightly active peer restores the
-protection limits. The same applies with four or more active executions,
-significant external traffic, a loaded queue, or lost observations.
+protection limits. The same applies above eight active executions, when a
+group of four to eight fails the sustained demand checks, or with significant
+external traffic, a loaded queue or lost observations.
 Low-throughput saturation suspends attempts for 30 s. After a short-check alert
 with two executions, an estimate younger than 12 s in each raised direction
 allows retrying ordinary sharing after one second if the check arrived in time.
