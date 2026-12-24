@@ -19,6 +19,8 @@ use std::collections::HashSet;
 const DELIVERY_TTL_MS: i64 = 3_600_000;
 /// Someone watching the conversation reads the reply within this time and is not notified.
 const TURN_NOTICE_DELAY_MS: i64 = 10_000;
+/// How close to the end of a turn a question still stands for that end.
+const FINAL_QUESTION_MS: i64 = 60_000;
 const TURN_NOTICES: &str = "turn-notice:";
 
 /// A turn that ended, held until its reader had a chance to see it.
@@ -149,18 +151,43 @@ fn unread_turn(db: &Db<'_>, chat_id: &str, account: &str) -> Result<Option<TurnO
     let mut chat = crate::chats::view(db, serde_json::to_value(chat)?)?;
     let unread = crate::reads::Reads::load(db, account)?.turn_unread(db, &mut chat)?;
 
-    // A pending question has its own notification.
-    if !unread || chat["pendingQuestions"].as_u64().unwrap_or(0) > 0 {
+    if !unread {
         return Ok(None);
     }
     let failed = chat["error"].is_string() && chat["paused"] == true;
-    Ok(match chat["status"].as_str() {
+    let outcome = match chat["status"].as_str() {
         _ if failed => Some(TurnOutcome::Failed),
         Some("failed" | "interrupted") => Some(TurnOutcome::Failed),
         Some("succeeded") if chat["outcome"]["status"] == "blocked" => Some(TurnOutcome::Blocked),
         Some("succeeded") => Some(TurnOutcome::Finished),
         _ => None,
-    })
+    };
+    // The question an agent stops on has its own notification. One it asked earlier and worked
+    // past, or left open by a previous turn, says nothing about how this one ended.
+    let asked_at_end = || -> Result<bool> {
+        let (_, Some(asked_at)) = db.pending_question_summary(chat_id)? else {
+            return Ok(false);
+        };
+        // Absent for a conversation's first turn, which no question precedes.
+        let turn_started_at: Option<i64> =
+            db.0.prepare_cached(
+                "SELECT json_extract(boundary,'$.turnStartedAt')
+                 FROM conversation_executions WHERE chat_id=?",
+            )?
+            .query_row([chat_id], |row| row.get(0))
+            .optional()?
+            .flatten();
+        Ok(
+            turn_started_at.is_none_or(|started_at| asked_at >= started_at)
+                && chat["finishedAt"]
+                    .as_i64()
+                    .is_some_and(|finished_at| finished_at - asked_at <= FINAL_QUESTION_MS),
+        )
+    };
+    if outcome.is_some() && outcome != Some(TurnOutcome::Failed) && asked_at_end()? {
+        return Ok(None);
+    }
+    Ok(outcome)
 }
 
 /// A compaction restores the reply it follows once it ends: whether that reply is still to be

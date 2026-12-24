@@ -1,6 +1,7 @@
 package build.cairn.app.system
 
 import build.cairn.app.data.Chat
+import build.cairn.app.data.ChatQuestion
 import build.cairn.app.data.ConversationExecution
 import build.cairn.app.data.LiveSnapshot
 import build.cairn.app.data.LiveState
@@ -67,6 +68,43 @@ class FollowingTest {
         assertEquals(TurnEnd.FAILED, end("failed"))
         assertEquals(TurnEnd.FAILED, end("interrupted"))
         assertNull(end("cancelled"))
+    }
+
+    @Test
+    fun `only the question a turn stops on stands for its end`() {
+        fun stopped(
+            askedAt: Long?,
+            status: String = "pending",
+            earlier: Set<String> = emptySet(),
+        ) =
+            stoppedOnQuestion(
+                Chat(
+                    id = "chat",
+                    questions =
+                        listOf(
+                            ChatQuestion(
+                                id = "a".repeat(64),
+                                chatId = "chat",
+                                blocking = false,
+                                fields = emptyList(),
+                                status = status,
+                                createdAt = askedAt,
+                            )
+                        ),
+                    execution =
+                        ConversationExecution(
+                            chatId = "chat",
+                            status = "succeeded",
+                            finishedAt = 200_000,
+                        ),
+                ),
+                earlier,
+            )
+        assertTrue(stopped(199_000))
+        assertFalse(stopped(100_000))
+        assertFalse(stopped(null))
+        assertFalse(stopped(199_000, status = "answered"))
+        assertFalse(stopped(199_000, earlier = setOf("a".repeat(64))))
     }
 
     @Test

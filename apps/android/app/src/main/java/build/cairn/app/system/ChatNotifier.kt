@@ -72,6 +72,22 @@ internal fun turnEnd(chat: Chat): TurnEnd? {
     }
 }
 
+/** How close to the end of a turn a question still stands for that end, as on the server. */
+private const val FINAL_QUESTION_MS = 60_000
+
+/**
+ * The question an agent stops on has its own notification. One it asked earlier and worked past, or
+ * left open by a previous turn ([earlier]), says nothing about how this one ended.
+ */
+internal fun stoppedOnQuestion(chat: Chat, earlier: Set<String> = emptySet()): Boolean {
+    val finishedAt = chat.execution?.finishedAt ?: return false
+    return chat.questions.any {
+        it.status == "pending" &&
+            it.id !in earlier &&
+            finishedAt - (it.createdAt ?: 0) <= FINAL_QUESTION_MS
+    }
+}
+
 /** What a notification says once unlocked: read from Cairn by this device, never from a push. */
 internal data class ChatNotice(val title: String, val text: String)
 

@@ -1638,6 +1638,79 @@ async fn a_compaction_only_delays_the_end_of_the_turn_it_follows() {
 }
 
 #[tokio::test]
+async fn only_the_question_a_turn_stops_on_stands_for_its_end() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+    let turns = async || {
+        app.elapse().await;
+        let mut pushed = app.pushed().await;
+        pushed.retain(|event| event["turn"].is_string());
+        pushed
+    };
+
+    // The agent asks, then stops there: the question is the notification.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    app.service
+        .question_receive(
+            &chat,
+            json!({
+                "id": "a".repeat(64), "blocking": false,
+                "fields": [{ "id": "answer", "title": "Which?" }],
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(turns().await.is_empty());
+
+    // It fails right after asking: the question alone would not say so.
+    app.turn(&app.owner, &chat, RunStatus::Failed).await;
+    assert_eq!(turns().await[0]["turn"], "failed");
+
+    // Left open by the previous turn, then a turn over in seconds.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    let quick = chat.clone();
+    app.service
+        .store
+        .transaction(move |db| {
+            db.update_run_boundary_fixture(&quick, &json!({ "turnStartedAt": now() + 1 }))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(turns().await[0]["turn"], "finished");
+    let first = chat.clone();
+    app.service
+        .store
+        .transaction(move |db| {
+            db.update_run_boundary_fixture(&first, &json!({ "turnStartedAt": null }))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Asked long before the end.
+    app.service
+        .store
+        .transaction(|db| {
+            db.0.execute("UPDATE chat_questions SET created_at=created_at-120000", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for (blocked, told) in [(None, "finished"), (Some("Private need"), "blocked")] {
+        app.turn_with(&app.owner, &chat, RunStatus::Succeeded, blocked)
+            .await;
+        let pushed = turns().await;
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0]["turn"], told);
+    }
+}
+
+#[tokio::test]
 async fn an_older_beacon_receives_no_turn() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;

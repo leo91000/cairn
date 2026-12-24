@@ -128,6 +128,20 @@ class FollowServiceTest {
         }
 
     @Test
+    fun `a question still open from before does not hide the end`() {
+        val open =
+            question
+                .replace("a".repeat(64), "c".repeat(64))
+                .replace("{\"id\":\"c", "{\"createdAt\":8,\"id\":\"c")
+        // Each end is told once: not the one of the other test.
+        val ended = frame("succeeded", open).replace("\"finishedAt\":9", "\"finishedAt\":10")
+        follow(listOf(stream(frame("running", open)), stream(ended))) {
+            until { shown(TURN_NOTIFICATION) != null }
+            assertNotNull(shown(QUESTION_NOTIFICATION))
+        }
+    }
+
+    @Test
     fun `access removed meanwhile ends it without a word`() =
         follow(listOf(stream(frame("running")), MockResponse().setResponseCode(403))) { service ->
             until { shadowOf(service.get()).isStoppedBySelf }
