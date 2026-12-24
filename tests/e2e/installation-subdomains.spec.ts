@@ -23,7 +23,7 @@ import {
 import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
 import { enableChatPlan } from './chat-plan-setup'
 import { useRelayForHttpMocks } from './fixtures'
-import { signOutFromMenu } from './navigation'
+import { openSettings, sectionLink, signOutFromMenu } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
 
 test('the owner changes the installation address and old links keep their query and fragment', async ({ page, browser }, testInfo) => {
@@ -609,12 +609,11 @@ async function runInstallationSubdomainJourney(
       }
 
       const settingsDestinations = [
-        ['Integrations', '/connections', page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'Connections', exact: true })],
-        ['Sensitive zone', '/settings/sensitive', page.getByRole('heading', { name: 'Sensitive zone', exact: true, level: 2 })],
+        [page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Space', exact: true }), '/projects', page.getByRole('heading', { name: 'Projects', exact: true, level: 1 })],
+        [sectionLink(page, 'Sensitive zone'), '/settings/sensitive', page.getByRole('heading', { name: 'Sensitive zone', exact: true, level: 2 })],
       ] as const
-      for (const [label, path, focus] of settingsDestinations) {
+      for (const [link, path, focus] of settingsDestinations) {
         const draftId = await openAccountWithDraft(text, workspace)
-        const link = page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: label, exact: true })
         await link.focus()
         const arrival = page.waitForRequest(request => request.isNavigationRequest() && request.url().startsWith(`${hostedOrigin}${path}?`))
         await page.keyboard.press('Enter')
@@ -917,15 +916,15 @@ async function runInstallationSubdomainJourney(
           return set.call(this, key, value)
         }
       }, hostedOrigin)
-      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
+      await openSettings(page, 'Agents')
       await expect(page).toHaveURL(`${hostedOrigin}/agents`)
       await expect(page.getByRole('heading', { name: 'Agents', exact: true, level: 1 })).toBeVisible()
-      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
-      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Projects', exact: true }).click()
+      await openSettings(page, 'Agents')
+      await openSettings(page, 'Projects')
       await expect(page).toHaveURL(`${hostedOrigin}/projects`)
       await page.goBack()
       await expect(page).toHaveURL(`${hostedOrigin}/agents`)
-      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Projects', exact: true }).click()
+      await openSettings(page, 'Projects')
       // Reloading after moving through Settings preserves the cross-origin return when session storage is full.
       await page.reload()
       await expect(page.getByRole('heading', { name: 'Projects', exact: true, level: 1 })).toBeVisible()
@@ -945,7 +944,7 @@ async function runInstallationSubdomainJourney(
               : page.getByRole('link', { name: 'Back to Cairn', exact: true })
             await returnFromAccountWithKeyboard(back)
             await expect(page).toHaveURL(`${hostedOrigin}/`)
-            const heading = layout === 'phone' ? 'Fil' : 'Pick up where your agents are.'
+            const heading = layout === 'phone' ? 'Fil' : 'What are we building?'
             await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeFocused()
             const arrived = await page.evaluate(() => performance.getEntriesByType('navigation')[0]!.name)
             expect(new URL(arrived).searchParams.get('cairn_workspace_keyboard')).toBe('1')
@@ -1040,7 +1039,7 @@ async function runInstallationSubdomainJourney(
             : page.getByRole('link', { name: 'Back to Cairn', exact: true })
           await returnFromAccountWithKeyboard(back)
           await expect(page).toHaveURL(`${hostedOrigin}/`)
-          const heading = layout === 'phone' ? 'Fil' : 'Pick up where your agents are.'
+          const heading = layout === 'phone' ? 'Fil' : 'What are we building?'
           await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeFocused()
           const arrived = await page.evaluate(() => performance.getEntriesByType('navigation')[0]!.name)
           expect(new URL(arrived).searchParams.get('cairn_workspace_keyboard')).toBe('1')

@@ -1,0 +1,113 @@
+import type { Page } from '@playwright/test'
+import type { Workspace } from './fixtures'
+import { randomUUID } from 'node:crypto'
+import {
+  signIn as authenticateWorkspace,
+  expect,
+  expectSingleScroll,
+  isolatedWorkspaceTest as test,
+  useRelayForHttpMocks,
+  workspacePath,
+} from './fixtures'
+import { expectTarget } from './navigation'
+import { scheduleDefinition } from './schedule-fixture'
+
+async function start(workspace: Workspace, text: string, values: { agentId?: string, projectId?: string } = {}) {
+  const chat = await workspace.api('/api/chats', 'POST', values)
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
+  return chat
+}
+
+async function openHome(page: Page) {
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await expect(page.getByRole('heading', { name: 'Fil', exact: true }).first()).toBeVisible({ timeout: 30000 })
+}
+
+test('the home page answers a plain question in place and leads to what comes next', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const designer = workspace.service.agent({ name: 'Designer' })
+  const asks = await start(workspace, 'Finish the empty state. fixture:cairn-choice', { agentId: designer.id })
+  await expect.poll(() => workspace.service.questions.list(asks.id).length, { timeout: 30000 }).toBe(1)
+  const rich = await start(workspace, 'Plan the navigation. fixture:cairn-question')
+  await expect.poll(() => workspace.service.questions.list(rich.id).length, { timeout: 30000 }).toBe(1)
+  await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition('Morning triage', designer.id, 'Go'), enabled: true })
+
+  await openHome(page)
+  await expect(page.getByRole('heading', { name: 'What are we building?', level: 1 })).toBeVisible()
+  const next = page.getByRole('region', { name: 'Coming up' })
+  await expect(next.getByRole('link', { name: /Morning triage.*Designer/ })).toBeVisible()
+
+  const answers = page.getByRole('region', { name: 'Answer from here' })
+  const card = answers.getByRole('article').filter({ hasText: 'Which empty state should I finish?' })
+  await expect(card.getByRole('button')).toHaveCount(2)
+  // Several choices are needed there: the card only opens the conversation.
+  const planning = answers.getByRole('article').filter({ hasText: 'How should we introduce the new navigation?' })
+  await expect(planning.getByRole('link', { name: 'Answer', exact: true })).toBeVisible()
+  await expect(planning.getByRole('button')).toHaveCount(0)
+  await expectSingleScroll(page)
+  await page.screenshot({ path: test.info().outputPath('home-answers.png'), animations: 'disabled' })
+
+  // A number typed in the composer is text; anywhere else it points at a choice.
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await message.fill('2')
+  await expect(message).toBeFocused()
+  await message.fill('')
+  await message.blur()
+  await page.keyboard.press('2')
+  const checklist = card.getByRole('button', { name: 'A checklist' })
+  await expect(checklist).toBeFocused()
+  expect(workspace.service.questions.list(asks.id)[0].status).toBe('pending')
+  await page.keyboard.press('Enter')
+  await expect.poll(() => workspace.service.questions.list(asks.id)[0].status).toBe('answered')
+  await expect(card).toHaveCount(0, { timeout: 30000 })
+  await expect(planning).toBeVisible()
+
+  await planning.getByRole('link', { name: 'Answer', exact: true }).click()
+  await expect(page).toHaveURL(/\/chats\//)
+  await expect(page.getByRole('checkbox', { name: /Chat view/ })).toBeVisible()
+})
+
+test('an answer the installation refuses stays on its card and can be sent again', async ({ page, workspace }) => {
+  const asks = await start(workspace, 'Finish the empty state. fixture:cairn-choice')
+  await expect.poll(() => workspace.service.questions.list(asks.id).length, { timeout: 30000 }).toBe(1)
+  await useRelayForHttpMocks(page)
+  const sent: string[] = []
+  await page.route('**/questions/*/answer', async (route) => {
+    sent.push(route.request().postDataJSON().id)
+    if (sent.length === 1)
+      return route.fulfill({ status: 503, json: { error: 'The installation is busy' } })
+    await route.continue()
+  })
+  await openHome(page)
+  const card = page.getByRole('article').filter({ hasText: 'Which empty state should I finish?' })
+  const choice = card.getByRole('button', { name: 'The stones' })
+  await expect(choice).toBeVisible()
+  await choice.click()
+  await expect(card.getByRole('alert')).toContainText('The installation is busy')
+  await choice.click()
+  await expect.poll(() => workspace.service.questions.list(asks.id)[0].status).toBe('answered')
+  // The second try is the same answer, so an uncertain first one is never counted twice.
+  expect(new Set(sent).size).toBe(1)
+  expect(sent.length).toBeGreaterThan(1)
+})
+
+test('the home page says when all is balanced and starts again with a recent pair', async ({ page, workspace }) => {
+  const ops = workspace.service.agent({ name: 'Ops' })
+  const project = await workspace.service.project({ name: 'Website', path: workspace.projectPath })
+  const done = await start(workspace, 'Check the backups', { agentId: ops.id, projectId: project.id })
+  await expect.poll(() => workspace.service.store.run(done.id)?.status, { timeout: 30000 }).toBe('succeeded')
+
+  await openHome(page)
+  await expect(page.getByRole('heading', { name: 'All balanced', level: 1 })).toBeVisible()
+  await expect(page.getByText('Nothing needs you.', { exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Answer from here' })).toHaveCount(0)
+  await expectSingleScroll(page)
+
+  await page.getByRole('link', { name: 'New conversation' }).first().click()
+  await expect(page).toHaveURL(/\/chats$/)
+  await page.getByRole('group', { name: 'Recent pairs' }).getByRole('button', { name: `Ops, ${project.name}`, exact: true }).click()
+  await expectTarget(page, 'Agent', 'Ops')
+  await expectTarget(page, 'Project', project.name)
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
+})

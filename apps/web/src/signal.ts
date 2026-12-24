@@ -264,7 +264,7 @@ export function filSections(fil: Fil): FilSection[] {
   const sections: FilSection[] = [
     { key: 'needs', label: 'Needs you', items: fil.forYou.filter(item => item.kind !== 'unread') },
     { key: 'unread', label: 'Unread', items: fil.forYou.filter(item => item.kind === 'unread') },
-    { key: 'running', label: 'Running', items: fil.live },
+    { key: 'running', label: 'At work', items: fil.live },
     { key: 'waiting', label: 'Waiting', items: fil.waiting },
     { key: 'recent', label: 'Recent', items: fil.recent },
   ]

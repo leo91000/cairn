@@ -8,7 +8,7 @@ const select = readFileSync(new URL('../src/styles/select.css', import.meta.url)
 const ruleDetail = readFileSync(new URL('../src/components/RuleDetail.vue', import.meta.url), 'utf8')
 const ruleList = readFileSync(new URL('../src/components/RuleAgenda.vue', import.meta.url), 'utf8')
 const chats = readFileSync(new URL('../src/views/Chats.vue', import.meta.url), 'utf8')
-const controlSurfaces = ['canvas', 'sidebar', 'surface', 'raised', 'inset', 'hover', 'soft', 'variant', 'danger-surface']
+const controlSurfaces = ['canvas', 'table', 'surface', 'raised', 'inset', 'hover', 'soft', 'variant', 'danger-surface']
 
 function color(token: string, scheme: 'light' | 'dark'): number[] {
   const value = new RegExp(`--${token}: ([^;]+);`).exec(theme)![1]!
@@ -94,7 +94,7 @@ it.each(['light', 'dark'] as const)('keeps stopped rule labels readable on the b
 })
 
 it.each(['light', 'dark'] as const)('keeps editor and Settings section heading tokens readable in %s mode', (scheme) => {
-  for (const [label, surface] of [['muted', 'canvas'], ['muted', 'sidebar'], ['danger', 'canvas']] as const)
+  for (const [label, surface] of [['muted', 'canvas'], ['muted', 'table'], ['danger', 'canvas'], ['danger', 'table']] as const)
     expect(textContrast(color(`color-${label}`, scheme), color(`color-${surface}`, scheme)), `${label} on ${surface}`).toBeGreaterThanOrEqual(4.5)
 })
 

@@ -12,7 +12,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { showWholeFil } from './navigation'
+import { expectTarget, openSettings, showWholeFil } from './navigation'
 
 isolatedWorkspaceTest('workspace lists keep their content and actions inside the pane at 1100px', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1100, height: 844 })
@@ -49,7 +49,7 @@ isolatedWorkspaceTest('workspace lists keep their content and actions inside the
   await expect(mcp.getByRole('button', { name: 'Test', exact: true }).filter({ visible: true })).toBeInViewport({ ratio: 1 })
   await assertFits()
 
-  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Projects', exact: true }).click()
+  await openSettings(page, 'Projects')
   const project = main.locator('.resource-card').filter({ hasText: 'Design system' })
   await expect(project.getByRole('link', { name: 'Start chat' })).toBeInViewport({ ratio: 1 })
   await assertFits()
@@ -75,6 +75,7 @@ test('reviews the open workspace layout and compact chat controls across themes 
     }
   }
 
+  // The loop above ends on a phone, whose chooser lists every agent and project at once.
   const projects = page.getByRole('group', { name: 'Project', exact: true })
   const project = projects.getByRole('radio', { name: 'Design system', exact: true })
   await expect(project).toBeInViewport({ ratio: 1 })
@@ -180,7 +181,7 @@ test('keeps projects compact and agent summaries readable with several resources
   const builder = agents.getByRole('radio', { name: 'UI builder', exact: true })
   const draft = page.getByRole('textbox', { name: 'Message', exact: true })
 
-  await expect(webApp).toBeChecked()
+  await expectTarget(page, 'Project', 'Web app')
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.screenshot({ animations: 'disabled', path: testInfo.outputPath('direct-choices-desktop.png') })

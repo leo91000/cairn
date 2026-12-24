@@ -1,6 +1,7 @@
 import type { InjectionKey, Ref } from 'vue'
 import type { LocationQueryRaw } from 'vue-router'
 import type { FilConversationOrigin } from './navigation-focus'
+import type { Fil } from './signal'
 import { plainLinkActivation } from './navigation-focus'
 
 export const newComposerHash = '#new-message'
@@ -34,3 +35,6 @@ export const workspaceActionsKey: InjectionKey<{
   openPhoneFilConversation: (to: string, origin: FilConversationOrigin, keyboard: boolean) => Promise<void>
   returnToPhoneFil: (event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) => Promise<void>
 }> = Symbol('workspace actions')
+
+/** The Fil the shell already keeps up to date, for the home page beside it. */
+export const workspaceFilKey: InjectionKey<{ fil: Readonly<Ref<Fil>>, now: Readonly<Ref<number>> }> = Symbol('workspace Fil')

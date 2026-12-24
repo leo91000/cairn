@@ -54,7 +54,7 @@ isolatedWorkspaceTest('Mark as read has a visible keyboard outline on an unread 
   const row = filList(page).locator(`[data-fil-key="chat:${notes.id}"]`)
   await expect(row).toHaveAttribute('data-unread', '')
   await row.getByRole('button', { name: 'Open “Weekly release notes”', exact: true }).press('Tab')
-  await expect(row).toHaveClass(/\bbg-soft\b(?!\/)/)
+  await expect(row).toHaveClass(/\bbg-surface\b(?!\/)/)
   const read = row.getByRole('button', { name: 'Mark “Weekly release notes” as read', exact: true })
   await expect(read.and(page.locator(':focus-visible'))).toBeFocused()
   await expect(read).toHaveCSS('outline-style', 'solid')

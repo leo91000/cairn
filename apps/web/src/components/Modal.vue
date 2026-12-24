@@ -52,8 +52,15 @@ function show() {
 function close() {
   if (!dialog.value?.open)
     return
-  dialog.value?.close()
-  restoreDialogOpener(previous, props.returnFocus)
+  const target = typeof props.returnFocus === 'function' ? props.returnFocus() : props.returnFocus
+  // The browser gives focus back to the opener by itself: hold it when the focus goes elsewhere.
+  const held = target === false && previous && !previous.inert ? previous : undefined
+  if (held)
+    held.inert = true
+  dialog.value.close()
+  if (held)
+    held.inert = false
+  restoreDialogOpener(previous, () => target)
 }
 
 onMounted(async () => {

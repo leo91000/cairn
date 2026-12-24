@@ -33,6 +33,26 @@ The `phone`, `tablet`, `compact`, and `short` variants describe the existing
 responsive breakpoints. Preserve `min-h-0` and `min-w-0` through shrinking layouts.
 See [workspace scrolling](UI-SCROLLING.md) before changing panel heights.
 
+## Workspace frame
+
+Wide windows lay the workspace on a table, in three parts:
+
+- **Rail** (`NavRail.vue`): the places of the workspace, always in reach. Search,
+  Settings and the account sit at its foot.
+- **List** (`App.vue`): the conversations, the agents, the pages of the Space or the
+  settings, depending on the open page. `workspace-section.ts` is the only place
+  that maps a page to its rail entry and list; add new pages there.
+- **Sheet**: the page itself, on the canvas, with rounded corners. Pages do not draw
+  their own frame.
+
+Use `bg-table` for the frame and `bg-table-hover` for its rows, `bg-canvas` for the
+sheet, `bg-surface` for cards on it. Phones have no rail: the dock leads to the Fil,
+the rules and the settings, and the Fil is the home screen.
+
+The home page `/` is the new-conversation view of `Chats.vue` with `FilHome.vue`
+below its composer. `fil-home.ts` holds its rules: which pairs to offer, which
+questions one choice settles, and what comes next.
+
 ## Icons
 
 `@egoist/tailwindcss-icons` discovers the installed Lucide, Tabler, and Simple

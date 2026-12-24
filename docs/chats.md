@@ -146,7 +146,8 @@ Validation includes authenticated API boundaries, restricted project access, liv
 Codex, Claude Code and OpenCode use the same `cairn_workspace.ask_questions`
 interface. It creates a questionnaire and immediately returns its ID. The agent
 can continue independent work or end its turn while it waits for the answer. A **Your input** card opens the questionnaire on web; Android presents the
-same choices in its native dialog.
+same choices in its native dialog. A question with a single choice to make can also be
+answered from the home page on web, and from its notification on Android.
 
 Each question defaults to single choice, or can allow multiple choices with
 optional `minChoices` and `maxChoices`. A comment accompanies selected options;

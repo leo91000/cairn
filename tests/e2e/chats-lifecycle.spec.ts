@@ -19,7 +19,9 @@ import {
   workspacePath,
 } from './fixtures'
 import {
+  chooseTarget,
   expectClearScrollEdge,
+  expectTarget,
   filList,
   showWholeFil,
   sidebar,
@@ -143,6 +145,8 @@ test('desktop sidebar toggles in place and the floating panel keeps the scrollba
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const sidebar = page.getByRole('complementary', { name: 'Sidebar', exact: true })
+  const list = page.locator('#workspace-sidebar')
+  const rail = page.getByRole('navigation', { name: 'Workspace navigation' })
   const left = page.locator('[aria-controls="workspace-sidebar"]')
   const right = page.getByRole('button', { name: 'Conversation panel', exact: true })
   const panel = page.getByRole('complementary', { name: 'Conversation panel', exact: true })
@@ -150,8 +154,10 @@ test('desktop sidebar toggles in place and the floating panel keeps the scrollba
   await draft.fill('Keep this draft')
   await left.press('Enter')
   await expect(left).toHaveAttribute('aria-expanded', 'false')
-  await expect(sidebar).toBeHidden()
-  await expect.poll(async () => (await left.boundingBox())!.x).toBe(24)
+  // The list folds away; the rail stays within reach.
+  await expect(list).not.toBeInViewport()
+  await expect(rail).toBeInViewport({ ratio: 1 })
+  await expect.poll(async () => (await left.boundingBox())!.x).toBeLessThan(130)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(left).toBeFocused()
   await left.press('Enter')
@@ -176,7 +182,7 @@ test('desktop sidebar toggles in place and the floating panel keeps the scrollba
   await expect(feed.locator('.activity-conversation:not(.defer-layout)')).toBeAttached()
   for (const width of [1920, 1640, 1280]) {
     await page.setViewportSize({ width, height: 900 })
-    await expect.poll(async () => (await geometry()).scrollbar).toBe(width - 4)
+    await expect.poll(async () => (await geometry()).scrollbar).toBe(width - 14)
     const before = await geometry()
     await right.click()
     await expect(panel).toBeVisible()
@@ -212,8 +218,11 @@ test('the new conversation chooser keeps its scrollbar clear of the panel', asyn
   await page.setViewportSize({ width: 1440, height: 520 })
   await page.goto(workspacePath('/chats'))
   await authenticateWorkspace(page)
-  const chooser = page.locator('.chat-chooser')
-  await expect(chooser.getByRole('group', { name: 'Agent', exact: true })).toBeVisible()
+  // Larger text makes the start page outgrow a short window that still has room for the panel.
+  await page.addStyleTag({ content: ':root { font-size: 150% }' })
+  const chooser = page.locator('.chat-start')
+  await expect(chooser.getByRole('button', { name: /^Agent: / })).toBeVisible()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('A long first message\n'.repeat(12))
   await expect.poll(() => chooser.evaluate(el => el.scrollHeight - el.clientHeight)).toBeGreaterThan(0)
   const edge = () => chooser.evaluate(el => el.getBoundingClientRect().right)
   const before = await edge()
@@ -402,8 +411,8 @@ test('changing agents while projects load clears a project outside the new agent
   try {
     await page.goto(workspacePath(`/chats?project=${project.id}`))
     await authenticateWorkspace(page)
-    await page.getByRole('radio', { name: agent.name, exact: true }).check()
-    await expect(page.getByRole('radio', { name: 'All authorized projects', exact: true })).toBeChecked()
+    await chooseTarget(page, 'Agent', agent.name)
+    await expectTarget(page, 'Project', 'All authorized projects')
   }
   finally {
     release.resolve()
@@ -416,7 +425,7 @@ test('explicit conversation links and agent commands focus the composer', async 
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
-  const newConversation = page.getByRole('region', { name: 'Reading pane', exact: true }).getByRole('link', { name: /New conversation/ })
+  const newConversation = page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'New conversation', exact: true })
   await newConversation.click()
   await expect(page).toHaveURL(workspacePath('/chats'))
   await expect(composer).toBeFocused()
@@ -428,7 +437,7 @@ test('explicit conversation links and agent commands focus the composer', async 
   await palette.getByRole('option', { name: `New conversation with ${agent.name}`, exact: true }).click()
   await expect(page).toHaveURL(workspacePath(`/chats?agent=${agent.id}`))
   await expect(composer).toBeFocused()
-  await expect(page.getByRole('radio', { name: agent.name, exact: true })).toBeChecked()
+  await expectTarget(page, 'Agent', agent.name)
   await expect(composer).toHaveValue('')
   await page.goBack()
   await expect(page).toHaveURL(workspacePath('/chats'))
@@ -436,7 +445,7 @@ test('explicit conversation links and agent commands focus the composer', async 
 
   const agentEditor = workspacePath(`/agents/${agent.id}?section=identity`)
   await page.goto(workspacePath('/agents'))
-  await page.getByRole('link', { name: agent.name, exact: true }).click()
+  await page.getByRole('main').getByRole('link', { name: agent.name, exact: true }).click()
   await page.getByRole('navigation', { name: 'Agent sections', exact: true }).getByRole('link', { name: /^Identity/ }).click()
   await expect(page).toHaveURL(agentEditor)
   const startChat = page.getByRole('link', { name: 'Chat with this agent', exact: true })

@@ -22,8 +22,10 @@ import {
   workspacePath,
 } from './fixtures'
 import {
+  expectTarget,
   filList,
   openSettings,
+  sectionLink,
   showWholeFil,
   sidebar,
   signOutFromMenu,
@@ -65,7 +67,7 @@ for (const scenario of ['owner', 'member', 'provisional-session', 'provisional-q
         }
 
         await tab.goto(workspaceUrl)
-        await expect(tab.getByRole('radio', { name: agent.name, exact: true })).toBeChecked()
+        await expectTarget(tab, 'Agent', agent.name)
       }
 
       const text = 'Plan a rehearsal at the old harbor'
@@ -102,7 +104,7 @@ for (const scenario of ['owner', 'member', 'provisional-session', 'provisional-q
       if (permittedAgent) {
         await expect(composer).toHaveValue('')
         releasePermissions?.()
-        await expect(tab.getByRole('radio', { name: 'Research agent', exact: true })).toBeChecked()
+        await expectTarget(tab, 'Agent', 'Research agent')
       }
 
       await expect(composer).toHaveValue(text)
@@ -146,7 +148,7 @@ for (const delayed of ['projects', 'agents']) {
       await (await permissions).finished()
       await (await otherList).finished()
       await member.getByRole('textbox', { name: 'Message', exact: true }).fill('Scoped draft')
-      await expect(member.getByRole('radio', { name: agent.name, exact: true })).toHaveCount(0)
+      await expect(member.getByRole('button', { name: `Agent: ${agent.name}`, exact: true })).toHaveCount(0)
       const send = member.getByRole('button', { name: 'Send', exact: true })
       await expect(send).toBeDisabled()
       release.resolve()
@@ -158,8 +160,8 @@ for (const delayed of ['projects', 'agents']) {
         await expect(failure).toHaveCount(0)
       }
 
-      await expect(member.getByRole('radio', { name: agent.name, exact: true })).toBeChecked()
-      await expect(member.getByRole('radio', { name: project.name, exact: true })).toBeChecked()
+      await expectTarget(member, 'Agent', agent.name)
+      await expectTarget(member, 'Project', project.name)
       await expect(member.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('Scoped draft')
       await expect(send).toBeEnabled()
     }
@@ -204,7 +206,7 @@ test('the phone Settings dock moves keyboard focus from Plugins into Settings', 
   await expect(page).toHaveURL(/\/settings$/)
   await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 1 })).toBeFocused()
   await page.keyboard.press('Tab')
-  await expect(page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true })).toBeFocused()
+  await expect(sectionLink(page, 'Agents')).toBeFocused()
 })
 
 test('Settings keeps the focused navigation link across the phone breakpoint in both directions', async ({ page }) => {
@@ -302,7 +304,8 @@ test('phone Settings transfers Projects focus on the first widen', async ({ page
   await phoneProjects.focus()
   await expect(phoneProjects).toBeFocused()
   await page.setViewportSize({ width: 641, height: 844 })
-  await expect(sidebar(page).getByRole('link', { name: 'Projects', exact: true })).toBeFocused()
+  // Beside the rail, projects are the first page of the Space.
+  await expect(sidebar(page).getByRole('link', { name: 'Space', exact: true })).toBeFocused()
 })
 
 test('an explicit performance opt-out survives focus when browser storage writes fail', async ({ page }) => {
@@ -602,7 +605,7 @@ test('the installation search placeholder is readable in light and dark mode', a
 })
 
 test('Back to settings has a visible keyboard outline in light and dark mode', async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 844 })
+  await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(workspacePath('/connections'))
   await signIn(page)
 
@@ -1010,11 +1013,13 @@ test('phone Settings keeps keyboard focus when opening the list and returning fr
 })
 
 for (const width of [390, 1440]) {
-  test(`Integrations starts at the active tab and returns focus to Settings at ${width}px`, async ({ page }) => {
+  test(`Integrations starts at the active tab at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 800 })
-    await page.goto(workspacePath('/settings'))
+    // The rail's Space lists the integrations; phones list them in Settings and come back there.
+    const start = width === 390 ? '/settings' : '/projects'
+    await page.goto(workspacePath(start))
     await signIn(page)
-    const entry = page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Integrations', exact: true })
+    const entry = sectionLink(page, 'Integrations')
     await expect(entry).toBeEnabled()
     await entry.press('Enter')
 
@@ -1027,6 +1032,9 @@ for (const width of [390, 1440]) {
     await expect(plugins).toBeFocused()
     await page.keyboard.press('Tab')
     await expect(tabs.getByRole('link', { name: 'MCPs', exact: true })).toBeFocused()
+    if (width !== 390)
+      return
+
     await page.keyboard.press('Shift+Tab')
     await page.keyboard.press('Shift+Tab')
     await page.keyboard.press('Shift+Tab')
@@ -1040,10 +1048,10 @@ for (const width of [390, 1440]) {
 }
 
 isolatedWorkspaceTest('the active Integrations tab outline contrasts with its fill and adjacent surface in both themes', async ({ page }) => {
-  await page.goto(workspacePath('/settings'))
+  await page.goto(workspacePath('/projects'))
   await signIn(page)
 
-  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Integrations', exact: true }).press('Enter')
+  await sectionLink(page, 'Integrations').press('Enter')
   const tab = page.getByRole('navigation', { name: 'Integrations', exact: true }).getByRole('link', { name: 'Connections', exact: true })
   await expect(tab).toHaveAttribute('aria-current', 'page')
   await expect(tab).toBeFocused()
@@ -1065,7 +1073,7 @@ test('desktop Settings chords move focus into Rules and the Fil', async ({ page 
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto(workspacePath('/settings'))
   await signIn(page)
-  const agents = page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true })
+  const agents = sectionLink(page, 'Agents')
   const destinations = [
     { key: 'r', path: '/rules', target: page.getByRole('heading', { name: 'Rules', exact: true, level: 1 }) },
     { key: 'f', path: '/', target: page.getByRole('button', { name: 'Filter the Fil', exact: true }) },
@@ -1091,8 +1099,7 @@ test('keyboard activation of an already open sidebar destination moves focus int
   await page.setViewportSize({ width: 1440, height: 800 })
   await page.goto(workspacePath('/connections'))
   await signIn(page)
-  const settings = page.getByRole('navigation', { name: 'Settings sections' })
-  const entry = settings.getByRole('link', { name: 'Integrations', exact: true })
+  const entry = sectionLink(page, 'Integrations')
   const tabs = page.getByRole('navigation', { name: 'Integrations', exact: true })
 
   for (const label of ['Connections', 'Plugins', 'MCPs']) {
@@ -1105,7 +1112,7 @@ test('keyboard activation of an already open sidebar destination moves focus int
     await expect(tab).toBeFocused()
   }
 
-  const agents = settings.getByRole('link', { name: 'Agents', exact: true })
+  const agents = sectionLink(page, 'Agents')
   await agents.click()
   await expect(agents).toHaveAttribute('aria-current', 'page')
   await agents.press('Enter')
@@ -1156,7 +1163,7 @@ test('resizing bare settings across 640 px keeps the account panel mounted', asy
   await expect(backToCairn).toBeEnabled()
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(workspacePath('/'))
-  await expect(page.getByRole('heading', { name: 'Pick up where your agents are.', exact: true, level: 1 })).toBeFocused()
+  await expect(page.getByRole('heading', { name: /^(What are we building\?|All balanced)$/, level: 1 })).toBeFocused()
 })
 
 isolatedWorkspaceTest('middle-clicking Back to Cairn recovers a quota-limited path-based draft and Plan', async ({ page, workspace }) => {

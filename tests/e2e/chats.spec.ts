@@ -17,7 +17,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { showWholeFil } from './navigation'
+import { expectTarget, showWholeFil } from './navigation'
 import { projectResumeDiagnostic, RESUME_DIAGNOSTIC_MARKER } from './resume-diagnostic'
 
 type ResumeDiagnosticWindow = Window & {
@@ -1092,8 +1092,8 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await page.goto(workspacePath('/projects'))
   await authenticateWorkspace(page)
   await page.getByRole('link', { name: 'Start chat' }).first().click()
-  await expect(page.getByRole('group', { name: 'Agent', exact: true }).getByRole('radio', { name: 'Main agent', exact: true })).toBeChecked()
-  await expect(page.getByRole('group', { name: 'Project', exact: true }).getByRole('radio', { name: 'Design system', exact: true })).toBeChecked()
+  await expectTarget(page, 'Agent', 'Main agent')
+  await expectTarget(page, 'Project', 'Design system')
   await page.setViewportSize({ width: 1440, height: 1000 })
   await expectSingleScroll(page)
   await page.screenshot({ path: test.info().outputPath('chat-new-desktop-light.png'), animations: 'disabled' })
@@ -1150,7 +1150,7 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await expect(page.locator('.activity-message').filter({ hasText: 'Add a regression test for keyboard navigation' }).last()).toBeVisible()
   await page.goto(workspacePath('/agents'))
   await page.locator('article').filter({ has: page.getByRole('heading', { name: 'Release engineer', exact: true }) }).getByRole('link', { name: 'Start chat' }).click()
-  await expect(page.getByRole('group', { name: 'Agent', exact: true }).getByRole('radio', { name: 'Release engineer', exact: true })).toBeChecked()
+  await expectTarget(page, 'Agent', 'Release engineer')
 })
 
 test('undoing an edit while Send is in flight leaves the composer empty after reload', async ({ page, workspace }) => {

@@ -18,6 +18,24 @@ management, warn about credentials and host sudo, preserve concurrent decisions
 on reload and record a boolean on the existing agent save events. The server
 enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
 
+## Web redesign, first step: frame, Fil and home (2026-12-24)
+
+The web takes the look of the mobile rework, laid out for wide windows. Data,
+operations and MCP tools do not change.
+
+- **Rail and list**: Fil, Agents, Rules and Space stay at the left edge with search,
+  settings and the account. The list beside them follows the open page. Android keeps
+  its bottom bar and the same four places; **Espace** is the web's Space.
+- **Home**: `/` opens the composer with, below it, up to three conversations that need
+  the person and the next runs and waits. A question that one choice settles is
+  answered there. On Android the same answer is given from the notification or the
+  conversation, and the Fil stays the home screen, as on phones on the web.
+- **Recent pairs**: a new conversation offers the last agents and projects used
+  together. Android proposes the shown project and its first usable agent instead.
+- **All balanced**: the home page says when nothing needs the person, as the Fil does
+  on Android.
+- `G` then `F`, `A`, `R`, `P` or `S` opens the Fil, Agents, Rules, Space and Settings.
+
 ## Mobile rework, first step: shared base and Fil (2026-12-23)
 
 Android changes its presentation without any new data or operation: both MCP
@@ -31,7 +49,7 @@ phone.
   changes. A page opened from a tab stays in that tab, and tapping the open tab
   goes back one page. A link to one of these pages, such as **Règles** in a
   conversation's drawer, selects its tab: Back then follows that tab and ends on
-  the Fil. The web keeps its sidebar.
+  the Fil. The web has a rail, see above.
 - **Agents** takes the Fil's header, shown project and scrolling. It reads its list
   again each time it opens, as it has no refresh button. **Au travail** lists the
   agents with a running or queued conversation, or one waiting for an answer;
@@ -510,8 +528,8 @@ shared text and files, launcher shortcuts and the home screen widget. They use t
 same HTTP commands as the screens and add no server capability, so the public MCP
 and `cairn_installation` are unchanged.
 
-`conversation_question_answered` carries `source` (`conversation` or
-`notification`). Android also emits `conversation_follow_started` and
+`conversation_question_answered` carries `source` (`conversation`,
+`notification` or, on the web, `home`). Android also emits `conversation_follow_started` and
 `quick_entry_opened` with `source` (`widget`, `shortcut` or `share`) and, for a
 share, `has_files`. None carries text, names or identifiers.
 

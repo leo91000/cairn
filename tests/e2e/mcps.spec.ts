@@ -12,7 +12,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { expectNewConversationFocusHandoff } from './navigation'
+import { expectNewConversationFocusHandoff, openSettings } from './navigation'
 
 function connectionState(page: Page) {
   return page.getByTestId('mcp-state')
@@ -705,9 +705,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     // The provider requires a document navigation. Use workspace links from here
     // so the journey doesn't interrupt unrelated background requests with reloads.
     const documentTimeOrigin = await page.evaluate(() => performance.timeOrigin)
-    const settingsSections = page.getByRole('navigation', { name: 'Settings sections' })
     const integrations = page.getByRole('navigation', { name: 'Integrations', exact: true })
-    const backToSettings = page.getByRole('main').getByRole('link', { name: 'Back to settings', exact: true })
     const backToMcps = page.getByRole('link', { name: 'Back to MCPs', exact: true })
     const designWorkspace = page.getByRole('link', { name: 'Design workspace', exact: true })
     const mcpSections = page.getByRole('navigation', { name: 'MCP sections' })
@@ -740,8 +738,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     }
 
     await backToMcps.click()
-    await backToSettings.click()
-    await settingsSections.getByRole('link', { name: 'Agents', exact: true }).click()
+    await openSettings(page, 'Agents')
     await page.getByRole('link', { name: 'New agent', exact: true }).click()
     for (const width of [680, 768]) {
       await page.setViewportSize({ width, height: 900 })
@@ -775,7 +772,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
 
     // The connection lists the agents that reach it and links to their access.
     await page.getByRole('link', { name: 'Back to agents', exact: true }).click()
-    await settingsSections.getByRole('link', { name: 'Integrations', exact: true }).click()
+    await openSettings(page, 'Integrations')
     await integrations.getByRole('link', { name: 'MCPs', exact: true }).click()
     await designWorkspace.click()
     await mcpSections.getByRole('button', { name: /^Agents/ }).click()

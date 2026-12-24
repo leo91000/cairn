@@ -673,16 +673,17 @@
 }
 
 .chat-composer {
-  --glass-edge: light-dark(#14365a38, #b4ceef45);
   --glass-shadow: light-dark(#222b5026, #0006);
-  border-color: var(--glass-edge);
-  background: var(--color-surface);
-  box-shadow: 0 10px 32px -6px var(--glass-shadow), inset 0 1px #ffffff18;
+  border-color: light-dark(#14365a2e, #8db8e84a);
+  border-radius: 22px;
+  background: linear-gradient(120deg, light-dark(#ffffffeb, #1d1d27eb) 45%, light-dark(#e6eef7eb, #1d2b3deb)), var(--color-canvas);
+  box-shadow: 0 10px 32px -6px var(--glass-shadow), inset 0 1px light-dark(#fff, #ffffff12);
 }
 
+/* A moving conversation shows faintly through the composer it slides under. */
 @supports (backdrop-filter: blur(1px)) {
   .chat-composer {
-    background: linear-gradient(125deg, #ffffff0b, transparent 55%, #8db8e81a), light-dark(#ffffffbb, #1f2332bc);
+    background: linear-gradient(120deg, light-dark(#ffffffe0, #1d1d27e0) 45%, light-dark(#e6eef7e0, #1d2b3de0));
     backdrop-filter: blur(18px) saturate(155%);
   }
 }
@@ -704,6 +705,16 @@
 
 .chat-dock .composer-entry textarea {
   min-height: 30px;
+  field-sizing: content;
+}
+
+/* Before the first message the composer is the page: it gets room to write. */
+.chat-start .composer-body {
+  padding: 14px 8px 6px;
+}
+
+.chat-start .composer-entry textarea {
+  min-height: 60px;
   field-sizing: content;
 }
 

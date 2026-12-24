@@ -85,6 +85,7 @@ import ChatQuestions from '../components/ChatQuestions.vue'
 import ChatSideQuestions from '../components/ChatSideQuestions.vue'
 import ChatSwitcher from '../components/ChatSwitcher.vue'
 import ComposerAttachments from '../components/ComposerAttachments.vue'
+import ComposerTarget from '../components/ComposerTarget.vue'
 import ConnectionSheet from '../components/ConnectionSheet.vue'
 import ConversationDeletion from '../components/ConversationDeletion.vue'
 import ConversationPanel from '../components/ConversationPanel.vue'
@@ -92,6 +93,7 @@ import ConversationRename from '../components/ConversationRename.vue'
 import ConversationSharing from '../components/ConversationSharing.vue'
 import ConversationTechnicalDetails from '../components/ConversationTechnicalDetails.vue'
 import ConversationTitle from '../components/ConversationTitle.vue'
+import FilHome from '../components/FilHome.vue'
 import Icon from '../components/Icon.vue'
 import LiveSessions from '../components/LiveSessions.vue'
 import MessageAttachments from '../components/MessageAttachments.vue'
@@ -111,6 +113,7 @@ import UiNotice from '../components/UiNotice.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
 import { drawerSwipe } from '../conversation-drawers'
 import { takeTransferredConversationText } from '../draft-transfer'
+import { needsAnswer, recentPairs } from '../fil-home'
 import { launchMessage } from '../first-send'
 import { savedIsCurrent } from '../history-cache'
 import {
@@ -156,6 +159,7 @@ import {
   headerStatus,
   isExclusivelySuspended,
 } from '../run-status'
+import { phoneLayoutKey } from '../settings-paths'
 import { backgroundWait, identityColor } from '../signal'
 import { chatSkills } from '../skill-mentions'
 import {
@@ -175,7 +179,7 @@ import {
 import { iconButton } from '../ui'
 import { useChatAttachments } from '../use-chat-attachments'
 import { useLiveRun } from '../use-live-run'
-import { workspaceActionsKey } from '../workspace-actions'
+import { workspaceActionsKey, workspaceFilKey } from '../workspace-actions'
 import {
   activeWorkingDraftId,
   captureWorkspaceDraftScope,
@@ -713,6 +717,45 @@ const dock = ref<HTMLElement>()
 const dockHeight = ref(0)
 const feedShown = computed(() => !(route.params.id && !detail.value) && !inactive.value
   && !!(detail.value?.execution || detail.value?.environmentExpired || timeline.value.length || delivery.value.sending.length))
+// Before its first message, a conversation is one centred page: who works, where, and the composer.
+const phone = inject(phoneLayoutKey, ref(false))
+const starting = computed(() => !(route.params.id && !detail.value) && !inactive.value && !feedShown.value)
+const centred = computed(() => starting.value && !phone.value)
+// The Fil's own page adds what waits for the person below that composer.
+const home = computed(() => route.path === '/')
+watch(home, (opened) => {
+  if (opened)
+    resetConversationTools()
+})
+const shellFil = inject(workspaceFilKey, undefined)
+// Everything is quiet only once the list is known and holds something.
+const balanced = computed(() => home.value && !!shellFil && chats.value.length > 0 && !needsAnswer(shellFil.fil.value).length)
+const balancedNote = computed(() => {
+  const running = shellFil?.fil.value.live ?? []
+  const [first] = running
+  if (!first)
+    return 'Nothing needs you.'
+  return running.length === 1
+    ? `Nothing needs you. ${first.agent} is still working on “${first.title}”.`
+    : `Nothing needs you. ${running.length} conversations are at work.`
+})
+const pairs = computed(() => centred.value && !detail.value
+  ? recentPairs(chats.value, draftAccess.value, state.agents, state.projects, { agentId: agentId.value, projectId: projectId.value })
+  : [])
+
+function startWith(pair: { agentId: string, projectId: string }) {
+  agentId.value = pair.agentId
+  projectId.value = pair.projectId
+  textarea.value?.focus()
+}
+
+const ideas = ['Explore this project', 'Review recent changes', 'Help me build…']
+
+function startFrom(idea: string) {
+  draft.value = idea
+  textarea.value?.focus()
+}
+
 const dockOverlap = computed(() => feedShown.value ? dockHeight.value : 0)
 const dockResize = new ResizeObserver(() => {
   dockHeight.value = dock.value?.offsetHeight ?? 0
@@ -1932,7 +1975,7 @@ function key(event: KeyboardEvent) {
           <a :href="href" @click="workspaceActions ? workspaceActions.followSettings($event, navigate) : navigate($event)"><Icon :name="Settings" :size="18" />Settings</a>
         </RouterLink>
       </ChatSwitcher>
-      <header class="chat-header">
+      <header v-if="!home" class="chat-header">
         <span role="status" class="sr-only">{{ announcedStatus }}</span>
         <button
           class="chat-float hidden size-11 place-items-center phone:grid"
@@ -2031,7 +2074,7 @@ function key(event: KeyboardEvent) {
         <section
           ref="chatBody"
           class="chat-workspace relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-          :class="docked && (subagentTeam || sideOpen ? 'with-thread' : panelOpen && 'with-panel')"
+          :class="[docked && (subagentTeam || sideOpen ? 'with-thread' : panelOpen && 'with-panel'), { 'chat-start': centred }]"
           :style="{ '--dock-overlap': `${dockOverlap}px` }"
           :aria-busy="!!route.params.id && !detail"
           aria-label="Chat workspace"
@@ -2062,7 +2105,7 @@ function key(event: KeyboardEvent) {
               {{ error || detail?.lifecycleError }}
             </UiAlert>
           </div>
-          <div v-else-if="!detail?.execution && !detail?.environmentExpired && !timeline.length && !delivery.sending.length" class="chat-chooser flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">
+          <div v-else-if="starting && phone" class="chat-chooser flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">
             <div class="m-auto flex w-full max-w-170 shrink-0 flex-col items-center">
               <AgentAvatar
                 v-if="selectedAgent"
@@ -2144,16 +2187,39 @@ function key(event: KeyboardEvent) {
               </div>
               <div v-if="!detail" class="flex flex-wrap justify-center gap-2">
                 <button
-                  v-for="idea in ['Explore this project', 'Review recent changes', 'Help me build…']"
+                  v-for="idea in ideas"
                   :key="idea"
                   class="rounded-full bg-surface px-4 py-2.5 text-xs text-muted hover:bg-hover hover:text-ink"
-                  @click="draft = idea; textarea?.focus()"
+                  @click="startFrom(idea)"
                 >
                   {{ idea }}
                 </button>
               </div>
             </div>
           </div>
+          <header v-else-if="centred" class="mx-auto w-full max-w-188 shrink-0 px-5" :class="balanced ? 'pt-10 pb-7 text-center short:pt-4 short:pb-3' : 'flex items-center gap-4 pt-14 pb-5 short:pt-4'">
+            <img
+              src="/brand/cairn-stones.webp"
+              alt=""
+              width="420"
+              height="443"
+              class="shrink-0"
+              :class="balanced ? 'mx-auto mb-5 h-37 w-auto short:h-16 short:mb-2' : 'h-15.5 w-auto'"
+            >
+            <div class="min-w-0">
+              <component :is="home ? 'h1' : 'h2'" class="font-heading font-extrabold tracking-[-.035em] text-ink" :class="balanced ? 'text-4xl!' : 'text-[28px]!'">
+                {{ balanced ? 'All balanced' : 'What are we building?' }}
+              </component>
+              <p v-if="balanced" class="mt-1.5 text-[15px] wrap-anywhere text-muted">
+                {{ balancedNote }}
+              </p>
+            </div>
+            <ResourceListStatus
+              v-if="!detail && !targetReady && !noAgent"
+              kind="agents"
+              errors-only
+            />
+          </header>
           <ActivityFeed
             v-else
             ref="activity"
@@ -2217,8 +2283,8 @@ function key(event: KeyboardEvent) {
           <div
             v-if="!inactive"
             ref="dock"
-            :class="{ 'chat-dock': feedShown, 'is-compact': compactComposer }"
-            class="mx-auto w-full max-w-205 shrink-0 px-5 pb-1 pt-3 phone:px-0 phone:pt-2"
+            :class="[centred ? 'max-w-188' : 'max-w-205 pt-3', { 'chat-dock': feedShown, 'is-compact': compactComposer }]"
+            class="mx-auto w-full shrink-0 px-5 pb-1 phone:px-0 phone:pt-2"
           >
             <UiNotice
               v-if="detail?.environmentExpired && detail.environmentError"
@@ -2454,7 +2520,8 @@ function key(event: KeyboardEvent) {
                     :skills="skills"
                     aria-label="Message"
                     :disabled="readOnly || noAgent"
-                    :placeholder="compactComposer ? `Message ${headerAgent}…` : readOnly || noAgent ? 'Only people with access to this agent can write here' : planRequested ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (held ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : diskWait ? 'Add a message…' : steers ? 'Message the agent while it works…' : responding ? 'Add a follow-up…' : skills.length ? 'Message your agent… Type $ for skills' : 'Message your agent…'"
+                    :placeholder="compactComposer ? `Message ${headerAgent}…` : readOnly || noAgent ? 'Only people with access to this agent can write here' : planRequested ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (held ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : diskWait ? 'Add a message…' : steers ? 'Message the agent while it works…' : responding ? 'Add a follow-up…' : skills.length ? `${centred ? 'Give a task to an agent' : 'Message your agent'}… Type $ for skills` : centred ? 'Give a task to an agent…' : 'Message your agent…'"
+                    :menu-below="centred"
                     :rows="feedShown ? 1 : 2"
                     maxlength="50000"
                     @focus="beginWriting"
@@ -2465,11 +2532,19 @@ function key(event: KeyboardEvent) {
                   />
                 </div>
                 <div class="composer-tools flex items-center justify-between gap-2 pt-2">
-                  <div class="flex min-w-0 flex-1 items-center gap-1">
+                  <div class="flex min-w-0 flex-1 items-center gap-1" :class="{ 'flex-wrap gap-y-2': centred }">
                     <AttachMenu
                       :trigger-class="iconButton"
                       :disabled="busy || readOnly || noAgent || attachments.length >= MAX_ATTACHMENTS"
                       @files="addFiles"
+                    />
+                    <ComposerTarget
+                      v-if="centred && !detail && targetReady"
+                      v-model:agent="agentId"
+                      v-model:project="projectId"
+                      :agents="agents"
+                      :projects="projects"
+                      :disabled="busy"
                     />
                     <div v-show="!compactComposer" class="contents" @click.capture="beginWriting">
                       <AssistantPicker
@@ -2562,6 +2637,41 @@ function key(event: KeyboardEvent) {
                 </div>
               </div>
             </form>
+          </div>
+          <div v-if="centred && !detail && !noAgent" class="mx-auto w-full max-w-188 shrink-0 px-5 pb-10">
+            <div
+              v-if="pairs.length && !balanced"
+              class="flex flex-wrap items-center gap-2"
+              role="group"
+              aria-label="Recent pairs"
+            >
+              <span aria-hidden="true" class="mr-1 ml-1 text-[13px] text-muted">Recent pairs</span>
+              <button
+                v-for="pair in pairs"
+                :key="pair.key"
+                type="button"
+                class="press inline-flex h-9 max-w-full items-center gap-2 rounded-full border border-line bg-surface pr-3.5 pl-1.5 text-[13px] text-ink hover:bg-hover disabled:opacity-50"
+                :aria-label="`${pair.agentName}, ${pair.projectName || 'all projects'}`"
+                :disabled="busy"
+                @click="startWith(pair)"
+              >
+                <AgentAvatar :name="pair.agentName" :identity="pair.agentId" :size="22" />
+                <span class="truncate font-medium">{{ pair.agentName }}</span>
+                <span class="truncate text-muted">{{ pair.projectName || 'All projects' }}</span>
+              </button>
+            </div>
+            <div v-else class="flex flex-wrap gap-2" :class="{ 'justify-center': balanced }">
+              <button
+                v-for="idea in ideas"
+                :key="idea"
+                type="button"
+                class="press inline-flex h-9 items-center rounded-full border border-line bg-surface px-3.5 text-[13px] font-medium text-ink hover:bg-hover"
+                @click="startFrom(idea)"
+              >
+                {{ idea }}
+              </button>
+            </div>
+            <FilHome v-if="home && shellFil" />
           </div>
         </section>
       </div>
@@ -2671,6 +2781,13 @@ function key(event: KeyboardEvent) {
 @media (max-width: 640px) {
  .chat-header { gap: 7px; padding-block: 8px; }
 }
+/* One scroller holds the title, the composer and what follows; short pages sit in the middle. */
+.chat-start {
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+.chat-start > :nth-child(1 of header) { margin-top: auto; }
+.chat-start > :last-child { margin-bottom: auto; }
 .round-action {
   display: grid;
   width: 40px;

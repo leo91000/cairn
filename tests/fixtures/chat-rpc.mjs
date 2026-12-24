@@ -9,7 +9,7 @@ import {
 import path from 'node:path'
 import process from 'node:process'
 import activityEvents from './activity-events.json' with { type: 'json' }
-import { askCairn, navigationQuestions } from './cairn-questions.mjs'
+import { askCairn, choiceQuestions, navigationQuestions } from './cairn-questions.mjs'
 
 export function chatFixture() {
   const file = path.join(process.env.CODEX_HOME, 'fixture-conversation.json')
@@ -603,9 +603,10 @@ export function chatFixture() {
           throw new Error('Resume did not preserve context or switch accounts')
       }
 
-      if (text.includes('fixture:cairn-question')) {
+      if (/fixture:cairn-(?:question|choice)/.test(text)) {
         hold = true
-        askCairn(thread.fixtureConfig.mcp_servers.cairn_workspace, navigationQuestions).then(() => {
+        const questions = text.includes('fixture:cairn-choice') ? choiceQuestions : navigationQuestions
+        askCairn(thread.fixtureConfig.mcp_servers.cairn_workspace, questions).then(() => {
           hold = false
           finish()
         }).catch((error) => {
