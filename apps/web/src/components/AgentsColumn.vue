@@ -17,7 +17,7 @@ const selected = computed(() => route.path.startsWith('/agents/') ? route.params
 </script>
 
 <template>
-  <nav aria-label="Agents list" class="grid content-start gap-px">
+  <nav aria-label="Agents list" class="grid grid-cols-1 content-start gap-px">
     <!-- Only the owner has a page for each agent: members read who they are and what they do. -->
     <component
       :is="owner ? RouterLink : 'div'"

@@ -202,7 +202,7 @@ function when(at: number) {
 </script>
 
 <template>
-  <div v-if="cards.length || next.length" ref="root" class="grid gap-8 pt-9 text-left">
+  <div v-if="cards.length || next.length" ref="root" class="grid grid-cols-1 gap-8 pt-9 text-left">
     <section v-if="cards.length" :aria-labelledby="`${id}-answers`">
       <div class="mb-2.5 flex items-center gap-3">
         <h2 :id="`${id}-answers`" class="text-base! font-bold!">

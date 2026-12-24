@@ -131,7 +131,7 @@ async function followSection(event: MouseEvent, item: Item, navigate: (event: Mo
 </script>
 
 <template>
-  <nav :aria-label="scope === 'space' ? 'Space sections' : 'Settings sections'" class="grid content-start" :class="variant === 'page' ? 'gap-5' : 'gap-3'">
+  <nav :aria-label="scope === 'space' ? 'Space sections' : 'Settings sections'" class="grid grid-cols-1 content-start" :class="variant === 'page' ? 'gap-5' : 'gap-3'">
     <div v-for="(group, index) in groups" :key="index">
       <p v-if="group.title" class="mb-1 text-xs font-semibold text-muted" :class="variant === 'page' ? 'px-4' : 'px-2.5'">
         {{ group.title }}

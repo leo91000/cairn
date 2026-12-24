@@ -137,6 +137,7 @@ const places: Place[] = [
       data-tip="Search"
       :data-kbd="`${modifier} K`"
       data-side="right"
+      :disabled="disabled"
       @click="actions.search()"
     >
       <Icon :name="Search" :size="20" />
@@ -196,5 +197,6 @@ const places: Place[] = [
   color: var(--color-muted);
   transition: background-color 0.15s, color 0.15s;
 }
+.rail-tool:disabled { pointer-events: none; opacity: 0.5; }
 .rail-tool:hover { background: var(--color-table-hover); color: var(--color-ink); }
 </style>

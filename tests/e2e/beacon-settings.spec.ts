@@ -760,6 +760,7 @@ test('account method changes keep header actions disabled while the request is p
     await expect(page).toHaveURL(/\/settings$/)
     await expect(accountButton).toBeDisabled()
     await expect(settingsLink).toBeDisabled()
+    await expect(page.getByRole('button', { name: 'Search workspace', exact: true })).toBeDisabled()
     // Resizing to a phone viewport also keeps every dock link, including New conversation, disabled.
     await page.setViewportSize({ width: 390, height: 844 })
     const dock = page.getByRole('navigation', { name: 'Quick navigation', exact: true })

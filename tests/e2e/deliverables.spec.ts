@@ -1178,6 +1178,14 @@ test('a file beside the conversation leaves its shortcuts, its files and its pan
     await first.click()
     await expect(viewer).toBeVisible()
     await expect(questions).toBeHidden()
+
+    // Too narrow for both, the window shows the file alone.
+    await page.setViewportSize({ width: 1100, height: 1000 })
+    await expect(viewer).toBeVisible()
+    await expect(questions).toHaveCount(0)
+    await expect(viewer.getByRole('heading', { name: 'First', exact: true })).toBeVisible()
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await expect(viewer).toBeVisible()
     await passage.scrollIntoViewIfNeeded()
     await passage.evaluate(paragraph => document.getSelection()!.selectAllChildren(paragraph))
     await ask.click()

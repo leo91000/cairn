@@ -418,11 +418,16 @@ const onFileResize = () => fileFits.value = fileQuery.matches
 fileQuery.addEventListener('change', onFileResize)
 onBeforeUnmount(() => fileQuery.removeEventListener('change', onFileResize))
 const fileBeside = ref(false)
-// A window that becomes too narrow shows the file alone, not under the panel's sheet.
+// A window that becomes too narrow shows the file alone, not under the sheet of what it covered.
 watch(docked, (fits) => {
-  if (!fits && (fileBeside.value || activity.value?.filesOpen))
-    panelOpen.value = false
-})
+  if (fits || (!fileBeside.value && !activity.value?.filesOpen))
+    return
+
+  panelOpen.value = false
+  openedSubagent.value = null
+  if (sideOpen.value)
+    sideQuestions.value?.close()
+}, { flush: 'sync' })
 let panelTrigger: HTMLElement | null = null
 
 function togglePanel(trigger: HTMLElement) {
@@ -2629,7 +2634,7 @@ function key(event: KeyboardEvent) {
                     :skills="skills"
                     aria-label="Message"
                     :disabled="readOnly || noAgent"
-                    :placeholder="compactComposer ? `Message ${headerAgent}…` : readOnly || noAgent ? 'Only people with access to this agent can write here' : planRequested ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (held ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : diskWait ? 'Add a message…' : steers ? 'Message the agent while it works…' : responding ? 'Add a follow-up…' : skills.length ? `${centred ? 'Give a task to an agent' : 'Message your agent'}… Type $ for skills` : centred ? 'Give a task to an agent…' : 'Message your agent…'"
+                    :placeholder="compactComposer ? `Message ${headerAgent}…` : readOnly || noAgent ? 'Only people with access to this agent can write here' : planRequested ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (held ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : diskWait ? 'Add a message…' : steers ? 'Message the agent while it works…' : responding ? 'Add a follow-up…' : skills.length ? `${centred && !detail ? 'Give a task to an agent' : 'Message your agent'}… Type $ for skills` : centred && !detail ? 'Give a task to an agent…' : 'Message your agent…'"
                     :menu-below="centred"
                     :rows="feedShown ? 1 : 2"
                     maxlength="50000"

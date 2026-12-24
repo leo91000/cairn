@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test'
+import type { Locator, Page } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
@@ -202,4 +202,24 @@ test('a project the agent may not use stays named so another can be chosen', asy
   await project.click()
   await page.getByRole('menuitemradio', { name: 'Website', exact: true }).click()
   await expectTarget(page, 'Project', 'Website')
+})
+
+test('long names are shortened inside the home page and the list of agents', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Designer', description: 'Interfaces, icons, wording and every other thing that a very long description can say about an agent' })
+  const name = 'Read every open pull request of the design system and summarize what changed for each of the teams'
+  await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition(name, agent.id, 'Go'), enabled: true })
+  await page.setViewportSize({ width: 900, height: 800 })
+  await openHome(page)
+  const next = page.getByRole('region', { name: 'Coming up' })
+  await expect(next.getByRole('link', { name: new RegExp(name) })).toBeVisible()
+  const fits = (locator: Locator) => locator.evaluate((element) => {
+    const pane = element.closest('main, .list-column')!.getBoundingClientRect()
+    return element.getBoundingClientRect().right <= pane.right
+  })
+  expect(await fits(next.getByRole('link', { name: new RegExp(name) }))).toBe(true)
+
+  await page.goto(workspacePath('/agents'))
+  const row = page.getByRole('navigation', { name: 'Agents list' }).getByRole('link', { name: /Designer/ })
+  await expect(row).toBeVisible()
+  expect(await fits(row)).toBe(true)
 })
