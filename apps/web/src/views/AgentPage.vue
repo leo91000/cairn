@@ -738,11 +738,11 @@ watch(draft, () => {
     validate()
 }, { deep: true })
 
-function body(reapprove: string[] = [], nativeNodes: string[] = []): ReplaceAgentInput {
+function body(reapprove: string[] = [], nativeNodes: string[] = [], reviewed = draft.value): ReplaceAgentInput {
   // Also set once a new agent exists: a recovery update must not overwrite another client's change.
   const revision = agent.value?.revision
   // Only a loaded connection list says which ones were deleted.
-  const profile = savedDraft(draft.value, state.workspaceLoaded && state.installationRole === 'owner' ? state.mcps.map(connection => connection.id) : undefined)
+  const profile = savedDraft(reviewed, state.workspaceLoaded && state.installationRole === 'owner' ? state.mcps.map(connection => connection.id) : undefined)
   return {
     agentId: agent.value?.id ?? id.value,
     revision: revision ?? '',
@@ -996,7 +996,8 @@ async function commit(reapprove: string[]) {
     else if (profileChanged) {
       if (draft.value.provider !== saved.value.provider)
         await requireCodingAgentConnection(draft.value.provider)
-      result = await replaceAgent(api, body(reapprove, nativeNodes))
+      // Exactly what was reviewed: a right changed during the connection check waits for its own review.
+      result = await replaceAgent(api, body(reapprove, nativeNodes, submitted))
     }
     else {
       result = agent.value!
@@ -1741,7 +1742,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
         v-if="dirty || isNew || serverError || conflict"
         class="pointer-events-auto relative flex min-h-13 max-w-180 min-w-0 flex-wrap items-center gap-x-5 gap-y-2 rounded-[20px] bg-ink py-2 pr-2 pl-5 text-canvas shadow-pop phone:w-full"
         role="region"
-        aria-label="Unsaved changes"
+        :aria-label="dirty || isNew || conflict ? 'Unsaved changes' : 'Agent message'"
       >
         <!-- A long message takes its own line on a phone, above the buttons. -->
         <div class="min-w-32 flex-1 basis-32 text-[13px] leading-snug" :class="{ 'phone:basis-52': conflict || serverError || errorCount }">
@@ -1788,11 +1789,20 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               {{ busy ? 'Creating…' : 'Create agent' }}
             </button>
           </template>
+          <!-- An error about something else than an edit, such as a refused deletion. -->
+          <button
+            v-else-if="!dirty"
+            type="button"
+            :class="barPrimary"
+            @click="serverError = ''"
+          >
+            Dismiss
+          </button>
           <template v-else>
             <button
               type="button"
               :class="barButton"
-              :disabled="busy || !dirty"
+              :disabled="busy"
               @click="discard"
             >
               Discard
@@ -1801,7 +1811,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               type="button"
               class="inline-flex items-center gap-2"
               :class="[barPrimary]"
-              :disabled="busy || !dirty"
+              :disabled="busy"
               @click="requestSave"
             >
               {{ busy ? 'Saving…' : 'Save' }}<span aria-hidden="true" class="text-xs font-medium text-muted phone:hidden">{{ modifier }} S</span>

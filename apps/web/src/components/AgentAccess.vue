@@ -76,7 +76,7 @@ const emit = defineEmits<{ open: [section: SectionId] }>()
           <span v-if="item.problem" class="shrink-0 font-normal text-muted">{{ item.problem }}</span>
         </span>
         <span v-if="card.more" class="px-1 text-xs font-medium text-muted">+{{ card.more }}</span>
-        <p v-if="card.detail" class="w-full text-xs leading-relaxed text-muted">
+        <p v-if="card.detail" class="w-full text-xs leading-relaxed wrap-anywhere text-muted">
           {{ card.detail }}
         </p>
       </div>

@@ -522,6 +522,24 @@ isolatedWorkspaceTest('the menu of an agent page answers the pointer', async ({ 
   await expect(page.getByRole('main').getByRole('link', { name: 'Menu agent', exact: true })).toHaveCount(0)
 })
 
+isolatedWorkspaceTest('a refused deletion is said once and gives the task field back', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Referenced agent' })
+  await useRelayForHttpMocks(page)
+  await page.route(`**/api/agents/${agent.id}`, route => route.request().method() === 'DELETE'
+    ? route.fulfill({ status: 409, json: { error: 'A rule still uses this agent.' } })
+    : route.continue())
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'More for Referenced agent', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Delete Referenced agent', exact: true }).click()
+  await page.getByRole('dialog', { name: 'Delete Referenced agent?' }).getByRole('button', { name: 'Delete agent', exact: true }).click()
+  const message = page.getByRole('region', { name: 'Agent message' })
+  await expect(message.getByRole('alert')).toHaveText('A rule still uses this agent.')
+  await message.getByRole('button', { name: 'Dismiss', exact: true }).click()
+  await expect(message).toHaveCount(0)
+  await expect(page.getByRole('link', { name: /^Give a task to Referenced agent/ })).toBeVisible()
+})
+
 isolatedWorkspaceTest('words typed while an agent is being saved stay in its draft', async ({ page, workspace }) => {
   const agent = workspace.service.agent({ name: 'Fast typist' })
   await useRelayForHttpMocks(page)
@@ -602,6 +620,20 @@ isolatedWorkspaceTest('a late answer or a resize leaves a reader where they scro
   await page.setViewportSize({ width: 740, height: 440 })
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   expect(await pane.evaluate(element => element.scrollTop)).toBeGreaterThan(300)
+
+  // Even while the end of the field they were in still shows.
+  await page.setViewportSize({ width: 1100, height: 800 })
+  const instructions = page.getByLabel('Instructions', { exact: true })
+  await instructions.click()
+  await pane.evaluate((element) => {
+    const field = element.querySelector('textarea')!
+    element.scrollTop += field.getBoundingClientRect().bottom - element.getBoundingClientRect().top - 130
+  })
+  const place = await pane.evaluate(element => element.scrollTop)
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  await page.setViewportSize({ width: 1100, height: 780 })
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(Math.abs(await pane.evaluate(element => element.scrollTop) - place)).toBeLessThanOrEqual(21)
 })
 
 isolatedWorkspaceTest('Agent tabs and access cards keep keyboard focus when resizing', async ({ page, workspace }) => {

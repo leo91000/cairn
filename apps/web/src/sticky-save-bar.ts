@@ -30,34 +30,40 @@ export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined
     // Where the row ends once the page scrolls under it, measured from the top of the pane.
     const covered = () => row ? Math.max(0, row.getBoundingClientRect().bottom - scroller.getBoundingClientRect().top) : 0
 
+    // What scrolls between the floating controls and the bar, or nothing when they meet.
+    function visible() {
+      const pane = scroller!.getBoundingClientRect()
+      const top = pane.top + covered() + clearance
+      const bottom = Math.min(pane.bottom, bar!.getBoundingClientRect().top) - clearance
+      return bottom > top ? { top, bottom } : undefined
+    }
+
+    function focusedControl() {
+      const field = document.activeElement
+      if (!(field instanceof HTMLElement) || field === scroller || !field.getClientRects().length || !scroller!.contains(field) || bar!.contains(field) || row?.contains(field))
+        return undefined
+
+      return field.getBoundingClientRect()
+    }
+
     const revealFocus = () => {
       if (pressedPointers.size)
         return
 
-      const field = document.activeElement
-      if (!(field instanceof HTMLElement) || field === scroller || !field.getClientRects().length || !scroller.contains(field) || bar.contains(field) || row?.contains(field))
-        return
-
-      const pane = scroller.getBoundingClientRect()
-      const footer = bar.getBoundingClientRect()
-      const bounds = field.getBoundingClientRect()
-      const bottom = Math.min(pane.bottom, footer.top) - clearance
-      const top = pane.top + covered() + clearance
-      if (bottom > top)
-        scroller.scrollTop += editorFocusScroll(bounds.top, bounds.bottom, top, bottom)
+      const bounds = focusedControl()
+      const area = visible()
+      if (bounds && area)
+        scroller.scrollTop += editorFocusScroll(bounds.top, bounds.bottom, area.top, area.bottom)
     }
 
-    // A person who scrolled away from the focused control is reading: a resize leaves them there.
+    // A person who scrolled the focused control out of the way is reading: a resize leaves them there.
     let away = false
 
     function noticeScroll() {
-      const field = document.activeElement
-      if (!(field instanceof HTMLElement) || !scroller!.contains(field))
-        return
-
-      const pane = scroller!.getBoundingClientRect()
-      const bounds = field.getBoundingClientRect()
-      away = bounds.bottom <= pane.top || bounds.top >= pane.bottom
+      const bounds = focusedControl()
+      const area = visible()
+      if (bounds && area)
+        away = Math.abs(editorFocusScroll(bounds.top, bounds.bottom, area.top, area.bottom)) > 1
     }
 
     let frame = 0

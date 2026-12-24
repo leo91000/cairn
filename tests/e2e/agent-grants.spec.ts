@@ -566,5 +566,5 @@ test('agent overview shows plugin access as unavailable when the grant read fail
   const plugins = page.getByRole('main').locator('[data-agent-card="plugins"]')
   await expect(plugins).toContainText('Plugin access could not be loaded')
   await expect(plugins).toContainText('Unavailable')
-  await expect(plugins).not.toContainText('No plugin access by default')
+  await expect(plugins.getByText('None', { exact: true })).toHaveCount(0)
 })

@@ -133,7 +133,7 @@ const powers = computed<Power[]>(() => [
           <h3 class="font-sans text-sm! leading-snug! font-semibold!">
             Exclusive reservation
           </h3>
-          <p class="text-xs leading-relaxed text-muted">
+          <p class="wrap-anywhere text-xs leading-relaxed text-muted">
             {{ exclusive }}
           </p>
         </div>
