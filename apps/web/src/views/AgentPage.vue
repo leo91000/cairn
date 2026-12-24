@@ -159,7 +159,8 @@ const page = ref<HTMLElement>()
 const settingsPanel = ref<HTMLElement>()
 
 // The portrait hint can move the focused field without resizing the viewport or save bar.
-const saveBar = useStickySaveBar(() => settingsPanel.value)
+// The buttons that float at the top of the page cover this much of it.
+const saveBar = useStickySaveBar(() => settingsPanel.value, 50)
 
 const loaded = ref(false)
 const loadError = ref('')
@@ -432,7 +433,7 @@ const glance = computed(() => {
       section: (pluginNames.value.length ? 'plugins' : 'mcps') as SectionId,
       icon: Plug,
       label: 'Tools',
-      text: isMain.value && !pluginNames.value.length ? 'Every MCP connection' : names([...new Set(tools)], name => name) || 'No tools',
+      text: catalogError.value || grantsError.value || (!isMain.value && !state.workspaceLoaded) ? 'Not loaded' : isMain.value && !pluginNames.value.length ? 'Every MCP connection' : names([...new Set(tools)], name => name) || 'No tools',
     },
     {
       section: 'nodes' as const,
@@ -748,6 +749,18 @@ function body(reapprove: string[] = [], nativeNodes: string[] = []): ReplaceAgen
   }
 }
 
+/** Goes to what has to change: the field itself where one is wrong, else its section. */
+async function showError(target: SectionId) {
+  if (section.value !== target)
+    await router.push({ query: { section: target } })
+  // The section takes the focus when it opens; the field takes it from there.
+  await nextTick()
+  await nextTick()
+  focusAndReveal(page.value?.querySelector<HTMLElement>(`[data-agent-field="${target}"][aria-invalid="true"]`) ?? page.value?.querySelector<HTMLElement>(`#agent-section-${target}`))
+}
+
+const errorTitle = (target: SectionId) => target === 'identity' ? 'Name' : target === 'advanced' ? 'Time limit' : titles[target]
+
 async function requestSave() {
   if (busy.value || conflict.value)
     return
@@ -755,9 +768,7 @@ async function requestSave() {
   serverError.value = ''
   conflict.value = false
   if (!validate()) {
-    const first = Object.keys(fieldErrors.value)[0] as SectionId
-    if (section.value !== first)
-      await router.push({ query: { section: first } })
+    await showError(Object.keys(fieldErrors.value)[0] as SectionId)
     return
   }
 
@@ -1601,7 +1612,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               <label v-if="part === 'instructions'"><span :class="{ 'sr-only': !isNew }">Instructions</span><textarea
                 v-model="draft.instructions"
                 rows="9"
-                class="min-h-59 rounded-[18px]! px-5! py-4.5! text-[14.5px]! leading-relaxed! field-sizing-content"
+                class="max-h-[60vh] min-h-[min(236px,50vh)] rounded-[18px]! px-5! py-4.5! text-[14.5px]! leading-relaxed! field-sizing-content"
                 placeholder="Conventions, responsibilities, or checks this agent should always follow."
               /></label>
               <template v-else>
@@ -1610,6 +1621,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                   required
                   maxlength="100"
                   placeholder="e.g. Release engineer"
+                  data-agent-field="identity"
                   :aria-invalid="Boolean(fieldErrors.identity)"
                 ></label>
                 <label>Description<textarea
@@ -1684,6 +1696,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 min="1"
                 max="720"
                 required
+                data-agent-field="advanced"
                 :aria-invalid="Boolean(fieldErrors.advanced)"
               ></label>
               <p class="text-xs text-muted">
@@ -1706,16 +1719,17 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
         role="region"
         aria-label="Unsaved changes"
       >
-        <div class="min-w-0 flex-1 text-[13px] leading-snug">
+        <!-- A long message takes its own line on a phone, above the buttons. -->
+        <div class="min-w-0 flex-1 text-[13px] leading-snug" :class="{ 'phone:basis-52': conflict || serverError || errorCount }">
           <p v-if="conflict || serverError" class="flex items-start gap-2 font-medium wrap-anywhere" role="alert">
             <Icon :name="TriangleAlert" :size="15" class="mt-px shrink-0" />{{ serverError || 'This agent was changed elsewhere. Reload it before saving.' }}
           </p>
           <p v-else-if="errorCount">
             Fix {{ errorCount === 1 ? 'this' : 'these' }} before saving:
             <template v-for="(message, key, index) in fieldErrors" :key="key">
-              <RouterLink :to="{ query: { section: key } }" class="font-semibold underline">
-                {{ titles[key] }}
-              </RouterLink><template v-if="index < errorCount - 1">
+              <button type="button" class="font-semibold underline phone:min-h-11" @click="showError(key)">
+                {{ errorTitle(key) }}
+              </button><template v-if="index < errorCount - 1">
                 ,
               </template>
             </template>
@@ -1843,7 +1857,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
 
 <style scoped>
 .agent-halo {
-  background: radial-gradient(60% 100% at 50% 0, color-mix(in srgb, var(--agent-color) 26%, transparent), transparent);
+  background: radial-gradient(60% 100% at 50% 0, color-mix(in srgb, var(--agent-color) 16%, transparent), transparent);
 }
 
 .agent-dock {

@@ -2,15 +2,21 @@ import { ref, watchPostEffect } from 'vue'
 
 const clearance = 8
 const scrollInset = '--editor-save-clearance'
+const topInset = '--editor-top-clearance'
 
 export function editorFocusScroll(top: number, bottom: number, visibleTop: number, visibleBottom: number) {
+  // A field that fills the space stays where the caret took it.
+  if (top <= visibleTop && bottom >= visibleBottom)
+    return 0
+
   if (bottom - top > visibleBottom - visibleTop || top < visibleTop)
     return top - visibleTop
 
   return Math.max(0, bottom - visibleBottom)
 }
 
-export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined) {
+/** `covered` is the height of the controls that stay at the top of the page. */
+export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined, covered = 0) {
   const saveBar = ref<HTMLElement>()
 
   watchPostEffect((onCleanup) => {
@@ -33,7 +39,7 @@ export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined
       const footer = bar.getBoundingClientRect()
       const bounds = field.getBoundingClientRect()
       const bottom = Math.min(pane.bottom, footer.top) - clearance
-      const top = pane.top + clearance
+      const top = pane.top + covered + clearance
       if (bottom > top)
         scroller.scrollTop += editorFocusScroll(bounds.top, bounds.bottom, top, bottom)
     }
@@ -61,6 +67,8 @@ export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined
       scroller.style.setProperty(scrollInset, `${bar.offsetHeight + clearance}px`)
       afterFocusScroll()
     })
+    if (covered)
+      scroller.style.setProperty(topInset, `${covered + clearance}px`)
     observer.observe(bar)
     observer.observe(scroller)
 
@@ -84,6 +92,8 @@ export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined
       window.removeEventListener('blur', clearPointers)
       window.removeEventListener('resize', afterFocusScroll)
       scroller.style.removeProperty(scrollInset)
+      if (covered)
+        scroller.style.removeProperty(topInset)
     })
   })
 

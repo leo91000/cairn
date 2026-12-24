@@ -84,8 +84,7 @@ phone.
   **Accès** holds what it can use, its elevated rights and who may use it.
   **Réglages** holds its identity, engine and execution. Each section still opens as
   its own page, and one draft still covers all of them. A new agent starts on
-  **Réglages**, without **Activité**. The web keeps one overview, with a link to the
-  agent's rules.
+  **Réglages**, without **Activité**. The web has the same tabs, see above.
 - **Règles** takes the same header; its middle shows which rules are listed: all of
   them, the account's own, or those of the agent or instance the page was opened
   for. There is no project filter, because a rule does not carry a project.

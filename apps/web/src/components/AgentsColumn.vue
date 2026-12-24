@@ -95,7 +95,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', searchKey))
       v-for="agent in agents"
       :key="agent.id"
       v-bind="owner ? { 'to': `/agents/${agent.id}`, 'aria-current': selected === agent.id ? 'page' : undefined, 'tabindex': disabled ? -1 : undefined } : {}"
-      class="flex min-h-16 items-center gap-3 rounded-[14px] px-2.5 py-2.5 transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
+      class="flex min-h-16 scroll-mt-13 items-center gap-3 rounded-[14px] px-2.5 py-2.5 transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
       :class="[selected === agent.id ? 'bg-surface shadow-card' : owner && 'hover:bg-table-hover', { 'pointer-events-none opacity-50': disabled }]"
     >
       <AgentAvatar

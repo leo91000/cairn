@@ -444,10 +444,10 @@ test('explicit conversation links and agent commands focus the composer', async 
   await expect(page).toHaveURL(workspacePath('/chats'))
   await expect(composer).toHaveValue('Draft for the main agent')
 
-  const agentEditor = workspacePath(`/agents/${agent.id}?section=identity`)
+  const agentEditor = workspacePath(`/agents/${agent.id}?tab=settings`)
   await page.goto(workspacePath('/agents'))
   await page.getByRole('main').getByRole('link', { name: agent.name, exact: true }).click()
-  await page.getByRole('navigation', { name: 'Agent sections', exact: true }).getByRole('link', { name: /^Identity/ }).click()
+  await page.getByRole('navigation', { name: 'Agent sections', exact: true }).getByRole('link', { name: 'Settings' }).click()
   await expect(page).toHaveURL(agentEditor)
   const startChat = page.getByRole('link', { name: /^New task for/ })
   await page.getByLabel('Description', { exact: true }).fill('Unsaved description')

@@ -260,6 +260,35 @@ isolatedWorkspaceTest('the Agent save bar leaves focused fields visible at short
   }
 })
 
+isolatedWorkspaceTest('long instructions keep the caret in view and a refused save goes to the field to fix', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Long instructions', instructions: Array.from({ length: 80 }, (_, line) => `Rule ${line + 1}`).join('\n') })
+  await page.setViewportSize({ width: 1024, height: 620 })
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=settings`))
+  await authenticateWorkspace(page)
+  const instructions = page.getByLabel('Instructions', { exact: true })
+  await instructions.focus()
+  await page.keyboard.press('Control+End')
+  for (const line of ['One more', 'And another', 'The last one']) {
+    await page.keyboard.press('Enter')
+    await page.keyboard.type(line)
+  }
+
+  // The field scrolls inside itself, and its end stays above the save bar.
+  await expect.poll(() => instructions.evaluate((field: HTMLTextAreaElement) => field.scrollHeight - field.clientHeight - field.scrollTop)).toBeLessThan(30)
+  await expectFieldAboveSaveBar(page, 'Instructions')
+
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('')
+  await page.getByRole('heading', { name: 'Limits', level: 2 }).scrollIntoViewIfNeeded()
+  await bar.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(name).toBeFocused()
+  await expect(name).toBeInViewport({ ratio: 1 })
+  await page.getByLabel('Description', { exact: true }).focus()
+  await bar.getByRole('button', { name: 'Name', exact: true }).click()
+  await expect(name).toBeFocused()
+})
+
 isolatedWorkspaceTest('the Agent save bar keeps focus visible when the portrait hint arrives late', async ({ page, workspace }) => {
   const agent = workspace.service.agent({ name: 'Late portrait configuration' })
   await page.setViewportSize({ width: 720, height: 320 })

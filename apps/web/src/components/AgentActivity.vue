@@ -19,6 +19,7 @@ import { listHookRules } from '../../../../packages/contracts/generated/listHook
 import { setHookRuleEnabled } from '../../../../packages/contracts/generated/setHookRuleEnabled'
 import { analytics } from '../analytics'
 import { api, notify } from '../api'
+import { chatListKnown } from '../chat-list'
 import { filFilter, filSearchOpen } from '../fil-view'
 import { blockTitles, canToggleRule, describeTrigger } from '../hook-rules'
 import {
@@ -89,10 +90,12 @@ function mark(item: FilItem): { icon: IconName, tone: string, label: string } {
 }
 
 /** The Fil already lists every conversation: it opens filtered on this agent. */
-function showAll() {
+async function showAll() {
+  if (await router.push('/'))
+    return
+
   filFilter.value = props.name
   filSearchOpen.value = true
-  void router.push('/')
 }
 
 const rules = shallowRef<HookRuleSummary[]>([])
@@ -184,7 +187,7 @@ async function toggle(rule: HookRuleSummary) {
           </li>
         </ul>
         <p v-else class="rounded-[18px] border border-dashed border-control px-4 py-4 text-sm text-muted">
-          Nothing in progress. Give {{ name }} a task below.
+          {{ chatListKnown ? `Nothing in progress. Give ${name} a task below.` : 'Reading its conversations…' }}
         </p>
       </section>
 
