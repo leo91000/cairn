@@ -866,6 +866,37 @@ isolatedWorkspaceTest('Cargo build cache supports local defaults, R2 and removal
   await expect(enabled).not.toBeChecked()
 })
 
+isolatedWorkspaceTest('private Cargo caching requires each isolated client and publishing to opt in', async ({ page }) => {
+  await page.goto(workspacePath('/'))
+  await signIn(page)
+  await page.goto(workspacePath('/settings/installation'))
+  await page.getByLabel('Share compiled Rust code').check()
+  const server = page.getByLabel('Private mbx-cache server')
+  const native = page.getByLabel('Include protected native tasks')
+  const vm = page.getByLabel('Include virtual machines')
+  const publish = page.getByLabel('Allow participating tasks to publish binaries')
+  const save = page.getByRole('button', { name: 'Save build cache settings' })
+  await expect(native).toHaveCount(0)
+  await server.fill('https://cache.internal')
+  await expect(page.getByLabel('S3 bucket (optional)')).toHaveCount(0)
+  for (const toggle of [native, vm, publish]) {
+    await expect(toggle).not.toBeChecked()
+    await toggle.check()
+  }
+
+  await save.click()
+  await expect(page.getByText('Build cache settings saved', { exact: true })).toBeVisible()
+  await page.reload()
+  await expect(server).toHaveValue('https://cache.internal')
+  for (const toggle of [native, vm, publish])
+    await expect(toggle).toBeChecked()
+  await page.getByRole('button', { name: 'Remove remote cache' }).click()
+  await expect(native).toHaveCount(0)
+  await expect(page.getByLabel('S3 bucket (optional)')).toBeVisible()
+  await save.click()
+  await expect(page.getByText('Build cache settings saved', { exact: true })).toBeVisible()
+})
+
 isolatedWorkspaceTest('task storage limit is installation-wide, revision-guarded and preserves invalid drafts', async ({ page, workspace }) => {
   const obsoleteRequests: string[] = []
   page.on('request', (request) => {

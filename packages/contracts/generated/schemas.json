@@ -1052,7 +1052,7 @@
     },
     "BuildCacheSettings": {
       "additionalProperties": false,
-      "description": "An empty bucket selects local-only mode. Credentials are host provisioned.",
+      "description": "A private cache service and direct S3 are mutually exclusive. No credentials.",
       "properties": {
         "bucket": {
           "maxLength": 63,
@@ -1071,6 +1071,10 @@
           "minimum": 1,
           "type": "integer"
         },
+        "protectedNative": {
+          "default": false,
+          "type": "boolean"
+        },
         "publish": {
           "type": "boolean"
         },
@@ -1082,6 +1086,15 @@
           "maxLength": 200,
           "minLength": 1,
           "type": "string"
+        },
+        "serverUrl": {
+          "default": "",
+          "maxLength": 512,
+          "type": "string"
+        },
+        "virtualMachines": {
+          "default": false,
+          "type": "boolean"
         }
       },
       "required": [

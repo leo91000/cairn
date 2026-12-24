@@ -242,6 +242,23 @@ async fn native_helper_reports_that_a_cutoff_prevented_provider_startup() {
 
 #[tokio::test]
 async fn new_background_job_drops_the_previous_turns_cache_policy() {
+    for (backend, mode, cache) in [
+        (
+            "native",
+            "administrator",
+            serde_json::json!({"localGiB": 100}),
+        ),
+        (
+            "firecracker",
+            "",
+            serde_json::json!({"client":"firecracker", "remote":{"server":"https://cache.internal"}}),
+        ),
+    ] {
+        check_cache_refresh(backend, mode, cache).await;
+    }
+}
+
+async fn check_cache_refresh(backend: &str, mode: &str, cache: serde_json::Value) {
     use cairn_installation::background_jobs::{
         channel::Channel,
         environment,
@@ -250,8 +267,8 @@ async fn new_background_job_drops_the_previous_turns_cache_policy() {
     let directory = tempfile::tempdir().unwrap();
     let mut plan = serde_json::json!({
         "id": "attempt", "runId": "run", "cwd": directory.path(),
-        "backend": "native", "nativeMode": {"mode": "administrator"},
-        "chat": {"sandbox": "yolo"}, "buildCache": {"localGiB": 100}
+        "backend": backend, "nativeMode": {"mode": mode},
+        "chat": {"sandbox": "yolo"}, "buildCache": cache
     });
     let mut env = Environment::from([("PATH".into(), "/usr/bin:/bin".into())]);
     cairn_installation::build_cache::configure(&plan, &mut env);
@@ -301,9 +318,8 @@ async fn new_background_job_drops_the_previous_turns_cache_policy() {
         .request(Request::StartJob {
             request_id: "job".into(),
             name: "check".into(),
-            command:
-                r#"test -z "$CAIRN_BUILD_CACHE" && ! echo "$PATH" | grep -q /opt/cairn-mbx/bin"#
-                    .into(),
+            command: r#"test -z "$CAIRN_BUILD_CACHE" && ! echo "$PATH" | grep -q /cairn-mbx/bin"#
+                .into(),
         })
         .await
         .unwrap();

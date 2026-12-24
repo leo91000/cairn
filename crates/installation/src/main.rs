@@ -446,9 +446,9 @@ async fn provider_launch(
         .ok_or_else(|| Error::bad("Invalid executable path."))?;
     let mut prompt = plan["chat"].clone();
     env.remove(cairn_installation::run_output::NATIVE_ATTEMPT_ENV);
+    cairn_installation::build_cache::configure(plan, &mut env);
     if plan["backend"] == "native" {
         prompt["backend"] = "native".into();
-        cairn_installation::build_cache::configure(plan, &mut env);
         if let Some(jobs) = plan["nativeBuildJobs"].as_u64() {
             env.insert("CARGO_BUILD_JOBS".into(), jobs.to_string());
             env.insert(
