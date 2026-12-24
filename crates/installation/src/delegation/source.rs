@@ -297,7 +297,7 @@ fn capture_digest(receipt: &Receipt) -> Result<&str> {
             "Project capture exceeds 128 MiB or 20,000 files.",
         )),
         Some(22) => Err(Error::bad(
-            "Project capture requires a complete Git checkout with a resolved index, no sparse paths or submodules, and all required objects available locally.",
+            "Project capture requires a Git checkout with a resolved index, no sparse paths or submodules, and all required objects available locally.",
         )),
         Some(23) => Err(Error::bad(
             "Project capture encountered an unsupported path, link or untracked file. Select existing, non-ignored untracked files inside the project.",

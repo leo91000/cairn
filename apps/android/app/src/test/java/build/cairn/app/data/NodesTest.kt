@@ -37,7 +37,8 @@ class NodesTest {
         assertEquals(JsonPrimitive(false), sent["accepting"])
         assertEquals(JsonPrimitive(node.name), sent["name"])
         // The server keeps what is absent or null.
-        for (kept in listOf("slots", "nativeAccounts", "nativeEnabled")) assertTrue(
+        for (kept in
+            listOf("slots", "nativeAccounts", "nativeEnabled", "browserGpuDisabled")) assertTrue(
             kept,
             sent[kept].let { it == null || it == JsonNull },
         )

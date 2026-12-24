@@ -342,6 +342,7 @@ function save() {
       accepting: node.accepting,
       nativeEnabled: node.capabilities.backend === 'native' ? node.nativeEnabled : null,
       nativeAccounts: node.capabilities.backend === 'native' ? node.nativeAccounts : null,
+      browserGpuDisabled: node.capabilities.backend === 'native' ? node.browserGpuDisabled : null,
       confirmNativeAdministration: node.capabilities.backend === 'native' && node.nativeModeRequest?.mode === 'administrator',
     }
     await api(`/nodes/${node.id}`, { method: 'PUT', body: JSON.stringify(configuration) })
@@ -938,6 +939,16 @@ function revoke() {
           </UiAlert>
           <p v-if="!nativeCallers.length" class="text-sm text-muted">
             No current people are available. Refresh the installation connection before granting access.
+          </p>
+          <label class="access-row mt-4"><input
+            v-model="editing.browserGpuDisabled"
+            type="checkbox"
+            :true-value="false"
+            :false-value="true"
+            aria-describedby="browser-gpu-help"
+          >Use the graphics card for agent browsers</label>
+          <p id="browser-gpu-help" class="text-sm text-muted">
+            Makes 3D pages much lighter on the processor. Without a usable card, browsers keep software rendering. Turn this off if a page displays incorrectly.
           </p>
         </fieldset>
         <fieldset class="form-section">

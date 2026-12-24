@@ -1050,6 +1050,64 @@
       ],
       "type": "object"
     },
+    "BuildCacheSettings": {
+      "additionalProperties": false,
+      "description": "A private cache service and direct S3 are mutually exclusive. No credentials.",
+      "properties": {
+        "bucket": {
+          "maxLength": 63,
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "endpoint": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "localGiB": {
+          "format": "uint16",
+          "maximum": 4096,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "protectedNative": {
+          "default": false,
+          "type": "boolean"
+        },
+        "publish": {
+          "type": "boolean"
+        },
+        "region": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "revision": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "serverUrl": {
+          "default": "",
+          "maxLength": 512,
+          "type": "string"
+        },
+        "virtualMachines": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled",
+        "localGiB",
+        "bucket",
+        "endpoint",
+        "region",
+        "publish",
+        "revision"
+      ],
+      "type": "object"
+    },
     "Cause": {
       "properties": {
         "kind": {
@@ -4561,6 +4619,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "browserGpuDisabled": {
+          "default": false,
+          "description": "Keeps `cairn_browser` on software rendering on a native node.",
+          "type": "boolean"
+        },
         "budgetError": {
           "default": null,
           "type": [
@@ -4940,6 +5003,10 @@
         "chatId",
         "requestId"
       ],
+      "type": "object"
+    },
+    "GetBuildCacheSettingsInput": {
+      "additionalProperties": false,
       "type": "object"
     },
     "GetChatInput": {
@@ -7062,6 +7129,14 @@
       "properties": {
         "accepting": {
           "type": "boolean"
+        },
+        "browserGpuDisabled": {
+          "default": null,
+          "description": "Native nodes let browsers use the graphics card unless this is true. Omit it to\nkeep the current choice.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "confirmNativeAdministration": {
           "default": false,
@@ -12276,6 +12351,7 @@
     "AvatarConfiguration": "serialize",
     "BeginMcpInput": "deserialize",
     "BeginMcpOutput": "serialize",
+    "BuildCacheSettings": "deserialize",
     "CancelChatOutput": "serialize",
     "ChangeNativeNodeModeInput": "deserialize",
     "Chat": "deserialize",
@@ -12355,6 +12431,7 @@
     "ExportSkillArchiveInput": "deserialize",
     "ForgetSkillSourceOutput": "deserialize",
     "ForkChatInput": "deserialize",
+    "GetBuildCacheSettingsInput": "deserialize",
     "GetChatInput": "deserialize",
     "GetChatOutput": "deserialize",
     "GetChatPlanSettingsInput": "deserialize",
@@ -14713,6 +14790,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "browserGpuDisabled": {
+          "default": false,
+          "description": "Keeps `cairn_browser` on software rendering on a native node.",
+          "type": "boolean"
+        },
         "budgetError": {
           "default": null,
           "type": [
@@ -14998,6 +15080,7 @@
         "slots",
         "runtimeSlots",
         "nativeEnabled",
+        "browserGpuDisabled",
         "nativeAccounts",
         "nativeReviewedAgents",
         "nativeModeRequest",

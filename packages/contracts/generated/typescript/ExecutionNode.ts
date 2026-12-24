@@ -29,6 +29,10 @@ export interface ExecutionNode {
   slots?: number | null
   runtimeSlots?: number | null
   nativeEnabled: boolean
+  /**
+   * Keeps `cairn_browser` on software rendering on a native node.
+   */
+  browserGpuDisabled: boolean
   nativeAccounts: Array<string>
   nativeReviewedAgents: Array<string>
   nativeModeRequest?: NativeModeRequest | null

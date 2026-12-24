@@ -18,6 +18,10 @@ crate::capabilities::operations! {
         "Read whether new chat plan requests are enabled for this installation and the current revision. Disabled by default, including existing installations.";
     "save_chat_plan_settings", "manage", ChatPlanSettings => ChatPlanSettings,
         "Enable or disable new chat plan requests for this installation at the expected revision. Already accepted plan requests and questionnaire answers keep their read-only boundary.";
+    "get_build_cache_settings", "read", GetBuildCacheSettingsInput => BuildCacheSettings,
+        "Read the installation's Cargo cache settings. No credentials.";
+    "save_build_cache_settings", "manage", BuildCacheSettings => BuildCacheSettings,
+        "Configure administrator Cargo caching. Opt writable protected native tasks and VMs into a private HTTPS mbx-cache server only if all readers trust their binaries. Provision credentials separately.";
     "get_task_storage_limits", "read", GetTaskStorageLimitsInput => TaskStorageLimits,
         "Read the installation's per-task disk growth limit and revision. Workspace and managed temporary files share the limit; existing larger allowances are preserved.";
     "save_task_storage_limits", "manage", TaskStorageLimits => TaskStorageLimits,
@@ -92,6 +96,39 @@ impl SettingsOperation {
                         crate::chat_plan_settings::save(db, decode(input)?)?
                     };
                     Ok(serde_json::to_value(result)?)
+                })
+                .await;
+        }
+        if matches!(
+            self.name,
+            "get_build_cache_settings" | "save_build_cache_settings"
+        ) {
+            let save = self.name == "save_build_cache_settings";
+            let authority =
+                super::plugin_packages::Authority::for_grants(s, context, self.scope).await?;
+            let authorize = crate::authorization::Authorization::live(s, authority);
+            return s
+                .store
+                .transaction(move |db| {
+                    authorize.authorize(db)?;
+                    let settings = if save {
+                        // A legacy client can hold the current revision while ignoring
+                        // the private server fields in its GET response.
+                        if ["serverUrl", "protectedNative", "virtualMachines"]
+                            .iter()
+                            .any(|key| input.get(*key).is_none())
+                            && !crate::build_cache::view(db)?.server_url.is_empty()
+                        {
+                            return Err(crate::error::Error::conflict(
+                                "Update your client and reload all private cache settings before saving.",
+                            ));
+                        }
+                        crate::build_cache::save(db, decode(input)?)?
+                    } else {
+                        let _: GetBuildCacheSettingsInput = decode(input)?;
+                        crate::build_cache::view(db)?
+                    };
+                    Ok(serde_json::to_value(settings)?)
                 })
                 .await;
         }

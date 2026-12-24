@@ -297,7 +297,7 @@ pub(super) fn archive_entries(file: &mut File) -> Result<usize> {
         || end[4..8] != [0; 4]
         || end[8..10] != end[10..12]
         || end[20..] != [0; 2]
-        || !(3..=MAX_FILES + 3).contains(&count)
+        || !(3..=MAX_FILES + 4).contains(&count)
         || start == 0
         || start + length != footer
     {
@@ -344,6 +344,18 @@ fn unpack(mut file: File, staging: &Path, extra: &[String]) -> Result<(String, V
     if !matches!(head.len(), 40 | 64) || !digest(&head, head.len()) {
         return Err(invalid());
     }
+    if archive.index_for_name("shallow").is_some() {
+        let data = entry(&mut archive, "shallow", MAX_INDEX)?;
+        let shallow = std::str::from_utf8(&data).map_err(|_| invalid())?;
+        if !shallow.ends_with('\n')
+            || !shallow
+                .split_terminator('\n')
+                .all(|line| digest(line, head.len()))
+        {
+            return Err(invalid());
+        }
+        fs::write(staging.join("shallow"), data)?;
+    }
     let index = entry(&mut archive, "index", MAX_INDEX)?;
     let tracked = check_index(&index, head.len())?;
 
@@ -357,11 +369,11 @@ fn unpack(mut file: File, staging: &Path, extra: &[String]) -> Result<(String, V
             return Err(invalid());
         }
         let name = std::str::from_utf8(file.name_raw()).map_err(|_| invalid())?;
-        if matches!(name, "head" | "index" | "history.pack") {
+        if matches!(name, "head" | "index" | "history.pack" | "shallow") {
             continue;
         }
         let relative = name.strip_prefix("files/").ok_or_else(invalid)?;
-        if !valid_path(relative) || !paths.insert(relative.to_owned()) {
+        if !valid_path(relative) || !paths.insert(relative.to_owned()) || paths.len() > MAX_FILES {
             return Err(invalid());
         }
         match file.unix_mode() {
@@ -569,6 +581,12 @@ pub(super) async fn restore(file: File, target: &Path, extra: Vec<String>) -> Re
         &[],
     )
     .await?;
+    // Strict indexing must know which commit parents are deliberately absent.
+    // Old captures omit this file and still require complete connectivity.
+    let shallow = staging.path().join("shallow");
+    if shallow.try_exists()? {
+        tokio::fs::rename(shallow, checkout.join(".git/shallow")).await?;
+    }
     let pack = File::open(staging.path().join("history.pack"))?;
     git(
         &checkout,

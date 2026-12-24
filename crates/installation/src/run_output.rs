@@ -587,6 +587,22 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
         .map(|project| project_line(run, project))
         .collect::<Vec<_>>()
         .join("\n");
+    let git_history = if projects.is_empty() {
+        ""
+    } else {
+        "Git projects may start with one branch at depth 1. Before reviews, comparisons, \
+         rebases or history searches, check git rev-parse --is-shallow-repository and \
+         the available refs. In an authorized writable private clone, fetch the actual \
+         base explicitly (git fetch origin refs/heads/BASE:refs/remotes/origin/BASE), \
+         deepen both sides (git fetch --deepen=64 origin refs/heads/SOURCE refs/heads/BASE) and verify the merge-base with refs/remotes/origin/BASE. \
+         For local-only work, SOURCE is the remote branch it started from. \
+         For complete ancestry, log, blame, bisect or release history, use git fetch \
+         --unshallow origin refs/heads/SOURCE refs/heads/BASE while shallow (omit duplicate refs), fetch other required branches and \
+         git fetch origin --tags for tags. Verify completeness before drawing conclusions. \
+         Integrate concurrent pushes by fetching and rebasing before retrying without force. \
+         Never modify the registered source. If history or an authorized remote is \
+         unavailable (including detached delegations), report the limitation.\n\n"
+    };
     let skills = skill_index(&run["snapshot"]["skills"]);
     let storage = if crate::native::policy::native(&run["snapshot"]["agent"]) {
         "The managed /tmp is cleared on every execution attempt. Keep SDKs and build caches \
@@ -651,7 +667,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
     };
     let prompt = format!(
         "{}\n\n{}\n\nAuthorized projects (open only those needed for the task; \
-            unopened repositories are not on disk):\n{}\n\n{tooling}\n{docker}{storage}\n\nSelected skills (read a skill's SKILL.md before using it; its \
+            unopened repositories are not on disk):\n{}\n\n{git_history}{tooling}\n{docker}{storage}\n\nSelected skills (read a skill's SKILL.md before using it; its \
             scripts and references sit beside it):\n{skills}\n\n{plugins}\n{browser}\n\nRun this task to completion within \
             its stated scope. Preserve unrelated files. Do not expose credentials. \
             {interaction}\n{presentation}{deliverables}{requested}\n{waiting}{delegation} All task-authorized effects such as creating \
@@ -958,6 +974,29 @@ mod tests {
         scan.push(b"\nDisk quota");
         scan.push(b" exceeded");
         assert!(scan.reported());
+    }
+
+    #[test]
+    fn history_guidance_covers_unopened_projects_on_both_backends() {
+        for backend in ["native", "firecracker"] {
+            let run = json!({
+                "isolated": true,
+                "snapshot": {
+                    "agent": { "access": { "backend": backend } },
+                    "availableProjects": [{ "id": "p", "name": "Project" }],
+                },
+            });
+            let instructions = super::prompt(&run, true);
+            for command in [
+                "--is-shallow-repository",
+                "--deepen=64 origin refs/heads/SOURCE refs/heads/BASE",
+                "--unshallow",
+                "--tags",
+                "merge-base",
+            ] {
+                assert!(instructions.contains(command), "{backend} {command}");
+            }
+        }
     }
 
     #[test]

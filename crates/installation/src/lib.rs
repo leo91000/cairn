@@ -13,6 +13,7 @@ pub(crate) mod authorization;
 pub(crate) mod backend_migration;
 pub mod background_jobs;
 pub mod browser_profiles;
+pub mod build_cache;
 pub(crate) mod capabilities;
 mod chat_inbox;
 pub(crate) mod chat_plan_settings;

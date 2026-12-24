@@ -13,6 +13,8 @@ data class ExecutionNode(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val availableSlots: Long = 0,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val browserGpuDisabled: Boolean = false,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val budgetError: String? = null,
     val capabilities: NodeCapabilities,
     val createdAt: Long,

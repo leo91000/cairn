@@ -145,6 +145,12 @@ impl Registry {
         }
     }
 
+    // Update only the cache environment. Provider credentials and MCP tokens
+    // must never be copied into the registry. Running jobs own their snapshot.
+    pub(super) fn configure_build_cache(&mut self, plan: &serde_json::Value) {
+        crate::build_cache::configure(plan, &mut self.environment);
+    }
+
     /// The caller supplies its stable tool-call identity. Replayed delivery
     /// returns the same job; changing the payload under that identity is refused.
     pub async fn start(&mut self, call_id: &str, name: &str, command: &str) -> Result<String> {

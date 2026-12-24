@@ -789,6 +789,7 @@ internal fun NodeEditor(
     var tags by remember(node.id) { mutableStateOf(node.tags.joinToString(", ")) }
     var accepting by remember(node.id) { mutableStateOf(node.accepting) }
     var nativeEnabled by remember(node.id) { mutableStateOf(node.nativeEnabled) }
+    var browserGpu by remember(node.id) { mutableStateOf(!node.browserGpuDisabled) }
     var nativeAccounts by remember(node.id) { mutableStateOf(node.nativeAccounts.toSet()) }
     var slots by remember(node.id) { mutableStateOf((node.slots ?: 4).toString()) }
     var cpu by remember(node.id) { mutableStateOf(node.limits.cpu.toString()) }
@@ -828,6 +829,8 @@ internal fun NodeEditor(
                     nativeAccounts =
                         if (node.capabilities.backend == NATIVE_BACKEND) nativeAccounts.toList()
                         else null,
+                    browserGpuDisabled =
+                        if (node.capabilities.backend == NATIVE_BACKEND) !browserGpu else null,
                 )
             )
         },
@@ -882,6 +885,13 @@ internal fun NodeEditor(
                             if (selected) nativeAccounts + person.id else nativeAccounts - person.id
                     }
                 }
+                Toggle("Utiliser la carte graphique pour les navigateurs", browserGpu) {
+                    browserGpu = it
+                }
+                Text(
+                    "Allège nettement les pages 3D pour le processeur. Sans carte utilisable, les navigateurs gardent le rendu logiciel. Désactivez cette option si une page s’affiche mal.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
         Toggle("Accepter de nouveaux travaux", accepting, { if (!state.busy) accepting = it })
     }
