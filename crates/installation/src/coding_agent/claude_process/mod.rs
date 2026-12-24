@@ -1814,14 +1814,41 @@ impl Turn<'_> {
         self.handle(&value).await
     }
 
+    /// The cause of a start Claude Code refused without reading its input. The write to
+    /// its stdin then fails, while its result is still waiting in its output.
+    async fn refused_start(&mut self, stdout: &mut BufReader<ChildStdout>) -> Option<Error> {
+        let mut buffer = Vec::new();
+        loop {
+            let (count, complete) = take_line(stdout.fill_buf().await.ok()?, &mut buffer).ok()?;
+            stdout.consume(count);
+            if !complete {
+                continue;
+            }
+            let value: Value = serde_json::from_slice(&buffer).ok()?;
+            buffer.clear();
+            if value["subtype"] == "init" {
+                return None;
+            }
+            if value["type"] == "result" && value["is_error"] == true {
+                return self.on_result(&value).await.err();
+            }
+        }
+    }
+
     async fn execute(
         &mut self,
         stdout: &mut BufReader<ChildStdout>,
         mut auth: Option<&mut crate::accounts::claude::Client>,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.request_context().await?;
-        self.submit_initial().await?;
+        let submitted = match self.request_context().await {
+            Ok(()) => self.submit_initial().await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = submitted {
+            let refusal = tokio::time::timeout(Duration::from_secs(1), self.refused_start(stdout));
+            return Err(refusal.await.ok().flatten().unwrap_or(error));
+        }
         let mut buffer = Vec::new();
         let mut publication = crate::chat_inbox::Publication::new(self.inbox);
         let mut timer = tokio::time::interval(Duration::from_millis(250));

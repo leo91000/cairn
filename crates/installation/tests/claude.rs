@@ -2912,18 +2912,28 @@ async fn a_start_claude_code_refuses_reports_its_own_cause() {
         })
     };
 
-    for (errors, expected) in [
+    // Claude Code refuses without reading its input: a message larger than the pipe
+    // cannot be written in full.
+    let larger_than_pipe = "x".repeat(200_000);
+    for (prompt, errors, expected) in [
         (
+            "Continue the task",
             json!(["  ", cause, "Another diagnostic"]),
+            format!("Claude Code could not start this turn: {cause}"),
+        ),
+        (
+            larger_than_pipe.as_str(),
+            json!([cause]),
             format!("Claude Code could not start this turn: {cause}"),
         ),
         // An account switch only follows a limit reported while the turn runs.
         (
+            "Continue the task",
             json!(["Claude AI usage limit reached"]),
             "Claude Code could not start this turn: Claude AI usage limit reached".to_owned(),
         ),
-        (json!([]), GENERIC.to_owned()),
-        (Value::Null, GENERIC.to_owned()),
+        ("Continue the task", json!([]), GENERIC.to_owned()),
+        ("Continue the task", Value::Null, GENERIC.to_owned()),
     ] {
         let root = TempDir::new().unwrap();
         let c = setup(&root);
@@ -2932,7 +2942,7 @@ async fn a_start_claude_code_refuses_reports_its_own_cause() {
             refused(errors).to_string(),
         )
         .unwrap();
-        let mut p = plan(&root, "Continue the task");
+        let mut p = plan(&root, prompt);
         p["sessionId"] = RESUMED_SESSION.into();
 
         let (result, events) = run_to_end(&c, p).await;
