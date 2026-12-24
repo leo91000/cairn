@@ -21,9 +21,13 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
 ## Web redesign, second step: agents (2026-12-24)
 
 - **An agent's page** has the same three tabs as Android: Activity, Access and
-  Settings. Activity shows the work in progress, recent work, the rules it follows and
+  Settings. The execution mode is a card of Access on the web, a section of
+  **Réglages** on Android. Activity shows the work in progress, recent work, the rules it follows and
   its access at a glance. Each card of Access opens its list; the elevated rights are
   written below them, each with a plain sentence and its full explanation.
+- The card of machines says why one of them takes no work, such as an owner review
+  still to come; Android says it in the section.
+- `Ctrl` or `⌘` and `S` saves the page.
 - **Settings** starts with the instructions. An agent not created yet starts there with
   its name, and shows no Activity.
 - `/agents/:id?section=…` links keep opening the section they name.

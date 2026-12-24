@@ -11,7 +11,8 @@ plugins** and **Nodes** sections. Those grants apply live; see
 
 Every permission is edited on the agent's page, on web and Android. Its **Access** tab
 summarises effective access and opens one section per area; **Settings** holds the
-instructions, model and limits. The page keeps a single draft and reviews
+instructions, model and limits, and on Android the execution mode, which the web
+lists under **Access**. The page keeps a single draft and reviews
 sensitive changes (new powers, secrets, reductions that stop work, suspended plugin
 delegations) before saving. Nodes and plugin instances only list their agents.
 
