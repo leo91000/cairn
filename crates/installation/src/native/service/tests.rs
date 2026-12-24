@@ -573,7 +573,14 @@ async fn archives_go_before_the_manager_sees_less_than_the_free_space_target() {
             .independent_storage_generation
             .is_some()
     };
-    let settle = async |sample| controller.with_trimmed_archives(sample).await;
+    // Other tests of this process can hold the cache lock, which also blocks a trim.
+    let settle = async |sample: Value| loop {
+        let settled = controller.with_trimmed_archives(sample.clone()).await;
+        if settled.as_ref().is_none_or(expirable) {
+            return settled;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
 
     let settled = settle(sample(100 * gib, 100 * gib, false)).await.unwrap();
     assert!(expirable(&settled));
@@ -584,7 +591,10 @@ async fn archives_go_before_the_manager_sees_less_than_the_free_space_target() {
     // While other work holds the storage gate, the archives stay. No environment may
     // expire in their place.
     let storage = disk::lock(&controller.state).await.unwrap();
-    let blocked = settle(sample(66 * gib, 100 * gib, false)).await.unwrap();
+    let blocked = controller
+        .with_trimmed_archives(sample(66 * gib, 100 * gib, false))
+        .await
+        .unwrap();
     assert!(!expirable(&blocked));
     assert_eq!(cached(), 2);
     drop(storage);
