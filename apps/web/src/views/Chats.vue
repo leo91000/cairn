@@ -1174,6 +1174,13 @@ function replaceComposition() {
   return generation
 }
 
+function forgetAttempt() {
+  createdChat = undefined
+  submission = undefined
+  outgoing.value = null
+  error.value = ''
+}
+
 function newConversation(text = '', { focus = true } = {}) {
   const generation = replaceComposition()
   if (chatId.value)
@@ -1182,7 +1189,6 @@ function newConversation(text = '', { focus = true } = {}) {
     saveDraft(draftKey, '', false)
   // The composer resets belong to the destination, not the previous draft.
   draftKey = ''
-  outgoing.value = null
   resetConversationTools()
   draft.value = ''
   clearAttachments()
@@ -1194,10 +1200,8 @@ function newConversation(text = '', { focus = true } = {}) {
   speed.value = ''
   agentId.value = defaultAgent(draftAccess.value, state.agents)
   projectId.value = ''
-  createdChat = undefined
-  submission = undefined
   editing.value = null
-  error.value = ''
+  forgetAttempt()
   return router.push('/chats').finally(() => {
     if (generation !== compositionGeneration)
       return
@@ -1228,6 +1232,9 @@ defineExpose({
   focusNewComposer,
   newMessageAgent: computed(() => chatId.value || noAgent.value ? undefined : agentId.value || undefined),
   addWords,
+  /** A first message failed or was never confirmed: new work starts apart from it. */
+  attempted: () => !chatId.value && !!createdChat,
+  forgetAttempt,
   /** The first message of a new conversation is on its way. */
   sendingFirst: computed(() => submitting.value && !chatId.value),
 })
@@ -1247,7 +1254,9 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   const selectedSpeed = speed.value
   const selectedAttachments = [...attachments.value]
   const editingMessage = editing.value
-  const target = detail.value ?? createdChat
+  // A conversation left by a failed first message is reused only for the same agent and project.
+  const retried = createdChat?.agentId === agentId.value && (createdChat.projectId ?? '') === projectId.value ? createdChat : undefined
+  const target = detail.value ?? retried
   const targetAgent = agentId.value
   const targetProject = projectId.value || null
   const acceptDraftSend = prepareWorkspaceDraftSend(draftScope, draftKey, { text: originalDraft, plan: originalPlan }, target?.id, target?.slug)

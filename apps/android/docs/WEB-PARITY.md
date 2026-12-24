@@ -30,8 +30,8 @@ operations and MCP tools do not change.
   the person and the next runs and waits. A question that one choice settles is
   answered there. On Android the same answer is given from the notification or the
   conversation, and the Fil stays the home screen, as on phones on the web.
-- **Recent pairs**: a new conversation offers the last agents and projects used
-  together. The home page replaces them with starting ideas when nothing needs the person.
+- **Recent pairs**: on wide windows, a new conversation offers the last agents and
+  projects used together; phones on the web keep their agent and project buttons. The home page replaces them with starting ideas when nothing needs the person.
   Android proposes the shown project and its first usable agent instead.
 - **All balanced**: the home page says when nothing needs the person, as the Fil does
   on Android.

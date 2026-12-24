@@ -482,9 +482,11 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await viewer.getByRole('button', { name: 'Copy source' }).click()
   await expect(page.locator('body')).toHaveAttribute('data-copied', /<h1>Launch ready<\/h1>/)
 
-  await expect(viewer.getByRole('status')).toHaveText('Source copied.')
+  // Beside the conversation the workspace shows its own notice, once.
+  await expect(page.locator('.toast')).toHaveText('Source copied.')
+  await expect(viewer.getByRole('status')).toHaveCount(0)
   await viewer.getByRole('button', { name: 'Copy source' }).click()
-  await expect(viewer.getByRole('status')).toContainText('Could not copy the source')
+  await expect(page.locator('.toast')).toContainText('Could not copy the source')
 
   await viewer.getByRole('button', { name: 'All deliverables', exact: true }).click()
   await viewer.getByRole('button', { name: 'Open Run summary', exact: true }).click()

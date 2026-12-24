@@ -226,14 +226,14 @@ async function newConversation(text: string, keyboard: boolean, query?: Location
   }
 
   // On the home page, words typed in the palette join the message being prepared, with its files and choices.
-  if (!query && text && newMessageAgent.value) {
+  if (!query && text && newMessageAgent.value && !conversationView.value?.attempted()) {
     closeNewComposerDialogs()
     conversationView.value?.addWords(text)
     await conversationView.value?.focusNewComposer()
     return
   }
 
-  if (!query && route.path.startsWith('/chats') && conversationView.value?.newConversation) {
+  if (!query && conversationView.value?.newConversation && (route.path.startsWith('/chats') || conversationView.value.attempted())) {
     closeNewComposerDialogs()
     return conversationView.value.newConversation(text)
   }
@@ -253,6 +253,8 @@ async function newConversation(text: string, keyboard: boolean, query?: Location
     return failure
   }
 
+  if (route.path === '/')
+    conversationView.value.forgetAttempt()
   const failure = await router.push({ path: '/chats', query })
   const duplicate = isNavigationFailure(failure, NavigationFailureType.duplicated)
   if (!failure || duplicate) {

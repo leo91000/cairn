@@ -17,7 +17,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { expectTarget, showWholeFil } from './navigation'
+import { chooseTarget, expectTarget, showWholeFil } from './navigation'
 import { projectResumeDiagnostic, RESUME_DIAGNOSTIC_MARKER } from './resume-diagnostic'
 
 type ResumeDiagnosticWindow = Window & {
@@ -435,6 +435,45 @@ for (const entry of ['command', 'workspace link', 'search draft'] as const) {
       expect(detail.messages).toHaveLength(1)
       expect(detail.messages[0].id).toBe(attempt.id)
     }
+  })
+}
+
+for (const change of ['a new conversation', 'another agent'] as const) {
+  test(`${change} from the home page leaves an uncertain first message behind`, async ({ page, workspace }) => {
+    const ops = workspace.service.agent({ name: 'Apart' })
+    await useRelayForHttpMocks(page)
+    const chats: string[] = []
+    const messagePath = /\/chats\/[^/]+\/messages$/
+    await page.route(messagePath, async (route) => {
+      if (route.request().method() !== 'POST')
+        return route.continue()
+      chats.push(new URL(route.request().url()).pathname.split('/').at(-2)!)
+      const response = await route.fetch()
+      return chats.length === 1 ? route.abort('failed') : route.fulfill({ response })
+    })
+    await page.goto(workspacePath('/'))
+    await authenticateWorkspace(page)
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    await composer.fill('Uncertain first message')
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await expect(page.getByText('Connection unavailable. Please try again.', { exact: true })).toBeVisible()
+
+    if (change === 'a new conversation') {
+      await page.getByRole('link', { name: 'New conversation', exact: true }).first().click()
+      await expect(page.getByText('Connection unavailable. Please try again.', { exact: true })).toHaveCount(0)
+      await expect(composer).toHaveValue('')
+      await composer.fill('Separate work')
+    }
+    else {
+      await chooseTarget(page, 'Agent', 'Apart')
+    }
+
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
+    expect(chats).toHaveLength(2)
+    expect(chats[1]).not.toBe(chats[0])
+    if (change === 'another agent')
+      expect(workspace.service.chats.detail(chats[1]!).agentId).toBe(ops.id)
   })
 }
 
