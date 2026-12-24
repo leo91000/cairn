@@ -66,10 +66,16 @@ export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined
       pressedPointers.clear()
     }
 
-    const observer = new ResizeObserver(() => {
-      scroller.style.setProperty(scrollInset, `${bar.offsetHeight + clearance}px`)
+    function reserve() {
+      scroller!.style.setProperty(scrollInset, `${bar!.offsetHeight + clearance}px`)
       if (row)
-        scroller.style.setProperty(topInset, `${covered() + clearance}px`)
+        scroller!.style.setProperty(topInset, `${covered() + clearance}px`)
+    }
+
+    // At once: a link to a section scrolls to it before the first resize is observed.
+    reserve()
+    const observer = new ResizeObserver(() => {
+      reserve()
       afterFocusScroll()
     })
     observer.observe(bar)

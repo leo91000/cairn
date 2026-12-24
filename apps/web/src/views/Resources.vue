@@ -376,7 +376,7 @@ async function remove() {
                 v-if="state.installationRole === 'owner'"
                 :to="`/agents/${agent.id}`"
                 class="block max-w-full truncate after:absolute after:inset-0 after:rounded-[18px] hover:text-accent focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-accent"
-                :title="agent.name"
+                :title="[agent.name, agent.description, agent.model].filter(Boolean).join('\n')"
               >
                 {{ agent.name }}
               </RouterLink>

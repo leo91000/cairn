@@ -341,6 +341,31 @@ isolatedWorkspaceTest('nothing an Agent page opens or focuses stays behind its f
   }
 })
 
+isolatedWorkspaceTest('a link to a section shows it below the floating controls, and a tab chosen from it keeps the focus', async ({ page, workspace }) => {
+  // A list taller than a phone, whose choices come below its title.
+  for (let index = 0; index < 12; index++)
+    await workspace.api(`/api/skills/global/linked-${index}`, 'PUT', { content: `---\nname: linked-${index}\ndescription: Step ${index}\n---\nDo step ${index}.\n` })
+
+  const agent = workspace.service.agent({ name: 'Linked agent', access: { projects: [], skills: ['global/linked-1'], mcps: null } })
+  await page.setViewportSize({ width: 1366, height: 650 })
+  await page.goto(workspacePath(`/agents/${agent.id}?section=model`))
+  await authenticateWorkspace(page)
+  const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
+  await expect(page.getByRole('heading', { name: 'Model', level: 2 })).toBeInViewport({ ratio: 1 })
+  await expectUncovered(picker)
+
+  await page.setViewportSize({ width: 390, height: 700 })
+  await page.goto(workspacePath(`/agents/${agent.id}?section=skills`))
+  const back = page.getByRole('link', { name: 'Back to access', exact: true })
+  await expect(back).toBeInViewport({ ratio: 1 })
+  await expectUncovered(back)
+
+  const settings = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: 'Settings' })
+  await settings.press('Enter')
+  await expect(page.getByLabel('Instructions', { exact: true })).toBeVisible()
+  await expect(settings).toBeFocused()
+})
+
 isolatedWorkspaceTest('Agent tabs and access cards keep keyboard focus when resizing', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 800 })
   const agent = workspace.service.agent({ name: 'Resize focus agent' })

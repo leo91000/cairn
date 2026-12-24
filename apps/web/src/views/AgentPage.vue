@@ -350,7 +350,7 @@ const cards = computed(() => {
       : { summary: fixed ? 'All, including future' : selectionSummary(chosen, total), ...list }),
   })
   const machines = listed(access.value.nodes, availableNodes.value, node => node.id, (node, id) => nodeName(node ?? nodes.value.find(item => item.id === id), id))
-  machines.names = machines.names.map(item => ({ ...item, online: nodes.value.find(node => node.id === item.id)?.status !== 'offline' }))
+  machines.names = machines.names.map(item => ({ ...item, online: ['online', 'local'].includes(nodes.value.find(node => node.id === item.id)?.status ?? (item.id === LOCAL_NODE_ID ? 'local' : '')) }))
   return [
     { icon: FolderGit2, ...resources('projects', projects, state.projects.length, listed(fixed ? null : projects, state.projects, item => item.id, item => item?.name ?? 'Removed project')) },
     { icon: BookOpen, ...resources('skills', skills, permittedSkills.value.length, listed(fixed ? null : skills, permittedSkills.value, skillKey, (_, key) => skillLabel(key, state.projects).name)) },
@@ -1165,14 +1165,13 @@ function open(target?: SectionId) {
 
 // Closing a list returns to the button that opened it. A tab chosen from a section keeps its focus.
 watch(section, async (id, previous) => {
-  const active = document.activeElement
   await nextTick()
   if (section.value !== id || !page.value)
     return
 
   if (id)
     showSection(id)
-  else if (previous && !inlineSections.includes(previous) && (focusIsUnclaimed(document) || document.activeElement === active))
+  else if (previous && !inlineSections.includes(previous) && focusIsUnclaimed(document))
     focusAndReveal(page.value.querySelector<HTMLElement>(`[data-agent-open="${previous}"]`)) || focusAndReveal(page.value.querySelector<HTMLElement>('h1'))
 })
 
