@@ -75,7 +75,7 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   await page.getByLabel('Name', { exact: true }).fill('Release engineer')
   await createAgent(page)
   await page.getByRole('link', { name: 'Back to agents' }).click()
-  await page.getByRole('link', { name: 'Projects', exact: true }).click()
+  await openSettings(page, 'Projects')
   await page.getByRole('button', { name: 'Add project', exact: true }).click()
   await page
     .getByRole('dialog')
@@ -96,7 +96,7 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
     .fill(workspace.projectPath)
   await page.getByRole('button', { name: 'Save project' }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
-  await page.getByRole('link', { name: 'Skills', exact: true }).click()
+  await openSettings(page, 'Skills')
   await page.getByRole('button', { name: 'New skill', exact: true }).click()
   await page.getByLabel('Skill name').fill('review')
   await page
@@ -283,7 +283,7 @@ test('appearance follows the device, persists overrides, syncs tabs and paints b
   await expect(root).toHaveAttribute('data-theme-preference', 'system')
   await expect(page.locator('#app')).toBeEmpty()
   await waitForRender(page)
-  expect(await root.evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(15, 15, 20)')
+  expect(await root.evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(19, 19, 26)')
   const beforeApp = await page.screenshot({ path: testInfo.outputPath('dark-before-app.png'), fullPage: true, animations: 'disabled' })
   const canvasPixel = await page.evaluate(async (png) => {
     const image = await createImageBitmap(new Blob([new Uint8Array(png)], { type: 'image/png' }))
@@ -294,7 +294,7 @@ test('appearance follows the device, persists overrides, syncs tabs and paints b
     image.close()
     return pixel
   }, Array.from(beforeApp))
-  expect(canvasPixel).toEqual([15, 15, 20, 255])
+  expect(canvasPixel).toEqual([19, 19, 26, 255])
 
   await page.unroute('**/assets/*.js')
   await page.reload()
@@ -339,7 +339,7 @@ test('appearance follows the device, persists overrides, syncs tabs and paints b
   await page.reload()
   await expect(page.locator('#app')).toBeEmpty()
   await expect(root).toHaveAttribute('data-theme', 'dark')
-  expect(await root.evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(15, 15, 20)')
+  expect(await root.evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(19, 19, 26)')
 })
 
 test('dark appearance settings, empty states and connection sign-in feedback', async ({ page }, testInfo) => {

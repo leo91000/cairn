@@ -33,13 +33,13 @@ const badgeClass = computed(() => {
     ref="button"
     type="button"
     data-testid="side-question-button"
-    class="flex min-h-14 shrink-0 items-center gap-2.5 rounded-xl px-1 text-base font-medium transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
+    class="-mx-1.5 flex min-h-13 w-[calc(100%+12px)] shrink-0 items-center gap-3 rounded-xl px-1.5 py-1.5 text-sm font-medium transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
     :aria-label="indicator.label"
     :title="indicator.label"
     aria-haspopup="dialog"
     @click="emit('click')"
   >
-    <span class="grid size-9 shrink-0 place-items-center rounded-xl bg-answer-surface text-answer"><Icon :name="MessageSquareQuote" :size="18" /></span>
+    <span class="grid size-8.5 shrink-0 place-items-center rounded-[10px] bg-answer-surface text-answer"><Icon :name="MessageSquareQuote" :size="16" /></span>
     Side questions
     <span class="ml-auto flex items-center gap-2 text-xs text-muted">
       <span v-if="indicator.kind === 'pending'" class="side-question-spin size-3.5 rounded-full border-2 border-accent border-r-transparent" />

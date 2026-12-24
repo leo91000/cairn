@@ -5,7 +5,7 @@ Discover commands with `cairn plugin onepassword --help`; use
 secret. See [CLI help](CLI.md) for discovery and access requirements.
 
 1Password is an ordinary plugin package (see [plugins](PLUGINS.md#1password)). In
-**Settings → Integrations → Plugins → 1Password** on web or **Espace → Connexions → 1Password** on Android, add a service account with a
+**Space → Integrations → Plugins → 1Password** on web (**Settings** instead of **Space** on a phone) or **Espace → Connexions → 1Password** on Android, add a service account with a
 name and an `ops_…` token, then save and test it. Grant it to agents from each
 agent's page, under **Secrets & plugins**. Every account starts with **no
 authorized agents**, including Main agent; the instance lists them read-only.

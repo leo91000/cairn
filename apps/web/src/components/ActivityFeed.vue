@@ -100,6 +100,8 @@ const props = defineProps<{
   trimmed: number
   compactToolbar?: boolean
   panelOpen?: boolean
+  /** The window has room for a file beside the conversation. */
+  filesDocked?: boolean
   chat?: boolean
   environmentExpired?: boolean
   environmentExpiredAt?: number | null
@@ -137,6 +139,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   togglePanel: [trigger: HTMLElement]
+  fileBeside: [open: boolean]
   load: []
   fork: [source: number]
   position: [value: ReadingPosition, key?: string]
@@ -1347,6 +1350,8 @@ defineExpose({
   jumpToPrompt,
   loadOlder,
   openFiles: (id = '') => { artifactViewer.value = id },
+  closeFiles: () => { artifactViewer.value = null },
+  filesOpen: computed(() => artifactViewer.value !== null),
   enterFullscreen,
   followLatest,
 })
@@ -1678,6 +1683,9 @@ defineExpose({
     :items="deliverables ?? []"
     :initial="artifactViewer"
     conversation-gallery
+    :docked="filesDocked && !fullscreen"
+    @beside="emit('fileBeside', $event)"
+    @select="artifactViewer = $event"
     @close="artifactViewer = null"
   />
 </template>

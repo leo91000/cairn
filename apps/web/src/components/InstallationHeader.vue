@@ -13,7 +13,7 @@ import AccountMenu from './AccountMenu.vue'
 import Icon from './Icon.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
-// The installation at the top of the workspace sidebar, and of the phone's top-level screens.
+// The installation at the foot of the list column, and at the top of the phone's main screens.
 // Its name and route open the Connection sheet; on phones search and the account stay on the right.
 const props = withDefaults(defineProps<{ sidebar?: boolean }>(), { sidebar: false })
 const installation = inject(installationKey, null)
@@ -38,11 +38,7 @@ function select(next: string) {
     role="group"
     aria-label="Installation"
   >
-    <span
-      class="cairn-app-tile shrink-0"
-      aria-hidden="true"
-      :class="sidebar ? 'size-8 rounded-[9px]' : 'size-9 rounded-[10px]'"
-    />
+    <span v-if="!sidebar" class="cairn-app-tile size-9 shrink-0 rounded-[10px]" aria-hidden="true" />
     <div v-if="switcher" class="flex min-w-0 flex-1 flex-col">
       <VirtualSelect
         :model-value="current.id"

@@ -49,7 +49,7 @@ supplies the callback that turns an approved capability call into an effect.
 ## Packages and the registry
 
 Bundled packages are embedded in the binary and always active. Installed packages
-live in `<data>/plugins/<id>/<version>/`, either uploaded from **Settings → Integrations → Plugins** on web or **Espace → Connexions** on Android
+live in `<data>/plugins/<id>/<version>/`, either uploaded from **Space → Integrations → Plugins** on web (**Settings** instead of **Space** on a phone) or **Espace → Connexions** on Android
 (“Install package”: the files, or the whole folder) or copied there by the owner. A
 version runs only after the owner approves it. Approval records a digest of the exact
 manifest and every Luau file, so any later edit on disk, an added module or a link
@@ -967,7 +967,7 @@ which the package does not hold. Rules can still call its tool.
 The bundled GitHub package (`plugins/github/`) is an ordinary package built on the
 [integrations](#integrations) above. An instance is a GitHub account:
 
-- **Sign-in.** **Settings → Integrations → Plugins → GitHub** on web or **Espace → Connexions → GitHub** on Android → add an account, then “Sign in with GitHub”
+- **Sign-in.** **Space → Integrations → Plugins → GitHub** on web or **Espace → Connexions → GitHub** on Android → add an account, then “Sign in with GitHub”
   (the OAuth App “Cairn installations”, scopes `repo`, `workflow`, `read:org`), or
   paste a token: a fine-grained token limits agents to the repositories and
   permissions chosen on GitHub. The form checks the account, warns when an OAuth
@@ -1171,7 +1171,7 @@ with its new name.
 The bundled Discord package (`plugins/discord/`) is an ordinary package: a bot is
 an instance with a credential, its Gateway session is Luau over `socket` and
 `inbound`, and its setup, panel and test are its `form`, `view` and `test` handlers.
-**Settings → Integrations → Plugins → Discord** on web or **Espace → Connexions → Discord** on Android shows each bot like any delegating instance: status and
+**Space → Integrations → Plugins → Discord** on web or **Espace → Connexions → Discord** on Android shows each bot like any delegating instance: status and
 who it is signed in as, allowed people and requests, answering agent, hourly usage,
 recent activity, what its agent can do, and its panel (server, channel, mode).
 
