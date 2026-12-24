@@ -113,6 +113,11 @@ kind of wait stays separate:
   within its diagnostic budget. Claude Code repeats a running tool's progress line
   (same `tool_use_id`); it is reported once. Warnings, suggestions and notices that stop
   the turn are always reported.
+- **Refused start.** Claude Code can end a turn before it opens the session, for example
+  when it cannot load an organization's required settings or resume the saved session.
+  That result has no text: the turn fails with the first entry of its `errors`. The
+  account does not change and Cairn does not retry by itself. After the session opens,
+  `errors` holds internal diagnostics, which Cairn does not show.
 
 `session_state_changed` is opt-in (`CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`) and
 not enabled. Completion stays correlated with result messages and consumed message
