@@ -287,7 +287,7 @@ class AuthorizeScreenTest {
                     .assertIsDisplayed()
 
                 // Approving asks who is there first; nothing is recorded until then.
-                compose.onNodeWithText("Autoriser").performClick()
+                compose.onNodeWithText("Autoriser").performScrollTo().performClick()
                 compose.onNodeWithText("C’est bien vous ?").assertIsDisplayed()
                 assertEquals(0, refusals.get())
                 compose.onNodeWithText("Recevoir un code de confirmation").performClick()
@@ -333,7 +333,10 @@ class AuthorizeScreenTest {
                 assertTrue(consents.isEmpty())
 
                 // The approval follows the proof without another tap.
-                compose.onNodeWithText("Confirmer avec une passkey").performClick()
+                compose
+                    .onNodeWithText("Confirmer avec une passkey")
+                    .performScrollTo()
+                    .performClick()
                 compose.waitUntil(10_000) {
                     compose.onAllNodesWithText("Accès autorisé").fetchSemanticsNodes().isNotEmpty()
                 }
@@ -437,7 +440,7 @@ class AuthorizeScreenTest {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                compose.onNodeWithText("Autoriser").performClick()
+                compose.onNodeWithText("Autoriser").performScrollTo().performClick()
                 compose.waitUntil(10_000) { consents.isNotEmpty() && vm.state.value.busy }
 
                 val secondUrl = firstUrl.replace("client-1", "client-2")
@@ -476,7 +479,7 @@ class AuthorizeScreenTest {
                 assertTrue(consents.first().contains("client-1"))
 
                 // A summary dropped with its dialog, as on sign-out, must not hold later shares.
-                compose.onNodeWithText("Autoriser").performClick()
+                compose.onNodeWithText("Autoriser").performScrollTo().performClick()
                 compose.waitUntil(10_000) {
                     compose.onAllNodesWithText("Accès autorisé").fetchSemanticsNodes().isNotEmpty()
                 }
@@ -639,30 +642,39 @@ class AuthorizeScreenTest {
 
     @Test
     @Config(qualifiers = "w360dp-h640dp-mdpi", fontScale = 1.3f)
-    fun `closing the confirmation gives the approval up and the destination stays in sight`() =
+    fun `closing the confirmation gives the approval up and comes after everything it grants`() =
         slowProof { beacon, vm, _ ->
-            // Neither the client's name nor its long address can keep these out of sight.
-            compose
-                .onNodeWithText(
-                    "Il pourra : lire, gérer l’installation, lancer et arrêter des tâches"
-                )
-                .assertIsDisplayed()
-            // Whole, before any scrolling: its familiar start belongs to another site.
-            compose.onNodeWithText("Réponse envoyée à claude.ai.example.test").assertIsDisplayed()
-            compose.onNodeWithText("Autoriser").performClick()
+            // Neither the client's name nor its long address brings the approval before them.
+            val approval = compose.onNodeWithText("Autoriser").getUnclippedBoundsInRoot().top
+            for (read in
+                listOf(
+                    "Destination · HTTPS",
+                    "Avec tous les accès de la machine",
+                    "Atelier",
+                )) assertTrue(
+                read,
+                compose
+                    .onNodeWithText(read, useUnmergedTree = true)
+                    .getUnclippedBoundsInRoot()
+                    .bottom <= approval,
+            )
+            compose.onNodeWithText("Autoriser").performScrollTo().performClick()
             // The sheet covers the page: it says again who, where and to whom, each apart.
             compose.onNode(hasText("Assistant") and hasText(longName)).assertExists()
             compose.onNode(hasText("Installation") and hasText("Atelier")).assertExists()
             compose
                 .onNode(
                     hasText("Il pourra") and
-                        hasText("lire, gérer l’installation, lancer et arrêter des tâches")
+                        hasText(
+                            "Lancer et arrêter des tâches (accès élevé)",
+                            substring = true,
+                        )
                 )
                 .assertExists()
             compose
                 .onNode(hasText("Réponse envoyée à") and hasText("claude.ai.example.test"))
                 .assertExists()
-            compose.onNodeWithText("Confirmer avec une passkey").performClick()
+            compose.onNodeWithText("Confirmer avec une passkey").performScrollTo().performClick()
             until { beacon.proofs.get() == 1 }
             compose
                 .onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
@@ -676,11 +688,10 @@ class AuthorizeScreenTest {
             assertTrue(beacon.consents.isEmpty())
             compose.onNodeWithText("Accès autorisé").assertDoesNotExist()
 
-            // Scrolled down to the permissions, a failure still shows beside the buttons.
+            // A failure shows beside the button that met it.
             beacon.answer.countDown()
             beacon.throttled = true
-            compose.onNodeWithText("Lancer et arrêter des tâches").performScrollTo()
-            compose.onNodeWithText("Refuser").performClick()
+            compose.onNodeWithText("Refuser").performScrollTo().performClick()
             shown("Trop de demandes")
             // The page behind this one reports it too.
             compose
@@ -688,7 +699,7 @@ class AuthorizeScreenTest {
                 .assertIsDisplayed()
             beacon.throttled = false
             until { !vm.state.value.busy }
-            compose.onNodeWithText("Refuser").performClick()
+            compose.onNodeWithText("Refuser").performScrollTo().performClick()
             until { beacon.consents.size == 1 }
             assertTrue(beacon.consents.single().contains(""""approved":false"""))
             shown("Accès refusé")
@@ -697,8 +708,8 @@ class AuthorizeScreenTest {
     @Test
     fun `an approval recorded across a rotation keeps its return link`() =
         slowProof { beacon, vm, restoration ->
-            compose.onNodeWithText("Autoriser").performClick()
-            compose.onNodeWithText("Confirmer avec une passkey").performClick()
+            compose.onNodeWithText("Autoriser").performScrollTo().performClick()
+            compose.onNodeWithText("Confirmer avec une passkey").performScrollTo().performClick()
             until { beacon.proofs.get() == 1 }
             beacon.proof.countDown()
             until { beacon.consents.size == 1 }

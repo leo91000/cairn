@@ -203,18 +203,29 @@ internal fun AuthorizeScreen(
             Spacer(Modifier.weight(1f))
             state.session.account?.email?.let { AccountChip(it) }
         },
-        dock = {
-            if (deciding)
-                Column(
-                    Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    // Beside the buttons, which work wherever the page is scrolled.
+        bottom = {
+            when {
+                completed != null -> {
+                    MainAction("Retourner à l’assistant", CairnIcons.External) {
+                        runCatching { browse(context, completed.redirect) }
+                            .onFailure {
+                                vm.notify(
+                                    "Impossible d’ouvrir le navigateur. Vérifiez qu’un navigateur est activé, puis réessayez."
+                                )
+                            }
+                    }
+                    if (pendingShare)
+                        SideAction("Examiner la nouvelle demande", Modifier.fillMaxWidth()) {
+                            // Hide the decided request until the new one loads.
+                            review = null
+                            consentState.completed = null
+                        }
+                    if (completed.approved) SmallPrint("Révocable à tout moment dans Réglages.")
+                }
+                deciding -> {
                     feedback()
-                    // Whatever is scrolled away, nobody approves without seeing what they grant
-                    // and where it leads.
-                    SmallPrint("Il pourra : ${permissions(details.scopes)}")
-                    SmallPrint("Réponse envoyée à ${recipient(details.client.redirect_uri)}")
+                    // After what they decide on, never docked over it: reaching them goes past
+                    // the destination and every permission, however long a client makes them.
                     val refuse =
                         @Composable { modifier: Modifier ->
                             SideAction(
@@ -243,28 +254,6 @@ internal fun AuthorizeScreen(
                             refuse(Modifier.weight(1f))
                             Box(Modifier.weight(1f)) { approve() }
                         }
-                }
-        },
-        bottom = {
-            when {
-                completed != null -> {
-                    MainAction("Retourner à l’assistant", CairnIcons.External) {
-                        runCatching { browse(context, completed.redirect) }
-                            .onFailure {
-                                vm.notify(
-                                    "Impossible d’ouvrir le navigateur. Vérifiez qu’un navigateur est activé, puis réessayez."
-                                )
-                            }
-                    }
-                    if (pendingShare)
-                        SideAction("Examiner la nouvelle demande", Modifier.fillMaxWidth()) {
-                            // Hide the decided request until the new one loads.
-                            review = null
-                            consentState.completed = null
-                        }
-                    if (completed.approved) SmallPrint("Révocable à tout moment dans Réglages.")
-                }
-                deciding -> {
                     TextButton(
                         onClick = { editingUrl = true },
                         enabled = !state.busy,
@@ -596,7 +585,10 @@ private fun destination(uri: String) =
     "Destination · ${if (isLocalMcpRedirect(uri)) "application locale" else "HTTPS"}"
 
 private fun permissions(scopes: List<String>) =
-    scopes.joinToString(", ") { presentScope(it).title.replaceFirstChar(Char::lowercase) }
+    scopes.joinToString("\n") {
+        val scope = presentScope(it)
+        if (scope.elevated) "${scope.title} (accès élevé)" else scope.title
+    }
 
 /**
  * The name a client gave itself, unable to close our quotes or to reorder the text around it.

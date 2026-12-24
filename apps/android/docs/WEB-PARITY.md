@@ -898,8 +898,8 @@ installations (web defaults to the account's last-used installation and opens co
 requested scopes. Android marks both `run` and `manage` as elevated; web marks `run` only. When
 `/mcp/oauth/preview` reports `confirmationRequired`, web confirms the identity on the page before
 Allow is available; Android asks for it once « Autoriser » is tapped, then records the approval, and
-asks again if the proof expired since the preview. Its buttons are always in reach, so the permissions
-and the host that gets the answer are repeated beside them and in the confirmation. Refusing never needs a proof. Android auto-previews
+asks again if the proof expired since the preview. That confirmation covers the page, so it
+repeats the assistant, the installation, the permissions and the host that gets the answer. Refusing never needs a proof. Android auto-previews
 shared authorization links and renders a dedicated post-decision page; web also wraps `McpCallback` and
 `PluginOAuthCallback` in a shared Signal transition card while Android surfaces
 outbound MCP OAuth progress in a dedicated status card. Account sign-in and MCP
