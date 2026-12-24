@@ -94,12 +94,31 @@ pub(super) fn shell_environment_failed(item: &Value, block: &Value) -> bool {
     }
 }
 
-pub(super) async fn send(stdin: &mut ChildStdin, value: Value) -> Result<()> {
-    stdin.write_all(format!("{value}\n").as_bytes()).await?;
-    Ok(())
+/// Claude Code's stdin.
+pub(super) struct Input {
+    pipe: tokio::process::ChildStdin,
+    /// A write found that Claude Code no longer reads its input.
+    pub(super) closed: bool,
 }
 
-pub(super) async fn cancel_side_request(stdin: &mut ChildStdin, request: &str) {
+impl Input {
+    pub(super) const fn new(pipe: tokio::process::ChildStdin) -> Self {
+        Self {
+            pipe,
+            closed: false,
+        }
+    }
+}
+
+pub(super) async fn send(stdin: &mut Input, value: Value) -> Result<()> {
+    let written = stdin.pipe.write_all(format!("{value}\n").as_bytes()).await;
+    if let Err(error) = &written {
+        stdin.closed |= error.kind() == std::io::ErrorKind::BrokenPipe;
+    }
+    Ok(written?)
+}
+
+pub(super) async fn cancel_side_request(stdin: &mut Input, request: &str) {
     let cancel = json!({
         "type": "control_cancel_request",
         "request_id": request,
