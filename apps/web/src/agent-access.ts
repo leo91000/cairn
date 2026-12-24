@@ -96,6 +96,7 @@ export function newAgentDraft(): AgentDraft {
       mcps: [],
       mcpTools: {},
       installation: false,
+      agentAdministration: false,
       delegation: false,
       browser: false,
       sandbox: 'yolo',
@@ -126,6 +127,7 @@ export function draftOf(agent: Agent): AgentDraft {
       mcps: access.mcps ? [...access.mcps] : null,
       mcpTools: structuredClone(JSON.parse(JSON.stringify(access.mcpTools ?? {}))),
       installation: access.installation ?? false,
+      agentAdministration: access.agentAdministration ?? false,
       delegation: access.delegation ?? false,
       browser: access.browser ?? false,
       sandbox: access.sandbox ?? 'yolo',
@@ -190,6 +192,9 @@ export function rebaseDraft(base: AgentDraft, mine: AgentDraft, theirs: AgentDra
   const pick = <T>(old: T, edited: T, newer: T): T => same(old, edited) ? newer : edited
   const access: Record<string, unknown> = Object.fromEntries((Object.keys(theirs.access) as (keyof AgentAccess)[])
     .map(key => [key, pick(base.access[key], mine.access[key], theirs.access[key])]))
+  // Revoking installation management wins over a concurrent administration grant.
+  if (!access.installation)
+    access.agentAdministration = false
   for (const key of listAccess)
     access[key] = mergeList(base.access[key], mine.access[key], theirs.access[key])
   // Fixed backends take the switching side's selection. Automatic placement can
@@ -518,7 +523,7 @@ export function changes(saved: AgentDraft, draft: AgentDraft) {
   for (const connection of tools)
     add('mcps', Number(asSet(savedTools[connection]) !== asSet(draftTools[connection])))
   add('sandbox', Number(saved.access.sandbox !== draft.access.sandbox))
-  add('powers', Number(saved.access.installation !== draft.access.installation) + Number(!!saved.access.delegation !== !!draft.access.delegation) + Number(!!saved.access.browser !== !!draft.access.browser))
+  add('powers', Number(saved.access.installation !== draft.access.installation) + Number(!!saved.access.agentAdministration !== !!draft.access.agentAdministration) + Number(!!saved.access.delegation !== !!draft.access.delegation) + Number(!!saved.access.browser !== !!draft.access.browser))
   add('nodes', Number(backendOf(saved.access) !== backendOf(draft.access)))
   add('nodes', Number(!same(saved.nodePriorities ?? [], draft.nodePriorities ?? [])))
   add('nodes', listCount(saved.access.nodes, draft.access.nodes))
@@ -587,6 +592,8 @@ export function reviewLines(saved: AgentDraft, draft: AgentDraft, context: Conte
     lines.push({ kind: 'power', section: 'nodes', text: `Added: native execution. ${nativeHelp}` })
   if (draft.access.installation && !saved.access.installation)
     lines.push({ kind: 'power', section: 'powers', text: 'Added: installation management. This agent will be able to create and change agents, projects, skills, MCP connections and conversations on your behalf.' })
+  if (draft.access.agentAdministration && !saved.access.agentAdministration)
+    lines.push({ kind: 'power', section: 'powers', text: 'Added: create and administer agents. In a conversation written only by you, this agent can give private agents its own rights without asking again, including installation management, plugin credentials and passwordless sudo on approved native hosts. Revoking this power leaves earlier grants in place.' })
   if (draft.access.delegation && !saved.access.delegation)
     lines.push({ kind: 'power', section: 'powers', text: 'Added: task delegation. This agent will be able to start conversations that report back to it, on any coding agent and model, as itself or as an agent whose access it covers.' })
   if (draft.access.browser && !saved.access.browser)
@@ -617,6 +624,8 @@ export function reviewLines(saved: AgentDraft, draft: AgentDraft, context: Conte
     removed.push(connectionLabel(id, context))
   if (saved.access.installation && !draft.access.installation)
     removed.push('installation management')
+  if (saved.access.agentAdministration && !draft.access.agentAdministration)
+    removed.push('agent administration')
   if (saved.access.delegation && !draft.access.delegation)
     removed.push('task delegation')
   if (saved.access.browser && !draft.access.browser)
@@ -639,19 +648,21 @@ export function reviewLines(saved: AgentDraft, draft: AgentDraft, context: Conte
   else if (affected)
     lines.push({ kind: 'reduction', section: 'projects', text: `Changed access.${consequence}` })
   if (audience && lines.some(line => line.kind === 'power' || line.kind === 'secret'))
-    lines.push(audienceReviewLine(audience))
+    lines.push(audienceReviewLine(audience, draft.access.agentAdministration))
 
   return lines
 }
 
 /** Who the new rights reach, shown after every power or secret the review lists. */
-export function audienceReviewLine(audience: ReviewAudience): ReviewLine {
+export function audienceReviewLine(audience: ReviewAudience, administration = false): ReviewLine {
   const accounts = audience.accounts.join(', ')
   const rules = audience.hookRules.length ? audience.hookRules.join(', ') : 'none configured'
   return {
     kind: 'audience',
     section: 'people',
-    text: `These new rights apply to: ${accounts}. Hook rules that can use this agent: ${rules}.`,
+    text: administration
+      ? `Agent administration requires a direct conversation written only by the owner. Accounts with access to this agent: ${accounts}. Hook rules that can use this agent: ${rules}.`
+      : `These new rights apply to: ${accounts}. Hook rules that can use this agent: ${rules}.`,
   }
 }
 
@@ -767,6 +778,8 @@ export function accessSummary(agent: Agent, context: Pick<Context, 'packages' | 
     parts.push('Exclusive reservation')
   if (access.installation)
     parts.push('Installation management')
+  if (access.agentAdministration)
+    parts.push('Agent administration')
   if (access.delegation)
     parts.push('Task delegation')
   if (access.browser)
@@ -781,7 +794,7 @@ export function errorSection(message: string): SectionId | undefined {
     // "Grant one GitHub instance per agent: its runs use that instance's credentials."
     ['plugins', /plugin|1password|delegation|instance|credential/],
     ['nodes', /node|exclusive|reserv/],
-    ['powers', /installation|browser/],
+    ['powers', /installation|browser|agent administration/],
     ['mcps', /mcp|tool/],
     ['skills', /skill/],
     ['projects', /project/],

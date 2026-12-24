@@ -4,10 +4,8 @@ import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -20,7 +18,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -111,21 +108,7 @@ private fun AccountRows(
     SignalRow(
         "Compte Cairn",
         email,
-        leading = {
-            Box(
-                Modifier.size(40.dp)
-                    .background(MaterialTheme.colorScheme.primaryContainer, CircleShape)
-                    .clearAndSetSemantics {},
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    initial(email.substringBefore('@')),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-            }
-        },
+        leading = { AccountInitial(email, 40.dp) },
         onClick = openAccount,
     )
     val installation = state.installation ?: return
@@ -269,7 +252,7 @@ private fun InstallationRows(state: Workspace, navigate: (String) -> Unit) {
 }
 
 @Composable
-private fun SignOutRow(busy: Boolean, signOut: () -> Unit) {
+internal fun SignOutRow(busy: Boolean, signOut: () -> Unit) {
     Row(
         Modifier.padding(top = 20.dp)
             .fillMaxWidth()

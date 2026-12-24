@@ -670,6 +670,7 @@ pub(crate) fn chat_grant(db: &Db<'_>, chat: &Value, source: &Origin) -> Result<V
 
 pub(crate) fn authorize_chat(db: &Db<'_>, chat: &mut Value, source: &Origin) -> Result<()> {
     let grant = chat_grant(db, chat, source)?;
+    crate::agent_administration::record_direction(db, text(chat, "id"), source)?;
     apply(chat, &grant);
     if db.run(text(chat, "id"))?.is_some() {
         db.update_run_boundary(text(chat, "id"), &grant)?;

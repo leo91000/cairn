@@ -1,3 +1,5 @@
+> [ADR-0102](0102-bounded-agent-administration.md) partially supersedes the grant restriction below. A trusted agent with browser access may enable a separate browser for a private agent within its own access.
+
 # Cairn-provided Patchright browser and encrypted persistent profiles
 
 Date: 2026-12-22.
@@ -43,7 +45,7 @@ It follows the same rules as `access.installation` and `access.delegation`:
 When `access.browser` is `true` outside a plan turn, Cairn automatically injects
 the stdio MCP server `cairn_browser` into the MCP configuration of all coding
 agents (Codex, Claude Code, OpenCode, Antigravity), launched in the
-conversation's environment via `cairn browser-mcp`. The Chromium browser thus
+conversation's environment via `cairn browser-mcp`. The browser thus
 runs inside the conversation's Firecracker VM or native enclave—never on the
 manager process—and uses the execution's authenticated local channel
 (`CAIRN_MCP_ORIGIN` + `CAIRN_MCP_RUN_TOKEN`, relayed over vsock in a VM and over
@@ -51,7 +53,7 @@ a local socket on a native node).
 
 ### Availability and pinned versions
 
-Patchright (a Chromium-focused fork of Playwright) and its Chromium binary are
+Patchright (a Chromium-focused fork of Playwright) and Google Chrome are
 pinned and qualified like the other tools described in
 [CLI-UPDATES.md](../CLI-UPDATES.md):
 
@@ -59,17 +61,79 @@ pinned and qualified like the other tools described in
   `patchright` on npm (`PATCHRIGHT_VERSION`), exposed in the image as
   `APP_PATCHRIGHT_VERSION`, published in `/health` (`tools.patchright`), and
   recorded in release evidence (`image.json`).
+- The same command resolves the current stable Google Chrome from Google's APT
+  index: version, package URL and SHA-256 (`CHROME_VERSION`, `CHROME_URL`,
+  `CHROME_SHA256`), recorded like Patchright's (`APP_CHROME_VERSION`,
+  `tools.chrome`).
 - The `Dockerfile` installs `patchright@${PATCHRIGHT_VERSION}`, the MCP server
-  (`deploy/browser/`), and Chromium (`patchright install chromium`) in
+  (`deploy/browser/`), and Chrome (extracted from the verified package into
+  `chrome/`, without its launcher, updater or APT source) in
   `/opt/cairn-browser` at the `runtime` stage, inherited by the Firecracker root
-  disk (`guest`) and the final image. No execution downloads Chromium on the fly.
+  disk (`guest`) and the final image. No execution downloads a browser on the fly.
 - For native nodes, a second content-addressed bundle
   `/opt/cairn-native-browser.zip` is built into the image and served at
   `/internal/nodes/native-browser` (native supervisor protocol v4). It stays
   separate from `/opt/cairn-native-tools.zip` to preserve its 1.5 GiB budget and
-  to let native nodes reuse the Chromium cache across releases when Patchright
-  has not changed. The supervisor (`native-host.py`) verifies its SHA-256 digest
+  to let native nodes reuse the browser cache across releases when Patchright and
+  Chrome have not changed. The supervisor (`native-host.py`) verifies its SHA-256 digest
   and inventory, and `systemd.rs` mounts it read-only at `/opt/cairn-browser`.
+
+### A real Chrome window on a virtual screen
+
+Explicit owner decision. Sites protected by automation detection refused the
+earlier headless Chromium, whose user agent announces `HeadlessChrome`:
+
+- `cairn_browser` launches Google Chrome with `headless: false` and
+  `viewport: null`, as Patchright recommends. Its window is drawn on a private
+  Xvfb screen (1440×900) that starts and stops with each Chrome, even when the MCP server is
+  killed. Access requires
+  a random cookie stored in a `0700` directory; TCP is disabled.
+- Nothing appears on a personal computer used as a native node: Chrome receives
+  that private `DISPLAY`, no Wayland socket and no session bus (which would
+  deliver web notifications to the desktop), and is muted.
+- The screen's display number is drawn far above those of a desktop. A native unit
+  shares the machine's abstract sockets, so a number the desktop uses would take
+  over the person's own X applications.
+- Only two switches are added to Patchright's own. `--password-store=basic`, which
+  Patchright also passes, is explicit because the profile moves between machines
+  and a desktop keyring would make its cookies unreadable. `--mute-audio` keeps
+  speakers silent. The profile places the window over the whole screen, since no
+  window manager can maximize it; popups keep the size their page asks for.
+  Desktop Chrome already isolates sites, so `--site-per-process` is no longer
+  passed: a cross-site frame that blocks its thread does not freeze the main page.
+- Chrome's own dialogs would be invisible and hold the tab, or crash Chrome when
+  the machine cannot draw them. They are settled in advance, as a browser without
+  a window does:
+  - Profile preferences turn printing off, download PDF files, refuse permission
+    requests (notifications, location, clipboard, devices), screen sharing,
+    payment applications and file dialogs. File choosers go to `browser_upload` only.
+  - HTTP authentication (Basic, Digest, NTLM) is off, so its request is an ordinary
+    401 page. Accepted limit: such sites cannot be opened, even by a link or script
+    that carries the credentials (`browser_navigate` already refused those URLs).
+    Answering only the dialog would mean intercepting every request, and would
+    still miss the first page of a new tab, which would then hang.
+  - DevTools commands decline passkeys, digital wallets and the browser's account
+    chooser (FedCM). They use one session kept for the life of the page, because
+    detaching any session cancels the passkey setting.
+  - A link, a form or a server redirect to an application (`zoommtg:`, `slack:`,
+    `mailto:`) is cancelled and the page stays. The profile also blocks these
+    addresses, for the first page of a new tab.
+- Chrome shows only a placeholder for a PDF inside a page. Its response is made a
+  download before Chrome reads it (DevTools `Fetch`, documents only), so nothing is
+  requested twice. When DevTools does not see that response (a service worker
+  answered, the page generated the file, or it is in an `<embed>`), the file is
+  found after the action, from the placeholder or the element, and read again.
+- Chrome exits with its last tab, which would sign the agent out of sites that use
+  session cookies: closing the last tab leaves a blank one, and those cookies are
+  also kept for a page that closes the last tab itself.
+- Chrome slows down a tab that stays behind another. The active tab returns to the
+  front after an action opens one.
+- Without Xvfb (possible on a native node), Chrome runs headless and
+  `browser_navigate` returns `displayWarning` with the reason. An update never
+  removes a node's browser because of a missing package.
+- This makes the browser an ordinary one; it does not forge fingerprints. The
+  machine's IP address and its software rendering stay visible, and a site may
+  still present a challenge.
 
 ### Encrypted persistent profiles
 
@@ -87,7 +151,7 @@ carries a role ([ADR-0051](0051-agent-centric-permissions.md),
   `last_used_at`). No cookies, tokens, URLs, or page content are stored in
   metadata, logged, or sent to metrics.
 - An exclusive per-agent lease binds profile access to a single active execution
-  at a time to prevent concurrent corruption of Chromium's SQLite databases;
+  at a time to prevent concurrent corruption of Chrome's SQLite databases;
   leases are renewed and verified live via `heartbeat` before every browser
   operation (and revoked contexts are closed immediately), and released on clean
   close, expiration, or run revocation.
@@ -96,8 +160,8 @@ carries a role ([ADR-0051](0051-agent-centric-permissions.md),
   only into a verified private RAM temporary directory (`tmpfs`/`ramfs` on
   `/dev/shm/cairn-browser-profile-*`, mode `0700`, refused otherwise rather than
   writing to persistent disk, and excluded from `publish_artifact`), launches
-  Chromium in a persistent context, archives on sync only the useful session
-  files (excluding caches, crashpads, and `Singleton*` locks), sends the
+  Chrome in a persistent context, archives on sync only the useful session
+  files (excluding caches, crashpads, preinstalled web app icons, and `Singleton*` locks), sends the
   encrypted archive back to the manager on `/browser-profile`, and immediately
   deletes the temporary directory.
 - Cross-agent delegation never crosses the boundary of another agent's browser
@@ -167,9 +231,7 @@ carries a role ([ADR-0051](0051-agent-centric-permissions.md),
   sanitized `frameUrl`, frame text is delimited and labelled, and element and
   text quotas are reserved for frames with `truncated` reported when output was
   cut. DOM traversal is limited to the light DOM: shadow roots, even open ones,
-  are not traversed. Chromium runs with `--site-per-process`, as desktop Chrome
-  isolates sites, so a cross-site frame that blocks its thread cannot freeze the
-  main page. The agent attempts to solve the challenge autonomously
+  are not traversed. The agent attempts to solve the challenge autonomously
   with these tools; it asks the person (`cairn_workspace.ask_questions`) and
   reports a blockage (`cairn_workspace.report_outcome`) only if the challenge
   remains genuinely blocked after trying, or if a passkey prompt appears, which
@@ -212,14 +274,14 @@ carries a role ([ADR-0051](0051-agent-centric-permissions.md),
   title) without changing the active tab; the agent switches with
   `browser_tabs`. If the active tab closes during the action (login popup), the
   result reports it (`activeTabClosed`) and focus returns to the opener tab.
-  `browser_save_session` closes and relaunches Chromium to flush SQLite journals,
+  `browser_save_session` closes and relaunches Chrome to flush SQLite journals,
   then reopens all HTTP(S) tabs in the same order with the same active tab;
   unsaved page state (in-progress forms, `sessionStorage`, scroll position,
   per-tab history) is lost, which the tool description notes. Session cookies
-  (without an expiration date), which Chromium clears on close, are preserved in
+  (without an expiration date), which Chrome clears on close, are preserved in
   the encrypted profile and restored on the next launch, like a browser's
   session resume.
-- **Downloads and uploads**: Chromium accepts downloads. An action that
+- **Downloads and uploads**: Chrome accepts downloads. An action that
   triggers one—link, attachment, tab opened for download, direct navigation to a
   file, or a PDF displayed by the browser instead of downloaded—waits for it to
   finish (60 s, then `browser_downloads` allows waiting longer) and returns in
@@ -249,13 +311,13 @@ MCP, and `cairn_installation`. Deletion emits the PostHog event
 ## Rejected alternatives
 
 - **Manager-side Luau plugin**: Luau plugins run on the manager host to talk to
-  external services; running Chromium on the manager would weaken conversation
+  external services; running Chrome on the manager would weaken conversation
   isolation and would not cover isolated VM or native node executions.
 - **Globally installed binary without access control**: would bypass the
   per-agent permission model ([ADR-0051](0051-agent-centric-permissions.md)),
   plan turns, and delegated task checks.
-- **Baking Chromium into `/opt/cairn-native-tools.zip`**: would push the
-  engine bundle over its 1.5 GiB budget and force re-downloading Chromium on
+- **Baking Chrome into `/opt/cairn-native-tools.zip`**: would push the
+  engine bundle over its 1.5 GiB budget and force re-downloading Chrome on
   every code agent update.
 - **Per-rule profile only**: would prevent opening a manual conversation with
   the same agent to sign in once (password, 2FA, or passkey) before the rule's
@@ -263,7 +325,7 @@ MCP, and `cairn_installation`. Deletion emits the PostHog event
 
 ## Consequences
 
-- Authorized agents immediately have Patchright + Chromium in Firecracker VMs
+- Authorized agents immediately have Patchright + Google Chrome in Firecracker VMs
   and on native nodes, with no runtime download and encrypted session replay
   between conversations.
 - An agent with `access.browser` can read, via `browser_evaluate`, non-`HttpOnly`
@@ -273,5 +335,5 @@ MCP, and `cairn_installation`. Deletion emits the PostHog event
 - Native nodes must upgrade their supervisor to protocol v4 to receive
   `/opt/cairn-native-browser.zip`; the manager reports the existing
   incompatibility on the node until upgrade.
-- Chromium's system libraries are already installed in the Docker image; on
+- Chrome's system libraries are already installed in the Docker image; on
   native nodes, they rely on the Linux host, like the other native tools.

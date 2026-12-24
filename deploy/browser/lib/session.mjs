@@ -1,10 +1,11 @@
-// Patchright Chromium session manager for Cairn's cairn_browser MCP server.
+// Patchright Google Chrome session manager for Cairn's cairn_browser MCP server.
 // - Persistent encrypted profile synced via Cairn's private run channel.
 // - No console log capture (Patchright disables Console.enable).
 // - Automatic CAPTCHA / human-verification detection reported to the agent so it can solve challenges.
 // - browser_fill types plain text, or a secret (1Password reference or local file)
 //   read and typed without exposing it to the model.
 
+import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import {
   access,
@@ -23,6 +24,13 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { inspectPageCaptcha } from './captcha.mjs'
+import {
+  browserEnvironment,
+  CHROME_EXECUTABLE,
+  SCREEN,
+  startVirtualDisplay,
+  writeChromePreferences,
+} from './display.mjs'
 import {
   createDownloadStaging,
   MAX_DOWNLOAD_BYTES,
@@ -75,6 +83,10 @@ const ACTION_DOWNLOAD_WAIT_MS = 60000
 const MAX_DOWNLOAD_WAIT_MS = 300000
 const MAX_DOWNLOAD_RECORDS = 100
 const CLOSE_DOWNLOAD_WAIT_MS = 30000
+const DEVTOOLS_READY_TIMEOUT_MS = 2000
+const EMBEDDED_PDF_SCAN_TIMEOUT_MS = 500
+const EMBEDDED_PDF_DOWNLOAD_TIMEOUT_MS = 2000
+const MAX_EMBEDDED_PDFS = 20
 const DOWNLOAD_ERROR_RE = /Download is starting|net::ERR_ABORTED/i
 const PAGE_CLOSED_ERROR_RE = /Target (?:page, context or browser )?(?:has been )?closed|has been closed|Execution context was destroyed|frame was detached|Navigation failed because page was closed/i
 
@@ -88,6 +100,10 @@ function sanitizeHref(rawHref, baseUrl) {
   catch {
     return rawHref.split(/[?#;]/)[0]
   }
+}
+
+function isPdf(response) {
+  return String(response.headers?.()['content-type'] || '').toLowerCase().includes('application/pdf')
 }
 
 async function loadPatchright() {
@@ -109,43 +125,41 @@ function isSandboxLaunchError(error) {
   return /no usable sandbox|suid sandbox|user namespace|apparmor|setuid|zygote|operation not permitted|eperm|clone/i.test(message)
 }
 
-function buildLaunchOptions(noSandbox, downloadsPath) {
-  const launchOptions = {
-    headless: true,
+function buildLaunchOptions(noSandbox, downloadsPath, display) {
+  return {
+    headless: !display,
+    executablePath: CHROME_EXECUTABLE,
     acceptDownloads: true,
     ...(downloadsPath ? { downloadsPath } : {}),
-    viewport: { width: 1280, height: 800 },
+    // The page fills Chrome's own window instead of emulating a screen size.
+    viewport: null,
+    env: display ? display.env : browserEnvironment(process.env),
+    chromiumSandbox: !noSandbox,
+    // Patchright already passes the switches it needs. Every extra switch makes this
+    // Chrome less ordinary, so keep only what Cairn depends on.
     args: [
-      '--disable-blink-features=AutomationControlled',
-      '--disable-dev-shm-usage',
+      // The encrypted profile moves between machines: a desktop keyring would make its
+      // cookies unreadable elsewhere.
       '--password-store=basic',
-      // Like desktop Chrome, keep cross-site frames in their own process: a third-party
-      // frame that blocks its thread must not freeze the main page.
-      '--site-per-process',
+      // A headless browser is silent; one with a window would play on the machine's speakers.
+      '--mute-audio',
+      // The profile places a real window; a headless one ignores it.
+      ...(display ? [] : [`--window-size=${SCREEN.width},${SCREEN.height}`]),
     ],
   }
-  if (noSandbox) {
-    launchOptions.chromiumSandbox = false
-    launchOptions.args.push('--no-sandbox', '--disable-setuid-sandbox')
-  }
-  else {
-    launchOptions.chromiumSandbox = true
-  }
-
-  return launchOptions
 }
 
-async function launchPersistentContextWithFallback(chromium, userDataDir, downloadsPath) {
+async function launchPersistentContextWithFallback(chromium, userDataDir, downloadsPath, display) {
   const disableSandbox = shouldDisableSandbox()
   try {
-    return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(disableSandbox, downloadsPath))
+    return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(disableSandbox, downloadsPath, display))
   }
   catch (error) {
     if (!disableSandbox && process.env.CAIRN_BROWSER_NO_SANDBOX !== '0' && isSandboxLaunchError(error)) {
       // Inside Cairn's microVM or native enclave isolation, hosts without SUID sandbox
       // or unprivileged userns (e.g. Ubuntu 24.04 AppArmor) require disabling Chromium's
       // inner sandbox.
-      return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(true, downloadsPath))
+      return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(true, downloadsPath, display))
     }
 
     throw error
@@ -527,6 +541,8 @@ function validateSecretSource(secret) {
 export class BrowserSession {
   constructor(options = {}) {
     this.loadChromium = options.loadChromium || loadPatchright
+    this.startDisplay = options.startDisplay || startVirtualDisplay
+    this.displayWarning = null
     this.syncEnabled = options.syncEnabled ?? true
     this.volatileRoot = options.volatileRoot || null
     this.profileOps = options.profileOps || {
@@ -559,6 +575,11 @@ export class BrowserSession {
     this.documentSeq = 0
     this.lastDocuments = new WeakMap()
     this.openers = new WeakMap()
+    this.devtools = new WeakMap()
+    this.savedPdfs = new WeakMap()
+    this.foregroundPage = null
+    this.frameDevtools = new WeakSet()
+    this.expectedPdfs = 0
     this.navigationSeq = 0
     this.pendingNavigations = new Map()
     this.uploadStaging = null
@@ -714,7 +735,6 @@ export class BrowserSession {
       page,
       startedAt: Date.now(),
     }
-    const disposition = String(response.headers()['content-disposition'] || '')
     // RFC 5987 `filename*=` values are percent-encoded; plain `filename=` values are
     // literal and may contain "%" (for example "100% Complete.pdf").
     const decode = (value) => {
@@ -726,25 +746,28 @@ export class BrowserSession {
       }
     }
 
-    const encoded = /filename\*=(?:UTF-8|ISO-8859-1)?'[^']*'([^;]+)/i.exec(disposition)?.[1]?.trim()
-    const plain = /filename="([^"]+)"|filename=([^";]+)/i.exec(disposition)
-    let fallback = 'document.pdf'
-    try {
-      fallback = decode(new URL(response.url()).pathname.split('/').pop() || '') || fallback
-    }
-    catch {}
+    const fileName = () => {
+      const disposition = String(response.headers()['content-disposition'] || '')
+      const encoded = /filename\*=(?:UTF-8|ISO-8859-1)?'[^']*'([^;]+)/i.exec(disposition)?.[1]?.trim()
+      const plain = /filename="([^"]+)"|filename=([^";]+)/i.exec(disposition)
+      let fallback = 'document.pdf'
+      try {
+        fallback = decode(new URL(response.url()).pathname.split('/').pop() || '') || fallback
+      }
+      catch {}
 
-    const named = encoded ? decode(encoded) : (plain?.[1] ?? plain?.[2]?.trim())
-    let name = sanitizeFileName(named || fallback, 'document.pdf')
-    if (!/\.pdf$/i.test(name))
-      name = `${name}.pdf`
-    record.suggestedFileName = name
+      const named = encoded ? decode(encoded) : (plain?.[1] ?? plain?.[2]?.trim())
+      const name = sanitizeFileName(named || fallback, 'document.pdf')
+      return /\.pdf$/i.test(name) ? name : `${name}.pdf`
+    }
+
+    record.suggestedFileName = fileName()
     record.done = (async () => {
       try {
         const body = await response.body()
         if (body.length > MAX_DOWNLOAD_BYTES)
           throw new Error(`Download exceeds the ${MAX_DOWNLOAD_BYTES / 1024 / 1024} MiB limit.`)
-        const target = await reserveUniquePath(this.downloadDir, name)
+        const target = await reserveUniquePath(this.downloadDir, fileName())
         await writeFile(target, body, { mode: 0o600 })
         Object.assign(record, {
           state: 'completed',
@@ -762,6 +785,168 @@ export class BrowserSession {
     })()
     this.recordDownload(record)
     return record
+  }
+
+  // Chrome shows only a placeholder for a PDF inside a page. handleDocumentResponse
+  // makes a framed one a download; what it cannot see (answered by a service worker,
+  // generated by the page, or in an <embed>) is saved here, once per document.
+  async saveEmbeddedPdfs(page) {
+    const scan = async () => {
+      const found = await page.evaluate(() => {
+        // Going back to a page does not deliver its files again.
+        if (performance.getEntriesByType('navigation')[0]?.type === 'back_forward')
+          return null
+        return {
+          document: String(performance.timeOrigin),
+          urls: [...document.querySelectorAll('embed[src], object[data]')]
+            .map(element => ({ url: element.src || element.data, type: element.type }))
+            .filter(({ url, type }) => /^https?:/i.test(url)
+              && (type === 'application/pdf' || (!type && /\.pdf$/i.test(new URL(url).pathname))))
+            .map(({ url }) => url),
+        }
+      })
+      if (!found)
+        return null
+      const placeholders = page.frames().filter(frame => frame.url().startsWith('data:text/html'))
+      const framed = await Promise.all(placeholders.map(frame => frame.evaluate(() => document.querySelector('a#open-button')?.href).catch(() => null)))
+      return { document: found.document, urls: [...framed.filter(Boolean), ...found.urls] }
+    }
+
+    let timer
+    const found = await Promise.race([
+      scan().catch(() => null),
+      // A page whose script thread is blocked cannot answer.
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, EMBEDDED_PDF_SCAN_TIMEOUT_MS, null)
+      }),
+    ])
+    clearTimeout(timer)
+    if (!Array.isArray(found?.urls))
+      return
+
+    let saved = this.savedPdfs.get(page)
+    if (saved?.document !== found.document) {
+      saved = { document: found.document, urls: new Set() }
+      this.savedPdfs.set(page, saved)
+    }
+
+    for (const url of found.urls) {
+      if (saved.urls.has(url) || saved.urls.size >= MAX_EMBEDDED_PDFS)
+        continue
+      saved.urls.add(url)
+      if (/^https?:/i.test(url)) {
+        let headers = {}
+        await this.captureInlinePdf(page, {
+          url: () => url,
+          headers: () => headers,
+          body: async () => {
+            const resource = await this.readResource(page, url)
+            headers = resource.headers
+            return resource.body
+          },
+        })
+        continue
+      }
+
+      // Only the page itself can read what it generated.
+      const download = page.waitForEvent('download', { timeout: EMBEDDED_PDF_DOWNLOAD_TIMEOUT_MS }).catch(() => {})
+      await page.evaluate((href) => {
+        const link = document.createElement('a')
+        link.href = href
+        link.download = 'document.pdf'
+        link.click()
+      }, url).catch(() => {})
+      await download
+    }
+  }
+
+  watchDocumentResponses(devtools) {
+    devtools.on('Fetch.requestPaused', event => this.handleDocumentResponse(devtools, event).catch(() => {}))
+    return devtools.send('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Response' }] })
+  }
+
+  // A frame of another site has its own process, which the page's session does not see.
+  async watchFrame(page, frame) {
+    if (frame === page.mainFrame() || this.frameDevtools.has(frame))
+      return
+    this.frameDevtools.add(frame)
+    try {
+      const devtools = await page.context().newCDPSession(frame)
+      devtools.on('close', () => this.frameDevtools.delete(frame))
+      await this.watchDocumentResponses(devtools)
+    }
+    catch {
+      // The frame shares the page's process.
+      this.frameDevtools.delete(frame)
+    }
+  }
+
+  // Sees each document's response before Chrome does.
+  async handleDocumentResponse(devtools, {
+    requestId,
+    request,
+    responseStatusCode,
+    responseHeaders = [],
+  }) {
+    const header = name => responseHeaders.find(item => item.name.toLowerCase() === name)?.value ?? ''
+    if (responseStatusCode >= 300 && responseStatusCode < 400 && URL.canParse(header('location'), request.url)) {
+      // A redirect to an application keeps the page, like a link to one.
+      const { protocol } = new URL(header('location'), request.url)
+      if (protocol !== 'http:' && protocol !== 'https:')
+        return devtools.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' })
+    }
+
+    const disposition = header('content-disposition')
+    if (responseStatusCode === 200 && header('content-type').toLowerCase().includes('application/pdf')) {
+      this.expectedPdfs += 1
+      if (!/^\s*attachment/i.test(disposition)) {
+        // Some servers send the file name without any type.
+        const parameters = /^\s*filename/i.test(disposition) ? `; ${disposition}` : disposition.replace(/^[^;]*/, '')
+        return devtools.send('Fetch.continueResponse', {
+          requestId,
+          responseCode: responseStatusCode,
+          responseHeaders: [
+            ...responseHeaders.filter(item => item.name.toLowerCase() !== 'content-disposition'),
+            { name: 'content-disposition', value: `attachment${parameters}` },
+          ],
+        })
+      }
+    }
+
+    return devtools.send('Fetch.continueRequest', { requestId })
+  }
+
+  async readResource(page, url) {
+    const devtools = await this.devtools.get(page)
+    const { frameTree } = await devtools.send('Page.getFrameTree')
+    const { resource } = await devtools.send('Network.loadNetworkResource', {
+      frameId: frameTree.frame.id,
+      url,
+      options: { disableCache: false, includeCredentials: true },
+    })
+    if (!resource.success || resource.httpStatusCode >= 400)
+      throw new Error(`The embedded PDF could not be read (${resource.httpStatusCode || resource.netErrorName}).`)
+
+    const chunks = []
+    let size = 0
+    try {
+      for (let eof = false; !eof && size <= MAX_DOWNLOAD_BYTES;) {
+        const part = await devtools.send('IO.read', { handle: resource.stream })
+        const chunk = Buffer.from(part.data, part.base64Encoded ? 'base64' : 'utf8')
+        chunks.push(chunk)
+        size += chunk.length
+        eof = part.eof
+      }
+    }
+    finally {
+      await devtools.send('IO.close', { handle: resource.stream }).catch(() => {})
+    }
+
+    const body = Buffer.concat(chunks)
+    if (!body.subarray(0, 1024).includes('%PDF-'))
+      throw new Error('The embedded document is not a PDF file.')
+    const headers = Object.entries(resource.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value])
+    return { body, headers: Object.fromEntries(headers) }
   }
 
   publicDownload(record) {
@@ -911,6 +1096,34 @@ export class BrowserSession {
     }
   }
 
+  // Each Chrome gets its own virtual screen, which disappears with it.
+  async launchContext(userDataDir) {
+    const chromium = await this.loadChromium()
+    const downloadsPath = await this.prepareDownloadStaging()
+    await writeChromePreferences(userDataDir)
+
+    let display = null
+    this.displayWarning = null
+    try {
+      display = await this.startDisplay()
+    }
+    catch (error) {
+      // A native node may not provide Xvfb: keep the browser usable and say what is lost.
+      this.displayWarning = `Chrome runs headless because no virtual screen is available (${error.message}). Sites that block automated browsers may refuse it. Install Xvfb on this machine.`
+      process.stderr.write(`cairn_browser: ${this.displayWarning}\n`)
+    }
+
+    try {
+      const context = await launchPersistentContextWithFallback(chromium, userDataDir, downloadsPath, display)
+      context.on('close', () => display?.stop())
+      return context
+    }
+    catch (error) {
+      display?.stop()
+      throw error
+    }
+  }
+
   async ensureOpen() {
     if (this.context) {
       await this.checkAuthority()
@@ -939,8 +1152,7 @@ export class BrowserSession {
       await this.checkAuthority()
       let context = null
       try {
-        const chromium = await this.loadChromium()
-        context = await launchPersistentContextWithFallback(chromium, this.userDataDir, await this.prepareDownloadStaging())
+        context = await this.launchContext(this.userDataDir)
         context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
         await restoreSessionCookies(context, this.userDataDir)
         await this.installPageErrorHook(context)
@@ -983,8 +1195,7 @@ export class BrowserSession {
           await unpackProfileArchive(pulled.archive, userDataDir)
       }
 
-      const chromium = await this.loadChromium()
-      context = await launchPersistentContextWithFallback(chromium, userDataDir, await this.prepareDownloadStaging())
+      context = await this.launchContext(userDataDir)
       context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
       await restoreSessionCookies(context, userDataDir)
       await this.installPageErrorHook(context)
@@ -1058,6 +1269,20 @@ export class BrowserSession {
         root.setAttribute(attr, JSON.stringify(items))
       }
 
+      // A link to an application (zoommtg:, slack:, mailto:) opens a Chrome dialog that
+      // holds the tab. Cancel it and keep the page, as without a window. The profile
+      // blocks what no page event announces, such as a server redirect.
+      globalThis.navigation?.addEventListener('navigate', (event) => {
+        if (event.cancelable && !/^(?:https?|about|blob|data|javascript):/i.test(event.destination.url))
+          event.preventDefault()
+      })
+      // Patchright would wait for a form's navigation cancelled above.
+      globalThis.addEventListener('submit', (event) => {
+        const action = event.submitter?.hasAttribute('formaction') ? event.submitter.formAction : event.target.getAttribute('action')
+        if (action && URL.canParse(action, document.baseURI) && !/^(?:https?|about|blob|data|javascript):/i.test(new URL(action, document.baseURI).href))
+          event.preventDefault()
+      }, true)
+
       globalThis.addEventListener('error', (event) => {
         push(event?.error?.message || event?.message || 'Uncaught error')
       })
@@ -1068,10 +1293,53 @@ export class BrowserSession {
     })
   }
 
+  // Resolves once the page's DevTools session is ready to settle its dialogs.
+  async prepareDevtools(page) {
+    const devtools = await page.context?.().newCDPSession?.(page)
+    if (!devtools)
+      return null
+    devtools.on('FedCm.dialogShown', ({ dialogId }) => devtools.send('FedCm.dismissDialog', { dialogId }).catch(() => {}))
+    await Promise.allSettled([
+      devtools.send('WebAuthn.enable', { enableUI: false }),
+      // The same goes for digital wallets and for the browser's account chooser (FedCM):
+      // decline them, so the page offers its usual sign-in.
+      devtools.send('DigitalCredentials.setVirtualWalletBehavior', { action: 'decline' }),
+      devtools.send('FedCm.enable', {}),
+      this.watchDocumentResponses(devtools),
+    ])
+    return devtools
+  }
+
+  // Chrome slows down a tab that stays behind another one, such as one the page opened.
+  async keepActivePageInFront() {
+    const page = this.activePage
+    if (!page || page.isClosed() || page === this.foregroundPage || this.openPages().length < 2)
+      return
+    this.foregroundPage = page
+    await page.bringToFront?.().catch(() => {})
+  }
+
+  // Chrome exits with its last tab, which a page may close itself: keep the cookies
+  // that would otherwise end with it.
+  async keepSessionCookies() {
+    if (this.openPages().length === 1)
+      await saveSessionCookies(this.context, this.userDataDir)
+  }
+
   attachPage(page) {
     if (this.attachedPages.has(page))
       return
     this.attachedPages.add(page)
+    // A passkey request would open a Chrome dialog that nobody sees and that holds later
+    // downloads. The page's request itself stays unanswered, as without a window.
+    // The setting ends when any DevTools session of the page detaches, so the page keeps
+    // this one for every use.
+    this.devtools.set(page, this.prepareDevtools(page).catch(() => null))
+    this.foregroundPage = page
+    // While someone listens, Chrome hands file choosers over instead of opening its own
+    // dialog; browser_upload answers the ones it triggers.
+    page.on('filechooser', () => {})
+    page.on('framenavigated', frame => this.watchFrame(page, frame))
     page.opener?.().then((opener) => {
       if (opener)
         this.openers.set(page, opener)
@@ -1123,6 +1391,8 @@ export class BrowserSession {
     })
 
     page.on('close', () => {
+      if (this.foregroundPage === page)
+        this.foregroundPage = null
       if (this.activePage === page && this.context) {
         // A popup (for example a sign-in window) hands control back to its opener,
         // even when it closes after the action that opened it has returned.
@@ -1155,12 +1425,15 @@ export class BrowserSession {
   // - files it downloaded, including from a new tab or a PDF rendered inline,
   //   as `downloads` with their saved path, name and size.
   async trackTabs(action, { settleMs = 0, downloadWaitMs = ACTION_DOWNLOAD_WAIT_MS } = {}) {
+    await this.keepActivePageInFront()
+    await this.keepSessionCookies()
     const context = this.context
     const before = new Set(context ? this.openPages() : [])
     const activeBefore = this.activePage
     const downloadsBefore = this.downloadSeq
     const navigationsBefore = this.navigationSeq
     const documentsBefore = this.documentSeq
+    const pdfsBefore = this.expectedPdfs
     const newDownloads = () => this.downloads.filter(record => Number(record.id.slice(2)) > downloadsBefore)
     let result
     let failure = null
@@ -1207,13 +1480,17 @@ export class BrowserSession {
       opened = this.openPages().filter(page => !before.has(page))
     }
 
-    // PDFs that Chromium displayed instead of downloading are saved as downloads too.
+    // The download of a PDF starts just after its response.
+    if (newDownloads().length < this.expectedPdfs - pdfsBefore)
+      await waitForEvent(EMBEDDED_PDF_DOWNLOAD_TIMEOUT_MS, () => newDownloads().length >= this.expectedPdfs - pdfsBefore)
+
+    // PDFs that Chrome displayed instead of downloading are saved as downloads too.
     for (const page of new Set([this.activePage, ...opened].filter(Boolean))) {
       const latest = this.lastDocuments.get(page)
-      if (!latest || latest.seq <= documentsBefore || page.isClosed())
+      if (!latest || page.isClosed())
         continue
-      const contentType = String(latest.response.headers?.()['content-type'] || '').toLowerCase()
-      if (contentType.includes('application/pdf') && !newDownloads().some(record => record.page === page))
+      await this.saveEmbeddedPdfs(page)
+      if (latest.seq > documentsBefore && isPdf(latest.response) && !newDownloads().some(record => record.page === page))
         await this.captureInlinePdf(page, latest.response)
     }
 
@@ -1255,6 +1532,8 @@ export class BrowserSession {
       opened = opened.filter(page => !page.isClosed())
     }
 
+    await this.keepActivePageInFront()
+    await this.keepSessionCookies()
     const pages = this.openPages()
     if (opened.length > 0) {
       extra.newTabs = await Promise.all(opened.map(async page => ({
@@ -1499,6 +1778,8 @@ export class BrowserSession {
     const safeUrl = assertSafeNavigationUrl(url)
     const page = await this.ensureOpen()
     this.dirty = true
+    // A new tab settles Chrome's dialogs before its first page can open one.
+    await Promise.race([this.devtools.get(page), sleep(DEVTOOLS_READY_TIMEOUT_MS)])
     const response = await page.goto(safeUrl, { waitUntil, timeout: timeoutMs })
     const captcha = await inspectPageCaptcha(page)
     return this.redactor.redactValue({
@@ -1506,6 +1787,7 @@ export class BrowserSession {
       title: await page.title().catch(() => ''),
       status: response ? response.status() : null,
       ...(captcha ? { humanVerification: captcha } : {}),
+      ...(this.displayWarning ? { displayWarning: this.displayWarning } : {}),
     })
   }
 
@@ -2001,6 +2283,9 @@ export class BrowserSession {
 
     if (action === 'close') {
       const closing = pages[index]
+      // Chrome exits with its last tab, and session cookies with it.
+      if (pages.length === 1)
+        this.attachPage(await this.context.newPage())
       const wasActive = closing === this.activePage
       const closingHadRefs = [...this.snapshotRefs.values()].some(target => target.page === closing)
       await closing.close()
@@ -2230,10 +2515,10 @@ export class BrowserSession {
     this.dirty = true
 
     let timer
-    // Attach before running: once a loop blocks the page's script thread, Chromium
-    // can no longer set up a new DevTools session, but an attached one can still
+    // Wait for the page's DevTools session before running: once a loop blocks the page's
+    // script thread, Chrome can no longer set one up, but an attached one can still
     // terminate the running script.
-    const interrupter = await this.attachInterrupter(page)
+    const interrupter = await this.interrupterFor(page)
     const evaluation = page.evaluate(async ({
       source,
       budget: limitMs,
@@ -2351,7 +2636,6 @@ export class BrowserSession {
     }
     finally {
       clearTimeout(timer)
-      interrupter.detach()
     }
 
     // Mask before truncating so a secret is never cut into an unmasked prefix.
@@ -2383,21 +2667,14 @@ export class BrowserSession {
   // A timed-out synchronous script keeps the tab's JavaScript thread busy: stop it
   // so the tab and later tool calls recover. Already-scheduled asynchronous work
   // (timers, pending promises) cannot be cancelled from outside the page.
-  async attachInterrupter(page) {
+  async interrupterFor(page) {
     const bounded = (promise, ms) => Promise.race([promise, new Promise(resolve => setTimeout(resolve, ms))])
-    let cdp = null
-    try {
-      cdp = await bounded(page.context().newCDPSession(page), 5000) || null
-    }
-    catch {}
+    const cdp = await bounded(this.devtools.get(page), 5000)
 
     return {
       // Terminates the script blocking the page; the evaluation then rejects.
       interrupt: async () => {
         await bounded(cdp?.send('Runtime.terminateExecution').catch(() => {}), 5000)
-      },
-      detach: () => {
-        cdp?.detach().catch(() => {})
       },
     }
   }
@@ -2467,8 +2744,7 @@ export class BrowserSession {
 
     const failedTabs = []
     try {
-      const chromium = await this.loadChromium()
-      this.context = await launchPersistentContextWithFallback(chromium, this.userDataDir, await this.prepareDownloadStaging())
+      this.context = await this.launchContext(this.userDataDir)
       this.context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
       await restoreSessionCookies(this.context, this.userDataDir)
       await this.installPageErrorHook(this.context)

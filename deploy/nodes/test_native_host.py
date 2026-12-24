@@ -30,7 +30,7 @@ def release(**changes):
 
 
 def write_browser_bundle(archive, files=None, **manifest):
-    files = files or {'mcp-server.mjs': b'// mcp', 'browsers/chromium/chrome': b'bin'}
+    files = files or {'mcp-server.mjs': b'// mcp', 'chrome/chrome': b'bin'}
     entries = []
     with zipfile.ZipFile(archive, 'w') as bundle:
         for rel, payload in files.items():
@@ -1721,12 +1721,12 @@ host.offline_pool_operation(lambda _: host.checked(sys.executable, '-c', *sys.ar
             archive_a = root / 'browser-a.zip'
             sha_a, size_a = self._make_browser_zip(archive_a, [
                 ('mcp-server.mjs', b'console.log("v1")\n', '0444'),
-                ('browsers/chromium/chrome', b'#!/bin/sh\n', '0555'),
+                ('chrome/chrome', b'#!/bin/sh\n', '0555'),
             ])
             archive_b = root / 'browser-b.zip'
             sha_b, size_b = self._make_browser_zip(archive_b, [
                 ('mcp-server.mjs', b'console.log("v2")\n', '0444'),
-                ('browsers/chromium/chrome', b'#!/bin/sh\n#v2\n', '0555'),
+                ('chrome/chrome', b'#!/bin/sh\n#v2\n', '0555'),
             ])
 
             install_dir = root / 'install'
@@ -1801,7 +1801,7 @@ host.offline_pool_operation(lambda _: host.checked(sys.executable, '-c', *sys.ar
             files = [
                 ('mcp-server.mjs', b'console.log("mcp")\n', '0444'),
                 ('lib/session.mjs', b'export const ok = true;\n', '0444'),
-                ('browsers/chromium-1/chrome', b'#!/bin/sh\nexit 0\n', '0555'),
+                ('chrome/chrome', b'#!/bin/sh\nexit 0\n', '0555'),
             ]
             manifest = dict(
                 version=1,
@@ -1825,10 +1825,10 @@ host.offline_pool_operation(lambda _: host.checked(sys.executable, '-c', *sys.ar
             finally:
                 os.umask(previous_umask)
 
-            for directory in (destination, destination / 'lib', destination / 'browsers', destination / 'browsers/chromium-1'):
+            for directory in (destination, destination / 'lib', destination / 'chrome'):
                 self.assertEqual(host.stat.S_IMODE(directory.stat().st_mode), 0o755, f'{directory} must be traversable under UMask=0077')
             self.assertEqual(host.stat.S_IMODE((destination / 'lib/session.mjs').stat().st_mode), 0o444)
-            self.assertEqual(host.stat.S_IMODE((destination / 'browsers/chromium-1/chrome').stat().st_mode), 0o555)
+            self.assertEqual(host.stat.S_IMODE((destination / 'chrome/chrome').stat().st_mode), 0o555)
 
     def test_prepare_handles_browser_only_update_at_same_runtime_id(self):
         with tempfile.TemporaryDirectory() as tmp:

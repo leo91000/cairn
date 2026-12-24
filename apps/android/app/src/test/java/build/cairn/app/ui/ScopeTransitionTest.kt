@@ -299,7 +299,7 @@ class ScopeTransitionTest {
             ShadowLooper.idleMainLooper()
             runCatching { notice.assertIsDisplayed() }.isSuccess
         }
-        compose.onNodeWithText("Aucune installation").assertIsDisplayed()
+        compose.onNodeWithText("Où vont travailler vos agents ?").assertIsDisplayed()
     }
 
     @Test
@@ -370,7 +370,7 @@ class ScopeTransitionTest {
         }
         assertNull(vm.state.value.installation)
         assertTrue(vm.state.value.session.authenticated)
-        compose.onNodeWithText("Aucune installation").assertIsDisplayed()
+        compose.onNodeWithText("Où vont travailler vos agents ?").assertIsDisplayed()
     }
 
     private fun suspendCleanup(block: suspend () -> Unit) {

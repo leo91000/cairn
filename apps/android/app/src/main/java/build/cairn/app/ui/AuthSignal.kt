@@ -35,6 +35,7 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
@@ -117,23 +118,6 @@ internal fun AuthCard(
     }
 }
 
-@Composable
-internal fun AuthDivider(label: String, modifier: Modifier = Modifier) {
-    Row(
-        modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        HorizontalDivider(Modifier.weight(1f), color = MaterialTheme.colorScheme.outlineVariant)
-        Text(
-            label,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        HorizontalDivider(Modifier.weight(1f), color = MaterialTheme.colorScheme.outlineVariant)
-    }
-}
-
 /**
  * Single real text input backing 8 visual OTP boxes so autofill, paste, keyboard navigation and
  * accessibility/UI tests targeting [label] work natively.
@@ -145,6 +129,9 @@ internal fun OtpCodeField(
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    /** Otherwise the label is only read aloud. */
+    labelShown: Boolean = true,
+    refused: Boolean = false,
 ) {
     var focused by remember { mutableStateOf(false) }
     var field by remember { mutableStateOf(TextFieldValue()) }
@@ -183,16 +170,20 @@ internal fun OtpCodeField(
         modifier =
             modifier
                 .fillMaxWidth()
-                .semantics { contentType = ContentType.SmsOtpCode }
+                .semantics {
+                    contentType = ContentType.SmsOtpCode
+                    if (!labelShown) contentDescription = label
+                }
                 .onFocusChanged { focused = it.isFocused },
         decorationBox = { innerTextField ->
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    label,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
+                if (labelShown)
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
                 Box(
                     Modifier.fillMaxWidth().pointerInput(value, layoutDirection) {
                         awaitEachGesture {
@@ -243,12 +234,14 @@ internal fun OtpCodeField(
                             val isSelected = focused && index in selection.min until selection.max
                             val borderColor =
                                 when {
+                                    refused -> signal.attention
                                     isCurrent || isSelected -> MaterialTheme.colorScheme.primary
                                     char.isNotEmpty() -> MaterialTheme.colorScheme.outlineVariant
                                     else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
                                 }
                             val fillColor =
                                 when {
+                                    refused -> signal.attentionSoft
                                     isSelected -> MaterialTheme.colorScheme.primaryContainer
                                     isCurrent || char.isNotEmpty() ->
                                         MaterialTheme.colorScheme.surface
@@ -272,7 +265,9 @@ internal fun OtpCodeField(
                                         char,
                                         style = MaterialTheme.typography.titleLarge,
                                         fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onSurface,
+                                        color =
+                                            if (refused) signal.attention
+                                            else MaterialTheme.colorScheme.onSurface,
                                     )
                                 }
                                 if (isCurrent) {
@@ -437,39 +432,6 @@ internal object AuthIcons {
             }
             .build()
 
-    val Eye =
-        stroke("Eye") {
-            moveTo(2f, 12f)
-            quadTo(6f, 5f, 12f, 5f)
-            quadTo(18f, 5f, 22f, 12f)
-            quadTo(18f, 19f, 12f, 19f)
-            quadTo(6f, 19f, 2f, 12f)
-            moveTo(15f, 12f)
-            arcTo(3f, 3f, 0f, true, true, 9f, 12f)
-            arcTo(3f, 3f, 0f, true, true, 15f, 12f)
-        }
-
-    val Terminal =
-        stroke("Terminal") {
-            moveTo(4f, 17f)
-            lineTo(10f, 11f)
-            lineTo(4f, 5f)
-            moveTo(12f, 19f)
-            horizontalLineTo(20f)
-        }
-
-    val Pencil =
-        stroke("Pencil") {
-            moveTo(12f, 20f)
-            horizontalLineTo(21f)
-            moveTo(16.5f, 3.5f)
-            lineTo(20.5f, 7.5f)
-            lineTo(7f, 21f)
-            lineTo(3f, 21f)
-            lineTo(3f, 17f)
-            close()
-        }
-
     val Link =
         stroke("Link") {
             moveTo(10f, 13f)
@@ -484,59 +446,5 @@ internal object AuthIcons {
             quadTo(2f, 17f, 5f, 20f)
             quadTo(8f, 23f, 11f, 20f)
             lineTo(12.5f, 18.5f)
-        }
-
-    val Lock =
-        stroke("Lock") {
-            moveTo(5f, 11f)
-            horizontalLineTo(19f)
-            quadTo(21f, 11f, 21f, 13f)
-            verticalLineTo(19f)
-            quadTo(21f, 21f, 19f, 21f)
-            horizontalLineTo(5f)
-            quadTo(3f, 21f, 3f, 19f)
-            verticalLineTo(13f)
-            quadTo(3f, 11f, 5f, 11f)
-            moveTo(7f, 11f)
-            verticalLineTo(7f)
-            arcTo(5f, 5f, 0f, false, true, 17f, 7f)
-            verticalLineTo(11f)
-        }
-
-    val Laptop =
-        stroke("Laptop") {
-            moveTo(4f, 5f)
-            horizontalLineTo(20f)
-            verticalLineTo(16f)
-            horizontalLineTo(4f)
-            close()
-            moveTo(2f, 20f)
-            horizontalLineTo(22f)
-        }
-
-    val Warning =
-        stroke("Warning") {
-            moveTo(12f, 3f)
-            lineTo(22f, 20f)
-            horizontalLineTo(2f)
-            close()
-            moveTo(12f, 9f)
-            verticalLineTo(13f)
-            moveTo(12f, 17f)
-            horizontalLineTo(12.01f)
-        }
-
-    val ShieldCheck =
-        stroke("ShieldCheck") {
-            moveTo(12f, 2f)
-            lineTo(20f, 5f)
-            verticalLineTo(12f)
-            quadTo(20f, 18f, 12f, 22f)
-            quadTo(4f, 18f, 4f, 12f)
-            verticalLineTo(5f)
-            close()
-            moveTo(9f, 12f)
-            lineTo(11f, 14f)
-            lineTo(15f, 10f)
         }
 }

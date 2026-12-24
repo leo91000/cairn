@@ -41,6 +41,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
 
 /** Purple marks rights that can affect other agents or the whole installation. */
 @Composable
@@ -169,7 +170,7 @@ private fun AgentPage(
     var saving by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf<String?>(null) }
     var errorSection by remember { mutableStateOf<AgentSection?>(null) }
-    var conflict by remember { mutableStateOf(false) }
+    var conflict by rememberSaveable { mutableStateOf(false) }
     var review by remember { mutableStateOf<PendingReview?>(null) }
     var reapprove by remember { mutableStateOf(emptySet<String>()) }
     var discarding by remember { mutableStateOf(false) }
@@ -189,12 +190,14 @@ private fun AgentPage(
     val creation = rememberResourceSave("")
     val scope = rememberCoroutineScope()
     val agentId = baseline.id
+    // A recovered identity already has an audience, even on the creation screen.
+    val unpublished = creating && creation.id.isBlank()
     val main = agentId == MAIN_AGENT_ID
     // Account access applies at once and never joins the profile draft.
     val people = remember(agentId) { AgentPeople() }
     var peopleAttempt by remember { mutableIntStateOf(0) }
-    LaunchedEffect(agentId, peopleAttempt, creating) {
-        if (!creating) people.load(vm, agentId)
+    LaunchedEffect(agentId, peopleAttempt, unpublished) {
+        if (!unpublished) people.load(vm, agentId)
     }
     LaunchedEffect(agentId, browserProfileAttempt, creating) {
         if (creating) return@LaunchedEffect
@@ -300,8 +303,7 @@ private fun AgentPage(
 
     fun update(change: (Agent) -> Agent) {
         draft = draft.copy(agent = change(draft.agent))
-        saveError = null
-        conflict = false
+        if (!conflict) saveError = null
     }
     // Tool choices of connections no longer granted stay in the draft, so granting the connection
     // again restores them; only granted ones are saved.
@@ -338,23 +340,72 @@ private fun AgentPage(
         }
     }
 
-    suspend fun retryAgentCreation(input: CreateAgentInput, latest: () -> CreateAgentInput): Agent {
+    fun withSettings(agent: Agent, settings: build.cairn.contracts.AgentSettings) =
+        agent.copy(
+            name = settings.name,
+            provider = settings.provider,
+            description = settings.description,
+            model = settings.model,
+            reasoning = settings.reasoning,
+            speed = settings.speed,
+            instructions = settings.instructions,
+            timeoutMinutes = settings.timeoutMinutes,
+            access = settings.access,
+            exclusiveNodes = settings.exclusiveNodes,
+            nodePriorities = settings.nodePriorities,
+            plugins = settings.plugins,
+        )
+
+    fun permissionsChanged(before: Agent, after: Agent) =
+        agentChanges(before, AgentDraft(after)).any {
+            it != AgentSection.Identity && it != AgentSection.Engine && it != AgentSection.Advanced
+        }
+
+    suspend fun retryAgentCreation(
+        input: CreateAgentInput,
+        rememberSubmission: (CreateAgentInput) -> Unit,
+        latest: () -> CreateAgentInput,
+    ): Agent {
         val agentId = input.creationId ?: return vm.api.createAgent(input)
+        suspend fun recover(): Agent? =
+            try {
+                vm.api.getAgent(AgentInput(agentId))
+            } catch (error: ApiException) {
+                // A failed lookup is not a rejection of the earlier POST.
+                if (error.status != 404) throw IllegalStateException(error.message, error)
+                null
+            }
+
+        suspend fun submitReviewed(input: CreateAgentInput): Agent {
+            requireCodingAgentConnection(input.settings.provider)
+            creation.replacePendingCreation(wireJson.encodeToJsonElement(input).jsonObject)
+            rememberSubmission(input)
+            return vm.api.createAgent(input)
+        }
+
+        val reviewed = latest().copy(creationId = agentId)
+        if (
+            input.settings.access.agentAdministration == true ||
+                reviewed.settings.access.agentAdministration == true ||
+                permissionsChanged(
+                    withSettings(baseline, input.settings),
+                    withSettings(baseline, reviewed.settings),
+                )
+        ) {
+            return recover() ?: submitReviewed(reviewed)
+        }
         try {
             requireCodingAgentConnection(input.settings.provider)
         } catch (connectionError: IllegalStateException) {
             if (connectionError is CancellationException) throw connectionError
             // Recover an existing agent without writing the original disconnected provider.
-            try {
-                return vm.api.getAgent(AgentInput(agentId))
-            } catch (readError: ApiException) {
-                if (readError.status != 404) throw readError
+            recover()?.let {
+                return it
             }
 
             val current = latest().copy(creationId = agentId)
             if (current.settings.provider == input.settings.provider) throw connectionError
-            requireCodingAgentConnection(current.settings.provider)
-            return vm.api.createAgent(current)
+            return submitReviewed(current)
         }
         return vm.api.createAgent(input)
     }
@@ -381,6 +432,7 @@ private fun AgentPage(
                     // Once created, the agent's revision guards the recovery update, so a change
                     // made elsewhere meanwhile is reported as a conflict instead of overwritten.
                     val replaying = creation.pendingCreation
+                    var original = edited
                     val createBody = {
                         agentSaveBody(
                                 edited.copy(revision = ""),
@@ -406,6 +458,23 @@ private fun AgentPage(
                                 createValue = createBody,
                                 onCreated = {
                                     baseline = wireJson.decodeFromJsonElement<Agent>(it)
+                                    val trusted =
+                                        original.access.agentAdministration == true ||
+                                            baseline.access.agentAdministration == true ||
+                                            edited.access.agentAdministration == true
+                                    val mismatch =
+                                        if (trusted)
+                                            agentChanges(baseline, AgentDraft(edited)).isNotEmpty()
+                                        else permissionsChanged(baseline, edited)
+                                    if (replaying && (mismatch || grantChanges)) {
+                                        // Only a reload can bind the matching plugin revision.
+                                        conflict = true
+                                        draft = draft.rebased(original, baseline, mcpIds)
+                                        throw ApiException(
+                                            409,
+                                            "L’administration des agents a changé. Rechargez cet agent.",
+                                        )
+                                    }
                                 },
                                 request = { method, _, payload ->
                                     val saved =
@@ -414,8 +483,14 @@ private fun AgentPage(
                                                 wireJson.decodeFromJsonElement<CreateAgentInput>(
                                                     payload
                                                 )
+                                            original = withSettings(edited, input.settings)
                                             if (replaying)
-                                                retryAgentCreation(input) {
+                                                retryAgentCreation(
+                                                    input,
+                                                    {
+                                                        original = withSettings(edited, it.settings)
+                                                    },
+                                                ) {
                                                     wireJson.decodeFromJsonElement<
                                                         CreateAgentInput
                                                     >(
@@ -489,7 +564,10 @@ private fun AgentPage(
         if (profilePending || grantChanges) {
             Analytics.track(
                 if (creating) "agent_created" else "agent_updated",
-                mapOf("coding_agent" to saved.provider),
+                mapOf(
+                    "coding_agent" to saved.provider,
+                    "agent_administration" to (saved.access.agentAdministration == true),
+                ),
             )
         }
         try {
@@ -511,7 +589,9 @@ private fun AgentPage(
         if (error is CancellationException) throw error
         conflict = error is ApiException && error.status == 409
         saveError =
-            if (conflict)
+            if (conflict && creating && grantChanges && baseline.access.agentAdministration == true)
+                "Agent retrouvé. Rechargez-le pour vérifier les accès aux plugins en attente."
+            else if (conflict)
                 "Cet agent a été modifié ailleurs. Rechargez-le pour reprendre vos modifications sur sa dernière version."
             else if (creating && creation.pendingCreation)
                 "Sauvegarde de l’agent non confirmée. Réessayez pour retrouver le même agent. ${error.message.orEmpty()}"
@@ -533,11 +613,14 @@ private fun AgentPage(
                     return@launch
                 }
                 val preview =
-                    if (creating) null
+                    if (unpublished) null
                     else
                         vm.api.previewAgent(
                             wireJson.decodeFromJsonElement<ReplaceAgentInput>(
-                                agentSaveBody(edited, mcpIds = mcpIds)
+                                agentSaveBody(
+                                    edited.copy(id = agentId, revision = baseline.revision),
+                                    mcpIds = mcpIds,
+                                )
                             )
                         )
                 var lines =
@@ -555,7 +638,7 @@ private fun AgentPage(
                             else resolveGrantReviewPaths(vm.api, catalog, grants),
                         )
                 if (lines.any { it.kind == ReviewKind.Power || it.kind == ReviewKind.Access }) {
-                    if (!creating) {
+                    if (!unpublished) {
                         people.load(vm, agentId)
                         if (people.error != null || !people.loaded)
                             error(
@@ -570,7 +653,9 @@ private fun AgentPage(
                             preview?.hookRules.orEmpty(),
                         )
                     // Plugin grant changes are access too, so the audience line follows them.
-                    lines = lines + audienceReviewLine(audience)
+                    lines =
+                        lines +
+                            audienceReviewLine(audience, edited.access.agentAdministration == true)
                 }
                 if (needsReview(lines, preview)) {
                     val suspended = preview?.suspendedDelegations().orEmpty()
@@ -711,7 +796,7 @@ private fun AgentPage(
                         tab,
                         displayDraft,
                         resources,
-                        creating,
+                        unpublished,
                         errors.keys + listOfNotNull(errorSection),
                         changes.toSet(),
                         state.modelCatalog("codex").models,
@@ -747,8 +832,7 @@ private fun AgentPage(
                                 state.projects,
                                 chooseAll = { all ->
                                     draft = draft.withAllProjects(all)
-                                    saveError = null
-                                    conflict = false
+                                    if (!conflict) saveError = null
                                 },
                             ) { change ->
                                 access(change)
@@ -820,6 +904,7 @@ private fun AgentPage(
                         PowersSection(
                             draft.agent,
                             creating,
+                            saving,
                             nodes,
                             nodesLoaded,
                             browserProfile,
@@ -852,7 +937,7 @@ private fun AgentPage(
                     AgentSection.Advanced ->
                         AdvancedSection(draft.timeout) {
                             draft = draft.copy(timeout = it)
-                            saveError = null
+                            if (!conflict) saveError = null
                         }
                     AgentSection.People ->
                         PeopleSection(
@@ -861,7 +946,7 @@ private fun AgentPage(
                             people,
                             agentId,
                             baseline.name,
-                            creating,
+                            unpublished,
                             // Access applies at once to the saved agent: warn for either state.
                             baseline.access.installation || draft.agent.access.installation,
                             powerColors(),
@@ -878,7 +963,8 @@ private fun AgentPage(
                 creating,
                 saving,
                 errors,
-                saveError.takeIf { errorSection == null || errorSection != current },
+                if (conflict) saveError ?: "Rechargez cet agent pour vérifier ses droits."
+                else saveError.takeIf { errorSection == null || errorSection != current },
                 errorSection,
                 conflict,
                 retryable = reloadFailed,

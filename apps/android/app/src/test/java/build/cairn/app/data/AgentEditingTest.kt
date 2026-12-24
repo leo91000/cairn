@@ -15,6 +15,31 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentEditingTest {
+    @Test
+    fun installationRevocationWinsOverConcurrentAdministrationInEitherDirection() {
+        val base = agent.copy(access = agent.access.copy(installation = true))
+        val granted = base.copy(access = base.access.copy(agentAdministration = true))
+        val revoked = base.copy(access = base.access.copy(installation = false))
+        for (merged in
+            listOf(rebaseAgent(base, granted, revoked), rebaseAgent(base, revoked, granted))) {
+            assertFalse(merged.access.installation)
+            assertEquals(false, merged.access.agentAdministration)
+        }
+    }
+
+    @Test
+    fun togglingAdministrationBackOffPreservesAnIndependentGrant() {
+        val base =
+            agent.copy(access = agent.access.copy(installation = true, agentAdministration = null))
+        val mine =
+            base.copy(name = "Changed", access = base.access.copy(agentAdministration = false))
+        val newer = base.copy(access = base.access.copy(agentAdministration = true))
+        val result = rebaseAgent(base, mine, newer)
+        assertEquals(mine.name, result.name)
+        assertEquals(true, result.access.agentAdministration)
+        assertEquals(false, rebaseAgent(newer, mine, newer).access.agentAdministration)
+    }
+
     private val gpu =
         ExecutionNode(
             id = "475328ca-1491-5a74-abfb-fb52c2e04160",
@@ -487,6 +512,27 @@ class AgentEditingTest {
             "Ces nouveaux droits s’appliquent à : owner@example.com, member@example.com. Règles de hook pouvant utiliser cet agent : aucune configurée.",
             line.text,
         )
+    }
+
+    @Test
+    fun aSharedAgentCannotAdministerAgentsForMembers() {
+        val original = agent.copy(access = agent.access.copy(installation = true))
+        val audience = AgentReviewAudience(listOf("owner@example.com", "member@example.com"))
+        for (delegation in listOf(false, true)) {
+            val edited =
+                original.copy(
+                    access =
+                        original.access.copy(agentAdministration = true, delegation = delegation)
+                )
+            val line = agentReview(original, edited, resources, null, audience).last().text
+            assertTrue(line.contains("le propriétaire est le seul auteur"))
+            assertTrue(
+                line.contains(
+                    "Comptes ayant accès à cet agent : owner@example.com, member@example.com"
+                )
+            )
+            assertFalse(line.contains("Ces nouveaux droits s’appliquent"))
+        }
     }
 
     @Test

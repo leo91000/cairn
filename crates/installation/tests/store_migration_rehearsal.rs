@@ -17,7 +17,9 @@ fn schema(db: &Connection) -> Vec<(String, String, String)> {
                 sql.split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ")
-                    .replace(" )", ")"),
+                    .replace(" )", ")")
+                    // SQLite inserts a comma after the last column's trailing newline on ALTER.
+                    .replace(" ,", ","),
             ))
         })
         .unwrap()
@@ -126,7 +128,7 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         upgraded,
         json!({
             "versionBefore": 39,
-            "versionAfter": 48,
+            "versionAfter": 49,
             "quickCheck": "ok",
             "foreignKeyCheck": "ok",
         })
@@ -224,8 +226,8 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     );
 
     let reopened = store_migration::upgrade_copy(copy.path()).unwrap();
-    assert_eq!(reopened["versionBefore"], 48);
-    assert_eq!(reopened["versionAfter"], 48);
+    assert_eq!(reopened["versionBefore"], 49);
+    assert_eq!(reopened["versionAfter"], 49);
 }
 
 #[test]
@@ -271,7 +273,7 @@ fn every_supported_version_upgrades_to_the_fresh_schema() {
 
         let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
         assert_eq!(upgraded["versionBefore"], version);
-        assert_eq!(upgraded["versionAfter"], 48);
+        assert_eq!(upgraded["versionAfter"], 49);
 
         let migrated = Connection::open(directory.path().join("manager.db")).unwrap();
         assert_eq!(schema(&migrated), fresh, "from v{version}");
@@ -457,7 +459,7 @@ fn upgrade_to_v45_retires_legacy_environments_and_rewrites_artifact_urls() {
 
     let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
     assert_eq!(upgraded["versionBefore"], 44);
-    assert_eq!(upgraded["versionAfter"], 48);
+    assert_eq!(upgraded["versionAfter"], 49);
 
     let db = Connection::open(&path).unwrap();
     assert_eq!(schema(&db), fresh_schema());
@@ -513,4 +515,29 @@ fn upgrade_to_v45_retires_legacy_environments_and_rewrites_artifact_urls() {
         ),
         "1"
     );
+}
+
+#[test]
+fn v48_installation_managers_never_inherit_agent_administration() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(Store::open(dir.path()).unwrap());
+    let file = dir.path().join("manager.db");
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch(
+        "ALTER TABLE agent_permissions DROP COLUMN agent_administration;
+         INSERT INTO agents VALUES ('00000000-0000-4000-8000-000000000001','Manager','codex','','','','','',0,'v48',1,1,NULL,NULL,NULL,NULL);
+         INSERT INTO agent_permissions VALUES ('00000000-0000-4000-8000-000000000001','auto','yolo',1,1,1,1,1,1,1);
+         PRAGMA user_version=48;",
+    ).unwrap();
+    drop(db);
+    drop(Store::open(dir.path()).unwrap());
+    let db = Connection::open(file).unwrap();
+    let (agents, administrators): (i64, i64) = db.query_row(
+        "SELECT count(*), coalesce(sum(agent_administration), 0) FROM agent_permissions WHERE installation=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert!(agents > 0);
+    assert_eq!(administrators, 0);
+    assert_eq!(schema(&db), fresh_schema());
 }

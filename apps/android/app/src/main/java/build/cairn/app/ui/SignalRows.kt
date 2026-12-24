@@ -13,6 +13,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
@@ -180,15 +181,18 @@ internal fun SignalRow(
     leading: @Composable (() -> Unit)? = null,
     subtitleColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     trailing: @Composable (() -> Unit)? = null,
+    enabled: Boolean = true,
     onClick: (() -> Unit)? = null,
 ) {
     Row(
         Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .then(
-                if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick)
+                if (onClick != null)
+                    Modifier.clickable(enabled, role = Role.Button, onClick = onClick)
                 else Modifier
             )
+            .then(if (enabled) Modifier else Modifier.alpha(0.5f))
             .then(modifier)
             .heightIn(min = 60.dp)
             .padding(vertical = 8.dp),

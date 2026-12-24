@@ -6,6 +6,8 @@ import kotlinx.serialization.Serializable
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class AccessPolicy(
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val agentAdministration: Boolean? = null,
     val backend: String = "firecracker",
     val browser: Boolean = false,
     val delegation: Boolean = false,

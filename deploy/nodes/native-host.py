@@ -371,7 +371,7 @@ def json_request(manager, endpoint, payload=None, token=None):
 
 # The release contract with the manager (native/releases.rs). Version 4 ships
 # every coding engine in one tool bundle plus a content-addressed Patchright
-# Chromium browser bundle. Release requests name it, so the manager can tell
+# browser bundle (Google Chrome). Release requests name it, so the manager can tell
 # the owner when a supervisor is too old for its release.
 NATIVE_HOST_PROTOCOL = 4
 # The tool bundle limits that deploy/nodes/bundle-native-tools.mjs and the

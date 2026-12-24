@@ -699,27 +699,235 @@ test('the privilege review names every account that can use the agent', async ({
   await review.screenshot({ path: testInfo.outputPath('agent-rights-review-audience.png'), animations: 'disabled' })
 })
 
+isolatedWorkspaceTest('a lost creation reply cannot revoke a concurrent administration grant', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await signIn(page)
+  await page.goto(workspacePath('/agents/new'))
+  await page.getByLabel('Name', { exact: true }).fill('Recovered manager')
+  let createdId = ''
+  await page.route('**/api/agents', async (route) => {
+    if (createdId || route.request().method() !== 'POST')
+      return route.continue()
+    const response = await route.fetch()
+    createdId = (await response.json()).id
+    await route.abort('failed')
+  })
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  const submit = bar.getByRole('button', { name: 'Create agent', exact: true })
+  await submit.click()
+  await expect(bar.getByRole('alert')).toContainText('Could not confirm')
+  const path = `/api/agents/${createdId}`
+  const current = await workspace.api(path)
+  await workspace.api(path, 'PUT', {
+    ...current,
+    access: { ...current.access, installation: true, agentAdministration: true },
+  })
+  await submit.click()
+  await expect(bar.getByRole('alert')).toContainText('Agent recovered. Reload to review')
+  expect((await workspace.api(path)).access.agentAdministration).toBe(true)
+})
+
+for (const keepAdministration of [true, false]) {
+  isolatedWorkspaceTest(`recovering an administrator cannot restore browser access revoked elsewhere (administration retained: ${keepAdministration})`, async ({ page, workspace }) => {
+    await useRelayForHttpMocks(page)
+    await signIn(page)
+    await page.goto(workspacePath('/agents/new'))
+    await page.getByLabel('Name', { exact: true }).fill('Recovered administrator')
+    await openAgentSection(page, 'Elevated rights')
+    await page.getByRole('switch', { name: 'Installation management', exact: true }).check()
+    await page.getByRole('switch', { name: 'Create and administer agents' }).check()
+    await page.getByRole('switch', { name: 'Browser (Patchright)', exact: true }).check()
+    let createdId = ''
+    await page.route('**/api/agents', async (route) => {
+      if (createdId || route.request().method() !== 'POST')
+        return route.continue()
+      const response = await route.fetch()
+      createdId = (await response.json()).id
+      await route.abort('failed')
+    })
+    const bar = page.getByRole('region', { name: 'Unsaved changes' })
+    const review = page.getByRole('dialog', { name: 'Review before saving' })
+    const submit = async () => {
+      await bar.getByRole('button', { name: 'Create agent', exact: true }).click()
+      await review.getByRole('button', { name: 'Save', exact: true }).click()
+    }
+
+    await submit()
+    await expect(review.getByRole('alert')).toContainText('Could not confirm')
+    await review.getByRole('button', { name: 'Back to editing' }).click()
+    const path = `/api/agents/${createdId}`
+    const current = await workspace.api(path)
+    expect(current.access.browser).toBe(true)
+    if (!keepAdministration)
+      await page.getByRole('switch', { name: 'Create and administer agents' }).uncheck()
+    await workspace.api(path, 'PUT', {
+      ...current,
+      access: { ...current.access, agentAdministration: keepAdministration, browser: false },
+    })
+    await submit()
+    await expect(bar.getByRole('alert')).toContainText('Agent recovered. Reload to review')
+    const recovered = await workspace.api(path)
+    expect(recovered.access.browser).toBe(false)
+    expect(!!recovered.access.agentAdministration).toBe(keepAdministration)
+
+    const memberId = 'a0e2e55c-d22b-4fc2-b6dc-ed917663ac16'
+    await page.route('**/api/installations/*/sharing', route => route.fulfill({
+      json: { members: [{ id: memberId, email: 'member@example.test', accessId: 'member-1' }], invitations: [] },
+    }))
+    await page.route(`**/api/agents/${createdId}/accounts`, route => route.fulfill({
+      json: { agentId: createdId, accounts: [{ accountId: memberId, accessId: 'member-1', grantedAt: 1 }] },
+    }))
+    await page.route(`**/api/agents/${createdId}/preview`, route => route.fulfill({
+      json: { runs: { queued: 0, running: 0 }, delegations: [], hookRules: ['Weekly'] },
+    }))
+    await bar.getByRole('button', { name: 'Reload', exact: true }).click()
+    const browser = page.getByRole('switch', { name: 'Browser (Patchright)', exact: true })
+    await expect(browser).not.toBeChecked()
+    await browser.check()
+    await bar.getByRole('button', { name: 'Create agent', exact: true }).click()
+    await expect(review).toContainText('member@example.test')
+    await expect(review).toContainText('Weekly')
+  })
+}
+
+isolatedWorkspaceTest('a committed creation with a lost reply preserves the owner’s subsequent revocation', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await signIn(page)
+  await page.goto(workspacePath('/agents/new'))
+  await page.getByLabel('Name', { exact: true }).fill('Revoked manager')
+  await openAgentSection(page, 'Elevated rights')
+  const installation = page.getByRole('switch', { name: 'Installation management', exact: true })
+  const administration = page.getByRole('switch', { name: 'Create and administer agents' })
+  let createdId = ''
+  const sent: boolean[] = []
+  await page.route('**/api/agents', async (route) => {
+    if (createdId || route.request().method() !== 'POST')
+      return route.continue()
+    sent.push(!!route.request().postDataJSON().settings.access.agentAdministration)
+    if (sent.length === 1)
+      return route.abort('failed')
+    const response = await route.fetch()
+    createdId = (await response.json()).id
+    await route.abort('failed')
+  })
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  const submit = bar.getByRole('button', { name: 'Create agent', exact: true })
+  await submit.click()
+  await expect(bar.getByRole('alert')).toContainText('Could not confirm')
+  await installation.check()
+  await administration.check()
+  await submit.click()
+  const review = page.getByRole('dialog', { name: 'Review before saving' })
+  await review.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(review.getByRole('alert')).toContainText('Could not confirm')
+  expect(sent).toEqual([false, true])
+  expect((await workspace.api(`/api/agents/${createdId}`)).access.agentAdministration).toBe(true)
+  await review.getByRole('button', { name: 'Back to editing' }).click()
+  await administration.uncheck()
+  await installation.uncheck()
+  await submit.click()
+  await bar.getByRole('button', { name: 'Reload', exact: true }).click()
+  await expect(submit).toBeEnabled()
+  await expect(administration).not.toBeChecked()
+  await expect(installation).not.toBeChecked()
+  await submit.click()
+  await expect(page).toHaveURL(new RegExp(`/agents/${createdId}$`))
+  const current = await workspace.api(`/api/agents/${createdId}`)
+  expect(current.access.agentAdministration).toBeFalsy()
+  expect(current.access.installation).toBe(false)
+})
+
+isolatedWorkspaceTest('a failed creation cannot replay a superseded administration grant', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await signIn(page)
+  await page.goto(workspacePath('/agents/new'))
+  await page.getByLabel('Name', { exact: true }).fill('Corrected worker')
+  await openAgentSection(page, 'Elevated rights')
+  const installation = page.getByRole('switch', { name: 'Installation management', exact: true })
+  const administration = page.getByRole('switch', { name: 'Create and administer agents' })
+  await installation.check()
+  await administration.check()
+  const sent: boolean[] = []
+  await page.route('**/api/agents', async (route) => {
+    if (route.request().method() !== 'POST')
+      return route.continue()
+    sent.push(!!route.request().postDataJSON().settings.access.agentAdministration)
+    if (sent.length === 1)
+      return route.abort('failed')
+    await route.continue()
+  })
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  const submit = bar.getByRole('button', { name: 'Create agent', exact: true })
+  await submit.click()
+  const review = page.getByRole('dialog', { name: 'Review before saving' })
+  await review.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(review.getByRole('alert')).toContainText('Could not confirm whether the agent was saved')
+  await review.getByRole('button', { name: 'Back to editing' }).click()
+  await administration.uncheck()
+  await installation.uncheck()
+  await submit.click()
+  await expect(page).toHaveURL(/\/agents\/[0-9a-f-]{36}$/)
+  expect(sent).toEqual([true, false])
+})
+
+isolatedWorkspaceTest('a pending model check cannot turn an unreviewed creation into an administrator', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await signIn(page)
+  await page.goto(workspacePath('/agents/new'))
+  await page.getByLabel('Name', { exact: true }).fill('Ordinary worker')
+  await openAgentSection(page, 'Elevated rights')
+  const release = Promise.withResolvers<void>()
+  await page.route('**/codex/model-availability', async (route) => {
+    await release.promise
+    await route.fulfill({ json: { connected: true, models: [] } })
+  })
+  const checking = page.waitForRequest('**/codex/model-availability')
+  try {
+    await page.getByRole('button', { name: 'Create agent', exact: true }).click()
+    await checking
+    await expect(page.getByRole('switch', { name: 'Installation management', exact: true })).toBeDisabled()
+    await expect(page.getByRole('switch', { name: 'Create and administer agents' })).toBeDisabled()
+  }
+  finally {
+    release.resolve()
+  }
+
+  await expect(page).toHaveURL(/\/agents\/[0-9a-f-]{36}$/)
+  const agent = (await workspace.api('/api/agents')).find((item: { name: string }) => item.name === 'Ordinary worker')
+  expect(agent.access.installation).toBe(false)
+  expect(agent.access.agentAdministration).toBeFalsy()
+})
+
 test('installation management is a reviewed power, and the main agent keeps its fixed access', async ({ page, workspace }, testInfo) => {
   await signIn(page)
   await page.goto(workspacePath('/agents/new'))
   await page.getByLabel('Name', { exact: true }).fill('Installation helper')
   await openAgentSection(page, 'Elevated rights')
   const power = page.getByRole('switch', { name: 'Installation management', exact: true })
+  const administration = page.getByRole('switch', { name: 'Create and administer agents' })
   await expect(power).not.toBeChecked()
+  await expect(administration).toBeDisabled()
   await power.check()
+  await expect(administration).not.toBeChecked()
+  await administration.check()
+  await expect(power).toBeDisabled()
   await page.getByRole('button', { name: 'Create agent', exact: true }).click()
   const review = page.getByRole('dialog', { name: 'Review before saving' })
   await expect(review).toContainText('Added: installation management.')
-  await expect(review).toContainText('These new rights apply to: Installation owner. Hook rules that can use this agent: none configured.')
-  await expect(review.getByText('Power', { exact: true })).toBeVisible()
+  await expect(review).toContainText('Agent administration requires a direct conversation written only by the owner. Accounts with access to this agent: Installation owner. Hook rules that can use this agent: none configured.')
+  await expect(review.getByText('Power', { exact: true }).first()).toBeVisible()
+  await expect(review).toContainText('Added: create and administer agents.')
+  await expect(review).toContainText('Only the owner can ask it to administer agents.')
   await review.screenshot({ path: testInfo.outputPath('agent-rights-review-audience.png'), animations: 'disabled' })
   await review.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(page).toHaveURL(/\/agents\/[0-9a-f-]{36}$/)
   const agent = (await workspace.api('/api/agents')).find((item: { name: string }) => item.name === 'Installation helper')
   expect(agent.access.installation).toBe(true)
+  expect(agent.access.agentAdministration).toBe(true)
   await openAgentSection(page, 'Elevated rights')
   await expect(power).toBeChecked()
   // Removing a power saves directly: nothing is interrupted.
+  await administration.uncheck()
   await power.uncheck()
   await saveAgent(page)
   expect((await workspace.api('/api/agents')).find((item: { id: string }) => item.id === agent.id).access.installation).toBe(false)

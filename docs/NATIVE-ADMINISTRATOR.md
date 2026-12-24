@@ -55,7 +55,11 @@ The explicit confirmation reviews the displayed agents for that administrative
 node. A future node or newly created agent is never covered by an earlier global
 or automatic selection. New explicit node access is reviewed by the owner through
 the existing agent permission editor or node access step, which describes host
-sudo. Agent saves supply transient `nativeNodeReviews` node IDs from that informed
+sudo. An [owner-authorized administrator](adr/0102-bounded-agent-administration.md)
+may also grant a private agent access to a specific native machine whose
+current applied administrator generation already admits the caller. The new
+permission adds no node management rights. Enabling administrator mode and
+adding trusted people to an administrator node still require owner confirmation. Agent saves supply transient `nativeNodeReviews` node IDs from that informed
 review; node grants and trusted-person edits require transient
 `confirmNativeAdministration: true`. Neither is a persisted agent privilege
 mode. An owner tool call can review selected node IDs while preserving wildcard

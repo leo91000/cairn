@@ -602,7 +602,10 @@ pub(super) fn values(db: &Db<'_>, chat: &str) -> Result<Map<String, Json>> {
 fn native_origin(db: &Db<'_>, row: &RuleRow, version: &VersionRow) -> Result<Origin> {
     let mut grant = version.native_grant.clone();
     if grant["nativeProvenanceUnknown"] != false {
-        return Ok(Origin::Stored(json!({ "nativeProvenanceUnknown": true })));
+        return Ok(Origin::Stored(json!({
+            "nativeProvenanceUnknown": true,
+            "administratorDirected": grant["administratorDirected"] == true,
+        })));
     }
     let current =
         crate::native::policy::provenance(db, &Origin::Human(row.creator_account_id.clone()))?;

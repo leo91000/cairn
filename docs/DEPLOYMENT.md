@@ -126,7 +126,8 @@ This selects the VM image cache for that revision and lets the runner boot the
 packaged kernel while preserving conversation volumes. Resolve the agent tool
 versions CI would choose and pass them to Docker (see [tool versions](CLI-UPDATES.md)).
 Antigravity also needs the archive URL and SHA-512 that were resolved with its
-version (`ANTIGRAVITY_URL`, `ANTIGRAVITY_SHA512`). The image is built for
+version (`ANTIGRAVITY_URL`, `ANTIGRAVITY_SHA512`), and Google Chrome its package
+URL and SHA-256 (`CHROME_URL`, `CHROME_SHA256`). The image is built for
 linux/amd64 only.
 
 ```sh

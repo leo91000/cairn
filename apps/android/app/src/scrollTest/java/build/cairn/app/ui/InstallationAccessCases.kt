@@ -156,6 +156,9 @@ abstract class InstallationAccessCases {
         compose.onNodeWithTag("agent-section-Powers").performScrollTo().performClick()
         compose.onNodeWithText(label).assertIsOff().performClick()
         compose.onNodeWithText(label).assertIsOn()
+        val administration = "Créer et administrer des agents"
+        compose.onNodeWithText(administration).performScrollTo().assertIsOff().performClick()
+        compose.onNodeWithText(administration).assertIsOn()
         compose.onNodeWithContentDescription("Retour").performClick()
         compose.onNodeWithText("Enregistrer").performClick()
         // A power added is always reviewed before saving.
@@ -164,7 +167,8 @@ abstract class InstallationAccessCases {
         }
         compose.onNodeWithText("Ajout : gestion de l’installation", substring = true).assertExists()
         compose
-            .onNodeWithText("Ces nouveaux droits s’appliquent à :", substring = true)
+            .onNodeWithText("Comptes ayant accès à cet agent :", substring = true)
+            .assertTextContains("le propriétaire est le seul auteur", substring = true)
             .assertTextContains("ada@example.test", substring = true)
         compose
             .onNode(hasText("Enregistrer") and hasAnyAncestor(hasTestTag("agent-review")))
@@ -174,9 +178,11 @@ abstract class InstallationAccessCases {
                 compose.onAllNodesWithTag("agent-save-bar").fetchSemanticsNodes().isEmpty()
         }
         assertTrue(saved[0].access.installation)
+        assertTrue(saved[0].access.agentAdministration == true)
         compose.openAgentTab("Accès")
         compose.onNodeWithTag("agent-section-Powers").performScrollTo().performClick()
-        compose.onNodeWithText(label).assertIsOn().performClick()
+        compose.onNodeWithText(administration).performScrollTo().assertIsOn().performClick()
+        compose.onNodeWithText(label).performScrollTo().assertIsOn().performClick()
         compose.onNodeWithContentDescription("Retour").performClick()
         // Removing a power that stops no work saves directly.
         compose.onNodeWithText("Enregistrer").performClick()
@@ -185,5 +191,6 @@ abstract class InstallationAccessCases {
                 compose.onAllNodesWithTag("agent-save-bar").fetchSemanticsNodes().isEmpty()
         }
         assertFalse(saved[1].access.installation)
+        assertFalse(saved[1].access.agentAdministration != false)
     }
 }
