@@ -198,6 +198,26 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
                 && a[1] == ATTEMPT
                 && limits(slice) == [2 * a[0], SLICE]
         });
+        let third = service('c');
+        let fourth = service('d');
+        fixture.loads.push(load(&third));
+        fixture.loads.push(load(&fourth));
+        let readers = [&reader, &peer, &third, &fourth];
+        let group_loan = || {
+            let first = limits(&reader);
+            first[0] > ATTEMPT
+                && first[0] <= SLICE
+                && first[1] == ATTEMPT
+                && readers.iter().all(|path| limits(path) == first)
+                && limits(slice) == [4 * first[0], SLICE]
+        };
+        wait_for(Duration::from_secs(10), group_loan);
+        eprintln!("Four readers, per-service bytes/s {:?}", limits(&reader));
+        set(slice, &id, limits(slice), [SLICE; 2]).unwrap();
+        wait_for(Duration::from_millis(500), || {
+            defaults() && readers.iter().all(|path| limits(path) == [ATTEMPT; 2])
+        });
+        wait_for(Duration::from_secs(10), group_loan);
     }
     drop(governor);
     assert_eq!(limits(&peer), [ATTEMPT; 2]);

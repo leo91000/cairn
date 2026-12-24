@@ -241,7 +241,8 @@ The controller sets defaults for Cargo and Gradle in native provider turns and
 background jobs. It divides the node CPU budget by the configured slot count,
 rounds down, caps the result at the conversation CPU grant and allows at least
 one worker. A 32-CPU node with eight slots gives each build up to four workers
-by default, even when a slot is idle. The node records this value when it
+by default. [Guarded Cargo builds](BUILD-CACHE.md#native-administrator-scheduling-and-diagnostics)
+can use spare cores through the shared compiler scheduler. The node records the default when it
 creates the environment. Later turns in that environment keep it.
 `CARGO_BUILD_JOBS` and `GRADLE_OPTS=-Dorg.gradle.workers.max=N` cover ordinary
 Cargo and Gradle wrapper invocations. Explicit `-j` or `--max-workers` options
@@ -706,5 +707,6 @@ fall back during a concurrent 4 KiB read. Verify the initial 128 MiB/s
 per-reader split on the 768 MiB/s profile. On the fast profile (3,584 MiB/s),
 add `cairnfast=1` to the guest kernel command line to also require a symmetric
 increase above 256 MiB/s per reader and verify the corresponding collective
-ceiling. The separate systemd qualification also verifies recovery after
+ceiling. That profile also requires four readers to receive equal loans,
+yield on a budget reset and regain capacity. The separate systemd qualification also verifies recovery after
 supervisor loss and preservation of queue settings.

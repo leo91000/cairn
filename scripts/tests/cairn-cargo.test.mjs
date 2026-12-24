@@ -161,7 +161,7 @@ fi
 echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"downloaded_bytes":1048576,"estimated_compiler_duration_avoided_ns":2500000000,"remote_failures":0}' > "$MBX_STATS_REPORT"
 `, { mode: 0o700 })
     const options = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
-    const cargo = (command, extra = {}) => execFileSync(process.execPath, [shim, command], { ...options, env: { ...env, ...extra } }).trim()
+    const cargo = (command, extra = {}) => execFileSync(process.execPath, [shim, ...[command].flat()], { ...options, env: { ...env, ...extra } }).trim()
     const stats = () => cargo('cairn-stats')
     const header = `${root}/cache/${namespace} 24 45875MiB true`
     expect(cargo('build')).toBe(`${header}\njobs=24 wrapper=${guard} wrap=true`)
@@ -202,6 +202,14 @@ echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"downloaded_bytes":104857
     const compiler = join(bin, 'mbx-rustc')
     writeFileSync(compiler, '#!/bin/sh\necho scheduled\n', { mode: 0o700 })
     expect(bypass([compiler, 'rustc', '--crate-name', 'x'])).toBe('scheduled')
+    for (const flags of [['--config', 'custom.toml'], ['--config=custom.toml']])
+      expect(cargo(['build', ...flags])).toContain('jobs=3')
+    expect(cargo(['test', '--', '--config', 'app.toml'])).toContain('jobs=24')
+    for (const marker of ['1', '']) {
+      env.MBX_SCHED_DISABLE = marker
+      expect(cargo('check')).toContain('jobs=3')
+      expect(bypass(['/bin/echo', '--crate-name', 'x'])).toBe('--crate-name x')
+    }
   }
   finally {
     rmSync(root, { recursive: true, force: true })

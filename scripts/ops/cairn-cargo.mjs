@@ -232,7 +232,12 @@ if (!isolated && scheduler(policy.pool)) {
   // Let the common CPU and memory queue lend idle slots within the node.
   // An explicit -j still restricts Cargo, not the shared scheduler.
   const build = ['build', 'b', 'check', 'c', 'test', 't', 'clippy', 'bench', 'rustc'].includes(process.argv[2])
-  if (guarded && build && !Object.hasOwn(env, 'MBX_DISABLE')
+  const args = process.argv.slice(2)
+  const end = args.indexOf('--')
+  const override = args.slice(0, end === -1 ? args.length : end).some(arg => arg === '--config' || arg.startsWith('--config='))
+  if (guarded && override)
+    console.error('Cairn: Cargo --config may override the cache wrapper. Keeping the original job count.')
+  if (guarded && build && !override && !Object.hasOwn(env, 'MBX_DISABLE') && !Object.hasOwn(env, 'MBX_SCHED_DISABLE')
     && env.CAIRN_DEFAULT_BUILD_JOBS && env.CARGO_BUILD_JOBS === env.CAIRN_DEFAULT_BUILD_JOBS) {
     env.CARGO_BUILD_JOBS = env.MBX_SCHEDULER_CPUS
   }

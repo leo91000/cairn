@@ -30,6 +30,12 @@ if [[ ${CAIRN_BUILD_CONVERSATION:-} =~ $uuid && -n ${HOME:-} ]]; then
         echo 'Cairn: unable to record uncached compilation.' >&2
 fi
 
+# An enclosing mbx reservation already covers this child. Waiting for
+# another permit can deadlock when its parent holds the whole pool.
+if [[ -v MBX_SCHED_DISABLE ]]; then
+    exec "$@"
+fi
+
 bin=${0%/*}
 export MBX_CACHE_DIR="$bin/../cache/$CAIRN_BUILD_GUARD"
 if [[ ! -x $bin/mbx ]] || ! mkdir -p -m 700 "$MBX_CACHE_DIR" || [[ ! -w $MBX_CACHE_DIR ]]; then
