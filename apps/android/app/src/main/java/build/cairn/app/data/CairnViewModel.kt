@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import build.cairn.app.BuildConfig
@@ -586,6 +587,7 @@ internal constructor(
             clearShortcuts(getApplication())
             FollowService.stop(getApplication())
             cancelQuestionReplies(getApplication())
+            NotificationManagerCompat.from(getApplication()).cancelAll()
         }
 
         if (scheduleNotifications != null) schedule(getApplication(), scheduleNotifications)
@@ -1240,6 +1242,9 @@ internal constructor(
     suspend fun logout() {
         emailChallenge = null
         mutable.update { it.copy(signingOut = true) }
+        // Before the notifications are cleared: neither may add one while the session closes.
+        FollowService.stop(getApplication())
+        cancelQuestionReplies(getApplication())
         transitionScope(scheduleNotifications = false)
         try {
             try {

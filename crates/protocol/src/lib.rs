@@ -173,6 +173,10 @@ pub enum Frame {
     },
     Welcome {
         version: u16,
+        /// This Beacon tells a turn's end only to the person in `members`. An older one
+        /// would tell the installation's owner about everyone's turns.
+        #[serde(default)]
+        turn_alerts: bool,
     },
     // Control plane only, on the authenticated installation tunnel.
     DirectKey {

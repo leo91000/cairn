@@ -115,6 +115,10 @@ class QuestionReplyTest {
         QuestionReplyReceiver().receive(context, typed("  "), cipher)
         assertTrue(waiting().isEmpty())
 
+        QuestionReplyReceiver().receive(context, typed("long ".repeat(3000)), cipher)
+        assertTrue(waiting().isEmpty())
+        assertTrue(checkNotNull(shownText()).contains("Vous aviez écrit : long long"))
+
         QuestionReplyReceiver().receive(context, typed("Rouge vif"), cipher)
         assertEquals(1, waiting().size)
         assertEquals("Envoi de votre réponse…", shownText())

@@ -189,8 +189,10 @@ abstract class NativePushCases {
             chat(
                 """"questions":[{"id":"$question","chatId":"$chat","blocking":true,"status":"$status","fields":[{"id":"color","title":"Quelle **couleur** ?","secret":$secret,"options":[$options]}]}]"""
             )
-        fun ended(finishedAt: Long, rest: String) =
-            chat(""""execution":{"chatId":"$chat","finishedAt":$finishedAt,$rest}""")
+        fun ended(finishedAt: Long, rest: String, unread: Boolean = true) =
+            chat(
+                """"unread":$unread,"readAt":$finishedAt,"execution":{"chatId":"$chat","finishedAt":$finishedAt,$rest}"""
+            )
         MockWebServer().use { server ->
             server.dispatcher =
                 object : Dispatcher() {
@@ -276,6 +278,24 @@ abstract class NativePushCases {
             )
             assertTrue(receiver.receive(ends("blocked")))
             shown(3, "Bloqué : Il manque un accès")
+
+            // The next turn could not start: the execution is still the previous one.
+            detail.set(
+                chat(
+                    """"unread":true,"readAt":40,"paused":true,"error":"Compte déconnecté","execution":{"chatId":"$chat","finishedAt":30,"status":"succeeded"}"""
+                )
+            )
+            assertTrue(receiver.receive(ends("failed")))
+            shown(3, "Arrêt sur une erreur : Compte déconnecté")
+
+            // Late pushes: read on another device, working again, then ended another way.
+            detail.set(ended(50, """"status":"succeeded"""", unread = false))
+            assertFalse(receiver.receive(ends("finished")))
+            detail.set(ended(50, """"status":"running""""))
+            assertFalse(receiver.receive(ends("finished")))
+            detail.set(ended(60, """"status":"failed","error":"Panne""""))
+            assertTrue(receiver.receive(ends("finished")))
+            shown(3, "Arrêt sur une erreur : Panne")
 
             assertFalse(receiver.receive(ends("unknown")))
             assertFalse(receiver.receive(asks + ("turn" to "finished")))

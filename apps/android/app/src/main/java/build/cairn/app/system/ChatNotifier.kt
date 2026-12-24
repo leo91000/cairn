@@ -57,6 +57,8 @@ internal enum class TurnEnd(val value: String) {
 
 /** How the conversation's last turn ended; null while it works, waits or was stopped. */
 internal fun turnEnd(chat: Chat): TurnEnd? {
+    // The next turn could not even start: the last execution still says how the previous ended.
+    if (chat.error != null && chat.paused) return TurnEnd.FAILED
     val execution = chat.execution ?: return null
     return when (execution.status) {
         "failed",
@@ -181,7 +183,8 @@ internal class ChatNotifier(private val context: Context, val address: ChatAddre
 
     /** [alert] identifies the push of an end that could not be read. */
     suspend fun turn(end: TurnEnd, chat: Chat?, alert: String = ""): Boolean {
-        val finishedAt = chat?.execution?.finishedAt
+        // A turn that could not start leaves the previous execution's own end unchanged.
+        val finishedAt = listOfNotNull(chat?.execution?.finishedAt, chat?.readAt).maxOrNull()
         // The same end, whether the push or the followed conversation tells it first.
         val event = if (finishedAt == null) alert else "turn:${address.chat}:$finishedAt"
         return announce("${address.account}:${address.installation}:$event") {

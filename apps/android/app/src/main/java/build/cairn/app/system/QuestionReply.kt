@@ -119,22 +119,28 @@ class QuestionReplyReceiver : BroadcastReceiver() {
                 .orEmpty()
         if (option == null && text.isEmpty()) return
 
+        val data =
+            try {
+                workDataOf(
+                    "origin" to address.origin,
+                    "account" to address.account,
+                    "installation" to address.installation,
+                    "chat" to address.chat,
+                    "question" to extra("question"),
+                    "field" to extra("field"),
+                    "answer" to extra("answer"),
+                    "option" to option,
+                    "text" to text.ifEmpty { null }?.let { cipher.seal(it, extra("question")) },
+                )
+            } catch (_: Exception) {
+                // WorkManager holds about 10 KB, and a device may refuse its key.
+                showReply(context, address, failure(text, null))
+                return
+            }
         showReply(context, address, "Envoi de votre réponse…", ongoing = true)
         val request =
             OneTimeWorkRequestBuilder<QuestionReplyWorker>()
-                .setInputData(
-                    workDataOf(
-                        "origin" to address.origin,
-                        "account" to address.account,
-                        "installation" to address.installation,
-                        "chat" to address.chat,
-                        "question" to extra("question"),
-                        "field" to extra("field"),
-                        "answer" to extra("answer"),
-                        "option" to option,
-                        "text" to text.ifEmpty { null }?.let { cipher.seal(it, extra("question")) },
-                    )
-                )
+                .setInputData(data)
                 .setConstraints(
                     Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
                 )

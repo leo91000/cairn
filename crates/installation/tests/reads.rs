@@ -1310,6 +1310,16 @@ async fn delegated_replies_and_failures_stay_quiet_until_they_report_a_block() {
 impl App {
     /// A turn the account asked for, ending as the worker records it.
     async fn turn(&self, who: &RelayContext, chat: &str, status: RunStatus) {
+        self.turn_with(who, chat, status, None).await;
+    }
+
+    async fn turn_with(
+        &self,
+        who: &RelayContext,
+        chat: &str,
+        status: RunStatus,
+        blocked: Option<&'static str>,
+    ) {
         let message = id();
         let (sent, body) = self
             .request(
@@ -1344,6 +1354,12 @@ impl App {
                         ..Default::default()
                     },
                 )?;
+                if let Some(reason) = blocked {
+                    db.update_run_boundary_fixture(
+                        &chat,
+                        &json!({ "outcome": { "status": "blocked", "reason": reason } }),
+                    )?;
+                }
                 Ok(())
             })
             .await
@@ -1366,7 +1382,7 @@ impl App {
     }
 
     async fn pushed(&self) -> Vec<Value> {
-        pending(&self.service, HashSet::new(), String::new(), 10)
+        pending(&self.service, HashSet::new(), String::new(), 10, true)
             .await
             .unwrap()
             .iter()
@@ -1447,6 +1463,23 @@ async fn stopped_working_and_unattended_turns_notify_nobody() {
     app.elapse().await;
     assert!(app.pushed().await.is_empty(), "it is working again");
 
+    // A compaction leaves the reply it follows as it was.
+    let compacted = chat.clone();
+    app.service
+        .store
+        .transaction(move |db| {
+            db.delete(&format!("turn-notice:{compacted}"))?;
+            db.update_run_boundary_fixture(
+                &compacted,
+                &json!({ "status": "running", "chatExecution": { "operation": "compact" } }),
+            )?;
+            db.change_run(&compacted, RunChanges::status(RunStatus::Succeeded))?;
+            assert!(db.kv(&format!("turn-notice:{compacted}"))?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
     // Nobody wrote in this one, as in a rule's or a delegated conversation.
     let (_, unattended) = app
         .request(&app.owner, "POST", "/api/chats", json!({}))
@@ -1467,4 +1500,67 @@ async fn stopped_working_and_unattended_turns_notify_nobody() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn only_the_latest_turn_is_told_to_the_last_person_who_wrote() {
+    let app = App::new().await;
+    common::relay_fixture::allow_member(&app.service, "fixture-member", MAIN_AGENT_ID).await;
+    app.get(&app.owner, "/api/chats").await;
+    app.get(&app.member, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    app.elapse().await;
+    let first = app.pushed().await;
+    assert_eq!(first.len(), 1);
+    assert_ne!(first[0]["members"], json!(["fixture-member"]));
+
+    // Beacon was away: the next turn takes the place of the one still queued.
+    app.turn_with(
+        &app.member,
+        &chat,
+        RunStatus::Succeeded,
+        Some("Private need"),
+    )
+    .await;
+    assert!(app.pushed().await.is_empty(), "no longer how it ended");
+    app.elapse().await;
+    let pushed = app.pushed().await;
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0]["turn"], "blocked");
+    assert_eq!(pushed[0]["members"], json!(["fixture-member"]));
+    assert!(!pushed[0].to_string().contains("Private"));
+
+    // A device checks the conversation itself before showing anything.
+    let detail = app.get(&app.member, &format!("/api/chats/{chat}")).await;
+    assert_eq!(detail["unread"], true);
+    app.read(&app.member, &[chat_read(&chat, &detail["readAt"])])
+        .await;
+    let detail = app.get(&app.member, &format!("/api/chats/{chat}")).await;
+    assert_eq!(detail["unread"], false);
+}
+
+#[tokio::test]
+async fn an_older_beacon_receives_no_turn() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+    let old = async || {
+        pending(&app.service, HashSet::new(), String::new(), 10, false)
+            .await
+            .unwrap()
+            .len()
+    };
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    app.elapse().await;
+    assert_eq!(old().await, 0);
+    assert_eq!(app.pushed().await.len(), 1);
+    assert_eq!(old().await, 0, "queued for a newer Beacon");
 }

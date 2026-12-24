@@ -1981,7 +1981,8 @@ async fn one_android_device_receives_both_installations_without_installation_sub
         assert!(matches!(
             serde_json::from_str::<Frame>(welcome.to_text().unwrap()).unwrap(),
             Frame::Welcome {
-                version: cairn_protocol::PROTOCOL_VERSION
+                version: cairn_protocol::PROTOCOL_VERSION,
+                turn_alerts: true,
             }
         ));
         let key = socket.next().await.unwrap().unwrap();

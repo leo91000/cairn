@@ -176,6 +176,12 @@ fn release_turn_notices(db: &Db<'_>) -> Result<()> {
             }
         };
         db.delete(&key)?;
+        // The turn that just ended replaces an earlier one still waiting to be told.
+        for (key, value) in db.keys("push-outbox:")? {
+            if value["chatId"] == notice.chat_id && value["turn"].is_string() {
+                db.delete(&key)?;
+            }
+        }
 
         let outcome = match unread_turn(db, &notice.chat_id, &notice.account_id) {
             Ok(Some(outcome)) => outcome,
@@ -227,24 +233,26 @@ fn obsolete(db: &Db<'_>, event: &NotificationEvent) -> Result<bool> {
             let question = db.question(&event.chat_id, question_id)?;
             Ok(!question.is_some_and(|question| question.status == QuestionStatus::Pending))
         }
-        NotificationKind::Alert { turn: Some(_), .. } => {
+        NotificationKind::Alert {
+            turn: Some(turn), ..
+        } => {
             let Some([account]) = event.members.as_deref() else {
                 return Ok(true);
             };
-            Ok(unread_turn(db, &event.chat_id, account)
-                .unwrap_or_default()
-                .is_none())
+            Ok(unread_turn(db, &event.chat_id, account).unwrap_or_default() != Some(*turn))
         }
         NotificationKind::Alert { .. } => Ok(false),
     }
 }
 
 /// Questions answered and turns read while offline are discarded before they enter the relay.
+/// Turns wait, until they expire, for a Beacon that addresses them to one person.
 pub async fn pending(
     service: &Service,
     recently_sent: HashSet<String>,
     after: String,
     limit: usize,
+    turn_alerts: bool,
 ) -> Result<Vec<NotificationEvent>> {
     let limit = limit.min(MAX_NOTIFICATION_IN_FLIGHT);
     if limit == 0 {
@@ -254,7 +262,9 @@ pub async fn pending(
     service
         .store
         .transaction(move |db| {
-            release_turn_notices(db)?;
+            if turn_alerts {
+                release_turn_notices(db)?;
+            }
 
             let mut events = Vec::new();
             let mut pending = db.keys("push-outbox:")?;
@@ -269,6 +279,11 @@ pub async fn pending(
                     db.delete(&key)?;
                     continue;
                 };
+                if !turn_alerts
+                    && matches!(event.kind, NotificationKind::Alert { turn: Some(_), .. })
+                {
+                    continue;
+                }
                 // Rotate before applying cooldowns and the limit so every pending
                 // event gets a turn even when earlier deliveries keep failing.
                 if recently_sent.contains(&event.id) {
