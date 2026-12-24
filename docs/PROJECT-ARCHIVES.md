@@ -153,7 +153,7 @@ budget = min(18 GiB, max(room / 4, min(2.25 GiB, room / 2)))
   at once, and preloads stay below it for ten minutes. Work that still lacks space can
   take the remaining archives, unless they could not cover what is missing. Archives
   always count towards the node's disk budget, but usually lie on another filesystem
-  than the native pool. They then stay when it is the pool that lacks space, which
+  than the native pool. They then stay when the pool is what lacks the most space, which
   evicting them would not free.
 
 A project's last use is the last start that needed it, not the last build. The

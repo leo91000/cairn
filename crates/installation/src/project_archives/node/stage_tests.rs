@@ -213,6 +213,8 @@ async fn current_archives_child() -> Result<()> {
     const GIB: u64 = 1024 * disk::MIB;
     let (data, state) = native_node()?;
     fs::create_dir_all(data.join("project-archives"))?;
+    let staging = Arc::new(AtomicU64::new(512 * disk::MIB));
+    let budget = staging.clone();
     // Sparse archives still count at their full length.
     fs::write(
         state.join("node-budget.json"),
@@ -225,7 +227,10 @@ async fn current_archives_child() -> Result<()> {
     let socket = tokio::net::UnixListener::bind(state.join("controller.sock"))?;
     let controller = Router::new().route(
         "/staging-budget",
-        get(|| async { axum::Json(serde_json::json!({ "availableBytes": 512 * disk::MIB })) }),
+        get(move || {
+            let bytes = budget.load(Ordering::Relaxed);
+            async move { axum::Json(serde_json::json!({ "availableBytes": bytes })) }
+        }),
     );
     tokio::spawn(async move { axum::serve(socket, controller).await.unwrap() });
     let requests = Arc::new(AtomicU64::new(0));
@@ -328,6 +333,30 @@ async fn current_archives_child() -> Result<()> {
     Purpose::Start.admit(&data, &next, 0).await?;
     assert!(other.archive.path(&data).exists());
     assert!(!cached.archive.path(&data).exists());
+
+    // Refusing an archive that would grow the cache does not refuse a new
+    // revision, which only takes the place of the previous one.
+    fs::remove_file(other.archive.path(&data))?;
+    let previous = offer("1".repeat(64), 200 * disk::MIB);
+    let idle = offer("2".repeat(64), 1000 * disk::MIB);
+    present(&previous, Duration::ZERO);
+    present(&idle, 5 * SUPERSEDED_GRACE);
+    follow(&[previous.clone(), idle.clone()], SUPERSEDED_GRACE).await?;
+    let mut pushed = previous.clone();
+    pushed.archive.hash = "3".repeat(64);
+    let new = offer("4".repeat(64), 200 * disk::MIB);
+    staging.store(900 * disk::MIB, Ordering::Relaxed);
+    let asked = requests.load(Ordering::Relaxed);
+    prefetch(
+        reqwest::Client::new(),
+        master,
+        "fixture".into(),
+        vec![new, pushed, idle],
+        false,
+        CancellationToken::new(),
+    )
+    .await?;
+    assert_eq!(requests.load(Ordering::Relaxed) - asked, 1);
     Ok(())
 }
 

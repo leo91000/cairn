@@ -32,7 +32,8 @@ pub(super) struct Budget(u64);
 
 impl Budget {
     /// `room` is the free space the cache could use plus what it already holds,
-    /// so evicting an archive does not change the budget by itself.
+    /// so evicting an archive does not change the budget by itself. Below the
+    /// reserve it does: idle archives then go until the disk has recovered.
     pub(super) fn for_room(room: u64) -> Self {
         Self((room / 4).max(FLOOR.min(room / 2)).min(CEILING))
     }

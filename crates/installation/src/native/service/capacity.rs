@@ -693,6 +693,17 @@ impl Controller {
     ) -> Result<(i128, i128, u64)> {
         let capacity = Arc::new(self.capacity.lock().await.clone());
         let headroom = self.allowance_headroom(capacity, limit, None).await?;
+        let physical = self.filesystem_headroom(filesystem, policy, &headroom)?;
+        Ok((headroom.logical, physical, headroom.used))
+    }
+
+    /// The physical part of `independent_copy_headroom`.
+    fn filesystem_headroom(
+        &self,
+        filesystem: &Path,
+        policy: &storage::policy::Policy,
+        headroom: &AllowanceHeadroom,
+    ) -> Result<i128> {
         let same_pool = std::fs::metadata(filesystem)?.dev() == headroom.work_device;
         let peers = if same_pool {
             headroom.pending_pool
@@ -706,7 +717,7 @@ impl Controller {
         if same_pool {
             physical = physical.min(headroom.physical);
         }
-        Ok((headroom.logical, physical, headroom.used))
+        Ok(physical)
     }
 
     #[cfg(test)]
@@ -759,15 +770,17 @@ impl Controller {
     }
 
     /// Caller holds the storage gate. A waiting start only gains from archives
-    /// on another disk while the node's budget is scarcer than the pool.
-    async fn shrink_archives(&self) -> Result<u64> {
+    /// on another disk while that disk or the node's budget is scarcer than the pool.
+    pub(super) async fn shrink_archives(&self) -> Result<u64> {
         if !archives_share_pool(&self.data, &self.state)
             && crate::project_archives::exceeds_floor(&self.data).await?
         {
             let capacity = Arc::new(self.capacity.lock().await.clone());
             let limit = self.disk_limit().await?;
             let headroom = self.allowance_headroom(capacity, limit, None).await?;
-            if headroom.physical < headroom.logical {
+            let policy = storage::policy::Policy::default();
+            let archives = self.filesystem_headroom(&self.data, &policy, &headroom)?;
+            if headroom.physical < headroom.logical.min(archives) {
                 return Ok(0);
             }
         }

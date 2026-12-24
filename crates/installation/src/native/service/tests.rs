@@ -526,6 +526,51 @@ async fn a_waiting_start_takes_archives_back_to_their_floor() {
     assert!(archives.join("new.zip").exists());
 }
 
+#[tokio::test]
+async fn a_waiting_start_takes_archives_on_another_disk_only_where_they_help() {
+    // Installed nodes separate them; a shared memory filesystem does here.
+    let memory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let (_root, mut controller) = fixture().await;
+    controller.data = memory.path().to_owned();
+    let archives = controller.data.join("project-archives");
+    private_dir(&archives).await.unwrap();
+    private_dir(&workspace::data_root(&controller.state))
+        .await
+        .unwrap();
+    disk::use_active_allowances(&controller.state)
+        .await
+        .unwrap();
+    assert!(!crate::native::capacity::archives_share_pool(
+        &controller.data,
+        &controller.state
+    ));
+    for name in ["old", "new"] {
+        let archive = std::fs::File::create(archives.join(format!("{name}.zip"))).unwrap();
+        archive.set_len(2 * 1024 * disk::MIB).unwrap();
+    }
+    let policy = controller.state.join("storage-policy.json");
+    let reserve = |mib: u64| {
+        std::fs::write(&policy, json!({ "reserveMiB": mib }).to_string()).unwrap();
+    };
+    controller.budget.lock().await["limits"]["diskMiB"] = (1u64 << 30).into();
+
+    // The pool is the scarcest: whatever the archives free is of no use to it.
+    reserve(64);
+    let (_, free) = crate::storage::policy::physical_space(&controller.state).unwrap();
+    let attempt = crate::config::id();
+    let filesystem = disk::work_filesystem(&controller.state).unwrap();
+    let copy = disk::Preparation::reserve_on(&controller.state, &attempt, 2 * free, &filesystem);
+    let copy = copy.await.unwrap();
+    let _storage = disk::lock(&controller.state).await.unwrap();
+    assert_eq!(controller.shrink_archives().await.unwrap(), 0);
+    drop(copy);
+
+    // Their own disk lacks the space in which starts receive their files.
+    reserve(16 * 1024 * 1024);
+    let freed = controller.shrink_archives().await.unwrap();
+    assert_eq!(freed, 2 * 1024 * disk::MIB);
+}
+
 #[test]
 fn interrupted_admission_recovers_without_workspace_attempt_and_preserves_quarantine() {
     let run = crate::config::id();

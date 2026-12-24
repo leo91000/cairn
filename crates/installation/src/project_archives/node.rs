@@ -802,20 +802,23 @@ async fn prefetch_into(
     offers: Vec<Offer>,
     stop: CancellationToken,
 ) -> Result<()> {
-    // Each refusal measured the pool under the storage gate.
-    let mut refused = u64::MAX;
+    // Each refusal measured the pool under the storage gate. A replacement has a
+    // larger budget, so it may fit where another archive does not.
+    let mut refused = [u64::MAX; 2];
     for offer in offers {
         let descriptor = &offer.archive;
         if stop.is_cancelled() {
             return Ok(());
         }
-        if descriptor.bytes >= refused {
-            continue;
-        }
         if cached(&root, descriptor)
             .await
             .is_ok_and(|file| file.is_some())
         {
+            continue;
+        }
+        let inventory = Inventory::for_preload(&root, descriptor).await?;
+        let refused = &mut refused[usize::from(inventory.is_replacement())];
+        if descriptor.bytes >= *refused {
             continue;
         }
         // The physical space bounds what the pool can give. When even that is
@@ -841,7 +844,7 @@ async fn prefetch_into(
                 Err(_) if stop.is_cancelled() => return Ok(()),
                 Err(error) => {
                     if error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL) {
-                        refused = descriptor.bytes;
+                        *refused = descriptor.bytes;
                     }
                     tracing::debug!(project_id = %descriptor.project_id, status = error.status, "Project archive preload deferred");
                 }
