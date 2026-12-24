@@ -105,6 +105,23 @@ fn agent_origin<'a>(s: &'a Service, run: &Value) -> &'a str {
     }
 }
 
+/// Whether this run's browser may use its machine's graphics card. Only a native node
+/// has one to offer: VMs keep software rendering.
+async fn browser_gpu(s: &Service, run: &Value) -> Result<bool> {
+    if policy(&run["snapshot"]["agent"])["backend"] != "native" {
+        return Ok(false);
+    }
+    // Admission records the node before this configuration is built.
+    let checkpoint = crate::nodes::checkpoint(s, text(run, "chatId")).await?;
+    let Some(node) = checkpoint["nodeId"].as_str() else {
+        return Ok(false);
+    };
+    Ok(s.store.node(node).await?.is_some_and(|node| {
+        node.capabilities.backend == cairn_contracts::NodeBackend::Native
+            && !node.browser_gpu_disabled
+    }))
+}
+
 /// Drops OAuth authorizations started for this connection.
 pub(crate) fn cancel_pending(db: &Db<'_>, id: &str) -> Result<()> {
     db.cancel_mcp_oauth(id)
@@ -323,6 +340,7 @@ impl RunConfiguration {
         token: &str,
         propagate_dir: bool,
         firecracker_vm: bool,
+        gpu: bool,
     ) {
         let mut env = BTreeMap::from([
             (
@@ -348,6 +366,9 @@ impl RunConfiguration {
             {
                 env.insert("CAIRN_BROWSER_NO_SANDBOX".to_owned(), no_sandbox);
             }
+        }
+        if gpu {
+            env.insert("CAIRN_BROWSER_GPU".to_owned(), "1".to_owned());
         }
         self.native.servers.insert(
             "cairn_browser".into(),
@@ -1403,7 +1424,8 @@ impl Mcps {
         if access["browser"] == true && !planning {
             let local_host = origin != crate::microvm::mcp::ORIGIN;
             let firecracker_vm = !local_host && access["backend"] == "firecracker";
-            configuration.add_browser(origin, &token, local_host, firecracker_vm);
+            let gpu = browser_gpu(s, run).await?;
+            configuration.add_browser(origin, &token, local_host, firecracker_vm, gpu);
         }
         configuration.env.insert(RUN_TOKEN_ENV, token.clone());
         let grant = RunGrant {

@@ -274,6 +274,9 @@ pub struct ExecutionNode {
     pub runtime_slots: Option<u32>,
     #[serde(default)]
     pub native_enabled: bool,
+    /// Keeps `cairn_browser` on software rendering on a native node.
+    #[serde(default)]
+    pub browser_gpu_disabled: bool,
     #[serde(default)]
     pub native_accounts: Vec<String>,
     #[serde(default)]
@@ -417,6 +420,10 @@ pub struct NodeConfiguration {
     pub accepting: bool,
     #[serde(default)]
     pub native_enabled: Option<bool>,
+    /// Native nodes let browsers use the graphics card unless this is true. Omit it to
+    /// keep the current choice.
+    #[serde(default)]
+    pub browser_gpu_disabled: Option<bool>,
     #[serde(default)]
     #[schemars(length(max = 100))]
     pub native_accounts: Option<Vec<String>>,
