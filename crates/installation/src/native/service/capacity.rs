@@ -905,9 +905,16 @@ impl Controller {
             }
         };
         let mut missing = shortfall(usage).await?;
+        // A node already over its limit lacks that overrun as well.
         let excess = |usage: disk::Usage| {
-            let growth = disk::available(limit, usage.used_with_uncovered_preparations());
-            incoming.saturating_sub(growth)
+            let used = usage.used_with_uncovered_preparations();
+            if incoming == 0 && used <= limit {
+                return 0;
+            }
+            let required = used
+                .saturating_add(incoming)
+                .saturating_add(disk::METADATA_RESERVE);
+            required.saturating_sub(limit)
         };
         if excess(usage) > 0 || missing > 0 {
             let mut released = self.stop_background_copies().await?;
@@ -945,8 +952,10 @@ impl Controller {
         }
         let needed = excess(usage);
         if needed > 0 {
-            let mut reclaimed =
-                crate::project_archives::reclaim_archives(&self.data, needed, &[]).await?;
+            let unused = self.bases().unused_bytes(base_key.as_deref()).await?;
+            let archives =
+                crate::project_archives::reclaim_covering(&self.data, &self.state, needed, unused);
+            let mut reclaimed = archives.await?;
             if reclaimed < needed {
                 reclaimed += self
                     .base_warmer
@@ -957,17 +966,9 @@ impl Controller {
                 usage = load_usage().await?;
             }
         }
-        if incoming > disk::available(limit, usage.used_with_uncovered_preparations())
-            || usage.used_with_uncovered_preparations() > limit
-        {
-            let required = usage
-                .used_with_uncovered_preparations()
-                .saturating_add(incoming)
-                .saturating_add(disk::METADATA_RESERVE);
-            return Err(crate::nodes::disk_capacity::preparation_refusal(
-                required.saturating_sub(limit),
-                0,
-            ));
+        let needed = excess(usage);
+        if needed > 0 {
+            return Err(crate::nodes::disk_capacity::preparation_refusal(needed, 0));
         }
         if let Some(active) = &active {
             let mut shortage = self

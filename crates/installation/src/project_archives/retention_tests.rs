@@ -205,6 +205,29 @@ async fn background_work_only_replaces_superseded_archives() {
 }
 
 #[tokio::test]
+async fn a_run_holding_the_previous_revision_does_not_keep_out_the_new_one() {
+    let cache = Cache::new();
+    let previous = cache.add("previous", LARGE, hours(1));
+    std::fs::hard_link(&previous, cache.data().join("run.zip")).unwrap();
+    cache.add("other", SMALL, hours(1));
+    cache.index("other", "other");
+    let inventory = cache.inventory().await;
+    assert!(inventory.background_fits(LARGE, Budget(FLOOR)));
+    inventory
+        .admit_background(LARGE, Budget(FLOOR))
+        .await
+        .unwrap();
+    assert_eq!(cache.names(), ["other", "previous"]);
+
+    // Still current, it would remain once the run ends.
+    cache.index("same", "previous");
+    let inventory = cache.inventory().await;
+    assert!(!inventory.background_fits(LARGE, Budget(FLOOR)));
+    let refused = inventory.admit_background(LARGE, Budget(FLOOR)).await;
+    assert_eq!(refused.unwrap_err().status, 413);
+}
+
+#[tokio::test]
 async fn an_unreadable_index_leaves_every_archive_current() {
     let cache = Cache::new();
     cache.add("known", MIB, hours(1));

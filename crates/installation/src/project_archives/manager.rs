@@ -997,6 +997,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_conversation_holding_the_previous_archive_does_not_block_the_next_one() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("only");
+        let project = repository(&s, &path, 1).await;
+        let data = &s.config.data_dir;
+        // Room for one of its archives, not two.
+        let capacity = 400 * 1024;
+        let first = sweep(&s, std::slice::from_ref(&project), capacity).await;
+        std::fs::hard_link(first[0].path(data), root.path().join("pin.zip")).unwrap();
+
+        git(&path, &["commit", "--allow-empty", "-m", "move"]);
+        let second = sweep(&s, std::slice::from_ref(&project), capacity).await;
+        assert_ne!(first[0].hash, second[0].hash);
+        assert!(available(data, &second).await.unwrap());
+        assert!(available(data, &first).await.unwrap());
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
     async fn unreadable_index_preserves_residents_without_blocking_spare_capacity() {
         let root = tempfile::tempdir().unwrap();
         let s = service(&root).await;

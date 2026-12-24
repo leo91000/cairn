@@ -823,6 +823,36 @@ async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits()
 }
 
 #[tokio::test]
+async fn a_start_beyond_the_node_budget_takes_no_archive_in_vain() {
+    let (_fixture, controller) = fixture().await;
+    let archives = controller.data.join("project-archives");
+    private_dir(&archives).await.unwrap();
+    let cached = archives.join("cached.zip");
+    let file = std::fs::File::create(&cached).unwrap();
+    file.set_len(100 * disk::MIB).unwrap();
+    let run = crate::config::id();
+    let project = controller.data.join("runs").join(&run).join("workspace");
+    private_dir(&project).await.unwrap();
+    std::fs::write(project.join("seed"), vec![1; 5 * disk::MIB as usize]).unwrap();
+    let start = async |budget: u64| {
+        let plan = json!({
+            "runId": run,
+            "projectRoot": project,
+            "resources": { "diskMiB": 16 },
+            "imports": [{ "source": project, "target": project }],
+        });
+        controller.budget.lock().await["limits"]["diskMiB"] = budget.into();
+        controller.check_preparation_space(&plan, false).await
+    };
+
+    // Without the archive, the seed and its copy still exceed this limit.
+    assert_eq!(start(8).await.unwrap_err().status, 507);
+    assert!(cached.exists());
+    start(50).await.unwrap();
+    assert!(!cached.exists());
+}
+
+#[tokio::test]
 async fn physical_shortfall_reclaims_only_unpinned_bases() {
     let (_fixture, controller) = fixture().await;
     let state = &controller.state;

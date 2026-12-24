@@ -188,9 +188,9 @@ impl Inventory {
     }
 
     /// Whether background work may add `bytes` without losing a current archive.
-    /// Linked archives count here: they are charged once their runs end.
+    /// Current ones count even while linked: they stay once their runs end.
     pub(super) fn background_fits(&self, bytes: u64, budget: Budget) -> bool {
-        let kept = self.load(|entry| entry.pinned || !entry.superseded);
+        let kept = self.load(|entry| !entry.superseded);
         budget.accepts(kept.with(bytes), Some(bytes))
     }
 
@@ -256,7 +256,11 @@ impl Inventory {
 
     /// As `admit_foreground`, giving up superseded archives only.
     pub(super) async fn admit_background(&self, bytes: u64, budget: Budget) -> Result<()> {
-        let load = self.load(|_| true).with(bytes);
+        // A run can hold a superseded archive for days. That must not keep out the
+        // revision that replaces it.
+        let load = self
+            .load(|entry| !(entry.superseded && entry.pinned))
+            .with(bytes);
         let (victims, enough) = self.select(load, Some(bytes), budget, |entry| entry.superseded);
         admitted(victims, enough, "refresh").await
     }
@@ -325,6 +329,16 @@ impl Inventory {
             take
         });
         remove(candidates, "foreground work").await
+    }
+
+    /// As `reclaim`, only when that covers all of `needed` beside the `other`
+    /// bytes the caller can free. Losing archives for work that stays refused
+    /// would only slow later starts.
+    pub(super) async fn reclaim_covering(&self, needed: u64, other: u64) -> Result<u64> {
+        if self.evictable_bytes().saturating_add(other) < needed {
+            return Ok(0);
+        }
+        self.reclaim(needed, &[]).await
     }
 }
 

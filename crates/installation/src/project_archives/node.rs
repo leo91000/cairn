@@ -647,7 +647,7 @@ async fn stage_files(
         let available = await_preparation(stop, budget_for(minimum)).await?;
         if minimum > available {
             let inventory = inventory_for_start(&data, &downloads).await?;
-            inventory.reclaim(minimum - available, &[]).await?;
+            inventory.reclaim_covering(minimum - available, 0).await?;
         }
         retried = true;
     };
@@ -772,7 +772,9 @@ async fn stage_files(
     Ok(pins)
 }
 
-pub(crate) async fn abandon_stage(root: &Path, pressure: bool, attempt: &str) -> Result<()> {
+/// Drop a stage that cannot complete. After a lack of space, `seed` is the size of
+/// the complete seed that replaces it: archives make room for it if they can.
+pub(crate) async fn abandon_stage(root: &Path, seed: Option<u64>, attempt: &str) -> Result<()> {
     crate::native::bases::release_pin(root, attempt).await?;
     let _disk = if crate::native::enabled() {
         Some(
@@ -792,9 +794,14 @@ pub(crate) async fn abandon_stage(root: &Path, pressure: bool, attempt: &str) ->
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    if pressure {
+    if let Some(bytes) = seed {
+        let available = budget_for(bytes).await?;
         let inventory = Inventory::read(&crate::nodes::node_data_dir()).await?;
-        inventory.reclaim(u64::MAX, &[]).await?;
+        if inventory.evictable_bytes() >= bytes.saturating_sub(available) {
+            // Files take whole blocks, which can double a tree of small ones.
+            let ample = bytes.saturating_mul(2).saturating_sub(available);
+            inventory.reclaim(ample, &[]).await?;
+        }
     }
     Ok(())
 }

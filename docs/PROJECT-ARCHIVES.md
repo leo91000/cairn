@@ -137,15 +137,16 @@ budget = min(18 GiB, max(room / 4, min(2.25 GiB, room / 2)))
   only. When current archives do not all fit, those of the least recently used
   projects stay out instead of taking turns.
 - **Pins.** An archive that a run still links is never evicted. A start is not
-  charged for it either, since evicting it would free nothing.
+  charged for it either, since evicting it would free nothing. Background work is
+  charged for it only while it is current, because it then stays after the run.
 - **Disk pressure.** Once archives exceed the budget by half, maintenance trims them
-  back to it, projects idle for 24 hours first. Archives of projects used since then
-  may keep 2.25 GiB. On a node, a start waiting for space takes archives back to
-  that floor at once, and preloads stay below it for ten minutes. Work that still
-  lacks space can take the remaining archives. Archives always count towards the
-  node's disk budget, but usually lie on another filesystem than the native pool.
-  They then stay when it is the pool that lacks space, which evicting them would
-  not free.
+  back to it, projects idle for 24 hours first. Archives of projects used since then may
+  keep 2.25 GiB. On a node, a start waiting for space takes archives back to that floor
+  at once, and preloads stay below it for ten minutes. Work that still lacks space can
+  take the remaining archives, unless they could not cover what is missing. Archives
+  always count towards the node's disk budget, but usually lie on another filesystem
+  than the native pool. They then stay when it is the pool that lacks space, which
+  evicting them would not free.
 
 A project's last use is the last start that needed it, not the last build. The
 manager keeps it in `<key>.used` beside the index, so it survives eviction, new

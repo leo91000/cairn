@@ -442,7 +442,16 @@ async fn cold_archive_child() -> Result<()> {
         fs::read(pin(&first.join("project-archives"), &extra))?,
         b"extra"
     );
-    abandon_stage(&first, true, &session.attempt).await?;
+    // The seed that follows a refusal gets the space of cached archives, which
+    // are not lost when they could not make enough of it.
+    let cached = extra.path(&data);
+    available.store(100, Ordering::Relaxed);
+    abandon_stage(&first, None, &session.attempt).await?;
+    assert!(cached.exists());
+    abandon_stage(&first, Some(106), &session.attempt).await?;
+    assert!(cached.exists());
+    abandon_stage(&first, Some(105), &session.attempt).await?;
+    assert!(!cached.exists());
     fs::remove_file(filler)?;
 
     for (active, archive_only, cancel) in [
@@ -490,6 +499,20 @@ async fn cold_archive_child() -> Result<()> {
         assert_eq!(refused.unwrap_err().status, 507);
         assert!(requests.try_recv().is_err());
 
+        // A stage that stays refused takes no archive from the cache.
+        let unrelated = data.join("project-archives/unrelated.zip");
+        fs::write(&unrelated, b"other")?;
+        for (missing, kept) in [(6, true), (5, false)] {
+            available.store(minimum - missing, Ordering::Relaxed);
+            let root = run();
+            let refused = tokio::time::timeout(
+                Duration::from_secs(5),
+                stage(&session, &root, &descriptors, None, archive_only, &stop),
+            );
+            assert_eq!(refused.await.unwrap().unwrap_err().status, 507);
+            assert_eq!(unrelated.exists(), kept);
+        }
+
         // The serialized fallback still works without space for the
         // concurrent path's per-object overhead.
         if !archive_only {
@@ -512,7 +535,8 @@ async fn cold_archive_child() -> Result<()> {
                 fs::read(pin(&tight.join("project-archives"), &extra))?,
                 b"extra"
             );
-            abandon_stage(&tight, true, &session.attempt).await?;
+            abandon_stage(&tight, None, &session.attempt).await?;
+            reclaim_archives(&data, u64::MAX, &[]).await?;
         }
 
         available.store(reserved, Ordering::Relaxed);
@@ -853,7 +877,7 @@ async fn node_archive_retention_child() -> Result<()> {
         )
         .await?;
         let elapsed = started.elapsed();
-        abandon_stage(&root, false, &session.attempt).await?;
+        abandon_stage(&root, None, &session.attempt).await?;
         fs::remove_dir_all(&root)?;
         let cached = Inventory::read(&data).await?;
         println!(

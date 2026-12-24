@@ -652,6 +652,7 @@ async fn stage_plan(
                     session,
                     &root,
                     error,
+                    &archives,
                     plan["requiresProjectArchives"] == true,
                     stop,
                     publication,
@@ -690,6 +691,7 @@ async fn fallback_seed(
     session: &Session,
     root: &Path,
     error: Error,
+    archives: &[crate::project_archives::Archive],
     requires_archives: bool,
     stop: &CancellationToken,
     publication: Option<&Mutex<()>>,
@@ -698,7 +700,12 @@ async fn fallback_seed(
     if matches!(error.status, 401 | 403) {
         return Err(error);
     }
-    crate::project_archives::abandon_stage(root, error.status == 507, &session.attempt).await?;
+    // Without a seed to follow, giving up more archives would help nothing.
+    let seed = (error.status == 507 && !requires_archives).then(|| {
+        let sizes = archives.iter().map(|archive| archive.logical_bytes);
+        sizes.fold(0, u64::saturating_add)
+    });
+    crate::project_archives::abandon_stage(root, seed, &session.attempt).await?;
     if requires_archives {
         return Err(error);
     }
@@ -1304,6 +1311,7 @@ mod tests {
                 &session,
                 &target,
                 Error::forbidden("revoked"),
+                &[],
                 false,
                 &CancellationToken::new(),
                 None,
@@ -1316,6 +1324,7 @@ mod tests {
             &session,
             &target,
             Error::bad("archive checksum mismatch"),
+            &[],
             true,
             &CancellationToken::new(),
             None,
@@ -1328,6 +1337,7 @@ mod tests {
             &session,
             &target,
             Error::bad("archive checksum mismatch"),
+            &[],
             false,
             &CancellationToken::new(),
             None,

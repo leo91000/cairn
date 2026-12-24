@@ -275,22 +275,27 @@ pub(crate) async fn reclaim_archives(root: &Path, needed: u64, keep: &[String]) 
     Ok(freed.saturating_add(removed))
 }
 
-/// As `reclaim_archives`, only when that covers all of `needed` beside the `other`
-/// bytes the caller can free. Losing archives for an operation that stays refused
-/// would only slow later starts.
+/// As `reclaim_archives`, taking archives only when that covers all of `needed`
+/// beside the `other` bytes the caller can free.
 pub(crate) async fn reclaim_covering(
     root: &Path,
     state: &Path,
     needed: u64,
     other: u64,
 ) -> Result<u64> {
-    let _guard = lock().lock().await;
-    let inventory = Inventory::read(root).await?;
-    if needed == 0 || inventory.evictable_bytes().saturating_add(other) < needed {
+    if needed == 0 {
         return Ok(0);
     }
-    retention::record_pressure(state);
-    inventory.reclaim(needed, &[]).await
+    let _guard = lock().lock().await;
+    let freed = clean_interrupted_downloads(root).await?;
+    let removed = Inventory::read(root)
+        .await?
+        .reclaim_covering(needed.saturating_sub(freed), other)
+        .await?;
+    if removed > 0 {
+        retention::record_pressure(state);
+    }
+    Ok(freed.saturating_add(removed))
 }
 
 /// Whether `shrink` could remove anything.
