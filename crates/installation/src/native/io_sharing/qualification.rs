@@ -136,7 +136,10 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     let mut file = tempfile::NamedTempFile::new_in("/pool").unwrap();
     file.write_all(&vec![1; 32 * MIB as usize]).unwrap();
     file.as_file().sync_all().unwrap();
-    let governor = start(&mount, slice.to_owned(), ratio).unwrap();
+    let settings = tempfile::NamedTempFile::new().unwrap();
+    fs::write(settings.path(), "{}").unwrap();
+    let governor =
+        start_with_settings(&mount, slice.to_owned(), ratio, settings.path().into()).unwrap();
     let load = |group: &Path| {
         Command::new("/bin/bash")
             .args([
@@ -218,6 +221,50 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
             defaults() && readers.iter().all(|path| limits(path) == [ATTEMPT; 2])
         });
         wait_for(Duration::from_secs(10), group_loan);
+        // Keep all four readers active while a direct writer joins the
+        // first service. Observe a loan spanning real write progress.
+        let output = tempfile::NamedTempFile::new_in("/pool").unwrap();
+        fixture.loads.push(
+            Command::new("/bin/bash")
+                .args([
+                    "-ec",
+                    r#"echo $$ > "$1/cgroup.procs"
+                for i in {1..512}; do
+                    dd if=/dev/zero of="$2" oflag=direct bs=1M count=1 conv=notrunc status=none
+                    sleep 0.035
+                done"#,
+                    "writer",
+                ])
+                .arg(&reader)
+                .arg(output.path())
+                .spawn()
+                .unwrap(),
+        );
+        let written = || {
+            counters(&reader.join("io.stat"), &id, ["rbytes", "wbytes"])
+                .unwrap()
+                .unwrap()[1]
+        };
+        let before = written();
+        wait_for(Duration::from_secs(10), || written() >= before + 4 * MIB);
+        wait_for(Duration::from_secs(10), || {
+            if !group_loan() {
+                return false;
+            }
+            let start = written();
+            thread::sleep(SAMPLE);
+            group_loan() && written() >= start + MIB
+        });
+        eprintln!("Mixed traffic, per-service bytes/s {:?}", limits(&reader));
+        fs::write(settings.path(), r#"{"groupMaxMibS":256}"#).unwrap();
+        thread::sleep(Duration::from_secs(3));
+        for _ in 0..5 {
+            assert!(defaults() && readers.iter().all(|path| limits(path) == [ATTEMPT; 2]));
+            thread::sleep(SAMPLE);
+        }
+        fs::write(settings.path(), "{}").unwrap();
+        wait_for(Duration::from_secs(10), group_loan);
+        eprintln!("Group loans resumed after settings reload");
     }
     drop(governor);
     assert_eq!(limits(&peer), [ATTEMPT; 2]);
