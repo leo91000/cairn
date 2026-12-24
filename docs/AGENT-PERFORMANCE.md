@@ -446,9 +446,10 @@ expiration and explicit deletion release its backing.
 
 ## Launch plan timings
 
-`node_prepare` measures the whole plan retrieval as its `plan` phase. The
-`node_plan_manager` and `node_plan_request` records of the same `attempt_id` divide
-it into manager, archive and transport time; see
+`node_prepare` measures the whole plan retrieval as its `plan` phase and names the
+attempt in its `id` field. The `node_plan_manager` and `node_plan_request` records
+with that value as their `attempt_id` divide it into manager, archive and transport
+time; see
 [project archives](PROJECT-ARCHIVES.md#finding-where-a-plan-request-spent-its-time).
 
 ## VM import timings

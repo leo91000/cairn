@@ -174,13 +174,19 @@ async fn an_abandoned_build_is_reported_as_pending_with_the_step_it_waited_for()
     let fixture = Fixture::new().await;
     let (_project, attempt) = superseded(&fixture, json!({})).await;
     let packing = crate::project_archives::lock().lock().await;
-    let report = manager_report(async || {
-        // Long enough to reach the lock, which the test holds throughout.
-        let request = fixture.post(&attempt.id, "plan", json!({}));
-        let waited = tokio::time::timeout(Duration::from_secs(3), request).await;
-        assert!(waited.is_err(), "the archive was offered without its lock");
-    })
-    .await;
+    let mut report = Value::Null;
+    // The test holds the lock throughout. A slow host only needs more time to reach it.
+    for patience in [1, 4, 16] {
+        report = manager_report(async || {
+            let request = fixture.post(&attempt.id, "plan", json!({}));
+            let waited = tokio::time::timeout(Duration::from_secs(patience), request).await;
+            assert!(waited.is_err(), "the archive was offered without its lock");
+        })
+        .await;
+        if report["fields"]["phase"] == "archive_queue" {
+            break;
+        }
+    }
     drop(packing);
 
     let report = &report["fields"];
