@@ -31,7 +31,7 @@ pub struct GetChatPlanSettingsInput {}
 #[serde(deny_unknown_fields)]
 pub struct GetBuildCacheSettingsInput {}
 
-/// An empty bucket selects local-only mode. Credentials are host provisioned.
+/// A private cache service and direct S3 are mutually exclusive. No credentials.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BuildCacheSettings {
@@ -45,6 +45,13 @@ pub struct BuildCacheSettings {
     #[schemars(length(max = 64))]
     pub region: String,
     pub publish: bool,
+    #[serde(default)]
+    #[schemars(length(max = 512))]
+    pub server_url: String,
+    #[serde(default)]
+    pub protected_native: bool,
+    #[serde(default)]
+    pub virtual_machines: bool,
     #[schemars(length(min = 1, max = 200))]
     pub revision: String,
 }
@@ -58,6 +65,9 @@ impl Default for BuildCacheSettings {
             endpoint: String::new(),
             region: String::new(),
             publish: false,
+            server_url: String::new(),
+            protected_native: false,
+            virtual_machines: false,
             revision: "default".into(),
         }
     }

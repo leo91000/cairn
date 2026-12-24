@@ -87,20 +87,33 @@ internal fun BuildCachePanel(
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             )
             Text(
-                "De 1 à 4 096 Gio. Les fichiers actifs peuvent dépasser temporairement la cible. Laissez le bucket vide pour un cache local seul."
+                "De 1 à 4 096 Gio. Les fichiers actifs peuvent dépasser temporairement la cible. Laissez les deux destinations vides pour un cache local administrateur seul."
             )
-            Field(
-                "Bucket S3 (facultatif)",
-                value.bucket,
-                { edit(value.copy(bucket = it.trim())) },
-                enabled = !busy,
-            )
-            if (
+            fun clearRemote() {
+                edit(
+                    value.copy(
+                        bucket = "",
+                        endpoint = "",
+                        region = "",
+                        serverUrl = "",
+                        protectedNative = false,
+                        virtualMachines = false,
+                        publish = false,
+                    )
+                )
+            }
+            if (value.serverUrl.isEmpty())
+                Field(
+                    "Bucket S3 (facultatif)",
+                    value.bucket,
+                    { edit(value.copy(bucket = it.trim())) },
+                    enabled = !busy,
+                )
+            val direct =
                 value.bucket.isNotEmpty() ||
                     value.region.isNotEmpty() ||
-                    value.endpoint.isNotEmpty() ||
-                    value.publish
-            ) {
+                    value.endpoint.isNotEmpty()
+            if (direct) {
                 Text(
                     "Installez les identifiants sur chaque machine. Pour Cloudflare R2, collez l’adresse HTTPS S3 sans barre finale. La région sera remplie automatiquement. Pour AWS, laissez l’adresse vide."
                 )
@@ -122,8 +135,40 @@ internal fun BuildCachePanel(
                     { edit(value.copy(region = it.trim())) },
                     enabled = !busy,
                 )
+            } else {
+                Field(
+                    "Serveur mbx-cache privé (facultatif)",
+                    value.serverUrl,
+                    {
+                        if (it.isBlank()) clearRemote() else edit(value.copy(serverUrl = it.trim()))
+                    },
+                    enabled = !busy,
+                )
+                if (value.serverUrl.isNotEmpty()) {
+                    Text(
+                        "Utilisez une adresse HTTPS sans barre finale et installez un jeton de projet par environnement. Tous les lecteurs, y compris les administrateurs, peuvent exécuter les binaires publiés par ces tâches. Vérifiez que vous faites confiance à chaque contributeur."
+                    )
+                    SwitchRow(
+                        "Inclure les tâches natives protégées",
+                        "Accès en écriture au projet requis",
+                        value.protectedNative,
+                        enabled = !busy,
+                    ) {
+                        edit(value.copy(protectedNative = it))
+                    }
+                    SwitchRow(
+                        "Inclure les machines virtuelles",
+                        "Accès en écriture au projet requis",
+                        value.virtualMachines,
+                        enabled = !busy,
+                    ) {
+                        edit(value.copy(virtualMachines = it))
+                    }
+                }
+            }
+            if (direct || value.serverUrl.isNotEmpty() || value.publish) {
                 SwitchRow(
-                    "Publier dans le bucket",
+                    "Publier dans le cache distant",
                     "Autoriser les tâches à écrire des binaires",
                     value.publish,
                     enabled = !busy,
@@ -133,7 +178,7 @@ internal fun BuildCachePanel(
                 OutlinedButton(
                     enabled = !busy,
                     onClick = {
-                        edit(value.copy(bucket = "", endpoint = "", region = "", publish = false))
+                        clearRemote()
                     },
                 ) {
                     Text("Retirer le cache distant")

@@ -18,7 +18,16 @@ abstract class TaskStorageSettingsCases {
     @Test
     fun cacheSupportsR2AndKeepsTheRevision() {
         val saves = CopyOnWriteArrayList<BuildCacheSettings>()
-        val original = BuildCacheSettings("", false, "", 100, false, "", "revision")
+        val original =
+            BuildCacheSettings(
+                "",
+                false,
+                "",
+                100,
+                publish = false,
+                region = "",
+                revision = "revision",
+            )
         compose.setContent {
             MaterialTheme {
                 Page {
@@ -59,6 +68,32 @@ abstract class TaskStorageSettingsCases {
             saves.single(),
         )
         compose.onNodeWithText("Enregistrer le cache").assertIsNotEnabled()
+        compose.onNodeWithText("Retirer le cache distant").performScrollTo().performClick()
+        compose
+            .onNodeWithText("Serveur mbx-cache privé (facultatif)")
+            .performScrollTo()
+            .performTextReplacement("https://cache.internal")
+        for (label in
+            listOf(
+                "Inclure les tâches natives protégées",
+                "Inclure les machines virtuelles",
+                "Publier dans le cache distant",
+            )) {
+            compose.onNodeWithContentDescription(label).performScrollTo().performClick()
+        }
+        compose.onNodeWithText("Enregistrer le cache").performScrollTo().performClick()
+        compose.waitUntil { saves.size == 2 }
+        assertEquals(
+            original.copy(
+                enabled = true,
+                revision = "next",
+                serverUrl = "https://cache.internal",
+                protectedNative = true,
+                virtualMachines = true,
+                publish = true,
+            ),
+            saves.last(),
+        )
     }
 
     @Test

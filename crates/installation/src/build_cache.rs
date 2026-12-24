@@ -1,4 +1,4 @@
-//! One trusted Cargo action store per installation and administrator machine.
+//! Local administrator caching and opt-in private server access for writable tasks.
 use crate::{
     config::id,
     error::{Error, Result},
@@ -36,6 +36,24 @@ fn validate(input: &BuildCacheSettings) -> Result<()> {
         ));
     }
     let bucket = &input.bucket;
+    if !input.server_url.is_empty() {
+        if !valid_origin(&input.server_url) {
+            return Err(Error::bad(
+                "Use an HTTPS cache server origin without a path, credentials or trailing slash.",
+            ));
+        }
+        if !bucket.is_empty() || !input.region.is_empty() || !input.endpoint.is_empty() {
+            return Err(Error::bad(
+                "Choose either a private cache server or a direct S3 bucket.",
+            ));
+        }
+        return Ok(());
+    }
+    if input.protected_native || input.virtual_machines {
+        return Err(Error::bad(
+            "Protected native tasks and VMs require a private cache server.",
+        ));
+    }
     if bucket.is_empty() {
         if input.publish || !input.endpoint.is_empty() || !input.region.is_empty() {
             return Err(Error::bad("Specify a bucket to use remote caching."));
@@ -88,13 +106,47 @@ pub(crate) fn save(db: &Db<'_>, mut input: BuildCacheSettings) -> Result<BuildCa
         "installation.build-cache.updated",
         &json!({
             "enabled": input.enabled, "localGiB": input.local_gi_b,
-            "remote": !input.bucket.is_empty(), "publish": input.publish,
+            "remote": !input.bucket.is_empty() || !input.server_url.is_empty(),
+            "protectedNative": input.protected_native, "virtualMachines": input.virtual_machines,
+            "publish": input.publish,
         }),
     )?;
     Ok(input)
 }
 
-fn policy(db: &Db<'_>, project: Option<uuid::Uuid>) -> Result<Option<Value>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Client {
+    Administrator,
+    Protected,
+    Vm,
+}
+
+impl Client {
+    fn select(backend: &Value, mode: &Value, sandbox: &Value) -> Option<Self> {
+        let sandbox = crate::execution::Sandbox::of(sandbox)?;
+        if sandbox == crate::execution::Sandbox::ReadOnly {
+            return None;
+        }
+        match (backend.as_str()?, mode["mode"].as_str()) {
+            ("native", Some("administrator")) if sandbox == crate::execution::Sandbox::Yolo => {
+                Some(Self::Administrator)
+            }
+            ("native", Some("protected")) => Some(Self::Protected),
+            ("firecracker", _) => Some(Self::Vm),
+            _ => None,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Administrator => "administrator",
+            Self::Protected => "protected",
+            Self::Vm => "firecracker",
+        }
+    }
+}
+
+fn policy(db: &Db<'_>, client: Client, project: Option<uuid::Uuid>) -> Result<Option<Value>> {
     let settings = view(db)?;
     if !settings.enabled {
         return Ok(None);
@@ -102,7 +154,26 @@ fn policy(db: &Db<'_>, project: Option<uuid::Uuid>) -> Result<Option<Value>> {
     let Some(namespace) = db.kv_as::<String>(NAMESPACE)? else {
         return Ok(None);
     };
-    let mut plan = json!({"namespace": namespace, "localGiB": settings.local_gi_b});
+    let mut plan = json!({
+        "namespace": namespace, "localGiB": settings.local_gi_b, "client": client.key()
+    });
+    if client == Client::Protected && !settings.protected_native
+        || client == Client::Vm && !settings.virtual_machines
+    {
+        return Ok(None);
+    }
+    if let Some(project) = project
+        && !settings.server_url.is_empty()
+    {
+        plan["remote"] = json!({
+            "project": project, "server": settings.server_url, "publish": settings.publish,
+        });
+        return Ok(Some(plan));
+    }
+    // Shared host paths and direct object-store credentials are administrator-only.
+    if client != Client::Administrator {
+        return Ok(None);
+    }
     if let Some(project) = project
         && !settings.bucket.is_empty()
     {
@@ -123,36 +194,55 @@ pub(crate) async fn for_turn(
     backend: &Value,
     mode: &Value,
 ) -> Result<Option<Value>> {
-    if backend != "native"
-        || mode["mode"] != "administrator"
-        || crate::service::policy(&run["snapshot"]["agent"])["sandbox"] != "yolo"
-    {
+    let access = crate::service::policy(&run["snapshot"]["agent"]);
+    let Some(client) = Client::select(backend, mode, &access["sandbox"]) else {
         return Ok(None);
-    }
+    };
     let project = run["snapshot"]["task"]["projectId"]
         .as_str()
         .and_then(|id| id.parse().ok());
-    s.store.read(move |db| policy(db, project)).await
+    s.store.read(move |db| policy(db, client, project)).await
 }
 
 pub fn configure(plan: &Value, env: &mut Environment) {
     // A retained job registry may still have the previous turn's policy.
+    const ADMIN: &str = "/opt/cairn-mbx/bin";
+    const ISOLATED: &str = "/usr/local/lib/cairn-mbx/bin";
     if env.remove("CAIRN_BUILD_CACHE").is_some()
         && let Some(path) = env.get_mut("PATH")
-        && let Some(original) = path.strip_prefix("/opt/cairn-mbx/bin:")
+        && let Some((prefix, original)) = path.split_once(':')
+        && matches!(prefix, ADMIN | ISOLATED)
     {
         *path = original.to_owned();
     }
-    if plan["backend"] != "native"
-        || plan["chat"]["sandbox"] != "yolo"
-        || plan["chat"]["planning"] == true
-        || plan["nativeMode"]["mode"] != "administrator"
-        || !plan["buildCache"].is_object()
-    {
+    let Some(client) = Client::select(
+        &plan["backend"],
+        &plan["nativeMode"],
+        &plan["chat"]["sandbox"],
+    ) else {
+        return;
+    };
+    let cache = &plan["buildCache"];
+    if plan["chat"]["planning"] == true || !cache.is_object() {
         return;
     }
+    // Legacy plans have no client tag and were exclusively for administrators.
+    let prefix = if client == Client::Administrator
+        && (cache["client"].is_null() || cache["client"] == client.key())
+    {
+        ADMIN
+    } else if client != Client::Administrator
+        && cache["client"] == client.key()
+        && cache["remote"]["server"]
+            .as_str()
+            .is_some_and(|url| !url.is_empty() && valid_origin(url))
+    {
+        ISOLATED
+    } else {
+        return;
+    };
     let Some(path) = env.get("PATH") else { return };
-    env.insert("PATH".into(), format!("/opt/cairn-mbx/bin:{path}"));
+    env.insert("PATH".into(), format!("{prefix}:{path}"));
     env.insert("CAIRN_BUILD_CACHE".into(), plan["buildCache"].to_string());
 }
 
@@ -167,27 +257,27 @@ mod tests {
         let store = Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                assert!(policy(db, None)?.is_none());
+                assert!(policy(db, Client::Administrator, None)?.is_none());
                 let mut input = view(db)?;
                 assert_eq!(input.local_gi_b, 100);
                 input.enabled = true;
                 let mut saved = save(db, input.clone())?;
                 assert_eq!(save(db, input).unwrap_err().status, 409);
                 let project = uuid::Uuid::new_v4();
-                let local = policy(db, Some(project))?.unwrap();
+                let local = policy(db, Client::Administrator, Some(project))?.unwrap();
                 assert!(local.get("remote").is_none());
                 saved.bucket = "build-cache".into();
                 saved.region = "auto".into();
                 saved.endpoint = "https://abc.r2.cloudflarestorage.com".into();
                 let mut saved = save(db, saved)?;
-                assert_eq!(policy(db, None)?.unwrap(), local);
-                let remote = policy(db, Some(project))?.unwrap();
+                assert_eq!(policy(db, Client::Administrator, None)?.unwrap(), local);
+                let remote = policy(db, Client::Administrator, Some(project))?.unwrap();
                 assert_eq!(remote["remote"]["project"], project.to_string());
                 assert_eq!(remote["remote"]["publish"], false);
                 assert_eq!(remote["namespace"], local["namespace"]);
                 saved.enabled = false;
                 save(db, saved)?;
-                assert!(policy(db, Some(project))?.is_none());
+                assert!(policy(db, Client::Administrator, Some(project))?.is_none());
                 Ok(())
             })
             .await
@@ -195,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn only_native_administrator_plans_get_the_shim() {
+    fn only_native_administrator_plans_get_the_legacy_shim() {
         for (backend, mode, sandbox, enabled) in [
             ("native", "protected", "yolo", false),
             ("firecracker", "administrator", "yolo", false),
@@ -213,6 +303,82 @@ mod tests {
             );
             assert_eq!(env.contains_key("CAIRN_BUILD_CACHE"), enabled);
             assert_eq!(env["PATH"].starts_with("/opt/cairn-mbx/bin:"), enabled);
+        }
+    }
+
+    #[tokio::test]
+    async fn private_server_requires_explicit_client_grants_and_project() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let mut input: BuildCacheSettings = serde_json::from_value(json!({
+                    "enabled": true, "bucket": "", "region": "", "endpoint": "",
+                    "revision": "default", "localGiB": 100, "publish": false
+                }))?;
+                assert!(!input.protected_native && !input.virtual_machines);
+                input.protected_native = true;
+                assert!(validate(&input).is_err());
+                input.server_url = "https://cache.internal".into();
+                input.bucket = "bucket".into();
+                assert!(validate(&input).is_err());
+                input.bucket.clear();
+                let mut saved = save(db, input)?;
+                let project = Some(uuid::Uuid::new_v4());
+                assert!(policy(db, Client::Protected, None)?.is_none());
+                assert!(policy(db, Client::Vm, project)?.is_none());
+                let protected = policy(db, Client::Protected, project)?.unwrap();
+                assert_eq!(protected["remote"]["publish"], false);
+                assert_eq!(protected["remote"]["server"], saved.server_url);
+                assert!(protected["remote"].get("bucket").is_none());
+                saved.virtual_machines = true;
+                saved.protected_native = false;
+                saved.publish = true;
+                save(db, saved)?;
+                assert!(policy(db, Client::Protected, project)?.is_none());
+                let vm = policy(db, Client::Vm, project)?.unwrap();
+                assert_eq!(vm["remote"]["publish"], true);
+                assert_eq!(
+                    vm["remote"],
+                    policy(db, Client::Administrator, project)?.unwrap()["remote"]
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn isolated_clients_require_matching_server_plans_on_each_writable_turn() {
+        for (backend, client) in [("native", "protected"), ("firecracker", "firecracker")] {
+            let mut env = Environment::from([("PATH".into(), "/bin".into())]);
+            let mut plan = json!({
+                "backend": backend, "nativeMode": {"mode": "protected"},
+                "chat": {"sandbox": "workspace-write"},
+                "buildCache": {"client": client, "remote": {"server": "https://cache.internal"}}
+            });
+            for change in [
+                "planning",
+                "read-only",
+                "administrator",
+                "bucket",
+                "disabled",
+            ] {
+                configure(&plan, &mut env);
+                assert_eq!(env["PATH"], "/usr/local/lib/cairn-mbx/bin:/bin");
+                let mut next = plan.clone();
+                match change {
+                    "planning" => next["chat"]["planning"] = true.into(),
+                    "read-only" => next["chat"]["sandbox"] = "read-only".into(),
+                    "administrator" => next["buildCache"]["client"] = "administrator".into(),
+                    "bucket" => next["buildCache"]["remote"] = json!({"bucket":"direct"}),
+                    _ => next["buildCache"] = Value::Null,
+                }
+                configure(&next, &mut env);
+                assert_eq!(env["PATH"], "/bin");
+                assert!(!env.contains_key("CAIRN_BUILD_CACHE"));
+                plan["chat"]["sandbox"] = "yolo".into();
+            }
         }
     }
 
