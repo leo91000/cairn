@@ -34,6 +34,7 @@
       "slots": 4,
       "runtimeSlots": 4,
       "nativeEnabled": true,
+      "browserGpuDisabled": false,
       "nativeAccounts": [
         "00000000-0000-4000-8000-000000000010"
       ],

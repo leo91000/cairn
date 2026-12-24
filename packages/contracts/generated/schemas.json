@@ -4619,6 +4619,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "browserGpuDisabled": {
+          "default": false,
+          "description": "Keeps `cairn_browser` on software rendering on a native node.",
+          "type": "boolean"
+        },
         "budgetError": {
           "default": null,
           "type": [
@@ -7124,6 +7129,14 @@
       "properties": {
         "accepting": {
           "type": "boolean"
+        },
+        "browserGpuDisabled": {
+          "default": null,
+          "description": "Native nodes let browsers use the graphics card unless this is true. Omit it to\nkeep the current choice.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "confirmNativeAdministration": {
           "default": false,
@@ -14777,6 +14790,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "browserGpuDisabled": {
+          "default": false,
+          "description": "Keeps `cairn_browser` on software rendering on a native node.",
+          "type": "boolean"
+        },
         "budgetError": {
           "default": null,
           "type": [
@@ -15062,6 +15080,7 @@
         "slots",
         "runtimeSlots",
         "nativeEnabled",
+        "browserGpuDisabled",
         "nativeAccounts",
         "nativeReviewedAgents",
         "nativeModeRequest",
