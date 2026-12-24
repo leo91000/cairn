@@ -447,6 +447,12 @@ async fn provider_launch(
     let mut prompt = plan["chat"].clone();
     env.remove(cairn_installation::run_output::NATIVE_ATTEMPT_ENV);
     cairn_installation::build_cache::configure(plan, &mut env);
+    if env.contains_key("CAIRN_BUILD_GUARD") {
+        let instructions = text(&prompt, "instructions");
+        prompt["instructions"] = format!(
+            "{instructions}\n\nFor Rust builds, preserve the Cairn cargo launcher first on PATH and keep CAIRN_BUILD_CACHE and the default job count. Use CAIRN_CARGO_UNCACHED=1 for a single diagnostic build only. After compiling, run cargo cairn-stats and include the conversation's cache hits, downloads and estimated compiler work avoided in your summary."
+        ).into();
+    }
     if plan["backend"] == "native" {
         prompt["backend"] = "native".into();
         if let Some(jobs) = plan["nativeBuildJobs"].as_u64() {
