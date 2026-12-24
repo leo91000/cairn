@@ -7,13 +7,14 @@
 use crate::{
     config::now,
     error::{Error, Result},
-    nodes::attempts::Attempt,
+    nodes::{attempts::Attempt, placement},
     store::{Db, Store},
+    validation::text,
     worker::checkpoint::RunCheckpoint,
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Background work that waited this long gets its guaranteed share of a node, even while
 /// people keep writing.
@@ -200,7 +201,7 @@ impl Promise {
 }
 
 /// The node where `run` has to start: its environment, a move or a restriction.
-pub(crate) fn destination_node(db: &Db<'_>, run: &str) -> Result<Option<String>> {
+fn destination_node(db: &Db<'_>, run: &str) -> Result<Option<String>> {
     let current = db
         .run(run)?
         .ok_or_else(|| Error::not_found("Run not found"))?;
@@ -310,17 +311,11 @@ fn background_attempts(db: &Db<'_>, attempts: &[Attempt]) -> Result<HashMap<Stri
     Ok(nodes)
 }
 
-/// Where a queued turn can start.
-pub(crate) enum Destination {
-    /// A slot of this node, or of any node.
-    Node(Option<String>),
-    /// A process of the host itself.
-    Host,
-}
-
 /// Places with a free slot where background work is below its guaranteed share.
 pub(crate) struct Owed {
-    nodes: HashSet<String>,
+    nodes: Vec<Value>,
+    attempts: Vec<Attempt>,
+    configured: bool,
     host: bool,
 }
 
@@ -334,12 +329,12 @@ impl Owed {
     ) -> Result<Self> {
         let attempts = db.attempts()?;
         let background = background_attempts(db, &attempts)?;
-        let nodes = crate::nodes::placement::free_slots(db, &attempts, configured)?
+        let nodes = placement::nodes_with_room(db, &attempts, configured)?
             .into_iter()
-            .filter(|(node, capacity, free)| {
-                *free > 0 && background.get(node).copied().unwrap_or(0) < guaranteed(*capacity)
+            .filter(|(node, capacity)| {
+                background.get(text(node, "id")).copied().unwrap_or(0) < guaranteed(*capacity)
             })
-            .map(|(node, ..)| node)
+            .map(|(node, _)| node)
             .collect();
         let mut hosted_background = 0;
         for run in hosted {
@@ -347,27 +342,33 @@ impl Owed {
         }
         Ok(Self {
             nodes,
+            attempts,
+            configured,
             host: hosted.len() < concurrency && hosted_background < guaranteed(concurrency as u64),
         })
     }
 
-    fn covers(&self, destination: &Destination) -> bool {
-        match destination {
-            Destination::Host => self.host,
-            Destination::Node(Some(node)) => self.nodes.contains(node),
-            Destination::Node(None) => !self.nodes.is_empty(),
+    /// Whether the queued `run` can start in one of these places. `hosted` runs start as
+    /// processes of the host, others in a slot of a node their agent may use.
+    pub(crate) fn covers(&self, db: &Db<'_>, run: &str, hosted: bool) -> Result<bool> {
+        if hosted {
+            return Ok(self.host);
         }
+        if self.nodes.is_empty() {
+            return Ok(false);
+        }
+        placement::may_start_on(db, run, &self.nodes, &self.attempts, self.configured)
     }
 }
 
 /// Orders a scheduling pass: people first, then background work, each by how long the
 /// turn has waited. Where background work is below its guaranteed share, its overdue
 /// turns pass ahead of people.
-pub(crate) fn order<T>(
+pub(crate) fn order<T, O>(
     queue: &mut [T],
     turn: impl Fn(&T) -> Turn,
-    owed: impl FnOnce() -> Result<Owed>,
-    destination: impl Fn(&T) -> Result<Destination>,
+    owed: impl FnOnce() -> Result<O>,
+    covers: impl Fn(&O, &T) -> Result<bool>,
 ) -> Result<()> {
     queue.sort_by_key(|entry| {
         let turn = turn(entry);
@@ -381,7 +382,7 @@ pub(crate) fn order<T>(
     let owed = owed()?;
     let mut ahead = 0;
     for index in people..people + overdue {
-        if owed.covers(&destination(&queue[index])?) {
+        if covers(&owed, &queue[index])? {
             queue[ahead..=index].rotate_right(1);
             ahead += 1;
         }
@@ -518,22 +519,8 @@ mod tests {
             order(
                 &mut queue,
                 |entry| entry.1,
-                || {
-                    Ok(Owed {
-                        nodes: owed.iter().map(|node| (*node).to_owned()).collect(),
-                        host: false,
-                    })
-                },
-                |entry| {
-                    Ok(Destination::Node(Some(
-                        if entry.0 == "overdue elsewhere" {
-                            "full"
-                        } else {
-                            "titan"
-                        }
-                        .into(),
-                    )))
-                },
+                || Ok(owed),
+                |owed, entry| Ok(owed.contains(&entry.0)),
             )
             .unwrap();
             queue.into_iter().map(|entry| entry.0).collect::<Vec<_>>()
@@ -547,7 +534,7 @@ mod tests {
         ];
         assert_eq!(names(&[]), by_age);
         assert_eq!(
-            names(&["titan"]),
+            names(&["overdue task", "recent task"]),
             [
                 "overdue task",
                 "first person",
@@ -560,8 +547,8 @@ mod tests {
         order(
             &mut alone,
             |entry| entry.1,
-            || panic!("nobody waits: shares are not needed"),
-            |_| Ok(Destination::Host),
+            || -> Result<()> { panic!("nobody waits: shares are not needed") },
+            |(), _| Ok(true),
         )
         .unwrap();
     }
@@ -622,12 +609,12 @@ mod tests {
                 assert!(!person(db)?);
                 record_message(db, "chat", "next", &EntryWriter::Person("alice".into()))?;
                 assert!(person(db)?);
-                let chat = db.conversation_boundary("chat")?.unwrap();
-                let mut paused = chat.clone();
-                paused["paused"] = true.into();
-                db.save_conversation_boundary(&paused)?;
+                let pause = |db: &Db<'_>, paused: bool| {
+                    db.0.execute("UPDATE conversations SET paused=?", [paused])
+                };
+                pause(db, true)?;
                 assert!(!person(db)?, "the queue of the conversation is paused");
-                db.save_conversation_boundary(&chat)?;
+                pause(db, false)?;
                 db.put_message(&next("delivered"))?;
                 assert!(!person(db)?);
 

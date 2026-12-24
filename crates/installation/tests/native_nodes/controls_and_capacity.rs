@@ -1748,6 +1748,7 @@ async fn native_nodes_admit_six_attempts_only_after_the_configured_budget_is_app
     let mut overflow = f.run();
     overflow["resources"] = json!({"cpu": 1, "memoryMiB": 512, "diskMiB": 2048});
     common::add_run(&f.service.store, &overflow).await;
+    f.answer_person(&overflow).await;
     assert!(
         placement::reserve(&f.service, &overflow, &id())
             .await

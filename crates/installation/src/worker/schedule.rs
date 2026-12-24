@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     accounts::Lease,
-    admission_priority::{Destination, Owed},
+    admission_priority::Owed,
     config::now,
     error::{Error, Result},
     execution,
@@ -550,13 +550,7 @@ fn order_queue(
                 !s.config.runner_url.is_empty(),
             )
         },
-        |queued| {
-            if hosted(&queued.run) {
-                return Ok(Destination::Host);
-            }
-            crate::admission_priority::destination_node(db, &queued.state.chat_id)
-                .map(Destination::Node)
-        },
+        |owed, queued| owed.covers(db, &queued.state.chat_id, hosted(&queued.run)),
     )
 }
 

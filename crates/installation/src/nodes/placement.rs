@@ -337,12 +337,12 @@ fn slot_capacity(node: &Value) -> u64 {
     super::slots(node).min(node["runtimeSlots"].as_u64().unwrap_or(u64::MAX))
 }
 
-/// Each node that takes work, with its capacity and its free slots.
-pub(crate) fn free_slots(
+/// Each node that takes work and has a free slot, with its capacity.
+pub(crate) fn nodes_with_room(
     db: &Db<'_>,
     attempts: &[Attempt],
     configured: bool,
-) -> Result<Vec<(String, u64, u64)>> {
+) -> Result<Vec<(Value, u64)>> {
     let mut nodes = db.nodes_boundary()?;
     if !configured && nodes.iter().all(|node| node["id"] != LOCAL_NODE_ID) {
         nodes.push(development_node(configured));
@@ -351,17 +351,49 @@ pub(crate) fn free_slots(
         attempts,
         volumes: &[],
     };
+    nodes.retain(|node| node["accepting"] == true && fleet.free_slots(node) > 0);
     Ok(nodes
-        .iter()
-        .filter(|node| node["accepting"] == true)
+        .into_iter()
         .map(|node| {
-            (
-                text(node, "id").to_owned(),
-                slot_capacity(node),
-                fleet.free_slots(node),
-            )
+            let capacity = slot_capacity(&node);
+            (node, capacity)
         })
         .collect())
+}
+
+/// Whether the queued `run` may start on one of `nodes`, whatever they have free.
+pub(crate) fn may_start_on(
+    db: &Db<'_>,
+    run: &str,
+    nodes: &[Value],
+    attempts: &[Attempt],
+    configured: bool,
+) -> Result<bool> {
+    let Some(run) = db.run(run)? else {
+        return Ok(false);
+    };
+    let Some(agent) = db.agent_snapshot(super::run_agent(&run))? else {
+        return Ok(false);
+    };
+    let access = policy(&agent);
+    let checkpoint = placement_checkpoint(db, &run, attempts)?;
+    let request = Request::new(&run, &access, &checkpoint);
+    Ok(nodes.iter().any(|node| {
+        request.eligible(node, configured)
+            && (!crate::native::policy::node_native(node)
+                || crate::native::policy::allows(db, &run, node).unwrap_or(false))
+    }))
+}
+
+/// The environment that `run` continues, without what no longer binds it.
+fn placement_checkpoint(db: &Db<'_>, run: &Value, attempts: &[Attempt]) -> Result<Value> {
+    let mut checkpoint = if run["environmentExpired"] == true {
+        json!({})
+    } else {
+        super::db_checkpoint(db, text(run, "chatId"))?
+    };
+    allow_retry_placement(&mut checkpoint, run, attempts);
+    Ok(checkpoint)
 }
 
 /// Current reservations across all nodes.
@@ -901,12 +933,7 @@ impl Snapshot {
             )
         });
         let attempts = db.attempts()?;
-        let mut checkpoint = if run["environmentExpired"] == true {
-            json!({})
-        } else {
-            super::db_checkpoint(db, text(run, "chatId"))?
-        };
-        allow_retry_placement(&mut checkpoint, run, &attempts);
+        let checkpoint = placement_checkpoint(db, run, &attempts)?;
         let claims = Claims::load(db, text(run, "chatId"), &checkpoint, &attempts)?;
         Ok(Self {
             claims,
@@ -1021,13 +1048,13 @@ impl Snapshot {
                 continue;
             }
             let slots = self.available_slots(node);
+            let free = fleet.free_slots(node);
             if slots == 0 {
-                let kept = fleet.free_slots(node);
-                full.push(if kept == 0 {
+                full.push(if free == 0 {
                     format!("{name} has 0 free slots")
                 } else {
-                    let plural = if kept == 1 { "" } else { "s" };
-                    format!("{name} keeps {kept} free slot{plural} for messages from people")
+                    let plural = if free == 1 { "" } else { "s" };
+                    format!("{name} keeps {free} free slot{plural} for messages from people")
                 });
                 continue;
             }
@@ -1039,7 +1066,7 @@ impl Snapshot {
                 .as_str()
                 .filter(|_| !staging_pressure && !disk_pressure)
             {
-                full.push(format!("{name} has {slots} free slots; check {pressure}"));
+                full.push(format!("{name} has {free} free slots; check {pressure}"));
                 continue;
             }
 

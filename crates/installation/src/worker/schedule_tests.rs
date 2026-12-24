@@ -6906,7 +6906,7 @@ async fn two_preparations_never_count_on_the_same_last_slot() {
 
 #[tokio::test]
 async fn a_pass_puts_people_first_until_background_work_is_owed_its_share() {
-    use crate::attempt_fixture::DbAttemptFixture;
+    use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
     let root = tempfile::tempdir().unwrap();
     let (service, [background, person]) = background_and_person(root.path(), 8).await;
     let s = service.clone();
@@ -6928,11 +6928,20 @@ async fn a_pass_puts_people_first_until_background_work_is_owed_its_share() {
             assert_eq!(order(db)?, owed);
 
             // Two of eight slots is its share of the node.
-            let node = db.nodes_boundary()?[0]["id"].clone();
+            let nodes = db.nodes_boundary()?;
+            let node = &nodes.iter().find(|node| node["name"] == "Titan").unwrap()["id"];
             for expected in [&owed, &people] {
                 db.put_attempt_fixture(&json!({ "nodeId": node }))?;
                 assert_eq!(order(db)?, *expected);
             }
+
+            // Room on a node its agent may not use does not concern it.
+            db.put_node_fixture(&json!({
+                "id": crate::config::id(), "name": "Atlas", "accepting": true,
+                "executionReady": true, "runtimeId": crate::nodes::component_runtime(),
+                "lastSeen": now(), "slots": 8, "capabilities": { "kvm": true },
+            }))?;
+            assert_eq!(order(db)?, people);
             Ok(())
         })
         .await
