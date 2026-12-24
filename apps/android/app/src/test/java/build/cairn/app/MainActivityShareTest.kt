@@ -13,6 +13,7 @@ import androidx.work.testing.WorkManagerTestInitHelper
 import build.cairn.app.data.CairnViewModel
 import build.cairn.app.system.SharedContent
 import build.cairn.app.system.newChatIntent
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -21,6 +22,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -92,6 +94,31 @@ class MainActivityShareTest {
             Robolectric.buildActivity(MainActivity::class.java, launch.cloneFilter()).setup(saved)
         assertEquals(expected, restored.get().pending<SharedContent?>("shared"))
         restored.pause().stop().destroy()
+    }
+
+    @Test
+    fun `a message carries the first eight files shared and says so`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val activity = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val vm = ViewModelProvider(activity.get())[CairnViewModel::class.java]
+        val files = List(9) { Uri.parse("content://photos/$it") }
+        files.forEachIndexed { index, uri ->
+            shadowOf(context.contentResolver).registerInputStreamSupplier(uri) {
+                ByteArray(index + 1).inputStream()
+            }
+        }
+        val opened = vm.state.value.notice
+        val eight = vm.draftShared(SharedContent("Regarde", files.take(8), "image/png"))
+        assertEquals(opened, vm.state.value.notice)
+        assertEquals(8, vm.chatDrafts.getValue(eight).attachments.size)
+
+        val nine = vm.draftShared(SharedContent("Regarde", files, "image/png"))
+        val draft = vm.chatDrafts.getValue(nine)
+        assertEquals("Regarde", draft.text)
+        assertEquals((1..8).toList(), draft.attachments.map { it.attachment.size })
+        assertEquals("Seuls les 8 premiers fichiers sont joints.", vm.state.value.notice)
+        activity.pause().stop().destroy()
+        Unit
     }
 
     @Test

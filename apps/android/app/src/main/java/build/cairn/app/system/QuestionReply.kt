@@ -190,8 +190,19 @@ internal fun cancelQuestionReplies(context: Context) {
     WorkManager.getInstance(context).cancelAllWorkByTag(REPLY_WORK)
 }
 
-class QuestionReplyWorker(context: Context, parameters: WorkerParameters) :
-    CoroutineWorker(context, parameters) {
+class QuestionReplyWorker
+internal constructor(
+    context: Context,
+    parameters: WorkerParameters,
+    private val cipher: DeviceCipher,
+    private val reply: (ChatAddress) -> QuestionReply,
+) : CoroutineWorker(context, parameters) {
+    /** The one WorkManager calls. */
+    constructor(
+        context: Context,
+        parameters: WorkerParameters,
+    ) : this(context, parameters, DeviceCipher(), { QuestionReply(context, it) })
+
     override suspend fun doWork(): Result {
         val address =
             ChatAddress(
@@ -202,13 +213,13 @@ class QuestionReplyWorker(context: Context, parameters: WorkerParameters) :
             )
         val text =
             try {
-                inputData.getString("text")?.let { DeviceCipher().open(it, input("question")) }
+                inputData.getString("text")?.let { cipher.open(it, input("question")) }
             } catch (_: Exception) {
                 showReply(applicationContext, address, input("question"), failure("", null))
                 return Result.success()
             }
         val result =
-            QuestionReply(applicationContext, address)
+            reply(address)
                 .send(
                     input("question"),
                     input("field"),

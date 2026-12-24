@@ -6,10 +6,14 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.core.app.RemoteInput
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
+import androidx.work.ListenableWorker
 import androidx.work.WorkManager
-import androidx.work.testing.SynchronousExecutor
+import androidx.work.WorkerFactory
+import androidx.work.WorkerParameters
+import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
+import androidx.work.workDataOf
+import build.cairn.app.QueuedWork
 import build.cairn.app.data.ChatQuestion
 import build.cairn.app.data.QuestionField
 import build.cairn.app.data.QuestionOption
@@ -21,6 +25,8 @@ import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -40,6 +46,7 @@ class QuestionReplyTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
     private val manager = context.getSystemService(NotificationManager::class.java)
     private val cipher = DeviceCipher { SecretKeySpec(ByteArray(32) { 7 }, "AES") }
+    private val work = QueuedWork(context)
     private val question = "a".repeat(64)
     private val account = UUID.randomUUID().toString()
     private val installation = UUID.randomUUID().toString()
@@ -48,10 +55,7 @@ class QuestionReplyTest {
     @Before
     fun initializeWork() {
         manager.cancelAll()
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            context,
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        work.install()
     }
 
     @After fun closeWork() = WorkManagerTestInitHelper.closeWorkDatabase()
@@ -154,7 +158,18 @@ class QuestionReplyTest {
         option: String? = null,
         text: String = "Rouge",
         measured: Boolean = false,
-    ): Pair<Boolean, List<RecordedRequest>> {
+    ) =
+        beacon(status, signedIn, measured) { address, reply ->
+            reply(address).send(question, "field", ANSWER, option, text, lastAttempt)
+        }
+
+    /** Runs [answer] against a Beacon that answers [status], and returns what it received. */
+    private fun <T> beacon(
+        status: Int,
+        signedIn: String = account,
+        measured: Boolean = false,
+        answer: suspend (ChatAddress, (ChatAddress) -> QuestionReply) -> T,
+    ): Pair<T, List<RecordedRequest>> {
         val answers = mutableListOf<RecordedRequest>()
         MockWebServer().use { server ->
             server.dispatcher =
@@ -184,8 +199,7 @@ class QuestionReplyTest {
                     override fun write(origin: String, cookie: String?) = Unit
                 }
             val settled = runBlocking {
-                QuestionReply(context, address(origin), vault, origin)
-                    .send(question, "field", ANSWER, option, text, lastAttempt)
+                answer(address(origin)) { QuestionReply(context, it, vault, origin) }
             }
             return settled to answers
         }
@@ -205,6 +219,90 @@ class QuestionReplyTest {
             Json.parseToJsonElement(request.body.readUtf8()),
         )
         assertEquals("Réponse envoyée", shownText())
+    }
+
+    /** Taps [action] and runs the work it queued, after [attempt] failed runs. */
+    private fun reply(
+        status: Int,
+        typed: String? = null,
+        attempt: Int = 0,
+    ) =
+        beacon(status) { address, sender ->
+            val action =
+                questionActions(context, address, asked(field(if (typed == null) 2 else 0))).first()
+            val intent = Intent(shadowOf(action.actionIntent).savedIntent)
+            if (typed != null)
+                RemoteInput.addResultsToIntent(
+                    checkNotNull(action.remoteInputs),
+                    intent,
+                    Bundle().apply { putCharSequence("reply", typed) },
+                )
+            QuestionReplyReceiver().receive(context, intent, cipher)
+            val queued = work.release(QuestionReplyWorker::class.java).single()
+            TestListenableWorkerBuilder<QuestionReplyWorker>(context, queued)
+                .setRunAttemptCount(attempt)
+                .setWorkerFactory(
+                    object : WorkerFactory() {
+                        override fun createWorker(
+                            appContext: Context,
+                            workerClassName: String,
+                            workerParameters: WorkerParameters,
+                        ) = QuestionReplyWorker(appContext, workerParameters, cipher, sender)
+                    }
+                )
+                .build()
+                .doWork()
+        }
+
+    @Test
+    fun `a tapped choice and a typed answer both reach the question they were asked for`() {
+        val (chosen, choice) = reply(200)
+        assertEquals(ListenableWorker.Result.success(), chosen)
+        val body = Json.parseToJsonElement(choice.single().body.readUtf8()).jsonObject
+        assertEquals(
+            Json.parseToJsonElement("""{"field":{"comment":"","selected":["o0"]}}"""),
+            body["answers"],
+        )
+        UUID.fromString(body.getValue("id").jsonPrimitive.content)
+        assertTrue(choice.single().path!!.contains(chat))
+        assertTrue(choice.single().path!!.contains(question))
+
+        val typed = reply(200, typed = "Rouge vif").second.single().body.readUtf8()
+        assertEquals(
+            Json.parseToJsonElement("""{"field":{"comment":"Rouge vif","selected":[]}}"""),
+            Json.parseToJsonElement(typed).jsonObject["answers"],
+        )
+        assertEquals("Réponse envoyée", shownText())
+    }
+
+    @Test
+    fun `the sixth failed attempt is the last`() {
+        assertEquals(ListenableWorker.Result.retry(), reply(503, attempt = 4).first)
+        assertEquals("Envoi de votre réponse…", shownText())
+        assertEquals(ListenableWorker.Result.success(), reply(503, attempt = 5).first)
+        assertTrue(shownText().startsWith("Votre réponse n’a pas été envoyée."))
+    }
+
+    @Test
+    fun `an answer this device can no longer read says so instead of trying again`() = runBlocking {
+        // Built the way WorkManager does it.
+        val worker =
+            TestListenableWorkerBuilder<QuestionReplyWorker>(
+                    context,
+                    workDataOf(
+                        "origin" to "https://cairn.example/",
+                        "account" to account,
+                        "installation" to installation,
+                        "chat" to chat,
+                        "question" to question,
+                        "field" to "field",
+                        "answer" to ANSWER,
+                        "text" to "unreadable",
+                    ),
+                )
+                .build()
+        assertEquals(ListenableWorker.Result.success(), worker.doWork())
+        assertTrue(shownText().startsWith("Votre réponse n’a pas été envoyée."))
     }
 
     @Test

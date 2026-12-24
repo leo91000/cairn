@@ -346,7 +346,7 @@ pub fn api_path(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_path, stream_path};
+    use super::{Frame, file_path, stream_path};
 
     #[test]
     fn private_artifact_files_stream_like_public_downloads() {
@@ -381,5 +381,17 @@ mod tests {
             assert!(!stream_path(path), "{path} must stay finite");
             assert!(!file_path(path), "{path} must stay finite");
         }
+    }
+
+    #[test]
+    fn a_beacon_that_never_mentions_turn_alerts_does_not_route_them() {
+        let welcome = |frame: &str| match serde_json::from_str(frame).unwrap() {
+            Frame::Welcome { turn_alerts, .. } => turn_alerts,
+            _ => panic!("expected a welcome"),
+        };
+        assert!(!welcome(r#"{"type":"welcome","version":1}"#));
+        assert!(welcome(
+            r#"{"type":"welcome","version":1,"turn_alerts":true}"#
+        ));
     }
 }
