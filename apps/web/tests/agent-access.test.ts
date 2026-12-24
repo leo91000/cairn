@@ -764,6 +764,7 @@ it.each([
     nativeReviewedAgents: ['agent'],
     nativeModeStatus: 'pending',
   }],
+  ['Mode change failed', { nativeEnabled: true, nativeModeStatus: 'failed' }],
 ] as const)('says “%s” of a native machine, as the server admits it', (problem, change) => {
   const node = {
     ...gpu,
