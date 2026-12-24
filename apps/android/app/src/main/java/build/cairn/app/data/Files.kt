@@ -40,6 +40,13 @@ data class RejectedAttachment(
     val reason: String,
 )
 
+data class StagedFiles(
+    val accepted: List<DraftAttachment>,
+    val refused: List<RejectedAttachment>,
+)
+
+const val MAX_MESSAGE_ATTACHMENTS = 8
+
 class AttachmentRejected(val rejected: RejectedAttachment) : Exception(rejected.reason)
 
 private fun tooLarge(size: Long?) =
@@ -133,6 +140,61 @@ class Files(private val context: Context) {
                 throw e
             }
         }
+
+    /**
+     * Stages [uris] beside the files a message already has. Those over the limits are told apart;
+     * one that cannot be read fails the whole selection, unless [skipUnreadable].
+     */
+    suspend fun stageAll(
+        current: List<DraftAttachment>,
+        uris: List<Uri>,
+        mediaType: String? = null,
+        skipUnreadable: Boolean = false,
+    ): StagedFiles {
+        val accepted = mutableListOf<DraftAttachment>()
+        val refused = mutableListOf<RejectedAttachment>()
+        var total = current.sumOf { it.attachment.size }
+        try {
+            for (uri in uris) {
+                val draft =
+                    try {
+                        stage(uri, mediaType)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: AttachmentRejected) {
+                        refused += e.rejected
+                        continue
+                    } catch (e: Exception) {
+                        if (!skipUnreadable) throw e
+                        refused +=
+                            RejectedAttachment(
+                                UUID.randomUUID().toString(),
+                                "Fichier partagé",
+                                mediaType ?: "application/octet-stream",
+                                "Lecture impossible",
+                            )
+                        continue
+                    }
+                if (total + draft.attachment.size > MAX_MESSAGE_ATTACHMENT_BYTES) {
+                    discard(listOf(draft))
+                    refused +=
+                        RejectedAttachment(
+                            draft.attachment.id,
+                            draft.attachment.name,
+                            draft.attachment.mediaType,
+                            "Dépasse 40 Mo pour le message",
+                        )
+                    continue
+                }
+                total += draft.attachment.size
+                accepted += draft
+            }
+        } catch (e: Exception) {
+            discard(accepted)
+            throw e
+        }
+        return StagedFiles(accepted, refused)
+    }
 
     fun discard(items: List<DraftAttachment>) {
         items.forEach { it.localPath?.let { path -> File(path).delete() } }

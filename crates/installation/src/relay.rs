@@ -813,7 +813,11 @@ async fn connected(
         }
         _ => return Err(Error::unavailable("Relay handshake failed.")),
     };
-    let Frame::Welcome { version } = serde_json::from_str::<Frame>(&welcome)? else {
+    let Frame::Welcome {
+        version,
+        turn_alerts,
+    } = serde_json::from_str::<Frame>(&welcome)?
+    else {
         return Err(Error::bad(
             "Relay protocol mismatch. Update required: update Beacon and the installation.",
         ));
@@ -868,6 +872,7 @@ async fn connected(
                     recently_sent,
                     notification_schedule.cursor.clone(),
                     available,
+                    turn_alerts,
                 )
                 .await?;
 

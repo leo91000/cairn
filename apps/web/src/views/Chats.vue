@@ -85,6 +85,7 @@ import ChatQuestions from '../components/ChatQuestions.vue'
 import ChatSideQuestions from '../components/ChatSideQuestions.vue'
 import ChatSwitcher from '../components/ChatSwitcher.vue'
 import ComposerAttachments from '../components/ComposerAttachments.vue'
+import ComposerTarget from '../components/ComposerTarget.vue'
 import ConnectionSheet from '../components/ConnectionSheet.vue'
 import ConversationDeletion from '../components/ConversationDeletion.vue'
 import ConversationPanel from '../components/ConversationPanel.vue'
@@ -92,6 +93,7 @@ import ConversationRename from '../components/ConversationRename.vue'
 import ConversationSharing from '../components/ConversationSharing.vue'
 import ConversationTechnicalDetails from '../components/ConversationTechnicalDetails.vue'
 import ConversationTitle from '../components/ConversationTitle.vue'
+import FilHome from '../components/FilHome.vue'
 import Icon from '../components/Icon.vue'
 import LiveSessions from '../components/LiveSessions.vue'
 import MessageAttachments from '../components/MessageAttachments.vue'
@@ -111,6 +113,7 @@ import UiNotice from '../components/UiNotice.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
 import { drawerSwipe } from '../conversation-drawers'
 import { takeTransferredConversationText } from '../draft-transfer'
+import { needsAnswer, recentPairs } from '../fil-home'
 import { launchMessage } from '../first-send'
 import { savedIsCurrent } from '../history-cache'
 import {
@@ -125,7 +128,6 @@ import {
   Info,
   KeyRound,
   Layers,
-  Link,
   LoaderCircle,
   Lock,
   Minimize2,
@@ -133,11 +135,15 @@ import {
   PanelLeft,
   PanelRight,
   Paperclip,
+  Pause,
   Pencil,
+  Play,
   Plug,
   Plus,
   Settings,
+  Share2,
   Shield,
+  Square,
   Trash2,
   X,
   Zap,
@@ -156,6 +162,7 @@ import {
   headerStatus,
   isExclusivelySuspended,
 } from '../run-status'
+import { phoneLayoutKey } from '../settings-paths'
 import { backgroundWait, identityColor } from '../signal'
 import { chatSkills } from '../skill-mentions'
 import {
@@ -175,7 +182,7 @@ import {
 import { iconButton } from '../ui'
 import { useChatAttachments } from '../use-chat-attachments'
 import { useLiveRun } from '../use-live-run'
-import { workspaceActionsKey } from '../workspace-actions'
+import { workspaceActionsKey, workspaceFilKey } from '../workspace-actions'
 import {
   activeWorkingDraftId,
   captureWorkspaceDraftScope,
@@ -404,24 +411,57 @@ const onPanelResize = () => panelFits.value = panelQuery.matches
 panelQuery.addEventListener('change', onPanelResize)
 onBeforeUnmount(() => panelQuery.removeEventListener('change', onPanelResize))
 const docked = computed(() => panelFits.value && !activity.value?.fullscreen)
+// A file needs more room than the panel, whose place it takes while it is open.
+const fileQuery = window.matchMedia('(width >= 1360px) and (height >= 520px)')
+const fileFits = ref(fileQuery.matches)
+const onFileResize = () => fileFits.value = fileQuery.matches
+fileQuery.addEventListener('change', onFileResize)
+onBeforeUnmount(() => fileQuery.removeEventListener('change', onFileResize))
+const fileBeside = ref(false)
+// A window that becomes too narrow shows the file alone, not under the sheet of what it covered.
+watch(docked, (fits) => {
+  if (fits || (!fileBeside.value && !activity.value?.filesOpen))
+    return
+
+  panelOpen.value = false
+  openedSubagent.value = null
+  if (sideOpen.value)
+    sideQuestions.value?.close()
+}, { flush: 'sync' })
 let panelTrigger: HTMLElement | null = null
 
 function togglePanel(trigger: HTMLElement) {
   panelTrigger = trigger
+  // A file covers what the side showed: the button brings that back in its place.
+  const covered = fileBeside.value
+  if (covered)
+    activity.value?.closeFiles()
+
   if (sideOpen.value) {
-    sideQuestions.value?.close()
+    if (!covered)
+      sideQuestions.value?.close()
     return
   }
 
-  panelOpen.value = !panelOpen.value
+  if (covered && openedSubagent.value)
+    return
+
+  panelOpen.value = covered || !panelOpen.value
   openedSubagent.value = null
   if (panelOpen.value) {
     analytics.track('conversation_panel_opened')
   }
 }
 
+function uncoverSide() {
+  if (fileBeside.value)
+    activity.value?.closeFiles()
+}
+
 watch(sideOpen, (open) => {
   if (open) {
+    if (fileBeside.value)
+      activity.value?.closeFiles()
     panelOpen.value = false
     openedSubagent.value = null
   }
@@ -498,6 +538,8 @@ async function openSubagent(id: string, opener?: HTMLElement) {
 
   if (sideOpen.value)
     sideQuestions.value?.close()
+  if (fileBeside.value)
+    activity.value?.closeFiles()
   subagentOpener = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
   openedSubagent.value = id
   if (panelOpen.value && docked.value) {
@@ -529,6 +571,14 @@ const subagentTeam = computed(() => activity.value?.teams.find(team => team.some
 const subagentBar = computed(() => currentSubagents.value.some(agent => subagentState(agent, runActive.value, delegatedChats.value) === 'running'))
 
 async function detailAction(item: ConversationAction) {
+  if (item.stays) {
+    const chatId = selectedChatId.value
+    // The conversation tells why it was refused, under the panel's layer on a narrow window.
+    if (await item.run() === false && !docked.value && panelOpen.value && chatId === selectedChatId.value)
+      closePanel()
+    return
+  }
+
   const trigger = panelTrigger ?? detailsButton.value
   closePanel()
   await nextTick()
@@ -600,6 +650,7 @@ const projectId = ref(draftProject.value)
 // A member the owner has not yet given any agent cannot start a conversation.
 const noAgent = computed(() => !route.params.id && state.usableAgents !== null && !state.usableAgents.length)
 
+const questionCard = ref<InstanceType<typeof ChatQuestions>>()
 const {
   attachments,
   previews,
@@ -618,7 +669,11 @@ const {
   error,
   canAdd: () => !readOnly.value && !noAgent.value,
   chatId: () => detail.value?.id,
-  focus: () => textarea.value?.focus(),
+  focus: () => {
+    // The file joins the composer, which an open question may hide.
+    questionCard.value?.setAside()
+    void nextTick(() => textarea.value?.focus())
+  },
 })
 const hasDraft = computed(() => !!draft.value.trim() || attachments.value.length > 0)
 
@@ -713,6 +768,50 @@ const dock = ref<HTMLElement>()
 const dockHeight = ref(0)
 const feedShown = computed(() => !(route.params.id && !detail.value) && !inactive.value
   && !!(detail.value?.execution || detail.value?.environmentExpired || timeline.value.length || delivery.value.sending.length))
+// Before its first message, a conversation is one centred page: who works, where, and the composer.
+const phone = inject(phoneLayoutKey, ref(false))
+const starting = computed(() => !(route.params.id && !detail.value) && !inactive.value && !feedShown.value)
+const centred = computed(() => starting.value && !phone.value)
+// The Fil's own page adds what waits for the person below that composer.
+const home = computed(() => route.path === '/')
+watch(home, (opened) => {
+  if (opened)
+    resetConversationTools()
+})
+const shellFil = inject(workspaceFilKey, undefined)
+// Everything is quiet only once the list is known and holds something.
+const balanced = computed(() => home.value && !!shellFil && chats.value.length > 0 && !needsAnswer(shellFil.fil.value).length)
+const balancedNote = computed(() => {
+  const running = shellFil?.fil.value.live ?? []
+  const [first] = running
+  if (!first)
+    return 'Nothing needs you.'
+  return running.length === 1
+    ? `Nothing needs you. ${first.agent} is still working on “${first.title}”.`
+    : `Nothing needs you. ${running.length} conversations are at work.`
+})
+const pairs = computed(() => centred.value && !detail.value
+  ? recentPairs(chats.value, draftAccess.value, state.agents, state.projects, { agentId: agentId.value, projectId: projectId.value })
+  : [])
+
+function startWith(pair: { agentId: string, projectId: string }) {
+  agentId.value = pair.agentId
+  projectId.value = pair.projectId
+  textarea.value?.focus()
+}
+
+const ideas = ['Explore this project', 'Review recent changes', 'Help me build…']
+
+// An idea or words given to the home page's agent join the message being written.
+function addWords(text: string) {
+  draft.value = draft.value.trim() ? `${draft.value.trimEnd()}\n\n${text}` : text
+}
+
+function startFrom(idea: string) {
+  addWords(idea)
+  textarea.value?.focus()
+}
+
 const dockOverlap = computed(() => feedShown.value ? dockHeight.value : 0)
 const dockResize = new ResizeObserver(() => {
   dockHeight.value = dock.value?.offsetHeight ?? 0
@@ -819,6 +918,8 @@ const held = computed(() => !!detail.value?.paused && !resumesOnSend.value)
 // Keep controls visible for setup, pending work and recovery. Once the thread
 // settles, the same text field can fold without losing its draft or selection.
 const writing = ref(false)
+// A question open in the composer's place hides it, with its draft untouched.
+const questionPlaced = ref(false)
 let readingRevision = 0
 const canFoldComposer = computed(() => !!detail.value && timeline.value.length > 0
   && !readOnly.value && !noAgent.value && !editing.value && !held.value && !pending.value.length
@@ -884,7 +985,7 @@ const projects = computed(() => [{
   label: 'All authorized projects',
 }, ...state.projects.filter(project => selectedAgent.value?.access.projects === null || selectedAgent.value?.access.projects.includes(project.id)).map(project => ({ value: project.id, label: project.name }))])
 const draftScope = captureWorkspaceDraftScope(state.accountId, state.installationId, state.installationSlug)
-let createdChat: Chat | undefined
+const createdChat = shallowRef<Chat>()
 let draftKey = ''
 let restoringDraft = false
 let draftEdited = false
@@ -980,7 +1081,7 @@ watch([draftAccess, agents], ([usable]) => {
     waitingForDraftAgent = false
 })
 watch([selectedChatId, resolvedChatSlug], ([id]) => {
-  loadDraft({ keepPlanning: !!createdChat && (id === createdChat.id || chatId.value === createdChat.slug) })
+  loadDraft({ keepPlanning: !!createdChat.value && (id === createdChat.value.id || chatId.value === createdChat.value.slug) })
 })
 watch([draft, planning], () => {
   // Save user changes before a navigation can change the destination key.
@@ -1077,6 +1178,13 @@ function replaceComposition() {
   return generation
 }
 
+function forgetAttempt() {
+  createdChat.value = undefined
+  submission = undefined
+  outgoing.value = null
+  error.value = ''
+}
+
 function newConversation(text = '', { focus = true } = {}) {
   const generation = replaceComposition()
   if (chatId.value)
@@ -1085,7 +1193,6 @@ function newConversation(text = '', { focus = true } = {}) {
     saveDraft(draftKey, '', false)
   // The composer resets belong to the destination, not the previous draft.
   draftKey = ''
-  outgoing.value = null
   resetConversationTools()
   draft.value = ''
   clearAttachments()
@@ -1097,16 +1204,14 @@ function newConversation(text = '', { focus = true } = {}) {
   speed.value = ''
   agentId.value = defaultAgent(draftAccess.value, state.agents)
   projectId.value = ''
-  createdChat = undefined
-  submission = undefined
   editing.value = null
-  error.value = ''
+  forgetAttempt()
   return router.push('/chats').finally(() => {
     if (generation !== compositionGeneration)
       return
     loadDraft()
     if (text)
-      draft.value = text
+      addWords(text)
     if (focus)
       void focusNewComposer()
   })
@@ -1123,13 +1228,19 @@ const edgeSwipe = drawerSwipe((direction) => {
     openConversations()
   else if (detailsButton.value)
     togglePanel(detailsButton.value)
-}, () => !docked.value && !history.value && !panelOpen.value && !sideOpen.value
-  && !openedSubagent.value && !document.querySelector('dialog[open], :popover-open'))
+}, () => !home.value && !docked.value && !history.value && !panelOpen.value && !sideOpen.value
+  && !openedSubagent.value && !document.querySelector('dialog:modal, :popover-open'))
 
 defineExpose({
   newConversation,
   focusNewComposer,
-  setDraft: (text: string) => { draft.value = text },
+  newMessageAgent: computed(() => chatId.value || noAgent.value || createdChat.value ? undefined : agentId.value || undefined),
+  addWords,
+  /** A first message failed or was never confirmed: new work starts apart from it. */
+  attempted: () => !chatId.value && !!createdChat.value,
+  forgetAttempt,
+  /** The first message of a new conversation is on its way. */
+  sendingFirst: computed(() => submitting.value && !chatId.value),
 })
 
 async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId: string, revision: string }) {
@@ -1147,7 +1258,9 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   const selectedSpeed = speed.value
   const selectedAttachments = [...attachments.value]
   const editingMessage = editing.value
-  const target = detail.value ?? createdChat
+  // A conversation left by a failed first message is reused only for the same agent and project.
+  const retried = createdChat.value?.agentId === agentId.value && (createdChat.value.projectId ?? '') === projectId.value ? createdChat.value : undefined
+  const target = detail.value ?? retried
   const targetAgent = agentId.value
   const targetProject = projectId.value || null
   const acceptDraftSend = prepareWorkspaceDraftSend(draftScope, draftKey, { text: originalDraft, plan: originalPlan }, target?.id, target?.slug)
@@ -1177,7 +1290,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
 
     if (!currentComposition())
       return
-    createdChat = chat
+    createdChat.value = chat
     const uploaded = await uploadAttachments(chat.id, selectedAttachments, currentComposition)
     if (!uploaded || !currentComposition())
       return
@@ -1377,7 +1490,8 @@ const conversationActions = computed(() => {
     actions.push({
       id: 'share',
       label: 'Share conversation',
-      icon: Link,
+      tile: 'Share',
+      icon: Share2,
       dialog: true,
       run: () => { sharing.value = true },
     })
@@ -1400,10 +1514,42 @@ const conversationActions = computed(() => {
     actions.push({
       id: 'fork',
       label: 'Fork conversation',
+      tile: 'Fork',
       icon: GitFork,
       dialog: true,
       run: () => openFork(null),
     })
+  }
+
+  // Everyone may hold or stop the work; only people with access to the agent start it again. After a
+  // stop or a failure that holds nothing, the next message does: resuming would run that turn again.
+  if (chat && !inactive.value) {
+    if (!resumesOnSend.value && (!readOnly.value || !chat.paused)) {
+      actions.push({
+        id: 'pause',
+        label: chat.paused ? 'Resume the queue' : 'Pause the queue',
+        tile: chat.paused ? 'Resume' : 'Pause',
+        hint: chat.paused ? 'Messages go out again in order' : 'Nothing is sent until you resume',
+        icon: chat.paused ? Play : Pause,
+        disabled: busy.value,
+        stays: true,
+        run: () => action('pause', { paused: !chat.paused }),
+      })
+    }
+
+    if (canStopRun(chat.execution) || chat.wakeup) {
+      actions.push({
+        id: 'stop',
+        label: scheduled.value ? 'Cancel the scheduled wait' : 'Stop the agent',
+        tile: scheduled.value ? 'Cancel' : 'Stop',
+        hint: 'This also stops all active delegated tasks.',
+        icon: Square,
+        danger: true,
+        disabled: busy.value,
+        stays: true,
+        run: () => action('stop'),
+      })
+    }
   }
 
   if (chat?.compaction?.supported && !inactive.value && !readOnly.value) {
@@ -1470,6 +1616,7 @@ const conversationActions = computed(() => {
 
   return actions
 })
+const shareAction = computed(() => conversationActions.value.find(item => item.id === 'share'))
 
 const panelProps = computed(() => ({
   docked: docked.value,
@@ -1491,6 +1638,7 @@ const panelProps = computed(() => ({
   project: headerProject.value,
   origin: panelProject.value?.origin,
   prompts: activity.value?.prompts ?? [],
+  plan: activity.value?.plan,
   files: files.value,
   node: detail.value?.execution?.nodeId || nodeExecution.value?.relevant ? nodeExecution.value : undefined,
   sideQuestions: sideQuestionIndicator.value,
@@ -1704,7 +1852,9 @@ function edit(message: ChatMessage) {
   reasoning.value = message.reasoning || ''
   planning.value = message.plan === true
   speed.value = message.speed || ''
-  textarea.value?.focus()
+  // The message to edit is in the composer, which an open question may hide.
+  questionCard.value?.setAside()
+  void nextTick(() => textarea.value?.focus())
 }
 
 // A turn that failed or stopped returns the messages it never delivered to the person who wrote
@@ -1773,7 +1923,8 @@ async function implementPlan(sourceId: string) {
 
 // The view stays mounted across conversations and across new drafts with different contexts.
 function loadConversation(id: string | undefined, previousId: string | undefined) {
-  if (!id && !previousId && draftKey)
+  // A message still leaving another conversation does not hold the new one.
+  if (!id && (submitting.value || (!previousId && draftKey)))
     replaceComposition()
 
   openedSubagent.value = null
@@ -1798,11 +1949,11 @@ function loadConversation(id: string | undefined, previousId: string | undefined
   model.value = ''
   reasoning.value = ''
   resumeReasoningIntent.value = { kind: 'untouched' }
-  const opening = !!createdChat && createdChat.slug === id
+  const opening = !!createdChat.value && createdChat.value.slug === id
   speed.value = ''
   submission = undefined
-  const destinationId = opening ? createdChat!.id : selectedChatId.value
-  createdChat = undefined
+  const destinationId = opening ? createdChat.value!.id : selectedChatId.value
+  createdChat.value = undefined
   // A first message keeps its optimistic bubble while the new chat opens.
   if (outgoing.value?.chatId !== destinationId)
     outgoing.value = null
@@ -1911,8 +2062,9 @@ function key(event: KeyboardEvent) {
     :return-focus="technicalDetailsOpener ?? detailsButton"
     @close="technicalDetailsOpen = false"
   />
-  <div class="flex h-full min-h-0 min-w-0 flex-1">
-    <div :class="{ 'restoring-motion': restoringMotion, 'reading-chat': feedShown }" class="chat-page relative flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 px-6 pb-4 pt-3 phone:gap-0 phone:px-3 phone:pb-2 phone:pt-[env(safe-area-inset-top)]" v-on="edgeSwipe">
+  <!-- A phone's home is the Fil alone: a composer kept from a wider window stays out of sight. -->
+  <div v-show="!home || !phone" class="flex h-full min-h-0 min-w-0 flex-1">
+    <div :class="{ 'restoring-motion': restoringMotion, 'reading-chat': feedShown, 'file-beside': fileBeside && docked }" class="chat-page relative flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 px-6 pb-4 pt-3 phone:gap-0 phone:px-3 phone:pb-2 phone:pt-[env(safe-area-inset-top)]" v-on="edgeSwipe">
       <ChatSwitcher
         v-if="history"
         :chats="chats"
@@ -1932,7 +2084,7 @@ function key(event: KeyboardEvent) {
           <a :href="href" @click="workspaceActions ? workspaceActions.followSettings($event, navigate) : navigate($event)"><Icon :name="Settings" :size="18" />Settings</a>
         </RouterLink>
       </ChatSwitcher>
-      <header class="chat-header">
+      <header v-if="!home" class="chat-header">
         <span role="status" class="sr-only">{{ announcedStatus }}</span>
         <button
           class="chat-float hidden size-11 place-items-center phone:grid"
@@ -1967,17 +2119,30 @@ function key(event: KeyboardEvent) {
           :disk-label="diskWait ? waitNotice?.message : undefined"
           @switch="openConversations"
         />
-        <button
-          ref="detailsButton"
-          class="chat-float relative grid size-11 place-items-center"
-          aria-label="Conversation panel"
-          :aria-expanded="panelOpen || sideOpen"
-          :aria-description="[liveStatus, files.length ? `Files: ${files.length}` : ''].filter(Boolean).join(' · ') || undefined"
-          @click="togglePanel($event.currentTarget as HTMLElement)"
-        >
-          <Icon :name="PanelRight" :size="20" />
-          <span v-if="headerState?.failed || nodeExecution?.attention || contextAlert" aria-hidden="true" class="absolute top-0 right-0 size-2.5 rounded-full bg-coral ring-2 ring-surface" />
-        </button>
+        <div class="flex justify-self-end gap-2.5">
+          <button
+            v-if="shareAction"
+            class="chat-float grid size-11 place-items-center tablet:hidden"
+            :aria-label="shareAction.label"
+            aria-haspopup="dialog"
+            :data-tip="shareAction.label"
+            data-side="bottom"
+            @click="shareAction.run()"
+          >
+            <Icon :name="Share2" :size="19" />
+          </button>
+          <button
+            ref="detailsButton"
+            class="chat-float relative grid size-11 place-items-center"
+            aria-label="Conversation panel"
+            :aria-expanded="(panelOpen || sideOpen) && !fileBeside"
+            :aria-description="[liveStatus, files.length ? `Files: ${files.length}` : ''].filter(Boolean).join(' · ') || undefined"
+            @click="togglePanel($event.currentTarget as HTMLElement)"
+          >
+            <Icon :name="PanelRight" :size="20" />
+            <span v-if="headerState?.failed || nodeExecution?.attention || contextAlert" aria-hidden="true" class="absolute top-0 right-0 size-2.5 rounded-full bg-coral ring-2 ring-surface" />
+          </button>
+        </div>
       </header>
       <NodeExecution
         v-if="detail?.execution && state.installationRole === 'owner'"
@@ -1997,6 +2162,8 @@ function key(event: KeyboardEvent) {
         :reason="detail.sideQuestionReason"
         :provider="detail.provider"
         :docked="docked"
+        :covered="fileBeside"
+        @show="uncoverSide"
         @back="backToPanel"
         @close="closePanel"
         @reveal="revealSideReply"
@@ -2005,8 +2172,8 @@ function key(event: KeyboardEvent) {
       <Transition v-if="docked" name="conversation-panel">
         <aside
           v-if="panelOpen"
-          v-show="!subagentTeam"
-          class="absolute right-6 top-1/2 z-10 flex h-[min(41rem,calc(100%-168px))] w-88 -translate-y-1/2 flex-col overflow-hidden rounded-[22px] border border-line/80 bg-raised shadow-[0_3px_8px_#10182806,0_14px_38px_#1018280d]"
+          v-show="!subagentTeam && !fileBeside"
+          class="absolute top-[68px] right-4 bottom-4 z-10 flex w-84 flex-col overflow-hidden rounded-[20px] border border-line bg-surface shadow-[0_3px_8px_#10182806,0_14px_38px_#1018280d]"
           aria-label="Conversation panel"
         >
           <ConversationPanel ref="overview" v-bind="panelProps" />
@@ -2014,8 +2181,9 @@ function key(event: KeyboardEvent) {
       </Transition>
       <aside
         v-if="subagentTeam && docked"
+        v-show="!fileBeside"
         ref="subagentActivity"
-        class="absolute inset-y-[84px] right-6 z-10 w-100 overflow-hidden rounded-[22px] border border-line bg-raised shadow-lg"
+        class="absolute top-[68px] right-4 bottom-4 z-10 w-100 overflow-hidden rounded-[20px] border border-line bg-surface shadow-lg"
         aria-label="Subagent activity"
       >
         <SubagentPanel
@@ -2031,7 +2199,7 @@ function key(event: KeyboardEvent) {
         <section
           ref="chatBody"
           class="chat-workspace relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-          :class="docked && (subagentTeam || sideOpen ? 'with-thread' : panelOpen && 'with-panel')"
+          :class="[docked && (fileBeside ? 'with-file' : subagentTeam || sideOpen ? 'with-thread' : panelOpen && 'with-panel'), { 'chat-start': centred }]"
           :style="{ '--dock-overlap': `${dockOverlap}px` }"
           :aria-busy="!!route.params.id && !detail"
           aria-label="Chat workspace"
@@ -2062,7 +2230,7 @@ function key(event: KeyboardEvent) {
               {{ error || detail?.lifecycleError }}
             </UiAlert>
           </div>
-          <div v-else-if="!detail?.execution && !detail?.environmentExpired && !timeline.length && !delivery.sending.length" class="chat-chooser flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">
+          <div v-else-if="starting && phone" class="chat-chooser flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">
             <div class="m-auto flex w-full max-w-170 shrink-0 flex-col items-center">
               <AgentAvatar
                 v-if="selectedAgent"
@@ -2144,16 +2312,40 @@ function key(event: KeyboardEvent) {
               </div>
               <div v-if="!detail" class="flex flex-wrap justify-center gap-2">
                 <button
-                  v-for="idea in ['Explore this project', 'Review recent changes', 'Help me build…']"
+                  v-for="idea in ideas"
                   :key="idea"
-                  class="rounded-full bg-surface px-4 py-2.5 text-xs text-muted hover:bg-hover hover:text-ink"
-                  @click="draft = idea; textarea?.focus()"
+                  class="rounded-full bg-surface px-4 py-2.5 text-xs text-muted hover:bg-hover hover:text-ink disabled:opacity-50"
+                  :disabled="busy"
+                  @click="startFrom(idea)"
                 >
                   {{ idea }}
                 </button>
               </div>
             </div>
           </div>
+          <header v-else-if="centred" class="mx-auto w-full max-w-188 shrink-0 px-5" :class="balanced ? 'pt-10 pb-7 text-center short:pt-4 short:pb-3' : 'flex items-center gap-4 pt-14 pb-5 short:pt-4'">
+            <img
+              src="/brand/cairn-stones.webp"
+              alt=""
+              width="420"
+              height="443"
+              class="shrink-0"
+              :class="balanced ? 'mx-auto mb-5 h-37 w-auto short:h-16 short:mb-2' : 'h-15.5 w-auto'"
+            >
+            <div class="min-w-0">
+              <component :is="home ? 'h1' : 'h2'" class="font-heading font-extrabold tracking-[-.035em] text-ink" :class="balanced ? 'text-4xl!' : 'text-[28px]!'">
+                {{ balanced ? 'All balanced' : 'What are we building?' }}
+              </component>
+              <p v-if="balanced" class="mt-1.5 text-[15px] wrap-anywhere text-muted">
+                {{ balancedNote }}
+              </p>
+            </div>
+            <ResourceListStatus
+              v-if="!detail && !targetReady && !noAgent"
+              kind="agents"
+              errors-only
+            />
+          </header>
           <ActivityFeed
             v-else
             ref="activity"
@@ -2188,15 +2380,17 @@ function key(event: KeyboardEvent) {
             :loading="catchingUp"
             :trimmed="0"
             :skills="skillNames"
-            :subagent-bar="!!overview?.home && panelOpen && subagentBar"
+            :subagent-bar="!!overview?.home && panelOpen && !fileBeside && subagentBar"
             :can-ask="!readOnly && !!detail?.canAskSideQuestion"
             :fork-sources="forkSources"
             :side-questions="sideQuestionCounts"
             :panel-open="panelOpen || sideOpen"
+            :files-docked="docked && fileFits"
             compact-toolbar
             chat
             :can-implement="!readOnly && !hasDraft && !editing && !busy && !inactive && !active && !pending.length && !delivery.sending.length"
             @toggle-panel="togglePanel"
+            @file-beside="fileBeside = $event"
             @fork="openFork"
             @ask="sideQuestions?.ask($event)"
             @side-questions="sideQuestions?.show($event)"
@@ -2217,8 +2411,8 @@ function key(event: KeyboardEvent) {
           <div
             v-if="!inactive"
             ref="dock"
-            :class="{ 'chat-dock': feedShown, 'is-compact': compactComposer }"
-            class="mx-auto w-full max-w-205 shrink-0 px-5 pb-1 pt-3 phone:px-0 phone:pt-2"
+            :class="[centred ? 'max-w-188' : 'max-w-205 pt-3', { 'chat-dock': feedShown, 'is-compact': compactComposer && !questionPlaced }]"
+            class="mx-auto w-full shrink-0 px-5 pb-1 phone:px-0 phone:pt-2"
           >
             <UiNotice
               v-if="detail?.environmentExpired && detail.environmentError"
@@ -2230,11 +2424,18 @@ function key(event: KeyboardEvent) {
             </UiNotice>
             <ChatQuestions
               v-if="detail"
+              ref="questionCard"
+              :conversation="detail.id"
               :questions="detail.questions || []"
               :active="active"
               :suspended="suspended"
               :highlighted="typeof route.query.question === 'string' ? route.query.question : undefined"
               :read-only="readOnly"
+              :inline="!phone"
+              :writing="hasDraft || !!editing"
+              :agent="detail.agentName"
+              @place="questionPlaced = $event"
+              @release="textarea?.focus()"
             />
             <UiNotice
               v-if="noAgent"
@@ -2389,8 +2590,10 @@ function key(event: KeyboardEvent) {
             <!-- Each conversation shows its own bar: switching shows the next one at rest. -->
             <PlanBar v-if="currentPlan" :key="streamPath" :plan="currentPlan" />
             <form
+              v-show="!questionPlaced"
               ref="composerForm"
               class="chat-composer relative rounded-card border border-line bg-surface p-1 focus-within:border-focus-ring"
+              :class="{ 'z-10': centred }"
               @submit.prevent="send(editing ? editedMode : steers ? 'steer' : 'queue')"
               @dragenter.prevent="dragging++"
               @dragover.prevent
@@ -2454,7 +2657,8 @@ function key(event: KeyboardEvent) {
                     :skills="skills"
                     aria-label="Message"
                     :disabled="readOnly || noAgent"
-                    :placeholder="compactComposer ? `Message ${headerAgent}…` : readOnly || noAgent ? 'Only people with access to this agent can write here' : planRequested ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (held ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : diskWait ? 'Add a message…' : steers ? 'Message the agent while it works…' : responding ? 'Add a follow-up…' : skills.length ? 'Message your agent… Type $ for skills' : 'Message your agent…'"
+                    :placeholder="compactComposer ? `Message ${headerAgent}…` : readOnly || noAgent ? 'Only people with access to this agent can write here' : planRequested ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (held ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : diskWait ? 'Add a message…' : steers ? 'Message the agent while it works…' : responding ? 'Add a follow-up…' : skills.length ? `${centred && !detail ? 'Give a task to an agent' : 'Message your agent'}… Type $ for skills` : centred && !detail ? 'Give a task to an agent…' : 'Message your agent…'"
+                    :menu-below="centred"
                     :rows="feedShown ? 1 : 2"
                     maxlength="50000"
                     @focus="beginWriting"
@@ -2465,11 +2669,19 @@ function key(event: KeyboardEvent) {
                   />
                 </div>
                 <div class="composer-tools flex items-center justify-between gap-2 pt-2">
-                  <div class="flex min-w-0 flex-1 items-center gap-1">
+                  <div class="flex min-w-0 flex-1 items-center gap-1" :class="{ 'flex-wrap gap-y-2': centred }">
                     <AttachMenu
                       :trigger-class="iconButton"
                       :disabled="busy || readOnly || noAgent || attachments.length >= MAX_ATTACHMENTS"
                       @files="addFiles"
+                    />
+                    <ComposerTarget
+                      v-if="centred && !detail && targetReady"
+                      v-model:agent="agentId"
+                      v-model:project="projectId"
+                      :agents="agents"
+                      :projects="projects"
+                      :disabled="busy"
                     />
                     <div v-show="!compactComposer" class="contents" @click.capture="beginWriting">
                       <AssistantPicker
@@ -2563,6 +2775,42 @@ function key(event: KeyboardEvent) {
               </div>
             </form>
           </div>
+          <div v-if="centred && !detail && !noAgent" class="mx-auto w-full max-w-188 shrink-0 px-5 pb-10">
+            <div
+              v-if="pairs.length && !balanced"
+              class="flex flex-wrap items-center gap-2"
+              role="group"
+              aria-label="Recent pairs"
+            >
+              <span aria-hidden="true" class="mr-1 ml-1 text-[13px] text-muted">Recent pairs</span>
+              <button
+                v-for="pair in pairs"
+                :key="pair.key"
+                type="button"
+                class="press inline-flex h-9 max-w-full items-center gap-2 rounded-full border border-line bg-surface pr-3.5 pl-1.5 text-[13px] text-ink hover:bg-hover disabled:opacity-50"
+                :aria-label="`${pair.agentName}, ${pair.projectName || 'all projects'}`"
+                :disabled="busy"
+                @click="startWith(pair)"
+              >
+                <AgentAvatar :name="pair.agentName" :identity="pair.agentId" :size="22" />
+                <span class="truncate font-medium">{{ pair.agentName }}</span>
+                <span class="truncate text-muted">{{ pair.projectName || 'All projects' }}</span>
+              </button>
+            </div>
+            <div v-else class="flex flex-wrap gap-2" :class="{ 'justify-center': balanced }">
+              <button
+                v-for="idea in ideas"
+                :key="idea"
+                type="button"
+                class="press inline-flex h-9 items-center rounded-full border border-line bg-surface px-3.5 text-[13px] font-medium text-ink hover:bg-hover disabled:opacity-50"
+                :disabled="busy"
+                @click="startFrom(idea)"
+              >
+                {{ idea }}
+              </button>
+            </div>
+            <FilHome v-if="home && shellFil" />
+          </div>
         </section>
       </div>
     </div>
@@ -2648,9 +2896,10 @@ function key(event: KeyboardEvent) {
 @media (max-width: 640px) {
   .reading-chat .chat-header { inset-inline: 12px; top: max(6px, env(safe-area-inset-top)); }
 }
+.file-beside .chat-header { inset-inline-end: calc(var(--file-width) + 32px); }
 .chat-header {
   display: grid;
-  grid-template-columns: 44px minmax(0, 1fr) 44px;
+  grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr);
   align-items: center;
   gap: 10px;
   flex: none;
@@ -2667,10 +2916,17 @@ function key(event: KeyboardEvent) {
   transition: background .16s, color .16s;
 }
 .chat-header :deep(.chat-float:hover) { background: var(--color-hover); }
-.chat-header > button[aria-expanded=true].chat-float:not([aria-controls="workspace-sidebar"]) { background: var(--color-accent); color: var(--color-on-brand); }
+.chat-header button[aria-expanded=true].chat-float:not([aria-controls="workspace-sidebar"]) { background: var(--color-accent); color: var(--color-on-brand); }
 @media (max-width: 640px) {
  .chat-header { gap: 7px; padding-block: 8px; }
 }
+/* One scroller holds the title, the composer and what follows; short pages sit in the middle. */
+.chat-start {
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+.chat-start > :nth-child(1 of header) { margin-top: auto; }
+.chat-start > :last-child { margin-bottom: auto; }
 .round-action {
   display: grid;
   width: 40px;

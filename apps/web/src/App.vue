@@ -27,7 +27,6 @@ import {
   notify,
   ownerPage,
   refreshUsableAgents,
-  signOut,
   state,
   useWorkspaceRefresh,
 } from './api'
@@ -43,17 +42,19 @@ import {
   workspaceReturnParam,
 } from './beacon-location'
 import { useChatList } from './chat-list'
-import AccountMenu from './components/AccountMenu.vue'
+import AgentsColumn from './components/AgentsColumn.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import ConnectionSheet from './components/ConnectionSheet.vue'
 import FilColumn from './components/FilColumn.vue'
 import Icon from './components/Icon.vue'
 import InstallationHeader from './components/InstallationHeader.vue'
 import Modal from './components/Modal.vue'
+import NavRail from './components/NavRail.vue'
 import SettingsNav from './components/SettingsNav.vue'
 import ShortcutSheet from './components/ShortcutSheet.vue'
 import UiButton from './components/UiButton.vue'
 import { snoozeConversation } from './dismissals'
+import { filBadge } from './fil-home'
 import {
   filFocusedControl,
   filSearchFocused,
@@ -67,9 +68,7 @@ import {
   Check,
   Inbox,
   LoaderCircle,
-  LogOut,
   Plus,
-  Search,
   Settings,
   Zap,
 } from './icons'
@@ -104,10 +103,15 @@ import {
   phoneSettingsReturnSection,
   settingsPage,
 } from './settings-paths'
-import { modifier, typingTarget } from './shortcuts'
+import { typingTarget } from './shortcuts'
 import { filOf, filSections, filViews } from './signal'
 import { useConfigurationScroll } from './use-configuration-scroll'
-import { activateNewConversation, newComposerHash, workspaceActionsKey } from './workspace-actions'
+import {
+  activateNewConversation,
+  newComposerHash,
+  workspaceActionsKey,
+  workspaceFilKey,
+} from './workspace-actions'
 import {
   accountDraftReturnParam,
   activeWorkingDraftId,
@@ -115,6 +119,7 @@ import {
   restoreAccountDrafts,
   validAccountDraftReturn,
 } from './workspace-drafts'
+import { workspaceSection } from './workspace-section'
 
 const emit = defineEmits<{ newComposer: [] }>()
 
@@ -122,6 +127,7 @@ useAgentPortraits()
 const router = useRouter()
 const route = useRoute()
 const paletteOpen = ref(false)
+const palette = ref<InstanceType<typeof CommandPalette>>()
 watch(paletteOpen, (open) => {
   if (open)
     analytics.track('command_palette_opened')
@@ -208,8 +214,27 @@ function trackConversationPointer(event: PointerEvent) {
   pointerOutsideConversation.value = !(event.target instanceof Element && event.target.closest('main, [data-fil-key]'))
 }
 
+const phoneQuery = window.matchMedia('(width <= 640px)')
+const phone = ref(phoneQuery.matches)
+// The agent of the message being prepared on the home page of a wide window.
+const newMessageAgent = computed(() => route.path === '/' && !phone.value ? conversationView.value?.newMessageAgent : undefined)
+
 async function newConversation(text: string, keyboard: boolean, query?: LocationQueryRaw) {
-  if (!query && route.path.startsWith('/chats') && conversationView.value?.newConversation) {
+  // Until the home page's message has left, words added to it would go to the wrong conversation.
+  if (route.path === '/' && conversationView.value?.sendingFirst) {
+    notify('Your message is still being sent. Try again in a moment.')
+    return
+  }
+
+  // On the home page, words typed in the palette join the message being prepared, with its files and choices.
+  if (!query && text && newMessageAgent.value && !conversationView.value?.attempted()) {
+    closeNewComposerDialogs()
+    conversationView.value?.addWords(text)
+    await conversationView.value?.focusNewComposer()
+    return
+  }
+
+  if (!query && conversationView.value?.newConversation && (route.path.startsWith('/chats') || conversationView.value.attempted())) {
     closeNewComposerDialogs()
     return conversationView.value.newConversation(text)
   }
@@ -223,19 +248,21 @@ async function newConversation(text: string, keyboard: boolean, query?: Location
     if (!failure && text) {
       await nextTick()
       if (route.path === '/chats')
-        conversationView.value?.setDraft(text)
+        conversationView.value?.addWords(text)
     }
 
     return failure
   }
 
+  if (route.path === '/')
+    conversationView.value.forgetAttempt()
   const failure = await router.push({ path: '/chats', query })
   const duplicate = isNavigationFailure(failure, NavigationFailureType.duplicated)
   if (!failure || duplicate) {
     closeNewComposerDialogs()
     await nextTick()
     if (text && route.path === '/chats')
-      conversationView.value?.setDraft(text)
+      conversationView.value?.addWords(text)
     await conversationView.value?.focusNewComposer?.(duplicate && !!(query?.agent || query?.project))
   }
 
@@ -254,11 +281,12 @@ watch([routerReady, () => route.hash, conversationView], async ([ready, hash, vi
     await view.focusNewComposer()
 }, { flush: 'post' })
 
-// One sidebar holds the whole navigation: the installation, new work, search, Rules
-// and the Fil, with the account at its foot. The Settings mode replaces it with what equips the
-// agents and configures Cairn. Phones keep their dock with the Fil, Rules and Settings.
+// The rail holds the places of the workspace, new work, search and the account. The list beside it
+// follows the place: the Fil, or the sections of the space and of the settings, with the
+// installation at its foot. Phones keep their dock with the Fil, Rules and Settings.
 const installation = inject(installationKey, null)
 const settingsMode = computed(() => settingsPage(route.path))
+const settingsScope = computed(() => workspaceSection(route.path) === 'settings' ? 'settings' : workspaceSection(route.path) === 'agents' ? 'agents' : 'space')
 const integrations = computed(() => [
   { to: '/connections', label: 'Connections' },
   { to: '/plugins', label: 'Plugins' },
@@ -313,8 +341,6 @@ const workspaceLink = computed(() => {
 const sidebarBackLink = ref<HTMLAnchorElement>()
 const workspaceReturnFromKeyboard = ref(false)
 const pendingFilReturn = shallowRef<{ path: string, fallback: Element }>()
-const phoneQuery = window.matchMedia('(width <= 640px)')
-const phone = ref(phoneQuery.matches)
 provide(phoneLayoutKey, phone)
 const phoneFil = ref<HTMLElement>()
 const returningPhoneRow = ref<string>()
@@ -621,6 +647,11 @@ const {
 } = useConfigurationScroll(mainScroller)
 
 const filPage = computed(() => route.path === '/')
+// A window narrowed to a phone over home keeps its hidden composer, with its files and choices.
+const composerKept = ref(false)
+watch([filPage, phone], ([home, narrow], [previousHome, previousNarrow]) => {
+  composerKept.value = home && narrow && (composerKept.value || (previousHome && !previousNarrow))
+}, { flush: 'sync' })
 const filWorkspace = computed(() => filPage.value || route.path.startsWith('/chats'))
 watch(() => route.path, async () => {
   await nextTick()
@@ -644,6 +675,7 @@ const filNow = ref(Date.now())
 const filClock = window.setInterval(() => filNow.value = Date.now(), 30000)
 onBeforeUnmount(() => clearInterval(filClock))
 const fil = computed(() => filOf(chats.value, localReads, filNow.value, state.usableAgents))
+provide(workspaceFilKey, { fil, now: filNow })
 const unread = computed(() => filViews(fil.value).unread)
 const selectedFilOrigin = computed(() => conversationFilOrigin(selectedChatId.value, filSections(fil.value)))
 
@@ -693,11 +725,8 @@ watch([() => route.path, routeChatId, selectedFilOrigin, listedConversation], as
     pendingPhoneFilReturn = { id, fallback: document.activeElement }
 }, { flush: 'post' })
 
-const toRead = computed(() => unread.value.length)
-const needsYou = computed(() => 0)
-// The Fil's badge: coral when something needs the user, the accent when work only waits to be read.
-const filBadge = computed(() => needsYou.value || toRead.value)
-const filBadgeLabel = computed(() => [needsYou.value ? `${needsYou.value} need you` : '', toRead.value ? `${toRead.value} to read` : ''].filter(Boolean).join(' · '))
+// Coral while something waits for the person, the accent when work only waits to be read.
+const badge = computed(() => filBadge(fil.value))
 
 // The owner may give or remove access to agents at any time: a member's open tab follows
 // within a short delay, and at once when it comes back into view.
@@ -731,7 +760,8 @@ onBeforeUnmount(() => {
 })
 
 watch(() => route.fullPath, () => {
-  paletteOpen.value = false
+  if (!palette.value?.kept)
+    paletteOpen.value = false
 })
 watch(() => route.path, () => {
   connectionOpen.value = false
@@ -759,7 +789,7 @@ function key(event: KeyboardEvent) {
     return
   }
 
-  const dialogOpen = !!document.querySelector('dialog[open]')
+  const dialogOpen = !!document.querySelector('dialog:modal')
   if (!dialogOpen)
     scrollFromBody(event)
 
@@ -792,10 +822,14 @@ function key(event: KeyboardEvent) {
     void openNewConversation('', true, document.activeElement as HTMLElement | null)
   }
   else if (letter === 'r') {
-    const composer = document.querySelector<HTMLTextAreaElement>('.chat-composer textarea')
-    if (composer) {
+    // An open question has the composer's place.
+    const question = document.querySelector('.question-card')
+    const field = question
+      ? question.querySelector<HTMLElement>('input:checked') ?? question.querySelector<HTMLElement>('input, textarea')
+      : document.querySelector<HTMLElement>('.chat-composer textarea')
+    if (field) {
       event.preventDefault()
-      composer.focus()
+      field.focus()
     }
   }
 }
@@ -855,7 +889,7 @@ function submitSnooze() {
   <div v-if="!state.ready" class="loading-screen min-h-dvh grid place-items-center text-muted">
     Loading…
   </div>
-  <div v-else class="shell relative flex min-h-0 overflow-hidden" :class="state.installationId ? 'flex-1' : 'h-dvh'">
+  <div v-else class="shell relative flex min-h-0 overflow-hidden bg-table phone:bg-canvas" :class="state.installationId ? 'flex-1' : 'h-dvh'">
     <a
       href="#main-content"
       class="absolute top-3 left-3 z-50 rounded-lg bg-ink px-4 py-2 font-semibold text-canvas focus-visible:inset-ring-2 focus-visible:inset-ring-canvas [&:not(:focus)]:sr-only"
@@ -872,61 +906,21 @@ function submitSnooze() {
       <Icon :name="LoaderCircle" :size="12" class="animate-spin motion-reduce:animate-none" />
       Connection lost · reconnecting…
     </p>
-    <aside
-      id="workspace-sidebar"
-      class="sidebar z-30 flex w-68 shrink-0 flex-col border-r border-line bg-sidebar phone:hidden"
-      :inert="sidebarCollapsed"
-      aria-label="Sidebar"
-    >
-      <template v-if="!settingsMode">
-        <div data-fil-scroller class="flex min-h-0 flex-1 flex-col short:overflow-y-auto short:[scrollbar-width:thin] short:scroll-pb-2">
-          <div class="shrink-0 px-3.5 pb-2 pt-3.5">
-            <InstallationHeader v-if="installation?.current.value" sidebar />
-            <RouterLink
-              v-else
-              to="/"
-              class="press grid size-8 place-items-center rounded-[9px]"
-              aria-label="Cairn home"
-            >
-              <span class="cairn-app-tile size-8" aria-hidden="true" />
-            </RouterLink>
-          </div>
-          <nav class="flex shrink-0 flex-col gap-px px-2.5" aria-label="Workspace navigation">
-            <RouterLink v-slot="{ href }" to="/chats" custom>
-              <a
-                :href="href"
-                data-responsive-nav="/chats"
-                class="press mb-2 flex h-9.5 items-center gap-2 rounded-xl border border-line bg-variant px-3 text-[13.5px] font-semibold text-ink hover:bg-hover focus-visible:inset-ring-2 focus-visible:inset-ring-accent"
-                @click="followNewConversation"
-              >
-                <Icon :name="Plus" :size="17" />New conversation<kbd aria-hidden="true" class="keycap ml-auto border-line! bg-transparent! text-muted!">C</kbd>
-              </a>
-            </RouterLink>
-            <button
-              type="button"
-              class="sidebar-item"
-              aria-label="Search workspace"
-              data-responsive-nav="workspace-search"
-              @click="paletteOpen = true"
-            >
-              <Icon :name="Search" :size="16" />Search<kbd class="keycap ml-auto">{{ modifier }} K</kbd>
-            </button>
-            <RouterLink
-              v-slot="{ href, navigate }"
-              to="/rules"
-              custom
-            >
-              <a
-                :href="href"
-                class="sidebar-item"
-                :class="{ 'sidebar-item-current': route.path.startsWith('/rules') }"
-                :aria-current="route.path.startsWith('/rules') ? 'page' : undefined"
-                data-responsive-nav="/rules"
-                @click="followWorkspacePage($event, navigate, '/rules')"
-              ><Icon :name="Zap" :size="16" />Rules</a>
-            </RouterLink>
-          </nav>
-          <div class="mx-3.5 mt-2.5 shrink-0 border-t border-line" />
+    <!-- The rail and the list rest on the table; the page beside them is a sheet laid on it. -->
+    <aside class="sidebar z-30 flex min-h-0 shrink-0 phone:hidden" aria-label="Sidebar">
+      <NavRail
+        :disabled="navigationDisabled"
+        :badge="badge.count"
+        :badge-label="badge.label"
+        :urgent="badge.urgent"
+        @shortcuts="shortcutsOpen = true"
+      />
+      <div
+        id="workspace-sidebar"
+        class="list-column flex min-h-0 w-76 shrink-0 flex-col max-[1400px]:w-68 max-[1000px]:w-59"
+        :inert="sidebarCollapsed"
+      >
+        <div v-if="!settingsMode" data-fil-scroller class="flex min-h-0 flex-1 flex-col short:overflow-y-auto short:[scrollbar-width:thin] short:scroll-pb-2">
           <FilColumn
             v-if="!phone"
             class="min-h-0 flex-1 short:h-auto short:flex-none"
@@ -938,91 +932,70 @@ function submitSnooze() {
             :pointer-outside-conversation="pointerOutsideConversation"
           />
         </div>
-      </template>
-      <template v-else>
-        <a
-          v-if="backToWorkspaceUrl"
-          ref="sidebarBackLink"
-          :href="backToWorkspaceUrl"
-          data-responsive-nav="back-to-cairn"
-          class="mx-2.5 mt-3.5 flex h-9 items-center gap-2 rounded-lg px-2 text-[13.5px] font-semibold text-muted hover:bg-hover hover:text-ink"
-          :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
-          :aria-disabled="navigationDisabled ? 'true' : undefined"
-          :tabindex="navigationDisabled ? -1 : undefined"
-          @click="followBackToWorkspace"
-        >
-          <Icon :name="ArrowLeft" :size="16" />Back to Cairn
-        </a>
-        <RouterLink
-          v-else
-          v-slot="{ navigate }"
-          :to="workspacePath"
-          custom
-        >
-          <a
-            ref="sidebarBackLink"
-            :href="workspaceLink"
-            data-responsive-nav="back-to-cairn"
-            class="mx-2.5 mt-3.5 flex h-9 items-center gap-2 rounded-lg px-2 text-[13.5px] font-semibold text-muted hover:bg-hover hover:text-ink"
-            :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
-            :aria-disabled="navigationDisabled ? 'true' : undefined"
-            :tabindex="navigationDisabled ? -1 : undefined"
-            @click="returnToWorkspace($event, navigate)"
-          >
-            <Icon :name="ArrowLeft" :size="16" />Back to Cairn
-          </a>
-        </RouterLink>
-        <p class="px-4.5 pb-3 pt-3 font-heading text-xl font-extrabold tracking-tight text-ink">
-          Settings
-        </p>
-        <SettingsNav :disabled="navigationDisabled" class="min-h-0 flex-1 overflow-y-auto px-2.5 pb-4 [scrollbar-width:thin]" />
-      </template>
-      <footer class="flex items-center gap-1 border-t border-line px-2.5 py-2">
-        <AccountMenu
-          v-if="installation?.current.value"
-          :email="installation.current.value.email"
-          :disabled="installation.current.value.disabled"
-          responsive-nav
-          labelled
-          shortcuts
-          @settings="installation.accountSettings"
-          @sign-out="installation.signOut()"
-          @shortcuts="shortcutsOpen = true"
-        />
-        <button
-          v-else
-          type="button"
-          class="flex h-9 flex-1 items-center gap-2 rounded-lg px-2 text-[13px] text-muted hover:bg-coral-soft hover:text-coral"
-          :disabled="state.signingOut"
-          @click="signOut"
-        >
-          <Icon :name="LogOut" :size="16" />Sign out
-        </button>
-        <RouterLink v-slot="{ href, navigate }" to="/settings" custom>
-          <a
-            :href="href"
-            class="grid size-9 shrink-0 place-items-center rounded-lg text-muted hover:bg-hover hover:text-ink"
-            :class="{ 'bg-hover text-ink!': settingsMode, 'pointer-events-none opacity-50': navigationDisabled }"
-            aria-label="Settings"
-            :aria-current="settingsMode ? 'page' : undefined"
-            :aria-disabled="navigationDisabled ? 'true' : undefined"
-            :tabindex="navigationDisabled ? -1 : undefined"
-            data-tip="Settings"
-            data-kbd="G S"
-            data-side="top"
-            data-responsive-nav="/settings"
-            @click="followSettings($event, navigate)"
-          >
-            <Icon :name="Settings" :size="18" />
-          </a>
-        </RouterLink>
-      </footer>
+        <template v-else>
+          <div class="flex min-h-15.5 shrink-0 items-center gap-1 px-3 pt-2">
+            <a
+              v-if="backToWorkspaceUrl"
+              ref="sidebarBackLink"
+              :href="backToWorkspaceUrl"
+              class="list-back"
+              :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
+              data-responsive-nav="back-to-cairn"
+              aria-label="Back to Cairn"
+              title="Back to Cairn"
+              :aria-disabled="navigationDisabled ? 'true' : undefined"
+              :tabindex="navigationDisabled ? -1 : undefined"
+              @click="followBackToWorkspace"
+            >
+              <Icon :name="ArrowLeft" :size="18" />
+            </a>
+            <RouterLink
+              v-else
+              v-slot="{ navigate }"
+              :to="workspacePath"
+              custom
+            >
+              <a
+                ref="sidebarBackLink"
+                :href="workspaceLink"
+                class="list-back"
+                :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
+                data-responsive-nav="back-to-cairn"
+                aria-label="Back to Cairn"
+                title="Back to Cairn"
+                :aria-disabled="navigationDisabled ? 'true' : undefined"
+                :tabindex="navigationDisabled ? -1 : undefined"
+                @click="returnToWorkspace($event, navigate)"
+              >
+                <Icon :name="ArrowLeft" :size="18" />
+              </a>
+            </RouterLink>
+            <p class="font-heading text-[21px] font-bold tracking-tight text-ink">
+              {{ { agents: 'Agents', space: 'Space', settings: 'Settings' }[settingsScope] }}
+            </p>
+          </div>
+          <AgentsColumn
+            v-if="settingsScope === 'agents'"
+            :fil="fil"
+            :disabled="navigationDisabled"
+            class="min-h-0 flex-1 overflow-y-auto px-3 pt-1 pb-4 [scrollbar-width:thin]"
+          />
+          <SettingsNav
+            v-else
+            :scope="settingsScope"
+            :disabled="navigationDisabled"
+            class="min-h-0 flex-1 overflow-y-auto px-3 pt-1 pb-4 [scrollbar-width:thin]"
+          />
+        </template>
+        <InstallationHeader v-if="installation?.current.value" sidebar class="shrink-0 px-5 pt-1 pb-3.5" />
+      </div>
     </aside>
     <main
       id="main-content"
       ref="mainLandmark"
       tabindex="-1"
-      class="flex min-h-0 min-w-0 flex-1 flex-col"
+      class="sheet relative m-2.5 ml-0 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[22px] bg-canvas phone:m-0 phone:rounded-none"
+      :class="{ 'ml-2.5!': sidebarCollapsed }"
       @touchstart.capture.passive="touchConfigurationScrollport"
       @touchend.capture="finishConfigurationScrollportTouch"
       @touchcancel.capture="finishConfigurationScrollportTouch"
@@ -1069,7 +1042,7 @@ function submitSnooze() {
         >
           <a
             :href="href"
-            class="mb-2 inline-flex min-h-11 items-center gap-1.5 rounded-lg text-sm text-muted hover:text-ink"
+            class="mb-2 hidden min-h-11 items-center gap-1.5 rounded-lg text-sm text-muted hover:text-ink phone:inline-flex"
             @click="backFromIntegrations($event, navigate)"
           ><Icon :name="ArrowLeft" :size="16" />Back to settings</a>
         </RouterLink>
@@ -1087,7 +1060,13 @@ function submitSnooze() {
         </nav>
         <!-- Chats and the Fil stay mounted between what they open so switching swaps content in place. -->
         <RouterView v-if="state.installationRole === 'owner' || !ownerPage(route.path)" v-slot="{ Component }">
-          <component :is="Component" ref="conversationView" :key="route.path.startsWith('/chats/') ? '/chats' : filPage ? '/' : route.path">
+          <!-- The phone's home is the Fil alone; wide windows keep one composer from home into the conversation. -->
+          <component
+            :is="Component"
+            v-if="!filPage || !phone || composerKept"
+            ref="conversationView"
+            :key="filWorkspace ? '/chats' : route.path"
+          >
             <template #account>
               <slot name="settings-account" />
             </template>
@@ -1132,7 +1111,7 @@ function submitSnooze() {
           :aria-current="place === index ? 'page' : undefined"
           :aria-disabled="navigationDisabled ? 'true' : undefined"
           :tabindex="navigationDisabled ? -1 : undefined"
-          :aria-description="index === 0 && filBadge ? filBadgeLabel : undefined"
+          :aria-description="index === 0 && badge.count ? badge.label : undefined"
           :data-responsive-nav="item.to"
           @click="(event) => {
             if (item.to === '/settings') {
@@ -1160,11 +1139,11 @@ function submitSnooze() {
             <Icon :name="item.icon" :size="20" />
             <span class="text-[10.5px] font-semibold">{{ item.label }}</span>
             <span
-              v-if="index === 0 && filBadge"
+              v-if="index === 0 && badge.count"
               class="absolute -right-3 -top-1.5 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[10px] font-bold"
-              :class="needsYou ? 'bg-coral text-white' : 'bg-accent text-surface'"
+              :class="badge.urgent ? 'bg-danger text-on-danger' : 'bg-accent text-on-brand'"
               aria-hidden="true"
-            >{{ filBadge }}</span>
+            >{{ badge.count }}</span>
           </span>
         </a>
       </RouterLink>
@@ -1185,7 +1164,7 @@ function submitSnooze() {
     </nav>
     <Transition name="signal-pop">
       <p v-if="chordHint" class="fixed bottom-6 left-1/2 z-40 m-0 flex -translate-x-1/2 items-center gap-2 rounded-full bg-bubble px-4 py-2 text-xs font-semibold text-on-bubble shadow-lift" role="status">
-        <kbd class="keycap">G</kbd> then <kbd class="keycap">F</kbd> Fil · <kbd class="keycap">R</kbd> Rules · <kbd class="keycap">S</kbd> Settings
+        <kbd class="keycap">G</kbd> then <kbd class="keycap">F</kbd> Fil · <kbd class="keycap">A</kbd> Agents · <kbd class="keycap">R</kbd> Rules · <kbd class="keycap">P</kbd> Space · <kbd class="keycap">S</kbd> Settings
       </p>
     </Transition>
   </div>
@@ -1196,7 +1175,10 @@ function submitSnooze() {
   </Transition>
   <CommandPalette
     v-if="paletteOpen"
+    ref="palette"
     :unread="unread"
+    :agent-id="newMessageAgent"
+    :sending="route.path === '/' && conversationView?.sendingFirst"
     @close="closePalette"
     @shortcuts="openShortcuts"
     @navigate="navigateWorkspace"
@@ -1222,20 +1204,26 @@ function submitSnooze() {
 
 <style scoped>
 .dock-pill { transition: transform 0.36s var(--ease-spring); }
-.sidebar[inert] {
+/* Focus mode keeps the rail and lets the sheet take the list's place. */
+.sidebar { --list-width: 304px; }
+@media (width < 1400px) { .sidebar { --list-width: 272px; } }
+@media (width < 1000px) { .sidebar { --list-width: 236px; } }
+.list-column[inert] {
   visibility: hidden;
-  margin-left: -272px;
+  opacity: 0;
+  margin-right: calc(-1 * var(--list-width));
 }
 
+.sheet { box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-line) 70%, transparent), var(--shadow-lift); }
+
 @media (width > 640px) and (prefers-reduced-motion: no-preference) {
-  .sidebar {
-    transition: margin-left 220ms var(--ease-signal), visibility 220ms;
+  .list-column {
+    transition: margin-right 220ms var(--ease-signal), opacity 160ms, visibility 220ms;
   }
 }
 
-.sidebar-item { display: flex; height: 2rem; align-items: center; gap: 0.625rem; border-radius: 0.5rem; padding-inline: 0.5rem; font-size: 13.5px; font-weight: 500; color: var(--color-muted); transition: color 0.15s, background-color 0.15s; }
-.sidebar-item:hover { background: var(--color-hover); color: var(--color-ink); }
-.sidebar-item-current { background: var(--color-surface); color: var(--color-ink); font-weight: 600; box-shadow: var(--shadow-arcade); }
+.list-back { display: grid; width: 34px; height: 34px; flex-shrink: 0; place-items: center; border-radius: 11px; color: var(--color-muted); }
+.list-back:hover { background: var(--color-table-hover); color: var(--color-ink); }
 /* Each place rises in as it opens. */
 .page:not(.page-fil):not(.page-chat) > :deep(*) { animation: page-in 0.32s var(--ease-signal) both; }
 @keyframes page-in { from { transform: translateY(6px); } }

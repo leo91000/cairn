@@ -96,13 +96,15 @@ class ScopeTransitionTest {
         }
     }
 
+    @Volatile private var duringLogout: () -> Unit = {}
+
     private fun respond(chain: Interceptor.Chain): Response {
         val request = chain.request()
         val path = request.url.encodedPath
         val status =
             when (path) {
                 "/api/account/session" -> accountSessionStatus
-                "/api/account/logout" -> 503
+                "/api/account/logout" -> 503.also { duringLogout() }
                 else -> 200
             }
         val body =
@@ -327,6 +329,25 @@ class ScopeTransitionTest {
             vm.historyCache.generation > generation && !cachedFile.exists() && values.isEmpty()
         }
         assertStorageCleared(generation)
+    }
+
+    @Test
+    fun nothingShownWhileSigningOutOutlivesTheSession() {
+        seed()
+        val manager = application.getSystemService(android.app.NotificationManager::class.java)
+        duringLogout = {
+            // What a followed conversation could still say while the server answers.
+            manager.createNotificationChannel(android.app.NotificationChannel("late", "Late", 3))
+            manager.notify(
+                1,
+                android.app.Notification.Builder(application, "late")
+                    .setSmallIcon(build.cairn.app.R.drawable.ic_cairn_monochrome)
+                    .build(),
+            )
+            assertEquals(1, manager.activeNotifications.size)
+        }
+        action { runCatching { vm.logout() } }
+        assertEquals(0, manager.activeNotifications.size)
     }
 
     @Test

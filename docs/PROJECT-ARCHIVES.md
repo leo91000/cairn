@@ -2,16 +2,19 @@
 
 Native conversations can initialize their private ext4 filesystem from a cached
 ZIP.
-The manager checks remote project branches every minute. Background builds
+The manager checks remote project branches every minute, and a GitHub push
+[prepares its project sooner](#preparing-a-pushed-revision). Background builds
 can replace obsolete versions but never evict a current project ZIP to warm a
 different project. When a complete archive cannot fit, the manager retains its
 descriptor as a size estimate. It retries when space opens up or the revision,
 origin or project key changes. If encoding hits a hard limit, the worker
 remembers that version until the remote changes or the worker restarts.
 Only resident ZIPs enter the catalog. Foreground
-requests can still evict other projects to meet demand. Nodes learn about
-complete, authorized versions through their existing heartbeat and preload them
-over their authenticated outbound connection. This is background distribution,
+requests can still evict other projects to meet demand. Nodes read the complete
+versions they are authorized to hold every 30 seconds, and as soon as a heartbeat
+reply shows a new `projectCatalogGeneration`. The manager changes it when a check
+finds that a project offers another archive, or none. They preload them over their
+authenticated outbound connection. This is background distribution,
 not a new inbound port or an agent-visible filesystem share.
 
 Each version identifies the registered project configuration, source commit,
@@ -113,6 +116,41 @@ appears. The priority locks are visible across the connector and controller
 processes. Cancellation discards the incomplete download before releasing its
 locks. Heartbeat and lease renewal do not await downloads.
 
+## Preparing a pushed revision
+
+A signed `push` accepted from [a watched GitHub repository](PLUGINS.md) asks the
+manager to look at the registered projects whose origin and base branch it names.
+Other branches, tags, repositories, local projects, stale webhook configurations
+and repeated delivery IDs ask nothing.
+
+The event only says that a remote may have moved. Its commit IDs are not used. The
+manager resolves the branch itself, with the credentials the project's agents have
+at that time, so a late or reordered delivery cannot bring back an older commit.
+This also applies to the archive built: the manager asks the remote and checks its
+own access again before publishing. If the branch or origin moved during the build,
+the build is discarded and the project is looked at again. If the project, the agent
+or its access changed, the build is discarded and the next pass starts over. A
+conversation that resolved the branch before the push can publish its older revision
+later, so the manager also looks again after it prepares a request. Capacity,
+eviction and node authorization are those of every background build.
+
+One worker serves these requests and the minute's pass, one project at a time.
+Requests go first, but a running pass keeps every other turn. Pushes that arrive
+while a project waits join its request. After each answer the project rests for
+three times what the work took, from 5 seconds to 1 minute, and for 1 minute when
+the archive was too large or had no room. A branch that moves faster than its
+archive can be built has no prepared version until it settles.
+
+Requests stay in memory. A restart, a lost delivery or an installation without
+webhooks waits for the next pass. The `project_archive_refresh` event of the
+`cairn_performance` target reports each publication, whether a request or a pass
+caused it, the time it waited and the time it took.
+
+`crates/installation/tests/project_archive_push.rs` holds the measurements, which
+run signed deliveries through the production route, worker and Git commands against
+a local remote: `measure_push_to_ready`, `measure_push_burst` and
+`measure_start_after_push`.
+
 ## Starting without a manager checkout
 
 A native node extracts the archive itself, so the manager does not. When the
@@ -153,6 +191,67 @@ The remote revision lookup and its authorization checks remain on every start. T
 run's private home, which needs no project files, is prepared during that lookup.
 A lookup result is not reused between starts: only the remote can confirm that the
 current Git credentials still have access.
+
+## Plans of resumed conversations
+
+The cache keeps one revision per project: the latest one. A conversation that
+kept its tree while the branch moved on needs an older revision, which the manager
+would have to pack again. A node whose private disk finished its initialization
+never reads that archive.
+
+A native node therefore sends `deferArchives: true` with its plan request. The
+manager offers pinned and published archives as usual. When one is missing, it
+answers `archivesDeferred: true` without packing anything or waiting for the cache
+mutation lock:
+
+- a node with an initialized disk requests its seed with `projectsRetained: true`.
+  It gets the home and configuration but no project files, and the manager neither
+  packs nor expands the project;
+- any other node, including one interrupted while extracting, requests the complete
+  plan and gets the archives, files or error it would have had at once.
+
+A node with an initialized disk also sends `projectsRetained: true` when archives
+were offered, so the manager does not pack again if the branch moves between the
+two requests.
+
+The node checks its disk again while it owns the staging fence. If the disk is
+gone by the time the controller starts an attempt staged without archives, the
+controller refuses the plan instead of starting from empty project directories.
+
+Every request passes the same authorization checks. A node that sends no
+`deferArchives`, or a manager that ignores it, keeps the earlier behavior.
+
+### Finding where a plan request spent its time
+
+Both sides emit one `cairn_performance` report per launch plan request. `outcome` is
+`served`, `refused` or `abandoned` on the manager and `received`, `failed` or
+`abandoned` on the node; `phase` names the last step. `status` is the HTTP status, so
+a node report that `failed` without one got no answer: the connection failed, or the
+request timed out, which `elapsed_ms` shows. Reports share the attempt ID. A start on
+a new disk whose archive is not ready makes two requests: `defer_archives` is true
+for the first and false for the second. Reports are best effort, and
+`dropped_reports_total` counts the lost ones. They hold durations, sizes and fixed
+names, never paths, URLs, tokens or plan contents.
+
+The manager reports nothing for credential refreshes during a run, nor before it has
+read the request and confirmed the node's identity. A node that gives up during that
+time leaves only its own report, abandoned in `response_headers`.
+
+| Report | Fields | Tells apart |
+| --- | --- | --- |
+| `node_plan_manager` | `request_body`, `encode` | reading the request, building the answer |
+| | `authentication`, `authorization`, `wait_authorization` | database and its queue |
+| | `runner_plan`, `credential_files` | the manager's disk |
+| | `archive_lookup` | archive index, Git origin |
+| | `archive_queue` | waiting for another archive |
+| | `archive_space`, `archive_pack`, `archive_verify`, `archive_publish` | building this archive |
+| | `archives` | `offered`, `deferred`, `files` (sent instead), `unavailable` (but required), `pending` (still being looked up or built) or `none` (not considered) |
+| `node_plan_request` | `manager_ms`, `outside_manager_ms` | manager work, or connection and transport |
+| | `response_body`, `decode`, `received_bytes` | download and parsing |
+
+The manager returns its own time in `x-cairn-plan-manager-ms`, with refusals too
+once it has confirmed the node's identity. Without that header, as from an older
+manager, the node omits `manager_ms` and `outside_manager_ms`.
 
 ## Storage and recovery
 
@@ -238,6 +337,23 @@ TMPDIR="$HOME/.cache/cairn-archive-measurement" pnpm test:backend --release \
 It reports a miss, hits, four concurrent hits and an on-demand expansion with their
 elapsed time, process CPU and bytes written. The Git remote is a local directory, so
 the network part of the revision lookup is not included.
+
+Plan retrieval is measured over loopback HTTP through the production routes, with
+four projects of 4,700 files:
+
+```sh
+mkdir -p "$HOME/.cache/cairn-archive-measurement"
+TMPDIR="$HOME/.cache/cairn-archive-measurement" pnpm test:backend --release \
+  -p cairn-installation --lib measure_plan_retrieval -- --ignored --nocapture
+```
+
+`CAIRN_PLAN_SAMPLES` (30) and `CAIRN_PLAN_FILES` (4,700) change its size. It reports
+the plan and seed latency distribution, process CPU including Git, bytes written,
+peak memory and response bytes for pinned, cached and superseded archives, a busy
+host, a new disk and four conversations resuming at once. CPU and writes are omitted
+for the busy host, whose load runs in the same process. The requests follow the
+node's protocol without its staging. To compare with an earlier revision, copy
+`nodes/plan_measurements.rs` and its `mod` line there.
 
 Native nodes can also prepare [local disk bases](NATIVE-BASES.md) from verified
 ZIPs to avoid expanding the same project for each new conversation.

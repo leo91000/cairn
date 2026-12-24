@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import build.cairn.app.analytics.Analytics
 import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -150,4 +151,13 @@ class KeystoreSessionVault(context: Context) : SessionVault {
             throw e
         }
     }
+}
+
+/**
+ * Work outside the app, such as a push or an answer from a notification, may be alone in its
+ * process: every request it sends says whether the person refused measurement.
+ */
+internal suspend fun applyAnalyticsChoice(context: Context) {
+    if (!Analytics.client.isConfigured)
+        Analytics.setEnabled(Preferences(context).analyticsEnabled.first(), recordChange = false)
 }

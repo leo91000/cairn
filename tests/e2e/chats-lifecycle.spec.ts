@@ -19,7 +19,9 @@ import {
   workspacePath,
 } from './fixtures'
 import {
+  chooseTarget,
   expectClearScrollEdge,
+  expectTarget,
   filList,
   showWholeFil,
   sidebar,
@@ -143,6 +145,8 @@ test('desktop sidebar toggles in place and the floating panel keeps the scrollba
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const sidebar = page.getByRole('complementary', { name: 'Sidebar', exact: true })
+  const list = page.locator('#workspace-sidebar')
+  const rail = page.getByRole('navigation', { name: 'Workspace navigation' })
   const left = page.locator('[aria-controls="workspace-sidebar"]')
   const right = page.getByRole('button', { name: 'Conversation panel', exact: true })
   const panel = page.getByRole('complementary', { name: 'Conversation panel', exact: true })
@@ -150,13 +154,16 @@ test('desktop sidebar toggles in place and the floating panel keeps the scrollba
   await draft.fill('Keep this draft')
   await left.press('Enter')
   await expect(left).toHaveAttribute('aria-expanded', 'false')
-  await expect(sidebar).toBeHidden()
-  await expect.poll(async () => (await left.boundingBox())!.x).toBe(24)
+  // The list folds away; the rail stays within reach.
+  await expect(list).toBeHidden()
+  await expect(rail).toBeInViewport({ ratio: 1 })
+  await expect.poll(async () => (await left.boundingBox())!.x).toBeLessThan(130)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(left).toBeFocused()
   await left.press('Enter')
   await expect(sidebar).toBeInViewport({ ratio: 1 })
   await expect(left).toHaveAttribute('aria-expanded', 'true')
+  await list.evaluate(el => Promise.allSettled(el.getAnimations().map(a => a.finished)))
   await expect(draft).toHaveValue('Keep this draft')
 
   const feed = page.getByRole('region', { name: 'Activity output' })
@@ -176,7 +183,7 @@ test('desktop sidebar toggles in place and the floating panel keeps the scrollba
   await expect(feed.locator('.activity-conversation:not(.defer-layout)')).toBeAttached()
   for (const width of [1920, 1640, 1280]) {
     await page.setViewportSize({ width, height: 900 })
-    await expect.poll(async () => (await geometry()).scrollbar).toBe(width - 4)
+    await expect.poll(async () => (await geometry()).scrollbar).toBe(width - 14)
     const before = await geometry()
     await right.click()
     await expect(panel).toBeVisible()
@@ -212,8 +219,11 @@ test('the new conversation chooser keeps its scrollbar clear of the panel', asyn
   await page.setViewportSize({ width: 1440, height: 520 })
   await page.goto(workspacePath('/chats'))
   await authenticateWorkspace(page)
-  const chooser = page.locator('.chat-chooser')
-  await expect(chooser.getByRole('group', { name: 'Agent', exact: true })).toBeVisible()
+  // A tall composer makes the start page outgrow a short window that still has room for the panel.
+  await page.addStyleTag({ content: '.chat-start .chat-composer { min-height: 480px }' })
+  const chooser = page.locator('.chat-start')
+  await expect(chooser.getByRole('button', { name: /^Agent: / })).toBeVisible()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('A long first message\n'.repeat(12))
   await expect.poll(() => chooser.evaluate(el => el.scrollHeight - el.clientHeight)).toBeGreaterThan(0)
   const edge = () => chooser.evaluate(el => el.getBoundingClientRect().right)
   const before = await edge()
@@ -369,7 +379,7 @@ test('starting a conversation from the command palette focuses its composer', as
   await page.goto(workspacePath(`/chats/${chat.slug}`))
   await expect(composer).toHaveValue('Draft in an existing conversation')
 
-  const { action } = await openChatDetails(page, 'actions')
+  const { action } = await openChatDetails(page)
   await action('Delete conversation').click()
   const confirmation = page.getByRole('dialog', { name: 'Delete conversation?', exact: true })
   const keepConversation = confirmation.getByRole('button', { name: 'Keep conversation', exact: true })
@@ -402,8 +412,8 @@ test('changing agents while projects load clears a project outside the new agent
   try {
     await page.goto(workspacePath(`/chats?project=${project.id}`))
     await authenticateWorkspace(page)
-    await page.getByRole('radio', { name: agent.name, exact: true }).check()
-    await expect(page.getByRole('radio', { name: 'All authorized projects', exact: true })).toBeChecked()
+    await chooseTarget(page, 'Agent', agent.name)
+    await expectTarget(page, 'Project', 'All projects')
   }
   finally {
     release.resolve()
@@ -416,7 +426,7 @@ test('explicit conversation links and agent commands focus the composer', async 
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
-  const newConversation = page.getByRole('region', { name: 'Reading pane', exact: true }).getByRole('link', { name: /New conversation/ })
+  const newConversation = page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'New conversation', exact: true })
   await newConversation.click()
   await expect(page).toHaveURL(workspacePath('/chats'))
   await expect(composer).toBeFocused()
@@ -428,7 +438,7 @@ test('explicit conversation links and agent commands focus the composer', async 
   await palette.getByRole('option', { name: `New conversation with ${agent.name}`, exact: true }).click()
   await expect(page).toHaveURL(workspacePath(`/chats?agent=${agent.id}`))
   await expect(composer).toBeFocused()
-  await expect(page.getByRole('radio', { name: agent.name, exact: true })).toBeChecked()
+  await expectTarget(page, 'Agent', agent.name)
   await expect(composer).toHaveValue('')
   await page.goBack()
   await expect(page).toHaveURL(workspacePath('/chats'))
@@ -436,7 +446,7 @@ test('explicit conversation links and agent commands focus the composer', async 
 
   const agentEditor = workspacePath(`/agents/${agent.id}?section=identity`)
   await page.goto(workspacePath('/agents'))
-  await page.getByRole('link', { name: agent.name, exact: true }).click()
+  await page.getByRole('main').getByRole('link', { name: agent.name, exact: true }).click()
   await page.getByRole('navigation', { name: 'Agent sections', exact: true }).getByRole('link', { name: /^Identity/ }).click()
   await expect(page).toHaveURL(agentEditor)
   const startChat = page.getByRole('link', { name: 'Chat with this agent', exact: true })
@@ -499,20 +509,15 @@ test('compact mobile toolbar keeps details and workspace controls accessible', a
     await trigger.click()
     await expect(panel.getByRole('button', { name: 'Share conversation' })).toBeVisible()
     await expect(panel.getByRole('button', { name: 'Open activity fullscreen' })).toHaveCount(0)
-    const actions = panel.getByRole('button', { name: 'Actions', exact: true })
-    await actions.press('Enter')
-    await expect(panel.getByRole('button', { name: 'Share conversation' })).toBeHidden()
     const remove = panel.getByRole('button', { name: 'Delete conversation' })
     await remove.focus()
     await expect(remove).toBeInViewport()
-    await page.keyboard.press('Escape')
-    await expect(actions).toBeFocused()
     await page.keyboard.press('Escape')
     await expect(panel).toBeHidden()
     await expect(trigger).toBeFocused()
   }
 
-  await (await openChatDetails(page, 'actions')).action('Connection').click()
+  await (await openChatDetails(page)).action('Connection').click()
   const connectionSheet = page.getByRole('dialog', { name: 'Connection', exact: true })
   await expect(connectionSheet).toBeVisible()
   await page.setViewportSize({ width: 390, height: 844 })
@@ -522,7 +527,7 @@ test('compact mobile toolbar keeps details and workspace controls accessible', a
   await openPhoneConversations(page)
   await page.getByRole('button', { name: 'New conversation', exact: true }).click()
   await expect(page).toHaveURL(workspacePath('/chats'))
-  const { action } = await openChatDetails(page, 'actions')
+  const { action } = await openChatDetails(page)
   await expect(action('Connection')).toBeVisible()
   await expect(action('Open activity fullscreen')).toHaveCount(0)
   await closeChatDetails(page)
@@ -616,7 +621,7 @@ test('phone headers carry the installation, its route and the conversation conne
   await expect(header.getByRole('button', { name: 'Conversation panel', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'New chat', exact: true })).toBeHidden()
   await expectSingleScroll(page)
-  await (await openChatDetails(page, 'actions')).action('Connection').click()
+  await (await openChatDetails(page)).action('Connection').click()
   await expect(connection.getByText('Agent · project', { exact: true })).toBeVisible()
   await connection.getByRole('button', { name: 'Close dialog', exact: true }).click()
   await expect(connection).toHaveCount(0)
@@ -708,6 +713,10 @@ test('ordinary sends and steering stay in the transcript while only follow-ups q
   await expect(composer).toHaveValue('A follow-up for the next reply')
   await expect(page.getByTestId('conversation-queue')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Resume', exact: true })).toHaveCount(0)
+  // The panel does not offer to run the stopped turn again either.
+  const { details } = await openChatDetails(page)
+  await expect(details.getByRole('button', { name: /^(Resume|Pause) the queue$/ })).toHaveCount(0)
+  await closeChatDetails(page)
   await page.screenshot({ path: test.info().outputPath('returned-message-mobile.png'), animations: 'disabled' })
   await composer.fill('Send this after stopping')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
@@ -926,11 +935,23 @@ test('withdraws an obsolete question without sending an answer on desktop and mo
     await page.setViewportSize({ width, height: 844 })
     await page.goto(workspacePath(`/chats/${chat.id}`))
     await authenticateWorkspace(page)
-    await expect(page.getByRole('button', { name: 'Answer pending questions' })).toBeVisible()
-    await page.getByRole('button', { name: 'Answer', exact: true }).click()
+    // Desktop puts the question in the composer's place; a phone opens it as a sheet.
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    const card = page.getByRole('form', { name: 'Main agent asks' })
+    if (width === 1440) {
+      await expect(card).toBeVisible()
+      await expect(composer).toBeHidden()
+    }
+    else {
+      await expect(page.getByRole('button', { name: 'Answer pending questions' })).toBeVisible()
+      await page.getByRole('button', { name: 'Answer', exact: true }).click()
+    }
+
     await expect(page.getByRole('button', { name: 'Send answer', exact: true })).toBeDisabled()
     await page.getByRole('button', { name: 'No longer needed', exact: true }).click()
+    await expect(card).toHaveCount(0)
     await expect(page.getByRole('dialog')).not.toBeVisible()
+    await expect(composer).toBeVisible()
     await expect(page.getByRole('button', { name: 'Answer pending questions' })).not.toBeVisible()
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
     const detail = await workspace.api(`/api/chats/${chat.id}`)
@@ -959,7 +980,7 @@ test('answers in-flight questions with choices or free text on desktop and mobil
   await expectSingleScroll(page)
   await page.screenshot({ path: test.info().outputPath('questions-chat-desktop.png'), animations: 'disabled' })
   await page.getByRole('button', { name: 'Answer', exact: true }).click()
-  await expect(page.getByText('Continue the conversation', { exact: true })).toBeVisible()
+  await expect(page.getByRole('form', { name: 'Main agent asks' }).getByText('How should we introduce the new navigation?', { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Send answer', exact: true })).toBeDisabled()
   await expect(page.getByRole('checkbox').first()).not.toBeChecked()
   await expectSingleScroll(page)
@@ -970,9 +991,13 @@ test('answers in-flight questions with choices or free text on desktop and mobil
   await page.getByRole('checkbox', { name: /Android/ }).check()
   await expect(page.getByRole('button', { name: 'Send answer', exact: true })).toBeEnabled()
   await page.getByRole('button', { name: 'Answer later' }).click()
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible()
   await page.reload()
-  await expect(page.getByRole('button', { name: 'Answer pending questions' })).toBeVisible()
+  await expect(page.getByRole('form', { name: 'Main agent asks' })).toBeVisible()
+  // The question nobody touched goes back to its banner when the window becomes a phone.
   await page.setViewportSize({ width: 390, height: 844 })
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Answer pending questions' })).toBeVisible()
   await page.getByRole('button', { name: 'Answer', exact: true }).click()
   await expect(page.getByRole('navigation', { name: 'Workspace navigation' })).toBeHidden()
   await expectSingleScroll(page)
@@ -992,7 +1017,7 @@ test('answers in-flight questions with choices or free text on desktop and mobil
   await expectChatReady(page)
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(workspacePath('/settings/account'))
-  await expect(page.getByRole('heading', { name: 'Question notifications' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Agent notifications' })).toBeVisible()
   await page.screenshot({ path: test.info().outputPath('notifications-mobile.png'), animations: 'disabled' })
 })
 
@@ -1001,11 +1026,11 @@ test('installation push registration is removed in favor of the beacon account',
   await page.goto(workspacePath('/chats'))
   await authenticateWorkspace(page)
   // Notifications belong to the account, not to a conversation: its menu no longer links them.
-  const { details } = await openChatDetails(page, 'actions')
+  const { details } = await openChatDetails(page)
   await expect(details.getByTestId('panel-actions').getByRole('button')).toHaveText(['Connection'])
   await page.keyboard.press('Escape')
   await page.goto(workspacePath('/settings/account'))
-  await expect(page.getByText('Know when your agent needs your input, across all your installations, even with the app closed. Question content stays private.')).toBeVisible()
+  await expect(page.getByText('Know when your agent asks you something or finishes what you asked, across all your installations, even with the app closed. Questions and replies stay private.')).toBeVisible()
   await expect(page.getByText('Sign in to your Cairn account to manage push notifications on this device.')).toHaveCount(0)
   expect((await page.request.get(`${workspace.url}/api/installations/${workspace.installationId}/api/notifications`)).status()).toBe(404)
 })
@@ -1261,7 +1286,7 @@ test('conversation deletion is visible, confirmed and permanent on desktop and m
 
   const dialog = page.getByRole('dialog', { name: /Conversations/ })
   const confirmation = page.getByRole('dialog', { name: 'Delete conversation?', exact: true })
-  const { details } = await openChatDetails(page, 'actions')
+  const { details } = await openChatDetails(page)
   await expect(details.getByRole('button', { name: 'Delete conversation', exact: true })).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('delete-chat-details-1280.png'), animations: 'disabled' })
   await details.getByRole('button', { name: 'Delete conversation', exact: true }).click()
@@ -1320,7 +1345,7 @@ test('permanently deleting a chat removes its quota-limited unsent draft from br
   expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(false)
   await expect.poll(backups).toHaveLength(1)
 
-  await (await openChatDetails(page, 'actions')).action('Delete conversation').click()
+  await (await openChatDetails(page)).action('Delete conversation').click()
   await page.getByRole('button', { name: 'Delete now', exact: true }).click()
   await expect(page).toHaveURL(new RegExp(`${workspacePath('/chats')}$`))
   await expect(composer).toHaveValue('')
@@ -1477,7 +1502,6 @@ test('context usage shows the latest request and an explicit compaction keeps th
   await expect(details).toContainText('36,000 tokens read from cache')
   await page.screenshot({ path: testInfo.outputPath('context-details.png'), animations: 'disabled' })
   await page.keyboard.press('Escape')
-  await action('Actions').click()
   await action('Compact context').click()
   const confirmation = page.getByRole('dialog', { name: 'Compact the agent context?', exact: true })
   await expect(confirmation).toContainText('Every message stays visible')
@@ -1523,7 +1547,6 @@ test('context usage shows the latest request and an explicit compaction keeps th
   await details.getByTestId('context-usage').click()
   await expect(details).toContainText('Estimated by the coding agent')
   await action('Conversation').click()
-  await action('Actions').click()
   await expect(action('Compact context')).toBeEnabled()
   await page.screenshot({ path: testInfo.outputPath('context-details-phone.png'), animations: 'disabled' })
   await closeChatDetails(page)
@@ -1563,7 +1586,6 @@ test('a nearly full context is measured on desktop, and its compaction dialog re
   await indicator.click()
   await expect(page.getByTestId('conversation-panel')).toContainText('Estimated by the coding agent')
   await action('Conversation').click()
-  await action('Actions').click()
   await action('Compact context').click()
   const confirmCompaction = page.getByRole('dialog', { name: 'Compact the agent context?', exact: true })
   await expect(confirmCompaction).toBeVisible()
@@ -1571,14 +1593,14 @@ test('a nearly full context is measured on desktop, and its compaction dialog re
   await page.keyboard.press('Escape')
   await expect(confirmCompaction).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Conversation panel', exact: true })).toBeFocused()
-  await (await openChatDetails(page, 'actions')).action('Compact context').click()
+  await (await openChatDetails(page)).action('Compact context').click()
   await confirmCompaction.getByRole('button', { name: 'Compact context', exact: true }).click()
   await expect(confirmCompaction).toHaveCount(0)
   await expect(indicator).toHaveCount(0, { timeout: 15000 })
   await expect(page.getByRole('button', { name: 'Conversation panel', exact: true })).toBeFocused()
 
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).compaction?.available, { timeout: 15000 }).toBe(true)
-  ;({ action } = await openChatDetails(page, 'actions'))
+  ;({ action } = await openChatDetails(page))
   await action('Compact context').focus()
   await expect(action('Compact context')).toBeFocused()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:chat-hang' })
@@ -1594,7 +1616,7 @@ test('compaction is unavailable while a turn runs and explains why', async ({ pa
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('running')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
-  const { details, action } = await openChatDetails(page, 'actions')
+  const { details, action } = await openChatDetails(page)
   await expect(action('Compact context')).toBeDisabled()
   await expect(action('Compact context')).toHaveAccessibleDescription('Wait for the current turn to finish before compacting.')
   await expect(details).toContainText('Wait for the current turn to finish before compacting.')
@@ -1653,7 +1675,7 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
     const tab = await page.context().newPage()
     try {
       await tab.goto(new URL(conversation, workspace.url).href)
-      await openChatDetails(tab, 'actions')
+      await openChatDetails(tab)
       if (quota)
         await fillBrowserStorage(tab, 'localStorage')
 
@@ -1787,7 +1809,7 @@ isolatedWorkspaceTest('conversation panel navigates prompts beside the chat and 
   await page.goto(workspacePath(`/chats?project=${project.id}`))
   await authenticateWorkspace(page)
   const draft = await openChatDetails(page)
-  await expect(draft.details.getByRole('link', { name: 'GitHub' })).toHaveAttribute('href', 'https://github.com/example/design')
+  await expect(draft.details.getByRole('link', { name: 'Open Design system on GitHub' })).toHaveAttribute('href', 'https://github.com/example/design')
   await closeChatDetails(page)
   await page.goto(workspacePath(`/chats/${chat.id}`))
   const trigger = page.getByRole('button', { name: 'Conversation panel', exact: true })
@@ -1801,18 +1823,19 @@ isolatedWorkspaceTest('conversation panel navigates prompts beside the chat and 
   const headerWidth = (await header.boundingBox())!.width
   await trigger.click()
   const panel = page.getByRole('complementary', { name: 'Conversation panel' })
-  const expand = panel.getByRole('button', { name: /Go to prompt/ })
-  await expect(panel.getByRole('link', { name: 'GitHub' })).toHaveAttribute('href', 'https://github.com/example/design')
+  const expand = panel.getByRole('button', { name: 'Messages', exact: true })
+  await expect(panel.getByRole('link', { name: 'Open Design system on GitHub' })).toHaveAttribute('href', 'https://github.com/example/design')
   await expect(panel.getByRole('link', { name: 'VS Code Web' })).toHaveCount(0)
   await expect(panel.getByText('Unknown node')).toHaveCount(0)
   await page.screenshot({ animations: 'disabled', path: isolatedWorkspaceTest.info().outputPath('conversation-overview.png') })
   await expand.click()
   const items = panel.getByTestId('panel-prompts').getByRole('button')
   await expect(items).toContainText(prompts.toReversed())
-  await expect(panel.getByRole('link', { name: 'GitHub' })).toBeHidden()
+  await expect(panel.getByRole('link', { name: 'Open Design system on GitHub' })).toBeHidden()
   await expect.poll(() => panel.evaluate((el) => {
     const card = el.getBoundingClientRect()
-    return Math.abs(card.top + card.height / 2 - innerHeight / 2) <= 1
+    const header = document.querySelector('.chat-header button')!.getBoundingClientRect()
+    return card.top >= header.bottom && card.bottom < innerHeight
       && card.right < innerWidth && el.scrollWidth <= el.clientWidth
   })).toBe(true)
   await panel.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
@@ -1851,10 +1874,10 @@ isolatedWorkspaceTest('conversation panel navigates prompts beside the chat and 
   expect(bounds.x + bounds.width).toBeCloseTo(390, 0)
   expect(bounds.y + bounds.height / 2).toBeCloseTo(844 / 2, 0)
   await page.screenshot({ animations: 'disabled', path: isolatedWorkspaceTest.info().outputPath('conversation-sheet.png') })
-  await sheet.getByRole('button', { name: /Go to prompt/ }).click()
+  await sheet.getByRole('button', { name: 'Messages', exact: true }).click()
   await sheet.getByRole('searchbox').fill('Review')
-  await sheet.getByRole('button', { name: 'Conversation', exact: true }).click()
-  await sheet.getByRole('button', { name: /Go to prompt/ }).click()
+  await sheet.getByRole('button', { name: 'Overview', exact: true }).click()
+  await sheet.getByRole('button', { name: 'Messages', exact: true }).click()
   await expect(sheet.getByRole('searchbox')).toHaveValue('Review')
   await sheet.getByRole('button', { name: /Review the mobile layout/ }).click()
   await expect(sheet).toBeHidden()
@@ -1880,7 +1903,7 @@ isolatedWorkspaceTest('fork a conversation at a delivered message and continue i
   await authenticateWorkspace(page)
   const messages = page.locator('.user-bubble')
   await expect(messages.filter({ hasText: later })).toBeVisible()
-  await (await openChatDetails(page, 'actions')).action('Fork conversation').click()
+  await (await openChatDetails(page)).action('Fork conversation').click()
   const dialog = page.getByRole('dialog', { name: 'Fork conversation' })
   await expect(dialog.getByRole('combobox').locator('option:checked')).toHaveText('Latest message')
   await dialog.getByRole('button', { name: 'Cancel' }).click()
@@ -2037,3 +2060,23 @@ for (const dismissal of ['Escape', 'transcript click'] as const) {
     await expect(input).not.toBeFocused()
   })
 }
+
+test('a refused pause on a phone gives way to the reason', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:hang' })
+  await useRelayForHttpMocks(page)
+  await page.route('**/pause', route => route.fulfill({ status: 503, json: { error: 'The installation is busy' } }))
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const { details } = await openChatDetails(page)
+
+  try {
+    await details.getByRole('button', { name: 'Pause the queue', exact: true }).click()
+    await expect(details).toBeHidden()
+    await expect(page.getByRole('alert').filter({ hasText: 'The installation is busy' })).toBeVisible()
+  }
+  finally {
+    await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
+  }
+})

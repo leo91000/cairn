@@ -74,8 +74,8 @@ import Icon from './Icon.vue'
 import InstallationHeader from './InstallationHeader.vue'
 import MenuButton from './MenuButton.vue'
 
-// `embedded` places the Fil in the workspace sidebar, below the navigation; on phones it is
-// the whole home screen with the installation above it.
+// `embedded` places the Fil in the list column beside the rail; on phones it is the whole home
+// screen with the installation above it.
 const props = withDefaults(defineProps<{
   fil: Fil
   now: number
@@ -302,7 +302,7 @@ async function move(delta: number) {
 
 function readShortcut(event: KeyboardEvent) {
   const target = event.target
-  if (!(target instanceof HTMLElement) || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || typingTarget(target) || document.querySelector('dialog[open]'))
+  if (!(target instanceof HTMLElement) || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || typingTarget(target) || document.querySelector('dialog:modal'))
     return
 
   const row = props.active && listScroller.value?.contains(target)
@@ -342,7 +342,7 @@ function key(event: KeyboardEvent) {
     return
   }
 
-  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || typingTarget(event.target) || document.querySelector('dialog[open], [popover]:popover-open'))
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || typingTarget(event.target) || document.querySelector('dialog:modal, [popover]:popover-open'))
     return
   if (event.key === '/') {
     event.preventDefault()
@@ -785,19 +785,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="filRoot" class="fil flex h-full min-h-0 flex-col [--fil-bg:var(--color-inset)] tablet:[--fil-bg:var(--color-canvas)]">
-    <header class="shrink-0 pb-1" :class="embedded ? 'px-3 pt-1' : 'px-5 pt-6 phone:px-4 phone:pt-[max(10px,env(safe-area-inset-top))]'">
+  <div ref="filRoot" class="fil flex h-full min-h-0 flex-col" :class="embedded ? '[--fil-bg:var(--color-table)]' : '[--fil-bg:var(--color-canvas)]'">
+    <header class="shrink-0 pb-1" :class="embedded ? 'px-3 pt-3.5' : 'px-5 pt-6 phone:px-4 phone:pt-[max(10px,env(safe-area-inset-top))]'">
       <InstallationHeader v-if="!embedded" class="mb-4" />
-      <div class="flex items-center gap-2" :class="embedded ? 'h-8 pl-2' : 'h-9'">
-        <h2 v-if="embedded" class="text-[11px]! font-bold! uppercase tracking-[0.06em]">
-          <RouterLink
-            to="/"
-            class="text-muted hover:text-ink"
-            data-responsive-nav="/"
-            :aria-current="$route.path === '/' ? 'page' : undefined"
-          >
-            Fil
-          </RouterLink>
+      <div class="flex items-center gap-2" :class="embedded ? 'h-9 pl-2.5' : 'h-9'">
+        <h2 v-if="embedded" class="font-heading text-[21px]! font-bold! tracking-tight text-ink">
+          Fil
         </h2>
         <h1 v-else class="font-heading text-xl! font-bold! tracking-tight text-ink">
           Fil
@@ -822,8 +815,8 @@ onBeforeUnmount(() => {
           <button
             ref="filterToggle"
             type="button"
-            class="grid size-8 place-items-center rounded-lg transition-colors hover:bg-hover hover:text-ink"
-            :class="searching ? 'bg-hover text-ink' : 'text-muted'"
+            class="grid size-8.5 place-items-center rounded-[11px] transition-colors hover:bg-table-hover hover:text-ink"
+            :class="searching ? 'bg-table-hover text-ink' : 'text-muted'"
             aria-label="Filter the Fil"
             data-responsive-nav="fil-filter"
             title="Filter the Fil (/)"
@@ -832,19 +825,19 @@ onBeforeUnmount(() => {
             @mousedown.prevent
             @click="searching ? closeSearch() : openSearch()"
           >
-            <Icon :name="Search" :size="16" />
+            <Icon :name="Search" :size="17" />
           </button>
           <button
             v-if="views.unread.length"
             ref="markAllButton"
             type="button"
-            class="grid size-8 place-items-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
+            class="grid size-8.5 place-items-center rounded-[11px] text-muted transition-colors hover:bg-table-hover hover:text-ink"
             aria-label="Mark all as read"
             data-responsive-nav="fil-mark-all"
             title="Mark all as read"
             @click="readAll()"
           >
-            <Icon :name="CheckCheck" :size="16" />
+            <Icon :name="CheckCheck" :size="17" />
           </button>
         </div>
       </div>
@@ -908,22 +901,25 @@ onBeforeUnmount(() => {
         :aria-label="section.label"
         :data-fil-section="section.key"
       >
-        <div v-measure :data-fil-heading="section.key" class="flex items-center gap-2 pl-1.5 pr-2 pt-3 pb-1">
+        <div v-measure :data-fil-heading="section.key" class="flex items-center gap-2 px-2.5 pt-3.5 pb-1.5">
           <button
             type="button"
             data-fil-section-control="toggle"
             :data-responsive-nav="`fil-section:${section.key}:toggle`"
-            class="flex items-center gap-1.5 rounded-md text-[12px] font-semibold transition-colors disabled:cursor-default"
-            :class="section.key === 'needs' ? 'text-danger' : section.key === 'running' ? 'text-accent' : 'text-muted hover:text-ink'"
+            class="group/toggle flex items-center gap-1.5 rounded-md text-xs font-semibold transition-colors disabled:cursor-default"
+            :class="section.key === 'needs' ? 'text-danger' : 'text-muted hover:text-ink'"
             :aria-label="`${section.label} ${section.count}`"
             :aria-expanded="!section.collapsed"
             :disabled="!!query"
             @click="toggleFilSection(section.key)"
           >
-            <Icon :name="section.collapsed ? ChevronRight : ChevronDown" :size="13" class="text-subtle" />{{ section.label }}<span
-              class="min-w-4 rounded-full px-1.5 text-center text-[10.5px] font-bold leading-4 tabular-nums"
-              :class="section.key === 'needs' ? 'bg-coral-soft text-danger' : section.key === 'running' ? 'bg-soft text-accent' : 'bg-hover text-[light-dark(#5c5968,var(--dark-muted))]'"
-            >{{ section.count }}</span>
+            {{ section.label }}<span class="font-medium tabular-nums">{{ section.count }}</span>
+            <Icon
+              :name="section.collapsed ? ChevronRight : ChevronDown"
+              :size="13"
+              class="transition-opacity group-hover/toggle:opacity-100 group-focus-visible/toggle:opacity-100"
+              :class="section.collapsed ? 'opacity-70' : 'opacity-0 phone:opacity-60'"
+            />
           </button>
           <button
             v-if="section.key === 'unread' && !section.collapsed"
@@ -945,15 +941,15 @@ onBeforeUnmount(() => {
             :data-fil-kind="item.kind"
             :data-unread="isUnread(item) ? '' : undefined"
             :data-fil-nested="nested ? '' : undefined"
-            class="group relative flex items-center rounded-lg"
-            :class="[current(item) ? 'bg-soft' : 'hover:bg-hover/70', nested && 'ml-[33px] rounded-l-none border-l border-line']"
+            class="group relative mb-px flex items-center rounded-[14px]"
+            :class="[current(item) ? 'bg-surface shadow-card [--fil-bg:var(--color-surface)]' : 'hover:bg-table-hover hover:[--fil-bg:var(--color-table-hover)]', nested && 'ml-7 rounded-l-none border-l border-control']"
           >
             <button
               type="button"
               data-fil-control="open"
               :data-responsive-nav="`fil-row:${item.key}:open`"
-              class="flex min-w-0 flex-1 items-start gap-2 py-2.5 pr-2 text-left"
-              :class="nested ? 'pl-2.5' : 'pl-1.5'"
+              class="flex min-w-0 flex-1 items-start gap-[11px] rounded-[14px] pr-2.5 pl-2.5 text-left"
+              :class="nested ? 'py-2' : 'py-[9px]'"
               :aria-label="`Open “${item.title}”`"
               :aria-current="opened(item) ? 'page' : undefined"
               :aria-describedby="filRowDescription(rowId, item, peeked?.item.key === item.key ? `${filId}-preview` : undefined)"
@@ -966,39 +962,44 @@ onBeforeUnmount(() => {
               @focus="cursor = item.key; peek(item, $event); readsAhead.focus(aheadRow(item))"
               @blur="leavePeek(); readsAhead.blur(aheadRow(item))"
             >
-              <span class="mt-[11px] w-1.5 shrink-0"><span
-                v-if="isUnread(item)"
-                :id="`${rowId}-unread`"
-                class="block size-1.5 rounded-full bg-accent"
-                role="img"
-                aria-label="Unread"
-              /></span>
-              <span class="relative mt-0.5 shrink-0">
+              <span class="relative shrink-0" :class="nested ? 'mt-0.5' : ''">
                 <AgentAvatar
                   :name="item.agent"
                   :identity="item.agentKey"
-                  :size="nested ? 20 : 26"
+                  :size="nested ? 24 : 36"
                   :working="item.kind === 'running'"
                 />
                 <span
                   v-if="!item.finished && item.kind !== 'running'"
-                  class="absolute -right-1.5 -bottom-1 grid size-4 place-items-center rounded-full bg-(--fil-bg)"
+                  class="absolute -right-1.5 -bottom-1 grid size-4.5 place-items-center rounded-full bg-(--fil-bg)"
                   data-testid="fil-mark"
-                ><Icon :name="mark(item)" :size="13" :class="tone(item)" /></span>
+                ><Icon :name="mark(item)" :size="14" :class="tone(item)" /></span>
               </span>
               <span class="min-w-0 flex-1">
-                <span class="flex items-baseline gap-2"><span class="truncate text-[13px] leading-snug" :class="[isUnread(item) ? 'font-semibold text-ink' : 'font-medium', !isUnread(item) && (nested ? 'text-[light-dark(#5c5968,var(--dark-muted))]' : 'text-ink/85')]">{{ item.title }}</span><span class="ml-auto shrink-0 text-[10px] tabular-nums text-[light-dark(#5c5968,var(--dark-muted))] phone:visible! group-hover:invisible group-has-[[aria-expanded=true]]:invisible">{{ shortAge(item.at, now) }}</span></span>
-                <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-[light-dark(#5c5968,var(--dark-muted))]" :class="{ 'sr-only': nested && item.finished }">
-                  <span :id="`${rowId}-status`" :class="item.finished ? 'sr-only' : ['truncate font-medium', tone(item)]">{{ label(item) }}</span><span v-if="!item.finished && !nested">·</span><template v-if="!nested"><HarnessMark v-if="item.harness" :provider="item.harness" /><span class="truncate">{{ item.project || item.agent }}</span></template>
+                <span class="flex items-baseline gap-2">
+                  <span class="truncate text-[13.5px] leading-snug" :class="[isUnread(item) ? 'font-semibold text-ink' : nested ? 'font-medium text-muted' : 'font-medium text-ink/85']">{{ item.title }}</span>
+                  <span class="ml-auto flex shrink-0 items-center gap-1.5 text-2xs tabular-nums text-[light-dark(#5c5968,var(--dark-muted))] phone:visible! group-hover:invisible group-has-[[aria-expanded=true]]:invisible">
+                    {{ shortAge(item.at, now) }}
+                    <span
+                      v-if="isUnread(item)"
+                      :id="`${rowId}-unread`"
+                      class="block size-[7px] rounded-full bg-accent"
+                      role="img"
+                      aria-label="Unread"
+                    />
+                  </span>
+                </span>
+                <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-[light-dark(#5c5968,var(--dark-muted))]" :class="{ 'sr-only': nested && item.finished }">
+                  <span :id="`${rowId}-status`" :class="item.finished ? 'sr-only' : ['truncate font-semibold', tone(item)]">{{ label(item) }}</span><span v-if="!item.finished && !nested">·</span><template v-if="!nested"><HarnessMark v-if="item.harness" :provider="item.harness" /><span class="truncate">{{ item.project || item.agent }}</span></template>
                 </span>
                 <span
                   v-if="item.requester"
                   :id="`${rowId}-requester`"
-                  :class="nested && depth === 1 ? 'sr-only' : 'mt-0.5 flex items-center gap-1 truncate text-[10px] text-[light-dark(#5c5968,var(--dark-muted))]'"
+                  :class="nested && depth === 1 ? 'sr-only' : 'mt-0.5 flex items-center gap-1 truncate text-2xs text-[light-dark(#5c5968,var(--dark-muted))]'"
                   data-testid="fil-requester"
                 ><Icon :name="CornerDownRight" :size="10" /><template v-if="depth && depth > 1">Level {{ depth }} · </template>Delegated by {{ item.requester.title }}</span>
-                <span v-if="item.originRule" :id="`${rowId}-origin`" class="mt-0.5 block truncate text-[10px] text-[light-dark(#5c5968,var(--dark-muted))]">{{ item.originRule.schedule ? 'Schedule' : 'Rule' }} · {{ item.originRule.ruleName }}</span>
-                <span v-if="item.wakeAt !== undefined" :id="`${rowId}-wait`" class="mt-0.5 block text-[10px] text-accent">{{ waitLeft({ wakeAt: item.wakeAt, condition: item.condition, resolved: item.resolved }, now) }}</span>
+                <span v-if="item.originRule" :id="`${rowId}-origin`" class="mt-0.5 block truncate text-2xs text-[light-dark(#5c5968,var(--dark-muted))]">{{ item.originRule.schedule ? 'Schedule' : 'Rule' }} · {{ item.originRule.ruleName }}</span>
+                <span v-if="item.wakeAt !== undefined" :id="`${rowId}-wait`" class="mt-0.5 block text-2xs text-accent">{{ waitLeft({ wakeAt: item.wakeAt, condition: item.condition, resolved: item.resolved }, now) }}</span>
               </span>
             </button>
             <button
@@ -1008,7 +1009,7 @@ onBeforeUnmount(() => {
               :data-responsive-nav="`fil-row:${item.key}:read`"
               :aria-label="`Mark “${item.title}” as read`"
               title="Mark as read"
-              class="absolute right-9 top-1.5 grid size-7 shrink-0 place-items-center rounded-md bg-hover text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-ink phone:static phone:bg-transparent phone:opacity-100"
+              class="absolute right-9 top-1.5 grid size-7 shrink-0 place-items-center rounded-lg bg-surface text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-ink phone:static phone:bg-transparent phone:opacity-100"
               @click="read(item)"
             >
               <Icon :name="Check" :size="15" />
@@ -1017,7 +1018,7 @@ onBeforeUnmount(() => {
               :label="`More actions for “${item.title}”`"
               :responsive-nav="`fil-row:${item.key}:more`"
               :clipped-trigger-focus="filMenuReturnFocus"
-              trigger-class="absolute right-1 top-1.5 grid size-7 shrink-0 place-items-center rounded-md bg-hover text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-ink aria-expanded:opacity-100 phone:static phone:mr-1 phone:bg-transparent phone:opacity-100"
+              trigger-class="absolute right-1 top-1.5 grid size-7 shrink-0 place-items-center rounded-lg bg-surface text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-ink aria-expanded:opacity-100 phone:static phone:mr-1 phone:bg-transparent phone:opacity-100"
               :width="210"
               @open="rememberRowMenuScroll(item.key)"
               @close="clearRowMenuScroll(item.key)"

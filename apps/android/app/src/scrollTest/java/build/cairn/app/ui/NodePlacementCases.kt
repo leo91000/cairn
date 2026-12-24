@@ -1999,20 +1999,10 @@ abstract class NodePlacementCases {
             )
             // Once the machine connects, the last step asks who may use it, nothing pre-checked
             // except agents already allowed on every node.
-            // The page polls every 10 seconds.
-            repeat(15) {
-                if (
-                    compose
-                        .onAllNodesWithText("Qui peut utiliser « Nouvelle node » ?")
-                        .fetchSemanticsNodes()
-                        .isEmpty()
-                ) {
-                    compose.mainClock.advanceTimeBy(2_000)
-                    elapse(2_000)
-                    compose.waitForIdle()
-                }
-            }
-            compose.waitUntil(10000) {
+            // The page polls every 10 seconds. Its clock keeps moving while each answer arrives.
+            compose.waitUntil(20000) {
+                compose.mainClock.advanceTimeBy(500)
+                elapse(500)
                 compose
                     .onAllNodesWithText("Qui peut utiliser « Nouvelle node » ?")
                     .fetchSemanticsNodes()

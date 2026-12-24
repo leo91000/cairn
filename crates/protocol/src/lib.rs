@@ -127,7 +127,22 @@ pub enum NotificationKind {
         /// An installation-level rule alert, with no synthetic conversation target.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule_id: Option<String>,
+        /// How the agent's turn ended, for the one person in `members` who wrote to it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnOutcome>,
+        /// Which turn that is, as the conversation's own `readAt`: a device that receives it
+        /// late can tell that another one ended since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_ended_at: Option<i64>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Finished,
+    Failed,
+    Blocked,
 }
 
 mod body {
@@ -162,6 +177,10 @@ pub enum Frame {
     },
     Welcome {
         version: u16,
+        /// This Beacon tells a turn's end only to the person in `members`. An older one
+        /// would tell the installation's owner about everyone's turns.
+        #[serde(default)]
+        turn_alerts: bool,
     },
     // Control plane only, on the authenticated installation tunnel.
     DirectKey {
@@ -327,7 +346,7 @@ pub fn api_path(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_path, stream_path};
+    use super::{Frame, file_path, stream_path};
 
     #[test]
     fn private_artifact_files_stream_like_public_downloads() {
@@ -362,5 +381,17 @@ mod tests {
             assert!(!stream_path(path), "{path} must stay finite");
             assert!(!file_path(path), "{path} must stay finite");
         }
+    }
+
+    #[test]
+    fn a_beacon_that_never_mentions_turn_alerts_does_not_route_them() {
+        let welcome = |frame: &str| match serde_json::from_str(frame).unwrap() {
+            Frame::Welcome { turn_alerts, .. } => turn_alerts,
+            _ => panic!("expected a welcome"),
+        };
+        assert!(!welcome(r#"{"type":"welcome","version":1}"#));
+        assert!(welcome(
+            r#"{"type":"welcome","version":1,"turn_alerts":true}"#
+        ));
     }
 }

@@ -37,3 +37,14 @@ export const navigationQuestions = [{
     { id: 'web', label: 'Web' },
   ],
 }]
+
+/** One plain choice, the kind the home page answers in place. */
+export const choiceQuestions = [{
+  id: 'style',
+  title: 'Which empty state should I finish?',
+  mode: 'single',
+  options: [
+    { id: 'stones', label: 'The stones', recommended: true },
+    { id: 'checklist', label: 'A checklist' },
+  ],
+}]

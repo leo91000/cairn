@@ -165,6 +165,12 @@ pub struct ConversationExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub turn_timing: Option<TurnTiming>,
+    /// When the last turn started, where `startedAt` is the start of the first one. Absent for
+    /// that first turn.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    #[ts(optional = nullable)]
+    pub turn_started_at: Option<i64>,
     #[serde(default)]
     pub snapshot: Option<ConversationSnapshot>,
     #[serde(default)]

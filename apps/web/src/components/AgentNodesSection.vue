@@ -313,15 +313,16 @@ function exclusiveBlocked(node: ExecutionNode) {
       </button>
     </div>
 
-    <div class="min-w-0" role="list" aria-label="Nodes">
-      <div class="grid grid-cols-[minmax(0,1fr)_150px_180px_200px] gap-4 border-b border-line px-1 pb-2.5 text-3xs font-semibold uppercase tracking-[.12em] text-subtle compact:hidden" aria-hidden="true">
+    <!-- The page beside the lists can be narrow in a wide window: the rows follow their own width. -->
+    <div class="@container min-w-0" role="list" aria-label="Nodes">
+      <div class="grid grid-cols-[minmax(0,1fr)_150px_180px_200px] gap-4 border-b border-line px-1 pb-2.5 text-3xs font-semibold uppercase tracking-[.12em] text-subtle @max-[720px]:hidden" aria-hidden="true">
         <span>Node</span><span>State</span><span>Can run its conversations</span><span>Can reserve exclusively</span>
       </div>
       <div
         v-for="node in visible"
         :key="node.id"
         role="listitem"
-        class="grid grid-cols-[minmax(0,1fr)_150px_180px_200px] items-center gap-4 border-b border-line px-1 py-3.5 compact:grid-cols-[minmax(0,1fr)_auto] compact:gap-x-3 compact:gap-y-1"
+        class="grid grid-cols-[minmax(0,1fr)_150px_180px_200px] items-center gap-4 border-b border-line px-1 py-3.5 @max-[720px]:grid-cols-[minmax(0,1fr)_auto] @max-[720px]:gap-x-3 @max-[720px]:gap-y-1"
         :aria-label="nodeName(node, node.id)"
       >
         <div class="min-w-0">
@@ -337,8 +338,8 @@ function exclusiveBlocked(node: ExecutionNode) {
             {{ nodeState(node).label }}
           </AccessChip>
         </div>
-        <div class="flex items-center gap-3 compact:col-span-2 compact:justify-between compact:border-t compact:border-line/60 compact:pt-2">
-          <span class="hidden text-sm compact:inline">Can run its conversations</span>
+        <div class="flex items-center gap-3 @max-[720px]:col-span-2 @max-[720px]:justify-between @max-[720px]:border-t @max-[720px]:border-line/60 @max-[720px]:pt-2">
+          <span class="hidden text-sm @max-[720px]:inline">Can run its conversations</span>
           <span v-if="access.nodes === null" class="text-xs text-muted">{{ node.nativeModeRequest?.mode === 'administrator' ? 'Requires owner review on this node' : 'Included · all nodes' }}</span>
           <UiSwitch
             v-else
@@ -347,13 +348,13 @@ function exclusiveBlocked(node: ExecutionNode) {
             @update:model-value="setRun(node.id, $event)"
           />
         </div>
-        <div class="flex min-w-0 items-center gap-3 compact:col-span-2 compact:justify-between compact:border-t compact:border-line/60 compact:pt-2">
-          <span class="hidden min-w-0 compact:block">
+        <div class="flex min-w-0 items-center gap-3 @max-[720px]:col-span-2 @max-[720px]:justify-between @max-[720px]:border-t @max-[720px]:border-line/60 @max-[720px]:pt-2">
+          <span class="hidden min-w-0 @max-[720px]:block">
             <span class="block text-sm" :class="exclusiveBlocked(node) && !exclusiveNodes.includes(node.id) ? 'text-muted' : ''">Can reserve exclusively</span>
             <span class="block text-2xs text-muted">{{ exclusiveBlocked(node) || 'Suspends other conversations' }}</span>
           </span>
           <template v-if="exclusiveNodes.includes(node.id) && exclusiveBlocked(node)">
-            <span class="flex min-w-0 flex-wrap items-center gap-2 compact:justify-end">
+            <span class="flex min-w-0 flex-wrap items-center gap-2 @max-[720px]:justify-end">
               <AccessChip tone="unavailable">{{ runsOn(access, node.id) ? 'Inactive: unavailable on this runtime' : 'Inactive: cannot run here' }}</AccessChip>
               <UiButton
                 size="small"
@@ -362,7 +363,7 @@ function exclusiveBlocked(node: ExecutionNode) {
               >Remove</UiButton>
             </span>
           </template>
-          <span v-else class="flex min-w-0 flex-col items-start gap-0.5 compact:items-end">
+          <span v-else class="flex min-w-0 flex-col items-start gap-0.5 @max-[720px]:items-end">
             <UiSwitch
               power
               :model-value="exclusiveNodes.includes(node.id)"
@@ -370,7 +371,7 @@ function exclusiveBlocked(node: ExecutionNode) {
               :label="`Can reserve ${nodeName(node, node.id)} exclusively`"
               @update:model-value="setExclusive(node.id, $event)"
             />
-            <span v-if="exclusiveBlocked(node)" class="text-2xs text-muted compact:hidden">{{ exclusiveBlocked(node) }}</span>
+            <span v-if="exclusiveBlocked(node)" class="text-2xs text-muted @max-[720px]:hidden">{{ exclusiveBlocked(node) }}</span>
           </span>
         </div>
       </div>

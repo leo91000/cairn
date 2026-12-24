@@ -378,6 +378,7 @@ async fn serve_socket(
     }
     let welcome = serde_json::to_string(&Frame::Welcome {
         version: PROTOCOL_VERSION,
+        turn_alerts: true,
     })
     .unwrap();
     if socket.send(Message::Text(welcome.into())).await.is_err() {

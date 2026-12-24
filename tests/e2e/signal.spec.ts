@@ -94,7 +94,7 @@ test('workspace keyboard navigation bypasses a long Fil', async ({ page, workspa
     })}\n\n`,
   }))
   await signIn(page)
-  await expect(filList(page).getByRole('region', { name: 'Running', exact: true }).locator('[data-fil-key]')).toHaveCount(31)
+  await expect(filList(page).getByRole('region', { name: 'At work', exact: true }).locator('[data-fil-key]')).toHaveCount(31)
 
   const skip = page.getByRole('link', { name: 'Skip to main content', exact: true })
   await page.keyboard.press('Tab')
@@ -197,7 +197,7 @@ isolatedWorkspaceTest('phone Fil hands keyboard focus to a running conversation 
   await expect.poll(() => workspace.service.store.run(chat.id)?.status).toBe('running')
   await signIn(page)
 
-  const running = filList(page).getByRole('region', { name: 'Running', exact: true })
+  const running = filList(page).getByRole('region', { name: 'At work', exact: true })
   const row = running.getByRole('button', { name: `Open “${title}”`, exact: true })
   const back = page.getByRole('button', { name: 'Conversations', exact: true })
   await row.press('Enter')
@@ -223,8 +223,8 @@ isolatedWorkspaceTest('phone Fil returns keyboard focus to the collapsed section
   await expect.poll(() => workspace.service.store.run(chat.id)?.status).toBe('running')
   await signIn(page, false)
 
-  const running = filList(page).getByRole('region', { name: 'Running', exact: true })
-  await expect(running.getByRole('button', { name: 'Running 1', exact: true })).toBeVisible()
+  const running = filList(page).getByRole('region', { name: 'At work', exact: true })
+  await expect(running.getByRole('button', { name: 'At work 1', exact: true })).toBeVisible()
   await running.getByRole('button', { name: `Open “${title}”`, exact: true }).press('Enter')
   const back = page.getByRole('button', { name: 'Conversations', exact: true })
   await expect(back).toBeFocused()
@@ -283,7 +283,7 @@ test('closing Search restores the focused Fil control across the phone breakpoin
   }
 })
 
-test('Enter in the sidebar footer leaves Rules open after a Fil keyboard selection', async ({ page }) => {
+test('Enter beside the rail leaves Rules open after a Fil keyboard selection', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 844 })
   await signIn(page)
   await page.keyboard.press('j')
@@ -291,7 +291,7 @@ test('Enter in the sidebar footer leaves Rules open after a Fil keyboard selecti
 
   await sidebar(page).getByRole('link', { name: 'Rules', exact: true }).click()
   await expect(page).toHaveURL(/\/rules$/)
-  await sidebar(page).locator('footer').click({ position: { x: 2, y: 2 } })
+  await sidebar(page).locator('.nav-rail').click({ position: { x: 2, y: 2 } })
   await expect(page.locator('body')).toBeFocused()
 
   const consumed = await page.evaluateHandle(() => {
@@ -774,7 +774,7 @@ test('delegated conversations keep their requester in attention cards and live r
   await expect(level).toBeVisible()
   await expect(level).toHaveText('Level 2 · Delegated by Working child')
   const expectedSection = (task: typeof tasks[number]) =>
-    task.status === 'running' ? 'Running' : task.title === 'Unread child report' ? 'Unread' : 'Needs you'
+    task.status === 'running' ? 'At work' : task.title === 'Unread child report' ? 'Unread' : 'Needs you'
   for (const task of tasks) {
     const section = fil.getByRole('region', { name: expectedSection(task), exact: true })
     const row = section.locator(`[data-fil-key="chat:${task.id}"]`)
@@ -1615,11 +1615,10 @@ for (const height of [320, 844]) {
   })
 }
 
-test('the reading pane New conversation link moves keyboard focus to the composer', async ({ page }) => {
+test('the home page lets the keyboard reach a new conversation', async ({ page }) => {
   await page.setViewportSize({ width: 641, height: 844 })
   await signIn(page, false)
-  const readingPane = page.getByRole('region', { name: 'Reading pane', exact: true })
-  await readingPane.getByRole('link', { name: 'New conversation', exact: true }).press('Enter')
+  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'New conversation', exact: true }).press('Enter')
   await expect(page).toHaveURL(workspacePath('/chats'))
   await expect(page.getByLabel('Message', { exact: true })).toBeFocused()
 })
@@ -1636,16 +1635,16 @@ isolatedWorkspaceTest('pointer return from Settings keeps the short sidebar scro
   const scroller = page.locator('[data-fil-scroller]')
   await scroller.evaluate(async (element) => {
     const scrolled = new Promise(resolve => element.addEventListener('scroll', resolve, { once: true }))
-    element.scrollTop = 120
+    element.scrollTop = 30
     await scrolled
   })
-  await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(120)
+  await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(30)
   expect(await filList(page).evaluate(list => list.getBoundingClientRect().top - list.closest('[data-fil-scroller]')!.getBoundingClientRect().top)).toBeGreaterThan(0)
 
   await sidebar(page).getByRole('link', { name: 'Settings', exact: true }).click()
   await sidebar(page).getByRole('link', { name: 'Back to Cairn', exact: true }).click()
   await expect(page).toHaveURL(workspacePath('/'))
-  await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(120)
+  await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(30)
 })
 
 isolatedWorkspaceTest('the Fil open button describes the provider account needed', async ({ page, workspace }) => {
@@ -1801,12 +1800,12 @@ test('the Fil, sidebar and shortcuts lead through the workspace', async ({ page,
   await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 1 })).toBeVisible()
   const sections = page.getByRole('navigation', { name: 'Settings sections' })
   await expect(sections.getByRole('link', { name: 'Account', exact: true })).toHaveAttribute('aria-current', 'page')
-  await expect(sections.getByRole('link', { name: 'Agents', exact: true })).toBeVisible()
-  await expect(page.getByRole('navigation', { name: 'Workspace navigation' })).toHaveCount(0)
+  // The rail stays: every other place is one click away from the settings.
+  await expect(page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Agents', exact: true })).toBeVisible()
   await capture(page, testInfo, 'signal-settings-desktop')
   await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeVisible()
-  // Legacy G A chord still opens Settings, and narrow desktops switch Rules to a full-width list + sheet.
+  // G A opens the agents, and narrow desktops switch Rules to a full-width list + sheet.
   const desktopViewport = page.viewportSize()!
   await page.setViewportSize({ width: 920, height: 900 })
   await expect(page.getByRole('region', { name: 'Selected rule', exact: true })).toHaveCount(0)
@@ -1814,7 +1813,7 @@ test('the Fil, sidebar and shortcuts lead through the workspace', async ({ page,
   await page.setViewportSize(desktopViewport)
   await page.keyboard.press('g')
   await page.keyboard.press('a')
-  await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 1 })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Agents', exact: true, level: 1 })).toBeVisible()
   await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeVisible()
 
