@@ -173,7 +173,8 @@ budget = min(18 GiB, max((room - target) / 4, min(2.25 GiB, room / 2)))
 
 - **Usable space.** The manager first leaves the default storage reserve, 10 GiB or 5%
   of a larger disk, to running work, but at most 10% of the disk. A node uses what its
-  storage budget can still give, after existing reservations.
+  storage budget can still give, after existing reservations. Like the manager, it does
+  not credit a reservation with blocks shared between copies.
 - **Small projects.** One ninth of the budget is out of reach of archives above
   128 MiB, so a large project cannot push out all the small ones.
 - **Starts.** A start may always use 2.25 GiB, the largest archive plus the small

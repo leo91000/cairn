@@ -532,10 +532,12 @@ async fn archives_go_before_the_manager_sees_less_than_the_free_space_target() {
     let (_root, controller) = fixture().await;
     let archives = controller.data.join("project-archives");
     private_dir(&archives).await.unwrap();
-    for name in ["old", "new"] {
-        let archive = std::fs::File::create(archives.join(format!("{name}.zip"))).unwrap();
+    let cache = |name: &str| {
+        let archive = std::fs::File::create_new(archives.join(format!("{name}.zip"))).unwrap();
         archive.set_len(2 * 1024 * disk::MIB).unwrap();
-    }
+    };
+    cache("first");
+    cache("second");
     let cached = || {
         let files = std::fs::read_dir(&archives).unwrap();
         let names = files.map(|file| file.unwrap().path());
@@ -590,9 +592,33 @@ async fn archives_go_before_the_manager_sees_less_than_the_free_space_target() {
     assert!(expirable(&settled));
     assert_eq!(cached(), 1);
 
+    // Active work of 96 GiB owns 60 GiB, partly in blocks it shares with a base. The
+    // manager credits what remains of the pool beyond the other projects.
+    cache("third");
+    controller
+        .capacity
+        .lock()
+        .await
+        .register("attempt", "run", 96 * gib);
+    let shared = |other_projects: u64| {
+        let mut sample = sample(158 * gib, 158 * gib, false);
+        let growth = &mut sample["diskGrowth"];
+        growth["freeBytes"] = json!(158 * gib);
+        growth["ownedBytes"] = json!({ "attempt": 60 * gib });
+        growth["exclusivePoolUsage"] = json!({
+            "unownedPoolBytes": other_projects + 2 * gib, "outsidePoolBytes": 0,
+            "usablePoolBytes": 500 * gib, "matchedAttempts": ["attempt"],
+            "xfsStart": { "fixedBytes": other_projects, "poolBytes": 500 * gib, "inodeBytes": gib },
+        });
+        sample
+    };
+    assert!(settle(shared(282 * gib)).await.is_some());
+    assert_eq!(cached(), 2);
+    assert!(settle(shared(400 * gib)).await.is_none());
+    assert_eq!(cached(), 1);
+
     // The manager's setting applies from its next reply.
-    let archive = std::fs::File::create(archives.join("old.zip")).unwrap();
-    archive.set_len(2 * 1024 * disk::MIB).unwrap();
+    cache("fourth");
     let roomy = || sample(190 * gib, 190 * gib, false);
     assert!(settle(roomy()).await.is_some());
     controller

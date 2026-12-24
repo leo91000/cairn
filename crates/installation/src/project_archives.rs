@@ -331,6 +331,11 @@ pub(crate) async fn follow_free_space_target(root: &Path, target: u64) -> Result
     retention::follow_free_space_target(&directory, target).await
 }
 
+/// The free space that the cache under `root` currently leaves.
+pub(crate) fn kept_free(root: &Path) -> u64 {
+    retention::free_space_target(&root.join("project-archives"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Trim {
     /// The cache fits the disk.

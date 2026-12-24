@@ -378,7 +378,14 @@ impl Controller {
             .values()
             .fold(0, |total: u64, bytes| total.saturating_add(*bytes));
         let promised = self.capacity.lock().await.promised_bytes();
-        let unspent = promised.saturating_sub(owned);
+        // Files that active work shares with a base or another copy count as owned, yet
+        // rewriting them needs new blocks. The manager only credits its own blocks.
+        let kept = crate::project_archives::kept_free(&self.data);
+        let backed = observation.exclusive_pool_usage.as_ref().map(|usage| {
+            let grants = promised.saturating_add(kept);
+            usage.start_backing(observation.used_bytes, observation.free_bytes, grants)
+        });
+        let unspent = promised.saturating_sub(owned.min(backed.unwrap_or(owned)));
         let logical = limit
             .saturating_mul(disk::MIB)
             .saturating_sub(observation.used_bytes)

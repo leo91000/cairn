@@ -580,7 +580,7 @@ fn read(directory: &Path, manager: bool) -> Result<Inventory> {
     })
 }
 
-fn free_space_target(directory: &Path) -> u64 {
+pub(super) fn free_space_target(directory: &Path) -> u64 {
     std::fs::read_to_string(directory.join(FREE_SPACE_TARGET))
         .ok()
         .and_then(|recorded| recorded.parse().ok())
