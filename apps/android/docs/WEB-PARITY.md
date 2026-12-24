@@ -287,17 +287,16 @@ wide. It floats in the right margin without shifting the scrollbar. Messages and
 the composer stay centered as long as space allows. On web above 640 px, the
 left button hides or re-shows the Fil navigation bar. Android uses modal
 drawers that float over the dimmed conversation, also blurred from Android 12.
-On web, thread actions and messages each have their own view with a back action
-to the panel. On Android, the panel has three tabs: « Résumé » (shortcuts,
-context, delegated work, execution and conversation settings), « Fichiers » and
-« Messages ». Both clients remove
+On web, the panel has three tabs: Overview (thread actions, context, delegated
+work and execution), Files and Messages. On Android, the same three are
+« Résumé » (shortcuts, context, delegated work, execution and conversation
+settings), « Fichiers » and « Messages ». Both clients remove
 the conversation full-screen mode. File previews remain unchanged. Permissions
 remain those of each action.
 
-Both clients show the project and active subagents. Web shows the three most
-recent artifacts with access to the full gallery; Android shows every artifact in
-the « Fichiers » tab, filtered by kind, followed by the files sent in the loaded
-messages. On phones, both clients group
+Both clients show the project and active subagents. Both list every
+artifact in the files tab: web adds access to the gallery; Android filters them by
+kind, followed by the files sent in the loaded messages. On phones, both clients group
 subagents only if the tabs give access to the whole team. Delegated tasks and
 separate teams keep individual entries. The owner can open node settings from
 the panel and request a move if a destination is available. On the web,

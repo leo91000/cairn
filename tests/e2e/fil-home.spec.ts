@@ -278,6 +278,8 @@ test('words given while the home message is being sent never join it', async ({ 
   release.resolve()
   await expect(page).toHaveURL(/\/chats\/.+/)
   await expect(search.getByRole('status')).toHaveCount(0)
+  await expect(search.getByRole('combobox')).toHaveValue('Sort the inbox')
+  await page.keyboard.press('Escape')
   await page.keyboard.press('Escape')
   await expect(message).toHaveValue('')
   expect(sent).toEqual(['Check the backups'])

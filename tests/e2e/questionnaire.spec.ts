@@ -288,6 +288,37 @@ test('the composer comes back when the conversation with an open question is lef
   await expect(message).toBeVisible()
 })
 
+test('an answer being prepared waits for the person who looks at another page, except a secret', async ({ page }) => {
+  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
+  await page.waitForFunction(() => window.questionnaire)
+  await page.evaluate(() => {
+    window.questionnaireInline()
+    window.questionnaire([
+      { id: 'title', title: 'Which title?', options: [{ id: 'calm', label: 'Calm' }, { id: 'plain', label: 'Plain' }] },
+      { id: 'tone', title: 'Which tone?' },
+      { id: 'token', title: 'Which token?', secret: true },
+    ])
+  })
+  const card = page.getByRole('form', { name: 'Designer asks' })
+  const answer = card.getByLabel('Your answer', { exact: true })
+  const next = card.getByRole('button', { name: 'Next', exact: true })
+  await card.getByRole('radio', { name: 'Plain', exact: true }).check()
+  await next.click()
+  await answer.fill('Warm')
+  await next.click()
+  await answer.fill('s3cret')
+
+  await page.evaluate(() => window.questionnaireLeave())
+  await expect(card).toHaveCount(0)
+  await page.evaluate(() => window.questionnaireLeave(false))
+  await expect(card).toContainText('3 of 3')
+  await expect(answer).toHaveValue('')
+  await card.getByRole('button', { name: 'Previous step', exact: true }).click()
+  await expect(answer).toHaveValue('Warm')
+  await card.getByRole('button', { name: 'Previous step', exact: true }).click()
+  await expect(card.getByRole('radio', { name: 'Plain', exact: true })).toBeChecked()
+})
+
 test('a question left open does not open the one of a conversation where a message is being written', async ({ page }) => {
   await page.goto(`${address}scripts/fixtures/questionnaire.html`)
   await page.waitForFunction(() => window.questionnaire)

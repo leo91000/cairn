@@ -425,14 +425,19 @@ onMounted(() => {
 })
 
 const held = ref(false)
+// Words refused once stay until the person uses them, even when the sent message opens its conversation.
+const kept = ref(false)
+defineExpose({ kept })
 watch(() => props.sending, () => held.value = false)
 
 function run(command: Command, keyboard = false) {
   if (props.sending && ('create' in command || 'createForAgent' in command)) {
     held.value = true
+    kept.value = true
     return
   }
 
+  kept.value = false
   handOffFocus = ('create' in command || 'createForAgent' in command) || (keyboard && !('run' in command))
   emit('close')
   if ('to' in command)

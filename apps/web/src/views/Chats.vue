@@ -650,6 +650,7 @@ const projectId = ref(draftProject.value)
 // A member the owner has not yet given any agent cannot start a conversation.
 const noAgent = computed(() => !route.params.id && state.usableAgents !== null && !state.usableAgents.length)
 
+const questionCard = ref<InstanceType<typeof ChatQuestions>>()
 const {
   attachments,
   previews,
@@ -668,7 +669,11 @@ const {
   error,
   canAdd: () => !readOnly.value && !noAgent.value,
   chatId: () => detail.value?.id,
-  focus: () => textarea.value?.focus(),
+  focus: () => {
+    // The file joins the composer, which an open question may hide.
+    questionCard.value?.setAside()
+    void nextTick(() => textarea.value?.focus())
+  },
 })
 const hasDraft = computed(() => !!draft.value.trim() || attachments.value.length > 0)
 
@@ -915,7 +920,6 @@ const held = computed(() => !!detail.value?.paused && !resumesOnSend.value)
 const writing = ref(false)
 // A question open in the composer's place hides it, with its draft untouched.
 const questionPlaced = ref(false)
-const questionCard = ref<InstanceType<typeof ChatQuestions>>()
 let readingRevision = 0
 const canFoldComposer = computed(() => !!detail.value && timeline.value.length > 0
   && !readOnly.value && !noAgent.value && !editing.value && !held.value && !pending.value.length

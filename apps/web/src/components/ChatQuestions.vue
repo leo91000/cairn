@@ -25,6 +25,7 @@ import {
 } from '../icons'
 import { useLiveMoments } from '../live-moments'
 import { focusAndReveal } from '../navigation-focus'
+import { questionDrafts } from '../question-drafts'
 import { exclusiveSuspensionLabel } from '../run-status'
 import { typingTarget } from '../shortcuts'
 import { iconButton } from '../ui'
@@ -61,11 +62,25 @@ const fields = computed(() => {
     return null
   return fields
 })
-const answers = ref<Record<string, Record<string, string[]>>>({})
+// The conversation can change while an answer is prepared or on its way: its state stays with its question.
+const {
+  answers,
+  comments: custom,
+  steps,
+  sending,
+  errors,
+  submissions,
+} = questionDrafts(state.accountId, state.installationId)
 const id = useId()
 const card = ref<HTMLFormElement>()
 const banner = ref<HTMLButtonElement>()
-const step = ref(0)
+const step = computed({
+  get: () => steps.value[question.value?.id ?? ''] ?? 0,
+  set: (value) => {
+    if (question.value)
+      steps.value[question.value.id] = value
+  },
+})
 const announcement = ref('')
 const taken = computed(() => !!props.inline && open.value && !!question.value && !props.readOnly)
 watch(taken, value => emit('place', value), { immediate: true })
@@ -73,6 +88,15 @@ onMounted(() => document.addEventListener('keydown', pick))
 onBeforeUnmount(() => document.removeEventListener('keydown', pick))
 // The page outlives this card: leaving the conversation gives the composer its place back.
 onBeforeUnmount(() => emit('place', false))
+// A secret is typed again rather than kept out of sight.
+onBeforeUnmount(() => {
+  for (const { id, fields } of props.questions) {
+    for (const field of fields) {
+      if (field.secret)
+        delete custom.value[id]?.[field.id]
+    }
+  }
+})
 // Answered from another device while the person was in it: the card goes, their place does not.
 watch(taken, (value) => {
   if (value)
@@ -86,17 +110,11 @@ watch(taken, (value) => {
     })
   }
 })
-watch(() => question.value?.id, () => step.value = 0)
 // In place of the composer the fields come one by one; a sheet scrolls through all of them.
 const shown = computed(() => fields.value ? props.inline ? fields.value.slice(step.value, step.value + 1) : fields.value : [])
 const last = computed(() => !props.inline || !fields.value || step.value >= fields.value.length - 1)
-const custom = ref<Record<string, Record<string, string>>>({})
-// The conversation can change while an answer is on its way: its state stays with its question.
-const sending = ref<Record<string, boolean>>({})
-const errors = ref<Record<string, string>>({})
 const busy = computed(() => !!sending.value[question.value?.id ?? ''])
 const error = computed(() => errors.value[question.value?.id ?? ''])
-const submissions = new Map<string, { id: string, serialized: string }>()
 let dismissedHighlight: string | undefined
 // Whether the open question opened without the person asking for it.
 let unasked = false
@@ -365,8 +383,10 @@ async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
   try {
     await request()
     navigator.serviceWorker?.controller?.postMessage({ type: 'question-answered', installationId: state.installationId, questionId: current.id })
-    delete answers.value[current.id]
-    delete custom.value[current.id]
+    // The card can still show it until the live list follows.
+    answers.value[current.id] = {}
+    custom.value[current.id] = {}
+    delete steps.value[current.id]
     submissions.delete(current.id)
     emit('answered')
     if (shown())

@@ -127,6 +127,7 @@ useAgentPortraits()
 const router = useRouter()
 const route = useRoute()
 const paletteOpen = ref(false)
+const palette = ref<InstanceType<typeof CommandPalette>>()
 watch(paletteOpen, (open) => {
   if (open)
     analytics.track('command_palette_opened')
@@ -759,7 +760,8 @@ onBeforeUnmount(() => {
 })
 
 watch(() => route.fullPath, () => {
-  paletteOpen.value = false
+  if (!palette.value?.kept)
+    paletteOpen.value = false
 })
 watch(() => route.path, () => {
   connectionOpen.value = false
@@ -1173,6 +1175,7 @@ function submitSnooze() {
   </Transition>
   <CommandPalette
     v-if="paletteOpen"
+    ref="palette"
     :unread="unread"
     :agent-id="newMessageAgent"
     :sending="route.path === '/' && conversationView?.sendingFirst"

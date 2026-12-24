@@ -37,8 +37,8 @@ window.questionnaireInline = (isWriting = false, isInline = true) => {
 }
 
 // The conversation page keeps its composer after the questions of a conversation leave it.
-window.questionnaireLeave = () => {
-  conversation.value = false
+window.questionnaireLeave = (left = true) => {
+  conversation.value = !left
 }
 
 window.questionnaireHighlight = (id?: string) => {
@@ -159,7 +159,7 @@ declare global {
     questionnaireAccess: (readOnly: boolean) => void
     questionnaireInline: (writing?: boolean, inline?: boolean) => void
     questionnaireKeep: () => void
-    questionnaireLeave: () => void
+    questionnaireLeave: (left?: boolean) => void
     questionnaireHighlight: (id?: string) => void
   }
 }
