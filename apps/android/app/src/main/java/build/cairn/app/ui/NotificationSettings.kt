@@ -27,7 +27,9 @@ fun NotificationSettings(vm: CairnViewModel) {
         }
     Panel {
         Text("Notifications", style = MaterialTheme.typography.titleLarge)
-        Text("Être prévenu lorsqu’un agent attend une réponse.")
+        Text(
+            "Être prévenu lorsqu’un agent vous pose une question, ou termine ce que vous lui avez demandé."
+        )
         Toggle("Notifications push", enabled) { next ->
             if (next && Build.VERSION.SDK_INT >= 33 && !allowed)
                 permission.launch(Manifest.permission.POST_NOTIFICATIONS)

@@ -199,6 +199,31 @@ impl Reads {
     }
 }
 
+impl Reads {
+    /// Whether the account still has the end of the last turn to read, wherever the
+    /// conversation stands in the Fil. The Fil stays quiet about delegated and paused
+    /// conversations, but a person who wrote there waits for the reply all the same. A
+    /// plugin's replies still arrive in its own channel.
+    pub(crate) fn turn_unread(&self, db: &Db<'_>, chat: &mut Value) -> Result<bool> {
+        self.chats(db, std::slice::from_mut(chat))?;
+        if chat["unread"] == true {
+            return Ok(true);
+        }
+        let id = text(chat, "id");
+        let failed_to_start = chat["paused"] == true && chat["error"].is_string();
+        let ended = failed_to_start
+            || match chat["status"].as_str() {
+                Some("failed" | "interrupted") => true,
+                Some("succeeded") => chat["wakeup"].is_null(),
+                _ => false,
+            };
+        Ok(ended
+            && chat["snoozedUntil"].is_null()
+            && self.unread(id, activity_at(chat), failed_to_start)
+            && db.kv(&format!("plugin-conversation:{id}"))?.is_none())
+    }
+}
+
 fn summary_preview(db: &Db<'_>, chat_id: &str) -> Result<Value> {
     let summary =
         db.0.prepare_cached("SELECT summary FROM conversation_executions WHERE chat_id=?")?

@@ -19,6 +19,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -40,8 +41,15 @@ import build.cairn.app.data.*
 import build.cairn.app.diagnostics.PerfConnection
 import build.cairn.app.diagnostics.PerfScreen
 import build.cairn.app.diagnostics.Performance
+import build.cairn.app.system.SharedContent
+import build.cairn.app.system.publishShortcuts
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 // Keep the navigation bar inside the chat canvas. Only the controls need its bottom
 // inset. Scaffold already accounts for the IME and continues to position the snackbar.
@@ -165,6 +173,8 @@ fun CairnApp(
     consumedTarget: () -> Unit = {},
     credentials: CairnCredentials? = null,
     targetAccount: String = "",
+    shared: SharedContent? = null,
+    consumedShared: () -> Unit = {},
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     CompositionLocalProvider(
@@ -183,6 +193,8 @@ fun CairnApp(
                 targetCacheScope,
                 consumedTarget,
                 targetAccount,
+                shared,
+                consumedShared,
             )
         }
     }
@@ -198,6 +210,8 @@ private fun CairnAppContent(
     targetCacheScope: String,
     consumedTarget: () -> Unit,
     targetAccount: String,
+    shared: SharedContent?,
+    consumedShared: () -> Unit,
 ) {
     PerformanceUpload(vm, state)
     val analyticsEnabled by vm.analyticsEnabled.collectAsStateWithLifecycle(initialValue = null)
@@ -308,11 +322,16 @@ private fun CairnAppContent(
         remember(targetChat, targetCacheScope, targetAccount) { mutableStateOf(false) }
     LaunchedEffect(targetChat, targetCacheScope, targetAccount, state.session.account?.id) {
         if (targetChat.isNotBlank()) {
+            val starts = targetChat.startsWith(NEW_CHAT_TARGET)
             try {
-                approvedTarget = vm.openNotification(targetCacheScope, targetAccount)
+                // The widget starts a conversation wherever the person last was.
+                approvedTarget =
+                    (starts && targetCacheScope.isBlank()) ||
+                        vm.openNotification(targetCacheScope, targetAccount)
                 if (!approvedTarget) {
                     vm.notify(
-                        "Cette notification ne correspond plus à une installation accessible."
+                        if (starts) "Ce raccourci ne correspond plus à une installation accessible."
+                        else "Cette notification ne correspond plus à une installation accessible."
                     )
                     consumedTarget()
                 }
@@ -357,6 +376,8 @@ private fun CairnAppContent(
                 targetCacheScope,
                 consumedTarget,
                 pushReenrollmentRequired,
+                shared,
+                consumedShared,
             )
     }
 }
@@ -380,6 +401,8 @@ private fun WorkspaceApp(
     targetCacheScope: String,
     consumedTarget: () -> Unit,
     pushReenrollmentRequired: Boolean,
+    shared: SharedContent?,
+    consumedShared: () -> Unit,
 ) {
     val nav = rememberNavController()
     val browserHost = rememberInMemory("mcp-browser-host") { McpBrowserHost() }.value
@@ -472,23 +495,6 @@ private fun WorkspaceApp(
         }
     }
 
-    LaunchedEffect(targetChat, vm.api.cacheScope) {
-        if (targetChat.isNotBlank() && targetCacheScope == vm.api.cacheScope) {
-            val target = notificationRoute(targetChat)
-            if (target == "fil") navigate(target)
-            else
-                nav.navigate(target) {
-                    val current = nav.currentDestination?.route
-                    if (current == "chat/{id}") {
-                        popUpTo(current) { inclusive = true }
-                    }
-                    // A rule opens above the list being read: Back returns to it.
-                    launchSingleTop = !target.startsWith("rules?")
-                }
-            consumedTarget()
-        }
-    }
-
     /** A page still fading out must not close the one below it as well. */
     fun close(entry: NavBackStackEntry) {
         if (nav.currentBackStackEntry?.id == entry.id) nav.popBackStack()
@@ -531,12 +537,112 @@ private fun WorkspaceApp(
         }
     }
 
+    fun focusComposer() {
+        val savedState = nav.currentBackStackEntry?.savedStateHandle ?: return
+        savedState[NEW_CHAT_FOCUS_REQUEST] = (savedState.get<Int>(NEW_CHAT_FOCUS_REQUEST) ?: 0) + 1
+    }
+
     fun create() {
         // Without both lists there is nothing to propose yet: the page does it once they load.
         val loaded = state.agents.isNotEmpty() && state.knownProjects != null
         startNew(if (loaded) proposedAgent(state, filProject) else "")
-        val savedState = nav.currentBackStackEntry?.savedStateHandle ?: return
-        savedState[NEW_CHAT_FOCUS_REQUEST] = (savedState.get<Int>(NEW_CHAT_FOCUS_REQUEST) ?: 0) + 1
+        focusComposer()
+    }
+
+    LaunchedEffect(targetChat, vm.api.cacheScope) {
+        val starts = targetChat.startsWith(NEW_CHAT_TARGET)
+        val here = targetCacheScope == vm.api.cacheScope || (starts && targetCacheScope.isBlank())
+        if (starts && here) {
+            val (source, agent) = targetChat.removePrefix(NEW_CHAT_TARGET).split('/')
+            // A request meant for one agent never goes to another in silence. Without the
+            // lists after a while, such as offline, the page opens and checks once they load.
+            val loaded =
+                if (agent.isEmpty()) null
+                else
+                    withTimeoutOrNull(10_000) {
+                        vm.state.first { !it.busy && it.agents.isNotEmpty() }
+                    }
+            if (agent.isEmpty()) create()
+            else if (
+                loaded != null &&
+                    (loaded.agents.none { it.id == agent } ||
+                        !canUseAgent(loaded.usableAgents, agent))
+            ) {
+                vm.notify("Cet agent n’est plus accessible.")
+                consumedTarget()
+                return@LaunchedEffect
+            } else {
+                startNew(agent)
+                focusComposer()
+            }
+            Analytics.track("quick_entry_opened", mapOf("source" to source))
+            consumedTarget()
+        } else if (targetChat.isNotBlank() && here) {
+            val target = notificationRoute(targetChat)
+            if (target == "fil") navigate(target)
+            else
+                nav.navigate(target) {
+                    val current = nav.currentDestination?.route
+                    if (current == "chat/{id}") {
+                        popUpTo(current) { inclusive = true }
+                    }
+                    // A rule opens above the list being read: Back returns to it.
+                    launchSingleTop = !target.startsWith("rules?")
+                }
+            consumedTarget()
+        }
+    }
+
+    LaunchedEffect(shared) {
+        val content = shared ?: return@LaunchedEffect
+        // Opening the installation clears its drafts: a share arrives after.
+        vm.state.first { !it.busy }
+        val draft =
+            try {
+                vm.draftShared(content)
+            } catch (error: Exception) {
+                vm.report(error)
+                consumedShared()
+                return@LaunchedEffect
+            }
+        backdrop.request()
+        nav.navigate("new-chat?agent=&project=&draft=${segment(draft)}") {
+            popUpTo(NEW_CHAT_ROUTE) { inclusive = true }
+        }
+        focusComposer()
+        Analytics.track(
+            "quick_entry_opened",
+            mapOf("source" to "share", "has_files" to content.files.isNotEmpty()),
+        )
+        consumedShared()
+    }
+
+    val recentAgents =
+        remember(conversations.state?.chats, state.agents, state.usableAgents) {
+            shortcutAgents(conversations.state?.chats.orEmpty(), state)
+        }
+    val shortcutPortraits = remember(vm.api) { PortraitLoader(vm.api) }
+    LaunchedEffect(vm.api, recentAgents) {
+        if (recentAgents.isEmpty()) return@LaunchedEffect
+        val portraits = buildMap {
+            for (agent in recentAgents) try {
+                shortcutPortraits.load(agent)?.let { put(agent.id, it.asAndroidBitmap()) }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                // Its initial stands in for a portrait that cannot be read.
+            }
+        }
+        val scope = vm.api.cacheScope
+        withContext(Dispatchers.Default) {
+            publishShortcuts(
+                browserContext.applicationContext,
+                scope,
+                state.session.account?.id.orEmpty(),
+                recentAgents,
+                portraits,
+                state.agents.filter { canUseAgent(state.usableAgents, it.id) },
+            )
+        }
     }
     CompositionLocalProvider(
         LocalFocusMode provides { focusedContent = it },

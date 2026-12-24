@@ -2,6 +2,7 @@ package build.cairn.app.data
 
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** Accept only a request belonging to the connected workspace; never fetch pasted URLs. */
 fun authorizationParameters(input: String, origin: HttpUrl): Map<String, String> {
@@ -23,4 +24,11 @@ fun authorizationParameters(input: String, origin: HttpUrl): Map<String, String>
         "Le lien contient des paramètres en double."
     }
     return url.queryParameterNames.associateWith { url.queryParameter(it).orEmpty() }
+}
+
+/** Whether a shared text is an app asking for access, as opposed to something to tell an agent. */
+internal fun isAuthorizationLink(text: String): Boolean {
+    val url = text.trim().toHttpUrlOrNull() ?: return false
+    return url.encodedPath in setOf("/authorize", "/oauth/authorize") &&
+        url.queryParameter("client_id") != null
 }

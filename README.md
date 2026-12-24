@@ -187,7 +187,7 @@ The Kotlin / Jetpack Compose client lives in [`apps/android/`](apps/android/READ
 It uses native Material 3 controls with the web theme’s current light/dark colors
 and saved appearance preference. Open `apps/android/` in Android Studio.
 It includes chats, streaming activity, attachments and artifacts, MCP management,
-Codex and Claude Code accounts and optional periodic notifications without Firebase.
+Codex and Claude Code accounts, notifications, sharing, shortcuts and a widget.
 [Android coverage](apps/android/README.md#coverage) and [validation](apps/android/VALIDATION.md)
 document the implemented workflows and device/deployment gates. Android builds
 run in their own CI workflow. Native MCP OAuth uses the accompanying server bridge.

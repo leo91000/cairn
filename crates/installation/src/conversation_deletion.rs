@@ -483,7 +483,7 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
     {
         db.delete(&key)?;
     }
-    for prefix in ["push-outbox:"] {
+    for prefix in ["push-outbox:", "turn-notice:"] {
         for (key, value) in db.keys(prefix)? {
             if value["runId"] == run || value["chatId"] == cid {
                 db.delete(&key)?;

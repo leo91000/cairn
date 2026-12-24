@@ -1,6 +1,7 @@
 package build.cairn.app.data
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,14 +14,19 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.work.WorkManager
+import build.cairn.app.system.UNSENT_REPLY
 import java.util.UUID
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 const val QUESTION_CHANNEL = "cairn-questions"
 const val EXECUTION_CHANNEL = "cairn-execution"
+const val TURN_CHANNEL = "cairn-turns"
 const val INSTALLATION_NOTIFICATION_TARGET = "@installation"
 const val RULE_NOTIFICATION_TARGET_PREFIX = "@rule/"
+/** A conversation to start: where it was asked for, then its agent when a shortcut names one. */
+const val NEW_CHAT_TARGET = "@new/"
+const val NEW_CHAT_ACTION = "build.cairn.app.NEW_CHAT"
 
 internal fun notificationTarget(intent: Intent): String? =
     when (intent.action) {
@@ -39,6 +45,13 @@ internal fun notificationTarget(intent: Intent): String? =
                 .orEmpty()
                 .takeIf { runCatching { UUID.fromString(it) }.isSuccess }
                 .orEmpty()
+        NEW_CHAT_ACTION ->
+            NEW_CHAT_TARGET +
+                (if (intent.getStringExtra("source") == "widget") "widget/" else "shortcut/") +
+                intent
+                    .getStringExtra("agent")
+                    ?.takeIf { runCatching { UUID.fromString(it) }.isSuccess }
+                    .orEmpty()
         else -> null
     }
 
@@ -70,6 +83,7 @@ class NotificationPreferences(private val context: Context) {
             it[nativeRegistrationRevisionKey] = UUID.randomUUID().toString()
         }
         schedule(context, value)
+        if (!value) clearNotifications(context)
     }
 
     internal suspend fun requireNativeReenrollment(expectedRevision: String?) {
@@ -86,7 +100,7 @@ class NotificationPreferences(private val context: Context) {
         }
 
         // Do not cancel the renewal worker itself: it still has to finish handling its 403.
-        if (refused) NotificationManagerCompat.from(context).cancelAll()
+        if (refused) clearNotifications(context)
     }
 
     suspend fun selectScope(scope: String): Boolean {
@@ -124,9 +138,14 @@ fun notificationsAllowed(context: Context): Boolean =
 
 fun schedule(context: Context, enabled: Boolean) {
     val manager = WorkManager.getInstance(context)
-    if (enabled) enqueueNativeDevice(context)
-    else {
-        manager.cancelUniqueWork("cairn-native-device")
-        NotificationManagerCompat.from(context).cancelAll()
-    }
+    // Runs at every opening: with pushes off, a followed conversation still has things to say.
+    if (enabled) enqueueNativeDevice(context) else manager.cancelUniqueWork("cairn-native-device")
+}
+
+/** Notifications are off for this device. A typed answer that could not leave stays readable. */
+private fun clearNotifications(context: Context) {
+    val manager = context.getSystemService(NotificationManager::class.java)
+    manager.activeNotifications
+        .filterNot { it.notification.extras.getBoolean(UNSENT_REPLY) }
+        .forEach { manager.cancel(it.tag, it.id) }
 }

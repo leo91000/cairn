@@ -9,7 +9,9 @@ use common::{RelayContext, relay_fixture::router};
 use axum::{Router, body::Body, http::StatusCode};
 use cairn_installation::{
     config::{MAIN_AGENT_ID, id, now},
+    notifications::pending,
     run_status::RunStatus,
+    runs::RunChanges,
     service::Service,
     validation::text,
 };
@@ -1303,4 +1305,651 @@ async fn delegated_replies_and_failures_stay_quiet_until_they_report_a_block() {
     let item = find(&listed, "id", text(&child, "id"));
     assert_eq!(item["outcome"]["status"], "blocked");
     assert_eq!(item["unread"], true, "{item}");
+}
+
+impl App {
+    /// A turn the account asked for, ending as the worker records it.
+    async fn turn(&self, who: &RelayContext, chat: &str, status: RunStatus) {
+        self.turn_with(who, chat, status, None).await;
+    }
+
+    async fn turn_with(
+        &self,
+        who: &RelayContext,
+        chat: &str,
+        status: RunStatus,
+        blocked: Option<&'static str>,
+    ) {
+        let message = id();
+        let (sent, body) = self
+            .request(
+                who,
+                "POST",
+                &format!("/api/chats/{chat}/messages"),
+                json!({ "id": message, "text": "Private request" }),
+            )
+            .await;
+        assert_eq!(sent, StatusCode::OK, "{body}");
+
+        let chat = chat.to_owned();
+        self.service
+            .store
+            .transaction(move |db| {
+                db.0.execute(
+                    "UPDATE chat_messages SET status='delivered' WHERE id=?",
+                    [&message],
+                )?;
+                if db.run(&chat)?.is_none() {
+                    db.add_run_fixture(&json!({
+                        "chatId": chat, "status": "running", "createdAt": now(),
+                    }))?;
+                }
+                db.change_run(&chat, RunChanges::status(RunStatus::Running))?;
+                db.change_run(
+                    &chat,
+                    RunChanges {
+                        status: Some(status),
+                        finished_at: Some(Some(now())),
+                        summary: Some("Private reply".into()),
+                        ..Default::default()
+                    },
+                )?;
+                if let Some(reason) = blocked {
+                    db.update_run_boundary_fixture(
+                        &chat,
+                        &json!({ "outcome": { "status": "blocked", "reason": reason } }),
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Lets the time a present reader has to open the conversation go by.
+    async fn elapse(&self) {
+        self.service
+            .store
+            .transaction(|db| {
+                for (key, mut notice) in db.keys("turn-notice:")? {
+                    notice["after"] = 0.into();
+                    db.set(&key, &notice, None)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn pushed(&self) -> Vec<Value> {
+        pending(&self.service, HashSet::new(), String::new(), 10, true)
+            .await
+            .unwrap()
+            .iter()
+            .map(|event| serde_json::to_value(event).unwrap())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_finished_turn_notifies_the_person_who_asked_for_it_unless_they_read_it() {
+    let app = App::new().await;
+    common::relay_fixture::allow_member(&app.service, "fixture-member", MAIN_AGENT_ID).await;
+    app.get(&app.owner, "/api/chats").await;
+    app.get(&app.member, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+
+    app.turn(&app.member, &chat, RunStatus::Succeeded).await;
+    assert!(
+        app.pushed().await.is_empty(),
+        "a present reader has time to see it"
+    );
+    app.elapse().await;
+    let pushed = app.pushed().await;
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0]["turn"], "finished");
+    assert_eq!(pushed[0]["chatId"], chat);
+    assert_eq!(pushed[0]["members"], json!(["fixture-member"]));
+    assert!(!pushed[0].to_string().contains("Private"));
+
+    // Another account's read says nothing about the person who asked.
+    let listed = app.get(&app.owner, "/api/chats").await;
+    let finished_at = find(&listed, "id", &chat)["readAt"].clone();
+    assert_eq!(pushed[0]["turnEndedAt"], finished_at);
+    app.read(&app.owner, &[chat_read(&chat, &finished_at)])
+        .await;
+    assert_eq!(app.pushed().await.len(), 1);
+
+    // Read while the installation was offline: the queued event is dropped.
+    app.read(&app.member, &[chat_read(&chat, &finished_at)])
+        .await;
+    assert!(app.pushed().await.is_empty());
+
+    // Read before the delay: never queued.
+    app.turn(&app.member, &chat, RunStatus::Failed).await;
+    let listed = app.get(&app.member, "/api/chats").await;
+    let finished_at = find(&listed, "id", &chat)["readAt"].clone();
+    app.read(&app.member, &[chat_read(&chat, &finished_at)])
+        .await;
+    app.elapse().await;
+    assert!(app.pushed().await.is_empty());
+
+    app.turn(&app.member, &chat, RunStatus::Failed).await;
+    app.elapse().await;
+    assert_eq!(app.pushed().await[0]["turn"], "failed");
+}
+
+#[tokio::test]
+async fn stopped_working_and_unattended_turns_notify_nobody() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+
+    app.turn(&app.owner, &chat, RunStatus::Cancelled).await;
+    app.elapse().await;
+    assert!(app.pushed().await.is_empty(), "the person stopped it");
+
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    app.service
+        .store
+        .change_run(&chat, RunChanges::status(RunStatus::Running))
+        .await
+        .unwrap();
+    app.elapse().await;
+    assert!(app.pushed().await.is_empty(), "it is working again");
+
+    // Written again before the notice leaves, while the next turn has yet to start.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    let (sent, body) = app
+        .request(
+            &app.owner,
+            "POST",
+            &format!("/api/chats/{chat}/messages"),
+            json!({ "id": id(), "text": "One more thing" }),
+        )
+        .await;
+    assert_eq!(sent, StatusCode::OK, "{body}");
+    app.elapse().await;
+    assert!(app.pushed().await.is_empty(), "the person wrote again");
+
+    // A compaction leaves the reply it follows as it was.
+    let compacted = chat.clone();
+    app.service
+        .store
+        .transaction(move |db| {
+            db.delete(&format!("turn-notice:{compacted}"))?;
+            db.update_run_boundary_fixture(
+                &compacted,
+                &json!({ "status": "running", "chatExecution": { "operation": "compact" } }),
+            )?;
+            db.change_run(&compacted, RunChanges::status(RunStatus::Succeeded))?;
+            assert!(db.kv(&format!("turn-notice:{compacted}"))?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Nobody wrote in this one, as in a rule's or a delegated conversation.
+    let (_, unattended) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let unattended = text(&unattended, "id").to_owned();
+    app.service
+        .store
+        .transaction(move |db| {
+            db.add_run_fixture(&json!({
+                "chatId": unattended, "status": "running", "createdAt": now(),
+            }))?;
+            db.change_run(&unattended, RunChanges::status(RunStatus::Succeeded))?;
+            assert!(
+                db.kv(&format!("turn-notice:{unattended}"))?.is_none(),
+                "no person to notify"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn only_the_latest_turn_is_told_to_the_last_person_who_wrote() {
+    let app = App::new().await;
+    common::relay_fixture::allow_member(&app.service, "fixture-member", MAIN_AGENT_ID).await;
+    app.get(&app.owner, "/api/chats").await;
+    app.get(&app.member, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    app.elapse().await;
+    let first = app.pushed().await;
+    assert_eq!(first.len(), 1);
+    assert_ne!(first[0]["members"], json!(["fixture-member"]));
+
+    // Beacon was away: another turn that ends the same way is not the one still queued, even
+    // before its own notice leaves.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    app.turn(&app.member, &chat, RunStatus::Succeeded).await;
+    assert!(app.pushed().await.is_empty(), "for whoever asked first");
+    app.elapse().await;
+    let second = app.pushed().await;
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0]["members"], json!(["fixture-member"]));
+
+    // The next turn takes the place of the one still queued.
+    app.turn_with(
+        &app.member,
+        &chat,
+        RunStatus::Succeeded,
+        Some("Private need"),
+    )
+    .await;
+    assert!(app.pushed().await.is_empty(), "no longer how it ended");
+    app.elapse().await;
+    let pushed = app.pushed().await;
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0]["turn"], "blocked");
+    assert_eq!(pushed[0]["members"], json!(["fixture-member"]));
+    assert!(!pushed[0].to_string().contains("Private"));
+
+    // A device checks the conversation itself before showing anything.
+    let detail = app.get(&app.member, &format!("/api/chats/{chat}")).await;
+    assert_eq!(detail["unread"], true);
+    app.read(&app.member, &[chat_read(&chat, &detail["readAt"])])
+        .await;
+    let detail = app.get(&app.member, &format!("/api/chats/{chat}")).await;
+    assert_eq!(detail["unread"], false);
+}
+
+#[tokio::test]
+async fn a_person_who_writes_where_the_fil_stays_quiet_is_still_told() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let parent = app.finished_chat().await;
+    let child = app.finished_chat().await;
+    let child = text(&child, "id").to_owned();
+    let mut stored = app.service.conversation_boundary(&child).await.unwrap();
+    stored["requestedBy"] = json!({ "chatId": parent["id"], "requestId": null });
+    app.service
+        .store
+        .save_conversation_boundary(stored)
+        .await
+        .unwrap();
+
+    for (status, told) in [
+        (RunStatus::Succeeded, "finished"),
+        (RunStatus::Failed, "failed"),
+    ] {
+        app.turn(&app.owner, &child, status).await;
+        app.elapse().await;
+        let pushed = app.pushed().await;
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0]["turn"], told);
+        let listed = app.get(&app.owner, "/api/chats").await;
+        let item = find(&listed, "id", &child);
+        assert_eq!(item["unread"], false, "the Fil stays quiet: {item}");
+        let detail = app.get(&app.owner, &format!("/api/chats/{child}")).await;
+        assert_eq!(detail["unread"], true, "{detail}");
+
+        app.read(&app.owner, &[chat_read(&child, &item["readAt"])])
+            .await;
+        assert!(app.pushed().await.is_empty());
+        let detail = app.get(&app.owner, &format!("/api/chats/{child}")).await;
+        assert_eq!(detail["unread"], false, "{detail}");
+    }
+
+    // Paused while the agent worked: the turn still ends, and nothing follows it.
+    app.turn(&app.owner, &child, RunStatus::Succeeded).await;
+    let mut stored = app.service.conversation_boundary(&child).await.unwrap();
+    stored["requestedBy"] = Value::Null;
+    stored["paused"] = true.into();
+    app.service
+        .store
+        .save_conversation_boundary(stored)
+        .await
+        .unwrap();
+    app.elapse().await;
+    assert_eq!(app.pushed().await[0]["turn"], "finished");
+}
+
+#[tokio::test]
+async fn a_compaction_only_delays_the_end_of_the_turn_it_follows() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+    let compaction = async |status: RunStatus, finished_at: Option<i64>| {
+        let chat = chat.clone();
+        app.service
+            .store
+            .transaction(move |db| {
+                db.update_run_boundary_fixture(
+                    &chat,
+                    &json!({
+                        "status": status, "finishedAt": finished_at,
+                        "chatExecution": { "operation": "compact" },
+                    }),
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    };
+
+    // Before the notice is queued, then once it waits for Beacon.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    let finished_at = now();
+    compaction(RunStatus::Running, None).await;
+    app.elapse().await;
+    assert!(app.pushed().await.is_empty());
+    compaction(RunStatus::Succeeded, Some(finished_at)).await;
+    assert_eq!(app.pushed().await.len(), 1);
+    compaction(RunStatus::Running, None).await;
+    assert!(app.pushed().await.is_empty());
+    compaction(RunStatus::Succeeded, Some(finished_at)).await;
+    let pushed = app.pushed().await;
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0]["turn"], "finished");
+}
+
+#[tokio::test]
+async fn only_the_question_a_turn_stops_on_stands_for_its_end() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+    let turns = async || {
+        app.elapse().await;
+        let mut pushed = app.pushed().await;
+        pushed.retain(|event| event["turn"].is_string());
+        pushed
+    };
+
+    // The agent asks, then stops there: the question is the notification.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    app.service
+        .question_receive(
+            &chat,
+            json!({
+                "id": "a".repeat(64), "blocking": false,
+                "fields": [{ "id": "answer", "title": "Which?" }],
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(turns().await.is_empty());
+
+    // It fails right after asking: the question alone would not say so.
+    app.turn(&app.owner, &chat, RunStatus::Failed).await;
+    assert_eq!(turns().await[0]["turn"], "failed");
+
+    // Left open by the previous turn, then a turn over in seconds.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    let quick = chat.clone();
+    app.service
+        .store
+        .transaction(move |db| {
+            db.update_run_boundary_fixture(&quick, &json!({ "turnStartedAt": now() + 1 }))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(turns().await[0]["turn"], "finished");
+    // The app following the conversation tells the two apart by the same start.
+    let path = format!("/api/chats/{chat}");
+    let detail = app.get(&app.owner, &path).await;
+    assert!(detail["execution"]["turnStartedAt"].is_i64());
+    let first = chat.clone();
+    app.service
+        .store
+        .transaction(move |db| {
+            db.update_run_boundary_fixture(&first, &json!({ "turnStartedAt": null }))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Asked long before the end.
+    app.service
+        .store
+        .transaction(|db| {
+            db.0.execute("UPDATE chat_questions SET created_at=created_at-120000", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for (blocked, told) in [(None, "finished"), (Some("Private need"), "blocked")] {
+        app.turn_with(&app.owner, &chat, RunStatus::Succeeded, blocked)
+            .await;
+        let pushed = turns().await;
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0]["turn"], told);
+    }
+
+    // The agent will resume by itself: the open question does not make this an end.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    let waiting = chat.clone();
+    app.service
+        .store
+        .transaction(move |db| {
+            let wakeup = serde_json::from_value(json!({
+                "id": id(), "reason": "Waiting for the build", "seconds": 60,
+                "createdAt": now(), "wakeAt": now() + 60_000, "messageId": null,
+            }))?;
+            db.update_run_boundary_fixture(&waiting, &json!({ "outcome": null }))?;
+            db.save_wakeup(&waiting, Some(&wakeup))
+        })
+        .await
+        .unwrap();
+    assert!(turns().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_answer_moves_on_even_while_the_queue_is_paused() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    app.request(
+        &app.owner,
+        "POST",
+        &format!("/api/chats/{chat}/pause"),
+        json!({ "paused": true }),
+    )
+    .await;
+    let (sent, body) = app
+        .request(
+            &app.owner,
+            "POST",
+            &format!("/api/chats/{chat}/messages"),
+            json!({ "id": id(), "text": "Private answer" }),
+        )
+        .await;
+    assert_eq!(sent, StatusCode::OK, "{body}");
+    let answers = async |question: Option<String>| {
+        app.service
+            .store
+            .transaction(move |db| {
+                db.0.execute(
+                    "UPDATE chat_messages SET question_id=? WHERE status='queued'",
+                    [question],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    };
+
+    // The pause lets an answer start the next turn, which may only be slow to.
+    answers(Some("a".repeat(64))).await;
+    app.elapse().await;
+    assert!(app.pushed().await.is_empty());
+
+    // A Stop holds that answer too, and the app following the conversation is told so.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    let path = format!("/api/chats/{chat}");
+    assert!(app.get(&app.owner, &path).await["answersHeld"].is_null());
+    let (stopped, body) = app
+        .request(&app.owner, "POST", &format!("{path}/stop"), json!({}))
+        .await;
+    assert_eq!(stopped, StatusCode::OK, "{body}");
+    assert_eq!(app.get(&app.owner, &path).await["answersHeld"], true);
+    app.elapse().await;
+    let pushed = app.pushed().await;
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0]["turn"], "finished");
+
+    // Any other message waits for the person to resume the queue.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    answers(None).await;
+    app.elapse().await;
+    let pushed = app.pushed().await;
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0]["turn"], "finished");
+}
+
+#[tokio::test]
+async fn a_failure_is_told_whatever_was_waiting_or_said_before() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+    let write = async || {
+        let (sent, body) = app
+            .request(
+                &app.owner,
+                "POST",
+                &format!("/api/chats/{chat}/messages"),
+                json!({ "id": id(), "text": "Private request" }),
+            )
+            .await;
+        assert_eq!(sent, StatusCode::OK, "{body}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+
+    // Said finished, then its environment could not be put away: the end keeps its time.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    app.elapse().await;
+    let finished = app.pushed().await;
+    assert_eq!(finished[0]["turn"], "finished");
+    app.service
+        .store
+        .change_run(&chat, RunChanges::status(RunStatus::Failed))
+        .await
+        .unwrap();
+    app.elapse().await;
+    let failed = app.pushed().await;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["turn"], "failed");
+    assert_eq!(failed[0]["turnEndedAt"], finished[0]["turnEndedAt"]);
+
+    // Written before the failure, and yet to be returned: nothing starts from it.
+    write().await;
+    app.turn(&app.owner, &chat, RunStatus::Failed).await;
+    app.elapse().await;
+    assert_eq!(app.pushed().await[0]["turn"], "failed");
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    write().await;
+    assert!(app.pushed().await.is_empty(), "written since");
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_start_is_told_once_while_it_is_retried() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    let answer = async || {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let (sent, body) = app
+            .request(
+                &app.owner,
+                "POST",
+                &format!("/api/chats/{chat}/messages"),
+                json!({ "id": id(), "text": "Private answer" }),
+            )
+            .await;
+        assert_eq!(sent, StatusCode::OK, "{body}");
+        app.service
+            .store
+            .transaction(|db| {
+                db.0.execute(
+                    "UPDATE chat_messages SET question_id=? WHERE status='queued'",
+                    ["a".repeat(64)],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    };
+    // The fixture has no managed Codex home for preparing this next turn.
+    let tick = async || {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        app.service.chat_tick(&HashSet::new()).await.unwrap();
+        let listed = app.get(&app.owner, "/api/chats").await;
+        let failed = find(&listed, "id", &chat).clone();
+        assert!(failed["error"].is_string(), "{failed}");
+        failed["readAt"].clone()
+    };
+
+    answer().await;
+    let failed_at = tick().await;
+    app.elapse().await;
+    assert_eq!(tick().await, failed_at, "the same failure");
+    for _ in 0..2 {
+        let pushed = app.pushed().await;
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0]["turn"], "failed");
+        assert_eq!(pushed[0]["turnEndedAt"], failed_at);
+        tick().await;
+    }
+
+    // Whoever writes again is told again.
+    answer().await;
+    assert_ne!(tick().await, failed_at);
+    assert!(app.pushed().await.is_empty());
+    app.elapse().await;
+    assert_eq!(app.pushed().await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_older_beacon_receives_no_turn() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+    let old = async || {
+        pending(&app.service, HashSet::new(), String::new(), 10, false)
+            .await
+            .unwrap()
+            .len()
+    };
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    app.elapse().await;
+    assert_eq!(old().await, 0);
+    assert_eq!(app.pushed().await.len(), 1);
+    assert_eq!(old().await, 0, "queued for a newer Beacon");
 }

@@ -75,3 +75,31 @@ it('delivers rule budget alerts without a fabricated chat target', async () => {
   await delivered
   expect(showNotification).toHaveBeenCalledWith('Rule limit', expect.objectContaining({ renotify: true, data: { url: `/installations/${installationId}/?rule=${ruleId}` } }))
 })
+
+it('keeps one end-of-turn notification per conversation', async () => {
+  const handlers: Record<string, (event: any) => void> = {}
+  const showNotification = vi.fn().mockResolvedValue(undefined)
+  runInNewContext(await readFile('apps/web/public/sw.js', 'utf8'), {
+    addEventListener: (type: string, callback: (event: any) => void) => { handlers[type] = callback },
+    registration: { showNotification },
+  })
+  const installationId = '00000000-0000-4000-8000-000000000001'
+  const chatId = '00000000-0000-4000-8000-000000000002'
+  const alertId = '00000000-0000-4000-8000-000000000003'
+  const alert = {
+    installationId,
+    chatId,
+    alertId,
+    title: 'Your agent has finished',
+    body: 'Open the conversation to read its reply.',
+  }
+  handlers.push({ data: { json: () => ({ ...alert, turn: 'finished' }) }, waitUntil: () => {} })
+  handlers.push({ data: { json: () => alert }, waitUntil: () => {} })
+
+  expect(showNotification).toHaveBeenNthCalledWith(1, 'Your agent has finished', expect.objectContaining({
+    tag: `${installationId}:turn-${chatId}`,
+    renotify: true,
+    data: { url: `/installations/${installationId}/chats/${chatId}` },
+  }))
+  expect(showNotification.mock.calls[1][1]).toMatchObject({ tag: `${installationId}:node-${alertId}` })
+})

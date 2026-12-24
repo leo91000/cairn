@@ -126,7 +126,8 @@ function node(cwd, args) {
     cwd,
     encoding: 'utf8',
     env: { PATH: process.env.PATH, TEST_PREFIX: 'synthetic-' },
-    timeout: 2000,
+    // Only guards against a hang: starting Node takes seconds on a busy machine.
+    timeout: 15000,
   })
 }
 

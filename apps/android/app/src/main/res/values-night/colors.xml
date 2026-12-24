@@ -2,4 +2,9 @@
     <bool name="cairn_light_status_bar">false</bool>
     <color name="cairn_brand">#091426</color>
     <color name="cairn_window">#0D0D12</color>
+    <color name="widget_surface">#17171E</color>
+    <color name="widget_outline">#2E8DB8E8</color>
+    <color name="widget_text">#B9BCC6</color>
+    <color name="widget_accent">#8DB8E8</color>
+    <color name="widget_on_accent">#0B1F33</color>
 </resources>

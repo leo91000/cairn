@@ -279,6 +279,10 @@ pub struct Chat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub next_selection: Option<crate::CodingAgentPreferences>,
+    /// A Stop holds the answers still queued: unlike others, they start nothing while paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub answers_held: Option<bool>,
     #[serde(default)]
     pub slug: String,
     #[serde(default)]
