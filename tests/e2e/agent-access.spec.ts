@@ -23,6 +23,7 @@ import {
   openAllAgents,
 } from './navigation'
 import { withSettledRoutes } from './route-lifecycle'
+import { scheduleDefinition } from './schedule-fixture'
 
 const MAIN_AGENT_ID = '00000000-0000-4000-8000-000000000001'
 
@@ -341,6 +342,30 @@ isolatedWorkspaceTest('nothing an Agent page opens or focuses stays behind its f
     await expect(page.getByRole('heading', { name: 'Nodes', level: 2 })).toBeFocused()
     await expectUncovered(page.getByRole('link', { name: 'Back to access', exact: true }))
   }
+})
+
+isolatedWorkspaceTest('a rule switch on an agent page tells the truth after a refusal', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Scheduled agent' })
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition('Morning triage', agent.id, 'Go'), enabled: true })
+  await useRelayForHttpMocks(page)
+  let refuse = true
+  await page.route('**/hook-rules/*/enabled', route => refuse
+    ? route.fulfill({ status: 503, json: { error: 'The installation is busy' } })
+    : route.continue())
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  const toggle = page.getByRole('region', { name: 'Rules it follows' }).getByRole('switch', { name: 'Enable Morning triage', exact: true })
+  await expect(toggle).toBeChecked()
+  await toggle.click()
+  await expect(page.getByText('The installation is busy', { exact: true })).toBeVisible()
+  await expect(toggle).toBeEnabled()
+  await expect(toggle).toBeChecked()
+
+  refuse = false
+  await toggle.click()
+  await expect(page.getByText('Rule disabled', { exact: true })).toBeVisible()
+  await expect(toggle).not.toBeChecked()
+  expect((await workspace.api(`/api/hook-rules/${rule.id}`)).blocks.map((block: { kind: string }) => block.kind)).toEqual(['disabled'])
 })
 
 isolatedWorkspaceTest('a failed task stands out on its agent page', async ({ page, workspace }) => {

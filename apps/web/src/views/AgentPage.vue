@@ -1242,7 +1242,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
 <template>
   <div ref="page" class="agent-page relative flex min-h-full w-full min-w-0 flex-col">
     <div aria-hidden="true" class="agent-halo pointer-events-none absolute -inset-x-9 -top-8 h-72 tablet:-inset-x-6 phone:-inset-x-3 phone:h-56" :style="{ '--agent-color': color }" />
-    <div ref="topRow" class="pointer-events-none sticky top-3.5 z-20 -mt-4.5 flex h-9 shrink-0 items-center gap-2 phone:top-[max(4px,env(safe-area-inset-top))] phone:mt-[min(0px,calc(env(safe-area-inset-top)-6px))] phone:h-11">
+    <div ref="topRow" class="pointer-events-none sticky top-3.5 z-20 -mt-4.5 flex h-9 shrink-0 items-center gap-2 phone:top-1 phone:-mt-1.5 phone:h-11">
       <RouterLink
         to="/agents"
         class="hidden! w-11 phone:inline-flex!"
@@ -1628,7 +1628,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 v-model="draft.instructions"
                 :readonly="busy && isNew"
                 rows="9"
-                class="max-h-[60vh] min-h-[min(236px,50vh)] rounded-[18px]! px-5! py-4.5! text-[14.5px]! leading-relaxed! field-sizing-content"
+                class="max-h-[60vh] min-h-[min(236px,50vh)] rounded-[18px]! px-5! py-4.5! text-[14.5px]! leading-relaxed! phone:text-base! field-sizing-content"
                 placeholder="Conventions, responsibilities, or checks this agent should always follow."
               /></label>
               <template v-else>

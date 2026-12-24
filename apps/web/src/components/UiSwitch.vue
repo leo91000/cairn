@@ -1,18 +1,27 @@
 <script setup lang="ts">
+import { ref, watch } from 'vue'
+
 // A native checkbox drawn as a switch. The label names what it turns on, including the
 // resource (e.g. "Can run its conversations on gpu-box"); the wrapper keeps a 44px target.
-defineProps<{
+const props = defineProps<{
   label: string
   disabled?: boolean
   // Elevated rights such as exclusive reservations show in the power colour.
   power?: boolean
 }>()
 const model = defineModel<boolean>({ required: true })
+const input = ref<HTMLInputElement>()
+// The checkbox moves at once, before a change that is sent: a refused one brings it back.
+watch(() => props.disabled, (disabled) => {
+  if (!disabled && input.value)
+    input.value.checked = model.value
+}, { flush: 'post' })
 </script>
 
 <template>
   <label class="inline-grid min-h-8 min-w-11 shrink-0 cursor-pointer place-items-center phone:min-h-11" :class="disabled ? 'cursor-not-allowed' : ''">
     <input
+      ref="input"
       v-model="model"
       type="checkbox"
       role="switch"

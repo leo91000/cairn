@@ -162,8 +162,8 @@ as the native editor opens.
 
 In the agent settings (Special powers section / « Pouvoirs spéciaux »), the owner
 can enable or remove the managed Patchright browser (`access.browser`). Enabling
-it goes through the elevated powers review screen and displays a dedicated badge
-in the overview. On both web and Android, the same section shows the status of
+it goes through the elevated powers review screen; Android also shows a badge in the
+overview. On both web and Android, the same section shows the status of
 the agent’s encrypted persistent profile (presence, archive size, whether it is
 currently in use) and lets the owner delete it after confirmation when no active
 conversation is using it. Deletion emits `agent_browser_profile_deleted` with
@@ -1383,9 +1383,10 @@ profile draft), and the section explains that the agent acts as a role and warns
 when the agent manages the whole installation. Members come from the Beacon's
 sharing list; the installation keeps, per agent, the accounts allowed in their
 current membership. Loading, empty and unavailable states match; the overview row
-shows a « Vous seul » / “Only you”, « Partagé » / “Shared” or « Indisponible » /
-“Unavailable” chip with the member count and the first allowed members' emails, and
-says it is checking the members while access loads. A new agent is the owner's alone.
+on Android and the card on the web say « Vous seul » / “Only you” or how many members
+may use it, with the first allowed members' emails, or that this is « Indisponible » /
+“Unavailable”, and
+say it is checking the members while access loads. A new agent is the owner's alone.
 Members see the agents they may use when starting or scheduling a conversation.
 The Clock editor uses the same creator and agent checks as other hook rules.
 Membership or agent access changes are checked when saving a rule and launching it.
@@ -1653,7 +1654,7 @@ coverage used, not a claim that every production account/provider was exercised.
 - Navigation uses Android system Back, bottom sheets and a navigation rail on wide
   windows. Chat and run readers hide the global phone navigation to maximize room.
 - The access and settings of an agent are sections that each open as a pushed screen on
-  every window size, where the wide web layout shows a left navigation next to the content. System Back
+  every window size; on the web the access cards open theirs in the same page. System Back
   closes a section, then asks before discarding unsaved changes (web: route guard and
   `beforeunload`).
 - On wide web screens, the column beside the rail lists the settings sections while Settings is open, and the Space while its pages are, with Integrations tabs across Connections, Plugins and MCPs. Android selects Espace from the dock or rail and opens Réglages from it, with each destination pushed as its own screen.
