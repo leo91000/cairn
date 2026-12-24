@@ -3,4 +3,10 @@
     <color name="cairn_brand">#F4F2EC</color>
     <!-- Launch window matches the Compose "Signal" background to avoid a flash on start. -->
     <color name="cairn_window">#F4F2EC</color>
+    <!-- The home screen widget, drawn by the launcher: the "Signal" colors of Theme.kt. -->
+    <color name="widget_surface">#FFFFFF</color>
+    <color name="widget_outline">#1F14365A</color>
+    <color name="widget_text">#5B6068</color>
+    <color name="widget_accent">#14365A</color>
+    <color name="widget_on_accent">#FFFFFF</color>
 </resources>
