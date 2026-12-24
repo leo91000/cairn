@@ -269,11 +269,16 @@ test('words given while the home message is being sent never join it', async ({ 
   await page.keyboard.press('Control+k')
   await page.getByRole('dialog', { name: 'Search and commands' }).getByRole('combobox').fill('Sort the inbox')
   await page.getByRole('option', { name: /^Give “Sort the inbox”/ }).click()
-  await expect(page.getByRole('status').filter({ hasText: 'Your message is still being sent.' })).toBeVisible()
+  // The search stays open with the words, ready for another try.
+  const search = page.getByRole('dialog', { name: 'Search and commands' })
+  await expect(search.getByRole('status')).toContainText('Your message is still being sent.')
+  await expect(search.getByRole('combobox')).toHaveValue('Sort the inbox')
   await expect(message).not.toHaveValue(/Sort the inbox/)
 
   release.resolve()
   await expect(page).toHaveURL(/\/chats\/.+/)
+  await expect(search.getByRole('status')).toHaveCount(0)
+  await page.keyboard.press('Escape')
   await expect(message).toHaveValue('')
   expect(sent).toEqual(['Check the backups'])
 })

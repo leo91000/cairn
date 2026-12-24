@@ -54,6 +54,8 @@ const props = defineProps<{
   unread: FilItem[]
   /** The agent of the message already being prepared, which receives the words given as a task. */
   agentId?: string
+  /** The message being prepared is on its way: new work waits until it has left. */
+  sending?: boolean
 }>()
 const emit = defineEmits<{
   close: []
@@ -422,7 +424,15 @@ onMounted(() => {
   input.value?.focus()
 })
 
+const held = ref(false)
+watch(() => props.sending, () => held.value = false)
+
 function run(command: Command, keyboard = false) {
+  if (props.sending && ('create' in command || 'createForAgent' in command)) {
+    held.value = true
+    return
+  }
+
   handOffFocus = ('create' in command || 'createForAgent' in command) || (keyboard && !('run' in command))
   emit('close')
   if ('to' in command)
@@ -500,6 +510,9 @@ function cancel() {
           <Icon :name="X" :size="16" />
         </button>
       </label>
+      <p v-if="held" role="status" class="m-0! shrink-0 border-b border-line bg-soft px-5 py-2.5 text-[13px]">
+        Your message is still being sent. Try again in a moment.
+      </p>
       <div
         id="command-results"
         ref="list"

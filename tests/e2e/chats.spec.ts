@@ -455,6 +455,7 @@ for (const change of ['a new conversation', 'another agent'] as const) {
     await authenticateWorkspace(page)
     const composer = page.getByRole('textbox', { name: 'Message', exact: true })
     await composer.fill('Uncertain first message')
+    await page.getByLabel('Attach files', { exact: true }).setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes') })
     await page.getByRole('button', { name: 'Send', exact: true }).click()
     await expect(page.getByText('Connection unavailable. Please try again.', { exact: true })).toBeVisible()
 
@@ -472,8 +473,11 @@ for (const change of ['a new conversation', 'another agent'] as const) {
     await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
     expect(chats).toHaveLength(2)
     expect(chats[1]).not.toBe(chats[0])
-    if (change === 'another agent')
-      expect(workspace.service.chats.detail(chats[1]!).agentId).toBe(ops.id)
+    if (change === 'another agent') {
+      const detail = workspace.service.chats.detail(chats[1]!)
+      expect(detail.agentId).toBe(ops.id)
+      expect(detail.messages[0].attachments.map((attachment: { name: string }) => attachment.name)).toEqual(['notes.txt'])
+    }
   })
 }
 

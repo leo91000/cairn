@@ -773,7 +773,8 @@ test('inline artifact loads and failures leave the following text in place', asy
 
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
-  await page.goto(workspacePath(`/chats/${chatId}`))
+  // The held images are part of the page's load, which would never end.
+  await page.goto(workspacePath(`/chats/${chatId}`), { waitUntil: 'domcontentloaded' })
   const message = page.locator('.chat-message .markdown').filter({ hasText: 'Next paragraph' })
   const frames = message.locator('.artifact-frame')
   const videoFrame = frames.nth(1)

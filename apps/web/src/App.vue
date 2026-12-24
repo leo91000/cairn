@@ -1175,6 +1175,7 @@ function submitSnooze() {
     v-if="paletteOpen"
     :unread="unread"
     :agent-id="newMessageAgent"
+    :sending="route.path === '/' && conversationView?.sendingFirst"
     @close="closePalette"
     @shortcuts="openShortcuts"
     @navigate="navigateWorkspace"
