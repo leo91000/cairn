@@ -462,15 +462,6 @@ Two or three executions that each transfer at least 60% of the protection rate
 in at least one direction for two consecutive intervals can split the slice's
 256 MiB/s equally. Only sustained directions are raised.
 
-Four through eight sustained readers or writers can borrow spare capacity
-in one direction. Two consecutive calm samples must have the same peers,
-average latency at most 0.75 ms on both layers, and at least 80% of the
-current aggregate rate completed on both. Each peer must use 60% of its
-equal share. The controller doubles the fair share up to 1 GiB/s in total
-with an initial floor of 80 MiB/s per execution. The opposite direction
-keeps its existing limits. A low-volume peer, mixed bulk traffic, a missed
-sample or pressure returns the group to the protective rates.
-
 When one service reads and the other writes, each can reach 256 MiB/s in its
 own direction. The controller uses solo rates observed within the last ten
 seconds, after two calm measurements at equal shares. It reserves 20% of the
@@ -520,6 +511,51 @@ requests with low latency, the controller re-evaluates throughput after 300 ms
 without shortening an active pause. This reactive mechanism can cause transient
 latency spikes. On other topologies, systemd ceilings stay fixed. No manual
 tuning or startup throughput test is required.
+
+### Tune four to eight concurrent transfers
+
+On a responsive native work volume, four to eight busy services can now
+borrow bandwidth while reading and writing at the same time. Cairn
+samples roughly every 100 ms. Each service borrows in its busier
+direction only, with the other direction still capped at 64 MiB/s.
+Two consecutive samples must agree on every borrower and direction.
+Each service must use at least 60% of its fair share. Each direction
+must show at least 80% uptake from those services and matching progress
+on both devices. A loan doubles the share (initial floor 80 MiB/s,
+subject to the configured ceiling). At 65–80% uptake Cairn holds the
+current rate. Underuse, a light peer, missed samples or pressure restore
+the ordinary limits. Buffered demand alone cannot qualify.
+
+The native node operator can tune this behavior independently on each
+machine. Install a root-owned regular file at `/etc/cairn/native-io.json`.
+For example, to allow up to 2 GiB/s of raised limits on a fast NVMe,
+write the following file and replace it atomically.
+
+```json
+{
+  "groupMaxMibS": 2048,
+  "latencyUs": 1500,
+  "backingSlackMibS": 192
+}
+```
+
+| Key | Default | Range | Meaning |
+| --- | ---: | ---: | --- |
+| `groupMaxMibS` | 1024 | 256–4096 | Maximum sum of boosted limits in MiB/s. Set 256 to disable group loans. The existing per-direction baseline remains in force. |
+| `latencyUs` | 1250 | 100–2000 | Maximum mean request time in microseconds on each layer per sample. |
+| `backingSlackMibS` | 160 | 0–512 | Maximum extra throughput on the backing disk over the work volume in MiB/s, including other clients of the same disk. |
+
+The controller checks for changes every two seconds. A change drops
+active group loans and restarts observation. Omitted keys and a missing
+file use defaults. An invalid file, unknown field or unreadable setting
+suspends group loans and logs a warning. Keep the file within 4096 bytes.
+These settings leave the single-service and two- or three-service policies
+unchanged. Higher limits can increase latency for other disk users.
+Check both levels of `io.max`, block latency and memory pressure under
+the same workload before raising them further. In particular, increasing
+these rates cannot restore a file cache lost to memory pressure.
+
+### Migration and updates
 
 After a migration or update, the shared slice can still carry ceilings from an
 older backing device, even if systemd shows only the pool path. At startup,
@@ -728,5 +764,7 @@ per-reader split on the 768 MiB/s profile. On the fast profile (3,584 MiB/s),
 add `cairnfast=1` to the guest kernel command line to also require a symmetric
 increase above 256 MiB/s per reader and verify the corresponding collective
 ceiling. That profile also requires four readers to receive equal loans,
-yield on a budget reset and regain capacity. The separate systemd qualification also verifies recovery after
+yield on a budget reset, regain capacity and keep borrowing while a writer
+is active. It disables and restores group loans through a settings file
+while the readers run. The separate systemd qualification verifies recovery after
 supervisor loss and preservation of queue settings.
