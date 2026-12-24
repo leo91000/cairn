@@ -2,7 +2,7 @@
 use super::plan_measurements::{Attempt, Fixture, Project};
 use crate::{store::Db, validation::text};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 /// A conversation that kept its tree while the branch moved on.
 async fn superseded(fixture: &Fixture, extra: Value) -> (Project, Attempt) {
@@ -38,6 +38,33 @@ async fn received(response: reqwest::Response) -> tempfile::TempDir {
         .await
         .unwrap();
     target
+}
+
+/// The manager's report of the plan request that `exchange` makes. The shared
+/// reporting queue may drop one while other tests use it.
+async fn manager_report(exchange: impl AsyncFn()) -> Value {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(std::sync::Arc::new(log.reopen().unwrap()))
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    for _ in 0..20 {
+        exchange().await;
+        for _ in 0..20 {
+            crate::performance::flush(Duration::from_secs(5));
+            let output = std::fs::read_to_string(log.path()).unwrap();
+            let report = output
+                .lines()
+                .find(|line| line.contains("node_plan_manager"));
+            if let Some(report) = report {
+                return serde_json::from_str(report).unwrap();
+            }
+            // The server learns of an abandoned request a little later.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    panic!("no report was delivered");
 }
 
 const RETAINED: &str = r#"{"kind":"initial","workspace":false,"projectsRetained":true}"#;
@@ -127,6 +154,42 @@ async fn a_pinned_project_is_offered_at_once_and_stays_pinned_for_a_retained_dis
 }
 
 #[tokio::test]
+async fn only_a_native_plan_can_claim_retained_projects() {
+    let fixture = Fixture::new().await;
+    let project = fixture.project(3);
+    let extra = json!({ "backend": "firecracker", "resumeWorkspace": false });
+    let attempt = fixture.attempt(&project, extra).await;
+
+    let seed = received(fixture.post(&attempt.id, "seed", retained()).await).await;
+    let generation = attempt.project_root.file_name().unwrap();
+    let tree = seed
+        .path()
+        .join(generation)
+        .join(text(&project.value, "id"));
+    assert!(tree.join("package-0/part-0/file-0").exists());
+}
+
+#[tokio::test]
+async fn an_abandoned_build_is_reported_as_pending_with_the_step_it_waited_for() {
+    let fixture = Fixture::new().await;
+    let (_project, attempt) = superseded(&fixture, json!({})).await;
+    let packing = crate::project_archives::lock().lock().await;
+    let report = manager_report(async || {
+        // Long enough to reach the lock, which the test holds throughout.
+        let request = fixture.post(&attempt.id, "plan", json!({}));
+        let waited = tokio::time::timeout(Duration::from_secs(3), request).await;
+        assert!(waited.is_err(), "the archive was offered without its lock");
+    })
+    .await;
+    drop(packing);
+
+    let report = &report["fields"];
+    assert_eq!(report["phase"], "archive_queue");
+    assert_eq!(report["outcome"], "abandoned");
+    assert_eq!(report["archives"], "pending");
+}
+
+#[tokio::test]
 async fn deferral_keeps_every_authorization_check() {
     let fixture = Fixture::new().await;
     let (_project, attempt) = superseded(&fixture, json!({})).await;
@@ -184,33 +247,15 @@ async fn deferral_keeps_every_authorization_check() {
 
 #[tokio::test]
 async fn a_served_plan_reports_each_of_its_steps_without_its_contents() {
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_writer(std::sync::Arc::new(log.reopen().unwrap()))
-        .finish();
     let fixture = Fixture::new().await;
     let (project, attempt) = superseded(&fixture, json!({})).await;
-    let _subscriber = tracing::subscriber::set_default(subscriber);
-
-    // The shared reporting queue may drop one while other tests use it.
-    let mut report = None;
-    for _ in 0..100 {
+    let report = manager_report(async || {
         let request = json!({ "deferArchives": true });
         json_body(fixture.post(&attempt.id, "plan", request).await).await;
-        crate::performance::flush(std::time::Duration::from_secs(5));
-        let output = std::fs::read_to_string(log.path()).unwrap();
-        report = output
-            .lines()
-            .find(|line| line.contains("node_plan_manager"))
-            .map(str::to_owned);
-        if report.is_some() {
-            break;
-        }
-    }
+    })
+    .await;
 
-    let report = report.expect("no report was delivered");
-    let fields = serde_json::from_str::<Value>(&report).unwrap()["fields"].take();
+    let fields = &report["fields"];
     assert_eq!(fields["attempt_id"], attempt.id);
     assert_eq!(fields["outcome"], "served");
     assert_eq!(fields["archives"], "deferred");
@@ -232,6 +277,6 @@ async fn a_served_plan_reports_each_of_its_steps_without_its_contents() {
         &fixture.node,
         fixture.root.path().to_str().unwrap(),
     ] {
-        assert!(!report.contains(content));
+        assert!(!report.to_string().contains(content));
     }
 }

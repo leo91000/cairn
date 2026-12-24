@@ -37,6 +37,10 @@ impl Manager {
         self.authenticated = true;
     }
 
+    pub(super) fn is_authenticated(&self) -> bool {
+        self.authenticated
+    }
+
     pub(super) fn archives(&mut self, outcome: &'static str) {
         self.archives = outcome;
     }

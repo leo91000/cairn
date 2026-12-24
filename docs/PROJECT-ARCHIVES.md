@@ -204,12 +204,12 @@ time leaves only its own report, abandoned in `response_headers`.
 | | `archive_lookup` | archive index, Git origin |
 | | `archive_queue` | waiting for another archive |
 | | `archive_space`, `archive_pack`, `archive_verify`, `archive_publish` | building this archive |
-| | `archives` | `offered`, `deferred`, `files` (sent instead), `unavailable` (but required) or `none` (not considered) |
+| | `archives` | `offered`, `deferred`, `files` (sent instead), `unavailable` (but required), `pending` (still being looked up or built) or `none` (not considered) |
 | `node_plan_request` | `manager_ms`, `outside_manager_ms` | manager work, or connection and transport |
 | | `response_body`, `decode`, `received_bytes` | download and parsing |
 
 The manager returns its own time in `x-cairn-plan-manager-ms`, with refusals too
-unless the node's identity is rejected. Without that header, as from an older
+once it has confirmed the node's identity. Without that header, as from an older
 manager, the node omits `manager_ms` and `outside_manager_ms`.
 
 ## Storage and recovery

@@ -527,6 +527,7 @@ async fn describe_plan(
     if plan["backend"] == "native" && plan["fullNativeSeed"] != true {
         use crate::project_archives::Offer;
 
+        observation.archives("pending");
         let phases = &mut observation.phases;
         let defer = request.defer_archives;
         match crate::project_archives::offer(s, &run, &root, &plan, defer, phases).await? {
@@ -861,10 +862,10 @@ async fn serve_plan(s: &Service, attempt: &str, input: &Input, phases: Phases) -
         }
         Err(error) => error.into_response(),
     };
-    let status = response.status();
-    let elapsed_ms = observation.finish(status.as_u16());
-    // Tell only an accepted node how long its request took.
-    if status != axum::http::StatusCode::UNAUTHORIZED {
+    // Tell only an enrolled node how long its request took.
+    let authenticated = observation.is_authenticated();
+    let elapsed_ms = observation.finish(response.status().as_u16());
+    if authenticated {
         response
             .headers_mut()
             .insert(plan_observation::MANAGER_MS, elapsed_ms.into());
