@@ -544,6 +544,9 @@ struct Maintenance {
     oversized: HashMap<String, (String, String)>,
     // The archive each registered project offered at its last look.
     offered: HashMap<String, Option<String>>,
+    // The last retired archive of a project key, until its successor is published.
+    // A discarded build must not cost the next one its predecessor's Git pack.
+    retired: HashMap<String, Archive>,
     #[cfg(test)]
     packing: Option<Arc<tokio::sync::Barrier>>,
 }
@@ -555,6 +558,7 @@ impl Maintenance {
             free: None,
             oversized: HashMap::new(),
             offered: HashMap::new(),
+            retired: HashMap::new(),
             #[cfg(test)]
             packing: None,
         }
@@ -593,7 +597,6 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
 
     let source = Path::new(text(project, "path"));
     let mut previous = latest(&s.config, project).await?;
-    let mut retired = None;
     let remote = crate::project_git::refresh_target(
         source,
         project,
@@ -651,7 +654,9 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
                 return Ok(Refreshed::Moved);
             }
             tokio::fs::remove_file(&index).await?;
-            retired = previous.take();
+            if let Some(descriptor) = previous.take() {
+                state.retired.insert(project_key.clone(), descriptor);
+            }
             state.free = None;
         }
     }
@@ -700,8 +705,14 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         origin: &origin,
         revision: &revision,
     };
-    Box::pin(remote.checkout(&target, retired.as_ref(), recheck)).await?;
+    let retired = state.retired.get(&project_key);
+    let checkout = Box::pin(remote.checkout(&target, retired, recheck)).await;
     recheck().await?;
+    if checkout.as_ref().is_err_and(|error| error.status == 409) {
+        // The registered repository names another remote now.
+        return Ok(Refreshed::Moved);
+    }
+    checkout?;
     if crate::project_git::revision(&target, &s.config).await? != revision
         || crate::project_git::origin(&target, &s.config)
             .await
@@ -796,6 +807,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
     };
     recheck().await?;
     crate::native::atomic_write(&index, &serde_json::to_vec(&recorded)?).await?;
+    state.retired.remove(&recorded.archive.key);
     Ok(if resident {
         Refreshed::Published
     } else {
@@ -813,9 +825,10 @@ async fn begin_pass(s: &Service, state: &mut Maintenance) -> Result<VecDeque<Str
         .into_iter()
         .map(serde_json::to_value)
         .collect::<serde_json::Result<Vec<_>>>()?;
-    if !state.oversized.is_empty() {
+    if !state.oversized.is_empty() || !state.retired.is_empty() {
         let keys: HashSet<_> = projects.iter().map(key).collect();
         state.oversized.retain(|key, _| keys.contains(key));
+        state.retired.retain(|key, _| keys.contains(key));
     }
     let ids: VecDeque<_> = projects
         .iter()
@@ -1491,6 +1504,7 @@ mod tests {
             state.packing = Some(barrier.clone());
 
             let id = text(&project, "id").to_owned();
+            let waiting = id.clone();
             let edit = async {
                 barrier.wait().await;
                 if change == "push" {
@@ -1516,6 +1530,7 @@ mod tests {
                             let mut edited = db.project(&id)?.unwrap();
                             let revision = edited.revision.clone();
                             edited.settings.base_branch = "other".into();
+                            edited.revision = crate::config::id();
                             db.save_project(&edited, Some(&revision)).map(|_| ())
                         })
                         .await
@@ -1523,16 +1538,17 @@ mod tests {
                 }
                 barrier.wait().await;
             };
-            let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-                tokio::join!(refresh(&s, &project, &mut state), edit)
+            tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::join!(look_at(&s, &waiting, None, &mut state), edit)
             })
             .await
             .unwrap();
-            // An edit ends the authorization the build started with.
-            match change {
-                "push" | "older" | "origin" => assert_eq!(result.unwrap(), Refreshed::Moved),
-                _ => assert_eq!(result.unwrap_err().status, 403, "{change}"),
-            }
+
+            // A move asks for another look. An edit ends the authorization that the
+            // build started with, and leaves the project to the next pass.
+            let moved = ["push", "older", "origin"].contains(&change);
+            let expected = if moved { vec![waiting] } else { Vec::new() };
+            assert_eq!(s.archive_requests.waiting(), expected, "{change}");
             let offered = latest(&s.config, &project).await.unwrap();
             let expected = (change == "older").then_some(&old);
             assert_eq!(
@@ -1555,6 +1571,76 @@ mod tests {
             }
             s.shutdown.cancel();
         }
+    }
+
+    #[tokio::test]
+    async fn an_origin_change_during_the_transfer_asks_for_another_look() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let project = repository(&s, &path, 1).await;
+        let mirror = root.path().join("mirror");
+        git(&path, &["clone", "--bare", ".", mirror.to_str().unwrap()]);
+
+        // Git runs this between the lookup and the end of the clone.
+        std::fs::create_dir_all(&s.config.home).unwrap();
+        let hooks = root.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("post-checkout");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ngit -C '{}' remote set-url origin '{}'\n",
+                path.display(),
+                mirror.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &hook,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(
+            s.config.home.join(".gitconfig"),
+            format!("[core]\n\thooksPath = {}\n", hooks.display()),
+        )
+        .unwrap();
+
+        let mut state = Maintenance::new(CACHE_BYTES);
+        let refreshed = refresh(&s, &project, &mut state).await.unwrap();
+        assert_eq!(refreshed, Refreshed::Moved);
+        assert_eq!(latest(&s.config, &project).await.unwrap(), None);
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_discarded_build_keeps_its_predecessor_for_the_next_one() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let project = repository(&s, &path, 1).await;
+        let mut state = Maintenance::new(CACHE_BYTES);
+        refresh(&s, &project, &mut state).await.unwrap();
+        let first = latest(&s.config, &project).await.unwrap().unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        state.packing = Some(barrier.clone());
+        git(&path, &["commit", "--allow-empty", "-m", "next"]);
+        let push = async {
+            barrier.wait().await;
+            git(&path, &["commit", "--allow-empty", "-m", "move"]);
+            barrier.wait().await;
+        };
+        let (refreshed, ()) = tokio::join!(refresh(&s, &project, &mut state), push);
+        assert_eq!(refreshed.unwrap(), Refreshed::Moved);
+        assert_eq!(state.retired.get(&first.key), Some(&first));
+
+        state.packing = None;
+        let refreshed = refresh(&s, &project, &mut state).await.unwrap();
+        assert_eq!(refreshed, Refreshed::Published);
+        assert!(state.retired.is_empty());
+        s.shutdown.cancel();
     }
 
     #[tokio::test]
