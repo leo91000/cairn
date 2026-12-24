@@ -1629,7 +1629,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 v-model="draft.instructions"
                 :readonly="busy && isNew"
                 rows="9"
-                class="max-h-[60vh] min-h-[min(236px,50vh)] rounded-[18px]! px-5! py-4.5! text-[14.5px]! leading-relaxed! phone:text-base! field-sizing-content"
+                class="max-h-[60vh] min-h-[min(236px,50vh)] rounded-[18px]! px-5! py-4.5! text-[14.5px]! leading-relaxed! phone:text-[16px]! field-sizing-content"
                 placeholder="Conventions, responsibilities, or checks this agent should always follow."
               /></label>
               <template v-else>

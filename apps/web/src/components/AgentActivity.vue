@@ -20,6 +20,7 @@ import { setHookRuleEnabled } from '../../../../packages/contracts/generated/set
 import { analytics } from '../analytics'
 import { api, notify } from '../api'
 import { chatListKnown } from '../chat-list'
+import { waitUntil } from '../chat-wait'
 import { filFilter, filSearchOpen } from '../fil-view'
 import { blockTitles, canToggleRule, describeTrigger } from '../hook-rules'
 import {
@@ -76,7 +77,12 @@ const tones: Partial<Record<FilItem['kind'], string>> = {
   review: 'text-warning',
 }
 const detail = (item: FilItem) => [item.subtitle, item.project].filter(Boolean).join(' · ')
-const wait = (item: FilItem) => item.wakeAt && item.wakeAt > shell.now.value ? `Resumes ${moment(item.wakeAt)}` : shortAge(item.at, shell.now.value)
+
+function wait(item: FilItem) {
+  return item.wakeAt === undefined
+    ? shortAge(item.at, shell.now.value)
+    : waitUntil({ ...item, wakeAt: item.wakeAt }, shell.now.value, moment)
+}
 
 function mark(item: FilItem): { icon: IconName, tone: string, label: string } {
   if (item.outcome === 'blocked')
@@ -115,7 +121,10 @@ async function loadRules() {
     if (disposed)
       return
     catalog.value = names
-    rules.value = found.toSorted((a, b) => Number(!!a.blocks.length) - Number(!!b.blocks.length) || a.name.localeCompare(b.name))
+    // The rules on screen keep their place when one is switched off, so it can be switched back.
+    const places = new Map(rules.value.map((rule, index) => [rule.id, index]))
+    rules.value = found.toSorted((a, b) => (places.get(a.id) ?? places.size) - (places.get(b.id) ?? places.size)
+      || Number(!!a.blocks.length) - Number(!!b.blocks.length) || a.name.localeCompare(b.name))
   }
   catch (error) {
     if (!disposed)

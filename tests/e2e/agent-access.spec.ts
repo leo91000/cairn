@@ -376,6 +376,8 @@ isolatedWorkspaceTest('nothing an Agent page opens or focuses stays behind its f
 isolatedWorkspaceTest('a rule switch on an agent page tells the truth after a refusal', async ({ page, workspace }) => {
   const agent = workspace.service.agent({ name: 'Scheduled agent' })
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition('Morning triage', agent.id, 'Go'), enabled: true })
+  for (let index = 1; index < 7; index++)
+    await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition(`Nightly step ${index}`, agent.id, 'Go'), enabled: true })
   await useRelayForHttpMocks(page)
   let refuse = true
   await page.route('**/hook-rules/*/enabled', route => refuse
@@ -393,8 +395,19 @@ isolatedWorkspaceTest('a rule switch on an agent page tells the truth after a re
   refuse = false
   await toggle.click()
   await expect(page.getByText('Rule disabled', { exact: true })).toBeVisible()
+  // Among more rules than the page lists, it stays there to be switched back.
   await expect(toggle).not.toBeChecked()
+  await expect(page.getByRole('region', { name: 'Rules it follows' }).getByRole('switch')).toHaveCount(6)
   expect((await workspace.api(`/api/hook-rules/${rule.id}`)).blocks.map((block: { kind: string }) => block.kind)).toEqual(['disabled'])
+})
+
+isolatedWorkspaceTest('fields on an agent page are large enough for a phone not to zoom', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Readable fields' })
+  await page.setViewportSize({ width: 390, height: 700 })
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=settings`))
+  await authenticateWorkspace(page)
+  for (const field of ['Instructions', 'Name', 'Description'])
+    await expect(page.getByLabel(field, { exact: true })).toHaveCSS('font-size', '16px')
 })
 
 isolatedWorkspaceTest('a failed task stands out on its agent page', async ({ page, workspace }) => {
