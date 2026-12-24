@@ -105,6 +105,12 @@ existing workload unit. Its per-conversation ceilings and shared node slice boun
 CPU/RAM/PIDs; it cannot delegate processes into another cgroup. The existing
 freeze monitor freezes them together. Stop, cancellation, revocation/lease expiry,
 guardian death and controller death fence the entire unit before storage unmount.
+After a successful stop of an inactive or failed unit, the controller can still
+observe tasks leaving the delegated cgroup. It reads the same `cgroup.events`
+again every 50 ms for up to one second within the stop command's remaining
+budget. Only an explicit `populated 0` or removal of the group confirms that it
+has drained. A timeout leaves the workload unconfirmed and cleanup retains
+ownership. This observation sends no further stop commands.
 When completion is refused, `native_workload_fence` reports a bounded systemd
 state, stop-command outcome, cgroup populated/frozen flags and remaining task
 counter. Reports are limited to one per node process per 30 seconds, with the
