@@ -27,6 +27,13 @@ internal class ResourceSave(
     val pendingCreation: Boolean
         get() = pending.isNotBlank() || uncertain
 
+    // After confirming that the identity is absent, keep the corrected POST
+    // across recreation in case its reply is also lost.
+    fun replacePendingCreation(body: JsonObject) {
+        check(pending.isNotBlank() && body["creationId"]?.jsonPrimitive?.content == creationId)
+        pending = body.toString()
+    }
+
     suspend fun save(
         api: CairnApi,
         path: String,

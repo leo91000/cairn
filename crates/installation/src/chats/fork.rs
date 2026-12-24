@@ -46,6 +46,7 @@ pub(crate) fn fork(
     // Imported text can come from other people, agents or automation. It cannot
     // establish the single-person provenance required for hook rule changes.
     record_entry(db, &target.id, &EntryWriter::Unknown)?;
+    crate::agent_administration::inherit_history(db, &source.id, &target.id)?;
 
     // A reply keeps its position while it streams. A steering message may
     // appear below it before the event that completes the reply.

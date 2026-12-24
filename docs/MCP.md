@@ -727,8 +727,9 @@ environments wait for their current node or a confirmed change. See
 
 Every node, VM or native, supports exclusive reservations. Both public
 management MCP and `cairn_installation` expose the same agent `exclusiveNodes`
-grants. Only the owner can add those grants;
-installation agents retain the existing refusal for sensitive permission expansion.
+grants. The owner can add them in the apps. An [authorized agent administrator](adr/0102-bounded-agent-administration.md)
+can also pass on reservations it holds to a private agent in an eligible owner
+conversation. Public manage alone cannot expand the profile.
 Run-scoped workspace tools (`acquire_exclusive`, `exclusive_status`,
 `renew_exclusive`, `release_exclusive`) now support matching native executions too.
 

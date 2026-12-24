@@ -12,6 +12,10 @@ export interface AccessPolicy {
   mcps: Array<string> | null
   mcpTools: { [key in string]: Array<string> }
   installation: boolean
+  /**
+   * Only the owner can change this in the apps. Omission preserves an existing grant.
+   */
+  agentAdministration?: boolean
   delegation: boolean
   browser: boolean
   sandbox: 'yolo' | 'workspace-write' | 'read-only'

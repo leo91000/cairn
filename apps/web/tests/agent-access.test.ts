@@ -173,6 +173,15 @@ it('summarizes an agent for the list and places server errors in their section',
   expect(errorSection('A revoked node cannot be reserved.')).toBe('nodes')
 })
 
+it('keeps installation revocation when rebasing an administration grant in either direction', () => {
+  const base = newAgentDraft()
+  base.access.installation = true
+  const granted = { ...base, access: { ...base.access, agentAdministration: true } }
+  const revoked = { ...base, access: { ...base.access, installation: false } }
+  for (const merged of [rebaseDraft(base, granted, revoked), rebaseDraft(base, revoked, granted)])
+    expect(merged.access).toMatchObject({ installation: false, agentAdministration: false })
+})
+
 it('starts new agents restricted until the owner widens their access', () => {
   expect(newAgentDraft().access).toEqual({
     backend: 'auto',
@@ -182,6 +191,7 @@ it('starts new agents restricted until the owner widens their access', () => {
     mcps: [],
     mcpTools: {},
     installation: false,
+    agentAdministration: false,
     delegation: false,
     browser: false,
     sandbox: 'yolo',
@@ -516,6 +526,21 @@ it('lists the accounts and hook rules affected by widened agent rights', () => {
     section: 'people',
     text: 'These new rights apply to: Installation owner, member@example.com. Hook rules that can use this agent: none configured.',
   })
+})
+
+it('separates shared access from owner-only administration, alone or with another power', () => {
+  const saved = newAgentDraft()
+  saved.access.installation = true
+  const audience = { accounts: ['Installation owner', 'member@example.com'], hookRules: ['Weekly'] }
+  for (const delegation of [false, true]) {
+    const draft = structuredClone(saved)
+    draft.access.agentAdministration = true
+    draft.access.delegation = delegation
+    const line = reviewLines(saved, draft, context, undefined, audience).at(-1)!
+    expect(line.text).toContain('written only by the owner')
+    expect(line.text).toContain('Accounts with access to this agent: Installation owner, member@example.com.')
+    expect(line.text).not.toContain('These new rights apply to')
+  }
 })
 
 it('raises no plugin issue while the plugin catalogue is not loaded', () => {

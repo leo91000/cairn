@@ -1,5 +1,14 @@
 # Android 0.6.0 / web parity
 
+## Private agent administration (2026-12-23)
+
+Both apps expose the owner-only administration switch beside installation
+management. Android uses the agent's Access tab and the native elevated rights
+review. Web uses Elevated rights in the agent editor. Both require installation
+management, warn about credentials and host sudo, preserve concurrent decisions
+on reload and record a boolean on the existing agent save events. The server
+enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
+
 ## Mobile rework, first step: shared base and Fil (2026-12-23)
 
 Android changes its presentation without any new data or operation: both MCP

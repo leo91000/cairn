@@ -111,6 +111,11 @@ pub(crate) enum EntryWriter {
     Rule(String),
     /// An agent, `cairn_installation` or a delegated task included.
     Agent,
+    /// Still recorded as an agent writer, with an additional restriction
+    /// on any conversation that later follows these instructions.
+    AdministeringAgent,
+    /// Recheck the directing conversation when an asynchronous skill import publishes.
+    SkillWriter(String),
     /// Anything Cairn cannot attribute.
     Unknown,
 }
@@ -145,10 +150,25 @@ impl EntryWriter {
         match self {
             Self::Person(account) => ("person", Some(account), None),
             Self::Rule(rule) => ("rule", None, Some(rule)),
-            Self::Agent => ("agent", None, None),
+            Self::Agent | Self::AdministeringAgent | Self::SkillWriter(_) => ("agent", None, None),
             Self::Unknown => ("unknown", None, None),
         }
     }
+}
+
+fn remember_administrator_input(
+    db: &Db<'_>,
+    agent: &str,
+    body: &str,
+    writer: &EntryWriter,
+) -> Result<()> {
+    if !body.is_empty() && matches!(writer, EntryWriter::AdministeringAgent) {
+        db.0.execute(
+            "INSERT OR IGNORE INTO administrator_instruction_digests VALUES(?,?)",
+            params![agent, digest(body.as_bytes())],
+        )?;
+    }
+    Ok(())
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -401,6 +421,18 @@ fn record_followed(db: &Db<'_>, run: &str, entry: &str, chat: &str) -> Result<()
         followed_digest: digest(followed.as_bytes()),
         sources,
     };
+    for source in &frozen.sources {
+        if db
+            .0
+            .prepare_cached(
+                "SELECT 1 FROM administrator_instruction_digests WHERE agent_id=? AND digest=?",
+            )?
+            .exists(params![agent, source.digest])?
+        {
+            crate::agent_administration::mark_directed(db, chat)?;
+            break;
+        }
+    }
     if frozen.sources.iter().any(|source| !source.attested) {
         db.0.execute(
             "UPDATE conversation_writers SET instruction_tainted=1 WHERE chat_id=? AND instruction_tainted=0",
@@ -415,6 +447,16 @@ fn record_followed(db: &Db<'_>, run: &str, entry: &str, chat: &str) -> Result<()
         .into_iter()
         .flatten()
     {
+        let path = Path::new(text(skill, "path"));
+        if let Some(root) = path.parent().and_then(Path::parent) {
+            inherit_skill_direction(
+                db,
+                chat,
+                &root.to_string_lossy(),
+                text(skill, "name"),
+                text(skill, "bundle"),
+            )?;
+        }
         db.0.execute(
             "INSERT OR IGNORE INTO conversation_skill_sources VALUES(?,?,?,?,?,(SELECT coalesce(max(key),0) FROM skill_writers))",
             params![chat,"",text(skill,"name"),text(skill,"path"),text(skill,"bundle")],
@@ -463,6 +505,7 @@ pub(crate) async fn record_skill_read(
             let Some(chat) = db.conversation(text(&run, "chatId"))? else {
                 return Ok(());
             };
+            inherit_skill_direction(db, &chat.id, &root, &name, &revision)?;
             let history = skill_writes(db, &scope, &name, &root)?;
             if revision.is_empty()
                 || history.iter().any(|write| write.writer != "person")
@@ -509,6 +552,7 @@ pub(crate) fn record_instructions(
     if before == after {
         return Ok(());
     }
+    remember_administrator_input(db, agent, after, writer)?;
     let latest: Option<String> = db
         .0
         .prepare_cached("SELECT digest FROM agent_instruction_writers WHERE agent_id=? ORDER BY key DESC LIMIT 1")?
@@ -578,6 +622,7 @@ pub(crate) fn record_native_instructions(
     if before == after {
         return Ok(());
     }
+    remember_administrator_input(db, scope, after, writer)?;
     let latest: Option<String> = db.0.query_row(
         "SELECT digest FROM native_instruction_writers WHERE scope=? AND provider=? ORDER BY key DESC LIMIT 1",
         params![scope, provider], |row| row.get(0),
@@ -633,6 +678,25 @@ fn record_skill(
     record_skill_at(db, scope, name, revision, root.flatten().as_deref(), writer)
 }
 
+fn inherit_skill_direction(
+    db: &Db<'_>,
+    chat: &str,
+    root: &str,
+    name: &str,
+    revision: &str,
+) -> Result<()> {
+    if db
+        .0
+        .prepare_cached(
+            "SELECT 1 FROM administrator_skill_revisions WHERE root=? AND name=? AND revision=?",
+        )?
+        .exists(params![root, name, revision])?
+    {
+        crate::agent_administration::mark_directed(db, chat)?;
+    }
+    Ok(())
+}
+
 fn record_skill_at(
     db: &Db<'_>,
     scope: &str,
@@ -641,6 +705,23 @@ fn record_skill_at(
     root: Option<&str>,
     writer: &EntryWriter,
 ) -> Result<()> {
+    if let Some(root) = root
+        && !revision.is_empty()
+    {
+        let restricted = match writer {
+            EntryWriter::AdministeringAgent => true,
+            EntryWriter::SkillWriter(chat) => {
+                crate::agent_administration::from_administrator(db, chat)?
+            }
+            _ => false,
+        };
+        if restricted {
+            db.0.execute(
+                "INSERT OR IGNORE INTO administrator_skill_revisions VALUES(?,?,?)",
+                params![root, name, revision],
+            )?;
+        }
+    }
     let (kind, account, _) = writer.columns();
     db.0.prepare_cached("INSERT INTO skill_writers(scope,name,revision,root,writer,account_id,written_at) VALUES(?,?,?,?,?,?,?)")?
         .execute(params![scope,name,revision,root,kind,account,now()])?;
@@ -769,6 +850,23 @@ impl Eligibility {
             global_skills,
             project_skills,
         })
+    }
+
+    /// A prepared administration decision must still belong to the same
+    /// ownership generation after waits, even if the run itself is still live.
+    pub(crate) async fn recheck_owner(&self, s: &Service) -> Result<()> {
+        let changed = || {
+            Error::forbidden("The installation owner's access changed during agent administration.")
+        };
+        let expected = &self.policy.as_ref().ok_or_else(changed)?.owner;
+        let current = crate::relay::task_author_policy(s)
+            .await?
+            .ok_or_else(changed)?
+            .owner;
+        if current.account_id != expected.account_id || current.access_id != expected.access_id {
+            return Err(changed());
+        }
+        Ok(())
     }
 
     /// Whether the run holding this bearer may write rules, and for whom.

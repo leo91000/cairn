@@ -150,6 +150,8 @@ fun agentChanges(original: Agent, draft: AgentDraft): List<AgentSection> {
             add(AgentSection.Nodes)
         if (edited.nodePriorities != original.nodePriorities) add(AgentSection.Nodes)
         if (after.sandbox != before.sandbox) add(AgentSection.Sandbox)
+        if ((after.agentAdministration == true) != (before.agentAdministration == true))
+            add(AgentSection.Powers)
         if (after.installation != before.installation) add(AgentSection.Powers)
         if ((after.delegation == true) != (before.delegation == true)) add(AgentSection.Powers)
         if (after.browser != before.browser) add(AgentSection.Powers)
@@ -691,6 +693,8 @@ fun agentReductions(
     original.plugins
         .filter { it !in edited.plugins }
         .forEach { id -> add(pluginGrantLabel(id, resources.catalog)) }
+    if (before.agentAdministration == true && after.agentAdministration != true)
+        add("administration des agents")
     if (before.installation && !after.installation) add("gestion de l’installation")
     if (before.delegation == true && after.delegation != true) add("délégation de tâches")
     if (before.browser && !after.browser) add("navigateur Patchright")
@@ -774,7 +778,14 @@ fun agentReview(
         add(
             ReviewLine(
                 ReviewKind.Power,
-                "Ajout : gestion de l’installation. Cet agent pourra créer et modifier les agents (y compris leurs permissions), projets, skills, connexions MCP et conversations de toute l’installation.",
+                "Ajout : gestion de l’installation. Cet agent pourra créer des profils vides, réduire des permissions et gérer les projets, skills, connexions MCP et conversations de toute l’installation.",
+            )
+        )
+    if (after.agentAdministration == true && before.agentAdministration != true)
+        add(
+            ReviewLine(
+                ReviewKind.Power,
+                "Ajout : administration des agents. Cet agent pourra accorder ses propres droits à des agents privés sans nouvelle confirmation, y compris la gestion de l’installation, les identifiants de plugins et sudo sans mot de passe sur les machines natives approuvées. Les droits accordés resteront en place après révocation.",
             )
         )
     if (after.delegation == true && before.delegation != true)
@@ -811,17 +822,20 @@ fun agentReview(
         // The server reports work the change stops even when nothing listed here is removed.
         add(ReviewLine(ReviewKind.Reduction, "Accès modifié. ${runsSentence(runs)}"))
     if (audience != null && any { it.kind == ReviewKind.Power || it.kind == ReviewKind.Access })
-        add(audienceReviewLine(audience))
+        add(audienceReviewLine(audience, after.agentAdministration == true))
 }
 
 /** Who the new rights reach, shown after every power or access the review lists. */
-fun audienceReviewLine(audience: AgentReviewAudience): ReviewLine {
+fun audienceReviewLine(audience: AgentReviewAudience, administration: Boolean = false): ReviewLine {
     val accounts = audience.accounts.joinToString(", ")
     val rules =
         audience.hookRules.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "aucune configurée"
     return ReviewLine(
         ReviewKind.Audience,
-        "Ces nouveaux droits s’appliquent à : $accounts. Règles de hook pouvant utiliser cet agent : $rules.",
+        if (administration)
+            "L’administration des agents exige une conversation directe dont le propriétaire est le seul auteur. Comptes ayant accès à cet agent : $accounts. Règles de hook pouvant utiliser cet agent : $rules."
+        else
+            "Ces nouveaux droits s’appliquent à : $accounts. Règles de hook pouvant utiliser cet agent : $rules.",
     )
 }
 
@@ -864,6 +878,11 @@ fun rebaseAgent(
     val a = base.access
     val m = mine.access
     val t = theirs.access
+    val installation = pick(a.installation, m.installation, t.installation)
+    val administration =
+        if ((a.agentAdministration == true) == (m.agentAdministration == true))
+            t.agentAdministration
+        else m.agentAdministration == true
     val backend = pick(a.backend, m.backend, t.backend)
     val compatibleNodes = backend == "auto"
     val tools =
@@ -909,7 +928,9 @@ fun rebaseAgent(
                 skills = mergeList(a.skills, m.skills, t.skills),
                 mcps = mergeList(a.mcps, m.mcps, t.mcps),
                 mcpTools = build.cairn.contracts.McpTools(tools),
-                installation = pick(a.installation, m.installation, t.installation),
+                agentAdministration =
+                    if (!installation && administration == true) false else administration,
+                installation = installation,
                 delegation = pick(a.delegation, m.delegation, t.delegation),
                 browser = pick(a.browser, m.browser, t.browser),
                 sandbox = pick(a.sandbox, m.sandbox, t.sandbox),

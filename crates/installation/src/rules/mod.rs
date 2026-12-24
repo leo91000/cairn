@@ -350,7 +350,14 @@ fn save_version(
     writer: &Writer,
     instances: &Instances,
 ) -> Result<()> {
-    let native_grant = crate::native::policy::provenance(db, &writer.origin)?;
+    let mut native_grant = crate::native::policy::provenance(db, &writer.origin)?;
+    // Save the restriction with this version, independently of whether
+    // the authoring conversation or its agent still exists when it fires.
+    if let Some(chat) = &writer.conversation
+        && crate::agent_administration::from_administrator(db, chat)?
+    {
+        native_grant["administratorDirected"] = true.into();
+    }
     let checked = validation::check(
         db,
         &validation::Request {
@@ -1235,6 +1242,15 @@ fn directs_by_key_for_agent(db: &Db<'_>, row: &RuleRow, agent_id: &str) -> Resul
     let Some(version) = db.hook_rule_version(&row.id, row.version)? else {
         return Ok(false);
     };
+    version_directs_by_key(db, row, &version, agent_id)
+}
+
+fn version_directs_by_key(
+    db: &Db<'_>,
+    row: &RuleRow,
+    version: &VersionRow,
+    agent_id: &str,
+) -> Result<bool> {
     let mut directs = false;
     validation::visit_actions(&validation::targets(&version.definition), &mut |action| {
         directs |= validation::directs_by_key(action);
@@ -1243,6 +1259,26 @@ fn directs_by_key_for_agent(db: &Db<'_>, row: &RuleRow, agent_id: &str) -> Resul
         && engine::conversations::keyed_agents(db, &row.creator_account_id)?
             .iter()
             .any(|id| id == agent_id))
+}
+
+fn pending_rule_reaches(db: &Db<'_>, row: &RuleRow, agent_id: &str) -> Result<bool> {
+    for number in db.pending_rule_versions(&row.id)? {
+        if number == row.version {
+            continue;
+        }
+        let version = required(
+            db.hook_rule_version(&row.id, number)?,
+            "Pending rule version not found",
+        )?;
+        if agents_used(&version.definition)
+            .iter()
+            .any(|id| id == agent_id)
+            || version_directs_by_key(db, row, &version, agent_id)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Returns every live hook rule that can invoke, start, or direct conversations of `agent_id`
@@ -1255,7 +1291,10 @@ pub(crate) fn agent_audience_names(db: &Db<'_>, agent_id: &str) -> Result<Vec<St
         if row.membership_ended_at.is_some() {
             continue;
         }
-        if !direct_ids.contains(&row.id) && !directs_by_key_for_agent(db, &row, agent_id)? {
+        if !direct_ids.contains(&row.id)
+            && !directs_by_key_for_agent(db, &row, agent_id)?
+            && !pending_rule_reaches(db, &row, agent_id)?
+        {
             continue;
         }
         let name = db
@@ -1780,6 +1819,7 @@ mod browser_exposure_tests {
                     installation: false,
                     delegation: false,
                     browser: true,
+                    agent_administration: None,
                     sandbox: "read-only".into(),
                 },
                 exclusive_nodes: vec![],

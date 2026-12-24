@@ -183,10 +183,12 @@ const browserProfileError = ref('')
 const deletingBrowserProfile = ref(false)
 const confirmDeleteBrowserProfile = ref(false)
 // Account access applies immediately and never joins the unsaved profile draft.
-const people = useAgentPeople(computed(() => isNew.value || notFound.value ? null : id.value))
+// Creation recovery can bind a persisted profile while the route is still /new.
+const persistedId = computed(() => notFound.value ? null : isNew.value ? creation.savedId.value : id.value)
+const people = useAgentPeople(persistedId)
 // Until access loads, the overview neither claims the agent is private nor shared.
-const peopleLoading = computed(() => !isNew.value && !people.error.value && !people.loaded.value)
-const peopleSummary = computed(() => isNew.value
+const peopleLoading = computed(() => !!persistedId.value && !people.error.value && !people.loaded.value)
+const peopleSummary = computed(() => !persistedId.value
   ? { short: 'Only you', long: 'Only you' }
   : people.error.value
     ? { short: 'Unavailable', long: 'Not loaded' }
@@ -265,7 +267,7 @@ const pluginSummary = computed(() => {
 
   return [...counts].map(([name, count]) => name === '1Password' ? `1Password: ${count} ${count === 1 ? 'account' : 'accounts'}` : count > 1 ? `${name} (${count})` : name).join(' · ')
 })
-const powers = computed(() => exclusiveNodes.value.length + Number(access.value.installation) + Number(access.value.delegation) + Number(access.value.browser))
+const powers = computed(() => exclusiveNodes.value.length + Number(access.value.installation) + Number(!!access.value.agentAdministration) + Number(access.value.delegation) + Number(access.value.browser))
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024)
@@ -326,7 +328,7 @@ const summaries = computed<Record<SectionId, { short: string, long: string }>>((
     ? { short: 'Unavailable', long: 'Not loaded' }
     : { short: `${backend.value === 'native' ? 'Native · ' : ''}${short(access.value.nodes, availableNodes.value.length)}`, long: `${backend.value === 'native' ? 'Native process · ' : ''}${selectionSummary(access.value.nodes, availableNodes.value.length)}${exclusiveNodes.value.length ? ` · exclusive on ${exclusiveNodes.value.length}` : ''}` },
   sandbox: { short: sandbox.value.label, long: sandbox.value.label },
-  powers: { short: powers.value ? String(powers.value) : nodesError.value ? 'Unavailable' : 'None', long: [nodesError.value ? 'Exclusive reservation not loaded' : exclusiveNodes.value.length ? 'Exclusive reservation' : '', access.value.installation ? 'Installation management' : '', access.value.delegation ? 'Task delegation' : '', access.value.browser ? 'Patchright browser' : ''].filter(Boolean).join(' · ') || 'None' },
+  powers: { short: powers.value ? String(powers.value) : nodesError.value ? 'Unavailable' : 'None', long: [nodesError.value ? 'Exclusive reservation not loaded' : exclusiveNodes.value.length ? 'Exclusive reservation' : '', access.value.installation ? 'Installation management' : '', access.value.agentAdministration ? 'Agent administration' : '', access.value.delegation ? 'Task delegation' : '', access.value.browser ? 'Patchright browser' : ''].filter(Boolean).join(' · ') || 'None' },
   advanced: { short: draft.value.timeoutMinutes ? `${draft.value.timeoutMinutes} min` : '', long: draft.value.timeoutMinutes ? `Time limit: ${draft.value.timeoutMinutes} minutes` : 'No time limit' },
 }))
 
@@ -399,6 +401,15 @@ const overview = computed(() => [
         summary: access.value.installation ? 'On' : 'Off',
         detail: access.value.installation ? 'Manages agents, projects, skills, MCP connections and conversations' : 'Cannot manage agents or projects',
         chip: access.value.installation ? { tone: 'power' as const, label: 'Power' } : undefined,
+        power: true,
+      },
+      {
+        id: 'agentAdministration',
+        section: 'powers' as const,
+        title: 'Create and administer agents',
+        summary: access.value.agentAdministration ? 'On' : 'Off',
+        detail: access.value.agentAdministration ? 'Can grant its own rights to private agents' : 'Cannot expand agent permissions',
+        chip: access.value.agentAdministration ? { tone: 'power' as const, label: 'Power' } : undefined,
         power: true,
       },
       {
@@ -785,7 +796,7 @@ function body(reapprove: string[] = [], nativeNodes: string[] = []): ReplaceAgen
 }
 
 async function requestSave() {
-  if (busy.value)
+  if (busy.value || conflict.value)
     return
   attempted.value = true
   serverError.value = ''
@@ -808,7 +819,7 @@ async function requestSave() {
   let lines = [...reviewLines(saved.value, draft.value, context.value), ...grantReviewLines()]
   let effects: DelegationEffect[] = []
   let current: Preview | null = null
-  if (!isNew.value && changed.value.length) {
+  if (persistedId.value && changed.value.length) {
     busy.value = true
     try {
       // The server says which queued or running work and which delegations the change affects.
@@ -829,7 +840,7 @@ async function requestSave() {
   if (lines.some(line => line.kind === 'power' || line.kind === 'secret')) {
     busy.value = true
     try {
-      if (!isNew.value) {
+      if (persistedId.value) {
         if (!current)
           current = await previewAgent(api, body())
         await people.load()
@@ -845,7 +856,7 @@ async function requestSave() {
         hookRules: current?.hookRules ?? [],
       }
       // Plugin grant changes are powers too, so the audience line follows them.
-      lines = [...lines, audienceReviewLine(audience)]
+      lines = [...lines, audienceReviewLine(audience, draft.value.access.agentAdministration)]
     }
     catch (e) {
       failed(e)
@@ -892,38 +903,63 @@ async function requireCodingAgentConnection(value: AgentDraft['provider']) {
     throw new Error(`Connect ${codingAgents[value].label} in Connections or choose another coding agent.`)
 }
 
-async function retryAgentCreation(input: CreateAgentInput, latest: (id: string) => CreateAgentInput): Promise<Agent> {
+function differentPermissions(before: AgentDraft, after: AgentDraft) {
+  return changes(before, after).some(section => !['identity', 'model', 'advanced'].includes(section))
+}
+
+async function retryAgentCreation(input: CreateAgentInput, latest: (id: string) => CreateAgentInput, remember: (settings: AgentDraft) => void): Promise<Agent> {
+  async function submitReviewed(reviewed: CreateAgentInput) {
+    await requireCodingAgentConnection(reviewed.settings.provider)
+    creation.replacePendingCreation(reviewed)
+    remember(reviewed.settings)
+    return createAgent(api, reviewed)
+  }
+
+  async function recover(agentId: string) {
+    try {
+      return await getAgent(api, { agentId })
+    }
+    catch (error) {
+      if (error instanceof ApiError && error.status === 404)
+        return null
+      // A failed lookup is not a rejection of the earlier POST.
+      throw new Error((error as Error).message, { cause: error })
+    }
+  }
+
   const agentId = input.creationId
   if (agentId) {
+    const reviewed = latest(agentId)
+    // Never replay a superseded grant, even briefly before the recovery PUT.
+    if (input.settings.access.agentAdministration || reviewed.settings.access.agentAdministration || differentPermissions(input.settings, reviewed.settings)) {
+      return await recover(agentId) ?? submitReviewed(reviewed)
+    }
+
     try {
       await requireCodingAgentConnection(input.settings.provider)
     }
     catch (connectionError) {
       // Recover a committed identity without asking an unavailable engine to create it again.
-      try {
-        return await getAgent(api, { agentId })
-      }
-      catch (readError) {
-        if (!(readError instanceof ApiError && readError.status === 404))
-          throw readError
-      }
+      const recovered = await recover(agentId)
+      if (recovered)
+        return recovered
 
       const current = latest(agentId)
       if (current.settings.provider === input.settings.provider)
         throw connectionError
-      await requireCodingAgentConnection(current.settings.provider)
-      return createAgent(api, current)
+      return submitReviewed(current)
     }
   }
 
   return createAgent(api, input)
 }
 
-async function agentRequest<T>(options: RequestInit, replaying: boolean, createBody: (id: string) => CreateAgentInput): Promise<T> {
+async function agentRequest<T>(options: RequestInit, replaying: boolean, createBody: (id: string) => CreateAgentInput, remember: (settings: AgentDraft) => void): Promise<T> {
   const payload = JSON.parse(options.body as string)
   if (options.method === 'POST') {
     const creation = payload as CreateAgentInput
-    return (replaying ? await retryAgentCreation(creation, createBody) : await createAgent(api, creation)) as T
+    remember(creation.settings)
+    return (replaying ? await retryAgentCreation(creation, createBody, remember) : await createAgent(api, creation)) as T
   }
 
   const update = payload as ReplaceAgentInput
@@ -950,14 +986,27 @@ async function commit(reapprove: string[]) {
         return { creationId, settings: profile.settings, review: profile.review }
       }
 
+      let original = draft.value
       result = await creation.save<Agent>('/agents', {
         body: () => body(reapprove, nativeNodes),
-        request: (_path, options) => agentRequest(options, replaying, createBody),
+        request: (_path, options) => agentRequest(options, replaying, createBody, (settings) => { original = settings }),
         createBody,
         // A replayed creation updates the agent it created, at that agent's revision.
         onCreated: (created) => {
           agent.value = created
           saved.value = draftOf(created)
+          const trusted = original.access.agentAdministration || created.access.agentAdministration || draft.value.access.agentAdministration
+          const mismatch = trusted ? changes(saved.value, draft.value).length > 0 : differentPermissions(saved.value, draft.value)
+          if (replaying && (mismatch || grantsChanged.value)) {
+            // Compare against the last POST to preserve an explicit local
+            // revocation as well as a concurrent revocation from another device.
+            draft.value = rebaseDraft(original, draft.value, saved.value)
+            void people.load()
+            const message = grantsChanged.value
+              ? 'Agent recovered. Reload the agent to review outstanding plugin grants.'
+              : 'Agent recovered. Reload to review its permissions and your outstanding edits.'
+            throw new ApiError(message, 409)
+          }
         },
       })
     }
@@ -999,8 +1048,11 @@ async function commit(reapprove: string[]) {
       summary = 'Could not confirm whether the agent was saved. Retry to recover it safely.'
     else if (isNew.value)
       summary = 'Could not save the agent.'
-    if (summary)
+    if (summary) {
       serverError.value = detail ? `${summary} ${detail}` : summary
+      if (review.value)
+        reviewError.value = serverError.value
+    }
 
     busy.value = false
     return
@@ -1019,7 +1071,7 @@ async function commit(reapprove: string[]) {
   try {
     await refresh()
     completed = true
-    analytics.track(isNew.value ? 'agent_created' : 'agent_updated', { coding_agent: result.provider })
+    analytics.track(isNew.value ? 'agent_created' : 'agent_updated', { coding_agent: result.provider, agent_administration: !!result.access.agentAdministration })
     notify(isNew.value ? 'Agent created' : 'Agent saved')
   }
   catch (e) {
@@ -1079,6 +1131,7 @@ async function reloadAgent() {
 
     agent.value = found
     saved.value = draftOf(found)
+    void people.load()
     if (keepGrantEdits) {
       const mergedGrants = mergeGrantDrafts(
         baseGrants,
@@ -1398,7 +1451,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             <template v-else-if="section === 'people'">
               <AgentPeopleSection
                 :agent-name="saved.name"
-                :is-new="isNew"
+                :is-new="!persistedId"
                 :installation="saved.access.installation || access.installation"
                 :rows="people.rows.value"
                 :invited="people.invited.value"
@@ -1608,10 +1661,32 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                     </AccessChip>
                   </p>
                   <p class="mt-1 text-xs leading-relaxed text-muted">
-                    Create and change agents (including their permissions), projects, skills, MCP connections and conversations across the whole installation, on behalf of the owner. Applies even when the access above is restricted. Exclusive reservations and plugin grants stay with you.
+                    Manage projects, skills, MCP connections and conversations across the installation, even with restricted access. This alone allows creating empty profiles and reducing permissions.
                   </p>
                 </div>
-                <UiSwitch v-model="draft.access.installation" power label="Installation management" />
+                <UiSwitch
+                  v-model="draft.access.installation"
+                  :disabled="busy || !!access.agentAdministration"
+                  power
+                  label="Installation management"
+                />
+              </div>
+              <div v-if="state.installationRole === 'owner'" class="flex items-center justify-between gap-4 rounded-xl border border-power/30 bg-surface px-5 py-4 phone:px-4">
+                <div class="min-w-0">
+                  <p class="text-sm font-semibold">
+                    Create and administer agents
+                  </p>
+                  <p class="mt-1 text-xs leading-relaxed text-muted">
+                    Requires installation management. In a new conversation written only by you, this agent can give private agents any of its own rights without further approval, including plugin credentials and passwordless sudo on approved native hosts. Only you can grant this power or share agents with accounts. Turning it off leaves earlier grants in place.
+                  </p>
+                </div>
+                <UiSwitch
+                  :model-value="!!access.agentAdministration"
+                  :disabled="busy || !access.installation"
+                  power
+                  label="Create and administer agents"
+                  @update:model-value="draft.access.agentAdministration = $event"
+                />
               </div>
               <div class="flex items-center justify-between gap-4 rounded-xl border border-power/30 bg-surface px-5 py-4 phone:px-4">
                 <div class="min-w-0">
@@ -1624,7 +1699,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                     Hand tasks from a conversation to new conversations that report back to it, on any coding agent and model. Each runs as this agent, or as another agent whose access this one covers, in its own workspace. Agents with this permission can delegate further. The whole tree shares a limit of 5 concurrent delegated tasks by default. Stopping a task stops its active descendants.
                   </p>
                 </div>
-                <UiSwitch v-model="draft.access.delegation" power label="Task delegation" />
+                <UiSwitch
+                  v-model="draft.access.delegation"
+                  :disabled="busy"
+                  power
+                  label="Task delegation"
+                />
               </div>
               <div class="grid gap-3 rounded-xl border border-power/30 bg-surface px-5 py-4 phone:px-4">
                 <div class="flex items-center justify-between gap-4">
@@ -1638,7 +1718,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                       Provides the managed cairn_browser MCP server (Patchright Chrome) as the default browser in Firecracker VMs and native nodes, with an encrypted persistent profile shared across this agent’s conversations. The agent can type any text, passwords included; credentials kept in 1Password or a file are typed by Cairn without being shown to the agent, and the agent can attempt to solve CAPTCHA challenges itself with the browser tools. The agent can run JavaScript in pages, so it can read the cookies and web storage of sites where its profile is signed in.
                     </p>
                   </div>
-                  <UiSwitch v-model="draft.access.browser" power label="Browser (Patchright)" />
+                  <UiSwitch
+                    v-model="draft.access.browser"
+                    :disabled="busy"
+                    power
+                    label="Browser (Patchright)"
+                  />
                 </div>
                 <div v-if="!isNew" class="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
                   <div class="min-w-0">
@@ -1769,6 +1854,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
     <AgentReview
       v-if="review"
       :lines="review.lines"
+      :administration="!!draft.access.agentAdministration"
       :delegations="review.delegations"
       :busy="busy"
       :error="reviewError"
