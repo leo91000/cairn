@@ -33,8 +33,8 @@ export async function expectNewerProvisionalDraftSurvives(page: Page, workspaceU
   const permissions = '**/api/usable-agents'
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   const plan = page.getByRole('button', { name: 'Plan first', exact: true })
-  const agent = page.getByRole('radio', { name: agentName, exact: true })
-  await expect(agent).toBeChecked()
+  const agent = page.getByRole('button', { name: `Agent: ${agentName}`, exact: true })
+  await expect(agent).toBeVisible()
   await expect(plan).toHaveAttribute('aria-pressed', 'false')
 
   for (const returnFromAccount of [false, true]) {
@@ -74,7 +74,7 @@ export async function expectNewerProvisionalDraftSurvives(page: Page, workspaceU
       }
 
       await expect(page).toHaveURL(workspaceUrl)
-      await expect(agent).toBeChecked()
+      await expect(agent).toBeVisible()
       await expect(composer).toHaveValue(text)
       await expect(plan).toHaveAttribute('aria-pressed', 'true')
     }
@@ -84,7 +84,7 @@ export async function expectNewerProvisionalDraftSurvives(page: Page, workspaceU
     }
 
     await page.reload()
-    await expect(agent).toBeChecked()
+    await expect(agent).toBeVisible()
     await expect(composer).toHaveValue(text)
     await expect(plan).toHaveAttribute('aria-pressed', 'true')
   }
@@ -105,7 +105,7 @@ export async function expectProvisionalDraftSurvivesAccount(page: Page, workspac
   const text = 'Plan a rehearsal before agent access loads'
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   const plan = page.getByRole('button', { name: 'Plan first', exact: true })
-  const agent = page.getByRole('radio', { name: agentName, exact: true })
+  const agent = page.getByRole('button', { name: `Agent: ${agentName}`, exact: true })
   try {
     await page.goto(workspaceUrl)
     await requested
@@ -141,7 +141,7 @@ export async function expectProvisionalDraftSurvivesAccount(page: Page, workspac
     }
 
     await expect(page).toHaveURL(workspaceUrl)
-    await expect(agent).toBeChecked()
+    await expect(agent).toBeVisible()
     await expect(composer).toHaveValue(text)
     await expect(plan).toHaveAttribute('aria-pressed', 'true')
   }
@@ -151,7 +151,7 @@ export async function expectProvisionalDraftSurvivesAccount(page: Page, workspac
   }
 
   await page.reload()
-  await expect(agent).toBeChecked()
+  await expect(agent).toBeVisible()
   await expect(composer).toHaveValue(text)
   await expect(plan).toHaveAttribute('aria-pressed', 'true')
 

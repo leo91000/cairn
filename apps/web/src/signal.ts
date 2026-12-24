@@ -41,6 +41,8 @@ export interface FilItem {
   unread?: boolean
   /** Observed question/turn timestamp to acknowledge. */
   readAt?: number
+  /** How many questions wait for an answer, for a `question` item. */
+  pendingQuestions?: number
   /** Latest observed activity that a snooze is allowed to cover. */
   snoozeAt?: number
   /** The opening of the agent's final message, for finished work not read yet. */
@@ -48,6 +50,8 @@ export interface FilItem {
   chatId: string
   /** A waiting or snoozed conversation's deadline. */
   wakeAt?: number
+  /** It waits for quota or for someone else, rather than for its own schedule. */
+  held?: boolean
   /** It waits for a condition, so it may resume before `wakeAt`. */
   condition?: boolean
   /** Its result already arrived: it resumes as soon as capacity allows. */
@@ -151,10 +155,20 @@ export function filOf(
     }
     // A question only those with access to its agent may answer waits for them.
     else if (chat.pendingQuestions > 0 && !canDirectChat(usable, chat, chats)) {
-      waiting.push({ ...base, kind: 'waiting', subtitle: 'Waiting for someone with access' })
+      waiting.push({
+        ...base,
+        kind: 'waiting',
+        subtitle: 'Waiting for someone with access',
+        held: true,
+      })
     }
     else if (chat.pendingQuestions > 0) {
-      forYou.push({ ...base, kind: 'question', subtitle: chat.pendingQuestions > 1 ? `${chat.pendingQuestions} questions need your answer` : 'Needs your answer' })
+      forYou.push({
+        ...base,
+        kind: 'question',
+        pendingQuestions: chat.pendingQuestions,
+        subtitle: chat.pendingQuestions > 1 ? `${chat.pendingQuestions} questions need your answer` : 'Needs your answer',
+      })
     }
     else if (chat.status === 'failed' || chat.status === 'interrupted' || (chat.paused && chat.error)) {
       forYou.push({ ...base, kind: 'failed', subtitle: chat.error || (chat.status === 'interrupted' ? 'Interrupted' : 'Failed') })
@@ -189,7 +203,12 @@ export function filOf(
       live.push({ ...base, kind: 'suspended', subtitle: exclusiveSuspensionLabel })
     }
     else if (isQuotaWait(chat)) {
-      waiting.push({ ...base, kind: 'waiting', subtitle: 'Waiting for quota' })
+      waiting.push({
+        ...base,
+        kind: 'waiting',
+        subtitle: 'Waiting for quota',
+        held: true,
+      })
     }
     else if (chat.status === 'running') {
       live.push({ ...base, kind: 'running', subtitle: 'Working' })
@@ -264,7 +283,7 @@ export function filSections(fil: Fil): FilSection[] {
   const sections: FilSection[] = [
     { key: 'needs', label: 'Needs you', items: fil.forYou.filter(item => item.kind !== 'unread') },
     { key: 'unread', label: 'Unread', items: fil.forYou.filter(item => item.kind === 'unread') },
-    { key: 'running', label: 'Running', items: fil.live },
+    { key: 'running', label: 'At work', items: fil.live },
     { key: 'waiting', label: 'Waiting', items: fil.waiting },
     { key: 'recent', label: 'Recent', items: fil.recent },
   ]

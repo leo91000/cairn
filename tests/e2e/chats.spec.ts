@@ -17,7 +17,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { showWholeFil } from './navigation'
+import { chooseTarget, expectTarget, showWholeFil } from './navigation'
 import { projectResumeDiagnostic, RESUME_DIAGNOSTIC_MARKER } from './resume-diagnostic'
 
 type ResumeDiagnosticWindow = Window & {
@@ -410,7 +410,7 @@ for (const entry of ['command', 'workspace link', 'search draft'] as const) {
         await expect(decoyOption).toBeVisible()
         const filDecoy = page.getByRole('button', { name: 'Open “Same content, separate conversation decoy”', exact: true, includeHidden: true })
         await expect(filDecoy).toHaveCount(1)
-        const start = palette.getByRole('option', { name: /^Start a conversation:/ })
+        const start = palette.getByRole('option', { name: /^Give “/ })
         await start.hover()
         await page.mouse.down()
         await workspace.api(`/api/chats/${decoy.id}`, 'DELETE', {})
@@ -438,6 +438,84 @@ for (const entry of ['command', 'workspace link', 'search draft'] as const) {
   })
 }
 
+test('home is ready for new work while a message still leaves another conversation', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await useRelayForHttpMocks(page)
+  const release = Promise.withResolvers<void>()
+  await page.route(/\/chats\/[^/]+\/messages$/, async (route) => {
+    await release.promise
+    await route.continue()
+  })
+  try {
+    await page.goto(workspacePath(`/chats/${chat.id}`))
+    await authenticateWorkspace(page)
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    await composer.fill('Slow to leave')
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'Sending…', exact: true })).toBeVisible()
+
+    await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Fil', exact: true }).click()
+    await expect(page.getByRole('heading', { name: /^(What are we building\?|All balanced)$/, level: 1 })).toBeVisible()
+    await composer.fill('Other work')
+    await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled()
+    await expect(page.getByRole('button', { name: /^Agent: / })).toBeEnabled()
+  }
+  finally {
+    release.resolve()
+  }
+})
+
+for (const change of ['a new conversation', 'another agent'] as const) {
+  test(`${change} from the home page leaves an uncertain first message behind`, async ({ page, workspace }) => {
+    const ops = workspace.service.agent({ name: 'Apart' })
+    await useRelayForHttpMocks(page)
+    const chats: string[] = []
+    const messagePath = /\/chats\/[^/]+\/messages$/
+    await page.route(messagePath, async (route) => {
+      if (route.request().method() !== 'POST')
+        return route.continue()
+      chats.push(new URL(route.request().url()).pathname.split('/').at(-2)!)
+      const response = await route.fetch()
+      return chats.length === 1 ? route.abort('failed') : route.fulfill({ response })
+    })
+    await page.goto(workspacePath('/'))
+    await authenticateWorkspace(page)
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    await composer.fill('Uncertain first message')
+    await page.getByLabel('Attach files', { exact: true }).setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes') })
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await expect(page.getByText('Connection unavailable. Please try again.', { exact: true })).toBeVisible()
+
+    if (change === 'a new conversation') {
+      await page.getByRole('link', { name: 'New conversation', exact: true }).first().click()
+      await expect(page.getByText('Connection unavailable. Please try again.', { exact: true })).toHaveCount(0)
+      await expect(composer).toHaveValue('')
+      await composer.fill('Separate work')
+    }
+    else {
+      await chooseTarget(page, 'Agent', 'Apart')
+      // New words would start apart, with the usual agent: the search names that one.
+      await page.keyboard.press('Control+k')
+      const search = page.getByRole('dialog', { name: 'Search and commands', exact: true })
+      await search.getByRole('combobox').fill('Something else')
+      await expect(search.getByRole('option', { name: /^Give “Something else” to the main agent/ })).toBeVisible()
+      await page.keyboard.press('Escape')
+      await page.keyboard.press('Escape')
+      await expect(search).toHaveCount(0)
+    }
+
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
+    expect(chats).toHaveLength(2)
+    expect(chats[1]).not.toBe(chats[0])
+    if (change === 'another agent') {
+      const detail = workspace.service.chats.detail(chats[1]!)
+      expect(detail.agentId).toBe(ops.id)
+      expect(detail.messages[0].attachments.map((attachment: { name: string }) => attachment.name)).toEqual(['notes.txt'])
+    }
+  })
+}
+
 test('workspace search keeps pointer cancellation and keyboard selection after a live update', async ({ page, workspace }) => {
   const decoy = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${decoy.id}`, 'PUT', { title: 'Pointer cancellation decoy', revision: decoy.revision })
@@ -454,7 +532,7 @@ test('workspace search keeps pointer cancellation and keyboard selection after a
   await search.fill('Pointer cancellation')
   const decoyOption = palette.getByRole('option', { name: 'Pointer cancellation decoy Main agent', exact: true })
   await expect(decoyOption).toBeVisible()
-  const start = palette.getByRole('option', { name: /^Start a conversation:/ })
+  const start = palette.getByRole('option', { name: /^Give “/ })
   await start.hover()
   await page.mouse.down()
   await workspace.api(`/api/chats/${decoy.id}`, 'DELETE', {})
@@ -1092,8 +1170,8 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await page.goto(workspacePath('/projects'))
   await authenticateWorkspace(page)
   await page.getByRole('link', { name: 'Start chat' }).first().click()
-  await expect(page.getByRole('group', { name: 'Agent', exact: true }).getByRole('radio', { name: 'Main agent', exact: true })).toBeChecked()
-  await expect(page.getByRole('group', { name: 'Project', exact: true }).getByRole('radio', { name: 'Design system', exact: true })).toBeChecked()
+  await expectTarget(page, 'Agent', 'Main agent')
+  await expectTarget(page, 'Project', 'Design system')
   await page.setViewportSize({ width: 1440, height: 1000 })
   await expectSingleScroll(page)
   await page.screenshot({ path: test.info().outputPath('chat-new-desktop-light.png'), animations: 'disabled' })
@@ -1150,7 +1228,7 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await expect(page.locator('.activity-message').filter({ hasText: 'Add a regression test for keyboard navigation' }).last()).toBeVisible()
   await page.goto(workspacePath('/agents'))
   await page.locator('article').filter({ has: page.getByRole('heading', { name: 'Release engineer', exact: true }) }).getByRole('link', { name: 'Start chat' }).click()
-  await expect(page.getByRole('group', { name: 'Agent', exact: true }).getByRole('radio', { name: 'Release engineer', exact: true })).toBeChecked()
+  await expectTarget(page, 'Agent', 'Release engineer')
 })
 
 test('undoing an edit while Send is in flight leaves the composer empty after reload', async ({ page, workspace }) => {

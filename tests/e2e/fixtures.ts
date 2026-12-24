@@ -466,11 +466,9 @@ export async function expectFollowing(page: Page) {
   await page.setViewportSize(viewport)
 }
 
-export async function openChatDetails(page: Page, view: 'home' | 'actions' = 'home') {
+export async function openChatDetails(page: Page) {
   await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
   const details = page.getByTestId('conversation-panel')
-  if (view === 'actions')
-    await details.getByRole('button', { name: 'Actions', exact: true }).click()
   return { details, action: (name: string) => details.getByRole('button', { name, exact: true }) }
 }
 

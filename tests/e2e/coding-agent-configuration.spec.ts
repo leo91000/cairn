@@ -58,6 +58,8 @@ test('a height-only resize keeps the focused coding-agent field above the save a
   const saveBar = page.getByRole('group', { name: 'Configuration actions', exact: true })
   await expect(context).toBeVisible()
   await page.evaluate(() => document.fonts.ready)
+  // The page slides into place: measured on its way, the field would still move.
+  await context.evaluate(field => Promise.all([...field.closest('.page')!.children].flatMap(child => child.getAnimations()).map(animation => animation.finished)))
   await context.focus()
   await context.evaluate((field) => {
     const scroller = field.closest('.page')!
@@ -374,7 +376,7 @@ test('reset all replaces invalid form drafts and can save the engine defaults', 
   await expect.poll(async () => (await read(workspace)).document.trim()).toBe('')
 })
 
-test('Claude and OpenCode use their native JSON editors and reject unsupported options', async ({ page, workspace }) => {
+isolatedWorkspaceTest('Claude and OpenCode use their native JSON editors and reject unsupported options', async ({ page, workspace }) => {
   await save(workspace, '{"language":"French","spinnerTipsEnabled":false}\n', 'claude')
   await page.goto(workspacePath('/settings/coding-agents/claude'))
   await expect(page.getByLabel('Response language', { exact: true })).toHaveValue('French')

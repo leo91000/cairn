@@ -60,6 +60,7 @@
   transition: opacity 0.14s, transform 0.18s var(--ease-signal);
 }
 [data-tip][data-side='right']::after { left: calc(100% + 10px); bottom: auto; top: 50%; transform: translate(-4px, -50%); }
+[data-tip][data-side='bottom']::after { top: calc(100% + 8px); bottom: auto; transform: translate(-50%, -4px); }
 [data-tip]:hover::after, [data-tip]:focus-visible::after { opacity: 1; transform: translate(-50%, 0); transition-delay: 0.35s; }
 [data-tip][data-side='right']:hover::after, [data-tip][data-side='right']:focus-visible::after { transform: translate(0, -50%); }
 @media (hover: none) { [data-tip]::after { display: none; } }

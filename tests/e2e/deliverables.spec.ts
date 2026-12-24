@@ -132,8 +132,10 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   await expect(page.getByRole('button', { name: 'Conversation panel', exact: true })).toHaveAccessibleDescription(/Files: 6$/)
   await expect(page.getByRole('button', { name: 'Open Mobile · refined', exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+  await page.getByRole('button', { name: 'Files: 6', exact: true }).click()
   const artifacts = page.getByRole('region', { name: 'Artifacts', exact: true })
-  await expect(artifacts.getByRole('button')).toHaveCount(4)
+  // Every file, and the way to the gallery.
+  await expect(artifacts.getByRole('button')).toHaveCount(7)
   await page.screenshot({ animations: 'disabled', path: test.info().outputPath('conversation-artifacts.png') })
   await artifacts.getByRole('button', { name: /review.pdf/ }).click()
   await expect(page.getByRole('heading', { name: 'Printable review' })).toBeVisible()
@@ -232,6 +234,7 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   await page.emulateMedia({ colorScheme: 'light' })
   await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
   await page.getByRole('button', { name: 'Files: 6', exact: true }).click()
+  await page.getByRole('button', { name: 'Open the gallery', exact: true }).click()
   await page.screenshot({ animations: 'disabled', path: test.info().outputPath('deliverables-gallery-mobile-light.png') })
   await page.setViewportSize({ width: 320, height: 600 })
   expect(await page.getByRole('dialog').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
@@ -418,7 +421,12 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.getByRole('button', { name: 'Open Quarterly figures', exact: true }).click()
   const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
-  await expect(viewer).toHaveCSS('width', '1440px')
+  // A wide window shows the file beside the conversation, which stays usable; the button gives it everything.
+  await expect(viewer).toHaveCSS('width', '540px')
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await message.fill('A note while reading')
+  await expect(message).toHaveValue('A note while reading')
+  await message.fill('')
   const table = viewer.getByRole('table', { name: 'Quarterly figures' })
   await expect(table.getByRole('columnheader')).toHaveText(['Region', 'Revenue', 'Notes'])
   await expect(table.getByRole('row').nth(1).getByRole('cell')).toHaveText(['North', '1,200', 'Steady, "strong"'])
@@ -474,9 +482,11 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await viewer.getByRole('button', { name: 'Copy source' }).click()
   await expect(page.locator('body')).toHaveAttribute('data-copied', /<h1>Launch ready<\/h1>/)
 
-  await expect(viewer.getByRole('status')).toHaveText('Source copied.')
+  // Beside the conversation the workspace shows its own notice, once.
+  await expect(page.locator('.toast')).toHaveText('Source copied.')
+  await expect(viewer.getByRole('status')).toHaveCount(0)
   await viewer.getByRole('button', { name: 'Copy source' }).click()
-  await expect(viewer.getByRole('status')).toContainText('Could not copy the source')
+  await expect(page.locator('.toast')).toContainText('Could not copy the source')
 
   await viewer.getByRole('button', { name: 'All deliverables', exact: true }).click()
   await viewer.getByRole('button', { name: 'Open Run summary', exact: true }).click()
@@ -717,6 +727,7 @@ test('owners can cancel, delete one file with its versions, select files and cle
   await page.setViewportSize({ width: 390, height: 844 })
   await button('Conversation panel').click()
   await button('Files: 3').click()
+  await button('Open the gallery').click()
   await button('Select files').click()
   for (const title of ['One', 'Two'])
     await page.getByRole('checkbox', { name: `Select ${title}` }).check()
@@ -724,6 +735,7 @@ test('owners can cancel, delete one file with its versions, select files and cle
   await button('Delete permanently').click()
   await button('Conversation panel').click()
   await button('Files: 1').click()
+  await button('Open the gallery').click()
   await expect(page.getByRole('dialog', { name: 'Deliverables viewer' }).getByRole('button', { name: 'Open Keep', exact: true })).toBeVisible()
   await button('Clear artifacts').click()
   await button('Delete permanently').click()
@@ -761,7 +773,8 @@ test('inline artifact loads and failures leave the following text in place', asy
 
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
-  await page.goto(workspacePath(`/chats/${chatId}`))
+  // The held images are part of the page's load, which would never end.
+  await page.goto(workspacePath(`/chats/${chatId}`), { waitUntil: 'domcontentloaded' })
   const message = page.locator('.chat-message .markdown').filter({ hasText: 'Next paragraph' })
   const frames = message.locator('.artifact-frame')
   const videoFrame = frames.nth(1)
@@ -828,7 +841,8 @@ test('expanding a reply table during loading keeps artifact previews interactive
   try {
     await page.goto(workspacePath('/'))
     await authenticateWorkspace(page)
-    await page.goto(workspacePath(`/chats/${chatId}`))
+    // The held images are part of the page's load, which would never end.
+    await page.goto(workspacePath(`/chats/${chatId}`), { waitUntil: 'domcontentloaded' })
     await page.getByRole('button', { name: 'Expand table' }).click()
     await expect(dialog.locator('.artifact-loader')).toHaveCount(2)
   }
@@ -962,7 +976,7 @@ test('Live sessions explain an unconfigured Beacon without opening a preview', a
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
   await page.goto(workspacePath(`/chats/${chat.id}`))
-  const details = await openChatDetails(page, 'actions')
+  const details = await openChatDetails(page)
   await details.action('Live sessions').click()
   const dialog = page.getByRole('dialog', { name: 'Live sessions', exact: true })
   await expect(dialog).toContainText('Live is unavailable on this Beacon')
@@ -1013,7 +1027,7 @@ test('Live owner opens, explicitly shares, revokes and stops a preview', async (
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
   await page.goto(workspacePath(`/chats/${chat.id}`))
-  const details = await openChatDetails(page, 'actions')
+  const details = await openChatDetails(page)
   await details.action('Live sessions').click()
   const dialog = page.getByRole('dialog', { name: 'Live sessions', exact: true })
   const click = (name: string) => dialog.getByRole('button', { name, exact: true }).click()
@@ -1064,4 +1078,149 @@ test('thumbnails leave large originals unfetched until selected', async ({ page,
   await map.click()
   await expect.poll(() => originals.length).toBeGreaterThan(0)
   await expect(viewer.getByRole('img', { name: 'Map' })).toBeVisible()
+})
+
+test('a file beside the conversation leaves its shortcuts, its files and its panel usable', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { chat, publish } = await deliverableChat(workspace)
+  const encode = (text: string) => new TextEncoder().encode(text)
+  await publish('First notes', 'first.md', 'markdown', encode('# First'))
+  await publish('Second notes', 'second.md', 'markdown', encode('# Second'))
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  const first = page.getByRole('main').getByRole('button', { name: 'Open First notes', exact: true })
+  await first.click()
+  const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+  await expect(viewer.getByRole('heading', { name: 'First', exact: true })).toBeVisible()
+
+  // A bar that comes above the workspace, like the command of a new installation, stays readable.
+  const top = async () => (await viewer.boundingBox())!.y
+  const before = await top()
+  await page.evaluate(() => document.querySelector('.shell')!.insertAdjacentHTML('beforebegin', '<div id="bar" style="height: 180px; flex-shrink: 0"></div>'))
+  await expect.poll(top).toBe(before + 180)
+  await page.evaluate(() => document.querySelector('#bar')!.remove())
+  await expect.poll(top).toBe(before)
+
+  // Another file chosen in the viewer does not keep the first from opening again.
+  await viewer.getByRole('button', { name: 'All deliverables', exact: true }).click()
+  await viewer.getByRole('button', { name: 'Open Second notes', exact: true }).click()
+  await expect(viewer.getByRole('heading', { name: 'Second', exact: true })).toBeVisible()
+  await first.click()
+  await expect(viewer.getByRole('heading', { name: 'First', exact: true })).toBeVisible()
+
+  await page.keyboard.press('?')
+  const shortcuts = page.getByRole('dialog', { name: 'Keyboard shortcuts' })
+  await expect(shortcuts).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(shortcuts).toHaveCount(0)
+  await viewer.press('Escape')
+  await expect(viewer).toHaveCount(0)
+
+  // Opened from the panel, whose place it takes: closing gives both back.
+  await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+  const panel = page.getByRole('complementary', { name: 'Conversation panel' })
+  await panel.getByRole('button', { name: 'Files: 2', exact: true }).click()
+  const row = panel.getByRole('button', { name: /^first.md/ })
+  await row.press('Enter')
+  await expect(viewer).toBeVisible()
+  await expect(panel).toBeHidden()
+  await viewer.getByRole('button', { name: 'Close', exact: false }).first().press('Enter')
+  await expect(viewer).toHaveCount(0)
+  await expect(panel).toBeVisible()
+  await expect(row).toBeFocused()
+
+  // Pausing disables the action while it is saved, then gives the keyboard its place back.
+  await panel.getByRole('button', { name: 'Overview', exact: true }).click()
+  await panel.getByRole('button', { name: 'Pause the queue', exact: true }).press('Enter')
+  const resume = panel.getByRole('button', { name: 'Resume the queue', exact: true })
+  await expect(resume).toBeFocused()
+  await resume.press('Enter')
+  await expect(panel.getByRole('button', { name: 'Pause the queue', exact: true })).toBeFocused()
+
+  workspace.service.store.event(chat.id, 'item.completed', '', {
+    type: 'item.completed',
+    item: {
+      id: 'reviewer',
+      type: 'subagent',
+      name: 'Accessibility reviewer',
+      status: 'completed',
+    },
+  })
+  await first.click()
+  await expect(viewer).toBeVisible()
+  const team = page.getByTestId('subagent-team')
+  await team.getByRole('button', { name: /^1 subagent/ }).click()
+  await team.getByRole('button', { name: /Accessibility reviewer/ }).click()
+  await team.getByRole('button', { name: 'Open full activity', exact: true }).click()
+  await expect(viewer).toHaveCount(0)
+  const activity = page.getByRole('complementary', { name: 'Subagent activity' })
+  await expect(activity).toBeVisible()
+
+  // Nothing stays reachable under a file, and the panel button brings back what it covered.
+  await first.click()
+  await expect(viewer).toBeVisible()
+  await expect(activity).toBeHidden()
+  await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+  await expect(viewer).toHaveCount(0)
+  await expect(activity).toBeVisible()
+
+  // A passage asked about while a file covers the side questions brings them forward.
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review it again. fixture:chat-hang' })
+  try {
+    // The first reply, on screen: the new one arrives below it, where the feed keeps no row.
+    const passage = page.locator('.activity-message .markdown p').filter({ hasText: 'I’ll trace the component boundaries' }).first()
+    const ask = page.getByRole('button', { name: 'Ask about selection' })
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
+    await passage.scrollIntoViewIfNeeded()
+    await passage.evaluate(paragraph => document.getSelection()!.selectAllChildren(paragraph))
+    await ask.click()
+    const questions = page.getByRole('dialog', { name: 'Side questions' })
+    await expect(questions).toBeVisible()
+
+    await first.click()
+    await expect(viewer).toBeVisible()
+    await expect(questions).toBeHidden()
+
+    // Too narrow for both, the window shows the file alone.
+    await page.setViewportSize({ width: 1100, height: 1000 })
+    await expect(viewer).toBeVisible()
+    await expect(questions).toHaveCount(0)
+    await expect(viewer.getByRole('heading', { name: 'First', exact: true })).toBeVisible()
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await expect(viewer).toBeVisible()
+    await passage.scrollIntoViewIfNeeded()
+    await passage.evaluate(paragraph => document.getSelection()!.selectAllChildren(paragraph))
+    await ask.click()
+    await expect(viewer).toHaveCount(0)
+    await expect(questions).toBeVisible()
+    await expect(questions.getByRole('textbox')).toBeFocused()
+  }
+  finally {
+    await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
+  }
+})
+
+test('a file deleted elsewhere leaves its place without disturbing the message being written', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { chat, publish } = await deliverableChat(workspace)
+  const notes = await publish('First notes', 'first.md', 'markdown', new TextEncoder().encode('# First'))
+  await publish('Second notes', 'second.md', 'markdown', new TextEncoder().encode('# Second'))
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await page.getByRole('main').getByRole('button', { name: 'Open First notes', exact: true }).click()
+  const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+  await expect(viewer.getByRole('heading', { name: 'First', exact: true })).toBeVisible()
+
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await message.click()
+  await page.keyboard.type('Before')
+  await workspace.api(`/api/chats/${chat.id}/delete-artifacts`, 'POST', { chatId: chat.id, latestArtifactIds: [notes.id] })
+  await expect(viewer).toHaveCount(0)
+  await expect(message).toBeFocused()
+  await page.keyboard.type(' and after')
+  await expect(message).toHaveValue('Before and after')
 })

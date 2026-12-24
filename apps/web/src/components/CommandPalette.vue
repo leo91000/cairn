@@ -15,11 +15,12 @@ import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { defaultAgent } from '../agent-use'
 import { canStartChatAs, state } from '../api'
 import { chatList } from '../chat-list'
-import { paletteRunsHighlightedCommand } from '../command-palette-keys'
+import { matchedText, paletteRunsHighlightedCommand, paletteStartsTask } from '../command-palette-keys'
 import {
+  ArrowUp,
   BookOpen,
+  Box,
   CalendarClock,
-  CornerDownLeft,
   FolderGit2,
   Inbox,
   Keyboard,
@@ -27,9 +28,11 @@ import {
   Plug,
   Plus,
   Puzzle,
+  Robot,
   Search,
   Settings,
   X,
+  Zap,
 } from '../icons'
 import {
   filConversationBack,
@@ -40,13 +43,20 @@ import {
   responsiveNavKey,
 } from '../navigation-focus'
 import { modifier } from '../shortcuts'
+import { shortAge } from '../signal'
 import { setThemePreference, themePreference } from '../theme'
 import { chatPath } from '../workspace-links'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 
 // Universal search with direct actions: conversations, agents, projects and skills.
-const props = defineProps<{ unread: FilItem[] }>()
+const props = defineProps<{
+  unread: FilItem[]
+  /** The agent of the message already being prepared, which receives the words given as a task. */
+  agentId?: string
+  /** The message being prepared is on its way: new work waits until it has left. */
+  sending?: boolean
+}>()
 const emit = defineEmits<{
   close: []
   shortcuts: []
@@ -66,16 +76,21 @@ type Command = {
   label: string
   hint?: string
   icon?: IconName
-  avatar?: { name: string, key: string }
+  avatar?: { name: string, key: string, working?: boolean }
   keys?: string[]
   keywords?: string
+  /** Its age, shown at the end of the row. */
+  at?: number
 } & ({ to: string } | { create: string } | { createForAgent: string } | { run: () => void })
+
+const starting = computed(() => props.agentId || defaultAgent(state.usableAgents, state.agents))
+const startingName = computed(() => starting.value === MAIN_AGENT_ID ? 'the main agent' : state.agents.find(agent => agent.id === starting.value)?.name ?? 'your agent')
 
 const actions = computed<Command[]>(() => {
   const items: Command[] = [
     {
       id: 'new',
-      group: 'Actions',
+      group: 'Do',
       label: 'New conversation',
       icon: Plus,
       keys: ['C'],
@@ -83,64 +98,89 @@ const actions = computed<Command[]>(() => {
     },
     {
       id: 'fil',
-      group: 'Actions',
+      group: 'Go to',
       label: 'Go to the Fil',
+      hint: 'What needs you, what is at work, what finished',
       icon: Inbox,
       keys: ['G', 'F'],
       to: '/',
     },
     {
+      id: 'agents',
+      group: 'Go to',
+      label: 'Go to Agents',
+      hint: 'Who works here, and what they may use',
+      icon: Robot,
+      keys: ['G', 'A'],
+      to: '/agents',
+    },
+    {
       id: 'rules',
-      group: 'Actions',
+      group: 'Go to',
       label: 'Go to Rules',
-      icon: CalendarClock,
+      hint: 'Work that starts by itself',
+      icon: Zap,
       keys: ['G', 'R'],
       to: '/rules',
     },
     {
+      id: 'space',
+      group: 'Go to',
+      label: 'Go to Space',
+      hint: state.installationRole === 'owner' ? 'Projects, connections, machines and skills' : 'Projects and skills',
+      icon: Box,
+      keys: ['G', 'P'],
+      to: '/projects',
+    },
+    {
       id: 'settings',
-      group: 'Actions',
+      group: 'Go to',
       label: 'Go to Settings',
+      hint: 'Account, installation, security',
       icon: Settings,
       keys: ['G', 'S'],
-      keywords: 'atelier notifications appearance password account agents projects skills',
+      keywords: 'atelier notifications appearance password',
       to: '/settings',
     },
     {
       id: 'schedule-agent',
-      group: 'Actions',
+      group: 'Do',
       label: 'Schedule an agent',
+      hint: 'A task at a time you choose',
       icon: CalendarClock,
       keywords: 'task schedule',
       to: '/rules?schedule=1',
     },
     {
       id: 'theme',
-      group: 'Actions',
+      group: 'Do',
       label: themePreference.value === 'dark' ? 'Switch to the light theme' : 'Switch to the dark theme',
+      hint: 'Setting · Appearance',
       icon: Moon,
       keywords: 'appearance dark light theme',
       run: () => setThemePreference(themePreference.value === 'dark' ? 'light' : 'dark'),
     },
     {
       id: 'connections',
-      group: 'Actions',
+      group: 'Go to',
       label: 'Connections',
+      hint: 'Accounts your agents use',
       icon: Plug,
       keywords: 'codex claude opencode antigravity gemini google accounts',
       to: '/connections',
     },
     {
       id: 'plugins',
-      group: 'Actions',
+      group: 'Go to',
       label: 'Plugins',
+      hint: 'Services added to Cairn',
       icon: Puzzle,
       keywords: '1password secrets discord github bots packages',
       to: '/plugins',
     },
     {
       id: 'keys',
-      group: 'Actions',
+      group: 'Do',
       label: 'Keyboard shortcuts',
       icon: Keyboard,
       keys: ['?'],
@@ -169,8 +209,9 @@ function conversationCommands(limit = Number.POSITIVE_INFINITY) {
       id: `chat-${chat.id}`,
       group: 'Conversations',
       label: chat.title || 'New conversation',
-      hint: [chat.agentName, chat.projectName].filter(Boolean).join(' · '),
-      avatar: { name: chat.agentName, key: chat.agentId },
+      hint: [chat.status === 'running' && 'At work', chat.agentName, chat.projectName].filter(Boolean).join(' · '),
+      avatar: { name: chat.agentName, key: chat.agentId, working: chat.status === 'running' },
+      at: chat.updatedAt,
       to: chatPath(chat),
     })
     if (items.length === limit)
@@ -247,10 +288,24 @@ function score(command: Command, text: string, matchWord: boolean) {
   return (command.keywords ?? '').toLowerCase().includes(text) ? 20 : 0
 }
 
+// The words typed can also be work: the agent the composer would choose receives them, if any is usable.
+const task = computed<Command | null>(() => {
+  const text = query.value.trim()
+  return text && starting.value
+    ? {
+        id: 'ask',
+        group: 'Give as a task',
+        label: `Give “${text}” to ${startingName.value}`,
+        icon: ArrowUp,
+        create: text,
+      }
+    : null
+})
+
 const results = computed(() => {
   const text = query.value.trim().toLowerCase()
   if (!text)
-    return [...actions.value.slice(0, 4), ...conversationCommands(5)]
+    return [...actions.value.slice(0, 6), ...conversationCommands(5)]
 
   // A sanitized word cannot contain a space or punctuation. Keep only the
   // first screen of each score, preserving the original order of ties.
@@ -267,21 +322,15 @@ const results = computed(() => {
       break
   }
 
-  const ranked = buckets.flat().slice(0, 14)
-  // The conversation starts with the agent the composer would choose, if any is usable.
-  const starting = defaultAgent(state.usableAgents, state.agents)
-  if (!starting)
-    return ranked
-  const ask: Command = {
-    id: 'ask',
-    group: 'Ask',
-    label: `Start a conversation: “${query.value.trim()}”`,
-    icon: Plus,
-    hint: starting === MAIN_AGENT_ID ? 'With the main agent' : `With ${state.agents.find(agent => agent.id === starting)?.name ?? 'your agent'}`,
-    create: query.value.trim(),
-  }
-  return [...ranked, ask]
+  // Each group keeps its best result's place, so the arrows follow the rows on screen.
+  const groups = new Map<string, Command[]>()
+  for (const command of buckets.flat().slice(0, 14))
+    groups.set(command.group, [...groups.get(command.group) ?? [], command])
+  const ranked = [...groups.values()].flat()
+
+  return task.value ? [...ranked, task.value] : ranked
 })
+
 // Live work can move results between groups while a pointer is pressed. Keep
 // its target in place until the click has been delivered.
 const pressedResults = shallowRef<Command[]>()
@@ -375,7 +424,20 @@ onMounted(() => {
   input.value?.focus()
 })
 
+const held = ref(false)
+// Words refused once stay until the person uses them, even when the sent message opens its conversation.
+const kept = ref(false)
+defineExpose({ kept })
+watch(() => props.sending, () => held.value = false)
+
 function run(command: Command, keyboard = false) {
+  if (props.sending && ('create' in command || 'createForAgent' in command)) {
+    held.value = true
+    kept.value = true
+    return
+  }
+
+  kept.value = false
   handOffFocus = ('create' in command || 'createForAgent' in command) || (keyboard && !('run' in command))
   emit('close')
   if ('to' in command)
@@ -398,6 +460,11 @@ function keydown(event: KeyboardEvent) {
     event.preventDefault()
     active.value = (active.value - 1 + total) % total
   }
+  else if (paletteStartsTask(event)) {
+    event.preventDefault()
+    if (task.value)
+      run(task.value, true)
+  }
   else if (paletteRunsHighlightedCommand(event)) {
     event.preventDefault()
     const command = displayedResults.value[active.value]
@@ -418,19 +485,19 @@ function cancel() {
   <Teleport to="body">
     <dialog
       ref="dialog"
-      class="command-palette group/palette m-0 mx-auto mt-[12vh] flex max-h-[min(560px,80dvh)] w-[calc(100%_-_24px)] max-w-[640px] flex-col overflow-hidden rounded-[22px] border border-line bg-surface p-0 text-ink shadow-pop open:flex phone:mt-[max(12px,env(safe-area-inset-top))]"
+      class="command-palette group/palette m-0 mx-auto mt-[12vh] flex max-h-[min(620px,80dvh)] w-[calc(100%_-_24px)] max-w-[680px] flex-col overflow-hidden rounded-3xl border border-line bg-surface p-0 text-ink shadow-pop open:flex phone:mt-[max(12px,env(safe-area-inset-top))]"
       aria-label="Search and commands"
       data-command-palette
       @cancel.prevent="cancel"
       @click="event => { if (event.target === dialog) emit('close') }"
       @keydown="keydown"
     >
-      <label class="flex h-14 shrink-0 flex-row! items-center gap-3 border-b border-line px-4">
+      <label class="flex h-15.5 shrink-0 flex-row! items-center gap-3 border-b border-line px-5">
         <Icon :name="Search" :size="20" class="text-muted" />
         <input
           ref="input"
           v-model="query"
-          class="min-h-0! min-w-0 flex-1 border-0! bg-transparent! p-0! text-[16px] text-ink shadow-none! outline-none"
+          class="min-h-0! min-w-0 flex-1 border-0! bg-transparent! p-0! text-[17px] text-ink shadow-none! outline-none"
           placeholder="Search conversations or type a command…"
           aria-label="Search"
           role="combobox"
@@ -448,6 +515,9 @@ function cancel() {
           <Icon :name="X" :size="16" />
         </button>
       </label>
+      <p v-if="held" role="status" class="m-0! shrink-0 border-b border-line bg-soft px-5 py-2.5 text-[13px]">
+        Your message is still being sent. Try again in a moment.
+      </p>
       <div
         id="command-results"
         ref="list"
@@ -456,7 +526,7 @@ function cancel() {
         @pointerdown="holdResults"
       >
         <template v-for="group in grouped" :key="group.name">
-          <p class="eyebrow px-3 pb-1.5 pt-2.5">
+          <p class="px-2.5 pb-1.5 pt-3 text-xs font-semibold text-muted">
             {{ group.name }}
           </p>
           <button
@@ -467,8 +537,8 @@ function cancel() {
             role="option"
             :aria-selected="active === index"
             :data-active="active === index"
-            class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors duration-100 focus-visible:inset-focus-ring"
-            :class="active === index ? 'bg-soft group-has-[input:focus]/palette:inset-focus-ring' : ''"
+            class="flex min-h-13 w-full items-center gap-3 rounded-2xl px-2.5 py-2 text-left transition-colors duration-100 focus-visible:inset-focus-ring"
+            :class="active === index ? 'bg-canvas group-has-[input:focus]/palette:inset-focus-ring' : ''"
             @mousemove="active = index"
             @click="run(command, $event.detail === 0)"
           >
@@ -476,26 +546,25 @@ function cancel() {
               v-if="command.avatar"
               :name="command.avatar.name"
               :identity="command.avatar.key"
-              :size="24"
+              :working="command.avatar.working"
+              :size="32"
             />
-            <span v-else class="grid size-6 shrink-0 place-items-center rounded-[7px] bg-hover" :class="active === index ? 'text-accent' : 'text-muted'"><Icon v-if="command.icon" :name="command.icon" :size="14" /></span>
-            <span class="min-w-0 flex-1 truncate text-sm" :class="active === index ? 'font-semibold text-accent' : 'text-ink'">{{ command.label }}</span>
-            <span v-if="command.hint" class="max-w-[40%] shrink truncate text-xs text-muted phone:hidden">{{ command.hint }}</span>
-            <span v-if="command.keys" class="flex shrink-0 gap-1"><kbd v-for="key in command.keys" :key="key" class="keycap">{{ key }}</kbd></span>
-            <Icon
-              v-else-if="active === index"
-              :name="CornerDownLeft"
-              :size="14"
-              class="text-accent"
-            />
+            <span v-else class="grid size-8 shrink-0 place-items-center rounded-[10px]" :class="command === task ? 'bg-brand text-on-brand' : 'bg-hover text-ink'"><Icon v-if="command.icon" :name="command.icon" :size="16" /></span>
+            <span class="min-w-0 flex-1">
+              <span class="block truncate text-sm font-semibold text-ink"><template v-for="(part, place) in matchedText(command.label, command === task ? '' : query)" :key="place"><mark v-if="part.match" class="bg-transparent font-bold text-accent">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
+              <span v-if="command.hint" class="mt-0.5 block truncate text-xs text-muted">{{ command.hint }}</span>
+            </span>
+            <span v-if="command.keys" class="flex shrink-0 gap-1 phone:hidden"><kbd v-for="key in command.keys" :key="key" class="keycap">{{ key }}</kbd></span>
+            <span v-else-if="command === task" aria-hidden="true" class="flex shrink-0 gap-1 phone:hidden"><kbd class="keycap">{{ modifier }}</kbd><kbd class="keycap">↵</kbd></span>
+            <kbd v-else-if="active === index" aria-hidden="true" class="keycap shrink-0 phone:hidden">↵</kbd>
+            <span v-else-if="command.at" aria-hidden="true" class="shrink-0 text-xs tabular-nums text-muted">{{ shortAge(command.at) }}</span>
           </button>
         </template>
       </div>
-      <footer class="flex shrink-0 items-center gap-4 border-t border-line bg-inset px-4 py-2.5 text-[11.5px] text-muted phone:hidden">
-        <span class="flex items-center gap-1"><kbd class="keycap">↑</kbd><kbd class="keycap">↓</kbd> move</span>
-        <span class="flex items-center gap-1"><kbd class="keycap">↵</kbd> run</span>
-        <span class="flex items-center gap-1"><kbd class="keycap">Esc</kbd> close</span>
-        <span class="ml-auto flex items-center gap-1"><kbd class="keycap">{{ modifier }}</kbd><kbd class="keycap">K</kbd> anywhere</span>
+      <footer class="flex shrink-0 items-center gap-5 border-t border-line bg-canvas px-5 py-2.5 text-xs text-muted phone:hidden">
+        <span class="flex items-center gap-1.5"><kbd class="keycap">↑</kbd><kbd class="keycap">↓</kbd> Move</span>
+        <span class="flex items-center gap-1.5"><kbd class="keycap">{{ modifier }}</kbd><kbd class="keycap">↵</kbd> Give as a task</span>
+        <span class="ml-auto flex items-center gap-1.5"><kbd class="keycap">{{ modifier }}</kbd><kbd class="keycap">K</kbd> Anywhere</span>
       </footer>
     </dialog>
   </Teleport>

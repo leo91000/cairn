@@ -21,9 +21,13 @@ import { workspaceNavigationTarget } from '../router'
 import { focusSettingsDestinationKey, integrationPaths, settingsKeyboardDestination } from '../settings-paths'
 import Icon from './Icon.vue'
 
-// Everything that equips the agents and configures Cairn, in one place: the settings sidebar on
-// wide screens, the Settings screen itself on phones.
-const props = withDefaults(defineProps<{ variant?: 'sidebar' | 'page', disabled?: boolean }>(), { variant: 'sidebar', disabled: false })
+// Everything that equips the agents and configures Cairn. Beside the rail each `scope` is its own
+// list: the space the agents work in, or the settings. The phone's Settings screen shows both.
+const props = withDefaults(defineProps<{
+  variant?: 'sidebar' | 'page'
+  scope?: 'all' | 'space' | 'settings'
+  disabled?: boolean
+}>(), { variant: 'sidebar', scope: 'all', disabled: false })
 const route = useRoute()
 const router = useRouter()
 const focusDestination = inject(focusSettingsDestinationKey)
@@ -41,7 +45,7 @@ interface Item {
 
 const groups = computed<Array<{ title: string, items: Item[] }>>(() => [
   {
-    title: 'Workspace',
+    title: props.scope === 'all' ? 'Workspace' : '',
     items: [
       { to: '/agents', label: 'Agents', icon: Robot },
       { to: '/projects', label: 'Projects', icon: FolderGit2 },
@@ -77,9 +81,10 @@ const groups = computed<Array<{ title: string, items: Item[] }>>(() => [
       danger: true,
     }],
   },
-].map(group => ({
+].filter((_, index) => props.scope === 'all' || (props.scope === 'space') === (index === 0)).map(group => ({
   ...group,
-  items: group.items.filter(item => (state.installationRole === 'owner' || !ownerPage(item.to))
+  // Beside the rail, agents have their own place.
+  items: group.items.filter(item => (props.scope === 'all' || item.to !== '/agents') && (state.installationRole === 'owner' || !ownerPage(item.to))
     && (!recoveryOnly.value || item.to.startsWith('/settings'))),
 })).filter(group => group.items.length))
 
@@ -126,12 +131,12 @@ async function followSection(event: MouseEvent, item: Item, navigate: (event: Mo
 </script>
 
 <template>
-  <nav aria-label="Settings sections" class="grid content-start" :class="variant === 'page' ? 'gap-5' : 'gap-4'">
-    <div v-for="group in groups" :key="group.title || 'sensitive'">
-      <p v-if="group.title" class="mb-1 px-2 text-[11px] font-bold uppercase tracking-[0.06em] text-muted" :class="variant === 'page' ? 'px-4 text-xs' : ''">
+  <nav :aria-label="scope === 'space' ? 'Space sections' : 'Settings sections'" class="grid grid-cols-1 content-start" :class="variant === 'page' ? 'gap-5' : 'gap-3'">
+    <div v-for="(group, index) in groups" :key="index">
+      <p v-if="group.title" class="mb-1 text-xs font-semibold text-muted" :class="variant === 'page' ? 'px-4' : 'px-2.5'">
         {{ group.title }}
       </p>
-      <div :class="variant === 'page' ? 'overflow-hidden rounded-2xl border border-line bg-surface' : 'grid gap-px'">
+      <div :class="variant === 'page' ? 'overflow-hidden rounded-card border border-line bg-surface' : 'grid gap-px'">
         <RouterLink
           v-for="item in group.items"
           :key="item.to"
@@ -143,10 +148,10 @@ async function followSection(event: MouseEvent, item: Item, navigate: (event: Mo
             :href="href"
             class="flex items-center gap-2.5 text-[13.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
             :class="[
-              variant === 'page' ? 'min-h-12 border-b border-line px-4 first:rounded-t-2xl last:rounded-b-2xl last:border-0 hover:bg-hover' : 'h-8 rounded-lg px-2',
+              variant === 'page' ? 'min-h-12 border-b border-line px-4 first:rounded-t-card last:rounded-b-card last:border-0 hover:bg-hover' : 'h-10 gap-3! rounded-[14px] px-2.5',
               item.danger
-                ? active(item) ? 'bg-danger-surface font-semibold text-danger shadow-arcade' : 'text-danger hover:bg-danger-surface'
-                : active(item) ? 'bg-surface font-semibold text-ink shadow-arcade' : 'text-muted hover:bg-hover hover:text-ink',
+                ? active(item) ? 'bg-danger-surface font-semibold text-danger shadow-card' : 'text-danger hover:bg-danger-surface'
+                : active(item) ? 'bg-surface font-semibold text-ink shadow-card' : variant === 'page' ? 'text-ink' : 'text-ink/85 hover:bg-table-hover hover:text-ink',
               navigationDisabled ? 'pointer-events-none opacity-50' : '',
             ]"
             :aria-current="active(item) ? 'page' : undefined"
@@ -156,7 +161,12 @@ async function followSection(event: MouseEvent, item: Item, navigate: (event: Mo
             :data-responsive-nav="item.to"
             @click="(event) => followSection(event, item, navigate)"
           >
-            <Icon :name="item.icon" :size="16" class="shrink-0" />{{ item.label }}
+            <Icon
+              :name="item.icon"
+              :size="18"
+              class="shrink-0"
+              :class="item.danger ? '' : active(item) ? 'text-accent' : 'text-muted'"
+            />{{ item.label }}
             <Icon
               v-if="variant === 'page'"
               :name="ChevronRight"

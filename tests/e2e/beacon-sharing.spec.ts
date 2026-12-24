@@ -15,7 +15,7 @@ import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
 import { executeBeaconSql, expireAccountProof } from './beacon-relay-fixture'
-import { openChatDetails } from './fixtures'
+import { closeChatDetails, openChatDetails } from './fixtures'
 import { NativeFixture } from './native-fixture'
 import { openSettings } from './navigation'
 import { scheduleDefinition } from './schedule-fixture'
@@ -285,13 +285,15 @@ test('owner shares an installation and member works without management controls'
     await openSettings(member, 'Installation')
     for (const name of ['Integrations', 'Connections', 'Nodes', 'MCPs'])
       await expect(member.getByRole('link', { name, exact: true })).toHaveCount(0)
-    await member.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
+    await openSettings(member, 'Agents')
     await expect(member.getByRole('button', { name: /New agent|Edit Main agent|Delete/ })).toHaveCount(0)
     await expect(member.getByRole('link', { name: /New agent|Edit Main agent/ })).toHaveCount(0)
     await expect(member.getByRole('link', { name: 'Start chat', exact: true }).first()).toBeVisible()
-    await member.getByRole('link', { name: 'Projects', exact: true }).first().click()
+    await openSettings(member, 'Projects')
+    for (const name of ['Integrations', 'Connections', 'Nodes', 'Machines', 'MCPs'])
+      await expect(member.getByRole('link', { name, exact: true })).toHaveCount(0)
     await expect(member.getByRole('button', { name: /New project|Add a project/ })).toHaveCount(0)
-    await member.getByRole('link', { name: 'Skills', exact: true }).first().click()
+    await openSettings(member, 'Skills')
     await expect(member.getByRole('button', { name: /New skill|Create your first skill/ })).toHaveCount(0)
     await member.goto(`${installationUrl}settings`)
     await expect(member.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible()
@@ -373,6 +375,10 @@ test('owner shares an installation and member works without management controls'
     await expect(member.getByRole('note').filter({ hasText: 'You can follow this conversation' })).toBeVisible()
     await expect(member.getByRole('textbox', { name: 'Message', exact: true })).toBeDisabled()
     await member.screenshot({ path: test.info().outputPath('member-read-only.png'), animations: 'disabled' })
+    // Holding the work stays theirs, from the panel too.
+    const held = await openChatDetails(member)
+    await expect(held.action('Pause the queue')).toBeEnabled()
+    await closeChatDetails(member)
 
     const waiting = {
       id: randomUUID(),
@@ -393,9 +399,7 @@ test('owner shares an installation and member works without management controls'
 
     // Renaming stays available to members without permission to direct the agent.
     const { action } = await openChatDetails(member)
-    await action('Actions').click()
     await expect(action('Compact context')).toHaveCount(0)
-    await action('Conversation').click()
     await action('Rename conversation').click()
     const rename = member.getByRole('dialog', { name: 'Rename conversation', exact: true })
     await rename.getByRole('textbox', { name: 'Title', exact: true }).fill('Shared conversation renamed by member')

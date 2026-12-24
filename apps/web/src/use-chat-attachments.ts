@@ -36,7 +36,8 @@ export function useChatAttachments({
   // Per-item upload state: uploading during send, failed (retried by the next send), or rejected locally.
   const attachmentStates = ref<Record<string, DraftState>>({})
   const files = new Map<string, File>()
-  const uploaded = new Set<string>()
+  // The conversation each file was stored in: another one needs its own copy.
+  const uploaded = new Map<string, string>()
   const dragging = ref(0)
   // Rejected files must be removed before sending; nothing is sent while a file uploads.
   const attachmentsBlocked = computed(() => Object.values(attachmentStates.value).some(item => item.status === 'rejected' || item.status === 'uploading'))
@@ -139,7 +140,7 @@ export function useChatAttachments({
 
   async function uploadAttachments(chatId: string, selectedAttachments: ChatAttachment[], currentComposition: () => boolean) {
     // Items without a local file (reused or already sent records) are never uploaded again.
-    const pendingUploads = selectedAttachments.filter(attachment => files.has(attachment.id) && !uploaded.has(attachment.id))
+    const pendingUploads = selectedAttachments.filter(attachment => files.has(attachment.id) && uploaded.get(attachment.id) !== chatId)
     for (const attachment of pendingUploads)
       attachmentStates.value[attachment.id] = { status: 'uploading' }
     const results = await Promise.allSettled(pendingUploads.map(async (attachment) => {
@@ -157,7 +158,7 @@ export function useChatAttachments({
         if (!currentComposition())
           return
         Object.assign(attachment, saved)
-        uploaded.add(attachment.id)
+        uploaded.set(attachment.id, chatId)
         delete attachmentStates.value[attachment.id]
       }
       catch (e) {

@@ -144,9 +144,10 @@ export function focusWorkspaceReturn(document: Document, main: HTMLElement | und
 
 const workspaceShortcuts = new Map([
   ['f', '/'],
+  ['a', '/agents'],
   ['r', '/rules'],
+  ['p', '/projects'],
   ['s', '/settings'],
-  ['a', '/settings'],
 ])
 
 export function workspaceShortcutDestination(letter: string) {
