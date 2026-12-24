@@ -19,7 +19,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{ChildStdin, ChildStdout},
+    process::ChildStdout,
     sync::{mpsc, watch},
 };
 use tokio_util::sync::CancellationToken;
@@ -54,7 +54,7 @@ struct ToolInput {
 struct Turn<'a> {
     plan: &'a Value,
     events: mpsc::Sender<Value>,
-    stdin: ChildStdin,
+    stdin: Input,
     inbox: &'a Path,
     receipt: PathBuf,
     /// Where Claude Code keeps plan files, the only writable path of a plan turn.
@@ -96,6 +96,8 @@ struct Turn<'a> {
     called: HashMap<String, String>,
     /// Whether a response streamed since the usage limit was reported: requests went through.
     answered: bool,
+    /// Claude Code opened the session. Until then, a failed result refuses the start.
+    session_opened: bool,
     /// The error Claude Code gave the agent's latest message: `rate_limit` when the usage limit
     /// refused its request.
     api_error: String,
@@ -534,6 +536,7 @@ impl Turn<'_> {
             "system" if value["subtype"] == "init" => {
                 let session = text(value, "session_id");
                 crate::validation::uuid(session)?;
+                self.session_opened = true;
                 self.emit(json!({ "type": "thread.started", "thread_id": session }))
                     .await?;
                 let release = text(value, "claude_code_version");
@@ -1655,10 +1658,13 @@ impl Turn<'_> {
                     "Claude Code reported a local disk error (ENOSPC or EDQUOT).",
                 ));
             }
-            let message = if result.is_empty() {
-                "Claude Code could not complete this turn. Check sign-in, model access, or usage limits."
-            } else {
-                result
+            // A refused start has no result text: its cause comes first in `errors`. Once the
+            // session is open, that list holds internal diagnostics instead.
+            let refusal = startup_error(value).filter(|_| !self.session_opened);
+            let message = match refusal {
+                _ if !result.is_empty() => result.to_owned(),
+                Some(error) => format!("Claude Code could not start this turn: {error}"),
+                None => "Claude Code could not complete this turn. Check sign-in, model access, or usage limits.".to_owned(),
             };
             // Claude Code said the usage limit stops requests, and refused the agent's request
             // for it: report it as such rather than leaving its wording to be recognized. A limit
@@ -1805,15 +1811,40 @@ impl Turn<'_> {
         self.handle(&value).await
     }
 
+    /// The cause of a start Claude Code refused before it read all its input. The write
+    /// to its stdin then failed, while its result still waits in its output.
+    async fn refused_start(
+        &mut self,
+        stdout: &mut BufReader<ChildStdout>,
+        buffer: &mut Vec<u8>,
+    ) -> Option<Error> {
+        loop {
+            let (count, complete) = take_line(stdout.fill_buf().await.ok()?, buffer).ok()?;
+            stdout.consume(count);
+            if !complete {
+                continue;
+            }
+            let value: Value = serde_json::from_slice(buffer).ok()?;
+            buffer.clear();
+            if value["subtype"] == "init" {
+                return None;
+            }
+            if value["type"] == "result" && value["is_error"] == true {
+                startup_error(&value)?;
+                return self.on_result(&value).await.err();
+            }
+        }
+    }
+
     async fn execute(
         &mut self,
         stdout: &mut BufReader<ChildStdout>,
+        buffer: &mut Vec<u8>,
         mut auth: Option<&mut crate::accounts::claude::Client>,
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.request_context().await?;
         self.submit_initial().await?;
-        let mut buffer = Vec::new();
         let mut publication = crate::chat_inbox::Publication::new(self.inbox);
         let mut timer = tokio::time::interval(Duration::from_millis(250));
         let mut auth_timer = tokio::time::interval(Duration::from_secs(30));
@@ -1823,12 +1854,12 @@ impl Turn<'_> {
             // prefix indefinitely during a steady stream of small deltas.
             let flush_at = self.pending_preview.map(|(_, deadline)| deadline);
             tokio::select! {
-                () = cancel.cancelled() => return self.interrupted(stdout, &mut buffer).await,
+                () = cancel.cancelled() => return self.interrupted(stdout, buffer).await,
                 _ = auth_timer.tick(), if auth.is_some() => {
                     self.flush_preview().await?;
                     let client = auth.as_deref_mut().unwrap();
                     tokio::select! {
-                        () = cancel.cancelled() => return self.interrupted(stdout, &mut buffer).await,
+                        () = cancel.cancelled() => return self.interrupted(stdout, buffer).await,
                         result = client.sync() => result?,
                     }
                 }
@@ -1848,12 +1879,12 @@ impl Turn<'_> {
                     }
                 }
                 bytes = stdout.fill_buf() => {
-                    let (count, complete) = take_line(bytes?, &mut buffer)?;
+                    let (count, complete) = take_line(bytes?, buffer)?;
                     stdout.consume(count);
                     if !complete {
                         continue;
                     }
-                    if self.handle_line(&mut buffer).await? {
+                    if self.handle_line(buffer).await? {
                         return Ok(());
                     }
                 }
@@ -1877,6 +1908,13 @@ fn take_line(bytes: &[u8], buffer: &mut Vec<u8>) -> Result<(usize, bool)> {
     }
     buffer.extend_from_slice(&bytes[..count]);
     Ok((count, end.is_some()))
+}
+
+/// The first entry of a result's `errors`: why Claude Code refused to start.
+fn startup_error(result: &Value) -> Option<&str> {
+    strings(&result["errors"])
+        .map(str::trim)
+        .find(|error| !error.is_empty())
 }
 
 fn native_result_reports_disk_failure(value: &Value, native: bool) -> bool {
@@ -2032,7 +2070,7 @@ pub async fn run(
         ))
     })?;
     let pid = child.id().unwrap();
-    let stdin = child.stdin.take().unwrap();
+    let stdin = Input::new(child.stdin.take().unwrap());
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut stderr = child.stderr.take().unwrap();
     // Classify fixed symptoms while keeping raw diagnostics inside the drain.
@@ -2085,6 +2123,7 @@ pub async fn run(
         resumed_by: HashMap::new(),
         called: HashMap::new(),
         answered: false,
+        session_opened: false,
         api_error: String::new(),
         tool_notices: HashSet::new(),
         streams: HashMap::new(),
@@ -2116,8 +2155,18 @@ pub async fn run(
         sides: HashMap::new(),
         side_available: false,
     };
-    let operation = turn.execute(&mut stdout, auth.as_mut(), &cancel).await;
+    let mut buffer = Vec::new();
+    let operation = turn
+        .execute(&mut stdout, &mut buffer, auth.as_mut(), &cancel)
+        .await;
     let stderr_cutoff = crate::run_output::disk_error_window(Instant::now());
+    let refusal = if operation.is_err() && turn.stdin.closed && !turn.session_opened {
+        let refusal = turn.refused_start(&mut stdout, &mut buffer);
+        let refusal = tokio::time::timeout(Duration::from_secs(1), refusal);
+        cancel.run_until_cancelled(refusal).await
+    } else {
+        None
+    };
     // A disconnect or stop can leave a tail, including in the native drain.
     let operation = operation.and(turn.flush_preview().await);
     let closed = turn.close_side_admission().await;
@@ -2158,7 +2207,10 @@ pub async fn run(
             "Claude Code reported a local disk error (ENOSPC or EDQUOT).",
         ));
     }
-    operation
+    match refusal {
+        Some(Ok(Some(refusal))) => operation.map_err(|_| refusal),
+        _ => operation,
+    }
 }
 
 /// Stops Claude Code's process group, forcefully after three seconds.

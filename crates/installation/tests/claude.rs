@@ -2896,6 +2896,105 @@ fn kind(event: &Value) -> &str {
 }
 
 #[tokio::test]
+async fn a_start_claude_code_refuses_reports_its_own_cause() {
+    const GENERIC: &str =
+        "Claude Code could not complete this turn. Check sign-in, model access, or usage limits.";
+    const PROMPT: &str = "Continue the task";
+    const INTERNAL: &str = "An internal error occurred. Check the server logs.";
+    let cause = "Your organization requires its settings before a session starts, and they could not be loaded.";
+    let refused = |errors: Value| {
+        json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "num_turns": 0,
+            "session_id": RESUMED_SESSION,
+            "errors": errors,
+            "startup_failure_reason": "org_config_required_unavailable",
+        })
+    };
+
+    let reported = format!("Claude Code could not start this turn: {cause}");
+    // Claude Code refuses without reading its input: a message larger than the pipe
+    // cannot be written in full.
+    let large = "x".repeat(200_000);
+    let large = large.as_str();
+    for (prompt, follow_up, errors, expected) in [
+        (
+            PROMPT,
+            None,
+            json!(["  ", cause, "Another diagnostic"]),
+            reported.as_str(),
+        ),
+        (large, None, json!([cause]), reported.as_str()),
+        (PROMPT, Some(large), json!([cause]), reported.as_str()),
+        // An account switch only follows a limit reported while the turn runs.
+        (
+            PROMPT,
+            None,
+            json!(["Claude AI usage limit reached"]),
+            "Claude Code could not start this turn: Claude AI usage limit reached",
+        ),
+        (PROMPT, None, json!([]), GENERIC),
+        (PROMPT, None, Value::Null, GENERIC),
+        // Without a cause, the failed write stays the error.
+        (large, None, json!([]), INTERNAL),
+    ] {
+        let root = TempDir::new().unwrap();
+        let c = setup(&root);
+        std::fs::write(
+            c.home.join(".claude/fixture-startup-failure.json"),
+            refused(errors).to_string(),
+        )
+        .unwrap();
+        let mut p = plan(&root, prompt);
+        p["sessionId"] = RESUMED_SESSION.into();
+        if let Some(text) = follow_up {
+            deliver(&root, &json!([{ "id": "follow-up", "text": text }]));
+        }
+
+        let (result, events) = run_to_end(&c, p).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.message, expected);
+        assert!(!cairn_installation::run_output::exhausted(
+            &json!({ "type": "turn.failed", "error": { "message": error.message } })
+        ));
+        assert!(
+            events
+                .iter()
+                .all(|event| !["thread.started", "chat.delivered"].contains(&kind(event))),
+            "{events:?}"
+        );
+        assert!(!root.path().join("result.claude-receipt.json").exists());
+    }
+
+    // A disk error Claude Code printed explains the failed write better than its refusal.
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let mut failure = refused(json!([cause]));
+    failure["fixtureStderr"] = "EDQUOT: disk quota exceeded\n".into();
+    std::fs::write(
+        c.home.join(".claude/fixture-startup-failure.json"),
+        failure.to_string(),
+    )
+    .unwrap();
+    let mut p = plan(&root, large);
+    p["backend"] = "native".into();
+    let (result, _) = run_to_end(&c, p).await;
+    assert_eq!(
+        result.unwrap_err().message,
+        "Claude Code reported a local disk error (ENOSPC or EDQUOT)."
+    );
+
+    // Once the session is open, `errors` lists internal diagnostics instead.
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let (result, events) = run_to_end(&c, plan(&root, "fixture:failure-after-init")).await;
+    assert_eq!(result.unwrap_err().message, GENERIC);
+    assert!(events.iter().any(|event| kind(event) == "thread.started"));
+}
+
+#[tokio::test]
 async fn a_usage_limit_that_stops_requests_fails_the_turn_with_its_reset() {
     let root = TempDir::new().unwrap();
     let c = setup(&root);
