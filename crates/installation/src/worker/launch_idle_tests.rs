@@ -903,6 +903,46 @@ async fn an_engine_that_did_not_start_leaves_an_ordinary_retry() {
     }
 }
 
+/// A restart can fall between accepting a message and sending it. An earlier
+/// message that took the environment can have left background work in it.
+#[tokio::test]
+async fn a_restart_before_dispatch_only_reports_lost_background_work() {
+    for (taken_by, lost_work) in [("second", false), ("first", true)] {
+        let fixture = fixture(Provider::Codex, WINDOW).await;
+        *fixture.controller.turn.lock().unwrap() = Some(TurnReply::Accepted);
+        let resumed = fixture
+            .hold(async {
+                fixture.idle().await;
+                fixture.follow_up(|_| {}).await;
+            })
+            .await;
+        assert!(resumed);
+        let (service, id) = (&fixture.service, fixture.id());
+        let events = service
+            .store
+            .transaction(move |db| {
+                let mut saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                saved.native_resume = Some(NativeResume::Preparing {
+                    deadline: now() + 60_000,
+                });
+                saved.native_recovery_turn = None;
+                saved.launched_turn = Some("first".into());
+                saved.turn_pending = Some(true);
+                saved.store_in(db, &id)?;
+                idle::hand_over(db, &id, taken_by)?;
+                assert_eq!(db.run_state(&id)?.unwrap().status, RunStatus::Running);
+                crate::worker::restore_after_restart(db)?;
+                assert_eq!(db.run_state(&id)?.unwrap().status, RunStatus::Queued);
+                db.events_before(&id, i64::MAX)
+            })
+            .await
+            .unwrap();
+        let last = &events.0.last().unwrap().text;
+        assert_eq!(last.starts_with("Background work was"), lost_work, "{last}");
+        assert_eq!(last == "Recovering after worker restart", !lost_work);
+    }
+}
+
 /// The agent is saved just before the message is sent. Its new rights refuse
 /// this environment, and the ordinary start then decides with those rights.
 #[tokio::test]

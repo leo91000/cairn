@@ -439,7 +439,7 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 RunStatus::Waiting
             };
             // Nothing but this turn ran in the idle environment it took.
-            let took_idle = current.status == RunStatus::Running && idle::took(db, &id, &saved)?;
+            let took_idle = current.status == RunStatus::Running && idle::took(db, &id, message)?;
             if took_idle {
                 db.event(&id, &EventKind::Status, RECOVERING, None)?;
             } else if !resting {

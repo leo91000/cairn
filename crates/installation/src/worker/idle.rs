@@ -352,9 +352,9 @@ pub(super) fn hand_over(db: &Db<'_>, id: &str, message: &str) -> Result<()> {
     db.set(&marker(id), &json!({ "message": message }), None)
 }
 
-/// Whether an idle environment took the message this checkpoint launched.
-pub(super) fn took(db: &Db<'_>, id: &str, saved: &RunCheckpoint) -> Result<bool> {
-    let Some(message) = saved.launched_turn.as_deref() else {
+/// Whether `message` took an idle environment.
+pub(super) fn took(db: &Db<'_>, id: &str, message: Option<&str>) -> Result<bool> {
+    let Some(message) = message else {
         return Ok(false);
     };
     Ok(db
