@@ -86,13 +86,19 @@ internal fun turnEndedAt(chat: Chat): Long =
 
 /**
  * Whoever wrote again already moved on, as on the server: the next turn may only be slow to start.
- * A paused queue starts nothing but the answer to a question, after a turn that did not fail.
+ * A paused queue starts nothing but the answer to a question, after a turn that did not fail. A
+ * turn that failed holds or returns what was written before.
  */
 internal fun writtenAgain(chat: Chat): Boolean {
-    val answersStart = chat.error == null && chat.execution?.status == "succeeded"
+    val status = chat.execution?.status
+    val failed = status == "failed" || status == "interrupted"
     return chat.messages.any {
         (it.status == "queued" || it.status == "sending") &&
-            (!chat.paused || (it.questionId != null && answersStart))
+            when {
+                chat.paused -> it.questionId != null && chat.error == null && status == "succeeded"
+                failed -> it.createdAt > turnEndedAt(chat)
+                else -> true
+            }
     }
 }
 
@@ -226,11 +232,14 @@ internal class ChatNotifier(private val context: Context, val address: ChatAddre
         }
 
     /**
-     * The same end is told once, whether the push or the followed conversation tells it first. A
-     * null [chat] could not be read.
+     * The same end is told once, whether the push or the followed conversation tells it first. One
+     * said finished can still fail while its environment is put away. A null [chat] could not be
+     * read.
      */
     suspend fun turn(end: TurnEnd, chat: Chat?, endedAt: Long): Boolean =
-        announce("${address.account}:${address.installation}:turn:${address.chat}:$endedAt") {
+        announce(
+            "${address.account}:${address.installation}:turn:${address.chat}:$endedAt:${end.value}"
+        ) {
             val title =
                 when (end) {
                     TurnEnd.FINISHED -> "Un agent a terminé"

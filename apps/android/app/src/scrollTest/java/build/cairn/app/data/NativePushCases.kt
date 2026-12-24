@@ -278,6 +278,10 @@ abstract class NativePushCases {
             detail.set("unavailable")
             assertFalse(receiver.receive(ends("finished", 10)))
             shown(3, "Fini\nLa page est en ligne.")
+            // Said finished, then its environment could not be put away.
+            detail.set(ended(10, """"status":"failed","error":"Disque absent""""))
+            assertTrue(receiver.receive(ends("failed", 10)))
+            shown(3, "Arrêt sur une erreur : Disque absent")
             detail.set(ended(20, """"status":"failed","error":"Quota atteint""""))
             assertTrue(receiver.receive(ends("failed", 20)))
             shown(3, "Arrêt sur une erreur : Quota atteint")

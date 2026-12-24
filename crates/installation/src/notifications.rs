@@ -157,11 +157,13 @@ fn unread_turn(db: &Db<'_>, chat_id: &str, account: &str) -> Result<Option<(Turn
 
     // Whoever wrote again, by answering a question for example, already moved on: the next turn
     // may only be slow to start. A paused queue starts nothing but answers, unless that start is
-    // what failed.
+    // what failed. A turn that failed holds or returns what was written before.
     let paused = chat["paused"] == true;
     let failed = chat["error"].is_string() && paused;
     let written_again = if paused {
         !failed && crate::chats::paused_answer_runnable(db, chat_id)?
+    } else if matches!(chat["status"].as_str(), Some("failed" | "interrupted")) {
+        db.last_pending_message_at(chat_id)? > Some(ended_at)
     } else {
         db.has_pending_messages(chat_id)?
     };

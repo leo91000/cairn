@@ -1810,6 +1810,54 @@ async fn an_answer_moves_on_even_while_the_queue_is_paused() {
 }
 
 #[tokio::test]
+async fn a_failure_is_told_whatever_was_waiting_or_said_before() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+    let write = async || {
+        let (sent, body) = app
+            .request(
+                &app.owner,
+                "POST",
+                &format!("/api/chats/{chat}/messages"),
+                json!({ "id": id(), "text": "Private request" }),
+            )
+            .await;
+        assert_eq!(sent, StatusCode::OK, "{body}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+
+    // Said finished, then its environment could not be put away: the end keeps its time.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    app.elapse().await;
+    let finished = app.pushed().await;
+    assert_eq!(finished[0]["turn"], "finished");
+    app.service
+        .store
+        .change_run(&chat, RunChanges::status(RunStatus::Failed))
+        .await
+        .unwrap();
+    app.elapse().await;
+    let failed = app.pushed().await;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["turn"], "failed");
+    assert_eq!(failed[0]["turnEndedAt"], finished[0]["turnEndedAt"]);
+
+    // Written before the failure, and yet to be returned: nothing starts from it.
+    write().await;
+    app.turn(&app.owner, &chat, RunStatus::Failed).await;
+    app.elapse().await;
+    assert_eq!(app.pushed().await[0]["turn"], "failed");
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    write().await;
+    assert!(app.pushed().await.is_empty(), "written since");
+}
+
+#[tokio::test]
 async fn an_answer_that_cannot_start_is_told_once_while_it_is_retried() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;

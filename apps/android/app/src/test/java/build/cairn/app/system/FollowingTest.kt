@@ -82,7 +82,12 @@ class FollowingTest {
 
     @Test
     fun `a message still to be sent keeps it going unless the queue is paused`() {
-        fun chat(paused: Boolean, questionId: String? = null, error: String? = null) =
+        fun chat(
+            paused: Boolean,
+            questionId: String? = null,
+            error: String? = null,
+            createdAt: Long = 0,
+        ) =
             Chat(
                 id = "chat",
                 agentName = "Marius",
@@ -95,6 +100,7 @@ class FollowingTest {
                             id = "message",
                             text = "Et le pied de page",
                             questionId = questionId,
+                            createdAt = createdAt,
                         )
                     ),
             )
@@ -103,6 +109,11 @@ class FollowingTest {
             following(live("succeeded", chat = chat(paused = false))),
         )
         assertTrue(following(live("succeeded", chat = chat(paused = true))) is Following.Ended)
+        // A failed turn returns what was written before it ended, at 9.
+        val earlier = chat(paused = false, createdAt = 8)
+        assertTrue(following(live("failed", chat = earlier)) is Following.Ended)
+        val later = chat(paused = false, createdAt = 10)
+        assertTrue(following(live("failed", chat = later)) is Following.Working)
         // An answer starts the next turn all the same, unless one just failed.
         val answered = chat(paused = true, questionId = "question")
         assertTrue(following(live("succeeded", chat = answered)) is Following.Working)
