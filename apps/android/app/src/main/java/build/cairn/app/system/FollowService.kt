@@ -124,14 +124,12 @@ class FollowService : Service() {
         val notifier = ChatNotifier(applicationContext, address)
         try {
             var shown: Following? = null
-            var earlier: Set<String>? = null
             val end =
                 api.live("/chats/${segment(address.chat)}/stream")
                     .onEach { live ->
                         // A question asked meanwhile is told here too: pushes may be off.
                         val chat = live.state?.withChatExecution()?.chat?.takeIf { live.synced }
                         val pending = chat?.questions.orEmpty().filter { it.status == "pending" }
-                        if (chat != null) earlier = earlier ?: pending.map { it.id }.toSet()
                         pending.forEach { notifier.question(it.id, chat, mayAnswer) }
                         val next = following(live)
                         if (next is Following.Working && next != shown) {
@@ -148,10 +146,7 @@ class FollowService : Service() {
                     .let(::following)
             val chat = (end as? Following.Ended)?.chat
             val outcome = chat?.let(::turnEnd)
-            if (
-                outcome != null &&
-                    (outcome == TurnEnd.FAILED || !stoppedOnQuestion(chat, earlier.orEmpty()))
-            )
+            if (outcome != null && (outcome == TurnEnd.FAILED || !stoppedOnQuestion(chat)))
                 notifier.turn(outcome, chat)
         } finally {
             api.closeStreams()

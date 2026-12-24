@@ -115,7 +115,8 @@ class NativeNotificationReceiver(
         if (detail == null) return notifier.turn(turn, null, checkNotNull(alert))
         // A compaction hides the reply it follows until it ends, and nobody would tell it then.
         val end = turnEnd(detail)
-        if (end == null && detail.execution?.chatExecution?.operation != null)
+        val running = detail.execution?.takeIf { it.active }
+        if (running?.chatExecution?.operation != null)
             return notifier.turn(turn, null, checkNotNull(alert))
         // A push can arrive an hour late: read elsewhere, working again or ended otherwise since.
         return detail.unread && end != null && notifier.turn(end, detail)

@@ -67,24 +67,29 @@ internal fun turnEnd(chat: Chat): TurnEnd? {
         "failed",
         "interrupted" -> TurnEnd.FAILED
         "succeeded" ->
-            if (execution.outcome?.status == "blocked") TurnEnd.BLOCKED else TurnEnd.FINISHED
+            when {
+                execution.outcome?.status == "blocked" -> TurnEnd.BLOCKED
+                // It resumes by itself.
+                chat.wakeup != null -> null
+                else -> TurnEnd.FINISHED
+            }
         else -> null
     }
 }
 
 /** How close to the end of a turn a question still stands for that end, as on the server. */
-private const val FINAL_QUESTION_MS = 60_000
+private const val FINAL_QUESTION_MS = 60_000L
 
 /**
  * The question an agent stops on has its own notification. One it asked earlier and worked past, or
- * left open by a previous turn ([earlier]), says nothing about how this one ended.
+ * left open by a previous turn, says nothing about how this one ended.
  */
-internal fun stoppedOnQuestion(chat: Chat, earlier: Set<String> = emptySet()): Boolean {
+internal fun stoppedOnQuestion(chat: Chat): Boolean {
     val finishedAt = chat.execution?.finishedAt ?: return false
+    val lasted = chat.execution.turnTiming?.executionMs ?: Long.MAX_VALUE
     return chat.questions.any {
         it.status == "pending" &&
-            it.id !in earlier &&
-            finishedAt - (it.createdAt ?: 0) <= FINAL_QUESTION_MS
+            finishedAt - (it.createdAt ?: 0) <= minOf(lasted, FINAL_QUESTION_MS)
     }
 }
 

@@ -527,6 +527,78 @@ async fn relayed_questions_and_alerts_target_only_current_installation_accounts(
 }
 
 #[tokio::test]
+async fn the_end_of_a_turn_reaches_only_the_person_who_wrote() {
+    let mail = std::sync::Arc::new(PushMailbox::default());
+    let relay = common::RelayedInstallation::with_push(mail.clone()).await;
+    let (cookie, session) = invite(&relay, "member@example.test").await;
+    allow_main(&relay, &session).await;
+    let owner = "https://fcm.googleapis.com/owner";
+    let member = "https://fcm.googleapis.com/member";
+    register(&relay.app, &relay.cookie, &relay.session, owner).await;
+    register(&relay.app, &cookie, &session, member).await;
+    let base = relay.base.strip_prefix(&relay.app.url).unwrap();
+
+    for (count, cookie, session, device) in [
+        (1, &cookie, &session, member),
+        (2, &relay.cookie, &relay.session, owner),
+    ] {
+        // Listing conversations starts the account's read marks.
+        relay
+            .app
+            .session_request(cookie, session, Method::GET, &format!("{base}/chats"))
+            .expect_status(StatusCode::OK)
+            .await;
+        let (chat, _) = chat_run(&relay).await;
+        relay
+            .app
+            .session_request(
+                cookie,
+                session,
+                Method::POST,
+                &format!("{base}/chats/{chat}/messages"),
+            )
+            .json(&json!({ "id": cairn_installation::config::id(), "text": "Private request" }))
+            .expect_status(StatusCode::OK)
+            .await;
+        let ended = chat.clone();
+        relay
+            .installation
+            .store
+            .transaction(move |db| {
+                db.0.execute(
+                    "UPDATE chat_messages SET status='delivered' WHERE chat_id=?",
+                    [&ended],
+                )?;
+                db.change_run(
+                    &ended,
+                    cairn_installation::runs::RunChanges {
+                        status: Some(cairn_contracts::RunStatus::Succeeded),
+                        finished_at: Some(Some(cairn_installation::config::now())),
+                        summary: Some("Private reply".into()),
+                        ..Default::default()
+                    },
+                )?;
+                let key = format!("turn-notice:{ended}");
+                let mut notice = db.kv(&key)?.unwrap();
+                notice["after"] = 0.into();
+                db.set(&key, &notice, None)
+            })
+            .await
+            .unwrap();
+        wait_pushes(&mail, count).await;
+        let (endpoint, payload) = mail.messages.lock().unwrap()[count - 1].clone();
+        assert_eq!(endpoint, device);
+        assert_eq!(payload["chatId"], chat);
+        assert_eq!(payload["title"], "Your agent has finished");
+        assert!(!payload.to_string().contains("Private"));
+    }
+    // Nothing else follows, such as a later delivery to the other account.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(mail.messages.lock().unwrap().len(), 2);
+    relay.close().await;
+}
+
+#[tokio::test]
 async fn notification_configuration_exposes_only_the_public_operator_key() {
     let app = Fixture::with_push(std::sync::Arc::new(PushMailbox::default())).await;
     let (cookie, session) = login(&app, "owner@example.test").await;

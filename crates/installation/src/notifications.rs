@@ -161,6 +161,8 @@ fn unread_turn(db: &Db<'_>, chat_id: &str, account: &str) -> Result<Option<TurnO
         _ if failed => Some(TurnOutcome::Failed),
         Some("failed" | "interrupted") => Some(TurnOutcome::Failed),
         Some("succeeded") if chat["outcome"]["status"] == "blocked" => Some(TurnOutcome::Blocked),
+        // It resumes by itself, whatever else the conversation asks attention for.
+        Some("succeeded") if !chat["wakeup"].is_null() => None,
         Some("succeeded") => Some(TurnOutcome::Finished),
         _ => None,
     };

@@ -134,7 +134,12 @@ class FollowServiceTest {
                 .replace("a".repeat(64), "c".repeat(64))
                 .replace("{\"id\":\"c", "{\"createdAt\":8,\"id\":\"c")
         // Each end is told once: not the one of the other test.
-        val ended = frame("succeeded", open).replace("\"finishedAt\":9", "\"finishedAt\":10")
+        val ended =
+            frame("succeeded", open)
+                .replace(
+                    "\"finishedAt\":9",
+                    "\"finishedAt\":10,\"turnTiming\":{\"queueMs\":0,\"executionMs\":1,\"totalMs\":1}",
+                )
         follow(listOf(stream(frame("running", open)), stream(ended))) {
             until { shown(TURN_NOTIFICATION) != null }
             assertNotNull(shown(QUESTION_NOTIFICATION))

@@ -6,6 +6,8 @@ import build.cairn.app.data.ConversationExecution
 import build.cairn.app.data.LiveSnapshot
 import build.cairn.app.data.LiveState
 import build.cairn.app.data.TaskOutcome
+import build.cairn.contracts.ChatWakeup
+import build.cairn.contracts.TurnTiming
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -68,6 +70,22 @@ class FollowingTest {
         assertEquals(TurnEnd.FAILED, end("failed"))
         assertEquals(TurnEnd.FAILED, end("interrupted"))
         assertNull(end("cancelled"))
+        // It resumes by itself, paused or not.
+        val waiting =
+            Chat(
+                id = "chat",
+                execution = ConversationExecution(chatId = "chat", status = "succeeded"),
+                wakeup =
+                    ChatWakeup(
+                        id = "wakeup",
+                        reason = "Attente",
+                        seconds = 60,
+                        createdAt = 0,
+                        wakeAt = 60_000,
+                        messageId = null,
+                    ),
+            )
+        assertNull(turnEnd(waiting))
     }
 
     @Test
@@ -75,7 +93,7 @@ class FollowingTest {
         fun stopped(
             askedAt: Long?,
             status: String = "pending",
-            earlier: Set<String> = emptySet(),
+            lasted: Long? = null,
         ) =
             stoppedOnQuestion(
                 Chat(
@@ -96,15 +114,20 @@ class FollowingTest {
                             chatId = "chat",
                             status = "succeeded",
                             finishedAt = 200_000,
+                            turnTiming =
+                                lasted?.let {
+                                    TurnTiming(queueMs = 0, executionMs = it, totalMs = it)
+                                },
                         ),
-                ),
-                earlier,
+                )
             )
         assertTrue(stopped(199_000))
         assertFalse(stopped(100_000))
         assertFalse(stopped(null))
         assertFalse(stopped(199_000, status = "answered"))
-        assertFalse(stopped(199_000, earlier = setOf("a".repeat(64))))
+        // Asked during this turn, then by the one before it.
+        assertTrue(stopped(199_000, lasted = 2_000))
+        assertFalse(stopped(199_000, lasted = 500))
     }
 
     @Test

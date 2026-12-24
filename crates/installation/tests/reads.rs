@@ -1722,6 +1722,23 @@ async fn only_the_question_a_turn_stops_on_stands_for_its_end() {
         assert_eq!(pushed.len(), 1);
         assert_eq!(pushed[0]["turn"], told);
     }
+
+    // The agent will resume by itself: the open question does not make this an end.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    let waiting = chat.clone();
+    app.service
+        .store
+        .transaction(move |db| {
+            let wakeup = serde_json::from_value(json!({
+                "id": id(), "reason": "Waiting for the build", "seconds": 60,
+                "createdAt": now(), "wakeAt": now() + 60_000, "messageId": null,
+            }))?;
+            db.update_run_boundary_fixture(&waiting, &json!({ "outcome": null }))?;
+            db.save_wakeup(&waiting, Some(&wakeup))
+        })
+        .await
+        .unwrap();
+    assert!(turns().await.is_empty());
 }
 
 #[tokio::test]
