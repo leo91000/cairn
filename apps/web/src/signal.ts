@@ -267,6 +267,18 @@ export function filViews(fil: Fil) {
   return { unread: all.filter(isUnread), ongoing, all }
 }
 
+/**
+ * One agent's page of the same list: what is under way or waits for someone, then what it finished.
+ * An unread result is finished work, so it opens the second part.
+ */
+export function agentActivity(fil: Fil, agentKey: string) {
+  const mine = (items: FilItem[]) => items.filter(item => item.agentKey === agentKey)
+  const forYou = mine(fil.forYou)
+  const now = [...forYou.filter(item => item.kind !== 'unread'), ...mine(fil.live), ...mine(fil.waiting)]
+  const recent = [...forYou.filter(item => item.kind === 'unread'), ...mine(fil.recent)].sort((a, b) => b.at - a.at)
+  return { now, recent, total: now.length + recent.length }
+}
+
 export type FilSectionKey = 'needs' | 'unread' | 'running' | 'waiting' | 'recent'
 
 export interface FilSection {

@@ -1227,7 +1227,7 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await expectChatReady(page)
   await expect(page.locator('.activity-message').filter({ hasText: 'Add a regression test for keyboard navigation' }).last()).toBeVisible()
   await page.goto(workspacePath('/agents'))
-  await page.locator('article').filter({ has: page.getByRole('heading', { name: 'Release engineer', exact: true }) }).getByRole('link', { name: 'Start chat' }).click()
+  await page.locator('li[data-agent-card]').filter({ has: page.getByRole('heading', { name: 'Release engineer', exact: true }) }).getByRole('link', { name: /New task/ }).click()
   await expectTarget(page, 'Agent', 'Release engineer')
 })
 

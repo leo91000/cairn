@@ -129,6 +129,14 @@ export interface AgentStatus {
   label: string
 }
 
+export const agentStatusTones: Record<AgentStatus['kind'], string> = {
+  working: 'text-accent',
+  question: 'text-answer',
+  failed: 'text-danger',
+  review: 'text-warning',
+  waiting: 'font-normal! text-muted',
+}
+
 /** What each agent is up to, the most pressing thing first: a question outranks work in progress. */
 export function agentStatuses(fil: Fil) {
   const statuses = new Map<string, AgentStatus>()

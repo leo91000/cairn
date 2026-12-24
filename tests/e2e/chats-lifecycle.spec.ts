@@ -449,7 +449,7 @@ test('explicit conversation links and agent commands focus the composer', async 
   await page.getByRole('main').getByRole('link', { name: agent.name, exact: true }).click()
   await page.getByRole('navigation', { name: 'Agent sections', exact: true }).getByRole('link', { name: /^Identity/ }).click()
   await expect(page).toHaveURL(agentEditor)
-  const startChat = page.getByRole('link', { name: 'Chat with this agent', exact: true })
+  const startChat = page.getByRole('link', { name: /^New task for/ })
   await page.getByLabel('Description', { exact: true }).fill('Unsaved description')
   const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?', exact: true })
   await page.evaluate(() => history.go(-2))

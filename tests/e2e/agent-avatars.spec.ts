@@ -10,6 +10,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { openAllAgents } from './navigation'
 
 async function signIn(page: import('@playwright/test').Page) {
   await page.goto(workspacePath('/agents'))
@@ -25,7 +26,7 @@ test('uploads a persistent portrait, preserves it on edits and shows it in conve
   await expect(page.getByRole('region', { name: 'Agent portrait' })).toContainText('Save your agent to upload a portrait.')
   await expect(page.getByRole('region', { name: 'Agent portrait' })).toContainText('Connect and enable a Codex account in Connections')
   await createAgent(page)
-  await openAgentSection(page, 'Identity & instructions')
+  await openAgentSection(page, 'Instructions')
   const portrait = page.getByRole('region', { name: 'Agent portrait' })
   await portrait.getByLabel('Upload agent portrait').setInputFiles('tests/fixtures/artifacts/thumbnail.png')
   await expect(portrait.locator('img')).toBeVisible()
@@ -44,13 +45,13 @@ test('uploads a persistent portrait, preserves it on edits and shows it in conve
 
   await page.getByLabel('Description', { exact: true }).fill('A new role without changing identity')
   await saveAgent(page)
-  await page.getByRole('link', { name: 'Back to agents' }).click()
-  const card = page.locator('article').filter({ has: page.getByRole('link', { name: 'Portrait reviewer', exact: true }) })
+  await openAllAgents(page)
+  const card = page.locator('li[data-agent-card]').filter({ has: page.getByRole('link', { name: 'Portrait reviewer', exact: true }) })
   await expect(card.locator('img')).toHaveAttribute('src', source!)
   await workspace.restart()
   await page.reload()
   await expect(card.locator('img')).toHaveJSProperty('naturalWidth', 256)
-  await card.getByRole('link', { name: 'Start chat' }).click()
+  await card.getByRole('link', { name: /^New task/ }).click()
   await expect(page.locator('.agent-avatar img').first()).toBeVisible()
   await expect(page.locator('.agent-avatar img').first()).toHaveAttribute('src', source!)
 })
@@ -67,8 +68,8 @@ test('shows generation progress, refreshes the portrait and falls back if an ima
     await route.fulfill({ json: pending })
   })
   await signIn(page)
-  await page.getByRole('link', { name: 'Edit Generated identity', exact: true }).click()
-  await openAgentSection(page, 'Identity & instructions')
+  await page.getByRole('main').getByRole('link', { name: 'Generated identity', exact: true }).click()
+  await openAgentSection(page, 'Instructions')
   const portrait = page.getByRole('region', { name: 'Agent portrait' })
   await portrait.getByRole('button', { name: 'Generate portrait', exact: true }).click()
   await expect(portrait.getByRole('status')).toContainText('Creating a portrait')
@@ -87,7 +88,7 @@ test('shows generation progress, refreshes the portrait and falls back if an ima
   await expect(portrait.locator('img')).toHaveJSProperty('naturalWidth', 256)
   await page.route(`**/api/agents/${agent.id}/avatar?**`, route => route.fulfill({ status: 404, body: '' }))
   await page.goto(workspacePath('/agents'))
-  const card = page.locator('article').filter({ has: page.getByRole('link', { name: 'Generated identity', exact: true }) })
+  const card = page.locator('li[data-agent-card]').filter({ has: page.getByRole('link', { name: 'Generated identity', exact: true }) })
   await expect(card.locator('.agent-avatar')).toHaveText('G')
   await expect(card.locator('img')).toHaveCount(0)
 })

@@ -137,3 +137,9 @@ export async function openConnection(page: Page) {
   await page.locator('.installation-header button[aria-haspopup="dialog"]').filter({ visible: true }).click()
   return page.getByRole('dialog', { name: 'Connection' })
 }
+
+/** Leaves an agent's page for the list of all agents: from the rail, or the page's own arrow on phones. */
+export async function openAllAgents(page: Page) {
+  const rail = page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Agents', exact: true })
+  await rail.or(page.getByRole('link', { name: 'Back to agents', exact: true })).filter({ visible: true }).click()
+}

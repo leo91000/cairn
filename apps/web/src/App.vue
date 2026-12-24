@@ -819,7 +819,9 @@ function key(event: KeyboardEvent) {
   }
   else if (letter === 'c') {
     event.preventDefault()
-    void openNewConversation('', true, document.activeElement as HTMLElement | null)
+    // On an agent's page a new conversation is with that agent.
+    const agent = route.path.startsWith('/agents/') && route.params.id !== 'new' ? { agent: route.params.id } : undefined
+    void openNewConversation('', true, document.activeElement as HTMLElement | null, agent)
   }
   else if (letter === 'r') {
     // An open question has the composer's place.
@@ -973,6 +975,17 @@ function submitSnooze() {
             <p class="font-heading text-[21px] font-bold tracking-tight text-ink">
               {{ { agents: 'Agents', space: 'Space', settings: 'Settings' }[settingsScope] }}
             </p>
+            <RouterLink
+              v-if="settingsScope === 'agents' && state.installationRole === 'owner'"
+              to="/agents/new"
+              class="list-back ml-auto"
+              :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
+              aria-label="Create an agent"
+              title="Create an agent"
+              :tabindex="navigationDisabled ? -1 : undefined"
+            >
+              <Icon :name="Plus" :size="19" />
+            </RouterLink>
           </div>
           <AgentsColumn
             v-if="settingsScope === 'agents'"
