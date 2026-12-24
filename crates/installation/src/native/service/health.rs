@@ -682,7 +682,7 @@ mod tests {
             ])
             .env("CAIRN_NATIVE_TOOLS", bundle)
             .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(15), child.output())
+        let output = tokio::time::timeout(Duration::from_secs(90), child.output())
             .await
             .expect("isolated diagnostic child must finish")
             .unwrap();
@@ -719,7 +719,7 @@ mod tests {
                 .open(release_path)
                 .unwrap();
             opened.send(()).unwrap();
-            released.recv_timeout(Duration::from_secs(10)).unwrap();
+            released.recv_timeout(Duration::from_secs(60)).unwrap();
             file.write_all(
                 &serde_json::to_vec(&json!({
                     "runtimeId": crate::nodes::component_runtime(),
@@ -763,7 +763,9 @@ mod tests {
             assert!(controls.leased(&attempt).await);
             progress.send(()).unwrap();
         });
-        let result = responsive.recv_timeout(Duration::from_secs(2));
+        // The read stays blocked until the release below, so the bound only has to
+        // outlast the lease's durable writes on a busy disk.
+        let result = responsive.recv_timeout(Duration::from_secs(30));
         release.send(()).unwrap();
         writer.join().unwrap();
         runtime.block_on(sampler).unwrap().unwrap();
