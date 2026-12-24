@@ -89,7 +89,9 @@ use the physical clone estimate.
 
 ## Background preparation
 
-The connector sends the node's project catalogue every 30 seconds. The controller
+The connector sends the node's project catalogue every 30 seconds, and
+after a heartbeat shows that [a prepared archive changed](PROJECT-ARCHIVES.md). The
+controller
 prepares the missing bases and one spare environment per base, most recently
 started projects first; [ADR-0092](adr/0092-instant-native-environment-start.md)
 describes ranking, space limits and eviction. When every project has its spare, a

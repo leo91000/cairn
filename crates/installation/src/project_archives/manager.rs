@@ -1,9 +1,18 @@
-use super::*;
+use super::{requests, *};
 use crate::project_git::RefreshTarget;
 use crate::validation::text;
 use crate::{config::Config, plugins::run_credentials::GitAccess, service::Service};
 use axum::{body::Body, response::Response};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::time::Instant;
+
+/// Finds what no request announced: installations without webhooks, lost or refused
+/// deliveries and restarts.
+const PASS_PERIOD: Duration = Duration::from_secs(60);
 
 async fn recorded(config: &Config, project: &Value) -> Result<Option<seed::Recorded>> {
     let path = config
@@ -533,6 +542,11 @@ struct Maintenance {
     // No complete descriptor exists for a ZIP that hit the encoder limit.
     // Keep at most one such identity per registered project in this worker.
     oversized: HashMap<String, (String, String)>,
+    // The archive each registered project offered at its last look.
+    offered: HashMap<String, Option<String>>,
+    // The last retired archive of a project key, until its successor is published.
+    // A discarded build must not cost the next one its predecessor's Git pack.
+    retired: HashMap<String, Archive>,
     #[cfg(test)]
     packing: Option<Arc<tokio::sync::Barrier>>,
 }
@@ -543,16 +557,30 @@ impl Maintenance {
             capacity,
             free: None,
             oversized: HashMap::new(),
+            offered: HashMap::new(),
+            retired: HashMap::new(),
             #[cfg(test)]
             packing: None,
         }
     }
 }
 
-async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Refreshed {
+    /// Nothing to build: current, not archiveable or known not to fit.
+    Settled,
+    Published,
+    /// The build produced nothing to offer: too large, or no spare room.
+    Unfit,
+    /// The remote or the offer changed meanwhile, so nothing was published. The
+    /// project needs another look.
+    Moved,
+}
+
+async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Result<Refreshed> {
     let capacity = state.capacity;
     if project["sourceMode"] == "local" {
-        return Ok(());
+        return Ok(Refreshed::Settled);
     }
     let agents = s.store.agent_snapshots().await?;
     let Some(agent) = agents.iter().find(|agent| {
@@ -561,7 +589,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
             text(project, "id"),
         )
     }) else {
-        return Ok(());
+        return Ok(Refreshed::Settled);
     };
     let (credentials, authorization) =
         crate::plugins::run_credentials::for_refresh(s, agent, project).await?;
@@ -569,7 +597,6 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
 
     let source = Path::new(text(project, "path"));
     let mut previous = latest(&s.config, project).await?;
-    let mut retired = None;
     let remote = crate::project_git::refresh_target(
         source,
         project,
@@ -624,22 +651,24 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
             // foreground publication made during lookup.
             let _guard = lock().lock().await;
             if latest(&s.config, project).await? != previous {
-                return Ok(());
+                return Ok(Refreshed::Moved);
             }
             tokio::fs::remove_file(&index).await?;
-            retired = previous.take();
+            if let Some(descriptor) = previous.take() {
+                state.retired.insert(project_key.clone(), descriptor);
+            }
             state.free = None;
         }
     }
 
     let RefreshTarget::Remote { revision, origin } = remote? else {
-        return Ok(());
+        return Ok(Refreshed::Settled);
     };
     let origin_hash = hash_origin(&origin);
     if let Some(descriptor) = &previous {
         if cached(data, descriptor).await?.is_some() {
             state.oversized.remove(&project_key);
-            return Ok(());
+            return Ok(Refreshed::Settled);
         }
 
         // Eviction keeps the last measured size. Retry only when it
@@ -651,7 +680,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
             .free
             .is_some_and(|available| descriptor.bytes > available)
         {
-            return Ok(());
+            return Ok(Refreshed::Settled);
         }
     }
 
@@ -660,7 +689,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         .get(&project_key)
         .is_some_and(|(head, remote)| head == &revision && remote == &origin_hash)
     {
-        return Ok(());
+        return Ok(Refreshed::Settled);
     }
     state.oversized.remove(&project_key);
 
@@ -676,15 +705,21 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         origin: &origin,
         revision: &revision,
     };
-    Box::pin(remote.checkout(&target, retired.as_ref(), recheck)).await?;
+    let retired = state.retired.get(&project_key);
+    let checkout = Box::pin(remote.checkout(&target, retired, recheck)).await;
     recheck().await?;
+    if checkout.as_ref().is_err_and(|error| error.status == 409) {
+        // The registered repository names another remote now.
+        return Ok(Refreshed::Moved);
+    }
+    checkout?;
     if crate::project_git::revision(&target, &s.config).await? != revision
         || crate::project_git::origin(&target, &s.config)
             .await
             .as_ref()
             != Some(&origin)
     {
-        return Ok(());
+        return Ok(Refreshed::Moved);
     }
 
     let temp = tempfile::NamedTempFile::new_in(temporary.path())?;
@@ -702,7 +737,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
             .map_err(Error::internal)??;
     let Some(logical_bytes) = packed else {
         state.oversized.insert(project_key, (revision, origin_hash));
-        return Ok(());
+        return Ok(Refreshed::Unfit);
     };
     let (hash, bytes) = fingerprint(temp.reopen()?).await?;
     let contents = seed::contents(temp.reopen()?).await?;
@@ -717,7 +752,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
     .await?;
     if !matches!(confirmed, RefreshTarget::Remote { revision: tip, origin: url } if tip == revision && url == origin)
     {
-        return Ok(());
+        return Ok(Refreshed::Moved);
     }
 
     let descriptor = Archive {
@@ -732,8 +767,18 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
     descriptor.validate()?;
 
     let _guard = lock().lock().await;
-    if latest(&s.config, project).await? != previous {
-        return Ok(());
+    let offered = latest(&s.config, project).await?;
+    if offered != previous {
+        // A conversation published meanwhile, perhaps the revision it resolved
+        // before the one built here.
+        let same = offered.is_some_and(|offered| {
+            offered.revision == descriptor.revision && offered.origin_hash == descriptor.origin_hash
+        });
+        return Ok(if same {
+            Refreshed::Settled
+        } else {
+            Refreshed::Moved
+        });
     }
 
     // Repacking an immutable run seed can restore the exact same hash
@@ -741,13 +786,14 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
     if let Some(descriptor) = &previous
         && cached(data, descriptor).await?.is_some()
     {
-        return Ok(());
+        return Ok(Refreshed::Settled);
     }
 
     recheck().await?;
     let (keep, available) = residents(s, capacity).await?;
     state.free = Some(available);
-    if bytes <= available {
+    let resident = bytes <= available;
+    if resident {
         prune_except(data, bytes, capacity, &keep).await?;
         tokio::fs::rename(temp.path(), descriptor.path(data)).await?;
         state.free = Some(available - bytes);
@@ -760,7 +806,118 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         contents: Some(contents),
     };
     recheck().await?;
-    crate::native::atomic_write(&index, &serde_json::to_vec(&recorded)?).await
+    crate::native::atomic_write(&index, &serde_json::to_vec(&recorded)?).await?;
+    state.retired.remove(&recorded.archive.key);
+    Ok(if resident {
+        Refreshed::Published
+    } else {
+        Refreshed::Unfit
+    })
+}
+
+/// Starts a full pass: every registered project, in the order of the catalogue.
+async fn begin_pass(s: &Service, state: &mut Maintenance) -> Result<VecDeque<String>> {
+    state.free = None;
+    let projects = s
+        .store
+        .projects()
+        .await?
+        .into_iter()
+        .map(serde_json::to_value)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    if !state.oversized.is_empty() || !state.retired.is_empty() {
+        let keys: HashSet<_> = projects.iter().map(key).collect();
+        state.oversized.retain(|key, _| keys.contains(key));
+        state.retired.retain(|key, _| keys.contains(key));
+    }
+    let ids: VecDeque<_> = projects
+        .iter()
+        .map(|project| text(project, "id").to_owned())
+        .collect();
+    let known: HashSet<_> = ids.iter().cloned().collect();
+    s.archive_requests.retain(&known);
+    state.offered.retain(|id, _| known.contains(id));
+    Ok(ids)
+}
+
+/// Refreshes one project as it is registered now, for a request or a full pass.
+async fn look_at(s: &Service, id: &str, requested: Option<Instant>, state: &mut Maintenance) {
+    let started = Instant::now();
+    // A pass can reach a project before its request is due, and answers it.
+    let requested = requested.or(s.archive_requests.answer(id));
+    if requested.is_some() {
+        state.free = None;
+    }
+    let refreshed = async {
+        let Some(project) = s.store.project(id).await? else {
+            return Ok(Refreshed::Settled);
+        };
+        let project = serde_json::to_value(project)?;
+        let refreshed = refresh(s, &project, state).await;
+
+        // Conversations publish too, and a failed refresh can retire an offer.
+        let offered = match latest(&s.config, &project).await? {
+            Some(offer) if cached(&s.config.data_dir, &offer).await?.is_some() => Some(offer.hash),
+            _ => None,
+        };
+        let known = state.offered.insert(id.to_owned(), offered.clone());
+        if known.flatten() != offered {
+            s.archive_requests.offers_changed();
+        }
+        refreshed
+    }
+    .await;
+
+    // An unchanged project met by a pass took nothing worth resting for. A build that
+    // cannot be offered gains nothing from pushes, so it stays at the pace of a pass.
+    let rest = match refreshed {
+        Ok(Refreshed::Settled) if requested.is_none() => None,
+        Ok(Refreshed::Unfit) => Some(requests::MAX_REST),
+        _ => Some(requests::rest_after(started.elapsed())),
+    };
+    if let Some(rest) = rest {
+        s.archive_requests.rest(id, rest);
+    }
+
+    match refreshed {
+        Ok(Refreshed::Settled | Refreshed::Unfit) => {}
+        Ok(Refreshed::Published) => {
+            tracing::info!(
+                target: "cairn_performance",
+                operation = "project_archive_refresh",
+                trigger = if requested.is_some() { "request" } else { "pass" },
+                waited_ms = requested.map_or(0, |at| (started - at).as_millis() as u64),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+            );
+            // A conversation that resolved the branch before the push may still
+            // publish its older revision over this one. Look once more after the rest.
+            if requested.is_some() {
+                s.archive_requests.add([id.to_owned()]);
+            }
+        }
+        Ok(Refreshed::Moved) => s.archive_requests.add([id.to_owned()]),
+        Err(error) => tracing::warn!(
+            status = error.status,
+            "Project archive refresh deferred; foreground fetch remains authoritative"
+        ),
+    }
+}
+
+/// Requests go first, but a running pass keeps every other turn.
+fn next_turn(
+    requests: &Requests,
+    pass: &mut VecDeque<String>,
+    served_request: &mut bool,
+) -> Option<(String, Option<Instant>)> {
+    let request = if *served_request && !pass.is_empty() {
+        None
+    } else {
+        requests.take_due()
+    };
+    *served_request = request.is_some();
+    request
+        .map(|(id, at)| (id, Some(at)))
+        .or_else(|| pass.pop_front().map(|id| (id, None)))
 }
 
 pub(crate) async fn maintain(s: Arc<Service>) {
@@ -785,38 +942,30 @@ pub(crate) async fn maintain(s: Arc<Service>) {
     }
 
     let mut state = Maintenance::new(CACHE_BYTES);
+    let mut pass = VecDeque::new();
+    let mut next_pass = Instant::now();
+    let mut served_request = false;
     loop {
-        let refresh_all = async {
-            let projects = s
-                .store
-                .projects()
-                .await?
-                .into_iter()
-                .map(serde_json::to_value)
-                .collect::<serde_json::Result<Vec<_>>>()?;
-            state.free = None;
-            if !state.oversized.is_empty() {
-                let keys: HashSet<_> = projects.iter().map(key).collect();
-                state.oversized.retain(|key, _| keys.contains(key));
-            }
+        if pass.is_empty() && next_pass <= Instant::now() {
+            pass = begin_pass(&s, &mut state).await.unwrap_or_default();
+            next_pass = Instant::now() + PASS_PERIOD;
+        }
 
-            for project in projects {
-                if let Err(error) = refresh(&s, &project, &mut state).await {
-                    tracing::warn!(
-                        status = error.status,
-                        "Project archive refresh deferred; foreground fetch remains authoritative"
-                    );
-                }
+        let next = next_turn(&s.archive_requests, &mut pass, &mut served_request);
+        let Some((id, requested)) = next else {
+            tokio::select! {
+                () = s.shutdown.cancelled() => return,
+                () = s.archive_requests.due() => {},
+                () = tokio::time::sleep_until(next_pass) => {},
             }
-            Ok::<_, Error>(())
+            continue;
         };
         tokio::select! {
             () = s.shutdown.cancelled() => return,
-            _ = refresh_all => {},
+            () = look_at(&s, &id, requested, &mut state) => {},
         }
-        tokio::select! {
-            () = s.shutdown.cancelled() => return,
-            () = tokio::time::sleep(Duration::from_secs(60)) => {},
+        if requested.is_none() && pass.is_empty() {
+            next_pass = Instant::now() + PASS_PERIOD;
         }
     }
 }
@@ -1332,6 +1481,237 @@ mod tests {
         );
         assert!(available(&s.config.data_dir, &[hot]).await.unwrap());
         s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_change_during_the_build_discards_it() {
+        for change in ["push", "older", "origin", "branch", "deletion", "rights"] {
+            let root = tempfile::tempdir().unwrap();
+            let s = service(&root).await;
+            let path = root.path().join("repo");
+            let project = repository(&s, &path, 1).await;
+            let mirror = root.path().join("mirror");
+            git(&path, &["clone", "--bare", ".", mirror.to_str().unwrap()]);
+            let older = root.path().join("older");
+            git(&path, &["clone", ".", older.to_str().unwrap()]);
+            let old = crate::project_git::revision(&older, &s.config)
+                .await
+                .unwrap();
+            git(&path, &["commit", "--allow-empty", "-m", "next"]);
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let mut state = Maintenance::new(CACHE_BYTES);
+            state.packing = Some(barrier.clone());
+
+            let id = text(&project, "id").to_owned();
+            let waiting = id.clone();
+            let edit = async {
+                barrier.wait().await;
+                if change == "push" {
+                    git(&path, &["commit", "--allow-empty", "-m", "move"]);
+                } else if change == "older" {
+                    // A conversation resolved the branch before the push.
+                    build(&s.config, &project, &older, &old).await.unwrap();
+                } else if change == "origin" {
+                    let mirror = mirror.to_str().unwrap();
+                    git(&path, &["remote", "set-url", "origin", mirror]);
+                } else {
+                    s.store
+                        .transaction(move |db| {
+                            if change == "deletion" {
+                                return db.delete_project(&id);
+                            }
+                            if change == "rights" {
+                                for agent in db.agents()? {
+                                    db.remove_agent(&agent.id.to_string())?;
+                                }
+                                return Ok(());
+                            }
+                            let mut edited = db.project(&id)?.unwrap();
+                            let revision = edited.revision.clone();
+                            edited.settings.base_branch = "other".into();
+                            edited.revision = crate::config::id();
+                            db.save_project(&edited, Some(&revision)).map(|_| ())
+                        })
+                        .await
+                        .unwrap();
+                }
+                barrier.wait().await;
+            };
+            tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::join!(look_at(&s, &waiting, None, &mut state), edit)
+            })
+            .await
+            .unwrap();
+
+            // A move asks for another look. An edit ends the authorization that the
+            // build started with, and leaves the project to the next pass.
+            let moved = ["push", "older", "origin"].contains(&change);
+            let expected = if moved { vec![waiting] } else { Vec::new() };
+            assert_eq!(s.archive_requests.waiting(), expected, "{change}");
+            let offered = latest(&s.config, &project).await.unwrap();
+            let expected = (change == "older").then_some(&old);
+            assert_eq!(
+                offered.as_ref().map(|offered| &offered.revision),
+                expected,
+                "{change}"
+            );
+
+            // The next look prepares what the remote has now.
+            state.packing = None;
+            if ["push", "older"].contains(&change) {
+                let next = refresh(&s, &project, &mut state).await.unwrap();
+                assert_eq!(next, Refreshed::Published);
+                assert_eq!(
+                    latest(&s.config, &project).await.unwrap().unwrap().revision,
+                    crate::project_git::revision(&path, &s.config)
+                        .await
+                        .unwrap()
+                );
+            }
+            s.shutdown.cancel();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_origin_change_during_the_transfer_asks_for_another_look() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let project = repository(&s, &path, 1).await;
+        let mirror = root.path().join("mirror");
+        git(&path, &["clone", "--bare", ".", mirror.to_str().unwrap()]);
+
+        // Git runs this between the lookup and the end of the clone.
+        std::fs::create_dir_all(&s.config.home).unwrap();
+        let hooks = root.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("post-checkout");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ngit -C '{}' remote set-url origin '{}'\n",
+                path.display(),
+                mirror.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &hook,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(
+            s.config.home.join(".gitconfig"),
+            format!("[core]\n\thooksPath = {}\n", hooks.display()),
+        )
+        .unwrap();
+
+        let mut state = Maintenance::new(CACHE_BYTES);
+        let refreshed = refresh(&s, &project, &mut state).await.unwrap();
+        assert_eq!(refreshed, Refreshed::Moved);
+        assert_eq!(latest(&s.config, &project).await.unwrap(), None);
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_discarded_build_keeps_its_predecessor_for_the_next_one() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let project = repository(&s, &path, 1).await;
+        let mut state = Maintenance::new(CACHE_BYTES);
+        refresh(&s, &project, &mut state).await.unwrap();
+        let first = latest(&s.config, &project).await.unwrap().unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        state.packing = Some(barrier.clone());
+        git(&path, &["commit", "--allow-empty", "-m", "next"]);
+        let push = async {
+            barrier.wait().await;
+            git(&path, &["commit", "--allow-empty", "-m", "move"]);
+            barrier.wait().await;
+        };
+        let (refreshed, ()) = tokio::join!(refresh(&s, &project, &mut state), push);
+        assert_eq!(refreshed.unwrap(), Refreshed::Moved);
+        assert_eq!(state.retired.get(&first.key), Some(&first));
+
+        state.packing = None;
+        let refreshed = refresh(&s, &project, &mut state).await.unwrap();
+        assert_eq!(refreshed, Refreshed::Published);
+        assert!(state.retired.is_empty());
+        s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_pushed_revision_without_room_waits_for_the_pace_of_a_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("repo");
+        let project = repository(&s, &path, 1).await;
+        let id = text(&project, "id");
+        let generation = s.archive_requests.generation();
+
+        let mut state = Maintenance::new(64 * 1024);
+        look_at(&s, id, Some(Instant::now()), &mut state).await;
+        assert_eq!(s.archive_requests.generation(), generation);
+        assert!(s.archive_requests.rests(id) > Duration::from_secs(50));
+
+        // With room, the request publishes and tells the nodes. A pass that comes
+        // before the rest ends answers it in the same way.
+        let mut state = Maintenance::new(CACHE_BYTES);
+        s.archive_requests.add([id.to_owned()]);
+        look_at(&s, id, None, &mut state).await;
+        assert_ne!(s.archive_requests.generation(), generation);
+        let offer = latest(&s.config, &project).await.unwrap().unwrap();
+        assert!(
+            available(&s.config.data_dir, std::slice::from_ref(&offer))
+                .await
+                .unwrap()
+        );
+
+        // A conversation that started before the push publishes after it. The
+        // follow-up restores the pushed revision, then finds nothing to do.
+        assert_eq!(s.archive_requests.waiting(), [id]);
+        let older = "0".repeat(40);
+        build(&s.config, &project, &path, &older).await.unwrap();
+        for waiting in [vec![id.to_owned()], vec![]] {
+            look_at(&s, id, Some(Instant::now()), &mut state).await;
+            let offered = latest(&s.config, &project).await.unwrap().unwrap();
+            assert_eq!(offered.revision, offer.revision);
+            assert_eq!(s.archive_requests.waiting(), waiting);
+        }
+        // The nodes also learn of the revision a conversation prepared first, and
+        // of an offer that ends.
+        let generation = s.archive_requests.generation();
+        git(&path, &["commit", "--allow-empty", "-m", "move"]);
+        let target = root.path().join("conversation");
+        assert!(
+            checkout_tree(&path, &target, &project, &s.config)
+                .await
+                .unwrap()
+        );
+        look_at(&s, id, Some(Instant::now()), &mut state).await;
+        let told = s.archive_requests.generation();
+        assert_ne!(told, generation);
+        git(&path, &["branch", "-m", "main", "renamed"]);
+        look_at(&s, id, Some(Instant::now()), &mut state).await;
+        assert_ne!(s.archive_requests.generation(), told);
+        s.shutdown.cancel();
+    }
+
+    #[test]
+    fn a_running_pass_keeps_every_other_turn() {
+        let requests = Requests::default();
+        let mut pass = VecDeque::from(["a".to_owned(), "b".to_owned()]);
+        let mut served_request = false;
+        requests.add(["x", "y", "z"].map(str::to_owned));
+        let turns: Vec<_> = std::iter::from_fn(|| {
+            next_turn(&requests, &mut pass, &mut served_request)
+                .map(|(_, requested)| requested.is_some())
+        })
+        .collect();
+        assert_eq!(turns, [true, false, true, false, true]);
     }
 
     #[tokio::test]
