@@ -440,6 +440,12 @@ async fn for_run_with(
             crate::delegation::authorize_async_with(s, run, authority).await?,
             revision,
         ))
+    } else if let Some(authority) = caller {
+        // Background project preparation has no run, but retains the project
+        // and agent guard and the same proofs for host-only Git suppliers.
+        let profile = required(s.store.agent(agent_id).await?, "Agent not found")?;
+        authority.recheck(s).await?;
+        Some((authority, profile.revision))
     } else {
         None
     };
@@ -664,6 +670,40 @@ pub(crate) async fn skill_fetch(
     });
     proof.recheck(s).await?;
     Ok((fetch_access(&serde_json::to_value(project)?, &order), proof))
+}
+
+pub(crate) async fn for_refresh(
+    s: &Service,
+    agent: &Value,
+    project: &Value,
+) -> Result<(Vec<GitAccess>, Authorization)> {
+    let agent_id = text(agent, "id").to_owned();
+    let agent_revision = text(agent, "revision").to_owned();
+    let id = text(project, "id").to_owned();
+    let revision = text(project, "revision").to_owned();
+    let authority = Authority::default().with_guard(move |db| {
+        if db
+            .agent(&agent_id)?
+            .is_none_or(|current| current.revision != agent_revision)
+            || db
+                .project(&id)?
+                .is_none_or(|current| current.revision != revision)
+        {
+            return Err(Error::forbidden("Project refresh permission changed."));
+        }
+        Ok(())
+    });
+    let credentials = for_run_with(
+        s,
+        text(agent, "id"),
+        std::slice::from_ref(project),
+        None,
+        Some(authority.clone()),
+        None,
+    )
+    .await?;
+    let authorization = Authorization::new(s, authority, &credentials);
+    Ok((credentials.fetch_for(project).to_vec(), authorization))
 }
 
 /// Credentials for the host's own fetch of one project, outside any run: imports
