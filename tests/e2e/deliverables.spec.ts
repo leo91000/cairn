@@ -841,7 +841,8 @@ test('expanding a reply table during loading keeps artifact previews interactive
   try {
     await page.goto(workspacePath('/'))
     await authenticateWorkspace(page)
-    await page.goto(workspacePath(`/chats/${chatId}`))
+    // The held images are part of the page's load, which would never end.
+    await page.goto(workspacePath(`/chats/${chatId}`), { waitUntil: 'domcontentloaded' })
     await page.getByRole('button', { name: 'Expand table' }).click()
     await expect(dialog.locator('.artifact-loader')).toHaveCount(2)
   }
