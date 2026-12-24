@@ -203,7 +203,9 @@ isolatedWorkspaceTest('Back to access returns keyboard focus to the card that op
   const change = page.getByRole('button', { name: 'Change Nodes', exact: true })
   await change.press('Enter')
   await expect(page.getByRole('heading', { name: 'Nodes', level: 2, exact: true })).toBeFocused()
-  await page.getByRole('link', { name: 'Back to access', exact: true }).press('Enter')
+  const back = page.getByRole('link', { name: 'Back to access', exact: true })
+  await expect(back).not.toHaveAttribute('aria-current')
+  await back.press('Enter')
   await expect(change).toBeFocused()
   await expect(change).toBeInViewport({ ratio: 1 })
 })
@@ -339,6 +341,18 @@ isolatedWorkspaceTest('nothing an Agent page opens or focuses stays behind its f
     await expect(page.getByRole('heading', { name: 'Nodes', level: 2 })).toBeFocused()
     await expectUncovered(page.getByRole('link', { name: 'Back to access', exact: true }))
   }
+})
+
+isolatedWorkspaceTest('a failed task stands out on its agent page', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Failing agent' })
+  const chat = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Audit. fixture:fail' })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).status, { timeout: 30000 }).toBe('failed')
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  const detail = page.getByRole('region', { name: 'Now' }).getByRole('link').locator('.text-danger')
+  await expect(detail).toBeVisible()
+  await expect(detail).not.toHaveClass(/text-muted/)
 })
 
 isolatedWorkspaceTest('the menu of an agent page answers the pointer', async ({ page, workspace }) => {

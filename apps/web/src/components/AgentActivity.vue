@@ -181,7 +181,7 @@ async function toggle(rule: HookRuleSummary) {
               />
               <span class="min-w-0 flex-1">
                 <span class="block truncate text-sm font-semibold text-ink">{{ item.title }}</span>
-                <span class="block truncate text-xs text-muted" :class="tones[item.kind]">{{ detail(item) }}</span>
+                <span class="block truncate text-xs" :class="tones[item.kind] ?? 'text-muted'">{{ detail(item) }}</span>
               </span>
               <span class="shrink-0 text-xs text-muted tabular-nums">{{ wait(item) }}</span>
               <span aria-hidden="true" class="shrink-0 rounded-[10px] bg-variant px-3 py-1.5 text-[13px] font-semibold text-ink group-hover:bg-hover phone:hidden">{{ item.kind === 'question' ? 'Answer' : 'Open' }}</span>

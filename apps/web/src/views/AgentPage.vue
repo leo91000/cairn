@@ -1242,7 +1242,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
 <template>
   <div ref="page" class="agent-page relative flex min-h-full w-full min-w-0 flex-col">
     <div aria-hidden="true" class="agent-halo pointer-events-none absolute -inset-x-9 -top-8 h-72 tablet:-inset-x-6 phone:-inset-x-3 phone:h-56" :style="{ '--agent-color': color }" />
-    <div ref="topRow" class="pointer-events-none sticky top-3.5 z-20 -mt-4.5 flex h-9 shrink-0 items-center gap-2 phone:top-1 phone:-mt-1.5 phone:h-11">
+    <div ref="topRow" class="pointer-events-none sticky top-3.5 z-20 -mt-4.5 flex h-9 shrink-0 items-center gap-2 phone:top-[max(4px,env(safe-area-inset-top))] phone:mt-[min(0px,calc(env(safe-area-inset-top)-6px))] phone:h-11">
       <RouterLink
         to="/agents"
         class="hidden! w-11 phone:inline-flex!"
@@ -1369,6 +1369,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             <RouterLink
               :to="{ query: { tab: 'access' } }"
               class="-ml-2 grid size-9 shrink-0 place-items-center rounded-full text-muted hover:bg-hover hover:text-ink phone:size-11"
+              :aria-current="undefined"
               aria-label="Back to access"
               title="Back to access"
             >
