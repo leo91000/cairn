@@ -805,21 +805,29 @@ async fn the_last_use_of_a_project_survives_eviction_and_new_revisions() {
 }
 
 #[tokio::test]
-async fn unregistered_projects_are_forgotten_only_once_unused() {
+async fn unregistered_projects_are_forgotten_once_unused_and_changed_ones_at_once() {
     let cache = Cache::new();
     let data = cache.data();
-    for (key, age) in [("kept", 90), ("running", 1), ("gone", 90)] {
+    let mut registered = HashMap::new();
+    for (key, age) in [("kept", 90), ("running", 1), ("gone", 90), ("moved", 1)] {
         cache.add(key, MIB, hours(90));
-        cache.index(key, key);
+        let recorded = std::fs::read(cache.index(key, key)).unwrap();
+        let archive: Archive = serde_json::from_slice(&recorded).unwrap();
+        match key {
+            "kept" => registered.insert(key.to_owned(), archive.project_id),
+            // Its base branch changed, and so did its key.
+            "moved" => registered.insert("new".to_owned(), archive.project_id),
+            _ => None,
+        };
         touch_project(data, key);
         let marker = marker(&data.join("project-archives"), key);
         let file = std::fs::File::open(marker).unwrap();
         file.set_modified(SystemTime::now() - hours(age)).unwrap();
     }
-    let registered = HashSet::from(["kept".to_owned()]);
     forget_projects(data, &registered).await.unwrap();
     let inventory = cache.inventory().await;
     inventory.remove_superseded().await.unwrap();
     assert_eq!(cache.names(), ["kept", "running"]);
     assert!(project_last_use(data, "gone").is_none());
+    assert!(project_last_use(data, "moved").is_none());
 }

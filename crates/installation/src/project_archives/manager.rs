@@ -1017,7 +1017,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
 
 /// Bring the cache back within what the disk allows. A build only replaces what
 /// it needs, so obsolete archives and lost free space are handled here.
-async fn tidy(s: &Service, registered: &HashSet<String>) -> Result<()> {
+async fn tidy(s: &Service, registered: &HashMap<String, String>) -> Result<()> {
     let data = &s.config.data_dir;
     let _guard = lock().lock().await;
     retention::forget_projects(data, registered).await?;
@@ -1040,12 +1040,12 @@ async fn begin_pass(s: &Service, state: &mut Maintenance) -> Result<VecDeque<Str
         .map(serde_json::to_value)
         .collect::<serde_json::Result<Vec<_>>>()?;
     // A project in local mode does not use an archive that it had before.
-    let keys: HashSet<_> = projects
+    let keys: HashMap<_, _> = projects
         .iter()
         .filter(|project| project["sourceMode"] != "local")
-        .map(key)
+        .map(|project| (key(project), text(project, "id").to_owned()))
         .collect();
-    state.oversized.retain(|key, _| keys.contains(key));
+    state.oversized.retain(|key, _| keys.contains_key(key));
     if let Err(error) = tidy(s, &keys).await {
         tracing::warn!(status = error.status, "Project archive cleanup deferred");
     }
@@ -1291,7 +1291,7 @@ mod tests {
         assert!(!available(data, &first).await.unwrap());
 
         // A project removed from the installation gives its archive up later.
-        let unregistered = HashSet::new();
+        let unregistered = HashMap::new();
         tidy(&s, &unregistered).await.unwrap();
         assert!(available(data, &second).await.unwrap());
         let index = data

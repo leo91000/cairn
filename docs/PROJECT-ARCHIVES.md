@@ -79,7 +79,7 @@ base falls back to a fresh shallow clone. Revocation or inability to fetch the
 current branch cannot select an older version.
 
 This costs a local ZIP read and space for repacking. Large replacements may
-save little. No predecessor is pinned against eviction for a future refresh.
+save little. No predecessor is pinned against a start for a future refresh.
 The node still downloads a complete ZIP on a miss. The two versions can
 exceed the cache budget together, and a speculative delta scan can make a
 miss slower. The transfer protocol, node admission and exact-hit path are
@@ -229,8 +229,9 @@ them are while the node is paused. A node removes a replaced archive after an ho
 which no run used it. Other superseded archives stay until their space is needed.
 
 Markers and indexes of projects that no longer exist, or now use local mode, go after a
-day without use. Losing a marker or `node-catalog` changes only the order of eviction, and which archives give
-way to a preload. Without its index, an archive on the manager is deleted, and the
+day without use. Those of a project whose base branch, source or location changed go at
+the next pass, since it needs another archive. Losing a marker or `node-catalog` changes
+only the order of eviction, and which archives give way to a preload. Without its index, an archive on the manager is deleted, and the
 project is cloned again.
 
 Each manager checkout logs `project_archive_checkout` and each eviction logs

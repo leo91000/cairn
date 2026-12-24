@@ -7,7 +7,7 @@
 use super::{Archive, MAX_ARCHIVE_BYTES, catalog::Catalog};
 use crate::error::{Error, Result};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
     time::{Duration, SystemTime},
@@ -703,12 +703,25 @@ pub(super) fn date(path: &Path, used: Option<SystemTime>) {
 }
 
 /// Forget projects that are no longer registered and that no run has used for a
-/// day. Their archives are then superseded.
-pub(super) async fn forget_projects(root: &Path, registered: &HashSet<String>) -> Result<()> {
+/// day. Their archives are then superseded. A project registered with another branch,
+/// source or location has another key: nothing can use the archive of the old one.
+/// `registered` holds the project of each key.
+pub(super) async fn forget_projects(
+    root: &Path,
+    registered: &HashMap<String, String>,
+) -> Result<()> {
     let directory = root.join("project-archives");
     let registered = registered.clone();
     tokio::task::spawn_blocking(move || {
         let now = SystemTime::now();
+        let replaced = |key: &str| {
+            ["json", "retired"].iter().any(|extension| {
+                std::fs::read(directory.join(key).with_extension(extension))
+                    .ok()
+                    .and_then(|recorded| serde_json::from_slice::<Archive>(&recorded).ok())
+                    .is_some_and(|archive| registered.values().any(|id| *id == archive.project_id))
+            })
+        };
         // Without its marker, an index would look as recent as its last build.
         let mut unused = Vec::new();
         for item in std::fs::read_dir(&directory)? {
@@ -721,7 +734,7 @@ pub(super) async fn forget_projects(root: &Path, registered: &HashSet<String>) -
             let Some(key) = path.file_stem().and_then(|value| value.to_str()) else {
                 continue;
             };
-            if !record || registered.contains(key) {
+            if !record || registered.contains_key(key) {
                 continue;
             }
             let written = || {
@@ -731,7 +744,8 @@ pub(super) async fn forget_projects(root: &Path, registered: &HashSet<String>) -
             };
             let used = last_use(&directory, key).or_else(written);
             let age = used.and_then(|used| now.duration_since(used).ok());
-            if age.is_some_and(|age| age >= ACTIVE) && path.is_file() {
+            let unused_for_a_day = age.is_some_and(|age| age >= ACTIVE);
+            if (unused_for_a_day || replaced(key)) && path.is_file() {
                 unused.push(path);
             }
         }
