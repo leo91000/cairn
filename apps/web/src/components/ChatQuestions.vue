@@ -88,15 +88,25 @@ onMounted(() => document.addEventListener('keydown', pick))
 onBeforeUnmount(() => document.removeEventListener('keydown', pick))
 // The page outlives this card: leaving the conversation gives the composer its place back.
 onBeforeUnmount(() => emit('place', false))
-// A secret is typed again rather than kept out of sight.
-onBeforeUnmount(() => {
-  for (const { id, fields } of props.questions) {
-    for (const field of fields) {
-      if (field.secret)
-        delete custom.value[id]?.[field.id]
+
+// A secret is typed again rather than kept out of sight, so its question returns to that field.
+function dropSecrets(questions: readonly ChatQuestion[]) {
+  for (const { id, fields } of questions) {
+    for (const [index, field] of fields.entries()) {
+      if (!field.secret || !custom.value[id]?.[field.id])
+        continue
+
+      delete custom.value[id][field.id]
+      steps.value[id] = Math.min(steps.value[id] ?? 0, index)
     }
   }
+}
+
+watch(() => props.questions, (questions, previous) => {
+  const waiting = new Set(questions.filter(question => question.status === 'pending').map(question => question.id))
+  dropSecrets(previous.filter(question => !waiting.has(question.id)))
 })
+onBeforeUnmount(() => dropSecrets(props.questions))
 // Answered from another device while the person was in it: the card goes, their place does not.
 watch(taken, (value) => {
   if (value)

@@ -713,6 +713,10 @@ test('ordinary sends and steering stay in the transcript while only follow-ups q
   await expect(composer).toHaveValue('A follow-up for the next reply')
   await expect(page.getByTestId('conversation-queue')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Resume', exact: true })).toHaveCount(0)
+  // The panel does not offer to run the stopped turn again either.
+  const { details } = await openChatDetails(page)
+  await expect(details.getByRole('button', { name: /^(Resume|Pause) the queue$/ })).toHaveCount(0)
+  await closeChatDetails(page)
   await page.screenshot({ path: test.info().outputPath('returned-message-mobile.png'), animations: 'disabled' })
   await composer.fill('Send this after stopping')
   await page.getByRole('button', { name: 'Send', exact: true }).click()

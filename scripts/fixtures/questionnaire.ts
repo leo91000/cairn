@@ -41,6 +41,8 @@ window.questionnaireLeave = (left = true) => {
   conversation.value = !left
 }
 
+window.questionnaireShown = () => structuredClone(questions.value[0]!.fields)
+
 window.questionnaireHighlight = (id?: string) => {
   highlighted.value = id
 }
@@ -159,6 +161,7 @@ declare global {
     questionnaireAccess: (readOnly: boolean) => void
     questionnaireInline: (writing?: boolean, inline?: boolean) => void
     questionnaireKeep: () => void
+    questionnaireShown: () => ChatQuestion['fields']
     questionnaireLeave: (left?: boolean) => void
     questionnaireHighlight: (id?: string) => void
   }

@@ -1521,9 +1521,10 @@ const conversationActions = computed(() => {
     })
   }
 
-  // Everyone may hold or stop the work; only people with access to the agent start it again.
+  // Everyone may hold or stop the work; only people with access to the agent start it again. After a
+  // stop or a failure that holds nothing, the next message does: resuming would run that turn again.
   if (chat && !inactive.value) {
-    if (!readOnly.value || !chat.paused) {
+    if (!resumesOnSend.value && (!readOnly.value || !chat.paused)) {
       actions.push({
         id: 'pause',
         label: chat.paused ? 'Resume the queue' : 'Pause the queue',

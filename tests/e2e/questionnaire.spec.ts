@@ -295,8 +295,8 @@ test('an answer being prepared waits for the person who looks at another page, e
     window.questionnaireInline()
     window.questionnaire([
       { id: 'title', title: 'Which title?', options: [{ id: 'calm', label: 'Calm' }, { id: 'plain', label: 'Plain' }] },
-      { id: 'tone', title: 'Which tone?' },
       { id: 'token', title: 'Which token?', secret: true },
+      { id: 'tone', title: 'Which tone?' },
     ])
   })
   const card = page.getByRole('form', { name: 'Designer asks' })
@@ -304,17 +304,29 @@ test('an answer being prepared waits for the person who looks at another page, e
   const next = card.getByRole('button', { name: 'Next', exact: true })
   await card.getByRole('radio', { name: 'Plain', exact: true }).check()
   await next.click()
-  await answer.fill('Warm')
-  await next.click()
   await answer.fill('s3cret')
+  await next.click()
+  await answer.fill('Warm')
 
   await page.evaluate(() => window.questionnaireLeave())
   await expect(card).toHaveCount(0)
   await page.evaluate(() => window.questionnaireLeave(false))
-  await expect(card).toContainText('3 of 3')
+  // The secret is asked again; everything else is still there.
+  await expect(card).toContainText('2 of 3')
   await expect(answer).toHaveValue('')
-  await card.getByRole('button', { name: 'Previous step', exact: true }).click()
+  await answer.fill('s3cret')
+
+  // Another conversation shown in the same card forgets it too.
+  const questions = await page.evaluate(() => window.questionnaireShown())
+  await page.evaluate(() => window.questionnaire([{ id: 'color', title: 'Which color?' }], 'other'))
+  await expect(card).toContainText('Which color?')
+  await page.evaluate(fields => window.questionnaire(fields), questions)
+  await expect(card).toContainText('2 of 3')
+  await expect(answer).toHaveValue('')
+  await answer.fill('s3cret')
+  await next.click()
   await expect(answer).toHaveValue('Warm')
+  await card.getByRole('button', { name: 'Previous step', exact: true }).click()
   await card.getByRole('button', { name: 'Previous step', exact: true }).click()
   await expect(card.getByRole('radio', { name: 'Plain', exact: true })).toBeChecked()
 })
