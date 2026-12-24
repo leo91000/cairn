@@ -37,9 +37,11 @@ if [[ ${CAIRN_BUILD_CONVERSATION:-} =~ $uuid && -n ${HOME:-} ]]; then
         echo 'Cairn: unable to record uncached compilation.' >&2
 fi
 
-# An enclosing mbx reservation already covers this child. Waiting for
-# another permit can deadlock when its parent holds the whole pool.
-if [[ -v MBX_SCHED_DISABLE ]]; then
+# mbx reserve disables inner scheduling. A compiler can also own a
+# permit for this build without disabling scheduling in its children.
+# Requesting a second permit can deadlock with the parent.
+if [[ -v MBX_SCHED_DISABLE ]] ||
+    [[ -n ${MBX_SCHED_PERMIT_HELD:-} && $MBX_SCHED_PERMIT_HELD = "${MBX_SCHED_BUILD_ID:-}" ]]; then
     exec "$@"
 fi
 

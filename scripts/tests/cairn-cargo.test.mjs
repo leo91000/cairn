@@ -214,6 +214,14 @@ echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"compiler":{"bypass":{"in
     }
 
     delete env.MBX_SCHED_DISABLE
+    env.MBX_SCHED_BUILD_ID = 'current'
+    env.MBX_SCHED_PERMIT_HELD = 'current'
+    expect(bypass(['/bin/echo', '--crate-name', 'inner'])).toBe('--crate-name inner')
+    env.MBX_SCHED_PERMIT_HELD = 'different'
+    expect(bypass(['rustc', '--crate-name', 'other'])).toContain('reserve --cpus 1')
+    delete env.MBX_SCHED_PERMIT_HELD
+    delete env.MBX_SCHED_BUILD_ID
+
     const subproject = join(root, 'member')
     mkdirSync(join(subproject, '.cargo'), { recursive: true })
     mkdirSync(join(subproject, 'src'))
@@ -226,6 +234,17 @@ echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"compiler":{"bypass":{"in
     expect(invoke({})).toContain('jobs=3 wrapper= wrap=')
     expect(invoke({ CARGO_BUILD_RUSTC_WRAPPER: 'user' })).toContain('jobs=3 wrapper=user')
     expect(cargo('build', { CARGO_HOME: join(subproject, '.cargo') })).toContain('jobs=3 wrapper= wrap=')
+    const cwd = join(subproject, 'src')
+    const configured = spawnSync(process.execPath, [shim, 'run', '--config', 'net.offline=true'], { cwd, env, encoding: 'utf8' })
+    expect(configured.status).toBe(0)
+    expect(configured.stderr).toContain('may bypass the cache')
+    const missing = { ...env, CAIRN_BUILD_CACHE: '', CAIRN_BUILD_CONVERSATION: randomUUID() }
+    const plain = spawnSync(process.execPath, [shim, 'build'], { cwd, env: missing, encoding: 'utf8' })
+    expect(plain.stdout.trim()).toBe('plain')
+    expect(plain.stderr).toContain('missing or invalid CAIRN_BUILD_CACHE')
+    const absent = spawnSync(process.execPath, [shim, 'cairn-stats'], { cwd, env: missing, encoding: 'utf8' })
+    expect(absent.stderr).toContain('cache bypass detected')
+
     const policy = {
       namespace,
       conversation: randomUUID(),

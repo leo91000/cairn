@@ -194,12 +194,14 @@ if (env.CARGO_BUILD_RUSTC_WRAPPER === guard && env.CAIRN_BUILD_GUARD && (!env.HO
   delete env.CARGO_BUILD_RUSTC_WRAPPER
 
 const policy = JSON.parse(env.CAIRN_BUILD_CACHE || 'null')
-if (!policy || !uuid.test(policy.namespace))
-  plainCargo()
-
 if (process.argv[2] === 'cairn-stats') {
-  showStats(reports(policy.conversation))
+  showStats(reports(policy?.conversation ?? env.CAIRN_BUILD_CONVERSATION))
   process.exit(0)
+}
+
+if (!policy || !uuid.test(policy.namespace)) {
+  console.error('Cairn: missing or invalid CAIRN_BUILD_CACHE. Running plain Cargo.')
+  uncached({ conversation: env.CAIRN_BUILD_CONVERSATION }, env.CAIRN_CARGO_UNCACHED === '1')
 }
 
 if (env.CAIRN_CARGO_UNCACHED === '1') {
@@ -278,15 +280,17 @@ const guarded = env.CARGO_BUILD_RUSTC_WRAPPER === guard && env.CAIRN_BUILD_GUARD
 if (guarded)
   env.MBX_WRAP_EXISTING_WRAPPER = 'true'
 
+const args = process.argv.slice(2)
+const end = args.indexOf('--')
+const flags = args.slice(0, end === -1 ? args.length : end)
+const override = flags.some(arg => arg === '--config' || arg.startsWith('--config=') || arg === '-C' || arg.startsWith('+'))
+if (override)
+  console.error('Cairn: Cargo --config, directory or toolchain overrides may bypass the cache. Keeping the original job count.')
+
 if (!isolated && scheduler(policy.pool)) {
   // Let the common CPU and memory queue lend idle slots within the node.
   // An explicit -j still restricts Cargo, not the shared scheduler.
   const build = ['build', 'b', 'check', 'c', 'test', 't', 'clippy', 'bench', 'rustc'].includes(process.argv[2])
-  const args = process.argv.slice(2)
-  const end = args.indexOf('--')
-  const override = args.slice(0, end === -1 ? args.length : end).some(arg => arg === '--config' || arg.startsWith('--config='))
-  if (guarded && override)
-    console.error('Cairn: Cargo --config may override the cache wrapper. Keeping the original job count.')
   if (guarded && build && !override && !Object.hasOwn(env, 'MBX_SCHED_DISABLE')
     && env.CAIRN_DEFAULT_BUILD_JOBS && env.CARGO_BUILD_JOBS === env.CAIRN_DEFAULT_BUILD_JOBS) {
     env.CARGO_BUILD_JOBS = env.MBX_SCHEDULER_CPUS
