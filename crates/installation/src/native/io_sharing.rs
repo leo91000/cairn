@@ -17,6 +17,7 @@ mod group;
 mod mixed;
 mod pair;
 pub(super) mod stale;
+mod tuning;
 
 const MIB: u64 = 1 << 20;
 pub(super) const ATTEMPT: u64 = 64 * MIB;
@@ -359,6 +360,7 @@ fn service_path(slice: &Path, group: &Path) -> Result<Option<PathBuf>> {
 
 #[derive(Default)]
 struct Policy {
+    tuning: tuning::Tuning,
     group: group::Group,
     capacity: mixed::Capacity,
     attempts: HashMap<PathBuf, Demand>,
@@ -490,7 +492,14 @@ impl Policy {
             sum.saturating_add(attempt.delta[0])
                 .saturating_add(attempt.delta[1])
         });
-        if disk_bytes > pool_bytes.saturating_add(4 * MIB)
+        // Compiler caches on the same NVMe can run alongside the work
+        // volume. Only groups with measured low latency can use this margin.
+        let slack = if (4..=8).contains(&busy.len()) {
+            ((self.tuning.backing_slack_mib_s * MIB) as f64 * elapsed.as_secs_f64()) as u64
+        } else {
+            4 * MIB
+        };
+        if disk_bytes > pool_bytes.saturating_add(slack)
             || pool_bytes > used.saturating_add(4 * MIB)
             || (used > 0 && (pool_bytes == 0 || disk_bytes == 0))
         {
@@ -501,7 +510,6 @@ impl Policy {
         }
 
         let mut progress = [u64::MAX; 2];
-        let mut peak = [0; 2];
         for (layer, old) in stats.into_iter().zip(prev) {
             let read = layer.read_bytes.checked_sub(old.read_bytes);
             let write = (layer.bytes - layer.read_bytes).checked_sub(old.bytes - old.read_bytes);
@@ -511,14 +519,30 @@ impl Policy {
             };
             progress[0] = progress[0].min(r);
             progress[1] = progress[1].min(w);
-            peak[0] = peak[0].max(r);
-            peak[1] = peak[1].max(w);
         }
         self.capacity.pair.observe(&busy, progress, elapsed, now);
         self.capacity
             .observe(&busy, pool_bytes.min(disk_bytes), elapsed, now);
         if busy.is_empty() {
             return Ok(None);
+        }
+        if busy.len() >= 4 {
+            if !stats
+                .into_iter()
+                .zip(prev)
+                .all(|(s, p)| self.tuning.responsive(s, p))
+            {
+                return Ok(None);
+            }
+            let loans = group.share(
+                &busy,
+                current,
+                progress,
+                self.tuning.group_max_mib_s * MIB,
+                elapsed,
+            );
+            self.group = group;
+            return Ok(loans);
         }
         if busy.len() > 1 {
             let calm = stats
@@ -529,21 +553,6 @@ impl Policy {
                 (s.millis - p.millis).saturating_mul(4)
                     <= (s.operations - p.operations).saturating_mul(3)
             });
-            if busy.len() >= 4 {
-                if !calm
-                    || !responsive
-                    || stats
-                        .iter()
-                        .zip(prev)
-                        .any(|(s, p)| s.operations <= p.operations)
-                {
-                    return Ok(None);
-                }
-                let loans = group.share(&busy, current, progress, peak, elapsed);
-                self.group = group;
-                return Ok(loans);
-            }
-
             if responsive
                 && let Some(loans) = self
                     .capacity
@@ -721,11 +730,18 @@ pub(super) fn start(mount: &fs::File, slice: PathBuf, ratio: u64) -> Result<Moni
         .name("native-io".into())
         .spawn(move || {
             let mut policy = Policy::default();
+            let mut reload = tuning::Reload::default();
             let mut watch = mixed::Watch::default();
             while let Err(mpsc::RecvTimeoutError::Timeout) =
                 receiver.recv_timeout(watch.wait(&governor))
             {
-                if let Err(error) = watch.poll(&mut governor, &mut policy) {
+                let result = if reload.poll(&mut policy) && governor.loans.len() >= 4 {
+                    watch = mixed::Watch::default();
+                    governor.restore()
+                } else {
+                    watch.poll(&mut governor, &mut policy)
+                };
+                if let Err(error) = result {
                     watch = mixed::Watch::default();
                     tracing::warn!(%error, "Using conservative native IO caps");
                     // Retry a failed restore before allowing another increase.
@@ -1026,6 +1042,54 @@ mod tests {
         assert!(sample(7, None, 0).is_none());
         assert!(sample(8, None, 0).is_none());
         assert_eq!(sample(9, None, 0), Some(loans));
+    }
+
+    #[test]
+    fn compiler_reads_can_share_a_busy_disk_with_writes_and_bounded_cache_io() {
+        let root = tempfile::tempdir().unwrap();
+        let readers = ['a', 'b', 'c', 'd'].map(|digit| service(root.path(), digit));
+        let start = Instant::now();
+        let sample = |policy: &mut Policy, tick: u32, extra: u64, latency: u64| {
+            let n = u64::from(tick);
+            for (index, reader) in readers.iter().enumerate() {
+                let writes = if index == 0 { n * 5 * MIB } else { 0 };
+                fs::write(
+                    reader.join("io.stat"),
+                    format!("{ID} rbytes={} wbytes={writes}", n * 6 * MIB),
+                )
+                .unwrap();
+            }
+            let pool = Stats {
+                bytes: n * 29 * MIB,
+                read_bytes: n * 24 * MIB,
+                operations: n * 100,
+                millis: n * 40,
+                busy: n * 52,
+                ..Stats::default()
+            };
+            let disk = Stats {
+                bytes: pool.bytes + n * extra,
+                read_bytes: pool.read_bytes + n * extra,
+                millis: n * latency,
+                ..pool
+            };
+            policy
+                .decide(root.path(), ID, None, [pool, disk], start + SAMPLE * tick)
+                .unwrap()
+        };
+        let probe = |cap, extra, latency| {
+            let mut policy = Policy::default();
+            policy.tuning.group_max_mib_s = cap;
+            assert!(sample(&mut policy, 0, extra, latency).is_none());
+            assert!(sample(&mut policy, 1, extra, latency).is_none());
+            sample(&mut policy, 2, extra, latency)
+        };
+        let granted = probe(384, 12 * MIB, 100).unwrap();
+        assert_eq!(pair::parent(&granted), [384 * MIB, SLICE]);
+        assert!(granted.values().all(|r| *r == [96 * MIB, ATTEMPT]));
+        assert!(probe(256, 12 * MIB, 100).is_none());
+        assert!(probe(1024, 17 * MIB, 100).is_none());
+        assert!(probe(1024, 12 * MIB, 126).is_none());
     }
 
     #[test]

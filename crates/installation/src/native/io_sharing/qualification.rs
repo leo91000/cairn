@@ -218,6 +218,41 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
             defaults() && readers.iter().all(|path| limits(path) == [ATTEMPT; 2])
         });
         wait_for(Duration::from_secs(10), group_loan);
+        // Keep all four readers active while a direct writer joins the
+        // first service. Observe a loan spanning real write progress.
+        let output = tempfile::NamedTempFile::new_in("/pool").unwrap();
+        fixture.loads.push(
+            Command::new("/bin/bash")
+                .args([
+                    "-ec",
+                    r#"echo $$ > "$1/cgroup.procs"
+                for i in {1..512}; do
+                    dd if=/dev/zero of="$2" oflag=direct bs=1M count=1 conv=notrunc status=none
+                    sleep 0.035
+                done"#,
+                    "writer",
+                ])
+                .arg(&reader)
+                .arg(output.path())
+                .spawn()
+                .unwrap(),
+        );
+        let written = || {
+            counters(&reader.join("io.stat"), &id, ["rbytes", "wbytes"])
+                .unwrap()
+                .unwrap()[1]
+        };
+        let before = written();
+        wait_for(Duration::from_secs(10), || written() >= before + 4 * MIB);
+        wait_for(Duration::from_secs(10), || {
+            if !group_loan() {
+                return false;
+            }
+            let start = written();
+            thread::sleep(SAMPLE);
+            group_loan() && written() >= start + MIB
+        });
+        eprintln!("Mixed traffic, per-service bytes/s {:?}", limits(&reader));
     }
     drop(governor);
     assert_eq!(limits(&peer), [ATTEMPT; 2]);
