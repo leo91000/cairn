@@ -134,6 +134,24 @@ class FollowServiceTest {
     }
 
     @Test
+    fun `a wait someone calls off does not announce the turn before it`() {
+        val wait =
+            frame("succeeded")
+                .replace(
+                    "\"title\":\"Site\"",
+                    "\"title\":\"Site\",\"wakeup\":{\"id\":\"w\",\"reason\":\"Attente\",\"seconds\":60,\"createdAt\":0,\"wakeAt\":${System.currentTimeMillis() + 60_000},\"messageId\":null}",
+                )
+        follow(listOf(stream(wait), stream(frame("succeeded")))) {
+            until { shown(4)?.extras?.getString("android.text")?.startsWith("Reprise") == true }
+            until { shadowOf(it.get()).isStoppedBySelf }
+            assertNull(shown(TURN_NOTIFICATION))
+        }
+        // It resumed, then ended.
+        val ended = frame("succeeded").replace("\"finishedAt\":9", "\"finishedAt\":20")
+        follow(listOf(stream(wait), stream(ended))) { until { shown(TURN_NOTIFICATION) != null } }
+    }
+
+    @Test
     fun `someone who may only read is told of a question without a way to answer`() =
         follow(
             // Each question is told once: not the one of the other test.

@@ -141,6 +141,7 @@ class FollowService : Service() {
         val notifier = ChatNotifier(applicationContext, address)
         try {
             var shown: Following? = null
+            var waiting: Long? = null
             val end =
                 api.live("/chats/${segment(address.chat)}/stream")
                     .onEach { live ->
@@ -148,6 +149,8 @@ class FollowService : Service() {
                         val chat = live.state?.withChatExecution()?.chat?.takeIf { live.synced }
                         val pending = chat?.questions.orEmpty().filter { it.status == "pending" }
                         pending.forEach { notifier.question(it.id, chat, mayAnswer) }
+                        if (chat != null && scheduledWakeup(chat) != null)
+                            waiting = turnEndedAt(chat)
                         val next = following(live)
                         if (next is Following.Working && next != shown) {
                             manager.notify(FOLLOW_NOTIFICATION, notification(address, next))
@@ -163,11 +166,14 @@ class FollowService : Service() {
                     .let(::following)
             val chat = (end as? Following.Ended)?.chat
             val outcome = chat?.let(::turnEnd)
-            // A compaction that succeeds brings back a reply that was there before it.
+            // Not an end of its own: a question has its notification, a compaction that succeeds
+            // brings back the reply before it, and a wait without its resume was called off.
             val said =
                 outcome != TurnEnd.FAILED &&
                     chat != null &&
-                    (stoppedOnQuestion(chat) || chat.execution?.compacts == true)
+                    (stoppedOnQuestion(chat) ||
+                        chat.execution?.compacts == true ||
+                        turnEndedAt(chat) == waiting)
             if (outcome != null && !said) notifier.turn(outcome, chat, turnEndedAt(chat))
         } finally {
             api.closeStreams()
