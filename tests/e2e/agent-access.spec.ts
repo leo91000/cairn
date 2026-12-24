@@ -438,6 +438,23 @@ isolatedWorkspaceTest('an agent page leads to its older work in the Fil and keep
   await expect(power).not.toBeChecked()
 })
 
+isolatedWorkspaceTest('an access card names a machine that takes no work, not only by its colour', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const node = await enroll(page, workspace, 'gpu-box')
+  const agent = workspace.service.agent({ name: 'Placed agent' })
+  await workspace.api(`/api/agents/${agent.id}`, 'PUT', { access: { nodes: [node] } })
+  await page.route('**/api/nodes', async (route) => {
+    const response = await route.fetch()
+    const nodes = await response.json()
+    await route.fulfill({ response, json: nodes.map((item: { id: string }) => item.id === node ? { ...item, status: 'online', accepting: false } : item) })
+  })
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))
+  await authenticateWorkspace(page)
+  const card = page.getByRole('main').locator('[data-agent-card="nodes"]')
+  await expect(card).toContainText('gpu-box')
+  await expect(card.getByText('Not accepting work', { exact: true })).toBeVisible()
+})
+
 isolatedWorkspaceTest('a failed task stands out on its agent page', async ({ page, workspace }) => {
   const agent = workspace.service.agent({ name: 'Failing agent' })
   const chat = await workspace.api('/api/chats', 'POST', { agentId: agent.id })

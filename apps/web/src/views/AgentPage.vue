@@ -412,7 +412,7 @@ const cards = computed(() => {
       title: titles.people,
       summary: peopleSummary.value,
       names: peopleLoading.value || people.error.value ? [] : shared.slice(0, NAMES).map(email => ({ id: email, name: email })),
-      more: Math.max(0, shared.length - NAMES),
+      more: peopleLoading.value || people.error.value ? 0 : Math.max(0, shared.length - NAMES),
       ...(people.error.value ? { chip: unavailable, detail: 'Who can use it could not be loaded' } : {}),
     },
     {

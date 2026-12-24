@@ -79,7 +79,7 @@ const emit = defineEmits<{ open: [section: SectionId] }>()
             :class="item.state.online ? 'bg-success' : 'bg-control'"
           />
           <span class="truncate">{{ item.name }}</span>
-          <span v-if="item.state && !item.state.online" class="sr-only">, {{ item.state.label }}</span>
+          <span v-if="item.state && !item.state.online" class="shrink-0 font-normal text-muted">{{ item.state.label }}</span>
         </span>
         <span v-if="card.more" class="px-1 text-xs font-medium text-muted">+{{ card.more }}</span>
         <p v-if="card.detail" class="w-full text-xs leading-relaxed text-muted">
