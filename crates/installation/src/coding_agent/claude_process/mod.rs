@@ -19,7 +19,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{ChildStdin, ChildStdout},
+    process::ChildStdout,
     sync::{mpsc, watch},
 };
 use tokio_util::sync::CancellationToken;
@@ -54,7 +54,7 @@ struct ToolInput {
 struct Turn<'a> {
     plan: &'a Value,
     events: mpsc::Sender<Value>,
-    stdin: ChildStdin,
+    stdin: Input,
     inbox: &'a Path,
     receipt: PathBuf,
     /// Where Claude Code keeps plan files, the only writable path of a plan turn.
@@ -1660,11 +1660,8 @@ impl Turn<'_> {
             }
             // A refused start has no result text: its cause comes first in `errors`. Once the
             // session is open, that list holds internal diagnostics instead.
-            let startup_error = strings(&value["errors"])
-                .map(str::trim)
-                .find(|error| !error.is_empty())
-                .filter(|_| !self.session_opened);
-            let message = match startup_error {
+            let refusal = startup_error(value).filter(|_| !self.session_opened);
+            let message = match refusal {
                 _ if !result.is_empty() => result.to_owned(),
                 Some(error) => format!("Claude Code could not start this turn: {error}"),
                 None => "Claude Code could not complete this turn. Check sign-in, model access, or usage limits.".to_owned(),
@@ -1814,22 +1811,26 @@ impl Turn<'_> {
         self.handle(&value).await
     }
 
-    /// The cause of a start Claude Code refused without reading its input. The write to
-    /// its stdin then fails, while its result is still waiting in its output.
-    async fn refused_start(&mut self, stdout: &mut BufReader<ChildStdout>) -> Option<Error> {
-        let mut buffer = Vec::new();
+    /// The cause of a start Claude Code refused before it read all its input. The write
+    /// to its stdin then failed, while its result still waits in its output.
+    async fn refused_start(
+        &mut self,
+        stdout: &mut BufReader<ChildStdout>,
+        buffer: &mut Vec<u8>,
+    ) -> Option<Error> {
         loop {
-            let (count, complete) = take_line(stdout.fill_buf().await.ok()?, &mut buffer).ok()?;
+            let (count, complete) = take_line(stdout.fill_buf().await.ok()?, buffer).ok()?;
             stdout.consume(count);
             if !complete {
                 continue;
             }
-            let value: Value = serde_json::from_slice(&buffer).ok()?;
+            let value: Value = serde_json::from_slice(buffer).ok()?;
             buffer.clear();
             if value["subtype"] == "init" {
                 return None;
             }
             if value["type"] == "result" && value["is_error"] == true {
+                startup_error(&value)?;
                 return self.on_result(&value).await.err();
             }
         }
@@ -1838,18 +1839,12 @@ impl Turn<'_> {
     async fn execute(
         &mut self,
         stdout: &mut BufReader<ChildStdout>,
+        buffer: &mut Vec<u8>,
         mut auth: Option<&mut crate::accounts::claude::Client>,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let submitted = match self.request_context().await {
-            Ok(()) => self.submit_initial().await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = submitted {
-            let refusal = tokio::time::timeout(Duration::from_secs(1), self.refused_start(stdout));
-            return Err(refusal.await.ok().flatten().unwrap_or(error));
-        }
-        let mut buffer = Vec::new();
+        self.request_context().await?;
+        self.submit_initial().await?;
         let mut publication = crate::chat_inbox::Publication::new(self.inbox);
         let mut timer = tokio::time::interval(Duration::from_millis(250));
         let mut auth_timer = tokio::time::interval(Duration::from_secs(30));
@@ -1859,12 +1854,12 @@ impl Turn<'_> {
             // prefix indefinitely during a steady stream of small deltas.
             let flush_at = self.pending_preview.map(|(_, deadline)| deadline);
             tokio::select! {
-                () = cancel.cancelled() => return self.interrupted(stdout, &mut buffer).await,
+                () = cancel.cancelled() => return self.interrupted(stdout, buffer).await,
                 _ = auth_timer.tick(), if auth.is_some() => {
                     self.flush_preview().await?;
                     let client = auth.as_deref_mut().unwrap();
                     tokio::select! {
-                        () = cancel.cancelled() => return self.interrupted(stdout, &mut buffer).await,
+                        () = cancel.cancelled() => return self.interrupted(stdout, buffer).await,
                         result = client.sync() => result?,
                     }
                 }
@@ -1884,12 +1879,12 @@ impl Turn<'_> {
                     }
                 }
                 bytes = stdout.fill_buf() => {
-                    let (count, complete) = take_line(bytes?, &mut buffer)?;
+                    let (count, complete) = take_line(bytes?, buffer)?;
                     stdout.consume(count);
                     if !complete {
                         continue;
                     }
-                    if self.handle_line(&mut buffer).await? {
+                    if self.handle_line(buffer).await? {
                         return Ok(());
                     }
                 }
@@ -1913,6 +1908,13 @@ fn take_line(bytes: &[u8], buffer: &mut Vec<u8>) -> Result<(usize, bool)> {
     }
     buffer.extend_from_slice(&bytes[..count]);
     Ok((count, end.is_some()))
+}
+
+/// The first entry of a result's `errors`: why Claude Code refused to start.
+fn startup_error(result: &Value) -> Option<&str> {
+    strings(&result["errors"])
+        .map(str::trim)
+        .find(|error| !error.is_empty())
 }
 
 fn native_result_reports_disk_failure(value: &Value, native: bool) -> bool {
@@ -2068,7 +2070,7 @@ pub async fn run(
         ))
     })?;
     let pid = child.id().unwrap();
-    let stdin = child.stdin.take().unwrap();
+    let stdin = Input::new(child.stdin.take().unwrap());
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut stderr = child.stderr.take().unwrap();
     // Classify fixed symptoms while keeping raw diagnostics inside the drain.
@@ -2153,8 +2155,18 @@ pub async fn run(
         sides: HashMap::new(),
         side_available: false,
     };
-    let operation = turn.execute(&mut stdout, auth.as_mut(), &cancel).await;
+    let mut buffer = Vec::new();
+    let mut operation = turn
+        .execute(&mut stdout, &mut buffer, auth.as_mut(), &cancel)
+        .await;
     let stderr_cutoff = crate::run_output::disk_error_window(Instant::now());
+    if operation.is_err() && turn.stdin.closed && !turn.session_opened {
+        let refusal = turn.refused_start(&mut stdout, &mut buffer);
+        let refusal = tokio::time::timeout(Duration::from_secs(1), refusal);
+        if let Some(Ok(Some(error))) = cancel.run_until_cancelled(refusal).await {
+            operation = Err(error);
+        }
+    }
     // A disconnect or stop can leave a tail, including in the native drain.
     let operation = operation.and(turn.flush_preview().await);
     let closed = turn.close_side_admission().await;

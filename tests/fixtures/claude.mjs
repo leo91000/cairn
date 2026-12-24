@@ -87,9 +87,11 @@ else {
   }
 
   // Like Claude Code 2.1.358: a start it refuses ends with a result that carries its
-  // cause in `errors`, without a `result` text or an init event.
+  // cause in `errors`, without a `result` text or an init event. It does not read its
+  // input meanwhile, so messages larger than the pipe are still being written.
   const startupFailure = path.join(home, 'fixture-startup-failure.json')
   if (existsSync(startupFailure)) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200)
     out(JSON.parse(readFileSync(startupFailure, 'utf8')))
     process.exit(1)
   }
