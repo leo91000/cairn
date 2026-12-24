@@ -1,5 +1,5 @@
 use super::*;
-use crate::project_archives::CatalogueEntry;
+use crate::project_archives::{CatalogueEntry, Trim};
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -509,6 +509,71 @@ async fn a_waiting_start_takes_back_everything_beyond_the_floor() {
     // Nor may a marker from a clock that has since been corrected.
     marker.set_modified(SystemTime::now() + hours(500)).unwrap();
     assert_eq!(after_pressure(state.path(), budget), budget);
+}
+
+#[tokio::test]
+async fn archives_do_not_come_and_go_with_the_space_that_active_work_reserves() {
+    let cache = Cache::new();
+    let state = tempfile::tempdir().unwrap();
+    follow_free_space_target(&cache.data().join("project-archives"), 0)
+        .await
+        .unwrap();
+    for (name, age) in [("a", 3), ("b", 2), ("c", 1)] {
+        cache.add(name, 17 * GIB / 10, hours(age));
+    }
+    let trim = async |usable| {
+        loop {
+            // Other tests of this process can hold the cache lock.
+            match crate::project_archives::trim(cache.data(), state.path(), usable).await {
+                Ok(Trim::Blocked) => tokio::time::sleep(Duration::from_millis(5)).await,
+                result => return result.unwrap(),
+            }
+        }
+    };
+    assert_eq!(trim(KEEP_FREE + 21 * GIB).await, Trim::Settled);
+    // Three starts reserve 24 GiB, which they return when they end.
+    assert_eq!(trim(KEEP_FREE - 3 * GIB).await, Trim::Freed);
+    assert_eq!(cache.names(), ["c"]);
+    let refills = async || {
+        let inventory = cache.inventory().await;
+        let budget = inventory.budget(KEEP_FREE + 24 * GIB);
+        assert!(inventory.background_fits(17 * GIB / 10, budget));
+        inventory.background_fits(17 * GIB / 10, after_pressure(state.path(), budget))
+    };
+    assert!(!refills().await);
+    let marker = std::fs::File::open(state.path().join(PRESSURE)).unwrap();
+    marker
+        .set_modified(SystemTime::now() - PRESSURE_PAUSE)
+        .unwrap();
+    assert!(refills().await);
+}
+
+#[tokio::test]
+async fn a_push_is_not_prepared_only_to_be_trimmed() {
+    let cache = Cache::new();
+    let directory = cache.data().join("project-archives");
+    follow_free_space_target(&directory, 0).await.unwrap();
+    cache.add("a-old", 1000 * MIB, hours(3));
+    cache.add("b", 1000 * MIB, hours(1));
+    cache.index("b", "b");
+    cache.index("a", "a-old");
+    let replacing = async |bytes, usable| {
+        let inventory = Inventory::of_manager(cache.data()).await.unwrap();
+        let inventory = inventory.replacing("a", &cache.path("a-new"));
+        assert!(inventory.is_replacement());
+        inventory.background_fits(bytes, inventory.budget(usable))
+    };
+    // With less than the target free, trimming starts at the floor.
+    for usable in [0, 40 * GIB, KEEP_FREE + GIB] {
+        assert!(!replacing(1060 * MIB, usable).await, "{usable}");
+        assert!(replacing(1040 * MIB, usable).await, "{usable}");
+    }
+    assert!(replacing(1060 * MIB, KEEP_FREE + 3 * GIB).await);
+    for (bytes, usable) in [(1040 * MIB, 0), (1060 * MIB, KEEP_FREE + GIB)] {
+        cache.add("a-new", bytes, Duration::ZERO);
+        std::fs::remove_file(cache.path("a-old")).ok();
+        assert_eq!(cache.inventory().await.trim(usable).await.unwrap(), 0);
+    }
 }
 
 #[tokio::test]

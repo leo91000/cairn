@@ -1026,7 +1026,11 @@ async fn tidy(s: &Service, registered: &HashSet<String>) -> Result<()> {
     let data = &s.config.data_dir;
     let _guard = lock().lock().await;
     // A native node on the same disk expires environments below that target.
-    follow_free_space_target(data, s.store.read(|db| free_space_target(db)).await?).await?;
+    let target = s.store.read(|db| free_space_target(db)).await?;
+    if let Err(error) = follow_free_space_target(data, target).await {
+        // A full disk needs the cleanup below all the more.
+        tracing::warn!(status = error.status, "Free-space target not recorded");
+    }
     retention::forget_projects(data, registered).await?;
     // Without an index, nothing on the manager can look these up.
     let inventory = Inventory::of_manager(data).await?;

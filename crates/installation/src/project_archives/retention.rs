@@ -23,12 +23,12 @@ const SMALL_BYTES: u64 = 128 * 1024 * 1024;
 pub(super) const ACTIVE: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a project keeps its place while its new revision is being built.
 const REBUILD: Duration = Duration::from_secs(60 * 60);
-/// How long background downloads keep to the floor after a start lacked space.
+/// How long background downloads keep to the floor after other work lacked space.
 const PRESSURE_PAUSE: Duration = Duration::from_secs(10 * 60);
 const PRESSURE: &str = "archive-pressure";
-/// Free space that the cache never uses beyond its floor: room for two standard
-/// native starts, or the free-space target when it is larger. Below that target the
-/// manager expires idle environments, and a cache must not be what causes it.
+/// Free space that the cache never uses beyond its floor: the default free-space target,
+/// or the configured one when it is larger. Below that target the manager expires idle
+/// environments, and a cache must not be what causes it.
 const KEEP_FREE: u64 = 64 * 1024 * 1024 * 1024;
 const FREE_SPACE_TARGET: &str = "free-space-target";
 
@@ -249,9 +249,20 @@ impl Inventory {
         let room = usable.saturating_add(self.evictable_bytes());
         let budget = Budget::for_room(room, self.keep_free);
         if self.replacement {
-            budget.with_margin()
+            // Its own archive takes space before that trim measures it.
+            self.trim_limit(budget, usable.saturating_sub(MAX_ARCHIVE_BYTES))
         } else {
             budget
+        }
+    }
+
+    /// What the cache may hold before a trim, with `usable` bytes free.
+    fn trim_limit(&self, budget: Budget, usable: u64) -> Budget {
+        // The manager also counts the files of the smallest start.
+        if usable < self.keep_free.saturating_add(SMALL_BYTES) {
+            budget.at_least(Budget::floor())
+        } else {
+            budget.with_margin()
         }
     }
 
@@ -359,13 +370,7 @@ impl Inventory {
 
     /// Whether `trim` would act.
     pub(super) fn needs_trim(&self, usable: u64) -> bool {
-        let budget = self.budget(usable);
-        // The manager also counts the files of the smallest start.
-        let limit = if usable < self.keep_free.saturating_add(SMALL_BYTES) {
-            budget.at_least(Budget::floor())
-        } else {
-            budget.with_margin()
-        };
+        let limit = self.trim_limit(self.budget(usable), usable);
         !limit.admits(self.evictable())
     }
 

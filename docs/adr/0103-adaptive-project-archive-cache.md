@@ -36,7 +36,7 @@ Eviction follows use. Superseded archives go first, then the least recently used
 projects. One ninth of the budget is reserved for archives of at most 128 MiB.
 
 Only a start may evict a current archive. Background work replaces superseded ones
-and otherwise leaves projects out, most recently used first. This is what prevents
+and otherwise leaves the least recently used projects out. This is what prevents
 rebuild and download loops, whatever the budget.
 
 A start may always use 2.25 GiB, so a full disk makes it no worse than before. The
@@ -44,8 +44,8 @@ cache in turn yields to work that lacks space. While the manager keeps a start w
 for a node, that node's cache goes down to the floor. It does so without knowing the
 need, so a start that also waits for other runs can cost an archive in vain. Once a
 start is on the node, its preparation can also take the archives below the floor, but
-only if they cover what it lacks. An installed node keeps its native pool on another filesystem, where evicting archives frees the node's disk
-budget but no pool space.
+only if they cover what it lacks. An installed node keeps its native pool on another
+filesystem, where evicting archives frees the node's disk budget but no pool space.
 
 The last use is stored as file times beside the archives, and a node also records the
 manager's last catalogue there. Both affect only the order of eviction, so they need no
@@ -62,6 +62,9 @@ an archive or pausing the node also causes it.
   than the free-space target is unused. Trimming starts at one and a half times the
   budget, or at that target, so that eviction and refilling do not alternate. Up to
   there a project may still replace its own archive.
+- The reservations of active work count as used, so a busy node can trim archives that
+  would fit once that work ends. Preloads fetch them again after ten minutes at the
+  earliest, a start whenever it needs one.
 - On a disk with less than about 73 GiB of room, the cache stays at its floor. Two
   projects like those above fit there. Several large ones still take turns.
 - The archives within the floor count as used space for admission, as the fixed 2 GiB

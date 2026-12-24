@@ -356,7 +356,12 @@ pub(crate) async fn trim(root: &Path, state: &Path, usable: u64) -> Result<Trim>
     };
     Ok(match Inventory::read(root).await?.trim(usable).await? {
         0 => Trim::Settled,
-        _ => Trim::Freed,
+        _ => {
+            // Space reserved by active work comes back when it ends. Preloads would
+            // then fetch the same archives again for the next work to remove.
+            retention::record_pressure(state);
+            Trim::Freed
+        }
     })
 }
 
