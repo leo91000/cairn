@@ -9,11 +9,18 @@ uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
 if [[ ! ${CAIRN_BUILD_GUARD:-} =~ $uuid || ! ${CAIRN_BUILD_CPUS:-} =~ ^[1-9][0-9]*$ || ! ${CAIRN_BUILD_MEMORY_MIB:-} =~ ^[1-9][0-9]*$ ]]; then
     exec "$@"
 fi
-case " $* " in
-    *" --print="*|*" --print "*) exec "$@" ;;
-    *" --crate-name "*) ;;
-    *) exec "$@" ;;
-esac
+# Cargo can move long compiler arguments into a response file. Reserve
+# conservatively without reading it or changing its contents.
+compile=false
+for arg in "$@"; do
+    case "$arg" in
+        --print=*|--print) exec "$@" ;;
+        --crate-name|--crate-name=*|@?*) compile=true ;;
+    esac
+done
+if [[ $compile = false ]]; then
+    exec "$@"
+fi
 
 if [[ ${CAIRN_CARGO_UNCACHED:-} = 1 ]]; then
     echo 'Cairn: uncached diagnostic compile.' >&2

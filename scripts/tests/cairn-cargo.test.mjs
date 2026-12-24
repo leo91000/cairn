@@ -178,6 +178,7 @@ echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"compiler":{"bypass":{"in
     const bypass = args => execFileSync('bash', [guard, ...args], { ...options, env }).trim()
     expect(bypass(['/bin/echo', '--crate-name', 'x', '--print=cfg'])).toBe('--crate-name x --print=cfg')
     expect(bypass(['rustc', '--crate-name', 'x'])).toContain('reserve --cpus 1 --memory 4096MiB -- rustc --crate-name x')
+    expect(bypass(['rustc', '@/tmp/cargo-argfile.test'])).toContain('reserve --cpus 1 --memory 4096MiB -- rustc @/tmp/cargo-argfile.test')
     env.CAIRN_BUILD_CACHE = JSON.stringify({ namespace, conversation })
     const result = spawnSync(process.execPath, [shim, 'cairn-stats'], { env, encoding: 'utf8' })
     expect(result.status).toBe(0)
@@ -191,9 +192,9 @@ echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"compiler":{"bypass":{"in
       pool,
       localGiB: 100,
     })
-    for (const [command, extra] of [['build', { MBX_DISABLE: '1' }], ['run', {}]]) {
-      expect(cargo(command, extra)).toContain(`jobs=3 wrapper=${guard} wrap=true`)
-    }
+    expect(cargo('run')).toContain(`jobs=3 wrapper=${guard} wrap=true`)
+    for (const value of ['0', 'FALSE'])
+      expect(cargo('build', { MBX_DISABLE: value })).toContain('jobs=24')
 
     const parent = cargo('nested').split('\n').at(-1)
     const child = cargo('nested', { MBX_STATS_REPORT: parent, CAIRN_GENERATED_REPORT: parent }).split('\n').at(-1)
@@ -225,6 +226,21 @@ echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"compiler":{"bypass":{"in
     expect(invoke({})).toContain('jobs=3 wrapper= wrap=')
     expect(invoke({ CARGO_BUILD_RUSTC_WRAPPER: 'user' })).toContain('jobs=3 wrapper=user')
     expect(cargo('build', { CARGO_HOME: join(subproject, '.cargo') })).toContain('jobs=3 wrapper= wrap=')
+    const policy = {
+      namespace,
+      conversation: randomUUID(),
+      pool,
+      localGiB: 100,
+    }
+    env.CAIRN_BUILD_CACHE = JSON.stringify(policy)
+    delete env.CARGO_BUILD_RUSTC_WRAPPER
+    delete env.CAIRN_BUILD_GUARD
+    for (const value of ['1', 'true', ''])
+      expect(invoke({ MBX_DISABLE: value }).trim()).toBe('plain')
+    expect(invoke({ CAIRN_CARGO_UNCACHED: '1' }).trim()).toBe('plain')
+    const summary = spawnSync(process.execPath, [shim, 'cairn-stats'], { env, encoding: 'utf8' })
+    expect(summary.stderr).toContain('cache bypass detected')
+    expect(summary.stderr).toContain('uncached diagnostic used')
   }
   finally {
     rmSync(root, { recursive: true, force: true })

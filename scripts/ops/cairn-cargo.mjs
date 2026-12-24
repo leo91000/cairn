@@ -119,6 +119,7 @@ function reports(conversation) {
       rmSync(join(dir, name), { force: true })
 
     return {
+      dir,
       bypassed: entries.includes('bypassed'),
       diagnostic: entries.includes('diagnostic'),
       recent: files.slice(0, reportLimit).map(name => join(dir, name)),
@@ -128,6 +129,20 @@ function reports(conversation) {
   catch {
     return null
   }
+}
+
+function uncached(policy, diagnostic = false) {
+  const files = reports(policy.conversation)
+  if (files) {
+    try {
+      mkdirSync(join(files.dir, diagnostic ? 'diagnostic' : 'bypassed'), { recursive: true, mode: 0o700 })
+    }
+    catch {
+      console.error('Cairn: unable to record uncached Cargo invocation.')
+    }
+  }
+
+  plainCargo()
 }
 
 function showStats(files) {
@@ -189,7 +204,13 @@ if (process.argv[2] === 'cairn-stats') {
 
 if (env.CAIRN_CARGO_UNCACHED === '1') {
   console.error('Cairn: explicit uncached Cargo diagnostic.')
-  plainCargo()
+  uncached(policy, true)
+}
+
+// Match mbx 2.5.1, including an explicitly empty MBX_DISABLE.
+if (Object.hasOwn(env, 'MBX_DISABLE') && !['0', 'false'].includes(env.MBX_DISABLE.toLowerCase())) {
+  console.error('Cairn: MBX_DISABLE bypasses the build cache.')
+  uncached(policy)
 }
 
 const isolated = bin === '/usr/local/lib/cairn-mbx/bin' || ['protected', 'firecracker'].includes(policy.client)
@@ -208,7 +229,7 @@ try {
 }
 catch {
   console.error('Cairn build cache unavailable on this machine. Running plain Cargo.')
-  plainCargo()
+  uncached(policy)
 }
 
 for (const key of Object.keys(env)) {
@@ -232,7 +253,7 @@ if (policy.remote || isolated) {
   catch {
     if (isolated) {
       console.error('Cairn private cache grant unavailable or mismatched. Running plain Cargo.')
-      plainCargo()
+      uncached(policy)
     }
 
     console.error('Cairn build cache credentials unavailable or mismatched. Using local cache only.')
@@ -266,7 +287,7 @@ if (!isolated && scheduler(policy.pool)) {
   const override = args.slice(0, end === -1 ? args.length : end).some(arg => arg === '--config' || arg.startsWith('--config='))
   if (guarded && override)
     console.error('Cairn: Cargo --config may override the cache wrapper. Keeping the original job count.')
-  if (guarded && build && !override && !Object.hasOwn(env, 'MBX_DISABLE') && !Object.hasOwn(env, 'MBX_SCHED_DISABLE')
+  if (guarded && build && !override && !Object.hasOwn(env, 'MBX_SCHED_DISABLE')
     && env.CAIRN_DEFAULT_BUILD_JOBS && env.CARGO_BUILD_JOBS === env.CAIRN_DEFAULT_BUILD_JOBS) {
     env.CARGO_BUILD_JOBS = env.MBX_SCHEDULER_CPUS
   }
