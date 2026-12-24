@@ -87,7 +87,7 @@ function mark(item: FilItem): { icon: IconName, tone: string, label: string } {
     return { icon: CircleCheck, tone: 'text-success', label: 'Finished' }
   return item.kind === 'unread'
     ? { icon: Clock, tone: 'text-muted', label: item.subtitle }
-    : { icon: Circle, tone: 'text-muted', label: 'Stopped' }
+    : { icon: Circle, tone: 'text-muted', label: item.untouched ? 'Not started' : 'Stopped' }
 }
 
 /** The Fil already lists every conversation: it opens filtered on this agent. */

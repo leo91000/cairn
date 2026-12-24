@@ -1733,7 +1733,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
           <p v-else-if="errorCount">
             Fix {{ errorCount === 1 ? 'this' : 'these' }} before saving:
             <template v-for="(message, key, index) in fieldErrors" :key="key">
-              <button type="button" class="font-semibold underline phone:min-h-11" @click="showError(key)">
+              <button type="button" class="rounded font-semibold underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-canvas phone:min-h-11" @click="showError(key)">
                 {{ errorTitle(key) }}
               </button><template v-if="index < errorCount - 1">
                 ,

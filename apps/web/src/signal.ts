@@ -72,6 +72,8 @@ export interface FilItem {
   }
   /** It finished as expected: its row shows no status label, only a quiet mark. */
   finished?: boolean
+  /** Created without any message sent yet. */
+  untouched?: boolean
 }
 export interface Fil {
   forYou: FilItem[]
@@ -242,6 +244,7 @@ export function filOf(
         ...base,
         kind: 'recent',
         finished: chat.status === 'succeeded',
+        ...(chat.status === 'idle' ? { untouched: true } : {}),
         subtitle: chat.status === 'succeeded' ? 'Finished' : [chat.agentName, chat.projectName].filter(Boolean).join(' · '),
       })
     }
