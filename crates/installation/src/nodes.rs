@@ -1299,6 +1299,7 @@ struct Expectations {
     data_root: String,
     image: Option<String>,
     lease_ms: u64,
+    catalog_generation: u64,
 }
 
 #[derive(Serialize)]
@@ -1331,6 +1332,8 @@ struct HeartbeatReply {
     disk_growth: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     allowance_release_epoch: Option<String>,
+    /// Differs once the archive worker saw that a project's offer changed.
+    project_catalog_generation: u64,
     heartbeat_interval_ms: i64,
     disconnect_timeout_ms: i64,
 }
@@ -1360,6 +1363,7 @@ async fn heartbeat(s: &Service, input: &Input, node: &str) -> Result<Value> {
         data_root: s.config.data_dir.to_string_lossy().into_owned(),
         image: maintenance::release().ok().map(|release| release.image),
         lease_ms: settings::lease_ms(s).await?,
+        catalog_generation: s.archive_requests.generation(),
     };
     let body = input.body.clone();
     let reply = s
@@ -1477,6 +1481,7 @@ fn record_heartbeat(
         native_mode: node.native_mode_request.clone().unwrap_or_default(),
         disk_growth,
         allowance_release_epoch,
+        project_catalog_generation: expected.catalog_generation,
         node_id,
         accepting: node.accepting,
         slots: u64::from(node.slots()),

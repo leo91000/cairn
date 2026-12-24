@@ -130,6 +130,7 @@ async fn native_lease_uses_the_proof_captured_before_refresh_published() {
                 data_root: String::new(),
                 image: None,
                 lease_ms: 60_000,
+                catalog_generation: 0,
             };
 
             let first = record_heartbeat(db, key, &body, None, &expected, Some(&previous))??;
