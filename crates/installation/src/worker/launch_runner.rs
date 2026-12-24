@@ -320,6 +320,16 @@ impl Execution<'_> {
                 original.min(until.saturating_duration_since(Instant::now()))
             })
         };
+        // The turn was not sent. Only an idle environment has no other work to
+        // answer for, so the message can start again in a new one.
+        let from_idle = window.from_idle;
+        let refused = |message: String| {
+            if from_idle {
+                Error::unavailable(message)
+            } else {
+                Error::conflict(message)
+            }
+        };
         let record_refusal = async |prior| {
             let owner = owner.clone();
             let revision = self.admission_revision.clone();
@@ -530,8 +540,8 @@ impl Execution<'_> {
                 // controller. Lost responses still leave the dispatch uncertain.
                 if native && code == Some(RESUME_ATTACHMENTS_UNAVAILABLE) {
                     *attempted = false;
-                    return Err(Error::conflict(
-                        "Cairn could not prepare the attachments. The message was not sent.",
+                    return Err(refused(
+                        "Cairn could not prepare the attachments. The message was not sent.".into(),
                     ));
                 }
                 if native && code == Some(RESUME_DEADLINE_ELAPSED) {
@@ -648,7 +658,7 @@ impl Execution<'_> {
             // Once the request may have left the manager, a read-only relay
             // can still collect that turn during Stop without launching one.
             Ok(None | Some(Event::Accepted { .. })) => None,
-            Ok(Some(Event::Refused { message, .. })) => Some(Error::conflict(message)),
+            Ok(Some(Event::Refused { message, .. })) => Some(refused(message)),
             Ok(Some(_)) => {
                 return Err(Error::unavailable(
                     "Invalid environment continuation acknowledgement.",

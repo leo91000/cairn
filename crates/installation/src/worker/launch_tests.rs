@@ -1313,7 +1313,10 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let saved = checkpoint.snapshot().await;
         if attachment_refused {
             assert_eq!(requests.load(Ordering::SeqCst), 1);
-            assert!(result.unwrap_err().message.contains("message was not sent"));
+            let error = result.unwrap_err();
+            assert!(error.message.contains("message was not sent"));
+            // Background work can depend on this hold, so its owner decides.
+            assert!(error.is_conflict());
             assert!(launch.args.is_empty());
             assert_eq!(saved.launched_turn.as_deref(), Some("previous-message"));
             assert_eq!(saved.native_resume, None);
@@ -1932,7 +1935,7 @@ async fn verify_native_job_receipt(case: NativeJobReceipt) {
         };
         assert!(
             !execution
-                .wait_for_next_turn(&mut workspace, &mut None)
+                .wait_for_next_turn(&mut workspace, &mut ResumeWindow::default())
                 .await
                 .unwrap()
         );
@@ -2225,7 +2228,7 @@ async fn held_deadline_failure_survives_successful_physical_close() {
         };
         assert!(
             !execution
-                .wait_for_next_turn(&mut workspace, &mut None)
+                .wait_for_next_turn(&mut workspace, &mut ResumeWindow::default())
                 .await
                 .unwrap()
         );
@@ -4426,7 +4429,7 @@ async fn check_held_wait_after_save(shutdown: bool) {
         turn: String::new(),
         output_probe: None,
     };
-    let mut slot = None;
+    let mut window = ResumeWindow::default();
     let hook = save_during_fetch(service.clone(), false);
     if shutdown {
         let save = hook.take().unwrap();
@@ -4438,7 +4441,7 @@ async fn check_held_wait_after_save(shutdown: bool) {
     }
     let wait = AFTER_REVISION.scope(
         hook,
-        execution.wait_for_next_turn(&mut workspace, &mut slot),
+        execution.wait_for_next_turn(&mut workspace, &mut window),
     );
     tokio::select! {
         result = wait => {

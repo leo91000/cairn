@@ -5,12 +5,12 @@ use crate::{
     accounts::{Account, AccountState},
     attempt_fixture::DbAttemptFixture,
     authorization::Authorization,
-    background_jobs::protocol::{DiskActivity, Event, Request},
+    background_jobs::protocol::{self, DiskActivity, Event, Request},
     environment_expiration::Expiration,
     node_fixture::DbNodeFixture,
     plugins::run_credentials::RunCredentials,
 };
-use axum::{Json, Router, http::StatusCode, routing::post};
+use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
 use cairn_contracts::EnvironmentExpirationCause as Cause;
 use std::sync::{
     Mutex,
@@ -28,6 +28,14 @@ enum Disk {
     Refused,
 }
 
+/// How the environment answers the turn sent to it after the idle period.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TurnReply {
+    Accepted,
+    Refused,
+    AttachmentsUnavailable,
+}
+
 /// What the fake controller received and how it answers.
 #[derive(Default)]
 struct Controller {
@@ -39,6 +47,9 @@ struct Controller {
     /// Finish the turn as the ordinary outer fence does after the hold.
     fences: AtomicBool,
     disk: Mutex<Disk>,
+    /// Send the turn when the environment is reused, and answer it so.
+    turn: Mutex<Option<TurnReply>>,
+    turns: Mutex<usize>,
     activity: Mutex<usize>,
     /// Holds activity replies back while a test owns it.
     replies: tokio::sync::Mutex<()>,
@@ -79,12 +90,12 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
         post(move |Json(request): Json<Request>| {
             let state = state.clone();
             async move {
-                match request {
+                let reply: std::result::Result<Json<Event>, StatusCode> = match request {
                     Request::Close { request_id } => {
                         state.closed.store(true, Ordering::SeqCst);
                         if state.close_fails.load(Ordering::SeqCst) {
                             let request_id = crate::config::id();
-                            return Ok(Json(Event::Accepted { request_id }));
+                            return Json(Event::Accepted { request_id }).into_response();
                         }
                         Ok(Json(Event::Accepted { request_id }))
                     }
@@ -104,9 +115,32 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
                             }),
                         }))
                     }
-                    _ => panic!("an idle environment only answers activity and closure"),
-                }
+                    Request::ResumeTurn { request_id, .. } => {
+                        *state.turns.lock().unwrap() += 1;
+                        let reply = *state.turn.lock().unwrap();
+                        Ok(match reply.expect("this test sends no turn") {
+                            TurnReply::Accepted => Json(Event::Accepted { request_id }),
+                            TurnReply::Refused => Json(Event::Refused {
+                                request_id,
+                                message: "The turn could not be prepared.".into(),
+                            }),
+                            TurnReply::AttachmentsUnavailable => {
+                                let code = protocol::RESUME_ATTACHMENTS_UNAVAILABLE;
+                                let body = Json(json!({ "code": code }));
+                                return (StatusCode::BAD_GATEWAY, body).into_response();
+                            }
+                        })
+                    }
+                    _ => panic!("unexpected request to an idle environment"),
+                };
+                reply.into_response()
             }
+        }),
+    );
+    let router = router.route(
+        &format!("/internal/execution/{node}/runs/{attempt}/resume-clock"),
+        axum::routing::get(|| async {
+            Json(json!({ "bootMs": 1_000, "bootId": crate::config::id() }))
         }),
     );
     let (state, closing) = (controller.clone(), attempt.clone());
@@ -143,6 +177,7 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
     saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
     saved.completed = Some(true);
     saved.launched = Some(true);
+    saved.launched_turn = Some("first".into());
     saved.runner_id = Some(Some(attempt.clone()));
     saved.node_id = Some(Some(node.clone()));
     saved.held_environment = Some(HeldEnvironment {
@@ -273,12 +308,29 @@ impl Fixture {
             .lock()
             .await
             .insert(self.id(), self.cancel.clone());
-        let mut slot = None;
+        let mut window = ResumeWindow::default();
         let owner = async {
             let resumed = execution
-                .wait_for_next_turn(&mut workspace, &mut slot)
+                .wait_for_next_turn(&mut workspace, &mut window)
                 .await
                 .unwrap();
+            if resumed && self.controller.turn.lock().unwrap().is_some() {
+                let sent = self
+                    .send_turn(&mut execution, &mut workspace, &mut window)
+                    .await;
+                if let Err(error) = sent {
+                    // The worker records what its launch reported.
+                    crate::worker::execution::record_failure_fixture(
+                        &self.service,
+                        &self.checkpoint,
+                        &self.cancel,
+                        &error,
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
             if self.controller.fences.load(Ordering::SeqCst) {
                 self.fence().await;
             }
@@ -290,6 +342,33 @@ impl Fixture {
         })
         .await
         .expect("the owner did not decide")
+    }
+
+    async fn send_turn(
+        &self,
+        execution: &mut Execution<'_>,
+        workspace: &mut Workspace,
+        window: &mut ResumeWindow,
+    ) -> Result<()> {
+        let plan = nodes::workspace::runner_plan_path(&self.service, &self.attempt);
+        tokio::fs::create_dir_all(plan.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&plan, br#"{"backend":"native"}"#)
+            .await
+            .unwrap();
+        execution.turn = crate::config::id();
+        let mut launch = Launch {
+            delivery: None,
+            native: None,
+            binary: String::new(),
+            args: Vec::new(),
+            prompt: String::new(),
+            wait_input: None,
+        };
+        execution
+            .resume_environment(workspace, json!({}), &mut launch, window)
+            .await
     }
 
     /// What the worker does with every execution its launch leaves behind.
@@ -456,6 +535,47 @@ async fn a_close_follow_up_reuses_the_environment_for_both_engines() {
             fixture.service.worker.held.lock().await.is_empty(),
             "a running turn counts as provider work again"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_turn_the_environment_refuses_starts_again_in_a_new_one() {
+    for reply in [
+        TurnReply::Accepted,
+        TurnReply::Refused,
+        TurnReply::AttachmentsUnavailable,
+    ] {
+        let fixture = fixture(Provider::Codex, WINDOW).await;
+        *fixture.controller.turn.lock().unwrap() = Some(reply);
+        let resumed = fixture
+            .hold(async {
+                fixture.idle().await;
+                fixture.follow_up(|_| {}).await;
+            })
+            .await;
+        assert!(resumed, "{reply:?}");
+        assert_eq!(*fixture.controller.turns.lock().unwrap(), 1, "{reply:?}");
+        let saved = fixture.checkpoint.snapshot().await;
+        if reply == TurnReply::Accepted {
+            assert_eq!(fixture.status().await, RunStatus::Running);
+            assert_eq!(saved.launched_turn.as_deref(), Some("second"));
+            continue;
+        }
+        // The engine never received the message, so an ordinary start sends it.
+        assert_ne!(saved.launched_turn.as_deref(), Some("second"), "{reply:?}");
+        assert_eq!(saved.turn_pending, Some(true), "{reply:?}");
+        assert!(saved.settled().is_none(), "{reply:?}");
+        let run = fixture
+            .service
+            .store
+            .run_state(&fixture.id())
+            .await
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Queued, "{reply:?}");
+        assert!(run.recovery_pending, "{reply:?}");
+        fixture.assert_no_error().await;
+        fixture.fence().await;
+        assert_eq!(fixture.status().await, RunStatus::Queued, "{reply:?}");
     }
 }
 

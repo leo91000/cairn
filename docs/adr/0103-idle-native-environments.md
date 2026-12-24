@@ -56,8 +56,10 @@ time limit it was sent with. The engine has not received that message, so this
 cannot run it twice. If the old environment is still writing its disk, the
 message waits for those files instead of failing. It fails only if the node
 cannot confirm that the finished turn's files were flushed, as any next message
-would. Once the environment accepts the message, the ordinary rules of a held
-turn apply.
+would. If the environment refuses the message before its engine starts, for
+example because an attachment could not be transferred, the message is retried
+in a new environment, within the usual recovery limit. Once the environment
+accepts the message, the ordinary rules of a held turn apply.
 
 Delegated tasks and agents with a time limit keep no idle environment. A limit
 applies to one turn while the environment has one fixed deadline. For the same

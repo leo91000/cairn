@@ -143,9 +143,7 @@ async fn execute_inner(
                         ..ResumeWindow::default()
                     };
                     replacing_account = false;
-                    if !Box::pin(execution.wait_for_next_turn(&mut workspace, &mut window.native))
-                        .await?
-                    {
+                    if !Box::pin(execution.wait_for_next_turn(&mut workspace, &mut window)).await? {
                         return Ok(());
                     }
                     resume = execution.resume_session(&workspace).await?;
@@ -307,6 +305,9 @@ struct ResumeWindow {
     clock: Option<(nodes::disk_capacity::PoolStamp, tokio::time::Instant)>,
     quota_cutoff: Option<u64>,
     quota_deadline: Option<tokio::time::Instant>,
+    /// The turn took an idle environment. Nothing else runs there, so a refusal
+    /// before its engine starts leaves the message to an ordinary start.
+    from_idle: bool,
 }
 
 #[derive(Clone)]
@@ -1679,9 +1680,10 @@ impl Execution<'_> {
     async fn wait_for_next_turn(
         &mut self,
         workspace: &mut Workspace,
-        slot: &mut Option<NativeTurn>,
+        window: &mut ResumeWindow,
     ) -> Result<bool> {
         let s = self.s;
+        let slot = &mut window.native;
         let saved = self.checkpoint.snapshot().await;
         let native = saved.native_execution(self.run);
         let held = saved
@@ -1901,6 +1903,7 @@ impl Execution<'_> {
                     if expired() {
                         return Ok(HeldTurn::Expired);
                     }
+                    window.from_idle = resting.is_some();
                     self.end_rest(&mut resting, &hold, "reused").await?;
                     self.retained = true;
                     return Ok(HeldTurn::Resume);
