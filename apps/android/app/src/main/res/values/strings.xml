@@ -1,1 +1,5 @@
-<resources><string name="app_name">Cairn</string></resources>
+<resources>
+    <string name="app_name">Cairn</string>
+    <string name="widget_ask_label">Demander à Cairn</string>
+    <string name="widget_ask_description">Commencer une conversation en un geste.</string>
+</resources>

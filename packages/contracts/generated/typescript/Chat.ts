@@ -24,6 +24,10 @@ export interface Chat {
    * Resolved selection for the next implicit message, including changed defaults.
    */
   nextSelection?: CodingAgentPreferences
+  /**
+   * A Stop holds the answers still queued: unlike others, they start nothing while paused.
+   */
+  answersHeld?: boolean
   slug: string
   revision: string
   title: string

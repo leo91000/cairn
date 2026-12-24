@@ -442,6 +442,14 @@ internal fun waitStatus(wakeup: ChatWakeup, now: Long = System.currentTimeMillis
         else -> "Reprise dans ${timeLeft(wakeup.wakeAt - now)}"
     }
 
+/** [waitStatus] for a text that stays as it is until something changes, such as a notification. */
+internal fun waitDeadline(wakeup: ChatWakeup, now: Long = System.currentTimeMillis()): String =
+    when {
+        waitDue(wakeup, now) -> "Reprise imminente"
+        wakeup.condition != null -> "Résultat attendu avant ${wakeTime(wakeup.wakeAt, now)}"
+        else -> "Reprise prévue à ${wakeTime(wakeup.wakeAt, now)}"
+    }
+
 /** Marker for an immediate wake-up. */
 
 /** A plugin's words for a result, when it gave a title. */

@@ -114,7 +114,7 @@ fn unshare_artifacts(db: &Db<'_>, run: &str) -> Result<()> {
 /// Drops pending push notifications and MCP grants tied to the conversation.
 fn revoke_chat_access(db: &Db<'_>, id: &str) -> Result<()> {
     db.revoke_mcp_run(id)?;
-    for prefix in ["push-outbox:"] {
+    for prefix in ["push-outbox:", "turn-notice:"] {
         for (key, value) in db.keys(prefix)? {
             if value["chatId"] == id || value["runId"] == id {
                 db.delete(&key)?;

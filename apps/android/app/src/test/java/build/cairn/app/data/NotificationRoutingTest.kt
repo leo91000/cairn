@@ -1,7 +1,9 @@
 package build.cairn.app.data
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import build.cairn.app.system.newChatIntent
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -45,5 +47,23 @@ class NotificationRoutingTest {
             notificationTarget(Intent("build.cairn.app.OPEN_CHAT").putExtra("chat", "invalid")),
         )
         assertNull(notificationTarget(Intent(Intent.ACTION_SEND)))
+    }
+
+    @Test
+    fun newConversationIntentsNameTheirSourceAndAgent() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<Context>()
+        assertEquals(
+            NEW_CHAT_TARGET + "widget/",
+            notificationTarget(newChatIntent(context, "widget")),
+        )
+        assertEquals(
+            NEW_CHAT_TARGET + "shortcut/" + id,
+            notificationTarget(newChatIntent(context, "shortcut", "scope", "account", id)),
+        )
+        // Any app may call the activity: only an identifier goes further.
+        assertEquals(
+            NEW_CHAT_TARGET + "shortcut/",
+            notificationTarget(newChatIntent(context, "../x", agent = "../rules")),
+        )
     }
 }

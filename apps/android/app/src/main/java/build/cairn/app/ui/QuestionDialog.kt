@@ -267,6 +267,7 @@ internal fun QuestionDialog(
                                     mapOf(
                                         "question_count" to question.fields.size,
                                         "has_comment" to answers.values.any { it.isNotBlank() },
+                                        "source" to "conversation",
                                     ),
                                 )
                                 answers = emptyMap()
