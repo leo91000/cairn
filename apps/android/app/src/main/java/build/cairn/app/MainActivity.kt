@@ -43,7 +43,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         // After process death the system redelivers the launch intent, whose share may already
         // have been consumed; the share still waiting at that point is in the saved state.
-        receive(intent, launched = savedInstanceState == null)
+        // Reopened from Recents after Back closed it, the task starts again from that intent too.
+        val replayed = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        receive(intent, launched = savedInstanceState == null && !replayed)
         savedInstanceState?.let(::restoreShare)
         setContent {
             val vm: CairnViewModel = viewModel()

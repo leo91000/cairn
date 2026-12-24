@@ -15,6 +15,7 @@ import build.cairn.app.system.SharedContent
 import build.cairn.app.system.newChatIntent
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -106,6 +107,17 @@ class MainActivityShareTest {
         val restored = Robolectric.buildActivity(MainActivity::class.java, launch).setup(saved)
         assertEquals("", restored.get().pending("targetChat"))
         restored.pause().stop().destroy()
+
+        // Closed with Back, then reopened from Recents: no saved state, the same intent.
+        val share = Intent(Intent.ACTION_SEND).setType("text/plain")
+        share.putExtra(Intent.EXTRA_TEXT, "Déjà envoyé")
+        for (used in listOf(launch, share)) {
+            val history = Intent(used).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+            val reopened = Robolectric.buildActivity(MainActivity::class.java, history).setup()
+            assertEquals("", reopened.get().pending("targetChat"))
+            assertNull(reopened.get().pending("shared"))
+            reopened.pause().stop().destroy()
+        }
     }
 
     private fun MainActivity.pendingShare(): String = pending("sharedUrl")

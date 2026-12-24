@@ -225,6 +225,23 @@ class QuestionReplyTest {
     }
 
     @Test
+    fun `turning pushes off keeps an unsent answer and opening Cairn keeps everything`() =
+        runBlocking {
+            val asking =
+                build.cairn.app.data.Chat(
+                    id = chat,
+                    agentId = UUID.randomUUID().toString(),
+                    questions = listOf(asked(field()).copy(id = "b".repeat(64))),
+                )
+            assertTrue(ChatNotifier(context, address()).question("b".repeat(64), asking))
+            showReply(context, address(), question, "Vous aviez écrit : Rouge", unsent = "Rouge")
+            build.cairn.app.data.schedule(context, false)
+            assertEquals(2, manager.activeNotifications.size)
+            build.cairn.app.data.NotificationPreferences(context).setEnabled(false)
+            assertEquals("Vous aviez écrit : Rouge", shownText())
+        }
+
+    @Test
     fun `settling one question leaves another in place`() = runBlocking {
         val other = "b".repeat(64)
         val asking =

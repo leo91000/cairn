@@ -1245,6 +1245,7 @@ internal constructor(
         // Before the notifications are cleared: neither may add one while the session closes.
         FollowService.stop(getApplication())
         cancelQuestionReplies(getApplication())
+        NotificationManagerCompat.from(getApplication()).cancelAll()
         transitionScope(scheduleNotifications = false)
         try {
             try {

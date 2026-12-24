@@ -1,6 +1,7 @@
 package build.cairn.app.data
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,6 +14,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.work.WorkManager
+import build.cairn.app.system.UNSENT_REPLY
 import java.util.UUID
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -81,6 +83,7 @@ class NotificationPreferences(private val context: Context) {
             it[nativeRegistrationRevisionKey] = UUID.randomUUID().toString()
         }
         schedule(context, value)
+        if (!value) clearNotifications(context)
     }
 
     internal suspend fun requireNativeReenrollment(expectedRevision: String?) {
@@ -135,9 +138,14 @@ fun notificationsAllowed(context: Context): Boolean =
 
 fun schedule(context: Context, enabled: Boolean) {
     val manager = WorkManager.getInstance(context)
-    if (enabled) enqueueNativeDevice(context)
-    else {
-        manager.cancelUniqueWork("cairn-native-device")
-        NotificationManagerCompat.from(context).cancelAll()
-    }
+    // Runs at every opening: with pushes off, a followed conversation still has things to say.
+    if (enabled) enqueueNativeDevice(context) else manager.cancelUniqueWork("cairn-native-device")
+}
+
+/** The person turned notifications off. A typed answer that could not leave stays readable. */
+private fun clearNotifications(context: Context) {
+    val manager = context.getSystemService(NotificationManager::class.java)
+    manager.activeNotifications
+        .filterNot { it.notification.extras.getBoolean(UNSENT_REPLY) }
+        .forEach { manager.cancel(it.tag, it.id) }
 }
