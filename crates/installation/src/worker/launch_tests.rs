@@ -3562,6 +3562,14 @@ async fn a_native_turn_offers_the_graphics_card_of_the_node_it_was_placed_on() {
         let placement = json!({
             "nodeId": node, "nativeMode": { "mode": "protected", "generation": null },
         });
+        workspace.prepared["backend"] = "firecracker".into();
+        execution
+            .write_runner_plan(&workspace, &runner, &placement, None, chat.clone(), &launch)
+            .await
+            .unwrap();
+        assert!(!offered().await, "a VM has no graphics card");
+
+        workspace.prepared["backend"] = "native".into();
         execution
             .write_runner_plan(&workspace, &runner, &placement, None, chat.clone(), &launch)
             .await
