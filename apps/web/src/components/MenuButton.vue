@@ -233,6 +233,7 @@ defineExpose({ show, hide, trigger })
     <slot name="trigger" :open="open" />
   </button>
   <Teleport to="body" :disabled="!teleport">
+    <!-- Its button can float in a layer that lets presses through: the menu takes its own. -->
     <!-- A header (what the menu is about) sits beside the menu, which may own only its items. -->
     <div
       ref="menu"
@@ -240,7 +241,7 @@ defineExpose({ show, hide, trigger })
       :data-menu-trigger="`${id}-trigger`"
       tabindex="-1"
       :style="{ width: `${width}px`, ...position }"
-      class="fixed inset-auto m-0 overflow-y-auto overscroll-contain rounded-xl border border-line bg-raised p-1.5 text-ink shadow-[0_9px_25px_#0003] outline-none"
+      class="pointer-events-auto fixed inset-auto m-0 overflow-y-auto overscroll-contain rounded-xl border border-line bg-raised p-1.5 text-ink shadow-[0_9px_25px_#0003] outline-none"
       @keydown="menuKeydown"
       @click.stop
     >

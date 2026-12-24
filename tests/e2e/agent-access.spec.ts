@@ -341,6 +341,58 @@ isolatedWorkspaceTest('nothing an Agent page opens or focuses stays behind its f
   }
 })
 
+isolatedWorkspaceTest('the menu of an agent page answers the pointer', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Menu agent' })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  const more = page.getByRole('button', { name: 'More for Menu agent', exact: true })
+  for (const { width, height } of [{ width: 390, height: 700 }, { width: 1280, height: 800 }]) {
+    await page.setViewportSize({ width, height })
+    await more.click()
+    await page.getByRole('menuitem', { name: 'Rules for this agent', exact: true }).click()
+    await expect(page).toHaveURL(new RegExp(`/rules\\?agent=${agent.id}$`))
+    await page.goBack()
+  }
+
+  await more.click()
+  await page.getByRole('menuitem', { name: 'Delete Menu agent', exact: true }).click()
+  await page.getByRole('dialog', { name: 'Delete Menu agent?' }).getByRole('button', { name: 'Delete agent', exact: true }).click()
+  await expect(page).toHaveURL(workspacePath('/agents'))
+  await expect(page.getByRole('main').getByRole('link', { name: 'Menu agent', exact: true })).toHaveCount(0)
+})
+
+isolatedWorkspaceTest('words typed while an agent is being saved stay in its draft', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Fast typist' })
+  await useRelayForHttpMocks(page)
+  const release = Promise.withResolvers<void>()
+  const saving = Promise.withResolvers<void>()
+  await page.route(`**/api/agents/${agent.id}`, async (route) => {
+    if (route.request().method() === 'PUT') {
+      saving.resolve()
+      await release.promise
+    }
+
+    await route.continue()
+  })
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=settings`))
+  await authenticateWorkspace(page)
+  const instructions = page.getByLabel('Instructions', { exact: true })
+  await instructions.click()
+  await page.keyboard.type('First line.')
+  await page.keyboard.press('Control+s')
+  await saving.promise
+  await page.keyboard.type(' Second line.')
+  release.resolve()
+
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  await expect(page.getByText('Agent saved', { exact: true })).toBeVisible()
+  await expect(instructions).toHaveValue('First line. Second line.')
+  await expect(bar).toContainText('1 change not saved')
+  await page.keyboard.press('Control+s')
+  await expect(bar).toHaveCount(0)
+  expect((await workspace.api(`/api/agents/${agent.id}`)).instructions).toBe('First line. Second line.')
+})
+
 isolatedWorkspaceTest('a link to a section shows it below the floating controls, and a tab chosen from it keeps the focus', async ({ page, workspace }) => {
   // A list taller than a phone, whose choices come below its title.
   for (let index = 0; index < 12; index++)

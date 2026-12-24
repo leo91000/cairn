@@ -940,6 +940,16 @@ async function agentRequest<T>(options: RequestInit, replaying: boolean, createB
 }
 
 async function commit(reapprove: string[]) {
+  // What is typed while the save is on its way stays in the draft, as a change not saved yet.
+  let submitted: AgentDraft = JSON.parse(JSON.stringify(draft.value))
+
+  function adopt(found: Agent) {
+    const next = draftOf(found)
+    draft.value = rebaseDraft(submitted, draft.value, next)
+    saved.value = next
+    submitted = draftOf(found)
+  }
+
   const nativeNodes = review.value?.nativeNodes ?? []
   busy.value = true
   serverError.value = ''
@@ -991,8 +1001,7 @@ async function commit(reapprove: string[]) {
     }
 
     agent.value = result
-    saved.value = draftOf(result)
-    draft.value = draftOf(result)
+    adopt(result)
     if (grantsChanged.value) {
       const updated = await replaceAgentPluginGrants(api, {
         agentId: result.id,
@@ -1033,8 +1042,7 @@ async function commit(reapprove: string[]) {
   // The saved profile and its revision advance now. A created agent stays on this draft until the
   // workspace is reloaded too: retrying then updates the same agent instead of creating another one.
   agent.value = result
-  saved.value = draftOf(result)
-  draft.value = draftOf(result)
+  adopt(result)
   fieldErrors.value = {}
   attempted.value = false
 
@@ -1220,7 +1228,7 @@ const barPrimary = `${barButton} bg-canvas text-ink`
 const pill = 'press pointer-events-auto inline-flex h-9 items-center justify-center gap-2 rounded-full border border-line bg-surface text-[13px] font-semibold text-ink shadow-card hover:bg-raised focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:h-11'
 const tabs = computed(() => [
   ...(isNew.value ? [] : [{ tab: 'activity' as const, label: 'Activity', query: {} }]),
-  ...(isNew.value ? [{ tab: 'settings' as const, label: 'Settings', query: { section: 'identity' } }] : []),
+  ...(isNew.value ? [{ tab: 'settings' as const, label: 'Settings', query: { tab: 'settings' } }] : []),
   { tab: 'access' as const, label: 'Access', query: { tab: 'access' } },
   ...(isNew.value ? [] : [{ tab: 'settings' as const, label: 'Settings', query: { tab: 'settings' } }]),
 ].map(item => ({
@@ -1617,6 +1625,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             <template v-for="part in isNew ? ['name', 'instructions'] : ['instructions', 'name']" :key="part">
               <label v-if="part === 'instructions'"><span :class="{ 'sr-only': !isNew }">Instructions</span><textarea
                 v-model="draft.instructions"
+                :readonly="busy && isNew"
                 rows="9"
                 class="max-h-[60vh] min-h-[min(236px,50vh)] rounded-[18px]! px-5! py-4.5! text-[14.5px]! leading-relaxed! field-sizing-content"
                 placeholder="Conventions, responsibilities, or checks this agent should always follow."
@@ -1624,6 +1633,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               <template v-else>
                 <label>Name<input
                   v-model="draft.name"
+                  :readonly="busy && isNew"
                   required
                   maxlength="100"
                   placeholder="e.g. Release engineer"
@@ -1632,6 +1642,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 ></label>
                 <label>Description<textarea
                   v-model="draft.description"
+                  :readonly="busy && isNew"
                   rows="2"
                   maxlength="500"
                   placeholder="A short reminder of what this is for."
