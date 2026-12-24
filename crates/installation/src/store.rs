@@ -38,7 +38,7 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-pub(crate) const DATABASE_VERSION: i64 = 49;
+pub(crate) const DATABASE_VERSION: i64 = 50;
 
 /// Connections that take their next job from one queue. A slow read occupies
 /// only its own connection: the next job goes to whichever is free.
@@ -126,6 +126,17 @@ impl Store {
                 && !tx
                     .prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")?
                     .exists([])?;
+            // The steps below read nodes with the current columns.
+            if version != 0 && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('nodes') WHERE name='browser_gpu_disabled')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+                tx.execute_batch(
+                    "ALTER TABLE nodes ADD COLUMN browser_gpu_disabled INTEGER NOT NULL DEFAULT 0 CHECK(browser_gpu_disabled IN (0,1))",
+                )?;
+            }
+
             if empty {
                 tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,kind TEXT NOT NULL,data TEXT NOT NULL,updated_at INTEGER NOT NULL);

@@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class NodeConfiguration(
     val accepting: Boolean,
+    val browserGpuDisabled: Boolean? = null,
     val confirmNativeAdministration: Boolean = false,
     val limits: NodeResources,
     val name: String,
