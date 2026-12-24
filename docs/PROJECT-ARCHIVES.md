@@ -2,16 +2,18 @@
 
 Native conversations can initialize their private ext4 filesystem from a cached
 ZIP.
-The manager checks remote project branches every minute. Background builds
+The manager checks remote project branches every minute, and a GitHub push
+[prepares its project sooner](#preparing-a-pushed-revision). Background builds
 can replace obsolete versions but never evict a current project ZIP to warm a
 different project. When a complete archive cannot fit, the manager retains its
 descriptor as a size estimate. It retries when space opens up or the revision,
 origin or project key changes. If encoding hits a hard limit, the worker
 remembers that version until the remote changes or the worker restarts.
 Only resident ZIPs enter the catalog. Foreground
-requests can still evict other projects to meet demand. Nodes learn about
-complete, authorized versions through their existing heartbeat and preload them
-over their authenticated outbound connection. This is background distribution,
+requests can still evict other projects to meet demand. Nodes read the complete
+versions they are authorized to hold every 30 seconds, and as soon as a heartbeat
+reply shows a new `projectCatalogGeneration`. They preload them over their
+authenticated outbound connection. This is background distribution,
 not a new inbound port or an agent-visible filesystem share.
 
 Each version identifies the registered project configuration, source commit,
@@ -54,6 +56,39 @@ budget admission, but yield within the same interval when any foreground waiter
 appears. The priority locks are visible across the connector and controller
 processes. Cancellation discards the incomplete download before releasing its
 locks. Heartbeat and lease renewal do not await downloads.
+
+## Preparing a pushed revision
+
+A signed `push` accepted from [a watched GitHub repository](PLUGINS.md) asks the
+manager to look at the registered projects whose origin and base branch it names.
+Other branches, tags, repositories, local projects, stale webhook configurations
+and repeated delivery IDs ask nothing.
+
+The event only says that a remote may have moved. Its commit IDs are not used. The
+manager resolves the branch itself, with the credentials the project's agents have
+at that time, so a late or reordered delivery cannot bring back an older commit.
+This also applies to the archive built: before publishing, the manager asks the
+remote again and reads the project, its agents and their credentials again. If the
+branch, origin, configuration or access changed during the build, the build is
+discarded and the project is looked at once more. Capacity, eviction and node
+authorization are those of every background build.
+
+One worker serves these requests and the minute's pass, one project at a time.
+Requests go first, but a running pass keeps every other turn. Pushes that arrive
+while a project waits join its request. After each answer the project rests for
+three times what the work took, from 5 seconds to 1 minute, and for 1 minute when
+the archive was too large or had no room. A branch that moves faster than its
+archive can be built has no prepared version until it settles.
+
+Requests stay in memory. A restart, a lost delivery or an installation without
+webhooks waits for the next pass. The `project_archive_refresh` event of the
+`cairn_performance` target reports each publication, whether a request or a pass
+caused it, the time it waited and the time it took.
+
+`crates/installation/tests/project_archive_push.rs` holds the measurements, which
+run signed deliveries through the production route, worker and Git commands against
+a local remote: `measure_push_to_ready`, `measure_push_burst` and
+`measure_start_after_push`.
 
 ## Starting without a manager checkout
 

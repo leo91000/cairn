@@ -411,6 +411,7 @@ async fn heartbeat(
     let controller = super::local_client()?;
     let budget_error_value = std::sync::Arc::new(tokio::sync::Mutex::new(Value::Null));
     let (configuration, desired) = tokio::sync::watch::channel(None);
+    let catalog_changed = std::sync::Arc::new(tokio::sync::Notify::new());
     let mut background = tokio::task::JoinSet::new();
     background.spawn(configure_controller(
         controller.clone(),
@@ -422,8 +423,10 @@ async fn heartbeat(
         client.clone(),
         origin.clone(),
         identity.token.clone(),
+        catalog_changed.clone(),
         stop.clone(),
     ));
+    let mut catalog_generation = Value::Null;
     let mut last_report = 0;
     let mut supervisor_warning = false;
     let mut allowance_release_ack: Option<AllowanceReleaseAck> = None;
@@ -484,6 +487,11 @@ async fn heartbeat(
                     .json()
                     .await
                     .map_err(|_| Error::bad("Invalid master heartbeat."))?;
+                let generation = &value["projectCatalogGeneration"];
+                if !generation.is_null() && *generation != catalog_generation {
+                    catalog_generation = generation.clone();
+                    catalog_changed.notify_one();
+                }
                 let epoch = value["allowanceReleaseEpoch"].as_str();
                 if allowance_release_ack.as_ref().map(|ack| ack.epoch.as_str()) != epoch {
                     // A controller report may already be cached. The manager
@@ -660,6 +668,7 @@ async fn warm_archives(
     client: reqwest::Client,
     origin: url::Url,
     token: String,
+    catalog_changed: std::sync::Arc<tokio::sync::Notify>,
     stop: CancellationToken,
 ) {
     loop {
@@ -704,6 +713,7 @@ async fn warm_archives(
         }
         tokio::select! {
             () = stop.cancelled() => return,
+            () = catalog_changed.notified() => {},
             () = tokio::time::sleep(Duration::from_secs(30)) => {}
         }
     }
