@@ -172,6 +172,9 @@ echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"compiler":{"bypass":{"in
 
     expect(cargo('check', { CARGO_BUILD_JOBS: '1' })).toContain('jobs=1')
     expect(cargo('build', { CAIRN_CARGO_UNCACHED: '1' })).toBe('plain')
+    expect(cargo('build', { RUSTFLAGS: '--print=link-args' })).toBe('plain')
+    expect(cargo('build', { CARGO_ENCODED_RUSTFLAGS: '--print\u001Fnative-static-libs' })).toBe('plain')
+    expect(cargo(['rustc', '--', '--print', 'link-args'])).toBe('plain')
     expect(stats()).toContain('6/8 cache hits (75.0%), 4 not looked up')
     expect(stats()).toContain('2.0 MiB downloaded, 0 remote failures')
     expect(stats()).toContain('5.0s estimated compiler work avoided')
@@ -182,6 +185,14 @@ echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"compiler":{"bypass":{"in
     delete env.CAIRN_BUILD_CACHE
     const bypass = args => execFileSync('bash', [guard, ...args], { ...options, env }).trim()
     expect(bypass(['/bin/echo', '--crate-name', 'x', '--print=cfg'])).toBe('--crate-name x --print=cfg')
+    expect(bypass(['/bin/echo', '--crate-name', 'x', '--print', 'file-names'])).toBe('--crate-name x --print file-names')
+    expect(bypass(['/bin/echo', '--crate-name', 'x', '--print=link-args', '--print=file-names'])).toBe('--crate-name x --print=link-args --print=file-names')
+    for (const info of ['link-args', 'native-static-libs']) {
+      for (const flags of [['--print', info], [`--print=${info}`], [`--print=${info}=result`]]) {
+        expect(bypass(['rustc', '--crate-name', 'x', ...flags])).toContain(`reserve --cpus 1 --memory 4096MiB -- rustc --crate-name x ${flags.join(' ')}`)
+      }
+    }
+
     expect(bypass(['rustc', '--crate-name', 'x'])).toContain('reserve --cpus 1 --memory 4096MiB -- rustc --crate-name x')
     expect(bypass(['rustc', '@/tmp/cargo-argfile.test'])).toContain('reserve --cpus 1 --memory 4096MiB -- rustc @/tmp/cargo-argfile.test')
     env.CAIRN_BUILD_CACHE = JSON.stringify({ namespace, conversation })

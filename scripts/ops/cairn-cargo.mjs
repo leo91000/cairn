@@ -223,6 +223,22 @@ if (Object.hasOwn(env, 'MBX_DISABLE') && !['0', 'false'].includes(env.MBX_DISABL
 }
 
 const isolated = bin === '/usr/local/lib/cairn-mbx/bin' || ['protected', 'firecracker'].includes(policy.client)
+
+// mbx 2.5.1 treats all rustc --print requests as queries, including
+// the two modes that link a binary. Use guarded Cargo for those builds.
+function printsLinkInfo(args) {
+  return args.some((arg, i) => {
+    const info = arg === '--print' ? args[i + 1] : arg.startsWith('--print=') && arg.slice('--print='.length)
+    return info && /^(?:link-args|native-static-libs)(?:=|$)/.test(info)
+  })
+}
+
+const rustFlags = env.CARGO_ENCODED_RUSTFLAGS?.split('\u001F') ?? env.RUSTFLAGS?.split(/\s+/) ?? []
+if (!isolated && (printsLinkInfo(rustFlags) || (process.argv[2] === 'rustc' && printsLinkInfo(process.argv.slice(3))))) {
+  console.error('Cairn: using plain Cargo for compiler link information.')
+  uncached(policy)
+}
+
 const scratch = join('/tmp', `cairn-mbx-${process.getuid()}-${policy.namespace}`)
 const cache = isolated ? scratch : join(bin, '../cache', policy.namespace)
 try {

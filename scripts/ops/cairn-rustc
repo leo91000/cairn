@@ -12,13 +12,22 @@ fi
 # Cargo can move long compiler arguments into a response file. Reserve
 # conservatively without reading it or changing its contents.
 compile=false
+query=false
+print_next=false
 for arg in "$@"; do
+    if [[ $print_next = true ]]; then
+        arg="--print=$arg"
+        print_next=false
+    fi
     case "$arg" in
-        --print=*|--print) exec "$@" ;;
+        --print) print_next=true ;;
+        # These print modes still run compilation and linking.
+        --print=link-args|--print=link-args=*|--print=native-static-libs|--print=native-static-libs=*) compile=true ;;
+        --print=*) query=true ;;
         --crate-name|--crate-name=*|@?*) compile=true ;;
     esac
 done
-if [[ $compile = false ]]; then
+if [[ $query = true || $compile = false ]]; then
     exec "$@"
 fi
 
