@@ -2,22 +2,23 @@
 :root {
   color-scheme: light dark;
   --radius: 13px;
-  --dark-canvas: #0f0f14;
-  --dark-surface: #17171e;
-  --dark-raised: #1e1e26;
-  --dark-inset: #131319;
-  --dark-hover: #22222c;
+  --dark-table: #0b0b10;
+  --dark-canvas: #13131a;
+  --dark-surface: #1c1c25;
+  --dark-raised: #20202a;
+  --dark-inset: #17171f;
+  --dark-hover: #262631;
   --dark-border: #2a2a35;
-  --dark-control-border: #3a3a47;
+  --dark-control-border: #3a3a48;
   --dark-text: #f3f2f7;
   --dark-muted: #9d9bab;
   --dark-subtle: #9c9ca9;
   --dark-accent: #8db8e8;
-  --dark-danger: #ff7b5e;
+  --dark-danger: #ff8b71;
   --dark-warn: #dfc38e;
   --dark-blue: #a2cbe2;
   --dark-purple: #ceb5e5;
-  --dark-accent-surface: #21354c;
+  --dark-accent-surface: #1f3248;
   --dark-danger-surface: #3a211c;
   --dark-warn-surface: #383222;
   --dark-blue-surface: #21323c;
@@ -43,43 +44,45 @@
   --text-2xl: 24px;
   --color-ink: light-dark(#16151d, var(--dark-text));
   --color-muted: light-dark(#656271, var(--dark-muted));
-  --color-line: light-dark(#e3dfd5, var(--dark-border));
+  --color-line: light-dark(#e2ddd1, var(--dark-border));
   --color-accent: light-dark(#14365a, var(--dark-accent));
-  --color-soft: light-dark(#e4edf6, var(--dark-accent-surface));
-  --color-sidebar: light-dark(#f9f8f4, var(--dark-inset));
-  --color-canvas: light-dark(#f4f2ec, var(--dark-canvas));
+  --color-soft: light-dark(#e2ecf6, var(--dark-accent-surface));
+  /* The table carries the navigation; pages rest on it as a lighter sheet (canvas), cards on top. */
+  --color-table: light-dark(#ebe7de, var(--dark-table));
+  --color-table-hover: light-dark(#e6e1d6, #1c1c25);
+  --color-canvas: light-dark(#f7f5f0, var(--dark-canvas));
   --color-surface: light-dark(#fff, var(--dark-surface));
   --color-raised: light-dark(#fff, var(--dark-raised));
-  --color-inset: light-dark(#f9f8f4, var(--dark-inset));
+  --color-inset: light-dark(#faf9f6, var(--dark-inset));
   --color-hover: light-dark(#efece4, var(--dark-hover));
   /* Android's surfaceVariant: resting tonal containers such as the agent's action summary. */
   --color-variant: light-dark(#ece9e1, #22222b);
-  --color-control: light-dark(#cfc9bb, var(--dark-control-border));
+  --color-control: light-dark(#d3cdbf, var(--dark-control-border));
   --color-subtle: light-dark(#686473, var(--dark-subtle));
   --color-focus-ring: light-dark(#625b96, var(--dark-accent));
   --color-filled-tab-focus: #786aa8;
   --color-brand: light-dark(#14365a, #8db8e8);
-  --color-on-brand: light-dark(#ffffff, #0f0f14);
+  --color-on-brand: light-dark(#ffffff, #0d1a29);
   --color-brand-hover: light-dark(#204b78, #a4c9ee);
   --color-brand-edge: light-dark(#16151d, #346aa3);
-  /* Filled primary buttons: the pale dark-theme brand reads as disabled on a dark surface. */
-  --color-primary: light-dark(#14365a, #2f6ec7);
-  --color-on-primary: #ffffff;
-  --color-primary-hover: light-dark(#204b78, #3674cc);
-  --color-danger: light-dark(#b53d22, var(--dark-danger));
-  --color-on-danger: light-dark(#fff, var(--dark-canvas));
+  --color-primary: light-dark(#14365a, #8db8e8);
+  --color-on-primary: light-dark(#ffffff, #0d1a29);
+  --color-primary-hover: light-dark(#204b78, #a4c9ee);
+  --color-danger: light-dark(#b03a20, var(--dark-danger));
+  --color-on-danger: light-dark(#fff, #1c0d09);
   --color-danger-surface: light-dark(#fbe6df, var(--dark-danger-surface));
-  --color-warning: light-dark(#66501c, #ffdf88);
-  --color-warning-surface: light-dark(#fff0b5, #403722);
+  --color-warning: light-dark(#6b4f0e, #f1cf73);
+  --color-warning-surface: light-dark(#fbeec4, #3a3019);
   --shadow-arcade: 0 1px 2px light-dark(#16151d0d, #0006);
   --shadow-pressed: none;
   --shadow-focus: 0 0 0 3px light-dark(#cadcf0, #8db8e833);
   /* « Signal »: coral marks what needs the user, green what succeeded. */
-  --color-answer: light-dark(#7150a0, #c4b5fd);
-  --color-answer-surface: light-dark(#f0eafb, #30263f);
+  --color-answer: light-dark(#6b46a8, #c4b0f5);
+  --color-answer-surface: light-dark(#efe8fa, #2c2440);
   --color-coral: light-dark(#e2512f, #ff7b5e);
   --color-coral-soft: light-dark(#fbe6df, #3a211c);
-  --color-success: light-dark(#0c6456, #4fc7a8);
+  --color-success: light-dark(#0c6456, #58c9ab);
+  --color-success-surface: light-dark(#dff0ea, #16332c);
   /* Elevated agent rights (exclusive reservations, installation management). */
   --color-power: light-dark(#5b3d99, var(--dark-purple));
   --color-power-surface: light-dark(#f1ecfa, var(--dark-purple-surface));
@@ -87,10 +90,11 @@
   --color-claude: light-dark(#d97757, #e08a6c);
   /* Antigravity uses the Gemini mark: Google publishes no Antigravity icon. */
   --color-gemini: light-dark(#3367d6, #8ab4f8);
-  --shadow-lift: 0 10px 30px -12px light-dark(#16151d33, #000c);
+  --shadow-card: 0 1px 2px light-dark(#16151d0f, #0006);
+  --shadow-lift: 0 1px 2px light-dark(#16151d12, #0000), 0 10px 28px -14px light-dark(#16151d3a, #000c);
   --shadow-pop: 0 24px 70px -20px light-dark(#16151d55, #000);
   --color-bubble: light-dark(#16151d, #21354c);
-  --color-on-bubble: light-dark(#f4f2ec, #f3f2f7);
+  --color-on-bubble: light-dark(#f7f5f0, #f3f2f7);
 }
 
 @custom-variant phone (@media (width <= 640px));

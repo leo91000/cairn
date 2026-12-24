@@ -18,7 +18,9 @@ when there is room. Fullscreen Activity remains available at every size.
 
 Dialogs use their existing scroll container. Tool lists and skill previews grow
 inside it; editable text controls and floating select popups retain their native
-interaction. The sidebar can scroll independently from the content.
+interaction. The list beside the rail scrolls
+independently from the content; the rail only scrolls when the window is too short
+for it. The home and new-conversation pages scroll as a whole, composer included.
 
 Tailwind layout utilities in `App.vue`, `Tasks.vue`, `RunWorkspace.vue`, and
 `ActivityFeed.vue` own the shrinking viewport chain. Contextual and short-screen

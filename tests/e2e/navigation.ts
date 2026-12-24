@@ -64,8 +64,28 @@ export function sidebar(page: Page) {
   return page.getByRole('complementary', { name: 'Sidebar', exact: true })
 }
 
-/** Open the Settings mode, then one of its sections when named. */
+const railSections = ['Agents', 'Projects', 'Skills', 'Integrations', 'Nodes']
+
+/** The link to a section: beside the rail on wide screens, in the Settings screen on phones. */
+export function sectionLink(page: Page, section: string) {
+  const inSettings = page.getByRole('navigation', { name: 'Settings sections' })
+  const link = { name: section, exact: true }
+  if (!railSections.includes(section))
+    return inSettings.getByRole('link', link)
+  const beside = section === 'Agents' ? 'Workspace navigation' : 'Space sections'
+  return inSettings.or(page.getByRole('navigation', { name: beside })).getByRole('link', link)
+}
+
+/** Open one section, going through the rail's Space or the Settings when its list is not shown yet. */
 export async function openSettings(page: Page, section?: string) {
+  const rail = page.getByRole('navigation', { name: 'Workspace navigation' })
+  if (section && railSections.includes(section) && await rail.isVisible()) {
+    if (section !== 'Agents' && !await sectionLink(page, section).isVisible())
+      await rail.getByRole('link', { name: 'Space', exact: true }).click()
+    await sectionLink(page, section).click()
+    return
+  }
+
   const settingsNav = page.getByRole('navigation', { name: 'Settings sections' })
   if (!section || !await settingsNav.isVisible()) {
     const trigger = sidebar(page).getByRole('link', { name: 'Settings', exact: true }).or(page.getByRole('navigation', { name: 'Quick navigation' }).getByRole('link', { name: 'Settings', exact: true })).or(page.getByRole('button', { name: 'Back to settings', exact: true }))
@@ -74,6 +94,25 @@ export async function openSettings(page: Page, section?: string) {
 
   if (section)
     await settingsNav.getByRole('link', { name: section, exact: true }).click()
+}
+
+/** Who works and where, chosen before the first message: inside the composer on wide screens, above it on phones. */
+export async function chooseTarget(page: Page, kind: 'Agent' | 'Project', name: string) {
+  const phone = page.getByRole('group', { name: kind, exact: true }).getByRole('radio', { name, exact: true })
+  const menu = page.getByRole('button', { name: new RegExp(`^${kind}: `) })
+  await expect(phone.or(menu)).toBeVisible()
+  if (await phone.isVisible()) {
+    await phone.click()
+    return
+  }
+
+  await menu.click()
+  await page.getByRole('menu', { name: kind, exact: true }).getByRole('menuitemradio', { name, exact: true }).click()
+}
+
+export async function expectTarget(page: Page, kind: 'Agent' | 'Project', name: string) {
+  const phone = page.getByRole('group', { name: kind, exact: true }).getByRole('radio', { name, exact: true, checked: true })
+  await expect(phone.or(page.getByRole('button', { name: `${kind}: ${name}`, exact: true }))).toBeVisible()
 }
 
 /** The account menu at the foot of the sidebar, or beside the installation on phones. */

@@ -108,7 +108,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible()
     // Without an address, the beacon introduces the machine to the manager. The
     // command pins the manager's certificate, so relayed traffic stays encrypted.
-    await page.getByRole('link', { name: 'Nodes', exact: true }).click()
+    await openSettings(page, 'Nodes')
     await page.getByRole('button', { name: 'Add a machine', exact: true }).click()
     const nodeDialog = page.getByRole('dialog', { name: 'Add a machine' })
     await expect(nodeDialog).toContainText('no manager address, certificate or open port is needed')

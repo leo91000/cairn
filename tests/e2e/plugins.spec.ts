@@ -10,6 +10,7 @@ import {
   workspacePath,
 } from './fixtures'
 import { mockPluginCommand } from './mock-plugin-command'
+import { sectionLink } from './navigation'
 
 const token = `synthetic_browser_discord_token_${'x'.repeat(48)}`
 
@@ -98,7 +99,7 @@ test('Discord bots are set up through the package’s own form and keep the toke
   await signIn(page)
 
   const pluginsSection = page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'Plugins', exact: true })
-  await expect(page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Integrations', exact: true })).toHaveAttribute('aria-current', 'page')
+  await expect(sectionLink(page, 'Integrations')).toHaveAttribute('aria-current', 'page')
   await expect(pluginsSection).toHaveAttribute('aria-current', 'page')
   await expect(page.getByRole('link', { name: '1Password · Set up' })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Discord · Set up' }).getByText('Paste a token')).toBeVisible()

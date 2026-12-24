@@ -3,6 +3,7 @@ import type { Deliverable } from '../../../../packages/contracts/artifacts'
 import {
   computed,
   defineAsyncComponent,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -49,12 +50,33 @@ import Markdown from './Markdown.vue'
 import Modal from './Modal.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
-const props = defineProps<{ items: Deliverable[], initial?: string, conversationGallery?: boolean }>()
-const emit = defineEmits<{ close: [] }>()
+const props = defineProps<{
+  items: Deliverable[]
+  initial?: string
+  conversationGallery?: boolean
+  /** The window has room for a file beside the conversation, which stays usable. */
+  docked?: boolean
+}>()
+const emit = defineEmits<{ close: [], beside: [open: boolean], select: [id: string] }>()
 const ArtifactPdf = defineAsyncComponent(() => import('./ArtifactPdf.vue'))
 const dialog = ref<HTMLDialogElement>()
 const viewer = ref<HTMLElement>()
 const selected = ref(props.initial ?? '')
+// Beside the conversation, another file can be opened from there.
+watch(() => props.initial, (initial = '') => {
+  if (initial === selected.value)
+    return
+
+  selected.value = initial
+  trackOpened()
+})
+watch(selected, id => emit('select', id))
+
+function trackOpened() {
+  const item = props.items.find(item => item.id === props.initial) ?? props.items[0]
+  analytics.track('artifact_opened', item ? { kind: item.kind } : undefined)
+}
+
 const current = computed(() => props.items.find(item => item.id === selected.value))
 const latest = computed(() => latestArtifacts(props.items))
 const selecting = ref(false)
@@ -128,6 +150,16 @@ watch(strip, (element, _, cleanup) => {
 }, { flush: 'post' })
 const full = ref(false)
 const sharing = ref(false)
+// Deleted elsewhere while it was beside the conversation: it leaves without taking over the window.
+const lost = ref(false)
+const beside = computed(() => !!props.docked && (!!current.value || lost.value) && !full.value && !immersive.value)
+watch(current, (value, previous) => {
+  if (value || !previous || !selected.value || !props.docked || full.value || immersive.value)
+    return
+
+  lost.value = true
+  emit('close')
+}, { flush: 'sync' })
 
 const content = ref('')
 const error = ref('')
@@ -263,7 +295,11 @@ function shortcut(event: KeyboardEvent) {
   if ((event.target as Element).closest('input, textarea, select, video, audio, [role="combobox"], [role="listbox"]'))
     return
 
-  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+  if (event.key === 'Escape' && beside.value) {
+    // Beside the conversation the dialog is not modal, so the browser does not cancel it.
+    emit('close')
+  }
+  else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
     const target = event.target as HTMLElement
     if (latest.value.length < 2 || (target.scrollWidth > target.clientWidth && getComputedStyle(target).overflowX === 'auto'))
       return
@@ -279,15 +315,59 @@ function shortcut(event: KeyboardEvent) {
   event.preventDefault()
 }
 
+// Bars above the workspace, such as a new installation's command, push it down: the file follows.
+const workspaceTop = ref(0)
+watch(beside, (value, _, cleanup) => {
+  const workspace = document.querySelector('.shell')
+  if (!value || !workspace)
+    return
+
+  const observer = new ResizeObserver(() => workspaceTop.value = workspace.getBoundingClientRect().top)
+  observer.observe(workspace)
+  cleanup(() => observer.disconnect())
+}, { immediate: true })
+
+// The same element serves both places: a file keeps its position when it takes the whole window.
+function present() {
+  const element = dialog.value
+  if (!element)
+    return
+
+  const focused = document.activeElement
+  if (element.open)
+    element.close()
+  if (beside.value)
+    element.show()
+  else
+    element.showModal()
+  if (focused instanceof HTMLElement && element.contains(focused))
+    focused.focus({ preventScroll: true })
+  emit('beside', beside.value)
+}
+
+watch(beside, present, { flush: 'post' })
 onMounted(() => {
-  dialog.value?.showModal()
+  present()
   revealCurrent()
-  const initialItem = props.items.find(item => item.key === props.initial) ?? props.items[0]
-  analytics.track('artifact_opened', initialItem ? { kind: initialItem.kind } : undefined)
+  trackOpened()
 })
 onBeforeUnmount(() => {
+  // Beside the conversation, the focus may already be elsewhere in the workspace: leave it there.
+  const restore = !beside.value || dialog.value?.contains(document.activeElement) || document.activeElement === document.body
+  emit('beside', false)
   dialog.value?.close()
-  previousFocus?.focus()
+  if (!restore)
+    return
+  if (!beside.value) {
+    previousFocus?.focus()
+    return
+  }
+
+  // The panel the file was opened from comes back with this update.
+  void nextTick(() => {
+    if (!document.activeElement || document.activeElement === document.body)
+      previousFocus?.focus()
+  })
 })
 </script>
 
@@ -295,14 +375,17 @@ onBeforeUnmount(() => {
   <Teleport to="body">
     <dialog
       ref="dialog"
-      class="artifact-viewer fixed inset-0 m-0 h-dvh max-h-dvh w-screen max-w-full border-0 bg-canvas p-0 text-ink backdrop:bg-black/60"
-      :class="{ 'scheme-dark': media }"
+      class="artifact-viewer fixed m-0 bg-canvas p-0 text-ink backdrop:bg-black/60"
+      :class="beside
+        ? 'inset-auto right-5.5 bottom-5.5 z-20 h-auto max-h-none w-(--file-width) max-w-none overflow-hidden rounded-[20px] border border-line bg-surface shadow-pop'
+        : ['inset-0 h-dvh max-h-dvh w-screen max-w-full border-0', { 'scheme-dark': media }]"
+      :style="beside ? { top: `calc(${workspaceTop}px + var(--spacing) * 5.5)` } : undefined"
       aria-label="Deliverables viewer"
       @cancel.prevent="dismiss"
       @keydown="shortcut"
     >
       <div ref="viewer" tabindex="-1" class="flex h-full min-h-0 flex-col outline-none">
-        <header v-show="!immersive && !full" class="flex min-w-0 shrink-0 items-center gap-3 px-6 py-3 tablet:flex-wrap tablet:gap-1 phone:px-2 phone:py-2">
+        <header v-show="!immersive && !full" class="flex min-w-0 shrink-0 items-center gap-3 px-6 py-3 tablet:flex-wrap tablet:gap-1 phone:px-2 phone:py-2" :class="{ 'flex-wrap gap-1! border-b border-line px-4!': beside }">
           <button
             v-if="current"
             :class="iconButton"
@@ -319,7 +402,7 @@ onBeforeUnmount(() => {
               {{ current ? `${current.name} · ${fileSize(current.size)}` : `${latest.length} deliverables` }}
             </p>
           </div>
-          <div v-if="current && (versions.length > 1 || rendering)" class="flex shrink-0 items-center gap-2 tablet:order-last tablet:w-full">
+          <div v-if="current && (versions.length > 1 || rendering)" class="flex shrink-0 items-center gap-2 tablet:order-last tablet:w-full" :class="{ 'order-last w-full': beside }">
             <VirtualSelect
               v-if="versions.length > 1"
               v-model="selected"
@@ -433,14 +516,14 @@ onBeforeUnmount(() => {
               <button :disabled="deleting" class="rounded-lg px-4 py-2 hover:bg-hover" @click="pending = undefined">
                 Cancel
               </button>
-              <button :disabled="deleting" class="rounded-lg bg-danger px-4 py-2 text-white disabled:opacity-50" @click="confirmDelete">
+              <button :disabled="deleting" class="rounded-lg bg-danger px-4 py-2 text-on-danger disabled:opacity-50" @click="confirmDelete">
                 {{ deleting ? 'Deleting…' : 'Delete permanently' }}
               </button>
             </div>
           </div>
         </Modal>
         <p
-          v-if="state.toast"
+          v-if="state.toast && !beside"
           role="status"
           aria-live="polite"
           class="m-0! shrink-0 border-y border-line px-5 py-2 text-xs text-muted"
@@ -451,7 +534,7 @@ onBeforeUnmount(() => {
         <div
           :key="current?.id"
           class="min-h-0 flex-1 overscroll-contain"
-          :class="media && !compare ? 'overflow-hidden' : 'overflow-auto px-6 py-3 phone:px-3'"
+          :class="media && !compare ? 'overflow-hidden' : 'overflow-auto px-6 py-4 phone:px-3 phone:py-3'"
         >
           <p v-if="!latest.length" role="status" class="text-sm text-muted">
             No files remain in this conversation.
@@ -604,22 +687,34 @@ onBeforeUnmount(() => {
             </div>
           </template>
         </div>
-        <footer v-if="current && latest.length > 1" v-show="!immersive && !full" class="flex shrink-0 items-center justify-center gap-3 px-5 py-2 phone:gap-1 phone:px-1">
+        <footer
+          v-if="current && latest.length > 1"
+          v-show="!immersive && !full"
+          class="flex shrink-0 items-center justify-center gap-3 px-5 py-2 phone:gap-1 phone:px-1"
+          :class="{ 'gap-1! border-t border-line px-2!': beside }"
+        >
           <button :class="iconButton" aria-label="Previous file" @click="navigate(-1)">
             <Icon :name="ChevronLeft" />
           </button>
-          <div ref="strip" class="flex min-w-0 max-w-3xl items-center gap-3 overflow-x-auto p-1.5 [scrollbar-width:none]">
+          <div ref="strip" :class="beside ? 'flex-1 gap-2' : 'max-w-3xl gap-3'" class="flex min-w-0 items-center overflow-x-auto p-1.5 [scrollbar-width:none]">
             <button
               v-for="(file, index) in latest"
               :key="file.id"
               :aria-current="position === index"
               :aria-label="`View ${file.title}`"
               :title="file.title"
-              class="flex h-12 w-16 shrink-0 flex-col items-center justify-center overflow-hidden rounded-lg border border-line bg-raised text-muted opacity-75 hover:opacity-100 aria-current:opacity-100 aria-current:ring-2 aria-current:ring-accent aria-current:ring-offset-2 aria-current:ring-offset-canvas phone:w-12"
+              class="shrink-0"
+              :class="beside
+                ? 'flex h-8.5 max-w-44 items-center gap-2 rounded-xl border border-line bg-surface px-3 text-xs font-semibold text-ink hover:bg-hover aria-current:border-accent aria-current:bg-soft aria-current:text-accent'
+                : 'flex h-12 w-16 flex-col items-center justify-center overflow-hidden rounded-lg border border-line bg-raised text-muted opacity-75 hover:opacity-100 aria-current:opacity-100 aria-current:ring-2 aria-current:ring-accent aria-current:ring-offset-2 aria-current:ring-offset-canvas phone:w-12'"
               @click="selected = file.id"
             >
+              <template v-if="beside">
+                <Icon :name="artifactIcon(file)" :size="15" class="shrink-0" />
+                <span class="truncate">{{ file.title }}</span>
+              </template>
               <img
-                v-if="hasArtifactThumbnail(file)"
+                v-else-if="hasArtifactThumbnail(file)"
                 :src="artifactUrl(file, file.previewStatus === 'ready' ? 'preview' : undefined)"
                 alt=""
                 loading="lazy"
@@ -634,7 +729,7 @@ onBeforeUnmount(() => {
           <button :class="iconButton" aria-label="Next file" @click="navigate(1)">
             <Icon :name="ChevronRight" />
           </button>
-          <span class="shrink-0 text-xs text-muted tabular-nums phone:hidden">{{ position + 1 }} / {{ latest.length }}</span>
+          <span v-if="!beside" class="shrink-0 text-xs text-muted tabular-nums phone:hidden">{{ position + 1 }} / {{ latest.length }}</span>
         </footer>
       </div>
     </dialog>
