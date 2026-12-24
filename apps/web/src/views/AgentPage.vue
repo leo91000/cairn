@@ -52,16 +52,15 @@ import {
   issues as findIssues,
   grantablePackages,
   isolationNote,
+  machineProblem,
   mainLockedSections,
   nativeReviewNodes,
   needsReview,
   newAgentDraft,
   nodeName,
   nodesFor,
-  nodeState,
   rebaseDraft,
   reviewLines,
-  runProblem,
   sandboxOptionsFor,
   savedDraft,
   selectionSummary,
@@ -325,27 +324,12 @@ const exclusiveText = computed(() => nodesError.value
 function listed<T>(chosen: string[] | null, all: T[], key: (item: T) => string, label: (item: T | undefined, id: string) => string) {
   const ids = chosen ?? all.map(key)
   return {
-    names: ids.slice(0, NAMES).map((id): { id: string, name: string, state?: { online: boolean, label: string } } => ({ id, name: label(all.find(item => key(item) === id), id) })),
+    names: ids.slice(0, NAMES).map((id): { id: string, name: string, problem?: string } => ({ id, name: label(all.find(item => key(item) === id), id) })),
     more: Math.max(0, ids.length - NAMES),
   }
 }
 
 const unavailable = { tone: 'unavailable' as const, label: 'Unavailable' }
-
-// Green only for a machine that takes work now, as its section says.
-function machineState(id: string) {
-  const node = nodes.value.find(item => item.id === id)
-  if (!node)
-    return id === LOCAL_NODE_ID ? undefined : { online: false, label: 'Not found' }
-  if (node.status === 'revoked')
-    return { online: false, label: 'Revoked' }
-  // A machine of the other execution backend cannot run it, however ready it is.
-  if (runProblem(id, access.value, nodes.value) === 'backend')
-    return { online: false, label: 'Unavailable' }
-
-  const { state, label } = nodeState(node)
-  return { online: state === 'online', label }
-}
 
 const cards = computed(() => {
   const fixed = isMain.value
@@ -368,7 +352,7 @@ const cards = computed(() => {
       : { summary: fixed ? 'All, including future' : selectionSummary(chosen, total), ...list }),
   })
   const machines = listed(access.value.nodes, availableNodes.value, node => node.id, (node, id) => nodeName(node ?? nodes.value.find(item => item.id === id), id))
-  machines.names = machines.names.map(item => ({ ...item, state: machineState(item.id) }))
+  machines.names = machines.names.map(item => ({ ...item, problem: machineProblem(item.id, access.value, nodes.value, agent.value?.id) }))
   return [
     { icon: FolderGit2, ...resources('projects', projects, state.projects.length, listed(fixed ? null : projects, state.projects, item => item.id, item => item?.name ?? 'Removed project')) },
     { icon: BookOpen, ...resources('skills', skills, permittedSkills.value.length, listed(fixed ? null : skills, permittedSkills.value, skillKey, (_, key) => skillLabel(key, state.projects).name)) },
@@ -1267,6 +1251,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
         class="hidden! w-11 phone:inline-flex!"
         :class="[pill]"
         aria-label="Back to agents"
+        data-responsive-nav="/agents"
       >
         <Icon :name="ArrowLeft" :size="18" />
       </RouterLink>

@@ -438,7 +438,7 @@ isolatedWorkspaceTest('an agent page leads to its older work in the Fil and keep
   await expect(power).not.toBeChecked()
 })
 
-isolatedWorkspaceTest('an access card names a machine that takes no work, not only by its colour', async ({ page, workspace }) => {
+isolatedWorkspaceTest('an access card says why a machine takes no work', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const node = await enroll(page, workspace, 'gpu-box')
   const agent = workspace.service.agent({ name: 'Placed agent' })
@@ -458,7 +458,13 @@ isolatedWorkspaceTest('an access card names a machine that takes no work, not on
   // Ready, but of the other execution backend: the agent cannot run there.
   change = { accepting: true, capabilities: { backend: 'native' } }
   await page.reload()
-  await expect(card.getByText('Unavailable', { exact: true })).toBeVisible()
+  await expect(card.getByText('Other execution backend', { exact: true })).toBeVisible()
+
+  // Nothing is said of a machine without a known problem.
+  change = { accepting: true, executionReady: true }
+  await page.reload()
+  await expect(card.getByText(/^gpu-box$/)).toBeVisible()
+  await expect(card.getByText(/backend|Not accepting|Offline/)).toHaveCount(0)
 })
 
 isolatedWorkspaceTest('a failed task stands out on its agent page', async ({ page, workspace }) => {
@@ -557,6 +563,12 @@ isolatedWorkspaceTest('Agent tabs and access cards keep keyboard focus when resi
   await authenticateWorkspace(page)
   const access = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: 'Access' })
   const change = page.getByRole('button', { name: 'Change Projects', exact: true })
+  // The page's own way back is only on phones; the rail takes its focus.
+  await page.setViewportSize({ width: 390, height: 800 })
+  await page.getByRole('link', { name: 'Back to agents', exact: true }).focus()
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await expect(page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Agents', exact: true })).toBeFocused()
+
   for (const control of [access, change]) {
     await control.focus()
     for (const width of [920, 390, 1440]) {

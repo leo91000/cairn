@@ -13,6 +13,7 @@ import {
   grantableConnection,
   grantablePackages,
   issues,
+  machineProblem,
   mergeList,
   nativeReviewNodes,
   needsReview,
@@ -727,6 +728,58 @@ it('rebases every list of the agent, tool choices included', () => {
   expect(rebased.access.mcpTools).toEqual({ m1: ['echo', 'read', 'search'], m2: ['list'] })
   expect(rebased.plugins).toEqual(['staging'])
   expect(rebased.exclusiveNodes).toEqual(['gpu'])
+})
+
+it.each([
+  ['', {}],
+  ['Offline', { status: 'offline' }],
+  ['Not accepting work', { accepting: false }],
+  ['Runtime update needed', { executionReady: false }],
+  ['Not found', { revoked: true }],
+  ['Other execution backend', { capabilities: { ...gpu.capabilities, backend: 'native' } }],
+] as const)('says “%s” of a VM machine an agent may use', (problem, change) => {
+  const access = { ...newAgentDraft().access, backend: 'firecracker' as const }
+  const node = {
+    ...gpu,
+    accepting: true,
+    executionReady: true,
+    ...change,
+  } as ExecutionNode
+  expect(machineProblem('gpu', access, [node], 'agent')).toBe(problem)
+})
+
+it.each([
+  ['', { nativeEnabled: true }],
+  ['Native execution is off', { nativeEnabled: false }],
+  ['Requires owner review', { nativeEnabled: true, nativeModeRequest: { mode: 'administrator' }, nativeReviewedAgents: ['other'] }],
+  ['', {
+    nativeEnabled: true,
+    nativeModeRequest: { mode: 'administrator' },
+    nativeReviewedAgents: ['agent'],
+    nativeModeStatus: 'applied',
+  }],
+  ['Changing its mode', {
+    nativeEnabled: true,
+    nativeModeRequest: { mode: 'administrator' },
+    nativeReviewedAgents: ['agent'],
+    nativeModeStatus: 'pending',
+  }],
+] as const)('says “%s” of a native machine, as the server admits it', (problem, change) => {
+  const node = {
+    ...gpu,
+    accepting: true,
+    executionReady: true,
+    capabilities: { ...gpu.capabilities, backend: 'native' },
+    ...change,
+  } as unknown as ExecutionNode
+  for (const backend of ['native', 'auto'] as const)
+    expect(machineProblem('gpu', { ...newAgentDraft().access, backend, nodes: null }, [node], 'agent')).toBe(problem)
+})
+
+it('knows of no problem on a current runner the list leaves out, and misses any other machine', () => {
+  const access = { ...newAgentDraft().access, backend: 'firecracker' as const }
+  expect(machineProblem(LOCAL_NODE_ID, access, [], 'agent')).toBe('')
+  expect(machineProblem('gone', access, [], 'agent')).toBe('Not found')
 })
 
 it('flags run permissions on removed nodes or nodes of the other backend', () => {
