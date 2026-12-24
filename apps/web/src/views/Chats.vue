@@ -1506,17 +1506,21 @@ const conversationActions = computed(() => {
     })
   }
 
-  if (chat && !inactive.value && !readOnly.value) {
-    actions.push({
-      id: 'pause',
-      label: chat.paused ? 'Resume the queue' : 'Pause the queue',
-      tile: chat.paused ? 'Resume' : 'Pause',
-      hint: chat.paused ? 'Messages go out again in order' : 'Nothing is sent until you resume',
-      icon: chat.paused ? Play : Pause,
-      disabled: busy.value,
-      stays: true,
-      run: () => action('pause', { paused: !chat.paused }),
-    })
+  // Everyone may hold or stop the work; only people with access to the agent start it again.
+  if (chat && !inactive.value) {
+    if (!readOnly.value || !chat.paused) {
+      actions.push({
+        id: 'pause',
+        label: chat.paused ? 'Resume the queue' : 'Pause the queue',
+        tile: chat.paused ? 'Resume' : 'Pause',
+        hint: chat.paused ? 'Messages go out again in order' : 'Nothing is sent until you resume',
+        icon: chat.paused ? Play : Pause,
+        disabled: busy.value,
+        stays: true,
+        run: () => action('pause', { paused: !chat.paused }),
+      })
+    }
+
     if (canStopRun(chat.execution) || chat.wakeup) {
       actions.push({
         id: 'stop',
@@ -2403,6 +2407,7 @@ function key(event: KeyboardEvent) {
             <ChatQuestions
               v-if="detail"
               ref="questionCard"
+              :conversation="detail.id"
               :questions="detail.questions || []"
               :active="active"
               :suspended="suspended"

@@ -303,13 +303,13 @@ function when(at: number) {
           Open the week
         </RouterLink>
       </div>
-      <ul class="divide-y divide-line">
+      <ul class="@container divide-y divide-line">
         <li v-for="item in next" :key="item.key">
           <RouterLink :to="item.to" class="-mx-2.5 flex min-h-12 items-center gap-3 rounded-xl px-2.5 text-sm hover:bg-hover">
             <time :datetime="new Date(item.at).toISOString()" class="w-20 shrink-0 text-[13px] font-semibold tabular-nums">{{ when(item.at) }}</time>
             <AgentAvatar :name="item.agent" :identity="item.agentKey" :size="24" />
             <span class="min-w-0 flex-1 truncate text-ink">{{ item.title }}</span>
-            <span class="shrink-0 text-xs text-muted">{{ item.agent }}</span>
+            <span class="max-w-[35%] shrink-0 truncate text-xs text-muted @max-md:sr-only">{{ item.agent }}</span>
           </RouterLink>
         </li>
       </ul>

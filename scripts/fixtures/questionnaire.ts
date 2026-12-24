@@ -13,6 +13,7 @@ addFormats(ajv)
 const validate = ajv.compile<ChatQuestion>(contractSchema('ChatQuestion'))
 const questions = shallowRef<ChatQuestion[]>([])
 const history = shallowRef<TimelineEntry[]>([])
+const conversationId = shallowRef('chat')
 const readOnly = shallowRef(false)
 const highlighted = shallowRef<string>()
 const inline = shallowRef(false)
@@ -90,6 +91,7 @@ window.questionnaire = (fields: unknown, chatId = 'chat') => {
   }
   if (!validate(value))
     throw new Error(JSON.stringify(validate.errors))
+  conversationId.value = chatId
   questions.value = [value]
 }
 
@@ -116,6 +118,7 @@ window.questionnaireSettle = (id: string) => {
 
 createApp({
   render: () => h('main', [conversation.value && h(ChatQuestions, {
+    conversation: conversationId.value,
     questions: questions.value,
     active: false,
     readOnly: readOnly.value,

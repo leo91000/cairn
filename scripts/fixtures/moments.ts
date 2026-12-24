@@ -192,7 +192,7 @@ const Moments = defineComponent(() => {
       streaming: true,
       reply: true,
     }),
-    h(ChatQuestions, { questions: questions.value, active: true }),
+    h(ChatQuestions, { conversation: 'chat', questions: questions.value, active: true }),
     h(MotionCollapse, () => recovery.value ? h(RecoveryNotice, { recovery: recovery.value }) : createCommentVNode()),
     outcome.value && h(ChatOutcome, {
       key: `${outcome.value.messageId}:${outcome.value.reportedAt}`,

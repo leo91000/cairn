@@ -461,6 +461,22 @@ test('a new question opens itself, not the one set aside, and never replaces the
   await expect(page.getByRole('dialog', { name: 'Your input', exact: true }).getByRole('textbox', { name: 'Your answer', exact: true })).toHaveValue('Green')
 })
 
+test('a question opens with its conversation even when the message field had the focus', async ({ page }) => {
+  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
+  await page.waitForFunction(() => window.questionnaire)
+  await page.evaluate(() => {
+    window.questionnaireInline()
+    window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
+  })
+  const card = page.getByRole('form', { name: 'Designer asks' })
+  await card.getByRole('button', { name: 'Answer later', exact: true }).click()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).focus()
+
+  await page.evaluate(() => window.questionnaire([{ id: 'color', title: 'Which color?' }], 'other'))
+  await expect(card).toContainText('Which color?')
+  await expect(card.getByRole('textbox', { name: 'Your answer', exact: true })).toBeFocused()
+})
+
 test('a question opened from a link takes the focus', async ({ page }) => {
   await page.goto(`${address}scripts/fixtures/questionnaire.html`)
   await page.waitForFunction(() => window.questionnaire)
@@ -491,6 +507,9 @@ test('sending from the keyboard keeps the focus on a refusal and returns it to t
   const answer = card.getByRole('textbox', { name: 'Your answer', exact: true })
   await answer.fill('The short one')
 
+  // Escape that cancels a composed word does not put the question aside.
+  await answer.dispatchEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true })
+  await expect(card).toBeVisible()
   // Enter that confirms a composed word does not send it.
   await answer.dispatchEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true })
   await expect(card.getByRole('alert')).toHaveCount(0)

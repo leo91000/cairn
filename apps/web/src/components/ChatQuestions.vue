@@ -38,6 +38,8 @@ const props = defineProps<{
   questions: ChatQuestion[]
   active: boolean
   suspended?: boolean
+  /** The conversation on screen, whether or not it asks something. */
+  conversation: string
   highlighted?: string
   // Only people who may use the agent answer its questions (ADR-0075).
   readOnly?: boolean
@@ -106,10 +108,7 @@ function prepare(question: ChatQuestion) {
 }
 
 // Each conversation decides for itself whether its question opens.
-watch(() => question.value?.chatId, (chat, previous) => {
-  if (!previous || chat === previous)
-    return
-
+watch(() => props.conversation, () => {
   open.value = false
   announced.clear()
 })
@@ -145,8 +144,8 @@ watch([() => props.highlighted, () => pending.value.some(question => question.id
 }, { immediate: true })
 // A question opens by itself with its conversation, or when it arrives while nobody is in the
 // message field or its menus. It takes the focus only from the field it hides.
-watch([() => pending.value.map(item => item.id).join(), () => props.inline], (_, [previous]) => {
-  const opening = previous === undefined
+watch([() => pending.value.map(item => item.id).join(), () => props.conversation, () => props.inline], ([, conversation], [previous, from]) => {
+  const opening = previous === undefined || conversation !== from
   const active = document.activeElement
   const inField = !card.value?.contains(active) && (active instanceof HTMLTextAreaElement || !!active?.closest('.chat-composer'))
   // A menu or a dialog opened from the message field returns there.
@@ -197,6 +196,16 @@ async function show() {
   unasked = false
   if (props.inline)
     await focusCard()
+}
+
+// The same key cancels a word being composed.
+function escape(event: KeyboardEvent) {
+  if (event.isComposing)
+    return
+
+  event.preventDefault()
+  event.stopPropagation()
+  void later()
 }
 
 async function later() {
@@ -408,7 +417,7 @@ async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
     :aria-labelledby="`${id}-asks`"
     @submit.prevent="submit"
     @focusin="unasked = false"
-    @keydown.esc.stop.prevent="later"
+    @keydown.esc="escape"
   >
     <header class="flex shrink-0 items-center gap-2 pt-3 pr-3 pl-5 text-[13px]">
       <Icon :name="MessageCircleQuestion" :size="17" class="shrink-0 text-answer" />

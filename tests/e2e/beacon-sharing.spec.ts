@@ -15,7 +15,7 @@ import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
 import { executeBeaconSql, expireAccountProof } from './beacon-relay-fixture'
-import { openChatDetails } from './fixtures'
+import { closeChatDetails, openChatDetails } from './fixtures'
 import { NativeFixture } from './native-fixture'
 import { openSettings } from './navigation'
 import { scheduleDefinition } from './schedule-fixture'
@@ -375,6 +375,10 @@ test('owner shares an installation and member works without management controls'
     await expect(member.getByRole('note').filter({ hasText: 'You can follow this conversation' })).toBeVisible()
     await expect(member.getByRole('textbox', { name: 'Message', exact: true })).toBeDisabled()
     await member.screenshot({ path: test.info().outputPath('member-read-only.png'), animations: 'disabled' })
+    // Holding the work stays theirs, from the panel too.
+    const held = await openChatDetails(member)
+    await expect(held.action('Pause the queue')).toBeEnabled()
+    await closeChatDetails(member)
 
     const waiting = {
       id: randomUUID(),

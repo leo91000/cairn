@@ -205,7 +205,7 @@ test('a project the agent may not use stays named so another can be chosen', asy
 })
 
 test('long names are shortened inside the home page and the list of agents', async ({ page, workspace }) => {
-  const agent = workspace.service.agent({ name: 'Designer', description: 'Interfaces, icons, wording and every other thing that a very long description can say about an agent' })
+  const agent = workspace.service.agent({ name: 'Designer of every surface people touch', description: 'Interfaces, icons, wording and every other thing that a very long description can say about an agent' })
   const name = 'Read every open pull request of the design system and summarize what changed for each of the teams'
   await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition(name, agent.id, 'Go'), enabled: true })
   await page.setViewportSize({ width: 900, height: 800 })
@@ -217,6 +217,11 @@ test('long names are shortened inside the home page and the list of agents', asy
     return element.getBoundingClientRect().right <= pane.right
   })
   expect(await fits(next.getByRole('link', { name: new RegExp(name) }))).toBe(true)
+  expect(await fits(next.getByText(agent.name, { exact: true }))).toBe(true)
+  // Narrower still, the portrait alone tells the agent and the name leaves its room to the title.
+  await page.setViewportSize({ width: 641, height: 800 })
+  await expect.poll(async () => (await next.getByText(name, { exact: true }).boundingBox())!.width).toBeGreaterThan(60)
+  await page.setViewportSize({ width: 900, height: 800 })
 
   await page.goto(workspacePath('/agents'))
   const row = page.getByRole('navigation', { name: 'Agents list' }).getByRole('link', { name: /Designer/ })
