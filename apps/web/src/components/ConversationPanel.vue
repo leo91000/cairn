@@ -56,7 +56,8 @@ export interface ConversationAction {
   tile?: string
   /** It acts at once and leaves the panel open. */
   stays?: boolean
-  run: (anchor?: HTMLElement) => void
+  /** One that stays resolves to false when the server refused it. */
+  run: (anchor?: HTMLElement) => unknown
 }
 
 const props = defineProps<{

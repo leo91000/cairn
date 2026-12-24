@@ -54,6 +54,7 @@ import SettingsNav from './components/SettingsNav.vue'
 import ShortcutSheet from './components/ShortcutSheet.vue'
 import UiButton from './components/UiButton.vue'
 import { snoozeConversation } from './dismissals'
+import { filBadge } from './fil-home'
 import {
   filFocusedControl,
   filSearchFocused,
@@ -715,13 +716,8 @@ watch([() => route.path, routeChatId, selectedFilOrigin, listedConversation], as
     pendingPhoneFilReturn = { id, fallback: document.activeElement }
 }, { flush: 'post' })
 
-const toRead = computed(() => unread.value.length)
-const needsYou = computed(() => 0)
-// The rail's badge turns coral while something waits for an answer or a decision.
-const urgent = computed(() => fil.value.forYou.some(item => item.kind !== 'unread'))
-// The Fil's badge: coral when something needs the user, the accent when work only waits to be read.
-const filBadge = computed(() => needsYou.value || toRead.value)
-const filBadgeLabel = computed(() => [needsYou.value ? `${needsYou.value} need you` : '', toRead.value ? `${toRead.value} to read` : ''].filter(Boolean).join(' · '))
+// Coral while something waits for the person, the accent when work only waits to be read.
+const badge = computed(() => filBadge(fil.value))
 
 // The owner may give or remove access to agents at any time: a member's open tab follows
 // within a short delay, and at once when it comes back into view.
@@ -904,9 +900,9 @@ function submitSnooze() {
     <aside class="sidebar z-30 flex min-h-0 shrink-0 phone:hidden" aria-label="Sidebar">
       <NavRail
         :disabled="navigationDisabled"
-        :badge="filBadge"
-        :badge-label="filBadgeLabel"
-        :urgent="urgent"
+        :badge="badge.count"
+        :badge-label="badge.label"
+        :urgent="badge.urgent"
         @shortcuts="shortcutsOpen = true"
       />
       <div
@@ -1105,7 +1101,7 @@ function submitSnooze() {
           :aria-current="place === index ? 'page' : undefined"
           :aria-disabled="navigationDisabled ? 'true' : undefined"
           :tabindex="navigationDisabled ? -1 : undefined"
-          :aria-description="index === 0 && filBadge ? filBadgeLabel : undefined"
+          :aria-description="index === 0 && badge.count ? badge.label : undefined"
           :data-responsive-nav="item.to"
           @click="(event) => {
             if (item.to === '/settings') {
@@ -1133,11 +1129,11 @@ function submitSnooze() {
             <Icon :name="item.icon" :size="20" />
             <span class="text-[10.5px] font-semibold">{{ item.label }}</span>
             <span
-              v-if="index === 0 && filBadge"
+              v-if="index === 0 && badge.count"
               class="absolute -right-3 -top-1.5 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[10px] font-bold"
-              :class="needsYou ? 'bg-coral text-white' : 'bg-accent text-surface'"
+              :class="badge.urgent ? 'bg-danger text-on-danger' : 'bg-accent text-on-brand'"
               aria-hidden="true"
-            >{{ filBadge }}</span>
+            >{{ badge.count }}</span>
           </span>
         </a>
       </RouterLink>

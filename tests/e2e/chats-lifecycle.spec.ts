@@ -2056,3 +2056,23 @@ for (const dismissal of ['Escape', 'transcript click'] as const) {
     await expect(input).not.toBeFocused()
   })
 }
+
+test('a refused pause on a phone gives way to the reason', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:hang' })
+  await useRelayForHttpMocks(page)
+  await page.route('**/pause', route => route.fulfill({ status: 503, json: { error: 'The installation is busy' } }))
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const { details } = await openChatDetails(page)
+
+  try {
+    await details.getByRole('button', { name: 'Pause the queue', exact: true }).click()
+    await expect(details).toBeHidden()
+    await expect(page.getByRole('alert').filter({ hasText: 'The installation is busy' })).toBeVisible()
+  }
+  finally {
+    await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
+  }
+})

@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import {
   agentStatuses,
   comingUp,
+  filBadge,
   needsAnswer,
   quickQuestion,
   recentPairs,
@@ -126,6 +127,20 @@ describe('coming up', () => {
 it('asks only for decisions: finished work waiting to be read is not one', () => {
   const waiting = fil({ forYou: [item('unread', 'main'), item('question', 'main'), item('failed', 'ops')] })
   expect(needsAnswer(waiting).map(({ kind }) => kind)).toEqual(['question', 'failed'])
+})
+
+describe('the Fil badge', () => {
+  it('counts what waits for the person and unread work once each, and says which', () => {
+    const read = { unread: false }
+    expect(filBadge(fil({}))).toEqual({ count: 0, urgent: false, label: '' })
+    expect(filBadge(fil({ forYou: [item('unread', 'main', { unread: true })], live: [item('running', 'ops', { unread: true })] })))
+      .toEqual({ count: 2, urgent: false, label: '2 to read' })
+    // Read, a question still waits; a failure no longer calls.
+    expect(filBadge(fil({ forYou: [item('question', 'main', read), item('failed', 'ops', read)] })))
+      .toEqual({ count: 1, urgent: true, label: '1 needs you' })
+    expect(filBadge(fil({ forYou: [item('question', 'main', { unread: true }), item('failed', 'ops', { unread: true }), item('unread', 'main')] })))
+      .toEqual({ count: 3, urgent: true, label: '2 need you · 1 to read' })
+  })
 })
 
 describe('quick question', () => {

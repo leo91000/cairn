@@ -4,6 +4,7 @@ import type { UsableAgents } from './agent-use'
 import type { Fil, FilItem } from './signal'
 import { canUseAgent } from './agent-use'
 import { ruleAgenda } from './rule-agenda'
+import { filViews, isUnread } from './signal'
 
 export interface RecentPair {
   key: string
@@ -89,6 +90,18 @@ export function comingUp(fil: Fil, rules: HookRuleSummary[], agentName: (id: str
 
 /** What asks for an answer or a decision, as opposed to finished work waiting to be read. */
 export const needsAnswer = (fil: Fil): FilItem[] => fil.forYou.filter(item => item.kind !== 'unread')
+
+/** What the Fil's badge counts from any page: what waits for the person, then work not read yet. */
+export function filBadge(fil: Fil) {
+  // A failure already read stops calling; a question calls until it is answered.
+  const needs = needsAnswer(fil).filter(item => item.kind !== 'failed' || isUnread(item))
+  const toRead = filViews(fil).unread.filter(item => !needs.includes(item)).length
+  const label = [
+    needs.length ? `${needs.length} ${needs.length === 1 ? 'needs' : 'need'} you` : '',
+    toRead ? `${toRead} to read` : '',
+  ]
+  return { count: needs.length + toRead, urgent: needs.length > 0, label: label.filter(Boolean).join(' · ') }
+}
 
 /** The one question a card can settle with a single choice; anything richer opens the conversation. */
 export function quickQuestion(questions: readonly ChatQuestion[]) {

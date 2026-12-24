@@ -150,7 +150,16 @@ watch(strip, (element, _, cleanup) => {
 }, { flush: 'post' })
 const full = ref(false)
 const sharing = ref(false)
-const beside = computed(() => !!props.docked && !!current.value && !full.value && !immersive.value)
+// Deleted elsewhere while it was beside the conversation: it leaves without taking over the window.
+const lost = ref(false)
+const beside = computed(() => !!props.docked && (!!current.value || lost.value) && !full.value && !immersive.value)
+watch(current, (value, previous) => {
+  if (value || !previous || !selected.value || !props.docked || full.value || immersive.value)
+    return
+
+  lost.value = true
+  emit('close')
+}, { flush: 'sync' })
 
 const content = ref('')
 const error = ref('')

@@ -112,9 +112,10 @@ test('a home card follows the question left once another is answered elsewhere',
   await expect(card).toContainText('How should we introduce the new navigation?')
   await expect(card.getByRole('button')).toHaveCount(0)
 
+  // The turn that receives this answer keeps running: ending, it would retire the other question.
   await workspace.api(`/api/chats/${asks.id}/questions/${older.id}/answer`, 'POST', {
     id: randomUUID(),
-    answers: { direction: { selected: ['chat', 'android'], comment: '' } },
+    answers: { direction: { selected: ['chat', 'android'], comment: 'fixture:hang' } },
   })
   await expect(card).toContainText('Which empty state should I finish?')
   await expect(card.getByRole('button')).toHaveCount(2)

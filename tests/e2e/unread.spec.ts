@@ -207,7 +207,7 @@ test('Fil sections acknowledge results and errors on desktop and phone', async (
   await page.emulateMedia({ colorScheme: 'light' })
   await capture(page, testInfo, 'compact-fil-desktop-light')
   await page.setViewportSize({ width: 390, height: 844 })
-  await expect(page.getByRole('navigation', { name: 'Quick navigation' }).getByRole('link', { name: 'Fil', exact: true })).toHaveAttribute('aria-description', '3 to read')
+  await expect(page.getByRole('navigation', { name: 'Quick navigation' }).getByRole('link', { name: 'Fil', exact: true })).toHaveAttribute('aria-description', '1 needs you · 2 to read')
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
   await capture(page, testInfo, 'compact-fil-mobile')
   await page.setViewportSize({ width: 1440, height: 900 })

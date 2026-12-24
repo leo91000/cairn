@@ -1181,3 +1181,26 @@ test('a file beside the conversation leaves its shortcuts, its files and its pan
     await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
   }
 })
+
+test('a file deleted elsewhere leaves its place without disturbing the message being written', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { chat, publish } = await deliverableChat(workspace)
+  const notes = await publish('First notes', 'first.md', 'markdown', new TextEncoder().encode('# First'))
+  await publish('Second notes', 'second.md', 'markdown', new TextEncoder().encode('# Second'))
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await page.getByRole('main').getByRole('button', { name: 'Open First notes', exact: true }).click()
+  const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+  await expect(viewer.getByRole('heading', { name: 'First', exact: true })).toBeVisible()
+
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await message.click()
+  await page.keyboard.type('Before')
+  await workspace.api(`/api/chats/${chat.id}/delete-artifacts`, 'POST', { chatId: chat.id, latestArtifactIds: [notes.id] })
+  await expect(viewer).toHaveCount(0)
+  await expect(message).toBeFocused()
+  await page.keyboard.type(' and after')
+  await expect(message).toHaveValue('Before and after')
+})

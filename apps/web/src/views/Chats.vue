@@ -567,7 +567,10 @@ const subagentBar = computed(() => currentSubagents.value.some(agent => subagent
 
 async function detailAction(item: ConversationAction) {
   if (item.stays) {
-    item.run()
+    const chatId = selectedChatId.value
+    // The conversation tells why it was refused, under the panel's layer on a narrow window.
+    if (await item.run() === false && !docked.value && panelOpen.value && chatId === selectedChatId.value)
+      closePanel()
     return
   }
 
@@ -789,7 +792,7 @@ function startWith(pair: { agentId: string, projectId: string }) {
 
 const ideas = ['Explore this project', 'Review recent changes', 'Help me build…']
 
-// Words from elsewhere never replace a message being written.
+// An idea or words given to the home page's agent join the message being written.
 function addWords(text: string) {
   draft.value = draft.value.trim() ? `${draft.value.trimEnd()}\n\n${text}` : text
 }
@@ -1507,7 +1510,7 @@ const conversationActions = computed(() => {
       icon: chat.paused ? Play : Pause,
       disabled: busy.value,
       stays: true,
-      run: () => { void action('pause', { paused: !chat.paused }) },
+      run: () => action('pause', { paused: !chat.paused }),
     })
     if (canStopRun(chat.execution) || chat.wakeup) {
       actions.push({
@@ -1519,7 +1522,7 @@ const conversationActions = computed(() => {
         danger: true,
         disabled: busy.value,
         stays: true,
-        run: () => { void action('stop') },
+        run: () => action('stop'),
       })
     }
   }
