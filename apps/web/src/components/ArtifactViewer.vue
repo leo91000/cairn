@@ -494,7 +494,7 @@ onBeforeUnmount(() => {
               <button :disabled="deleting" class="rounded-lg px-4 py-2 hover:bg-hover" @click="pending = undefined">
                 Cancel
               </button>
-              <button :disabled="deleting" class="rounded-lg bg-danger px-4 py-2 text-white disabled:opacity-50" @click="confirmDelete">
+              <button :disabled="deleting" class="rounded-lg bg-danger px-4 py-2 text-on-danger disabled:opacity-50" @click="confirmDelete">
                 {{ deleting ? 'Deleting…' : 'Delete permanently' }}
               </button>
             </div>

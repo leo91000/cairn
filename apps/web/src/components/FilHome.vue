@@ -40,28 +40,30 @@ const waiting = computed(() => needsAnswer(shell.fil.value))
 const SHOWN = 3
 const cards = computed(() => waiting.value.slice(0, SHOWN))
 
-// The list only counts pending questions: each card reads its conversation once per new question.
-const questions = shallowRef<Record<string, { at: number, questions: ChatQuestion[] }>>({})
+// The list only counts pending questions: each card reads its conversation again when
+// a question joins them or leaves.
+const questions = shallowRef<Record<string, { version: string, questions: ChatQuestion[] }>>({})
 const answered = ref<Record<string, true>>({})
-const reading = new Map<string, number>()
+const reading = new Map<string, string>()
 let disposed = false
 onBeforeUnmount(() => disposed = true)
 watch(cards, (items) => {
   for (const item of items) {
-    const at = item.readAt ?? item.at
-    if (item.kind !== 'question' || questions.value[item.chatId]?.at === at || reading.get(item.chatId) === at)
+    const version = `${item.readAt ?? item.at}:${item.pendingQuestions}`
+    if (item.kind !== 'question' || questions.value[item.chatId]?.version === version || reading.get(item.chatId) === version)
       continue
 
-    reading.set(item.chatId, at)
+    reading.set(item.chatId, version)
     void getChat(api, { chatId: item.chatId })
       .then((chat) => {
-        if (!disposed)
-          questions.value = { ...questions.value, [item.chatId]: { at, questions: chat.questions } }
+        // A later read of the same conversation has the last word.
+        if (!disposed && reading.get(item.chatId) === version)
+          questions.value = { ...questions.value, [item.chatId]: { version, questions: chat.questions } }
       })
       // The card still opens the conversation, which shows its own error.
       .catch(() => {})
       .finally(() => {
-        if (reading.get(item.chatId) === at)
+        if (reading.get(item.chatId) === version)
           reading.delete(item.chatId)
       })
   }

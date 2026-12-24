@@ -102,6 +102,24 @@ test('an answer the installation refuses stays on its card and can be sent again
   expect(sent.length).toBeGreaterThan(1)
 })
 
+test('a home card follows the question left once another is answered elsewhere', async ({ page, workspace }) => {
+  const asks = await start(workspace, 'Prepare the redesign. fixture:cairn-both')
+  await expect.poll(() => workspace.service.questions.list(asks.id).length, { timeout: 30000 }).toBe(2)
+  const older = workspace.service.questions.list(asks.id).find((question: { fields: { id: string }[] }) => question.fields[0].id === 'direction')!
+
+  await openHome(page)
+  const card = page.getByRole('region', { name: 'Answer from here' }).getByRole('article')
+  await expect(card).toContainText('How should we introduce the new navigation?')
+  await expect(card.getByRole('button')).toHaveCount(0)
+
+  await workspace.api(`/api/chats/${asks.id}/questions/${older.id}/answer`, 'POST', {
+    id: randomUUID(),
+    answers: { direction: { selected: ['chat', 'android'], comment: '' } },
+  })
+  await expect(card).toContainText('Which empty state should I finish?')
+  await expect(card.getByRole('button')).toHaveCount(2)
+})
+
 test('the home page says when all is balanced and starts again with a recent pair', async ({ page, workspace }) => {
   const ops = workspace.service.agent({ name: 'Ops' })
   const project = await workspace.service.project({ name: 'Website', path: workspace.projectPath })

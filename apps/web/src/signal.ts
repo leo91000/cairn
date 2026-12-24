@@ -41,6 +41,8 @@ export interface FilItem {
   unread?: boolean
   /** Observed question/turn timestamp to acknowledge. */
   readAt?: number
+  /** How many questions wait for an answer, for a `question` item. */
+  pendingQuestions?: number
   /** Latest observed activity that a snooze is allowed to cover. */
   snoozeAt?: number
   /** The opening of the agent's final message, for finished work not read yet. */
@@ -161,7 +163,12 @@ export function filOf(
       })
     }
     else if (chat.pendingQuestions > 0) {
-      forYou.push({ ...base, kind: 'question', subtitle: chat.pendingQuestions > 1 ? `${chat.pendingQuestions} questions need your answer` : 'Needs your answer' })
+      forYou.push({
+        ...base,
+        kind: 'question',
+        pendingQuestions: chat.pendingQuestions,
+        subtitle: chat.pendingQuestions > 1 ? `${chat.pendingQuestions} questions need your answer` : 'Needs your answer',
+      })
     }
     else if (chat.status === 'failed' || chat.status === 'interrupted' || (chat.paused && chat.error)) {
       forYou.push({ ...base, kind: 'failed', subtitle: chat.error || (chat.status === 'interrupted' ? 'Interrupted' : 'Failed') })

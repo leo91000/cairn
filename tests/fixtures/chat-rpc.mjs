@@ -603,10 +603,13 @@ export function chatFixture() {
           throw new Error('Resume did not preserve context or switch accounts')
       }
 
-      if (/fixture:cairn-(?:question|choice)/.test(text)) {
+      if (/fixture:cairn-(?:question|choice|both)/.test(text)) {
         hold = true
-        const questions = text.includes('fixture:cairn-choice') ? choiceQuestions : navigationQuestions
-        askCairn(thread.fixtureConfig.mcp_servers.cairn_workspace, questions).then(() => {
+        const server = thread.fixtureConfig.mcp_servers.cairn_workspace
+        const asking = text.includes('fixture:cairn-both')
+          ? askCairn(server, navigationQuestions).then(() => askCairn(server, choiceQuestions))
+          : askCairn(server, text.includes('fixture:cairn-choice') ? choiceQuestions : navigationQuestions)
+        asking.then(() => {
           hold = false
           finish()
         }).catch((error) => {
