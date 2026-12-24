@@ -1157,9 +1157,11 @@ test('a file beside the conversation leaves its shortcuts, its files and its pan
   // A passage asked about while a file covers the side questions brings them forward.
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review it again. fixture:chat-hang' })
   try {
-    const passage = page.locator('.activity-message .markdown p').filter({ hasText: 'I’ll trace the component boundaries' }).last()
+    // The first reply, on screen: the new one arrives below it, where the feed keeps no row.
+    const passage = page.locator('.activity-message .markdown p').filter({ hasText: 'I’ll trace the component boundaries' }).first()
     const ask = page.getByRole('button', { name: 'Ask about selection' })
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
+    await passage.scrollIntoViewIfNeeded()
     await passage.evaluate(paragraph => document.getSelection()!.selectAllChildren(paragraph))
     await ask.click()
     const questions = page.getByRole('dialog', { name: 'Side questions' })
@@ -1168,6 +1170,7 @@ test('a file beside the conversation leaves its shortcuts, its files and its pan
     await first.click()
     await expect(viewer).toBeVisible()
     await expect(questions).toBeHidden()
+    await passage.scrollIntoViewIfNeeded()
     await passage.evaluate(paragraph => document.getSelection()!.selectAllChildren(paragraph))
     await ask.click()
     await expect(viewer).toHaveCount(0)

@@ -24,8 +24,8 @@ window.questionnaireAccess = (value: boolean) => {
   readOnly.value = value
 }
 
-window.questionnaireInline = (isWriting = false) => {
-  inline.value = true
+window.questionnaireInline = (isWriting = false, isInline = true) => {
+  inline.value = isInline
   writing.value = isWriting
 }
 
@@ -87,6 +87,22 @@ window.questionnaire = (fields: unknown, chatId = 'chat') => {
   questions.value = [value]
 }
 
+// Another question joins those already pending, as the server lists them: oldest first.
+window.questionnaireAdd = (id: string, title: string) => {
+  const value = {
+    id,
+    chatId: 'chat',
+    blocking: false,
+    status: 'pending',
+    source: 'cairn',
+    createdAt: 2,
+    fields: [{ id, title }],
+  }
+  if (!validate(value))
+    throw new Error(JSON.stringify(validate.errors))
+  questions.value = [...questions.value, value]
+}
+
 createApp({
   render: () => h('main', [conversation.value && h(ChatQuestions, {
     questions: questions.value,
@@ -120,8 +136,9 @@ declare global {
     questionnaireRaw: (fields: unknown, status?: ChatQuestion['status']) => void
     questionnaireHistory: (text: string) => void
     questionnaire: (fields: unknown, chatId?: string) => void
+    questionnaireAdd: (id: string, title: string) => void
     questionnaireAccess: (readOnly: boolean) => void
-    questionnaireInline: (writing?: boolean) => void
+    questionnaireInline: (writing?: boolean, inline?: boolean) => void
     questionnaireLeave: () => void
     questionnaireHighlight: (id?: string) => void
   }

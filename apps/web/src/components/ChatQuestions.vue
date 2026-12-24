@@ -143,7 +143,11 @@ watch([() => pending.value.map(item => item.id).join(), () => props.inline], (_,
     announced.add(item.id)
   if (!arrived.length || !props.inline || props.readOnly || props.writing || (inField && !opening))
     return
+  // A question the person is on stays: the count tells about the new one.
+  if (open.value && pending.value.some(item => item.id === selected.value))
+    return
 
+  selected.value = arrived[0]!.id
   open.value = true
   unasked = true
   void nextTick(() => announcement.value = taken.value ? `${props.agent || 'Your agent'} asks: ${question.value!.fields[0]?.title ?? ''}` : '')
@@ -171,6 +175,7 @@ async function focusCard() {
 }
 
 async function show() {
+  selected.value = question.value?.id ?? ''
   open.value = true
   unasked = false
   if (props.inline)

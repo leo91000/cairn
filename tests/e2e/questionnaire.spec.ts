@@ -309,6 +309,34 @@ test('a question left open does not open the one of a conversation where a messa
   await expect(card).toContainText('Which plan?')
 })
 
+test('a new question opens itself, not the one set aside, and never replaces the one being answered', async ({ page }) => {
+  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
+  await page.waitForFunction(() => window.questionnaire)
+  await page.evaluate(() => {
+    window.questionnaireInline()
+    window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
+  })
+  const card = page.getByRole('form', { name: 'Designer asks' })
+  await card.getByRole('button', { name: 'Answer later', exact: true }).press('Enter')
+  await expect(card).toHaveCount(0)
+
+  await page.evaluate(() => window.questionnaireAdd('color', 'Which color?'))
+  await expect(card).toContainText('Which color?')
+  await expect(card).toContainText('2 / 2')
+  await expect(page.locator('[aria-live="polite"]').filter({ hasText: 'Designer asks: Which color?' })).toHaveCount(1)
+
+  const answer = card.getByRole('textbox', { name: 'Your answer', exact: true })
+  await answer.fill('Green')
+  await page.evaluate(() => window.questionnaireAdd('size', 'Which size?'))
+  await expect(card).toContainText('2 / 3')
+  await expect(card).toContainText('Which color?')
+  await expect(answer).toBeFocused()
+
+  // The person is answering: a window that becomes a phone keeps the question, as a sheet.
+  await page.evaluate(() => window.questionnaireInline(false, false))
+  await expect(page.getByRole('dialog', { name: 'Your input', exact: true }).getByRole('textbox', { name: 'Your answer', exact: true })).toHaveValue('Green')
+})
+
 test('a question opened from a link takes the focus', async ({ page }) => {
   await page.goto(`${address}scripts/fixtures/questionnaire.html`)
   await page.waitForFunction(() => window.questionnaire)
