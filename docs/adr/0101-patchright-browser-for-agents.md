@@ -94,10 +94,10 @@ earlier headless Chromium, whose user agent announces `HeadlessChrome`:
 - The screen's display number is drawn far above those of a desktop. A native unit
   shares the machine's abstract sockets, so a number the desktop uses would take
   over the person's own X applications.
-- Only two switches are added to Patchright's own. `--password-store=basic`, which
-  Patchright also passes, is explicit because the profile moves between machines
-  and a desktop keyring would make its cookies unreadable. `--mute-audio` keeps
-  speakers silent. The profile places the window over the whole screen, since no
+- Only two switches are added to Patchright's own, plus one for a graphics card
+  (below). `--password-store=basic`, which Patchright also passes, is explicit
+  because the profile moves between machines and a desktop keyring would make its
+  cookies unreadable. `--mute-audio` keeps speakers silent. The profile places the window over the whole screen, since no
   window manager can maximize it; popups keep the size their page asks for.
   Desktop Chrome already isolates sites, so `--site-per-process` is no longer
   passed: a cross-site frame that blocks its thread does not freeze the main page.
@@ -132,8 +132,43 @@ earlier headless Chromium, whose user agent announces `HeadlessChrome`:
   `browser_navigate` returns `displayWarning` with the reason. An update never
   removes a node's browser because of a missing package.
 - This makes the browser an ordinary one; it does not forge fingerprints. The
-  machine's IP address and its software rendering stay visible, and a site may
-  still present a challenge.
+  machine's IP address stays visible, as does software rendering where no graphics
+  card is used, and a site may still present a challenge.
+
+### Graphics card on native nodes
+
+Explicit owner decision. A virtual screen has no graphics card, so Chrome draws on the
+processor, where one 3D page can take several cores. A native node lends its card
+instead, unless its switch is off:
+
+- `browserGpuDisabled` belongs to the node's configuration, off by default, on web,
+  Android and MCP (`update_node`, which keeps the current choice when it is omitted).
+  It applies from the next turn. Cairn passes `CAIRN_BROWSER_GPU=1` to `cairn_browser`
+  only for a run on a native node whose switch leaves the card available, so VMs keep
+  software rendering.
+- One switch is added to Chrome: `--use-angle=gl-egl`. EGL draws on a card that no
+  screen is attached to, and works with Chrome's sandbox.
+- `lib/graphics.mjs` proposes only what the account can open: the system's default card
+  (a render node in `/dev/dri`), then the NVIDIA driver by name, then software. The
+  default is the integrated chip on a laptop that pairs one with NVIDIA's own driver,
+  the only pair tested. Mesa chooses between two cards it both drives.
+- Each card is tested on the browser that will be used. Chrome must start within 30
+  seconds, instead of Patchright's three minutes; the card must then name a hardware
+  renderer and draw one surface, within 10 seconds. Otherwise that Chrome closes, and is
+  ended if it still holds the profile 2 seconds later (at once when it never finished
+  starting). The next choice then starts on the same screen; the reason goes to standard
+  error. A refused card is not tried again by the same browser server.
+- A driver error never costs Chrome its sandbox: a card is tried without it only when
+  Chrome says the machine has no usable sandbox.
+- Measured on one laptop (Intel integrated chip and NVIDIA RTX 4080): a 3D page took
+  about 70% to 90% of a core instead of 240%, and up to 10 cores in a longer pass.
+  Ordinary pages, scrolling and screenshots cost the same. AMD uses the same Mesa path
+  but was not measured.
+- Accepted limit: on that laptop the WebGL Aquarium sample was entirely blue on 4 of 57
+  loads with a card, Intel or NVIDIA, and on none of 23 in software. The cause is
+  unknown and a test at startup cannot see it. The switch exists for this.
+- Vulkan (`--use-angle=vulkan`) was refused: it drew some three.js scenes entirely
+  black every time.
 
 ### Encrypted persistent profiles
 

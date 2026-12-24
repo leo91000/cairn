@@ -39,6 +39,7 @@ function node(overrides: Partial<ExecutionNode> = {}): ExecutionNode {
     limits: { cpu: 4, memoryMiB: 8192, diskMiB: 51200 },
     slots: 4,
     nativeEnabled: false,
+    browserGpuDisabled: false,
     nativeAccounts: [],
     nativeReviewedAgents: [],
     exclusiveReservation: null,
