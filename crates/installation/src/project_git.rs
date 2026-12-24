@@ -484,6 +484,24 @@ where
     if head != format!("refs/heads/{branch}") {
         return Err(Error::bad("Project branch changed during clone."));
     }
+    // Protocol v0/v1 can also install a default-branch alias that v2
+    // omits. Keep the same single tracking ref as the incremental fetch.
+    if branch != "HEAD" {
+        git(
+            config,
+            &[],
+            &[
+                "-C",
+                target,
+                "update-ref",
+                "--no-deref",
+                "-d",
+                "refs/remotes/origin/HEAD",
+            ],
+        )
+        .await?;
+    }
+
     // --no-tags persists on clone. Only suppress tags during seeding, as on
     // an incremental fetch. Future ordinary fetches should follow tags.
     git_authorized(

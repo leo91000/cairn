@@ -1083,6 +1083,14 @@ mod tests {
         );
         assert!(!denied.exists());
 
+        // Unlike protocol v2, v0 advertises the default branch to a
+        // single-branch clone even when the branch was named explicitly.
+        std::fs::create_dir_all(&s.config.home).unwrap();
+        std::fs::write(
+            s.config.home.join(".gitconfig"),
+            "[protocol]\nversion = 0\n",
+        )
+        .unwrap();
         let mut replaced = base.clone();
         replaced.origin_hash = Some("0".repeat(64));
         let other = root.path().join("other");
