@@ -142,8 +142,10 @@ written into arbitrary project files.
 
 After a successful Claude Code or Codex turn, the conversation keeps its
 environment for 120 seconds. A message sent in that time starts the engine there
-instead of building the environment again. No engine runs meanwhile, and the
-account and turn credentials are released.
+instead of building the environment again. No engine runs meanwhile. The account
+and the turn's MCP access are released. Git and plugin credential files stay in
+the environment until it closes. Removing or changing a connection that supplied
+them closes it.
 
 The environment occupies a slot but never the last free one of the node. It
 closes early when other work needs its place, when the node drains, updates or

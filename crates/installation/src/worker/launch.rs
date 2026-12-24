@@ -1734,7 +1734,8 @@ impl Execution<'_> {
                     let rest = if hold.release.is_cancelled() {
                         Rest::Release("pressure")
                     } else {
-                        idle.check(s, &self.id, &held).await?
+                        let supplied = workspace.authorization.supplied();
+                        idle.check(s, &self.id, &held, supplied).await?
                     };
                     match rest {
                         Rest::Wait => continue,

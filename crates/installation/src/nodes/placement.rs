@@ -636,6 +636,9 @@ async fn reserve_with_preparation(
         let Pressure::Reclaim { node, victim, .. } = &pressure else {
             return Err(pressure.wait(selection));
         };
+        // An idle environment gives way before anyone loses files. The claim
+        // below runs only if its allowance did not cover the shortfall.
+        s.worker.close_idle_on(node).await;
         let victim_lock = s.worker.run_preparation_lock(victim).await;
         let Ok(_preparation) = victim_lock.try_lock_owned() else {
             excluded.insert(victim.clone());
@@ -3585,20 +3588,39 @@ mod tests {
 
     #[tokio::test]
     async fn reservation_reclaims_idle_space_for_a_queued_conversation_at_the_pool_limit() {
-        check_pool_limit_reclamation(0, false).await;
+        check_pool_limit_reclamation(0, false, Neighbor::Running).await;
     }
 
     #[tokio::test]
     async fn titan_reclaims_when_quota_usage_exceeds_verified_reflink_backing() {
-        check_pool_limit_reclamation(20, false).await;
+        check_pool_limit_reclamation(20, false, Neighbor::Running).await;
     }
 
     #[tokio::test]
     async fn titan_expired_resume_scan_does_not_block_independent_pressure() {
-        check_pool_limit_reclamation(20, true).await;
+        check_pool_limit_reclamation(20, true, Neighbor::Running).await;
     }
 
-    async fn check_pool_limit_reclamation(owned_gib: u64, expired_scan: bool) {
+    #[tokio::test]
+    async fn an_idle_environment_gives_way_before_an_inactive_conversation_loses_its_files() {
+        check_pool_limit_reclamation(0, false, Neighbor::Idle).await;
+    }
+
+    #[tokio::test]
+    async fn a_shortfall_left_by_closed_idle_environments_still_reclaims_inactive_files() {
+        check_pool_limit_reclamation(0, false, Neighbor::IdleKeepingDisk).await;
+    }
+
+    /// Who uses the other allowance on the full node.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Neighbor {
+        Running,
+        Idle,
+        /// Closing it does not return its allowance.
+        IdleKeepingDisk,
+    }
+
+    async fn check_pool_limit_reclamation(owned_gib: u64, expired_scan: bool, neighbor: Neighbor) {
         use super::super::disk_capacity::{MIB, report};
         use crate::config::id;
 
@@ -3606,10 +3628,12 @@ mod tests {
         let service = Service::new(crate::common::config(directory.path()))
             .await
             .unwrap();
+        let (active, live) = (id(), id());
+        let (owner, attempt) = (active.clone(), live.clone());
         let (node, victim, incoming) = service.store.transaction(move |db| {
             let at = now();
             let gib = 1024 * MIB;
-            let (node, principal, victim, previous, live) = (id(), id(), id(), id(), id());
+            let (node, principal, victim, previous) = (id(), id(), id(), id());
             let agent = crate::agent_fixture::profile(json!({
                 "id": id(),
                 "access": { "backend": "native", "nodes": [node] },
@@ -3674,7 +3698,7 @@ mod tests {
             report(db, &mut record, &sample)?;
             db.put_node_fixture(&record)?;
             db.put_attempt_fixture(&json!({
-                "id": live, "runId": id(), "nodeId": node, "createdAt": at - 1,
+                "id": live, "runId": active, "nodeId": node, "createdAt": at - 1,
                 "resources": { "diskMiB": 32 * 1024 },
             }))?;
 
@@ -3921,6 +3945,20 @@ mod tests {
             Ok((node, victim, incoming))
         }).await.unwrap();
 
+        if neighbor != Neighbor::Running {
+            let store = service.store.clone();
+            service
+                .worker
+                .hold_idle_fixture(&owner, &node, async move {
+                    if neighbor == Neighbor::Idle {
+                        store
+                            .transaction(move |db| release_in(db, &attempt))
+                            .await
+                            .unwrap();
+                    }
+                })
+                .await;
+        }
         let seed = tempfile::tempdir().unwrap();
         let project = seed.path().join("project");
         std::fs::create_dir(&project).unwrap();
@@ -3929,7 +3967,7 @@ mod tests {
             crate::capabilities::plugin_packages::Authority::default(),
             &crate::plugins::run_credentials::RunCredentials::default(),
         );
-        let error = reserve_prepared(
+        let reserved = reserve_prepared(
             &service,
             &incoming,
             &id(),
@@ -3937,8 +3975,15 @@ mod tests {
             &json!({ "projectRoot": project }),
             &authorization,
         )
-        .await
-        .unwrap_err();
+        .await;
+        assert!(!service.worker.active.lock().await.contains_key(&owner));
+        if neighbor == Neighbor::Idle {
+            assert_eq!(reserved.unwrap()["nodeId"], node);
+            assert!(service.store.run(&victim).await.unwrap()["environmentExpired"] != true);
+            service.shutdown.cancel();
+            return;
+        }
+        let error = reserved.unwrap_err();
         assert!(is_no_capacity(&error), "{error}");
         assert_eq!(
             service.store.run(&victim).await.unwrap()["environmentExpired"],

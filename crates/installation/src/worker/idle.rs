@@ -9,6 +9,7 @@ use super::{
 use crate::{
     config::now,
     error::{Error, Result},
+    plugins::run_credentials::RunCredentials,
     provider::Provider,
     run_status::RunStatus,
     service::Service,
@@ -152,6 +153,7 @@ impl Idle {
         s: &Service,
         id: &str,
         held: &HeldEnvironment,
+        supplied: RunCredentials,
     ) -> Result<Rest> {
         let run_id = id.to_owned();
         let expected = held.clone();
@@ -163,7 +165,10 @@ impl Idle {
                     .is_none_or(|run| run.status != RunStatus::Succeeded);
                 Ok((
                     queued,
-                    !queued && eligible(db, &run_id, &expected)?.is_some(),
+                    // Its credential files stay readable there until it closes.
+                    !queued
+                        && eligible(db, &run_id, &expected)?.is_some()
+                        && supplied.still_granted(db)?,
                 ))
             })
             .await?;
@@ -419,12 +424,27 @@ impl Worker {
 
     /// Give back the places idle environments use on `nodes`, which refused a
     /// start. Closing them elsewhere would not help that start.
-    pub(super) async fn release_idle_nodes(&self, nodes: &[String]) {
+    pub(crate) async fn release_idle_nodes(&self, nodes: &[String]) {
         for hold in self.held.lock().await.values() {
             if hold.is_idle_on(nodes) {
                 hold.release.cancel();
             }
         }
+    }
+
+    /// Close the idle environments on `node` and wait for their disk allowances
+    /// before deleting the files of an inactive conversation there.
+    pub(crate) async fn close_idle_on(&self, node: &str) {
+        let node = [node.to_owned()];
+        let holds = self
+            .held
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, hold)| hold.is_idle_on(&node))
+            .map(|(run, hold)| (run.clone(), hold.clone()))
+            .collect();
+        self.release_holds(holds).await;
     }
 
     /// Close the idle environment of `run` before an operation that needs its
@@ -448,6 +468,32 @@ impl Worker {
             .map(|(run, hold)| (run.clone(), hold.clone()))
             .collect();
         self.release_holds(holds).await;
+    }
+
+    /// Own an idle environment whose worker leaves `active` once `closed`
+    /// finishes. The future starts when the environment is asked to close.
+    #[cfg(test)]
+    pub(crate) async fn hold_idle_fixture(
+        self: &Arc<Self>,
+        run: &str,
+        node: &str,
+        closed: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let hold = Arc::new(Hold::default());
+        hold.set_idle(Some(node.to_owned()));
+        let release = hold.release.clone();
+        self.held.lock().await.insert(run.to_owned(), hold);
+        self.active
+            .lock()
+            .await
+            .insert(run.to_owned(), CancellationToken::new());
+        let (worker, run) = (self.clone(), run.to_owned());
+        tokio::spawn(async move {
+            release.cancelled().await;
+            closed.await;
+            worker.held.lock().await.remove(&run);
+            worker.active.lock().await.remove(&run);
+        });
     }
 
     async fn release_holds(&self, mut holds: Vec<(String, Arc<Hold>)>) {

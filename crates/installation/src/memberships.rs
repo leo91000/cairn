@@ -129,13 +129,14 @@ impl Memberships {
         resource_authority: Option<crate::capabilities::plugin_packages::Authority>,
     ) -> Result<MergeAgentsOutput> {
         authorize.recheck().await?;
-        let _authors = self.authors.lock().await;
         if !input.confirm {
             return Err(Error::bad("Confirm the merge."));
         }
 
-        // Idle environments hold no work of the source agent. Close them first.
+        // Idle environments hold no work of the source agent. Close them before
+        // the lock below, which membership checks also wait for.
         s.worker.release_all_idle().await;
+        let _authors = self.authors.lock().await;
         // An active worker can still be settling a terminal run. Keep the same
         // worker/admission ordering as the profile merge while commitments are held.
         let active = s.worker.active.lock().await;

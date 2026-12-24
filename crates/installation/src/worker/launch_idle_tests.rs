@@ -52,6 +52,7 @@ struct Fixture {
     node: String,
     attempt: String,
     checkpoint: Checkpoint,
+    credentials: RunCredentials,
     controller: Arc<Controller>,
     cancel: CancellationToken,
     server: AbortOnDropHandle<()>,
@@ -210,6 +211,7 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
         .unwrap();
     Fixture {
         checkpoint: Checkpoint::new(service.store.clone(), id, saved),
+        credentials: RunCredentials::default(),
         root,
         service,
         provider,
@@ -262,7 +264,7 @@ impl Fixture {
             authorization: crate::plugins::run_credentials::Authorization::new(
                 &self.service,
                 crate::capabilities::plugin_packages::Authority::default(),
-                &RunCredentials::default(),
+                &self.credentials,
             ),
         };
         self.service
@@ -529,6 +531,51 @@ async fn revoked_access_ends_the_hold_without_failing_the_finished_turn() {
         .await;
     assert!(!resumed);
     fixture.assert_returned_to_queue().await;
+}
+
+#[tokio::test]
+async fn a_withdrawn_credential_connection_closes_the_idle_environment() {
+    let mut fixture = fixture(Provider::Claude, WINDOW).await;
+    let store = &fixture.service.store;
+    fixture.credentials = store
+        .transaction(|db| {
+            let mut connection = crate::plugins::connections::Connection::draft(
+                &crate::config::id(),
+                "fixture",
+                json!({}),
+                Vec::new(),
+            );
+            connection.name = "Fixture".into();
+            connection.revision = "first".into();
+            connection.enabled = true;
+            db.save_plugin_version("fixture", "1", &"0".repeat(64))?;
+            db.save_plugin_instance(&connection)?;
+            let agent = db.agent(crate::config::MAIN_AGENT_ID)?.unwrap();
+            Ok(RunCredentials::supplied_by(
+                crate::config::MAIN_AGENT_ID,
+                &agent.revision,
+                &connection,
+            ))
+        })
+        .await
+        .unwrap();
+    let resumed = fixture
+        .hold(async {
+            fixture.idle().await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+            store
+                .transaction(|db| {
+                    let mut connection = db.plugin_instances()?.remove(0);
+                    connection.enabled = false;
+                    db.save_plugin_instance(&connection)
+                })
+                .await
+                .unwrap();
+        })
+        .await;
+    assert!(!resumed);
+    fixture.assert_closed_quietly().await;
 }
 
 #[tokio::test]
@@ -1064,11 +1111,21 @@ async fn an_agent_merge_first_closes_idle_environments() {
                 "confirm": true,
             }))
             .unwrap();
-            let error = merged
+            // A slow close must not make membership checks wait.
+            let authors = merged.service.memberships.authors.lock().await;
+            let merge = merged
                 .service
-                .merge_agents_live(input, Authorization::default(), None)
-                .await
-                .unwrap_err();
+                .merge_agents_live(input, Authorization::default(), None);
+            let closed = tokio::time::timeout(Duration::from_secs(20), async {
+                let run = merged.id();
+                while merged.service.worker.active.lock().await.contains_key(&run) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                drop(authors);
+            });
+            let (merge, closed) = tokio::join!(merge, closed);
+            closed.expect("the merge waited for memberships before closing");
+            let error = merge.unwrap_err();
             assert_eq!(
                 error.message,
                 "The main agent must be the merge destination."

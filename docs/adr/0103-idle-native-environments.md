@@ -33,8 +33,14 @@ An idle environment gives way to everything else:
 
 - It never uses the last free slot of its node. Work refused for capacity also
   closes the idle environments on the nodes that refused it, and no others.
+- Its disk allowance counts while it is idle. It closes before pressure or the
+  disk reserve deletes the files of an inactive conversation on its node, and
+  only a remaining shortage deletes them. It also closes when running work on
+  its node is refused more disk.
 - Node pressure, drain, maintenance, an exclusive reservation, a deployment
   lease, manager shutdown, a pause, a wait and an expiration close it.
+- Its Git and plugin credential files stay readable until it closes, so a
+  removed or changed connection that supplied them closes it.
 - A message that cannot lease an account immediately returns to the queue.
 - A job or container found later makes it an ordinary ADR-0089 hold again, so
   reuse and pressure never stop observed work.
@@ -48,8 +54,8 @@ answer once more, with its disk writable. Any difference or failure up to this
 point closes it and leaves the message queued for an ordinary start, under the
 time limit it was sent with. The engine has not received that message, so this
 cannot run it twice. If the old environment is still writing its disk, the
-message waits for those files instead of failing. It fails only if the disk
-reports that the finished turn's files were not flushed, as any next message
+message waits for those files instead of failing. It fails only if the node
+cannot confirm that the finished turn's files were flushed, as any next message
 would. Once the environment accepts the message, the ordinary rules of a held
 turn apply.
 
@@ -57,10 +63,12 @@ Delegated tasks and agents with a time limit keep no idle environment. A limit
 applies to one turn while the environment has one fixed deadline. For the same
 reason reuse stops when less than 12 of its 13 hours remain.
 
-An idle environment is not work. Stop and rules do not act on it. Its closure
-cannot fail the completed turn, nor can moving the conversation or revoking the
-node, and a manager restart settles that turn as completed. Maintenance
-announces no interruption for it. A key-value marker names the idle attempt. The
+An idle environment is not work. Stop and rules do not act on it. Closing it,
+moving the conversation or revoking the node does not fail the completed turn,
+and a manager restart settles that turn as completed. As in ADR-0089, only a
+confirmed failure to write the turn's files, or a disk cleanup never confirmed,
+still does, now up to one window later. Maintenance announces no interruption
+for it. A key-value marker names the idle attempt. The
 checkpoint format does not change, so the previous manager version can still
 read it.
 
