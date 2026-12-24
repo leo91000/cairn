@@ -1608,7 +1608,8 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
 /// conversation since it was read; that stale attempt must simply retry next tick.
 fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Result<()> {
     let id = &prepared.id;
-    if conversation(db, id)?.agent_id != prepared.agent_id {
+    let chat = conversation(db, id)?;
+    if chat.agent_id != prepared.agent_id {
         return Ok(());
     }
     let shown = if error.status < 500 {
@@ -1616,6 +1617,15 @@ fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Res
     } else {
         "Unable to prepare this conversation.".into()
     };
+    // A pause does not hold answers: every tick tries them again. The same failure keeps its
+    // time, and its notice, until someone writes again.
+    if chat.paused
+        && let Some(failure) = preparation_failure(db, &chat)?
+        && failure.message == shown
+        && db.last_pending_message_at(id)? <= Some(failure.at)
+    {
+        return Ok(());
+    }
     db.set(
         &format!("chat-error:{id}"),
         &serde_json::to_value(PreparationFailure {

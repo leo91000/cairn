@@ -1810,6 +1810,68 @@ async fn an_answer_moves_on_even_while_the_queue_is_paused() {
 }
 
 #[tokio::test]
+async fn an_answer_that_cannot_start_is_told_once_while_it_is_retried() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    let answer = async || {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let (sent, body) = app
+            .request(
+                &app.owner,
+                "POST",
+                &format!("/api/chats/{chat}/messages"),
+                json!({ "id": id(), "text": "Private answer" }),
+            )
+            .await;
+        assert_eq!(sent, StatusCode::OK, "{body}");
+        app.service
+            .store
+            .transaction(|db| {
+                db.0.execute(
+                    "UPDATE chat_messages SET question_id=? WHERE status='queued'",
+                    ["a".repeat(64)],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    };
+    // The fixture has no managed Codex home for preparing this next turn.
+    let tick = async || {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        app.service.chat_tick(&HashSet::new()).await.unwrap();
+        let listed = app.get(&app.owner, "/api/chats").await;
+        let failed = find(&listed, "id", &chat).clone();
+        assert!(failed["error"].is_string(), "{failed}");
+        failed["readAt"].clone()
+    };
+
+    answer().await;
+    let failed_at = tick().await;
+    app.elapse().await;
+    assert_eq!(tick().await, failed_at, "the same failure");
+    for _ in 0..2 {
+        let pushed = app.pushed().await;
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0]["turn"], "failed");
+        assert_eq!(pushed[0]["turnEndedAt"], failed_at);
+        tick().await;
+    }
+
+    // Whoever writes again is told again.
+    answer().await;
+    assert_ne!(tick().await, failed_at);
+    assert!(app.pushed().await.is_empty());
+    app.elapse().await;
+    assert_eq!(app.pushed().await.len(), 1);
+}
+
+#[tokio::test]
 async fn an_older_beacon_receives_no_turn() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;

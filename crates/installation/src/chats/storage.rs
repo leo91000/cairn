@@ -579,6 +579,16 @@ impl Db<'_> {
     }
 
     /// Whether the conversation has a message waiting to be sent, read from the pending index.
+    pub(crate) fn last_pending_message_at(&self, chat: &str) -> Result<Option<i64>> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT max(created_at) FROM chat_messages
+                 WHERE chat_id=? AND status IN ('queued','sending')",
+            )?
+            .query_row([chat], |row| row.get(0))?)
+    }
+
     pub(crate) fn has_pending_messages(&self, chat: &str) -> Result<bool> {
         Ok(self
             .0
