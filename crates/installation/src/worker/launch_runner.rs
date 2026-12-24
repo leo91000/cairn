@@ -240,6 +240,14 @@ impl Execution<'_> {
                 &workspace.prepared,
             );
             plan["chat"] = native_chat;
+            plan["buildCache"] = crate::build_cache::for_turn(
+                self.s,
+                self.run,
+                &plan["backend"],
+                &plan["nativeMode"],
+            )
+            .await?
+            .unwrap_or_default();
             plan["nativeResumeQuotaRequired"] =
                 (saved.native_resume_quota_required == Some(true)).into();
         } else {
@@ -1172,6 +1180,13 @@ impl Execution<'_> {
             resources: &placement["resources"],
             node_lease_required: true,
             native_mode: placement["nativeMode"].clone(),
+            build_cache: crate::build_cache::for_turn(
+                s,
+                self.run,
+                &prepared["backend"],
+                &placement["nativeMode"],
+            )
+            .await?,
             backend: &prepared["backend"],
             runtime_id: &placement["runtimeId"],
             storage: RunnerStorage {

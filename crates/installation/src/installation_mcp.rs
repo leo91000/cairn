@@ -135,6 +135,8 @@ const OUTSIDE_CONVERSATIONS: &[&str] = &[
     "get_storage_settings",
     "save_storage_settings",
     "check_storage",
+    "get_build_cache_settings",
+    "save_build_cache_settings",
     "get_task_storage_limits",
     "save_task_storage_limits",
     "get_chat_plan_settings",

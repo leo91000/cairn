@@ -148,6 +148,47 @@ async fn stale_disk_cleanup_requires_confirmed_management_on_both_tools() {
 }
 
 #[tokio::test]
+async fn build_cache_settings_have_http_and_both_mcp_parity() {
+    let root = TempDir::new().unwrap();
+    let (s, client) = main_client(&root).await;
+    let token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
+    let read = common::relay_fixture::grant(&s, &["read"]).await;
+    let app = common::relay_fixture::router(s.clone()).await.unwrap();
+    let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
+    let path = "/api/settings/build-cache";
+    let request = owner
+        .authorize(common::request("GET", path))
+        .body(Body::empty())
+        .unwrap();
+    let mut settings = common::read_json(common::send(&app, request).await).await;
+    assert_eq!(settings["localGiB"], 100);
+    assert_eq!(settings["enabled"], false);
+    settings["enabled"] = true.into();
+    let (_, denied) = McpEndpoint::public(&app, &read)
+        .call("save_build_cache_settings", settings.clone())
+        .await;
+    assert_eq!(denied["result"]["isError"], true);
+    let request = owner
+        .authorize(common::request("PUT", path))
+        .body(Body::from(settings.to_string()))
+        .unwrap();
+    let response = common::send(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut current = common::read_json(response).await;
+    for rpc in [
+        McpEndpoint::public(&app, &token),
+        McpEndpoint::installation(&app, client.token()),
+    ] {
+        let (_, view) = rpc.call("get_build_cache_settings", json!({})).await;
+        assert_eq!(result(&view), &current);
+        current["localGiB"] = (current["localGiB"].as_u64().unwrap() + 1).into();
+        let (_, saved) = rpc.call("save_build_cache_settings", current.clone()).await;
+        assert_eq!(result(&saved)["localGiB"], current["localGiB"]);
+        current = result(&saved).clone();
+    }
+}
+
+#[tokio::test]
 async fn task_storage_limits_have_http_and_both_mcp_parity_without_agent_increases() {
     let root = TempDir::new().unwrap();
     let (s, client) = main_client(&root).await;
@@ -1361,6 +1402,8 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "list_audit",
         "get_node_runtime_settings",
         "save_node_runtime_settings",
+        "get_build_cache_settings",
+        "save_build_cache_settings",
         "get_task_storage_limits",
         "save_task_storage_limits",
         "get_chat_plan_settings",
