@@ -18,7 +18,7 @@ import {
 import Icon from './Icon.vue'
 
 defineOptions({ inheritAttrs: false })
-const props = defineProps<{ skills: SkillOption[], compact?: boolean }>()
+const props = defineProps<{ skills: SkillOption[], compact?: boolean, menuBelow?: boolean }>()
 const emit = defineEmits<{ keydown: [KeyboardEvent], skillsOpen: [] }>()
 const model = defineModel<string>({ required: true })
 const textarea = ref<HTMLTextAreaElement>()
@@ -125,7 +125,8 @@ defineExpose({ focus: () => textarea.value?.focus() })
       :id="listId"
       :role="matches.length ? 'listbox' : 'status'"
       aria-label="Skills"
-      class="skill-menu absolute inset-x-0 bottom-full z-20 mb-6 overflow-hidden rounded-card border border-line bg-raised shadow-[0_12px_40px_#0000001f] phone:mb-5"
+      class="skill-menu absolute inset-x-0 z-20 overflow-hidden rounded-card border border-line bg-raised shadow-[0_12px_40px_#0000001f]"
+      :class="menuBelow ? 'top-full mt-2' : 'bottom-full mb-6 phone:mb-5'"
     >
       <div class="flex items-center justify-between gap-3 border-b border-line/70 px-3 py-2 text-[11px] text-muted">
         <span class="font-semibold uppercase tracking-wide">Skills</span>

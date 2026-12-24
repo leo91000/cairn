@@ -359,7 +359,7 @@ test('a focused row moving to Running leaves the distant viewport in place', asy
   await list.evaluate(list => list.scrollTop = list.scrollHeight)
   await expect(last).toBeInViewport()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Keep working. fixture:chat-hang' })
-  await expect(list.getByRole('region', { name: 'Running', exact: true }).locator('[data-fil-control="open"]')).toBeFocused()
+  await expect(list.getByRole('region', { name: 'At work', exact: true }).locator('[data-fil-control="open"]')).toBeFocused()
   await expect(last).toBeInViewport()
 })
 

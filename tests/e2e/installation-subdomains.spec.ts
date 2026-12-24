@@ -23,7 +23,7 @@ import {
 import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
 import { enableChatPlan } from './chat-plan-setup'
 import { useRelayForHttpMocks } from './fixtures'
-import { signOutFromMenu } from './navigation'
+import { openSettings, sectionLink, signOutFromMenu } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
 
 test('the owner changes the installation address and old links keep their query and fragment', async ({ page, browser }, testInfo) => {
@@ -401,7 +401,6 @@ async function runInstallationSubdomainJourney(
       try {
         await deletingTab.goto(`${hostedOrigin}/chats/${deleted.slug}`)
         await deletingTab.getByRole('button', { name: 'Conversation panel', exact: true }).click()
-        await deletingTab.getByTestId('conversation-panel').getByRole('button', { name: 'Actions', exact: true }).click()
         await deletingTab.getByRole('button', { name: 'Delete conversation', exact: true }).click()
         await deletingTab.getByRole('button', { name: 'Delete now', exact: true }).click()
         await expect(deletingTab).toHaveURL(`${hostedOrigin}/chats`)
@@ -466,7 +465,7 @@ async function runInstallationSubdomainJourney(
         await expect(search).toBeFocused()
         if (text)
           await search.fill(text)
-        const label = text ? `Start a conversation: “${text}”` : 'New conversation'
+        const label = text ? `Give “${text}” to` : 'New conversation'
         await expect(palette.getByRole('option', { selected: true })).toContainText(label)
 
         const arrival = page.waitForRequest(request => request.isNavigationRequest() && request.frame() === page.mainFrame()
@@ -609,12 +608,11 @@ async function runInstallationSubdomainJourney(
       }
 
       const settingsDestinations = [
-        ['Integrations', '/connections', page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'Connections', exact: true })],
-        ['Sensitive zone', '/settings/sensitive', page.getByRole('heading', { name: 'Sensitive zone', exact: true, level: 2 })],
+        [page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Space', exact: true }), '/projects', page.getByRole('heading', { name: 'Projects', exact: true, level: 1 })],
+        [sectionLink(page, 'Sensitive zone'), '/settings/sensitive', page.getByRole('heading', { name: 'Sensitive zone', exact: true, level: 2 })],
       ] as const
-      for (const [label, path, focus] of settingsDestinations) {
+      for (const [link, path, focus] of settingsDestinations) {
         const draftId = await openAccountWithDraft(text, workspace)
-        const link = page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: label, exact: true })
         await link.focus()
         const arrival = page.waitForRequest(request => request.isNavigationRequest() && request.url().startsWith(`${hostedOrigin}${path}?`))
         await page.keyboard.press('Enter')
@@ -917,15 +915,15 @@ async function runInstallationSubdomainJourney(
           return set.call(this, key, value)
         }
       }, hostedOrigin)
-      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
+      await openSettings(page, 'Agents')
       await expect(page).toHaveURL(`${hostedOrigin}/agents`)
       await expect(page.getByRole('heading', { name: 'Agents', exact: true, level: 1 })).toBeVisible()
-      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
-      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Projects', exact: true }).click()
+      await openSettings(page, 'Agents')
+      await openSettings(page, 'Projects')
       await expect(page).toHaveURL(`${hostedOrigin}/projects`)
       await page.goBack()
       await expect(page).toHaveURL(`${hostedOrigin}/agents`)
-      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Projects', exact: true }).click()
+      await openSettings(page, 'Projects')
       // Reloading after moving through Settings preserves the cross-origin return when session storage is full.
       await page.reload()
       await expect(page.getByRole('heading', { name: 'Projects', exact: true, level: 1 })).toBeVisible()
@@ -945,8 +943,8 @@ async function runInstallationSubdomainJourney(
               : page.getByRole('link', { name: 'Back to Cairn', exact: true })
             await returnFromAccountWithKeyboard(back)
             await expect(page).toHaveURL(`${hostedOrigin}/`)
-            const heading = layout === 'phone' ? 'Fil' : 'Pick up where your agents are.'
-            await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeFocused()
+            const heading = layout === 'phone' ? /^Fil$/ : /^(What are we building\?|All balanced)$/
+            await expect(page.getByRole('heading', { name: heading, level: 1 })).toBeFocused()
             const arrived = await page.evaluate(() => performance.getEntriesByType('navigation')[0]!.name)
             expect(new URL(arrived).searchParams.get('cairn_workspace_keyboard')).toBe('1')
           })
@@ -1040,8 +1038,8 @@ async function runInstallationSubdomainJourney(
             : page.getByRole('link', { name: 'Back to Cairn', exact: true })
           await returnFromAccountWithKeyboard(back)
           await expect(page).toHaveURL(`${hostedOrigin}/`)
-          const heading = layout === 'phone' ? 'Fil' : 'Pick up where your agents are.'
-          await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeFocused()
+          const heading = layout === 'phone' ? /^Fil$/ : /^(What are we building\?|All balanced)$/
+          await expect(page.getByRole('heading', { name: heading, level: 1 })).toBeFocused()
           const arrived = await page.evaluate(() => performance.getEntriesByType('navigation')[0]!.name)
           expect(new URL(arrived).searchParams.get('cairn_workspace_keyboard')).toBe('1')
         })
@@ -1156,7 +1154,7 @@ async function runInstallationSubdomainJourney(
     const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
     const unsent = 'Pineapples report to the midnight observatory'
     await palette.getByRole('combobox', { name: 'Search', exact: true }).fill(unsent)
-    await palette.getByRole('option', { name: /^Start a conversation:/ }).click()
+    await palette.getByRole('option', { name: /^Give “/ }).click()
     await expect(composer).toHaveValue(unsent)
 
     await page.getByRole('link', { name: 'Settings', exact: true }).press('Enter')
@@ -1166,7 +1164,7 @@ async function runInstallationSubdomainJourney(
     })
     await page.getByRole('button', { name: 'Open account settings', exact: true }).press('Enter')
     const requestedAccount = new URL((await beaconNavigation).url())
-    expect(requestedAccount.searchParams.get('workspace_return')).toBe(`${hostedOrigin}/chats`)
+    expect(requestedAccount.searchParams.get('workspace_return')).toBe(`${hostedOrigin}/`)
     for (const value of requestedAccount.searchParams.values()) {
       expect(decodeURIComponent(value).replaceAll('+', ' ')).not.toContain(unsent)
       expect(decodeURIComponent(value)).not.toContain('draft=')
@@ -1174,9 +1172,10 @@ async function runInstallationSubdomainJourney(
 
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
     await returnFromAccountWithKeyboard(page.getByRole('link', { name: 'Back to Cairn', exact: true }))
-    await expect(page).toHaveURL(`${hostedOrigin}/chats`)
+    await expect(page).toHaveURL(`${hostedOrigin}/`)
     await expect(composer).toHaveValue(unsent)
     await composer.fill('')
+    await page.goto(`${hostedOrigin}/chats`)
 
     await page.addInitScript((workspaceOrigin) => {
       if (location.origin === workspaceOrigin && localStorage.getItem('test-long-account-visit') === '1') {
@@ -1232,11 +1231,12 @@ async function runInstallationSubdomainJourney(
       const privateDraft = 'The owls moved the private rehearsal to Thursday'
       await page.getByRole('button', { name: 'Search workspace', exact: true }).click()
       await palette.getByRole('combobox', { name: 'Search', exact: true }).fill(privateDraft)
-      await palette.getByRole('option', { name: /^Start a conversation:/ }).click()
+      await palette.getByRole('option', { name: /^Give “/ }).click()
       await expect(composer).toHaveValue(privateDraft)
-      await expect(page).toHaveURL(`${hostedOrigin}/chats`)
 
-      const workspace = `${hostedOrigin}/chats`
+      const workspace = `${hostedOrigin}/`
+      await expect(page).toHaveURL(workspace)
+
       await page.evaluate(() => localStorage.setItem('test-long-account-visit', '1'))
       const id = await openAccountWithDraft(privateDraft, workspace)
       await followDraftReturnLink(privateDraft, id)

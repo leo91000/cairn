@@ -62,7 +62,7 @@ function place(rect: DOMRect) {
 }
 
 function items() {
-  return Array.from(menu.value?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled):not([aria-disabled="true"])') ?? [])
+  return Array.from(menu.value?.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled):not([aria-disabled="true"])') ?? [])
 }
 
 function dismiss() {
@@ -93,7 +93,9 @@ async function show(focus: 'first' | 'last' = 'first') {
   if (!open.value)
     return
   const list = items()
-  const item = focus === 'first' ? list[0] : list.at(-1)
+  // A menu of choices opens on the current one.
+  const checked = list.find(item => item.getAttribute('aria-checked') === 'true')
+  const item = checked ?? (focus === 'first' ? list[0] : list.at(-1))
   item?.focus({ preventScroll: true })
   item?.scrollIntoView({ block: 'nearest' })
   // An item that is removed or disabled while focused would drop focus to the page, where the
@@ -105,7 +107,7 @@ async function show(focus: 'first' | 'last' = 'first') {
     const disabledHere = !!active && !!menu.value?.contains(active) && active.matches(':disabled, [aria-disabled="true"]')
     if (!open.value || (!lost && !disabledHere))
       return
-    const all = Array.from(menu.value?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])
+    const all = Array.from(menu.value?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])
     const at = active ? all.indexOf(active) : -1
     const enabled = items()
     const next = at < 0 ? enabled[0] : [...all.slice(at + 1), ...all.slice(0, at)].find(item => enabled.includes(item))
@@ -247,7 +249,7 @@ defineExpose({ show, hide, trigger })
         <div
           :id="id"
           role="menu"
-          class="[&_[role=menuitem]:focus-visible]:inset-focus-ring"
+          class="[&_[role^=menuitem]:focus-visible]:inset-focus-ring"
           :aria-label="menuLabel ?? label"
           :aria-describedby="describedby"
         >

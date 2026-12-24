@@ -10,15 +10,17 @@ import {
 import { Keyboard, LogOut, Settings } from '../icons'
 import Icon from './Icon.vue'
 
-// `labelled` shows the email beside the avatar and opens the menu above it, at the foot of the
-// workspace sidebar; `shortcuts` adds the keyboard shortcuts there, since the sidebar has no button for them.
+// `rail` places the menu beside the avatar, at the foot of the navigation rail, where `status`
+// colours the installation's connection; `shortcuts` adds the keyboard shortcuts there, since the
+// rail has no button for them.
 const props = withDefaults(defineProps<{
   email: string
   disabled?: boolean
-  labelled?: boolean
+  rail?: boolean
+  status?: string
   shortcuts?: boolean
   responsiveNav?: boolean
-}>(), { labelled: false, shortcuts: false })
+}>(), { rail: false, shortcuts: false })
 const emit = defineEmits<{ settings: [keyboard: boolean], signOut: [], shortcuts: [] }>()
 const id = useId()
 const root = ref<HTMLElement>()
@@ -36,11 +38,11 @@ function place() {
     return
   }
 
-  if (props.labelled) {
+  if (props.rail) {
     const height = menu.value?.offsetHeight ?? 0
     position.value = {
-      left: `${Math.max(12, Math.min(anchor.left, innerWidth - 244))}px`,
-      top: `${Math.max(12, anchor.top - height - 6)}px`,
+      left: `${Math.max(12, Math.min(anchor.right + 10, innerWidth - 244))}px`,
+      top: `${Math.max(12, anchor.bottom - height)}px`,
     }
     return
   }
@@ -118,12 +120,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" :class="labelled ? 'min-w-0 flex-1' : 'shrink-0'">
+  <div ref="root" class="shrink-0">
     <button
       :id="`${id}-trigger`"
       ref="trigger"
       type="button"
-      :aria-label="labelled && email ? `Account: ${email}` : 'Account'"
+      :aria-label="rail && email ? `Account: ${email}` : 'Account'"
       :title="email"
       aria-haspopup="menu"
       :aria-expanded="open"
@@ -131,19 +133,19 @@ onBeforeUnmount(() => {
       :disabled="disabled"
       data-account-menu-trigger
       :data-responsive-nav="responsiveNav ? 'account-menu' : undefined"
-      class="focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-accent disabled:opacity-50"
-      :class="labelled ? 'flex w-full min-w-0 items-center gap-2.5 rounded-lg p-1 text-left hover:bg-hover' : 'grid size-11 place-items-center rounded-full border border-line bg-soft text-sm font-semibold text-accent hover:bg-hover'"
+      class="relative grid place-items-center rounded-full bg-soft text-sm font-semibold text-accent focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-accent disabled:opacity-50"
+      :class="rail ? 'size-10' : 'size-11 border border-line hover:bg-hover'"
       @click="open ? close() : show()"
       @keydown.down.prevent="show()"
       @keydown.up.prevent="show(true)"
     >
-      <template v-if="labelled">
-        <span class="grid size-8 shrink-0 place-items-center rounded-full border border-line bg-soft text-xs font-semibold text-accent">{{ email.slice(0, 1).toUpperCase() }}</span>
-        <span class="min-w-0 truncate text-[12.5px] font-medium text-ink">{{ email }}</span>
-      </template>
-      <template v-else>
-        {{ email.slice(0, 1).toUpperCase() }}
-      </template>
+      {{ email.slice(0, 1).toUpperCase() }}
+      <span
+        v-if="rail && status"
+        aria-hidden="true"
+        class="absolute -right-px -bottom-px size-3 rounded-full ring-[2.5px] ring-table"
+        :class="status"
+      />
     </button>
     <div
       :id="`${id}-menu`"

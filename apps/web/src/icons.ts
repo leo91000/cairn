@@ -7,6 +7,7 @@ export const ArrowLeft = 'i-lucide-arrow-left' as const
 export const ArrowUpRight = 'i-lucide-arrow-up-right' as const
 export const BookOpen = 'i-lucide-book-open' as const
 export const Bot = 'i-lucide-bot' as const
+export const Box = 'i-lucide-box' as const
 export const Braces = 'i-lucide-braces' as const
 export const CalendarDays = 'i-lucide-calendar-days' as const
 export const CalendarRange = 'i-lucide-calendar-range' as const

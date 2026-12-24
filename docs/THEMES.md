@@ -25,7 +25,7 @@ The same control renders as three preview cards in Settings.
 
 The "Signal" palette in `apps/web/src/styles/theme.css` (paper and ink with the Cairn blue as
 the single accent and coral for what needs attention)
-defines canvas, panels, raised surfaces,
+defines the table that carries the navigation, the canvas (the sheet pages rest on), panels, raised surfaces,
 inset code/inputs, borders, text, and semantic colors. Tailwind utilities such as
 `bg-surface`, `text-ink`, and `border-line` resolve through `light-dark()` pairs.
 Dark mode covers cards, tables, forms, validation, toasts,
@@ -74,7 +74,7 @@ the app preference.
 
 The light primary button
 keeps white text on Prussian blue `#14365A` (12.32:1), and the dark theme keeps
-ink `#0F0F14` on `#8DB8E8` (9.24:1). Links use the same primary pair.
+ink `#0D1A29` on `#8DB8E8` (8.5:1). Links use the same primary pair.
 
 Run `uv run scripts/dev/generate-brand-icons.py` from the repository root.
 It uses the transparent PNG and outlined lettering in `scripts/dev/brand` to

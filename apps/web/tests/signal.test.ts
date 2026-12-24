@@ -557,7 +557,7 @@ describe('fil sections', () => {
     expect(sections.map(section => [section.key, section.label, section.items.map(item => item.title)])).toEqual([
       ['needs', 'Needs you', ['failed', 'answer']],
       ['unread', 'Unread', ['finished']],
-      ['running', 'Running', ['working']],
+      ['running', 'At work', ['working']],
       ['recent', 'Recent', ['recent']],
     ])
   })

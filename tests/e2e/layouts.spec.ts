@@ -13,6 +13,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { openSettings } from './navigation'
 
 async function fits(page: Page) {
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
@@ -75,17 +76,10 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     }
     const sidebar = page.getByRole('complementary', { name: 'Sidebar', exact: true })
     if (await sidebar.isVisible()) {
-      const back = sidebar.getByRole('link', { name: 'Back to Cairn', exact: true })
-      if (settingsSections[destination]) {
-        if (!await back.isVisible())
-          await sidebar.getByRole('link', { name: 'Settings', exact: true }).click()
-        await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: settingsSections[destination], exact: true }).click()
-      }
-      else {
-        if (await back.isVisible())
-          await back.click()
+      if (settingsSections[destination])
+        await openSettings(page, settingsSections[destination])
+      else
         await sidebar.getByRole('link', { name: destination === '/' ? 'Fil' : 'Rules', exact: true }).click()
-      }
     }
     else {
       const dock = page.getByRole('navigation', { name: 'Quick navigation' })
@@ -162,7 +156,10 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       await expect(page.locator(ready).first()).toBeVisible()
       if (name === 'overview') {
         const icon = colorScheme === 'dark' ? /cairn-app-dark\.svg/ : /cairn-app\.svg/
-        await expect(page.locator('.installation-header:visible .cairn-app-tile')).toHaveCSS('background-image', icon)
+        if (viewport.width <= 640)
+          await expect(page.locator('.installation-header:visible .cairn-app-tile')).toHaveCSS('background-image', icon)
+        else
+          await expect(page.locator('.nav-rail img[src="/brand/cairn-stones.webp"]')).toBeVisible()
       }
 
       await screenshot(`${viewport.width}-${name}`)
@@ -276,7 +273,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     await pullRequest.locator('.data-content').evaluate(el => el.scrollTo(0, 0))
     await screenshot(`${viewport.width}-structured-files`)
     await expect(page.getByTestId('agent-step').first()).toBeVisible()
-    const { action } = await openChatDetails(page, 'actions')
+    const { action } = await openChatDetails(page)
     await action('Technical details').click()
     await expect(page.getByRole('dialog', { name: 'Technical details', exact: true })).toBeVisible()
     await screenshot(`${viewport.width}-technical-details`)

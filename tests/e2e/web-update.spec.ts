@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test as base, expect } from '@playwright/test'
 import { build, preview } from 'vite'
+import { openSettings } from './navigation'
 
 // Exercise the shipped chunks without starting agents or needing account credentials.
 const previousBuildId = '0'.repeat(64)
@@ -134,16 +135,18 @@ test('offers recovery when Connections cannot load after a deployment', async ({
     return route.fulfill({ path: file, headers: { 'cache-control': 'no-store' } })
   })
   await account(page)
-  await page.goto(`${webUrl}/installations/demo/settings`)
-  await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 1 })).toBeVisible()
+  // Phones reach Integrations from Settings, wide windows from the Space.
+  const [origin, title] = page.viewportSize()!.width <= 640 ? ['settings', 'Settings'] : ['projects', 'Projects']
+  await page.goto(`${webUrl}/installations/demo/${origin}`)
+  await expect(page.getByRole('heading', { name: title, exact: true, level: 1 })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Reload Cairn' })).toHaveCount(0)
   deployed = true
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Integrations', exact: true }).click()
+  await openSettings(page, 'Integrations')
   await expect(page.getByRole('alert').filter({ hasText: 'Reload Cairn' })).toContainText('This page couldn’t load.')
-  await expect(page).toHaveURL(`${webUrl}/installations/demo/settings`)
-  await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 1 })).toBeVisible()
+  await expect(page).toHaveURL(`${webUrl}/installations/demo/${origin}`)
+  await expect(page.getByRole('heading', { name: title, exact: true, level: 1 })).toBeVisible()
   await page.screenshot({ path: test.info().outputPath('web-update.png') })
   await page.getByRole('button', { name: 'Reload Cairn' }).click()
   await expect(page).toHaveURL(`${webUrl}/installations/demo/connections`)

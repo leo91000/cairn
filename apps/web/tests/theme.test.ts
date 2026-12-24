@@ -43,7 +43,7 @@ describe('theme bootstrap', () => {
     const page = bootstrap(null, true)
     expect(page.root.dataset).toEqual({ theme: 'dark', themePreference: 'system' })
     expect(page.root.style.colorScheme).toBe('dark')
-    expect(page.color()).toBe('#0f0f14')
+    expect(page.color()).toBe('#13131a')
     expect(page.favicon()).toBe('/brand/cairn-app-dark.svg')
     expect(bootstrap('light', true).root.dataset.theme).toBe('light')
     expect(bootstrap('invalid', true).root.dataset.themePreference).toBe('system')

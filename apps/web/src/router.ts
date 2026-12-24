@@ -104,7 +104,7 @@ export function workspaceRouter(base = '/') {
   const router = createRouter({
     history: createWebHistory(base),
     routes: [
-      { path: '/', component: () => import('./views/Fil.vue') },
+      { path: '/', component: () => import('./views/Chats.vue') },
       { path: '/chats/:id?', component: () => import('./views/Chats.vue') },
       { path: '/plugins', component: () => import('./views/Plugins.vue') },
       { path: '/plugins/oauth/callback', component: () => import('./views/PluginOAuthCallback.vue'), props: { embedded: true } },
