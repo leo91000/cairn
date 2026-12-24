@@ -224,6 +224,14 @@ class QuestionReplyTest {
 
             build.cairn.app.analytics.Analytics.client.close()
             runBlocking { preferences.setAnalyticsEnabled(false) }
+            build.cairn.app.analytics.Analytics.setEnabled(true, recordChange = false)
+            assertTrue(
+                "the answer itself says so",
+                exchange(200, measured = true).second.all {
+                    it.getHeader("X-Cairn-Analytics-Opt-Out") == "1"
+                },
+            )
+            build.cairn.app.analytics.Analytics.client.close()
             assertEquals("", events())
         } finally {
             runBlocking { preferences.setAnalyticsEnabled(true) }

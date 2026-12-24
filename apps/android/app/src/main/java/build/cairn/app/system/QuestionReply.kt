@@ -23,12 +23,12 @@ import build.cairn.app.data.ApiException
 import build.cairn.app.data.CairnApi
 import build.cairn.app.data.ChatQuestion
 import build.cairn.app.data.KeystoreSessionVault
-import build.cairn.app.data.Preferences
 import build.cairn.app.data.QUESTION_CHANNEL
 import build.cairn.app.data.QuestionAnswer
 import build.cairn.app.data.QuestionOption
 import build.cairn.app.data.Session
 import build.cairn.app.data.SessionVault
+import build.cairn.app.data.applyAnalyticsChoice
 import build.cairn.app.data.defaultBeaconOrigin
 import build.cairn.app.data.segment
 import build.cairn.app.data.serverOrigin
@@ -41,7 +41,6 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 
 private const val REPLY_TEXT = "reply"
@@ -233,10 +232,6 @@ internal class QuestionReply(
     /** Nothing has opened the app in this process, which may end with this work. */
     private suspend fun measure(api: CairnApi, session: Session, hasComment: Boolean) {
         if (!Analytics.client.isConfigured) {
-            Analytics.setEnabled(
-                Preferences(context).analyticsEnabled.first(),
-                recordChange = false,
-            )
             Analytics.configure(api.origin, session.posthog, api.http)
             session.account?.let { Analytics.identify(it.id, it.email) }
         }
@@ -261,6 +256,7 @@ internal class QuestionReply(
         lastAttempt: Boolean,
     ): Boolean {
         try {
+            applyAnalyticsChoice(context)
             val origin = serverOrigin(beaconOrigin, BuildConfig.DEBUG)
             val session = CairnApi(origin, vault).get<Session>("/account/session")
             val mine =

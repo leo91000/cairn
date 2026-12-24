@@ -151,7 +151,9 @@ fn unread_turn(db: &Db<'_>, chat_id: &str, account: &str) -> Result<Option<TurnO
     let mut chat = crate::chats::view(db, serde_json::to_value(chat)?)?;
     let unread = crate::reads::Reads::load(db, account)?.turn_unread(db, &mut chat)?;
 
-    if !unread {
+    // Whoever wrote again, by answering a question for example, already moved on: the next turn
+    // may only be slow to start. A paused queue starts nothing.
+    if !unread || (chat["paused"] != true && db.has_pending_messages(chat_id)?) {
         return Ok(None);
     }
     let failed = chat["error"].is_string() && chat["paused"] == true;

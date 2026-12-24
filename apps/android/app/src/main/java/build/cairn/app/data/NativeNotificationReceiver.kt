@@ -56,6 +56,7 @@ class NativeNotificationReceiver(
         if (beaconOrigin.isBlank()) return false
         val preferences = NotificationPreferences(context)
         if (!preferences.enabled.first() || !notificationsAllowed(context)) return false
+        applyAnalyticsChoice(context)
         val origin = serverOrigin(beaconOrigin, BuildConfig.DEBUG)
         val originalCookie = vault.read(origin.toString()) ?: return false
         val api = CairnApi(origin, vault)

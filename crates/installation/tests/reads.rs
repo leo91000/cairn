@@ -1463,6 +1463,20 @@ async fn stopped_working_and_unattended_turns_notify_nobody() {
     app.elapse().await;
     assert!(app.pushed().await.is_empty(), "it is working again");
 
+    // Written again before the notice leaves, while the next turn has yet to start.
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    let (sent, body) = app
+        .request(
+            &app.owner,
+            "POST",
+            &format!("/api/chats/{chat}/messages"),
+            json!({ "id": id(), "text": "One more thing" }),
+        )
+        .await;
+    assert_eq!(sent, StatusCode::OK, "{body}");
+    app.elapse().await;
+    assert!(app.pushed().await.is_empty(), "the person wrote again");
+
     // A compaction leaves the reply it follows as it was.
     let compacted = chat.clone();
     app.service
