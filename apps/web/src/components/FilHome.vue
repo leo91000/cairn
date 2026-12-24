@@ -6,6 +6,7 @@ import type { FilItem } from '../signal'
 import {
   computed,
   inject,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -22,6 +23,7 @@ import { comingUp, needsAnswer, quickQuestion } from '../fil-home'
 import { ArrowUpRight, MessageCircle } from '../icons'
 import { focusAndReveal } from '../navigation-focus'
 import { pageSession, rulePreview } from '../page-previews'
+import { ruleAgenda } from '../rule-agenda'
 import { typingTarget } from '../shortcuts'
 import { shortAge } from '../signal'
 import { workspaceFilKey } from '../workspace-actions'
@@ -76,6 +78,9 @@ async function answer(item: FilItem, question: ChatQuestion, fieldId: string, op
   if (busy.value || answered.value[question.id])
     return
 
+  // The choices are disabled meanwhile, which drops the focus.
+  const choice = document.activeElement
+  const card = choice?.closest<HTMLElement>('[data-home-question]')
   busy.value = question.id
   failed.value = undefined
   const key = `${question.id}:${option.id}`
@@ -98,6 +103,9 @@ async function answer(item: FilItem, question: ChatQuestion, fieldId: string, op
   }
   finally {
     busy.value = undefined
+    await nextTick()
+    if (choice instanceof HTMLElement && document.activeElement === document.body)
+      (choice.isConnected ? choice : card?.querySelector<HTMLElement>('[data-home-answered]'))?.focus({ preventScroll: true })
   }
 }
 
@@ -127,7 +135,7 @@ const wide = computed(() => {
 // Number keys point at a choice of the focused card, or of the first question; Enter confirms it.
 function pick(event: KeyboardEvent) {
   if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || !/^[1-4]$/.test(event.key)
-    || typingTarget(event.target) || document.querySelector('dialog[open], [popover]:popover-open')) {
+    || typingTarget(event.target) || document.querySelector('dialog:modal, [popover]:popover-open')) {
     return
   }
 
@@ -151,6 +159,12 @@ async function loadRules() {
     // The Rules page reports its own errors; here the section only stays shorter.
   }
 }
+
+// A run whose time has passed gets its next date from the server, which may take a moment to start it.
+watch(shell.now, (now) => {
+  if (ruleAgenda(rules.value).upcoming.some(({ date }) => date.getTime() <= now))
+    void loadRules()
+})
 
 onMounted(() => {
   document.addEventListener('keydown', pick)
@@ -241,7 +255,13 @@ function when(at: number) {
                 <Icon :name="MessageCircle" :size="16" />{{ quick(item)!.options.length ? 'Reply in words' : 'Answer' }}
               </RouterLink>
             </template>
-            <p v-else-if="quick(item)" role="status" class="text-[13px] font-semibold text-success">
+            <p
+              v-else-if="quick(item)"
+              role="status"
+              data-home-answered
+              tabindex="-1"
+              class="outline-none text-[13px] font-semibold text-success"
+            >
               Answer sent
             </p>
             <template v-else>

@@ -17,6 +17,9 @@ const readOnly = shallowRef(false)
 const highlighted = shallowRef<string>()
 const inline = shallowRef(false)
 const writing = shallowRef(false)
+const conversation = shallowRef(true)
+const composer = shallowRef(true)
+const message = shallowRef<HTMLTextAreaElement>()
 window.questionnaireAccess = (value: boolean) => {
   readOnly.value = value
 }
@@ -24,6 +27,11 @@ window.questionnaireAccess = (value: boolean) => {
 window.questionnaireInline = (isWriting = false) => {
   inline.value = true
   writing.value = isWriting
+}
+
+// The conversation page keeps its composer after the questions of a conversation leave it.
+window.questionnaireLeave = () => {
+  conversation.value = false
 }
 
 window.questionnaireHighlight = (id?: string) => {
@@ -64,10 +72,10 @@ window.questionnaireRaw = (fields: unknown) => {
   }]
 }
 
-window.questionnaire = (fields: unknown) => {
+window.questionnaire = (fields: unknown, chatId = 'chat') => {
   const value = {
-    id: 'question',
-    chatId: 'chat',
+    id: chatId === 'chat' ? 'question' : `question-${chatId}`,
+    chatId,
     blocking: false,
     status: 'pending',
     source: 'cairn',
@@ -80,7 +88,7 @@ window.questionnaire = (fields: unknown) => {
 }
 
 createApp({
-  render: () => h('main', [h(ChatQuestions, {
+  render: () => h('main', [conversation.value && h(ChatQuestions, {
     questions: questions.value,
     active: false,
     readOnly: readOnly.value,
@@ -91,7 +99,11 @@ createApp({
     onAnswered: () => {
       questions.value = []
     },
-  }), h(ActivityFeed, {
+    onPlace: (taken: boolean) => {
+      composer.value = !taken
+    },
+    onRelease: () => message.value?.focus(),
+  }), inline.value && h('textarea', { 'ref': message, 'aria-label': 'Message', 'hidden': !composer.value }), h(ActivityFeed, {
     events: [],
     timeline: history.value,
     active: false,
@@ -107,9 +119,10 @@ declare global {
   interface Window {
     questionnaireRaw: (fields: unknown) => void
     questionnaireHistory: (text: string) => void
-    questionnaire: (fields: unknown) => void
+    questionnaire: (fields: unknown, chatId?: string) => void
     questionnaireAccess: (readOnly: boolean) => void
     questionnaireInline: (writing?: boolean) => void
+    questionnaireLeave: () => void
     questionnaireHighlight: (id?: string) => void
   }
 }

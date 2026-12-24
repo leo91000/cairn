@@ -213,7 +213,8 @@ function trackConversationPointer(event: PointerEvent) {
 }
 
 async function newConversation(text: string, keyboard: boolean, query?: LocationQueryRaw) {
-  if (!query && route.path.startsWith('/chats') && conversationView.value?.newConversation) {
+  // Words given to a new task start it afresh; home otherwise keeps its unsent message and choices.
+  if (!query && (route.path.startsWith('/chats') || (text && route.path === '/')) && conversationView.value?.newConversation) {
     closeNewComposerDialogs()
     return conversationView.value.newConversation(text)
   }
@@ -626,6 +627,11 @@ const {
 } = useConfigurationScroll(mainScroller)
 
 const filPage = computed(() => route.path === '/')
+// A window narrowed to a phone over home keeps its hidden composer, with its files and choices.
+const composerKept = ref(false)
+watch([filPage, phone], ([home, narrow], [previousHome, previousNarrow]) => {
+  composerKept.value = home && narrow && (composerKept.value || (previousHome && !previousNarrow))
+}, { flush: 'sync' })
 const filWorkspace = computed(() => filPage.value || route.path.startsWith('/chats'))
 watch(() => route.path, async () => {
   await nextTick()
@@ -767,7 +773,7 @@ function key(event: KeyboardEvent) {
     return
   }
 
-  const dialogOpen = !!document.querySelector('dialog[open]')
+  const dialogOpen = !!document.querySelector('dialog:modal')
   if (!dialogOpen)
     scrollFromBody(event)
 
@@ -1037,7 +1043,7 @@ function submitSnooze() {
           <!-- The phone's home is the Fil alone; wide windows keep one composer from home into the conversation. -->
           <component
             :is="Component"
-            v-if="!filPage || !phone"
+            v-if="!filPage || !phone || composerKept"
             ref="conversationView"
             :key="filWorkspace ? '/chats' : route.path"
           >

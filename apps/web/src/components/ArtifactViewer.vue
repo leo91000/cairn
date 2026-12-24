@@ -3,6 +3,7 @@ import type { Deliverable } from '../../../../packages/contracts/artifacts'
 import {
   computed,
   defineAsyncComponent,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -56,13 +57,14 @@ const props = defineProps<{
   /** The window has room for a file beside the conversation, which stays usable. */
   docked?: boolean
 }>()
-const emit = defineEmits<{ close: [], beside: [open: boolean] }>()
+const emit = defineEmits<{ close: [], beside: [open: boolean], select: [id: string] }>()
 const ArtifactPdf = defineAsyncComponent(() => import('./ArtifactPdf.vue'))
 const dialog = ref<HTMLDialogElement>()
 const viewer = ref<HTMLElement>()
 const selected = ref(props.initial ?? '')
 // Beside the conversation, another file can be opened from there.
 watch(() => props.initial, initial => selected.value = initial ?? '')
+watch(selected, id => emit('select', id))
 const current = computed(() => props.items.find(item => item.id === selected.value))
 const latest = computed(() => latestArtifacts(props.items))
 const selecting = ref(false)
@@ -322,8 +324,18 @@ onBeforeUnmount(() => {
   const restore = !beside.value || dialog.value?.contains(document.activeElement) || document.activeElement === document.body
   emit('beside', false)
   dialog.value?.close()
-  if (restore)
+  if (!restore)
+    return
+  if (!beside.value) {
     previousFocus?.focus()
+    return
+  }
+
+  // The panel the file was opened from comes back with this update.
+  void nextTick(() => {
+    if (!document.activeElement || document.activeElement === document.body)
+      previousFocus?.focus()
+  })
 })
 </script>
 

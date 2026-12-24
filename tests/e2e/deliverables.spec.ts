@@ -1075,3 +1075,65 @@ test('thumbnails leave large originals unfetched until selected', async ({ page,
   await expect.poll(() => originals.length).toBeGreaterThan(0)
   await expect(viewer.getByRole('img', { name: 'Map' })).toBeVisible()
 })
+
+test('a file beside the conversation leaves its shortcuts, its files and its panel usable', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { chat, publish } = await deliverableChat(workspace)
+  const encode = (text: string) => new TextEncoder().encode(text)
+  await publish('First notes', 'first.md', 'markdown', encode('# First'))
+  await publish('Second notes', 'second.md', 'markdown', encode('# Second'))
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  const first = page.getByRole('main').getByRole('button', { name: 'Open First notes', exact: true })
+  await first.click()
+  const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+  await expect(viewer.getByRole('heading', { name: 'First', exact: true })).toBeVisible()
+
+  // Another file chosen in the viewer does not keep the first from opening again.
+  await viewer.getByRole('button', { name: 'All deliverables', exact: true }).click()
+  await viewer.getByRole('button', { name: 'Open Second notes', exact: true }).click()
+  await expect(viewer.getByRole('heading', { name: 'Second', exact: true })).toBeVisible()
+  await first.click()
+  await expect(viewer.getByRole('heading', { name: 'First', exact: true })).toBeVisible()
+
+  await page.keyboard.press('?')
+  const shortcuts = page.getByRole('dialog', { name: 'Keyboard shortcuts' })
+  await expect(shortcuts).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(shortcuts).toHaveCount(0)
+  await viewer.press('Escape')
+  await expect(viewer).toHaveCount(0)
+
+  // Opened from the panel, whose place it takes: closing gives both back.
+  await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
+  const panel = page.getByRole('complementary', { name: 'Conversation panel' })
+  await panel.getByRole('button', { name: 'Files: 2', exact: true }).click()
+  const row = panel.getByRole('button', { name: /^first.md/ })
+  await row.press('Enter')
+  await expect(viewer).toBeVisible()
+  await expect(panel).toBeHidden()
+  await viewer.getByRole('button', { name: 'Close', exact: false }).first().press('Enter')
+  await expect(viewer).toHaveCount(0)
+  await expect(panel).toBeVisible()
+  await expect(row).toBeFocused()
+
+  workspace.service.store.event(chat.id, 'item.completed', '', {
+    type: 'item.completed',
+    item: {
+      id: 'reviewer',
+      type: 'subagent',
+      name: 'Accessibility reviewer',
+      status: 'completed',
+    },
+  })
+  await first.click()
+  await expect(viewer).toBeVisible()
+  const team = page.getByTestId('subagent-team')
+  await team.getByRole('button', { name: /^1 subagent/ }).click()
+  await team.getByRole('button', { name: /Accessibility reviewer/ }).click()
+  await team.getByRole('button', { name: 'Open full activity', exact: true }).click()
+  await expect(viewer).toHaveCount(0)
+  await expect(page.getByRole('complementary', { name: 'Subagent activity' })).toBeVisible()
+})

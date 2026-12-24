@@ -53,6 +53,11 @@ it.each(['light', 'dark'] as const)('keeps status and timestamp colors readable 
     ['muted', 'inset'],
     ['danger', 'surface'],
     ['danger', 'coral-soft'],
+    ['danger', 'table-hover'],
+    ['answer', 'table-hover'],
+    ['warning', 'table-hover'],
+    ['accent', 'table-hover'],
+    ['muted', 'table-hover'],
     ['warning', 'warning-surface'],
   ] as const
   for (const [label, surface] of pairs)
@@ -61,9 +66,12 @@ it.each(['light', 'dark'] as const)('keeps status and timestamp colors readable 
 
 it.each(['light', 'dark'] as const)('keeps conversation panel statuses above 4.5:1 in %s mode', (scheme) => {
   const summary = readFileSync(new URL('../src/components/ConversationSummary.vue', import.meta.url), 'utf8')
-  const status = /failed \? 'text-([\w-]+)' : working \? 'font-normal text-([\w-]+)' : 'font-normal text-([\w-]+)'/.exec(summary)
+  const status = /failed \? 'text-([\w-]+)' : working \? 'text-([\w-]+)' : ''/.exec(summary)
+  // Any other status inherits the color of its line, which also holds the agent's name.
+  const line = /<p [^>]*class="[^"]*\btext-(muted|ink)\b[^"]*">\s*<span[^>]*>\{\{ agentName \}\}/.exec(summary)
   expect(status).not.toBeNull()
-  for (const label of status!.slice(1)) {
+  expect(line).not.toBeNull()
+  for (const label of [...status!.slice(1), line![1]]) {
     for (const surface of ['raised', 'surface'])
       expect(textContrast(color(`color-${label}`, scheme), color(`color-${surface}`, scheme)), `${label} on ${surface}`).toBeGreaterThanOrEqual(4.5)
   }

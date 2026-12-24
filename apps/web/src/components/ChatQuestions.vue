@@ -3,6 +3,7 @@ import type { ChatQuestion } from '../../../../packages/contracts/chats'
 import {
   computed,
   nextTick,
+  onBeforeUnmount,
   ref,
   useId,
   watch,
@@ -64,6 +65,8 @@ const banner = ref<HTMLButtonElement>()
 const step = ref(0)
 const taken = computed(() => !!props.inline && open.value && !!question.value && !props.readOnly)
 watch(taken, value => emit('place', value), { immediate: true })
+// The page outlives this card: leaving the conversation gives the composer its place back.
+onBeforeUnmount(() => emit('place', false))
 watch(() => question.value?.id, () => step.value = 0)
 // In place of the composer the fields come one by one; a sheet scrolls through all of them.
 const shown = computed(() => fields.value ? props.inline ? fields.value.slice(step.value, step.value + 1) : fields.value : [])
@@ -73,6 +76,17 @@ const busy = ref(false)
 const error = ref('')
 let submission: { id: string, serialized: string } | undefined
 let dismissedHighlight: string | undefined
+// Whether the open question opened without the person asking for it.
+let unasked = false
+const announced = new Set<string>()
+// Each conversation decides for itself whether its question opens.
+watch(() => question.value?.chatId, (chat, previous) => {
+  if (!previous || chat === previous)
+    return
+
+  open.value = false
+  announced.clear()
+})
 watch(() => props.readOnly, (readOnly) => {
   if (readOnly) {
     open.value = false
@@ -100,12 +114,13 @@ watch([() => props.highlighted, () => pending.value.some(question => question.id
   if (highlighted && available && highlighted !== dismissedHighlight) {
     selected.value = highlighted
     open.value = true
+    unasked = false
+    if (props.inline)
+      void focusCard()
   }
 }, { immediate: true })
 // A question opens by itself with its conversation, or when it arrives while nobody is in the
 // message field. It takes the focus only from the field it hides.
-const announced = new Set<string>()
-let unasked = false
 watch([() => pending.value.map(item => item.id).join(), () => props.inline], (_, [previous]) => {
   const opening = previous === undefined
   const inField = document.activeElement instanceof HTMLTextAreaElement && !card.value?.contains(document.activeElement)
@@ -156,11 +171,27 @@ async function later() {
 }
 
 // The card leaves: the person who was in it goes back to the message field.
-function close() {
-  const focused = card.value?.contains(document.activeElement)
+function close(focused: HTMLElement | null) {
   open.value = false
-  if (focused)
+  if (focused && !movedAway())
     void nextTick(() => emit('release'))
+}
+
+// Sending disables the button that was pressed, which drops the focus: remember where it was.
+function focusedInCard() {
+  const element = document.activeElement
+  return element instanceof HTMLElement && card.value?.contains(element) ? element : null
+}
+
+function movedAway() {
+  const element = document.activeElement
+  return !!element && element !== document.body && !card.value?.contains(element)
+}
+
+async function keepFocus(focused: HTMLElement | null) {
+  await nextTick()
+  if (focused?.isConnected && !movedAway())
+    focused.focus({ preventScroll: true })
 }
 
 async function move(direction: number) {
@@ -173,6 +204,17 @@ function submit() {
     void send()
   else if (ready.value)
     void move(1)
+}
+
+// The same Enter as the composer: it confirms a word being composed, and adds a line on touch keyboards.
+function enter(event: KeyboardEvent) {
+  if (event.isComposing || event.shiftKey || event.altKey)
+    return
+  if (window.matchMedia('(pointer: coarse)').matches && !event.ctrlKey && !event.metaKey)
+    return
+
+  event.preventDefault()
+  submit()
 }
 
 // Number keys pick a choice of the question on screen, as on the home page.
@@ -226,6 +268,8 @@ async function send() {
   const current = question.value
   if (props.readOnly || !current || !fields.value || !ready.value || busy.value)
     return
+
+  const focused = focusedInCard()
   busy.value = true
   error.value = ''
   try {
@@ -247,9 +291,12 @@ async function send() {
     delete custom.value[current.id]
     submission = undefined
     emit('answered')
-    close()
+    close(focused)
   }
-  catch (e) { error.value = (e as Error).message }
+  catch (e) {
+    error.value = (e as Error).message
+    void keepFocus(focused)
+  }
   finally { busy.value = false }
 }
 
@@ -257,6 +304,8 @@ async function withdraw() {
   const current = question.value
   if (props.readOnly || !current || busy.value)
     return
+
+  const focused = focusedInCard()
   busy.value = true
   error.value = ''
   try {
@@ -266,9 +315,12 @@ async function withdraw() {
     delete custom.value[current.id]
     submission = undefined
     emit('answered')
-    close()
+    close(focused)
   }
-  catch (e) { error.value = (e as Error).message }
+  catch (e) {
+    error.value = (e as Error).message
+    void keepFocus(focused)
+  }
   finally { busy.value = false }
 }
 </script>
@@ -419,7 +471,7 @@ async function withdraw() {
           class="field-sizing-content max-h-32 min-h-11! min-w-0 flex-1 resize-none rounded-[14px]! bg-canvas! px-3.5! py-2.5! text-sm"
           :aria-label="field.options.length ? 'Comment or your own answer (optional with choices)' : 'Your answer'"
           :placeholder="field.options.length ? 'Or answer in your own words…' : 'Your answer…'"
-          @keydown.enter.exact.prevent="submit"
+          @keydown.enter="enter"
         />
       </template>
       <UiButton

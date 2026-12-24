@@ -26,7 +26,7 @@ withDefaults(defineProps<{
     :target="href ? '_blank' : undefined"
     :rel="href ? 'noopener noreferrer' : undefined"
     :disabled="href || plain ? undefined : disabled"
-    class="-mx-1.5 flex min-h-13 w-[calc(100%+12px)] items-center gap-3 rounded-xl px-1.5 py-1.5 text-left text-sm font-medium"
+    class="-mx-1.5 flex min-h-13 w-[calc(100%+12px)] items-center gap-3 rounded-xl px-1.5 py-1.5 text-left text-sm font-medium disabled:opacity-50"
     :class="[danger ? 'text-danger' : 'text-ink', { 'hover:bg-hover disabled:hover:bg-transparent': !plain }]"
   >
     <span class="grid size-8.5 shrink-0 place-items-center rounded-[10px]" :class="danger ? 'bg-danger-surface text-danger' : mark" aria-hidden="true">

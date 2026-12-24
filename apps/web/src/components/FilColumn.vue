@@ -302,7 +302,7 @@ async function move(delta: number) {
 
 function readShortcut(event: KeyboardEvent) {
   const target = event.target
-  if (!(target instanceof HTMLElement) || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || typingTarget(target) || document.querySelector('dialog[open]'))
+  if (!(target instanceof HTMLElement) || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || typingTarget(target) || document.querySelector('dialog:modal'))
     return
 
   const row = props.active && listScroller.value?.contains(target)
@@ -342,7 +342,7 @@ function key(event: KeyboardEvent) {
     return
   }
 
-  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || typingTarget(event.target) || document.querySelector('dialog[open], [popover]:popover-open'))
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || typingTarget(event.target) || document.querySelector('dialog:modal, [popover]:popover-open'))
     return
   if (event.key === '/') {
     event.preventDefault()

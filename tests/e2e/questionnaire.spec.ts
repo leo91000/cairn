@@ -266,3 +266,86 @@ test('a question that arrives while a message is being written waits in its bann
   await expect(page.getByRole('button', { name: 'Answer pending questions', exact: true })).toBeVisible()
   await expect(page.getByRole('form', { name: 'Designer asks' })).toHaveCount(0)
 })
+
+test('the composer comes back when the conversation with an open question is left', async ({ page }) => {
+  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
+  await page.waitForFunction(() => window.questionnaire)
+  await page.evaluate(() => {
+    window.questionnaireInline()
+    window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
+  })
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await expect(page.getByRole('form', { name: 'Designer asks' })).toBeVisible()
+  await expect(message).toBeHidden()
+
+  await page.evaluate(() => window.questionnaireLeave())
+  await expect(page.getByRole('form', { name: 'Designer asks' })).toHaveCount(0)
+  await expect(message).toBeVisible()
+})
+
+test('a question left open does not open the one of a conversation where a message is being written', async ({ page }) => {
+  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
+  await page.waitForFunction(() => window.questionnaire)
+  await page.evaluate(() => {
+    window.questionnaireInline()
+    window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
+  })
+  const card = page.getByRole('form', { name: 'Designer asks' })
+  await expect(card).toBeVisible()
+
+  await page.evaluate(() => {
+    window.questionnaireInline(true)
+    window.questionnaire([{ id: 'color', title: 'Which color?' }], 'other')
+  })
+  await expect(card).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Answer pending questions', exact: true })).toContainText('Which color?')
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible()
+
+  await page.evaluate(() => {
+    window.questionnaireInline()
+    window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
+  })
+  await expect(card).toContainText('Which plan?')
+})
+
+test('a question opened from a link takes the focus', async ({ page }) => {
+  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
+  await page.waitForFunction(() => window.questionnaire)
+  await page.evaluate(() => {
+    window.questionnaireInline(true)
+    window.questionnaireHighlight('question')
+    window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
+  })
+  await expect(page.getByRole('form', { name: 'Designer asks' }).getByRole('textbox', { name: 'Your answer', exact: true })).toBeFocused()
+})
+
+test('sending from the keyboard keeps the focus on a refusal and returns it to the composer once accepted', async ({ page }) => {
+  let refuse = true
+  await page.route('**/api/chats/chat/questions/question/answer', route => refuse
+    ? route.fulfill({ status: 503, json: { error: 'The installation is busy' } })
+    : route.fulfill({ json: { status: 'answering' } }))
+  await page.goto(`${address}scripts/fixtures/questionnaire.html`)
+  await page.waitForFunction(() => window.questionnaire)
+  await page.evaluate(() => {
+    window.questionnaireInline()
+    window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
+  })
+  const card = page.getByRole('form', { name: 'Designer asks' })
+  const answer = card.getByRole('textbox', { name: 'Your answer', exact: true })
+  await answer.fill('The short one')
+
+  // Enter that confirms a composed word does not send it.
+  await answer.dispatchEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true })
+  await expect(card.getByRole('alert')).toHaveCount(0)
+
+  const send = card.getByRole('button', { name: 'Send answer', exact: true })
+  await send.focus()
+  await page.keyboard.press('Enter')
+  await expect(card.getByRole('alert')).toContainText('The installation is busy')
+  await expect(send).toBeFocused()
+
+  refuse = false
+  await page.keyboard.press('Enter')
+  await expect(card).toHaveCount(0)
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
+})

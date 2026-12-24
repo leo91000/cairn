@@ -1684,6 +1684,7 @@ defineExpose({
     conversation-gallery
     :docked="filesDocked && !fullscreen"
     @beside="emit('fileBeside', $event)"
+    @select="artifactViewer = $event"
     @close="artifactViewer = null"
   />
 </template>

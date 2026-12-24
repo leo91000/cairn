@@ -1,6 +1,7 @@
 import type { Page } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
+import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -9,7 +10,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { expectTarget } from './navigation'
+import { chooseTarget, expectTarget } from './navigation'
 import { scheduleDefinition } from './schedule-fixture'
 
 async function start(workspace: Workspace, text: string, values: { agentId?: string, projectId?: string } = {}) {
@@ -66,6 +67,12 @@ test('the home page answers a plain question in place and leads to what comes ne
   await planning.getByRole('link', { name: 'Answer', exact: true }).click()
   await expect(page).toHaveURL(/\/chats\//)
   await expect(page.getByRole('checkbox', { name: /Chat view/ })).toBeVisible()
+  await expect(message).toBeHidden()
+
+  // The question had the composer's place: home gets it back.
+  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Fil', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'What are we building?', level: 1 })).toBeVisible()
+  await expect(message).toBeVisible()
 })
 
 test('an answer the installation refuses stays on its card and can be sent again', async ({ page, workspace }) => {
@@ -83,9 +90,12 @@ test('an answer the installation refuses stays on its card and can be sent again
   const card = page.getByRole('article').filter({ hasText: 'Which empty state should I finish?' })
   const choice = card.getByRole('button', { name: 'The stones' })
   await expect(choice).toBeVisible()
-  await choice.click()
+  await choice.focus()
+  await page.keyboard.press('Enter')
   await expect(card.getByRole('alert')).toContainText('The installation is busy')
-  await choice.click()
+  // Sending disables the choices for a moment, without losing the reader's place.
+  await expect(choice).toBeFocused()
+  await page.keyboard.press('Enter')
   await expect.poll(() => workspace.service.questions.list(asks.id)[0].status).toBe('answered')
   // The second try is the same answer, so an uncertain first one is never counted twice.
   expect(new Set(sent).size).toBe(1)
@@ -110,4 +120,50 @@ test('the home page says when all is balanced and starts again with a recent pai
   await expectTarget(page, 'Agent', 'Ops')
   await expectTarget(page, 'Project', project.name)
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
+})
+
+test('home keeps its choices across a narrow window, and words given from the palette start afresh', async ({ page, workspace }) => {
+  workspace.service.agent({ name: 'Ops' })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await openHome(page)
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await expect(message).toBeVisible()
+  await chooseTarget(page, 'Agent', 'Ops')
+  await expectTarget(page, 'Agent', 'Ops')
+
+  await page.setViewportSize({ width: 500, height: 800 })
+  await expect(page.getByRole('navigation', { name: 'Quick navigation' })).toBeVisible()
+  await expect(message).toBeHidden()
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await expectTarget(page, 'Agent', 'Ops')
+
+  await page.keyboard.press('Control+k')
+  await page.getByRole('dialog', { name: 'Search and commands' }).getByRole('combobox').fill('Sort the inbox')
+  const give = page.getByRole('option', { name: /^Give “Sort the inbox” to / })
+  const agent = (await workspace.api('/api/agents')).find((item: { id: string }) => item.id === MAIN_AGENT_ID).name
+  expect(agent).not.toBe('Ops')
+  await give.click()
+  await expect(message).toHaveValue('Sort the inbox')
+  await expectTarget(page, 'Agent', agent)
+})
+
+test('what comes next follows the server once a run has passed', async ({ page, workspace }) => {
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition('Morning triage', workspace.service.agent({ name: 'Designer' }).id, 'Go'), enabled: true })
+  await useRelayForHttpMocks(page)
+  const now = Date.now()
+  let reads = 0
+  await page.route(/\/api\/hook-rules(?:\?|$)/, async (route) => {
+    const response = await route.fetch()
+    const body = await response.json()
+    reads++
+    const nextRun = new Date(now + (reads === 1 ? 20_000 : 86_400_000 * 2)).toISOString()
+    body.rules = body.rules.map((item: { id: string }) => item.id === rule.id ? { ...item, nextRun } : item)
+    await route.fulfill({ json: body })
+  })
+  await page.clock.install({ time: now })
+  await openHome(page)
+  const time = page.getByRole('region', { name: 'Coming up' }).getByRole('link', { name: /Morning triage/ }).locator('time')
+  await expect(time).toHaveAttribute('datetime', new Date(now + 20_000).toISOString())
+  await page.clock.fastForward(60_000)
+  await expect(time).toHaveAttribute('datetime', new Date(now + 86_400_000 * 2).toISOString())
 })

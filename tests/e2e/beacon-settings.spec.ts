@@ -479,6 +479,12 @@ test('a member can deep-link to Settings without exposing owner controls or requ
   await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
   await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+
+  // Agent pages are the owner's: a member reads the list without links that would lead back here.
+  await page.goto(workspacePath('/agents'))
+  const agents = page.getByRole('navigation', { name: 'Agents list' })
+  await expect(agents.locator('[class*="min-h-16"]').first()).toBeVisible()
+  await expect(agents.getByRole('link')).toHaveCount(0)
   expect(ownerRequests).toEqual([])
 })
 

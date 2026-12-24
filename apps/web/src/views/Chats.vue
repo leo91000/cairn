@@ -524,6 +524,8 @@ async function openSubagent(id: string, opener?: HTMLElement) {
 
   if (sideOpen.value)
     sideQuestions.value?.close()
+  if (fileBeside.value)
+    activity.value?.closeFiles()
   subagentOpener = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
   openedSubagent.value = id
   if (panelOpen.value && docked.value) {
@@ -1196,7 +1198,7 @@ const edgeSwipe = drawerSwipe((direction) => {
   else if (detailsButton.value)
     togglePanel(detailsButton.value)
 }, () => !docked.value && !history.value && !panelOpen.value && !sideOpen.value
-  && !openedSubagent.value && !document.querySelector('dialog[open], :popover-open'))
+  && !openedSubagent.value && !document.querySelector('dialog:modal, :popover-open'))
 
 defineExpose({
   newConversation,
@@ -2013,7 +2015,8 @@ function key(event: KeyboardEvent) {
     :return-focus="technicalDetailsOpener ?? detailsButton"
     @close="technicalDetailsOpen = false"
   />
-  <div class="flex h-full min-h-0 min-w-0 flex-1">
+  <!-- A phone's home is the Fil alone: a composer kept from a wider window stays out of sight. -->
+  <div v-show="!home || !phone" class="flex h-full min-h-0 min-w-0 flex-1">
     <div :class="{ 'restoring-motion': restoringMotion, 'reading-chat': feedShown, 'file-beside': fileBeside && docked }" class="chat-page relative flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 px-6 pb-4 pt-3 phone:gap-0 phone:px-3 phone:pb-2 phone:pt-[env(safe-area-inset-top)]" v-on="edgeSwipe">
       <ChatSwitcher
         v-if="history"
