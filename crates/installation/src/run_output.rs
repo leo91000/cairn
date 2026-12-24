@@ -594,10 +594,10 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
          rebases or history searches, check git rev-parse --is-shallow-repository and \
          the available refs. In an authorized writable private clone, fetch the actual \
          base explicitly (git fetch origin refs/heads/BASE:refs/remotes/origin/BASE), \
-         deepen both sides (git fetch --deepen=64 origin SOURCE BASE) and verify the merge-base. \
+         deepen both sides (git fetch --deepen=64 origin refs/heads/SOURCE refs/heads/BASE) and verify the merge-base with refs/remotes/origin/BASE. \
          For local-only work, SOURCE is the remote branch it started from. \
          For complete ancestry, log, blame, bisect or release history, use git fetch \
-         --unshallow origin SOURCE BASE while shallow (omit duplicate refs), fetch other required branches and \
+         --unshallow origin refs/heads/SOURCE refs/heads/BASE while shallow (omit duplicate refs), fetch other required branches and \
          git fetch origin --tags for tags. Verify completeness before drawing conclusions. \
          Integrate concurrent pushes by fetching and rebasing before retrying without force. \
          Never modify the registered source. If history or an authorized remote is \
@@ -989,7 +989,7 @@ mod tests {
             let instructions = super::prompt(&run, true);
             for command in [
                 "--is-shallow-repository",
-                "--deepen=64 origin SOURCE BASE",
+                "--deepen=64 origin refs/heads/SOURCE refs/heads/BASE",
                 "--unshallow",
                 "--tags",
                 "merge-base",
