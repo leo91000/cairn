@@ -241,6 +241,97 @@ async fn native_helper_reports_that_a_cutoff_prevented_provider_startup() {
 }
 
 #[tokio::test]
+async fn new_background_job_drops_the_previous_turns_cache_policy() {
+    use cairn_installation::background_jobs::{
+        channel::Channel,
+        environment,
+        protocol::{Event, Request},
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut plan = serde_json::json!({
+        "id": "attempt", "runId": "run", "cwd": directory.path(),
+        "backend": "native", "nativeMode": {"mode": "administrator"},
+        "chat": {"sandbox": "yolo"}, "buildCache": {"localGiB": 100}
+    });
+    let mut env = Environment::from([("PATH".into(), "/usr/bin:/bin".into())]);
+    cairn_installation::build_cache::configure(&plan, &mut env);
+    assert!(env.contains_key("CAIRN_BUILD_CACHE"));
+    let jobs = Registry::new(
+        Path::new(env!("CARGO_BIN_EXE_cairn")),
+        directory.path(),
+        env,
+        deadline(),
+    );
+    let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
+    let initial = plan.clone();
+    let serving = tokio::spawn(async move {
+        environment::serve(
+            workload,
+            initial,
+            jobs,
+            tokio_util::sync::CancellationToken::new(),
+            |plan| {
+                let cwd = plan["cwd"].as_str().unwrap().into();
+                Box::pin(async move {
+                    Ok(environment::Launch {
+                        program: "/bin/true".into(),
+                        args: vec![],
+                        cwd,
+                        environment: Environment::new(),
+                        prompt: String::new(),
+                    })
+                })
+            },
+        )
+        .await
+    });
+    let (channel, mut events) = Channel::attach(controller);
+    assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+    plan["buildCache"] = serde_json::Value::Null;
+    let resume = channel
+        .request(Request::ResumeTurn {
+            request_id: "resume".into(),
+            turn_id: "next".into(),
+            plan,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(resume, Event::Accepted { .. }), "{resume:?}");
+    let start = channel
+        .request(Request::StartJob {
+            request_id: "job".into(),
+            name: "check".into(),
+            command:
+                r#"test -z "$CAIRN_BUILD_CACHE" && ! echo "$PATH" | grep -q /opt/cairn-mbx/bin"#
+                    .into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(start, Event::JobStarted { .. }), "{start:?}");
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(4), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let Event::JobChanged {
+            outcome: Outcome::Finished { receipt, .. },
+            ..
+        } = event
+        {
+            assert_eq!(receipt.exit_code, Some(0), "{}", receipt.log_tail);
+            break;
+        }
+    }
+    channel
+        .request(Request::Close {
+            request_id: "close".into(),
+        })
+        .await
+        .unwrap();
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_job_survives_two_provider_turns_in_the_same_environment() {
     use cairn_installation::background_jobs::{
         channel::Channel,

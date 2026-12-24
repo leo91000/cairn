@@ -580,6 +580,12 @@ available through the apps and `cairn_installation`.
 `get_installation_settings`, `get_installation_overview` and `list_audit` use the
 read scope. Task storage limits are available through `get_task_storage_limits`
 and `save_task_storage_limits`. Node storage policies hold the free disk reserve.
+
+Both MCP surfaces expose `get_build_cache_settings` (read) and
+`save_build_cache_settings` (manage) with the same revision as the apps.
+Only provisioned administrator machines use the [Cargo cache](BUILD-CACHE.md).
+Neither operation accepts or returns credentials.
+
 `get_node_runtime_settings` (read) and `save_node_runtime_settings` (manage)
 read or save only the installation's disconnection and shutdown deadlines.
 `mark_read` and `snooze_chat` use manage and apply to the account that
