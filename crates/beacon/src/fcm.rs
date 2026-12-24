@@ -35,9 +35,15 @@ fn data_payload(payload: &Value) -> serde_json::Map<String, Value> {
     ]
     .into_iter()
     .filter_map(|name| {
-        payload[name]
-            .as_str()
-            .map(|value| (name.into(), value.into()))
+        let value = payload[name].as_str()?;
+        // An app that predates turns shows any alert as a problem to look into. Without an
+        // `alertId` it shows nothing.
+        let name = if name == "alertId" && payload["turn"].is_string() {
+            "turnId"
+        } else {
+            name
+        };
+        Some((name.into(), value.into()))
     })
     .collect()
 }
@@ -238,12 +244,22 @@ mod rule_payload_tests {
     fn rule_alert_identifiers_survive_without_private_display_text() {
         let data = data_payload(&json!({
             "accountId": "account", "installationId": "installation",
-            "ruleId": "rule", "alertId": "alert", "turn": "finished", "title": "private", "body": "private body",
+            "ruleId": "rule", "alertId": "alert", "title": "private", "body": "private body",
         }));
         assert_eq!(data["ruleId"], "rule");
         assert_eq!(data["alertId"], "alert");
-        assert_eq!(data["turn"], "finished");
         assert!(!data.contains_key("title"));
         assert!(!data.contains_key("body"));
+    }
+
+    #[test]
+    fn a_turn_is_not_an_alert_to_an_older_app() {
+        let data = data_payload(&json!({
+            "accountId": "account", "installationId": "installation", "chatId": "chat",
+            "alertId": "alert", "turn": "finished", "title": "private", "body": "private body",
+        }));
+        assert_eq!(data["turn"], "finished");
+        assert_eq!(data["turnId"], "alert");
+        assert_eq!(data.len(), 5);
     }
 }

@@ -992,7 +992,7 @@ test('answers in-flight questions with choices or free text on desktop and mobil
   await expectChatReady(page)
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(workspacePath('/settings/account'))
-  await expect(page.getByRole('heading', { name: 'Notifications', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Agent notifications' })).toBeVisible()
   await page.screenshot({ path: test.info().outputPath('notifications-mobile.png'), animations: 'disabled' })
 })
 
@@ -1005,7 +1005,7 @@ test('installation push registration is removed in favor of the beacon account',
   await expect(details.getByTestId('panel-actions').getByRole('button')).toHaveText(['Connection'])
   await page.keyboard.press('Escape')
   await page.goto(workspacePath('/settings/account'))
-  await expect(page.getByText('Know when your agent needs your input, across all your installations, even with the app closed. Question content stays private.')).toBeVisible()
+  await expect(page.getByText('Know when your agent asks you something or finishes what you asked, across all your installations, even with the app closed. Questions and replies stay private.')).toBeVisible()
   await expect(page.getByText('Sign in to your Cairn account to manage push notifications on this device.')).toHaveCount(0)
   expect((await page.request.get(`${workspace.url}/api/installations/${workspace.installationId}/api/notifications`)).status()).toBe(404)
 })

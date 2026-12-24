@@ -623,6 +623,7 @@ private fun WorkspaceApp(
                 state.session.account?.id.orEmpty(),
                 recentAgents,
                 portraits,
+                state.agents.filter { canUseAgent(state.usableAgents, it.id) },
             )
         }
     }

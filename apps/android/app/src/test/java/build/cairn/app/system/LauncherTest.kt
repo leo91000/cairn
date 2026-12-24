@@ -71,6 +71,29 @@ class LauncherTest {
         assertTrue(shortcuts().isEmpty())
     }
 
+    // Robolectric lists pinned shortcuts only through the calls that precede Android 11, and
+    // does not say which are disabled.
+    @Test
+    @Config(sdk = [29])
+    fun `a pinned agent loses its name with the session and finds it again`() {
+        val scope = "https://cairn.example/one"
+        fun pinned() =
+            ShortcutManagerCompat.getShortcuts(context, ShortcutManagerCompat.FLAG_MATCH_PINNED)
+                .single()
+        shadowOf(context.getSystemService(android.content.pm.ShortcutManager::class.java))
+            .setIsRequestPinShortcutSupported(true)
+        publishShortcuts(context, scope, "account", agents)
+        ShortcutManagerCompat.requestPinShortcut(context, shortcuts()[1], null)
+        assertEquals("Agent a", pinned().shortLabel)
+
+        clearShortcuts(context)
+        assertEquals("Agent", pinned().shortLabel)
+
+        // No longer among the latest agents, but still one the person can use.
+        publishShortcuts(context, scope, "account", agents.drop(1), usable = agents)
+        assertEquals("Agent a", pinned().shortLabel)
+    }
+
     @Test
     fun `agents come from the person's own conversations`() {
         val state = Workspace(agents = agents, usableAgents = listOf("a", "b", "c").map(::id))

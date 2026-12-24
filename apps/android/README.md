@@ -144,7 +144,7 @@ are configured; tag CI uses a persistent release key. Never commit a signing key
   are checked, then the app reads the conversation from Cairn: the notification
   names the agent and conversation and shows the question, the reply's opening or
   the error. That text never travels through Firebase, and a locked screen shows a
-  generic sentence. When the conversation cannot be read, the notification keeps
+  generic sentence unless Android is set to show all notification content. When the conversation cannot be read, the notification keeps
   that sentence. Removed members and signed-out devices cannot display delayed
   messages. Settings controls the Android permission and subscription. A
   notification opens its installation and conversation after checking access again;
@@ -152,7 +152,8 @@ are configured; tag CI uses a persistent release key. Never commit a signing key
 - A question with a single field is answered from its notification: up to three
   choices as buttons, else typed text, after unlocking the device. The answer waits
   for the network encrypted with a Keystore key and keeps one identity across
-  retries. Private questions and forms open the conversation.
+  retries. A typed answer that cannot be sent stays in its notification, with a
+  button to copy it, even once the conversation is opened. Private questions and forms open the conversation.
 - **Suivre**, in a working conversation's panel, keeps its current step in an
   ongoing notification (a live update on Android 16) through a foreground service.
   It starts only on request, follows one conversation at a time and ends with the

@@ -45,11 +45,12 @@ class NativeNotificationReceiver(
             return false
         val question = data["questionId"]?.takeIf { Regex("[a-f0-9]{64}").matches(it) }
         val alert =
-            data["alertId"]?.takeIf {
+            (data["alertId"] ?: data["turnId"])?.takeIf {
                 runCatching { UUID.fromString(it).toString() == it }.getOrDefault(false)
             }
         if ((question == null) == (alert == null) || (rule != null && alert == null)) return false
         val turn = data["turn"]?.let { value -> TurnEnd.entries.find { it.value == value } }
+        if (data.containsKey("turn") != data.containsKey("turnId")) return false
         if (data.containsKey("turn") && (turn == null || alert == null || rule != null))
             return false
         if (beaconOrigin.isBlank()) return false

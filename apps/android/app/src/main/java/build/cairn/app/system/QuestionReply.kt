@@ -1,12 +1,17 @@
 package build.cairn.app.system
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
 import androidx.core.net.toUri
@@ -110,6 +115,25 @@ class QuestionReplyReceiver : BroadcastReceiver() {
         fun extra(name: String) = intent.getStringExtra(name).orEmpty()
         val address =
             ChatAddress(extra("origin"), extra("account"), extra("installation"), extra("chat"))
+        val question = extra("question")
+        if (intent.action == COPY_ACTION) {
+            context
+                .getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(ClipData.newPlainText("Cairn", extra("text")))
+            context
+                .getSystemService(NotificationManager::class.java)
+                .cancel(address.tag(question), QUESTION_NOTIFICATION)
+            // Android says it itself from version 13.
+            if (Build.VERSION.SDK_INT < 33)
+                Toast.makeText(context, "Texte copié", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // Android enforces the unlock its buttons ask for only from version 12.
+        if (
+            Build.VERSION.SDK_INT < 31 &&
+                context.getSystemService(KeyguardManager::class.java).isDeviceLocked
+        )
+            return
         val option = intent.getStringExtra("option")
         val text =
             RemoteInput.getResultsFromIntent(intent)
@@ -134,10 +158,10 @@ class QuestionReplyReceiver : BroadcastReceiver() {
                 )
             } catch (_: Exception) {
                 // WorkManager holds about 10 KB, and a device may refuse its key.
-                showReply(context, address, failure(text, null))
+                showReply(context, address, question, failure(text, null), unsent = text)
                 return
             }
-        showReply(context, address, "Envoi de votre réponse…", ongoing = true)
+        showReply(context, address, question, "Envoi de votre réponse…", ongoing = true)
         val request =
             OneTimeWorkRequestBuilder<QuestionReplyWorker>()
                 .setInputData(data)
@@ -177,7 +201,7 @@ class QuestionReplyWorker(context: Context, parameters: WorkerParameters) :
             try {
                 inputData.getString("text")?.let { DeviceCipher().open(it, input("question")) }
             } catch (_: Exception) {
-                showReply(applicationContext, address, failure("", null))
+                showReply(applicationContext, address, input("question"), failure("", null))
                 return Result.success()
             }
         val result =
@@ -220,7 +244,7 @@ internal class QuestionReply(
                     session.account?.id == address.account &&
                     session.installations.any { it.id == address.installation }
             if (!mine) {
-                showReply(context, address, failure(text, null))
+                showReply(context, address, question, failure(text, null), unsent = text)
                 return true
             }
 
@@ -248,14 +272,20 @@ internal class QuestionReply(
                     "source" to "notification",
                 ),
             )
-            showReply(context, address, "Réponse envoyée", fades = true)
+            showReply(context, address, question, "Réponse envoyée", fades = true)
             return true
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             val refused = error is ApiException && error.status in 400..499 && error.status != 429
             if (!refused && !lastAttempt) return false
-            showReply(context, address, failure(text, (error as? ApiException)?.status))
+            showReply(
+                context,
+                address,
+                question,
+                failure(text, (error as? ApiException)?.status),
+                unsent = text,
+            )
             return true
         }
     }
@@ -269,18 +299,25 @@ private fun failure(text: String, status: Int?): String {
     return if (text.isEmpty()) reason else "$reason\nVous aviez écrit : $text"
 }
 
+private const val COPY_ACTION = "build.cairn.app.COPY_REPLY"
+
+/** Marks a notification holding a typed answer that could not leave. */
+internal const val UNSENT_REPLY = "build.cairn.app.unsent"
+
 /** Says what became of an answer, in place of its question. */
 internal fun showReply(
     context: Context,
     address: ChatAddress,
+    question: String,
     text: String,
     ongoing: Boolean = false,
     fades: Boolean = false,
+    unsent: String = "",
 ) {
     val manager = context.getSystemService(NotificationManager::class.java)
     val shown =
         manager.activeNotifications.find {
-            it.tag == address.tag && it.id == QUESTION_NOTIFICATION
+            it.tag == address.tag(question) && it.id == QUESTION_NOTIFICATION
         }
     val title = shown?.notification?.extras?.getString(Notification.EXTRA_TITLE) ?: "Cairn"
     val builder =
@@ -295,5 +332,35 @@ internal fun showReply(
             .setSilent(true)
     if (ongoing) builder.setProgress(0, 0, true)
     if (fades) builder.setTimeoutAfter(4_000)
-    manager.notify(address.tag, QUESTION_NOTIFICATION, builder.build())
+    if (unsent.isNotEmpty())
+        // Opening the conversation leaves it there: the text exists nowhere else.
+        builder
+            .setAutoCancel(false)
+            .addExtras(Bundle().apply { putBoolean(UNSENT_REPLY, true) })
+            .addAction(
+                NotificationCompat.Action.Builder(
+                        0,
+                        "Copier le texte",
+                        PendingIntent.getBroadcast(
+                            context,
+                            0,
+                            Intent(context, QuestionReplyReceiver::class.java)
+                                .setAction(COPY_ACTION)
+                                .setData(
+                                    "cairn-manager://unsent/${segment(address.chat)}/${segment(question)}"
+                                        .toUri()
+                                )
+                                .putExtra("origin", address.origin)
+                                .putExtra("account", address.account)
+                                .putExtra("installation", address.installation)
+                                .putExtra("chat", address.chat)
+                                .putExtra("question", question)
+                                .putExtra("text", unsent),
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                        ),
+                    )
+                    .setAuthenticationRequired(true)
+                    .build()
+            )
+    manager.notify(address.tag(question), QUESTION_NOTIFICATION, builder.build())
 }

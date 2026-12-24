@@ -41,6 +41,9 @@ internal data class ChatAddress(
 ) {
     val tag = "$account:$installation:$chat"
     val cacheScope = "$origin$installation"
+
+    /** Each question has its own notification: settling one leaves the others in place. */
+    fun tag(question: String) = "$account:$installation:$question:$chat"
 }
 
 /** The conversation on screen: what happens in it needs no notification. */
@@ -163,7 +166,7 @@ internal class ChatNotifier(private val context: Context, val address: ChatAddre
                 )
             if (question != null)
                 questionActions(context, address, question).forEach(builder::addAction)
-            post(QUESTION_NOTIFICATION, builder.build())
+            post(QUESTION_NOTIFICATION, builder.build(), address.tag(id))
         }
 
     suspend fun attention(alert: String, chat: Chat?): Boolean =
@@ -223,7 +226,10 @@ internal class ChatNotifier(private val context: Context, val address: ChatAddre
         return id
     }
 
-    /** The lock screen shows [title] and [body]; what Cairn says needs the device unlocked. */
+    /**
+     * The lock screen shows [title] and [body]; what Cairn says needs the device unlocked, unless
+     * the person set Android to show all notification content there.
+     */
     private fun builder(channel: String, notice: ChatNotice?, title: String, body: String) =
         NotificationCompat.Builder(context, channel)
             .setSmallIcon(R.drawable.ic_cairn_monochrome)
@@ -241,8 +247,8 @@ internal class ChatNotifier(private val context: Context, val address: ChatAddre
             .setContentIntent(openChat(context, address))
             .setAutoCancel(true)
 
-    private fun post(id: Int, notification: Notification) =
-        manager.notify(address.tag, id, notification)
+    private fun post(id: Int, notification: Notification, tag: String = address.tag) =
+        manager.notify(tag, id, notification)
 }
 
 /** Opens the conversation, in its own installation. */
@@ -265,10 +271,12 @@ internal fun openChat(context: Context, address: ChatAddress): PendingIntent {
     )
 }
 
-/** An open conversation has said what its notifications announced. */
+/** An open conversation has said what its notifications announced, except an unsent answer. */
 internal fun clearChatNotifications(context: Context, chatId: String) {
     val manager = context.getSystemService(NotificationManager::class.java)
     manager.activeNotifications
-        .filter { it.tag?.endsWith(":$chatId") == true }
+        .filter {
+            it.tag?.endsWith(":$chatId") == true && !it.notification.extras.getBoolean(UNSENT_REPLY)
+        }
         .forEach { manager.cancel(it.tag, it.id) }
 }

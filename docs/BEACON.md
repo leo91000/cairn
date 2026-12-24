@@ -644,7 +644,15 @@ lock. A queued event therefore cannot preserve a revoked agent grant or ended
 membership, or gain a recipient from a later grant, including while delivery waits on
 another device or database lock. A provider attempt already admitted may finish.
 Owner notifications bypass the member checks, and alerts retain their existing
-owner-and-members audience.
+owner-and-members audience, except the end of a turn.
+
+An alert with `turn` (`finished`, `failed` or `blocked`) says how an agent's turn
+ended. It names exactly one account, the last person who wrote in the conversation,
+and reaches nobody else, the owner included. Beacon drops it when it names none or
+several. `Welcome.turn_alerts` tells the installation that Beacon applies this rule.
+With an older Beacon, the installation keeps these alerts, for up to one hour, instead
+of sending them: update Beacon first. The FCM message carries `turnId` in place of
+`alertId`, so an Android app that predates turns shows nothing.
 
 Transient recipient lookup failures keep member deliveries retryable. A missing,
 unsupported or incomplete lookup supplies no member eligibility: the question goes

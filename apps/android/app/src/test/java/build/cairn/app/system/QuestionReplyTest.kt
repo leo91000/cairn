@@ -210,8 +210,51 @@ class QuestionReplyTest {
         assertTrue(exchange(503, lastAttempt = true).first)
         assertTrue(shownText().startsWith("Votre réponse n’a pas été envoyée."))
         assertTrue(shownText().endsWith("Vous aviez écrit : Rouge"))
+
+        // Opening the conversation to answer there keeps it, until its text is copied.
+        clearChatNotifications(context, chat)
+        val copy = manager.activeNotifications.single().notification.actions.single()
+        assertEquals("Copier le texte", copy.title)
+        QuestionReplyReceiver().onReceive(context, shadowOf(copy.actionIntent).savedIntent)
+        assertTrue(manager.activeNotifications.isEmpty())
+        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+        assertEquals("Rouge", clipboard.primaryClip!!.getItemAt(0).text)
+
         assertTrue(exchange(409).first)
         assertTrue(shownText().startsWith("Cette question n’attend plus de réponse."))
+    }
+
+    @Test
+    fun `settling one question leaves another in place`() = runBlocking {
+        val other = "b".repeat(64)
+        val asking =
+            build.cairn.app.data.Chat(
+                id = chat,
+                agentId = UUID.randomUUID().toString(),
+                questions = listOf(asked(field()).copy(id = other)),
+            )
+        assertTrue(ChatNotifier(context, address()).question(other, asking))
+        showReply(context, address(), question, "Réponse envoyée", fades = true)
+        assertEquals(
+            setOf("Laquelle ?", "Réponse envoyée"),
+            manager.activeNotifications
+                .map { it.notification.extras.getCharSequence("android.text").toString() }
+                .toSet(),
+        )
+    }
+
+    @Test
+    @Config(sdk = [30])
+    fun `a locked phone cannot answer where Android does not ask to unlock`() {
+        val keyguard = context.getSystemService(android.app.KeyguardManager::class.java)
+        val option = questionActions(context, address(), asked(field(2))).first()
+        val intent = shadowOf(option.actionIntent).savedIntent
+        shadowOf(keyguard).setIsDeviceLocked(true)
+        QuestionReplyReceiver().receive(context, intent, cipher)
+        assertTrue(manager.activeNotifications.isEmpty())
+        shadowOf(keyguard).setIsDeviceLocked(false)
+        QuestionReplyReceiver().receive(context, intent, cipher)
+        assertEquals("Envoi de votre réponse…", shownText())
     }
 
     @Test

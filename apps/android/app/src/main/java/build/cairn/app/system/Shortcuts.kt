@@ -51,6 +51,7 @@ internal fun publishShortcuts(
     account: String,
     agents: List<Agent>,
     portraits: Map<String, Bitmap> = emptyMap(),
+    usable: List<Agent> = agents,
 ) {
     val create =
         ShortcutInfoCompat.Builder(context, "new")
@@ -63,26 +64,80 @@ internal fun publishShortcuts(
     val room = ShortcutManagerCompat.getMaxShortcutCountPerActivity(context) - 1
     val named =
         agents.take(minOf(3, room)).mapIndexed { index, agent ->
-            ShortcutInfoCompat.Builder(context, "agent:$scope:${agent.id}")
-                .setShortLabel(agent.name.ifBlank { "Agent" })
-                .setLongLabel("Demander à ${agent.name.ifBlank { "l’agent" }}")
-                .setIcon(
-                    IconCompat.createWithAdaptiveBitmap(
-                        portraits[agent.id]?.let(::portraitIcon)
-                            ?: initialIcon(agent.name, identityColor(agent.id).toArgb())
-                    )
-                )
-                .setIntent(newChatIntent(context, "shortcut", scope, account, agent.id))
+            agentShortcut(context, scope, account, agent, portraits[agent.id])
                 .setRank(index + 1)
                 .build()
         }
     // The launcher may refuse updates from the background: the next opening publishes them.
     ShortcutManagerCompat.setDynamicShortcuts(context, listOf(create) + named)
+
+    // Shortcuts pinned to the home screen come back with the session that made them.
+    val names = named.associateBy { it.id }
+    val pins =
+        pinnedAgents(context)
+            .filter { !it.isEnabled || it.shortLabel == FORGOTTEN_AGENT }
+            .mapNotNull { pin ->
+                names[pin.id]
+                    ?: usable
+                        .find { pin.id == shortcutId(scope, it.id) }
+                        ?.let { agentShortcut(context, scope, account, it).build() }
+            }
+    if (pins.isNotEmpty()) {
+        ShortcutManagerCompat.enableShortcuts(context, pins)
+        ShortcutManagerCompat.updateShortcuts(context, pins)
+    }
 }
 
-/** Agents' names leave the launcher with the session. */
-internal fun clearShortcuts(context: Context) =
+/** What a pinned agent is called while no session gives its name. */
+private const val FORGOTTEN_AGENT = "Agent"
+
+private fun shortcutId(scope: String, agent: String) = "agent:$scope:$agent"
+
+private fun agentShortcut(
+    context: Context,
+    scope: String,
+    account: String,
+    agent: Agent,
+    portrait: Bitmap? = null,
+) =
+    ShortcutInfoCompat.Builder(context, shortcutId(scope, agent.id))
+        .setShortLabel(agent.name.ifBlank { "Agent" })
+        .setLongLabel("Demander à ${agent.name.ifBlank { "l’agent" }}")
+        .setIcon(
+            IconCompat.createWithAdaptiveBitmap(
+                portrait?.let(::portraitIcon)
+                    ?: initialIcon(agent.name, identityColor(agent.id).toArgb())
+            )
+        )
+        .setIntent(newChatIntent(context, "shortcut", scope, account, agent.id))
+
+private fun pinnedAgents(context: Context) =
+    ShortcutManagerCompat.getShortcuts(context, ShortcutManagerCompat.FLAG_MATCH_PINNED).filter {
+        it.id.startsWith("agent:")
+    }
+
+/** Agents' names leave the launcher with the session. The app cannot remove a pinned one. */
+internal fun clearShortcuts(context: Context) {
     ShortcutManagerCompat.removeAllDynamicShortcuts(context)
+    val pins = pinnedAgents(context).filter { it.isEnabled }
+    if (pins.isEmpty()) return
+    ShortcutManagerCompat.updateShortcuts(
+        context,
+        pins.map {
+            ShortcutInfoCompat.Builder(context, it.id)
+                .setShortLabel(FORGOTTEN_AGENT)
+                .setLongLabel(FORGOTTEN_AGENT)
+                .setIcon(IconCompat.createWithResource(context, R.mipmap.ic_cairn))
+                .setIntent(newChatIntent(context, "shortcut"))
+                .build()
+        },
+    )
+    ShortcutManagerCompat.disableShortcuts(
+        context,
+        pins.map { it.id },
+        "Connectez-vous à Cairn pour retrouver cet agent.",
+    )
+}
 
 private const val ICON_SIZE = 216
 

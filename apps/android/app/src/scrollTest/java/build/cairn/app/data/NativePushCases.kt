@@ -220,7 +220,7 @@ abstract class NativePushCases {
                 mapOf("accountId" to account, "installationId" to installation, "chatId" to chat)
             val asks = base + ("questionId" to question)
             fun ends(turn: String) =
-                base + mapOf("alertId" to UUID.randomUUID().toString(), "turn" to turn)
+                base + mapOf("turnId" to UUID.randomUUID().toString(), "turn" to turn)
             suspend fun shown(id: Int, text: String): Notification {
                 kotlinx.coroutines.withTimeoutOrNull(5000) {
                     while (
@@ -299,6 +299,7 @@ abstract class NativePushCases {
 
             assertFalse(receiver.receive(ends("unknown")))
             assertFalse(receiver.receive(asks + ("turn" to "finished")))
+            assertFalse(receiver.receive(base + ("turnId" to UUID.randomUUID().toString())))
             preferences.setEnabled(false)
         }
         manager.cancelAll()
