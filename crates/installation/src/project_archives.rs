@@ -292,6 +292,11 @@ pub(crate) async fn reclaim_covering(
     inventory.reclaim(needed, &[]).await
 }
 
+/// Whether `shrink` could remove anything.
+pub(crate) async fn exceeds_floor(root: &Path) -> Result<bool> {
+    Ok(Inventory::read(root).await?.holds_more_than_floor())
+}
+
 /// Return what the cache holds beyond its floor while a start waits for space.
 /// The caller owns the storage gate.
 pub(crate) async fn shrink(root: &Path, state: &Path) -> Result<u64> {

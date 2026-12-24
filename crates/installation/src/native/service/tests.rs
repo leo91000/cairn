@@ -459,6 +459,73 @@ async fn deferred_growth_is_granted_once_unused_bases_have_left() {
     assert_eq!(granted().await, 310);
 }
 
+#[tokio::test]
+async fn deferred_growth_also_takes_archives_when_bases_do_not_suffice() {
+    let (_roots, controller, cached, _other) = cached_base_beside_other_work(300 * disk::MIB).await;
+    let active = crate::config::id();
+    controller
+        .capacity
+        .lock()
+        .await
+        .register(&active, &crate::config::id(), 100 * disk::MIB);
+    let grow = async |allowance: u64| {
+        let reply = json!({
+            "grants": [{ "attemptId": active, "allowanceMiB": allowance, "reason": "granted" }],
+        });
+        // The manager repeats an ungranted request.
+        for _ in 0..3 {
+            controller.apply_growth(&reply).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(20), controller.base_warmer.wait_idle())
+                .await
+                .unwrap();
+        }
+        controller.capacity.lock().await.attempts[&active].bytes / disk::MIB
+    };
+    let archives = async || {
+        crate::project_archives::reclaimable(&controller.data)
+            .await
+            .unwrap()
+    };
+
+    assert_eq!(grow(400).await, 100);
+    assert!(
+        archives().await > 0 && cached().await,
+        "nothing goes in vain"
+    );
+    assert_eq!(grow(335).await, 335);
+    assert_eq!(archives().await, 0);
+}
+
+#[tokio::test]
+async fn a_waiting_start_takes_archives_back_to_their_floor() {
+    let (_root, controller) = fixture().await;
+    let archives = controller.data.join("project-archives");
+    private_dir(&archives).await.unwrap();
+    for name in ["old", "new"] {
+        let archive = std::fs::File::create(archives.join(format!("{name}.zip"))).unwrap();
+        archive.set_len(2 * 1024 * disk::MIB).unwrap();
+        if name == "old" {
+            archive.set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+    }
+    private_dir(&workspace::data_root(&controller.state))
+        .await
+        .unwrap();
+    // The first reply holds the gate itself; the manager repeats it.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while archives.join("old.zip").exists() {
+            controller
+                .apply_growth(&json!({ "startWaiting": true }))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(archives.join("new.zip").exists());
+}
+
 #[test]
 fn interrupted_admission_recovers_without_workspace_attempt_and_preserves_quarantine() {
     let run = crate::config::id();

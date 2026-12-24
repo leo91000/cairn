@@ -122,7 +122,9 @@ async fn build_authorized(
     descriptor.validate()?;
     recheck().await?;
     let target = descriptor.path(&config.data_dir);
-    let inventory = Inventory::read(&config.data_dir).await?;
+    let inventory = Inventory::of_manager(&config.data_dir)
+        .await?
+        .replacing(&descriptor.key, &target);
     let budget = inventory.budget(retention::manager_usable(&root)?);
     inventory.admit_foreground(&target, bytes, budget).await?;
     recheck().await?;
@@ -191,8 +193,13 @@ pub(crate) async fn checkout(
     };
     let origin_hash = blake3::hash(origin.as_bytes()).to_hex().to_string();
     // Recorded first, so a concurrent publication already sees this project as used.
-    crate::skills::private_dir(&config.data_dir.join("project-archives")).await?;
-    retention::touch_project(&config.data_dir, &key(project));
+    // As for the lookup below, a failure must not prevent a fresh clone.
+    if crate::skills::private_dir(&config.data_dir.join("project-archives"))
+        .await
+        .is_ok()
+    {
+        retention::touch_project(&config.data_dir, &key(project));
+    }
     let hit = async {
         let lookup = || open_published(config, project, &revision, Some(&origin_hash));
         if let Some(hit) = lookup().await? {
@@ -552,7 +559,7 @@ async fn worth_building(root: &Path, state: &Maintenance, known: Option<&Archive
         // Its size is unknown. Leave a disk without spare space to running work.
         return Ok(retention::manager_usable(root)? > 0);
     };
-    let inventory = Inventory::read(root).await?;
+    let inventory = Inventory::of_manager(root).await?;
     // The build holds a whole checkout beside its archive.
     let scratch = archive.bytes.saturating_add(archive.logical_bytes);
     Ok(
@@ -717,7 +724,7 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
         return Ok(());
     }
 
-    let inventory = Inventory::read(data).await?;
+    let inventory = Inventory::of_manager(data).await?;
     let budget = state.budget(data, &inventory)?;
     if inventory.background_fits(bytes, budget) {
         inventory.admit_background(bytes, budget).await?;
@@ -745,9 +752,9 @@ async fn tidy(s: &Service, registered: &HashSet<String>) -> Result<()> {
     crate::skills::private_dir(&data.join("project-archives")).await?;
     retention::forget_projects(data, registered).await?;
     // Without an index, nothing on the manager can look these up.
-    let inventory = Inventory::read(data).await?;
-    inventory.remove_superseded(Duration::ZERO).await?;
-    let inventory = Inventory::read(data).await?;
+    let inventory = Inventory::of_manager(data).await?;
+    inventory.remove_superseded(|_| false).await?;
+    let inventory = Inventory::of_manager(data).await?;
     let budget = inventory.budget(retention::manager_usable(data)?);
     inventory.trim(budget).await?;
     Ok(())
@@ -895,6 +902,39 @@ mod tests {
             .await
             .unwrap();
         s
+    }
+
+    #[tokio::test]
+    async fn the_only_project_replaces_its_archive_in_one_refresh_and_leaves_none_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let s = service(&root).await;
+        let path = root.path().join("only");
+        let project = repository(&s, &path, 1).await;
+        let data = &s.config.data_dir;
+        // Room for one of its archives, not two.
+        let capacity = 400 * 1024;
+        let first = sweep(&s, std::slice::from_ref(&project), capacity).await;
+        assert!(available(data, &first).await.unwrap());
+
+        git(&path, &["commit", "--allow-empty", "-m", "move"]);
+        let second = sweep(&s, std::slice::from_ref(&project), capacity).await;
+        assert_ne!(first[0].hash, second[0].hash);
+        assert!(available(data, &second).await.unwrap());
+        assert!(!available(data, &first).await.unwrap());
+
+        // A project removed from the installation gives its archive up later.
+        let unregistered = HashSet::new();
+        tidy(&s, &unregistered).await.unwrap();
+        assert!(available(data, &second).await.unwrap());
+        let index = data
+            .join("project-archives")
+            .join(format!("{}.json", second[0].key));
+        let written = std::time::SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+        let index = std::fs::File::open(index).unwrap();
+        index.set_modified(written).unwrap();
+        tidy(&s, &unregistered).await.unwrap();
+        assert!(!available(data, &second).await.unwrap());
+        s.shutdown.cancel();
     }
 
     #[tokio::test]

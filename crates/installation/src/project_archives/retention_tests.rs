@@ -210,11 +210,74 @@ async fn an_unreadable_index_leaves_every_archive_current() {
     cache.add("known", MIB, hours(1));
     cache.add("unknown", MIB, hours(1));
     cache.index("first", "known");
-    assert!(cache.inventory().await.has_superseded(Duration::ZERO));
+    assert_eq!(cache.inventory().await.superseded().count(), 1);
     std::fs::create_dir(cache.data().join("project-archives/second.json")).unwrap();
     let inventory = cache.inventory().await;
-    assert!(!inventory.has_superseded(Duration::ZERO));
-    assert_eq!(inventory.remove_superseded(hours(0)).await.unwrap(), 0);
+    assert_eq!(inventory.superseded().count(), 0);
+    assert_eq!(inventory.remove_superseded(|_| false).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn without_any_index_only_the_manager_knows_archives_as_superseded() {
+    let cache = Cache::new();
+    cache.add("left", MIB, hours(1));
+    assert_eq!(cache.inventory().await.superseded().count(), 0);
+    let manager = Inventory::of_manager(cache.data()).await.unwrap();
+    assert_eq!(manager.superseded().count(), 1);
+}
+
+#[tokio::test]
+async fn a_new_revision_replaces_the_previous_one_before_another_project() {
+    let cache = Cache::new();
+    cache.add("a-old", GIB, Duration::ZERO);
+    cache.add("b", GIB / 10 * 9, hours(20));
+    cache.index("a", "a-old");
+    cache.index("b", "b");
+    let target = cache.path("a-new");
+    let publish = async |project| {
+        let inventory = Inventory::of_manager(cache.data()).await.unwrap();
+        let inventory = inventory.replacing(project, &target);
+        inventory.admit_foreground(&target, GIB, Budget(0)).await
+    };
+    // The archive of a second project with the same contents is still current.
+    let twin = cache.index("twin", "a-old");
+    touch_project(cache.data(), "twin");
+    publish("a").await.unwrap();
+    assert_eq!(cache.names(), ["a-old"]);
+
+    std::fs::remove_file(twin).unwrap();
+    cache.add("b", GIB / 10 * 9, hours(20));
+    publish("a").await.unwrap();
+    assert_eq!(cache.names(), ["b"]);
+}
+
+#[tokio::test]
+async fn small_archives_are_admitted_by_the_rule_that_announced_them() {
+    let budget = Budget(FLOOR);
+    let fill = |cache: &Cache| {
+        // Beyond the budget once a run has let go, but not enough to trim.
+        cache.add("large", LARGE, hours(3));
+        cache.add("medium", 150 * MIB, hours(3));
+        cache.add("small", 100 * MIB, hours(2));
+        cache.add("small-old", SMALL, hours(1));
+    };
+    let current = ["large", "medium", "small"].map(str::to_owned).into();
+    let cache = Cache::new();
+    fill(&cache);
+    let inventory = cache.inventory().await.with_current(&current);
+    assert!(inventory.background_fits(SMALL, budget));
+    inventory.admit_background(SMALL, budget).await.unwrap();
+    assert_eq!(cache.names(), ["large", "medium", "small"]);
+
+    // Nor does a start take more than the small ones it replaces.
+    fill(&cache);
+    let inventory = cache.inventory().await.with_current(&current);
+    let target = cache.path("small-new");
+    inventory
+        .admit_foreground(&target, SMALL, budget)
+        .await
+        .unwrap();
+    assert_eq!(cache.names(), ["large", "medium", "small"]);
 }
 
 #[tokio::test]
@@ -278,6 +341,9 @@ async fn a_waiting_start_takes_back_everything_beyond_the_floor() {
         .set_modified(SystemTime::now() - PRESSURE_PAUSE)
         .unwrap();
     assert_eq!(after_pressure(state.path(), budget), budget);
+    // Nor may a marker from a clock that has since been corrected.
+    marker.set_modified(SystemTime::now() + hours(500)).unwrap();
+    assert_eq!(after_pressure(state.path(), budget), budget);
 }
 
 #[tokio::test]
@@ -331,7 +397,7 @@ async fn unregistered_projects_are_forgotten_only_once_unused() {
     let registered = HashSet::from(["kept".to_owned()]);
     forget_projects(data, &registered).await.unwrap();
     let inventory = cache.inventory().await;
-    inventory.remove_superseded(Duration::ZERO).await.unwrap();
+    inventory.remove_superseded(|_| false).await.unwrap();
     assert_eq!(cache.names(), ["kept", "running"]);
     assert!(project_last_use(data, "gone").is_none());
 }

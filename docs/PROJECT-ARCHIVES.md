@@ -72,8 +72,9 @@ budget = min(18 GiB, max(room / 4, min(2.25 GiB, room / 2)))
 - **Small projects.** One ninth of the budget is out of reach of archives above
   128 MiB, so a large project cannot push out all the small ones.
 - **Starts.** A start may always use 2.25 GiB, the largest archive plus the small
-  share, whatever the budget. Beyond its budget it evicts superseded archives, then
-  the least recently used ones, and only when that makes the new archive fit.
+  share, whatever the budget. Beyond its budget it evicts superseded archives, the previous
+  revision of its own project included, then the least recently used ones, and only
+  when that makes the new archive fit.
 - **Background work.** Builds, refreshes and preloads replace superseded archives
   only. When current archives do not all fit, those of the least recently used
   projects stay out instead of taking turns.
@@ -83,13 +84,16 @@ budget = min(18 GiB, max(room / 4, min(2.25 GiB, room / 2)))
   back to it, projects idle for 24 hours first. Archives of projects used since then
   may keep 2.25 GiB. On a node, a start waiting for space takes archives back to
   that floor at once, and preloads stay below it for ten minutes. Work that still
-  lacks space can take the remaining archives.
+  lacks space can take the remaining archives. Archives always count towards the
+  node's disk budget, but usually lie on another filesystem than the native pool.
+  They then stay when it is the pool that lacks space, which evicting them would
+  not free.
 
 A project's last use is the last start that needed it, not the last build. The
 manager keeps it in `<key>.used` beside the index, so it survives eviction, new
 revisions and restarts. The heartbeat sends it with each archive, and a node dates its
-own copies with it or with a later local use. A node removes copies missing from the
-catalogue after an hour. Markers and indexes of projects that no longer exist go
+own copies with it or with a later local use. A node removes copies that left the
+catalogue an hour ago and that no run has used since. Markers and indexes of projects that no longer exist go
 after a day without use. Losing any of these files changes only what is evicted first.
 
 Each manager checkout logs `project_archive_checkout` and each eviction logs

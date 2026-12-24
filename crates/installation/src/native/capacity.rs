@@ -18,6 +18,63 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+/// What an operation lacks. Archives and idle disks count towards the node's
+/// budget wherever they are, but only free the filesystem that holds them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Shortage {
+    pub logical: u64,
+    pub physical: u64,
+}
+
+impl Shortage {
+    /// `demand` against headroom that is negative when already overdrawn.
+    pub(super) fn new(demand: u64, logical: i128, physical: i128) -> Self {
+        let missing = |available: i128| {
+            let missing = (i128::from(demand) - available).max(0);
+            u64::try_from(missing).unwrap_or(u64::MAX)
+        };
+        Self {
+            logical: missing(logical),
+            physical: missing(physical),
+        }
+    }
+
+    pub(super) fn needed(self) -> u64 {
+        self.logical.max(self.physical)
+    }
+
+    /// What cached archives must cover beside the `unused` bytes of bases.
+    /// Nothing when they are on another disk and the pool itself is too full.
+    fn due_from_archives(self, unused: u64, share_pool: bool) -> u64 {
+        if share_pool {
+            self.needed()
+        } else if self.physical > unused {
+            0
+        } else {
+            self.logical
+        }
+    }
+
+    /// The caller owns the storage gate.
+    pub(super) async fn reclaim_archives(
+        self,
+        data: &Path,
+        state: &Path,
+        unused: u64,
+    ) -> Result<u64> {
+        let needed = self.due_from_archives(unused, archives_share_pool(data, state));
+        crate::project_archives::reclaim_covering(data, state, needed, unused).await
+    }
+}
+
+/// Installed nodes keep the pool on a filesystem of its own.
+pub(super) fn archives_share_pool(data: &Path, state: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &Path| std::fs::metadata(path).ok().map(|path| path.dev());
+    let pool = device(&super::workspace::data_root(state));
+    pool.is_some() && pool == device(data)
+}
+
 #[derive(Clone)]
 pub(super) struct Allowance {
     pub run: String,
@@ -1154,6 +1211,50 @@ fn retained_credits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn archives_on_another_disk_only_give_back_budget() {
+        // Installed nodes separate them; a shared memory filesystem does here.
+        let data = tempfile::tempdir_in("/dev/shm").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::create_dir(super::super::workspace::data_root(state.path())).unwrap();
+        assert!(!archives_share_pool(data.path(), state.path()));
+        let archives = data.path().join("project-archives");
+        std::fs::create_dir(&archives).unwrap();
+        let cached = archives.join("cached.zip");
+        std::fs::File::create(&cached)
+            .unwrap()
+            .set_len(10 * MIB)
+            .unwrap();
+        let reclaim = async |demand, logical, physical, unused| {
+            Shortage::new(demand, logical, physical)
+                .reclaim_archives(data.path(), state.path(), unused)
+                .await
+                .unwrap()
+        };
+
+        let full = i128::from(100 * MIB);
+        // The pool is short: evicting archives would free nothing there.
+        assert_eq!(reclaim(5 * MIB, full, 0, 0).await, 0);
+        assert_eq!(reclaim(5 * MIB, 0, 0, 4 * MIB).await, 0);
+        assert!(cached.exists());
+        // Bases cover the pool, archives the rest of the budget.
+        assert_eq!(
+            reclaim(12 * MIB, 0, 8 * i128::from(MIB), 4 * MIB).await,
+            10 * MIB
+        );
+        assert!(!cached.exists());
+
+        let shortage = Shortage::new(5, 10, 2);
+        assert_eq!(
+            shortage,
+            Shortage {
+                logical: 0,
+                physical: 3
+            }
+        );
+        assert_eq!(shortage.due_from_archives(0, true), 3);
+    }
 
     #[test]
     fn drifting_xfs_inventory_retries_without_combining_observations() {

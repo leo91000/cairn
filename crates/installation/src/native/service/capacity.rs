@@ -1,4 +1,4 @@
-use super::super::capacity::Capacity;
+use super::super::capacity::{Capacity, Shortage, archives_share_pool};
 use super::super::disk_recovery::{Observation, Pressure};
 use super::super::quota::{RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES};
 use super::super::spares::SpareUse;
@@ -491,11 +491,11 @@ impl Controller {
         if reply["startWaiting"] == true {
             // Background reservations count against it, and a running copy
             // withholds the generation that expiring environments requires.
-            let (warmer, state) = (self.base_warmer.clone(), self.state.clone());
-            let data = self.data.clone();
+            let controller = self.clone();
             tokio::spawn(async move {
-                warmer.yield_space().await;
-                if let Err(error) = crate::project_archives::stop_prefetch(&state).await {
+                let state = &controller.state;
+                controller.base_warmer.yield_space().await;
+                if let Err(error) = crate::project_archives::stop_prefetch(state).await {
                     tracing::warn!(
                         status = error.status,
                         "Project archive preload did not stop"
@@ -503,14 +503,14 @@ impl Controller {
                 }
                 // The manager repeats this reply, so a busy gate only delays it.
                 let Ok(_storage) = disk::try_storage_lock(
-                    &state,
+                    state,
                     "native_storage_archive_shrink",
                     "",
                     "Native storage is busy.",
                 ) else {
                     return;
                 };
-                if let Err(error) = crate::project_archives::shrink(&data, &state).await {
+                if let Err(error) = controller.shrink_archives().await {
                     tracing::warn!(
                         status = error.status,
                         "Project archives did not make room for a waiting start"
@@ -575,10 +575,12 @@ impl Controller {
         let increase = proposed
             .promised_bytes()
             .saturating_sub(current.promised_bytes());
+        let mut shortage = Shortage::default();
         let room = if increase == 0 {
             0
         } else {
             let room = self.allowance_headroom(current, limit, None).await?;
+            shortage = Shortage::new(increase, room.logical, room.physical);
             room.logical.min(room.physical)
         };
         let budget = u64::try_from(room.max(0)).unwrap_or(u64::MAX);
@@ -589,9 +591,8 @@ impl Controller {
             );
             // The manager repeats an ungranted request. Free prepared
             // environments for it without holding the gate during deletion.
-            let needed = u64::try_from(i128::from(increase) - room).unwrap_or(u64::MAX);
             self.base_warmer
-                .relieve(self.bases(), needed, self.stop.clone());
+                .relieve(self.bases(), shortage, self.stop.clone());
         }
         self.capacity
             .lock()
@@ -617,13 +618,14 @@ impl Controller {
         .map_err(Error::internal)?
     }
 
-    async fn check_start_allowance(
+    /// What the grant of this start lacks.
+    async fn start_shortage(
         &self,
         plan: &Value,
         incoming: u64,
         usage: disk::Usage,
         capacity: Arc<Capacity>,
-    ) -> Result<()> {
+    ) -> Result<Shortage> {
         let limit = self.disk_limit().await?;
         let run = text(plan, "runId");
         let granted = self.disk_budget(plan);
@@ -640,17 +642,11 @@ impl Controller {
             )
             .await?;
         let additional = granted.saturating_sub(headroom.reuse).max(incoming);
-        if !headroom.fits(additional) {
-            let deficit = |available: i128| {
-                let missing = (i128::from(additional) - available).max(0);
-                u64::try_from(missing).unwrap_or(u64::MAX)
-            };
-            return Err(crate::nodes::disk_capacity::preparation_refusal(
-                deficit(headroom.logical),
-                deficit(headroom.physical),
-            ));
-        }
-        Ok(())
+        Ok(Shortage::new(
+            additional,
+            headroom.logical,
+            headroom.physical,
+        ))
     }
 
     /// The caller owns the storage gate and is about to stage `needed` bytes.
@@ -741,10 +737,11 @@ impl Controller {
     /// space: deleted bases can still share blocks with retained clones.
     async fn release_prepared(
         &self,
-        needed: u64,
+        shortage: Shortage,
         spare: Option<&str>,
         base: Option<&str>,
     ) -> Result<bool> {
+        let needed = shortage.needed();
         let bases = self.bases();
         let unused = bases.unused_bytes(base).await?;
         if self.release_spares(needed, unused, spare).await?
@@ -753,13 +750,24 @@ impl Controller {
             return Ok(true);
         }
         // The archive cache follows free space, so it can hold what is missing.
-        let pool = workspace::data_root(&self.state);
-        let device = |path: &Path| std::fs::metadata(path).ok().map(|path| path.dev());
-        let same_disk = device(&pool).is_some_and(|pool| device(&self.data) == Some(pool));
-        Ok(same_disk
-            && crate::project_archives::reclaim_covering(&self.data, &self.state, needed, unused)
-                .await?
-                > 0)
+        let archives = shortage.reclaim_archives(&self.data, &self.state, unused);
+        Ok(archives.await? > 0)
+    }
+
+    /// Caller holds the storage gate. A waiting start only gains from archives
+    /// on another disk while the node's budget is scarcer than the pool.
+    async fn shrink_archives(&self) -> Result<u64> {
+        if !archives_share_pool(&self.data, &self.state)
+            && crate::project_archives::exceeds_floor(&self.data).await?
+        {
+            let capacity = Arc::new(self.capacity.lock().await.clone());
+            let limit = self.disk_limit().await?;
+            let headroom = self.allowance_headroom(capacity, limit, None).await?;
+            if headroom.physical < headroom.logical {
+                return Ok(0);
+            }
+        }
+        crate::project_archives::shrink(&self.data, &self.state).await
     }
 
     /// Ceilings are not preallocated reservations. Charge actual retained
@@ -909,8 +917,12 @@ impl Controller {
                     missing = shortfall(usage).await?;
                 }
                 if missing > 0 {
+                    let shortage = Shortage {
+                        logical: 0,
+                        physical: missing,
+                    };
                     released = self
-                        .release_prepared(missing, spare_key.as_deref(), base_key.as_deref())
+                        .release_prepared(shortage, spare_key.as_deref(), base_key.as_deref())
                         .await?;
                 } else if excess(usage) > 0 {
                     // Cached archives and bases follow below.
@@ -958,28 +970,29 @@ impl Controller {
             ));
         }
         if let Some(active) = &active {
-            let mut admitted = self
-                .check_start_allowance(plan, incoming, usage, active.clone())
-                .await;
+            let mut shortage = self
+                .start_shortage(plan, incoming, usage, active.clone())
+                .await?;
             // Prepared environments and unused bases never outrank a grant.
-            let mut released = admitted.is_err() && self.stop_background_copies().await?;
-            while let Err(refusal) = &admitted {
-                let needed = refusal.disk_shortfall_bytes.unwrap_or(u64::MAX);
+            let mut released = shortage.needed() > 0 && self.stop_background_copies().await?;
+            while shortage.needed() > 0 {
                 if !released {
                     released = self
-                        .release_prepared(needed, spare_key.as_deref(), base_key.as_deref())
+                        .release_prepared(shortage, spare_key.as_deref(), base_key.as_deref())
                         .await?;
                 }
                 if !released {
-                    break;
+                    return Err(crate::nodes::disk_capacity::preparation_refusal(
+                        shortage.logical,
+                        shortage.physical,
+                    ));
                 }
                 usage = load_usage().await?;
-                admitted = self
-                    .check_start_allowance(plan, incoming, usage, active.clone())
-                    .await;
+                shortage = self
+                    .start_shortage(plan, incoming, usage, active.clone())
+                    .await?;
                 released = false;
             }
-            admitted?;
         }
         Ok(PreparationSpace {
             incoming,

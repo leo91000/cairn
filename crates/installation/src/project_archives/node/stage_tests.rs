@@ -213,7 +213,11 @@ async fn current_archives_child() -> Result<()> {
     const GIB: u64 = 1024 * disk::MIB;
     let (data, state) = native_node()?;
     fs::create_dir_all(data.join("project-archives"))?;
-    fs::create_dir(state.join("native"))?;
+    // Sparse archives still count at their full length.
+    fs::write(
+        state.join("node-budget.json"),
+        br#"{"slots":4,"limits":{"cpu":2,"diskMiB":4096,"memoryMiB":1024},"nativeModeProtocol":1}"#,
+    )?;
     fs::write(
         state.join("native-active-allowances-only"),
         crate::nodes::component_runtime(),
@@ -251,7 +255,6 @@ async fn current_archives_child() -> Result<()> {
         },
         last_used_at: Some(1_700_000_000_000),
     };
-    // Sparse, so that only the cache accounting sees their size.
     let present = |offer: &Offer, age: Duration| {
         let file = fs::File::create(offer.archive.path(&data)).unwrap();
         file.set_len(offer.archive.bytes).unwrap();
@@ -261,11 +264,9 @@ async fn current_archives_child() -> Result<()> {
     let cached = offer("c".repeat(64), GIB);
     let missing = offer("d".repeat(64), GIB);
     let tiny = offer(blake3::hash(b"tiny").to_hex().to_string(), 4);
-    let recent = offer("e".repeat(64), 1);
     let obsolete = offer("f".repeat(64), 1);
     present(&cached, 3 * SUPERSEDED_GRACE);
-    present(&recent, SUPERSEDED_GRACE / 2);
-    present(&obsolete, 2 * SUPERSEDED_GRACE);
+    present(&obsolete, 90 * SUPERSEDED_GRACE);
 
     for _ in 0..3 {
         prefetch(
@@ -283,8 +284,14 @@ async fn current_archives_child() -> Result<()> {
     assert_eq!(fs::read(tiny.archive.path(&data))?, b"tiny");
     assert!(cached.archive.path(&data).exists());
     assert!(!missing.archive.path(&data).exists());
-    // A run prepared before a push may still ask for the previous revision.
-    assert!(recent.archive.path(&data).exists());
+    // A run prepared before a push may still ask for the previous revision,
+    // even of a project that had not started for days.
+    assert!(obsolete.archive.path(&data).exists());
+    let follow = async |offers: &[Offer], grace| {
+        follow_catalog(&data, offers, grace, false, &CancellationToken::new()).await
+    };
+    let offers = [cached.clone(), tiny.clone()];
+    follow(&offers, Duration::ZERO).await?;
     assert!(!obsolete.archive.path(&data).exists());
 
     // A start on another node makes the project recent here as well.
@@ -292,15 +299,22 @@ async fn current_archives_child() -> Result<()> {
     let before = dated(&cached)?;
     let mut used = cached.clone();
     used.last_used_at = Some(crate::config::now().unsigned_abs());
-    follow_catalog(
-        &data,
-        &[used, tiny.clone()],
-        false,
-        &CancellationToken::new(),
-    )
-    .await?;
+    let other = offer("9".repeat(64), GIB / 10 * 9);
+    present(&other, 5 * SUPERSEDED_GRACE);
+    let offers = [used, tiny.clone(), other.clone()];
+    follow(&offers, SUPERSEDED_GRACE).await?;
     assert!(dated(&cached)? > before);
     assert_eq!(Some(dated(&tiny)?), tiny.last_use());
+
+    // A start on a new revision replaces the previous one of its own project,
+    // although another project was used less recently.
+    let next = Archive {
+        hash: "8".repeat(64),
+        ..cached.archive.clone()
+    };
+    Purpose::Start.admit(&data, &next, 0).await?;
+    assert!(other.archive.path(&data).exists());
+    assert!(!cached.archive.path(&data).exists());
     Ok(())
 }
 

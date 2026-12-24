@@ -33,7 +33,9 @@ rebuild and download loops, whatever the budget.
 
 A start may always use 2.25 GiB, so a full disk makes it no worse than before. The
 cache in turn yields to work that lacks space: down to that floor when a start waits,
-and entirely if that is not enough.
+and entirely if that is not enough. It yields only what helps. An installed node keeps
+its native pool on another filesystem, where evicting archives frees the node's disk
+budget but no pool space.
 
 The last use is stored as file times beside the archives. It affects only the order
 of eviction, so it needs no migration, no durability and no recovery.

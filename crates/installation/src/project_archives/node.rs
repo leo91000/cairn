@@ -4,7 +4,11 @@ use crate::{
     nodes::workspace::{await_preparation, check_preparing},
 };
 use futures_util::StreamExt;
-use std::{collections::HashSet, os::unix::fs::MetadataExt, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    os::unix::fs::MetadataExt,
+    time::{Duration, Instant},
+};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
@@ -25,6 +29,85 @@ fn archive_directory_credit(blocks: u64) -> u64 {
     blocks.saturating_mul(512).min(ENTRY_OVERHEAD)
 }
 
+/// The manager's last catalogue, for starts between two heartbeats. After a
+/// restart, and until the next one, only the last use orders evictions.
+#[derive(Default)]
+struct Catalog {
+    root: PathBuf,
+    /// Hash and project of each current archive.
+    current: Vec<(String, String)>,
+    /// When cached archives were first seen missing from the catalogue.
+    left: HashMap<String, Instant>,
+}
+
+static CATALOG: std::sync::Mutex<Option<Catalog>> = std::sync::Mutex::new(None);
+
+impl Catalog {
+    fn last() -> std::sync::MutexGuard<'static, Option<Self>> {
+        CATALOG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Replace the catalogue. Returns the hashes among `superseded` that a run
+    /// prepared before they left it may still ask for.
+    fn follow(
+        root: &Path,
+        offers: &[Offer],
+        superseded: impl Iterator<Item = String>,
+        grace: Duration,
+    ) -> HashSet<String> {
+        let mut last = Self::last();
+        let mut left = last
+            .take()
+            .filter(|catalog| catalog.root == root)
+            .map(|catalog| catalog.left)
+            .unwrap_or_default();
+        let left = superseded
+            .map(|hash| {
+                let at = left.remove(&hash).unwrap_or_else(Instant::now);
+                (hash, at)
+            })
+            .collect::<HashMap<_, _>>();
+        let spared = left
+            .iter()
+            .filter(|(_, at)| at.elapsed() < grace)
+            .map(|(hash, _)| hash.clone())
+            .collect();
+        let current = offers
+            .iter()
+            .map(|offer| (offer.archive.hash.clone(), offer.archive.project_id.clone()));
+        *last = Some(Self {
+            root: root.to_owned(),
+            current: current.collect(),
+            left,
+        });
+        spared
+    }
+}
+
+/// The cache as a start sees it: its projects give up their own other revisions
+/// before any other project loses its archive.
+async fn inventory_for_start(root: &Path, archives: &[&Archive]) -> Result<Inventory> {
+    let inventory = Inventory::read(root).await?;
+    let last = Catalog::last();
+    let Some(catalog) = last.as_ref().filter(|catalog| catalog.root == root) else {
+        return Ok(inventory);
+    };
+    let others = catalog
+        .current
+        .iter()
+        .filter(|(hash, project)| {
+            archives.iter().any(|archive| archive.hash == *hash)
+                || archives
+                    .iter()
+                    .all(|archive| archive.project_id != *project)
+        })
+        .map(|(hash, _)| hash.clone())
+        .collect();
+    Ok(inventory.with_current(&others))
+}
+
 /// Who downloads an archive, and so what it may push out of the cache.
 #[derive(Clone, Copy)]
 enum Purpose<'a> {
@@ -38,21 +121,20 @@ enum Purpose<'a> {
 impl Purpose<'_> {
     /// Caller owns the cache lock. `available` is what the pool can still give.
     async fn admit(self, root: &Path, archive: &Archive, available: u64) -> Result<()> {
-        let inventory = Inventory::read(root).await?;
-        let budget = inventory.budget(available);
         match self {
             Self::Start => {
+                let inventory = inventory_for_start(root, &[archive]).await?;
+                let budget = inventory.budget(available);
                 let target = archive.path(root);
                 inventory
                     .admit_foreground(&target, archive.bytes, budget)
                     .await
             }
             Self::Preload(current) => {
+                let inventory = Inventory::read(root).await?.with_current(current);
+                let budget = inventory.budget(available);
                 let budget = retention::after_pressure(&crate::native::state_dir(), budget);
-                inventory
-                    .with_current(current)
-                    .admit_background(archive.bytes, budget)
-                    .await
+                inventory.admit_background(archive.bytes, budget).await
             }
         }
     }
@@ -133,12 +215,17 @@ async fn download_admitted(
     let reclaimed = if missing == 0 {
         0
     } else {
-        let current = match purpose {
-            Purpose::Start => Vec::new(),
-            Purpose::Preload(current) => current.iter().cloned().collect(),
-        };
-        let inventory = Inventory::read(root).await?;
-        inventory.reclaim(missing, &current).await?
+        match purpose {
+            Purpose::Start => {
+                let inventory = inventory_for_start(root, &[descriptor]).await?;
+                inventory.reclaim(missing, &[]).await?
+            }
+            Purpose::Preload(current) => {
+                let current = current.iter().cloned().collect::<Vec<_>>();
+                let inventory = Inventory::read(root).await?;
+                inventory.reclaim(missing, &current).await?
+            }
+        }
     };
     let budget = budget.saturating_add(reclaimed);
     if descriptor.bytes > budget {
@@ -559,7 +646,7 @@ async fn stage_files(
         }
         let available = await_preparation(stop, budget_for(minimum)).await?;
         if minimum > available {
-            let inventory = Inventory::read(&data).await?;
+            let inventory = inventory_for_start(&data, &downloads).await?;
             inventory.reclaim(minimum - available, &[]).await?;
         }
         retried = true;
@@ -712,8 +799,8 @@ pub(crate) async fn abandon_stage(root: &Path, pressure: bool, attempt: &str) ->
     Ok(())
 }
 
-/// How long a node keeps an unused archive that left the manager's catalogue.
-/// Runs prepared just before a push still ask for the previous revision.
+/// How long a node keeps an archive that left the manager's catalogue, and that
+/// no run has used since. Runs prepared just before a push still ask for it.
 const SUPERSEDED_GRACE: Duration = Duration::from_secs(60 * 60);
 
 /// Follow the manager's catalogue: learn which projects are in use, drop
@@ -728,7 +815,8 @@ pub(crate) async fn prefetch(
     stop: CancellationToken,
 ) -> Result<()> {
     let root = crate::nodes::node_data_dir();
-    if let Err(error) = follow_catalog(&root, &offers, check_pressure, &stop).await {
+    let followed = follow_catalog(&root, &offers, SUPERSEDED_GRACE, check_pressure, &stop);
+    if let Err(error) = followed.await {
         tracing::debug!(status = error.status, "Project archive cleanup deferred");
     }
     prefetch_into(root, client, master, token, offers, stop).await
@@ -737,6 +825,7 @@ pub(crate) async fn prefetch(
 async fn follow_catalog(
     root: &Path,
     offers: &[Offer],
+    grace: Duration,
     check_pressure: bool,
     stop: &CancellationToken,
 ) -> Result<()> {
@@ -758,8 +847,12 @@ async fn follow_catalog(
         .collect();
     let read = || async { Ok::<_, Error>(Inventory::read(root).await?.with_current(&current)) };
     let inventory = read().await?;
+    let superseded = || inventory.superseded().map(|(hash, _)| hash.to_owned());
+    let mut spared = Catalog::follow(root, offers, superseded(), grace);
+    let recent = inventory.superseded().filter(|(_, idle)| *idle < grace);
+    spared.extend(recent.map(|(hash, _)| hash.to_owned()));
     let measure = check_pressure && inventory.holds_more_than_floor();
-    if !measure && !inventory.has_superseded(SUPERSEDED_GRACE) {
+    if !measure && superseded().all(|hash| spared.contains(&hash)) {
         return Ok(());
     }
 
@@ -774,7 +867,10 @@ async fn follow_catalog(
         };
         (None, Some(cache))
     };
-    read().await?.remove_superseded(SUPERSEDED_GRACE).await?;
+    read()
+        .await?
+        .remove_superseded(|hash| spared.contains(hash))
+        .await?;
     if measure {
         let available = await_preparation(stop, budget()).await?;
         let inventory = read().await?;
