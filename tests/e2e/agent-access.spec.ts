@@ -579,6 +579,31 @@ isolatedWorkspaceTest('a link to a section shows it below the floating controls,
   await expect(settings).toBeFocused()
 })
 
+isolatedWorkspaceTest('a late answer or a resize leaves a reader where they scrolled', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Scrolled agent' })
+  await page.setViewportSize({ width: 720, height: 420 })
+  await useRelayForHttpMocks(page)
+  const configuration = Promise.withResolvers<void>()
+  await page.route('**/api/agent-avatars', async (route) => {
+    await configuration.promise
+    await route.fulfill({ json: { configured: false } })
+  })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  await page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: 'Settings' }).click()
+  await expect(page.getByLabel('Instructions', { exact: true })).toBeVisible()
+  const pane = page.locator('.page')
+  await pane.hover()
+  await page.mouse.wheel(0, 700)
+  await expect.poll(() => pane.evaluate(element => element.scrollTop)).toBeGreaterThan(300)
+
+  configuration.resolve()
+  await expect(page.getByText('Connect and enable a Codex account in Connections')).toBeVisible()
+  await page.setViewportSize({ width: 740, height: 440 })
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await pane.evaluate(element => element.scrollTop)).toBeGreaterThan(300)
+})
+
 isolatedWorkspaceTest('Agent tabs and access cards keep keyboard focus when resizing', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 800 })
   const agent = workspace.service.agent({ name: 'Resize focus agent' })

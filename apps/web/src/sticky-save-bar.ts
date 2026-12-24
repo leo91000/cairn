@@ -47,11 +47,34 @@ export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined
         scroller.scrollTop += editorFocusScroll(bounds.top, bounds.bottom, top, bottom)
     }
 
+    // A person who scrolled away from the focused control is reading: a resize leaves them there.
+    let away = false
+
+    function noticeScroll() {
+      const field = document.activeElement
+      if (!(field instanceof HTMLElement) || !scroller!.contains(field))
+        return
+
+      const pane = scroller!.getBoundingClientRect()
+      const bounds = field.getBoundingClientRect()
+      away = bounds.bottom <= pane.top || bounds.top >= pane.bottom
+    }
+
     let frame = 0
 
     function afterFocusScroll() {
       cancelAnimationFrame(frame)
       frame = requestAnimationFrame(revealFocus)
+    }
+
+    function claimFocus() {
+      away = false
+      afterFocusScroll()
+    }
+
+    function afterResize() {
+      if (!away)
+        afterFocusScroll()
     }
 
     function holdPointer(event: PointerEvent) {
@@ -76,7 +99,7 @@ export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined
     reserve()
     const observer = new ResizeObserver(() => {
       reserve()
-      afterFocusScroll()
+      afterResize()
     })
     observer.observe(bar)
     observer.observe(scroller)
@@ -85,21 +108,23 @@ export function useStickySaveBar(resizingContent?: () => HTMLElement | undefined
     if (content)
       observer.observe(content)
 
-    scroller.addEventListener('focusin', afterFocusScroll)
+    scroller.addEventListener('focusin', claimFocus)
+    scroller.addEventListener('scroll', noticeScroll, { passive: true })
     scroller.addEventListener('pointerdown', holdPointer, true)
     window.addEventListener('pointerup', releasePointer, true)
     window.addEventListener('pointercancel', releasePointer, true)
     window.addEventListener('blur', clearPointers)
-    window.addEventListener('resize', afterFocusScroll)
+    window.addEventListener('resize', afterResize)
     onCleanup(() => {
       observer.disconnect()
       cancelAnimationFrame(frame)
-      scroller.removeEventListener('focusin', afterFocusScroll)
+      scroller.removeEventListener('focusin', claimFocus)
+      scroller.removeEventListener('scroll', noticeScroll)
       scroller.removeEventListener('pointerdown', holdPointer, true)
       window.removeEventListener('pointerup', releasePointer, true)
       window.removeEventListener('pointercancel', releasePointer, true)
       window.removeEventListener('blur', clearPointers)
-      window.removeEventListener('resize', afterFocusScroll)
+      window.removeEventListener('resize', afterResize)
       scroller.style.removeProperty(scrollInset)
       if (row)
         scroller.style.removeProperty(topInset)
